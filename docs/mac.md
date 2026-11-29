@@ -16,12 +16,14 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (155) |
+| Version | 0.1.0 (156) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run. |
 | Sandbox | App Sandbox, outgoing network, user-selected files (read/write); hardened runtime |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated) |
 | Keychain | Login keychain, services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1` |
+
+Source build 156 adds the approved [topic organisation](chief-of-staff.md#approved-organisation-rules-mac-source-build-156): expandable homes, folded activities, separate lasting aims/review, contextual search, independent filters, evidence provenance and meaningful activity dates. Correction saves preserve future fields and unknown values. Installation, authenticated MacBook acceptance and iPhone validation remain separate.
 
 Source build 155 preserves readable workspace Goals with explicit partial warnings and a separate encrypted read-only
 workspace cache. Cached chat matches publish before remote File/Goals enrichment; bare `@` reserves agent entries.

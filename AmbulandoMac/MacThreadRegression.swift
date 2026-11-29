@@ -74,6 +74,9 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacOntologyCheck") {
+                try await ontologyCheck(); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacWriteStartupRetryCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacMissingResourceStartupCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacCatchUpFailureStartupCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAccessLostStartupCheck") {
                 try await writeStartupRetryCheck(model: model); fflush(stdout); exit(0)
             }

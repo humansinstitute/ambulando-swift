@@ -25,3 +25,45 @@ Ambulando owns the Chief of Staff workspace assignment, private owner+agent topi
 - **Mac:** The shared Swift core, unit tests and Mac UI are implemented and compiled locally. Pete pulls GitHub `main` and builds it on his MacBook for live verification. Source build 153 adds the owner-space run route for delegated managers.
 - **Live authority:** NStack's `/members` now returns `authority.can_manage_workspace` for every listed member. It reports the member's *current* effective `workspace.manage` permission, not a historical write-time attestation. A record written by a manager who later loses that permission therefore stops verifying. Older servers omit the field, and the client then fails closed for delegated managers.
 - **iPhone:** Shared SwiftUI views use iOS guards; a separate iPhone build and layout/navigation validation remain tracked separately.
+
+## Approved organisation rules (Mac source build 156)
+
+The shared schema-1 reader accepts the engine's additive organisation contract:
+`role`, nullable `broader_topic_id`, `broader_provenance`, `relationships`,
+`classification`, independent `facets`/`facet_provenance`, purpose/outcome/boundaries,
+and nullable `meaningful_activity_at`. Stable topic and source identities stay in
+use. No new NStack route or Goal record is created for an aim.
+
+Products shows expandable product/subject homes; small changes and incidents stay
+folded under their subjects. Lasting aims and Unplaced / review have separate
+views. Search spans labels, aliases, descriptions, evidence and ancestor paths;
+search/filter results include their context path even when their homes are folded.
+Kind and platform filters are independent. Recency uses only a supplied valid
+meaningful activity timestamp, with unknown dates last. Refresh dates and evidence
+counts never establish importance or meaningful activity.
+
+Role/home/facet/relationship evidence carries its own human-stated,
+human-confirmed or proposed authority and source navigation. Contribution links
+retain the product home and do not claim achievement. Unknown future roles, missing
+parents, cycles and old unclassified records stay recoverable in review; a legacy
+snapshot explicitly explains that organisation awaits review or a rebuild.
+Unknown lifecycle/priority values render unassessed. The client does not invent
+classification correction kinds: existing durable corrections remain available.
+`set_kind` uses the engine's role mapping and explicit human-confirmed provenance.
+Rename/archive/merge replay preserves organisation fields and redirects browsing
+homes and relationships through merges.
+
+Parsed correction objects preserve their complete original JSON, including future
+kinds, unknown values and nested additive fields. Appending a supported correction
+uses the existing ACL/assignment/CAS path and retains unknown document fields.
+Unknown correction types are retained but not applied by this client. The client
+never saves an ontology reconstructed from its reduced display model.
+
+Focused `ChiefOfStaffTests` cover old/new/future values, safe hierarchy, path/evidence
+search, meaningful date defaults, correction round trips and replay, merge redirects
+and the existing ACL/CAS behaviors. The isolated Mac Test app also provides
+`-AmbulandoMacThreadRegression -AmbulandoMacOntologyCheck` to exercise the production
+shared tree's real rendering and expand/collapse/search/aim/review controls using
+synthetic local records. Shared iPhone sources are updated; iPhone full-app/device
+acceptance is a separate parity check. Mac source/build evidence does not establish
+an installed MacBook update or a live rebuilt ontology/schedule.

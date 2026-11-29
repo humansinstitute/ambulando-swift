@@ -813,6 +813,7 @@ public struct ChiefOfStaffTopic: Sendable, Equatable, Identifiable {
     public let description: String
     public let archived: Bool
     public let sourceOrigin: String
+    public let organisation: ChiefOfStaffPreservedFields
     public let updatedAt: String
 
     public init(
@@ -823,7 +824,8 @@ public struct ChiefOfStaffTopic: Sendable, Equatable, Identifiable {
         description: String = "",
         archived: Bool = false,
         sourceOrigin: String = "discovered",
-        updatedAt: String = ""
+        updatedAt: String = "",
+        organisation: ChiefOfStaffPreservedFields = .none
     ) {
         self.id = id
         self.name = name
@@ -833,6 +835,7 @@ public struct ChiefOfStaffTopic: Sendable, Equatable, Identifiable {
         self.archived = archived
         self.sourceOrigin = sourceOrigin
         self.updatedAt = updatedAt
+        self.organisation = organisation
     }
 }
 
@@ -945,7 +948,8 @@ public struct ChiefOfStaffOntology: Sendable, Equatable {
                 description: o["description"] as? String ?? "",
                 archived: o["archived"] as? Bool ?? false,
                 sourceOrigin: o["source_origin"] as? String ?? "discovered",
-                updatedAt: o["updated_at"] as? String ?? generatedAt
+                updatedAt: o["updated_at"] as? String ?? generatedAt,
+                organisation: ChiefOfStaffPreservedFields(object: o)
             )
         }
 
@@ -1018,6 +1022,7 @@ public struct ChiefOfStaffCorrection: Sendable, Equatable, Identifiable {
     public let recordId: String?
     public let archived: Bool?
     public let reason: String?
+    public let preserved: ChiefOfStaffPreservedFields
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -1034,7 +1039,8 @@ public struct ChiefOfStaffCorrection: Sendable, Equatable, Identifiable {
         sourceType: String? = nil,
         recordId: String? = nil,
         archived: Bool? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        preserved: ChiefOfStaffPreservedFields = .none
     ) {
         self.id = id
         self.kind = kind
@@ -1051,9 +1057,12 @@ public struct ChiefOfStaffCorrection: Sendable, Equatable, Identifiable {
         self.recordId = recordId?.lowercased()
         self.archived = archived
         self.reason = reason
+        self.preserved = preserved
     }
 
     public func toJSONObject() -> [String: Any] {
+        // Parsed corrections are immutable: preserve even future types and unknown values exactly.
+        if !preserved.isEmpty { return preserved.object }
         var o: [String: Any] = [
             "id": id,
             "kind": kind,
@@ -1071,14 +1080,14 @@ public struct ChiefOfStaffCorrection: Sendable, Equatable, Identifiable {
         if let recordId { o["record_id"] = recordId }
         if let archived { o["archived"] = archived }
         if let reason { o["reason"] = reason }
-        return o
+        return preserved.merged(under: o)
     }
 
     public static func parse(_ o: [String: Any]) throws -> ChiefOfStaffCorrection {
         guard let id = o["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ChiefOfStaffError.invalid("Invalid correction id.")
         }
-        guard let kind = o["kind"] as? String, ChiefOfStaffContract.correctionKinds.contains(kind) else {
+        guard let kind = o["kind"] as? String, !kind.isEmpty else {
             throw ChiefOfStaffError.invalid("Invalid correction kind.")
         }
         guard let createdBy = o["created_by_npub"] as? String, NostrKeys.isValidNpub(createdBy) else {
@@ -1103,7 +1112,8 @@ public struct ChiefOfStaffCorrection: Sendable, Equatable, Identifiable {
             sourceType: o["source_type"] as? String,
             recordId: lowerUUID(o["record_id"] as? String),
             archived: o["archived"] as? Bool,
-            reason: o["reason"] as? String
+            reason: o["reason"] as? String,
+            preserved: ChiefOfStaffPreservedFields(object: o)
         )
     }
 }
@@ -1115,6 +1125,7 @@ public struct ChiefOfStaffCorrections: Sendable, Equatable {
     public let cohortId: String
     public let assignmentEpoch: Int
     public let corrections: [ChiefOfStaffCorrection]
+    public let preserved: ChiefOfStaffPreservedFields
     public let updatedAt: String
 
     public init(
@@ -1124,7 +1135,8 @@ public struct ChiefOfStaffCorrections: Sendable, Equatable {
         cohortId: String,
         assignmentEpoch: Int,
         corrections: [ChiefOfStaffCorrection],
-        updatedAt: String
+        updatedAt: String,
+        preserved: ChiefOfStaffPreservedFields = .none
     ) {
         self.workspaceId = workspaceId.lowercased()
         self.workspaceOwnerNpub = workspaceOwnerNpub
@@ -1133,10 +1145,11 @@ public struct ChiefOfStaffCorrections: Sendable, Equatable {
         self.assignmentEpoch = assignmentEpoch
         self.corrections = corrections
         self.updatedAt = updatedAt
+        self.preserved = preserved
     }
 
     public func toJSONObject() -> [String: Any] {
-        [
+        preserved.merged(under: [
             "schema": ChiefOfStaffContract.schemaCorrections,
             "schema_version": 1,
             "workspace_id": workspaceId,
@@ -1146,7 +1159,7 @@ public struct ChiefOfStaffCorrections: Sendable, Equatable {
             "assignment_epoch": assignmentEpoch,
             "corrections": corrections.map { $0.toJSONObject() },
             "updated_at": updatedAt,
-        ]
+        ])
     }
 
     public static func parse(_ doc: [String: Any], expected: ExpectedWorkspaceContext? = nil) throws -> ChiefOfStaffCorrections {
@@ -1185,7 +1198,8 @@ public struct ChiefOfStaffCorrections: Sendable, Equatable {
             cohortId: cohortId,
             assignmentEpoch: flexibleInt(doc["assignment_epoch"]) ?? 1,
             corrections: list,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            preserved: ChiefOfStaffPreservedFields(object: doc)
         )
     }
 }
@@ -1505,7 +1519,7 @@ public enum ChiefOfStaffOntologyLogic {
             topicMap[t.id] = ChiefOfStaffTopic(
                 id: t.id, name: t.name, kind: t.kind, aliases: cleanedAliases,
                 description: t.description, archived: t.archived,
-                sourceOrigin: t.sourceOrigin.isEmpty ? "discovered" : t.sourceOrigin, updatedAt: t.updatedAt
+                sourceOrigin: t.sourceOrigin.isEmpty ? "discovered" : t.sourceOrigin, updatedAt: t.updatedAt, organisation: t.organisation
             )
         }
 
@@ -1541,7 +1555,7 @@ public enum ChiefOfStaffOntologyLogic {
                 aliases = aliases.filter { $0 != nextName && seen.insert($0).inserted }
                 topicMap[tid] = ChiefOfStaffTopic(
                     id: t.id, name: nextName, kind: t.kind, aliases: aliases,
-                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt
+                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: t.organisation
                 )
 
             case "set_description":
@@ -1551,7 +1565,7 @@ public enum ChiefOfStaffOntologyLogic {
                 topicMap[tid] = ChiefOfStaffTopic(
                     id: t.id, name: t.name, kind: t.kind, aliases: t.aliases,
                     description: desc.trimmingCharacters(in: .whitespacesAndNewlines), archived: t.archived,
-                    sourceOrigin: "corrected", updatedAt: c.createdAt
+                    sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: t.organisation
                 )
 
             case "set_aliases":
@@ -1563,16 +1577,25 @@ public enum ChiefOfStaffOntologyLogic {
                     .filter { !$0.isEmpty && $0 != t.name && seen.insert($0).inserted }
                 topicMap[tid] = ChiefOfStaffTopic(
                     id: t.id, name: t.name, kind: t.kind, aliases: aliases,
-                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt
+                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: t.organisation
                 )
 
             case "set_kind":
                 guard let rawTid = c.topicId, let kind = c.topicKind?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty else { continue }
                 let tid = resolveId(rawTid)
                 guard let t = topicMap[tid] else { continue }
+                var organisation = t.organisation.object
+                let normalized = kind.lowercased().replacingOccurrences(of: " ", with: "_")
+                organisation["role"] = normalized == "goal" ? "lasting_aim" : (ChiefOfStaffTopic.organisationRoles.contains(normalized) ? normalized : "review")
+                var classification = t.classification
+                classification["authority"] = "human_confirmed"
+                classification["rationale"] = "Durable set_kind correction \(c.id)"
+                classification["correction_id"] = c.id
+                classification["source_refs"] = classification["source_refs"] ?? []
+                organisation["classification"] = classification
                 topicMap[tid] = ChiefOfStaffTopic(
                     id: t.id, name: t.name, kind: kind, aliases: t.aliases,
-                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt
+                    description: t.description, archived: t.archived, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: ChiefOfStaffPreservedFields(object: organisation)
                 )
 
             case "merge_topics":
@@ -1588,13 +1611,13 @@ public enum ChiefOfStaffOntologyLogic {
                     let mergedDesc = dst.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? src.description : dst.description
                     topicMap[dstId] = ChiefOfStaffTopic(
                         id: dst.id, name: dst.name, kind: dst.kind, aliases: mergedAliases,
-                        description: mergedDesc, archived: dst.archived, sourceOrigin: "corrected", updatedAt: c.createdAt
+                        description: mergedDesc, archived: dst.archived, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: dst.organisation
                     )
                     topicMap.removeValue(forKey: srcId)
                 } else if let src = topicMap[srcId] {
                     topicMap[dstId] = ChiefOfStaffTopic(
                         id: dstId, name: src.name, kind: src.kind, aliases: src.aliases,
-                        description: src.description, archived: src.archived, sourceOrigin: "corrected", updatedAt: c.createdAt
+                        description: src.description, archived: src.archived, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: src.organisation
                     )
                     topicMap.removeValue(forKey: srcId)
                 }
@@ -1605,7 +1628,7 @@ public enum ChiefOfStaffOntologyLogic {
                 guard let t = topicMap[tid] else { continue }
                 topicMap[tid] = ChiefOfStaffTopic(
                     id: t.id, name: t.name, kind: t.kind, aliases: t.aliases,
-                    description: t.description, archived: c.archived != false, sourceOrigin: "corrected", updatedAt: c.createdAt
+                    description: t.description, archived: c.archived != false, sourceOrigin: "corrected", updatedAt: c.createdAt, organisation: t.organisation
                 )
 
             case "reject_evidence":
@@ -1652,6 +1675,25 @@ public enum ChiefOfStaffOntologyLogic {
             )
         }
 
+        if !mergeRedirects.isEmpty {
+            for (id, topic) in topicMap {
+                var raw = topic.organisation.object
+                if let parent = topic.broaderTopicId {
+                    let target = resolveId(parent)
+                    raw["broader_topic_id"] = target == id ? NSNull() : target as Any
+                }
+                raw["relationships"] = topic.relationships.compactMap { relationship -> [String: Any]? in
+                    guard let target = relationship["target_topic_id"] as? String else { return relationship }
+                    var next = relationship
+                    let resolved = resolveId(target)
+                    guard resolved != id else { return nil }
+                    next["target_topic_id"] = resolved
+                    return next
+                }
+                topicMap[id] = topic.withOrganisation(raw)
+            }
+        }
+
         let sortedTopics = topicMap.values.sorted { a, b in
             if a.archived != b.archived { return !a.archived }
             let cmp = a.name.localizedCaseInsensitiveCompare(b.name)
@@ -1675,9 +1717,11 @@ public enum ChiefOfStaffOntologyLogic {
         let visible = includeArchived ? topics : topics.filter { !$0.archived }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if q.isEmpty { return visible }
+        let hierarchy = ChiefOfStaffHierarchy(topics: topics)
         let byTopic = Dictionary(grouping: evidence, by: \.topicId)
         return visible.filter { t in
-            t.name.lowercased().contains(q)
+            hierarchy.path(t).lowercased().contains(q)
+                || t.role.lowercased().contains(q)
                 || t.kind.lowercased().contains(q)
                 || t.description.lowercased().contains(q)
                 || t.aliases.contains { $0.lowercased().contains(q) }

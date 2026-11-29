@@ -1004,3 +1004,88 @@ private final class FakeChiefNStack: @unchecked Sendable {
         return (404, [:])
     }
 }
+
+extension ChiefOfStaffTests {
+    private func organised(_ id: String, _ role: String = "review", parent: String? = nil) -> ChiefOfStaffTopic {
+        ChiefOfStaffTopic(id: id, name: id.capitalized, kind: "legacy", updatedAt: nowIso,
+            organisation: ChiefOfStaffPreservedFields(object: ["role": role, "broader_topic_id": parent as Any? ?? NSNull(),
+                "classification": ["authority": "agent_proposed", "source_refs": [], "rationale": "Fixture"],
+                "future_field": ["retained": true]]))
+    }
+
+    @Test func hierarchySearchAndUnsafeHomesStayRecoverable() {
+        let topics = [organised("product", "product"), organised("canvas", "capability", parent: "product"),
+            organised("warning", "activity", parent: "canvas"), organised("aim", "lasting_aim"),
+            organised("orphan", "capability", parent: "missing"), organised("a", "capability", parent: "b"),
+            organised("b", "capability", parent: "a"), organised("future", "future_role"), organised("old")]
+        let tree = ChiefOfStaffHierarchy(topics: topics)
+        #expect(tree.roots(in: "products").map(\.id) == ["product"])
+        #expect(tree.roots(in: "aims").map(\.id) == ["aim"])
+        #expect(Set(tree.roots(in: "review").map(\.id)) == Set(["orphan", "a", "b", "future", "old"]))
+        #expect(tree.children(of: "canvas").map(\.id) == ["warning"])
+        #expect(tree.path(topics[2]) == "Product › Canvas › Warning")
+        #expect(tree.path(topics[5]).count < 50)
+        #expect(Set(ChiefOfStaffOntologyLogic.searchTopics(topics: topics, evidence: [], query: "product").map(\.id)) == Set(["product", "canvas", "warning"]))
+        let evidence = ChiefOfStaffEvidence(id: "e", topicId: "warning", sourceType: "task", recordId: wsId, sourceTitle: "Exact historical fix")
+        #expect(ChiefOfStaffOntologyLogic.searchTopics(topics: topics, evidence: [evidence], query: "historical").map(\.id) == ["warning"])
+        #expect(topics[0].meaningfulActivityAt == nil) // A refresh timestamp cannot establish activity.
+    }
+
+    @Test func oldAndNewOntologyParsingAndUnknownValues() throws {
+        var doc: [String: Any] = ["schema": ChiefOfStaffContract.schemaOntology, "schema_version": 1,
+            "workspace_id": wsId, "workspace_owner_npub": ownerNpub, "app_npub": appNpub, "agent_npub": agentNpub,
+            "cohort_id": "fixture", "snapshot_revision": 1, "assignment_revision_seen": 1, "generated_at": nowIso,
+            "topics": [["id": "old", "name": "Old", "kind": "legacy", "aliases": []]], "evidence": [], "coverage": [:]]
+        let old = try ChiefOfStaffOntology.parse(doc).topics[0]
+        #expect(old.role == "review" && old.broaderTopicId == nil && old.priority == "unknown" && old.meaningfulActivityAt == nil)
+        var raw = organised("new", "future_role").organisation.object
+        raw.merge(["id": "new", "name": "New", "kind": "legacy", "aliases": [],
+                   "facets": ["platforms": ["Mac", "future"], "lifecycle": "future", "priority": "future"], "meaningful_activity_at": nowIso]) { _, new in new }
+        doc["topics"] = [raw]
+        let new = try ChiefOfStaffOntology.parse(doc).topics[0]
+        #expect(new.role == "future_role" && new.roleLabel == "Review")
+        #expect(new.platforms == ["Mac", "future"] && new.priority == "unknown" && new.lifecycle == "unknown")
+        #expect(new.meaningfulActivityAt == nowIso)
+        #expect(new.organisation.object["future_field"] != nil)
+    }
+
+    @Test func correctionRoundTripAndReplayPreserveAdditions() throws {
+        let raw: [String: Any] = ["id": "future", "kind": "future_correction", "created_by_npub": ownerNpub,
+            "created_at": nowIso, "role": "future_role", "aliases": ["known", 7, NSNull()], "new": ["nested": true], "record_id": "future-identity"]
+        let parsed = try ChiefOfStaffCorrection.parse(raw)
+        #expect(NSDictionary(dictionary: parsed.toJSONObject()).isEqual(to: raw))
+        let doc: [String: Any] = ["schema": ChiefOfStaffContract.schemaCorrections, "schema_version": 1,
+            "workspace_id": wsId, "workspace_owner_npub": ownerNpub, "app_npub": appNpub, "cohort_id": "fixture",
+            "assignment_epoch": 1, "corrections": [raw], "updated_at": nowIso, "future_settings": ["mode": "future"]]
+        let corrections = try ChiefOfStaffCorrections.parse(doc)
+        let appended = ChiefOfStaffCorrections(workspaceId: wsId, workspaceOwnerNpub: ownerNpub, appNpub: appNpub,
+            cohortId: "fixture", assignmentEpoch: 1, corrections: corrections.corrections + [ChiefOfStaffCorrection(kind: "rename", createdByNpub: ownerNpub, topicId: "canvas", name: "Board")], updatedAt: nowIso, preserved: corrections.preserved)
+        #expect((appended.toJSONObject()["future_settings"] as? [String: String])?["mode"] == "future")
+        #expect((appended.toJSONObject()["corrections"] as? [[String: Any]])?.count == 2)
+        let topics = [organised("product", "product"), organised("canvas", "capability", parent: "product"), organised("fix", "activity", parent: "canvas")]
+        let applied = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: appended.corrections)
+        let canvas = try #require(applied.topics.first { $0.id == "canvas" })
+        #expect(canvas.name == "Board" && canvas.role == "capability" && canvas.broaderTopicId == "product")
+        #expect(canvas.organisation.object["future_field"] != nil)
+        let confirmed = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: [ChiefOfStaffCorrection(kind: "set_kind", createdByNpub: ownerNpub, topicId: "canvas", topicKind: "initiative")])
+        #expect(confirmed.topics.first { $0.id == "canvas" }?.classificationAuthority == "human_confirmed")
+        #expect(confirmed.topics.first { $0.id == "canvas" }?.role == "initiative")
+        let merged = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: [ChiefOfStaffCorrection(kind: "merge_topics", createdByNpub: ownerNpub, sourceTopicId: "canvas", targetTopicId: "product")])
+        #expect(merged.topics.first { $0.id == "fix" }?.broaderTopicId == "product")
+        #expect(merged.topics.count == 2)
+    }
+}
+
+extension ChiefOfStaffTests {
+    @Test func independentFiltersAndMeaningfulRecency() {
+        let old = organised("z-known", "capability").withOrganisation(["role": "capability", "facets": ["platforms": ["Mac", "iPhone"]], "meaningful_activity_at": "2025-01-01T00:00:00Z"])
+        let newer = organised("y-known", "activity").withOrganisation(["role": "activity", "facets": ["platforms": ["Mac"]], "meaningful_activity_at": nowIso])
+        let unknown = organised("a-unknown", "future").withOrganisation(["role": "future", "facets": ["platforms": ["iPhone"]], "meaningful_activity_at": "invalid"])
+        let topics = [unknown, old, newer]
+        #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, platform: "Mac", recentFirst: true).map(\.id) == ["y-known", "z-known"])
+        #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, role: "capability", platform: "iPhone").map(\.id) == ["z-known"])
+        #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, role: "activity", platform: "iPhone").isEmpty)
+        #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, role: "review").map(\.id) == ["a-unknown"])
+        #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, recentFirst: true).map(\.id) == ["y-known", "z-known", "a-unknown"])
+    }
+}

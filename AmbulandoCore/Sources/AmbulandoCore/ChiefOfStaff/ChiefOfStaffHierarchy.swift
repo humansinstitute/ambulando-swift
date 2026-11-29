@@ -1,0 +1,100 @@
+import Foundation
+
+/// Additive schema-1 organisation fields. Raw values remain intact for future readers.
+public extension ChiefOfStaffTopic {
+    static var organisationRoles: [String] { ["lasting_aim", "product", "capability", "initiative", "activity", "reference", "review"] }
+    var role: String { organisation.object["role"] as? String ?? "review" }
+    var roleLabel: String { Self.organisationRoles.contains(role) ? role.replacingOccurrences(of: "_", with: " ").capitalized : "Review" }
+    var broaderTopicId: String? { organisation.object["broader_topic_id"] as? String }
+    var platforms: [String] { (organisation.object["facets"] as? [String: Any])?["platforms"] as? [String] ?? [] }
+    var lifecycle: String {
+        let value = (organisation.object["facets"] as? [String: Any])?["lifecycle"] as? String ?? "unknown"
+        return ["active", "paused", "completed", "archived"].contains(value) ? value : "unknown"
+    }
+    var priority: String {
+        let value = (organisation.object["facets"] as? [String: Any])?["priority"] as? String ?? "unknown"
+        return ["low", "normal", "high", "urgent"].contains(value) ? value : "unknown"
+    }
+    func withOrganisation(_ raw: [String: Any]) -> ChiefOfStaffTopic {
+        ChiefOfStaffTopic(id: id, name: name, kind: kind, aliases: aliases, description: description,
+                         archived: archived, sourceOrigin: sourceOrigin, updatedAt: updatedAt,
+                         organisation: ChiefOfStaffPreservedFields(object: raw))
+    }
+    var classification: [String: Any] { organisation.object["classification"] as? [String: Any] ?? [:] }
+    var classificationAuthority: String { classification["authority"] as? String ?? "unknown" }
+    var classificationLabel: String { Self.authorityLabel(classificationAuthority) }
+    static func authorityLabel(_ value: String) -> String {
+        switch value {
+        case "human_stated": return "Human stated"
+        case "human_confirmed": return "Human confirmed"
+        case "agent_proposed": return "Proposed"
+        default: return "Authority unknown"
+        }
+    }
+    var meaningfulActivityAt: String? {
+        guard let value = organisation.object["meaningful_activity_at"] as? String,
+              ChiefOfStaffContract.isIsoTimestamp(value) else { return nil }
+        return value
+    }
+    var relationships: [[String: Any]] { organisation.object["relationships"] as? [[String: Any]] ?? [] }
+}
+
+/// A derived browsing projection, never a mutation of record identity or classification.
+public struct ChiefOfStaffHierarchy: Sendable {
+    public let topics: [ChiefOfStaffTopic]
+    private let byId: [String: ChiefOfStaffTopic]
+    public init(topics: [ChiefOfStaffTopic]) {
+        self.topics = topics
+        byId = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    public func reviewReason(_ topic: ChiefOfStaffTopic) -> String? {
+        if topic.role == "review" || !ChiefOfStaffTopic.organisationRoles.contains(topic.role) { return "Classification needs review" }
+        if topic.role == "lasting_aim", topic.broaderTopicId != nil { return "Aim home needs review" }
+        var visited: Set<String> = [topic.id]
+        var current = topic
+        while let parentId = current.broaderTopicId {
+            guard visited.insert(parentId).inserted else { return "Parent cycle needs review" }
+            guard let parent = byId[parentId] else { return "Parent unavailable" }
+            if parent.role == "lasting_aim" { return "Product home needs review" }
+            if parent.role == "review" || !ChiefOfStaffTopic.organisationRoles.contains(parent.role) { return "Parent needs review" }
+            current = parent
+        }
+        if topic.role == "activity" && topic.broaderTopicId == nil { return "Subject home needs review" }
+        return nil
+    }
+    public func path(_ topic: ChiefOfStaffTopic) -> String {
+        var names = [topic.name], visited: Set<String> = [topic.id], current = topic
+        while let id = current.broaderTopicId, visited.insert(id).inserted, let parent = byId[id] {
+            names.insert(parent.name, at: 0); current = parent
+        }
+        return names.joined(separator: " › ")
+    }
+    public func children(of id: String) -> [ChiefOfStaffTopic] {
+        topics.filter { $0.broaderTopicId == id && reviewReason($0) == nil && $0.role != "lasting_aim" }
+    }
+    public func roots(in section: String) -> [ChiefOfStaffTopic] {
+        topics.filter {
+            if section == "aims" { return $0.role == "lasting_aim" }
+            if section == "review" { return reviewReason($0) != nil }
+            return $0.role != "lasting_aim" && $0.broaderTopicId == nil && reviewReason($0) == nil
+        }
+    }
+}
+
+public extension ChiefOfStaffOntologyLogic {
+    /// Facets are independent of query relevance, lifecycle and snapshot refresh time.
+    static func filterTopics(_ topics: [ChiefOfStaffTopic], role: String = "", platform: String = "", recentFirst: Bool = false) -> [ChiefOfStaffTopic] {
+        topics.filter {
+            let displayedRole = ChiefOfStaffTopic.organisationRoles.contains($0.role) ? $0.role : "review"
+            return (role.isEmpty || displayedRole == role) && (platform.isEmpty || $0.platforms.contains(platform))
+        }.sorted {
+            if recentFirst {
+                let left = ChiefOfStaffContract.parseTimestamp($0.meaningfulActivityAt ?? "") ?? .distantPast
+                let right = ChiefOfStaffContract.parseTimestamp($1.meaningfulActivityAt ?? "") ?? .distantPast
+                if left != right { return left > right }
+            }
+            let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+    }
+}

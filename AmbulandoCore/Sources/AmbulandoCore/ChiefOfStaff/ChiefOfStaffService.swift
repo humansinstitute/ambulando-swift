@@ -709,7 +709,8 @@ public struct ChiefOfStaffService: Sendable {
                 cohortId: cur.cohortId,
                 assignmentEpoch: cur.assignmentEpoch,
                 corrections: cur.corrections + [correction],
-                updatedAt: ChiefOfStaffContract.formatTimestamp(now)
+                updatedAt: ChiefOfStaffContract.formatTimestamp(now),
+                preserved: cur.preserved
             )
             let bytes = try ChiefOfStaffEnvelope.encode(next.toJSONObject(), adapter: adapter)
             do {

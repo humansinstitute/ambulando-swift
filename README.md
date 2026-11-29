@@ -1,3 +1,7 @@
+# Approved topic organisation (Mac source build 156)
+
+Expandable product/subject homes, folded small changes, separate lasting aims and review, contextual search, independent kind/platform filters and evidence-backed classification are available in the shared topic screen. Meaningful recency stays unknown until supplied by the engine. Correction saves retain unknown additive fields. See [Chief of Staff](docs/chief-of-staff.md#approved-organisation-rules-mac-source-build-156). Mac source delivery is separate from MacBook installation and live index acceptance; iPhone parity remains unvalidated.
+
 # Workspace Goals and instant local mentions (Mac source build 155)
 
 Workspace Goals keeps readable goals visible when another channel fails, with an explicit partial warning and a
