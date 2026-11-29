@@ -161,9 +161,7 @@ struct ConversationInbox: View {
             ScrollView {
                 LazyVStack(spacing: 8) {
                     ForEach(snapshot.value.rows) { row in
-                        Button { open(row) } label: { conversation(row) }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("chat.conversation.\(row.id)")
+                        conversation(row)
                     }
                     if snapshot.loaded && snapshot.value.rows.isEmpty {
                         Text(query.isEmpty ? "No conversations in this view." : "No matches in downloaded history.")
@@ -247,38 +245,48 @@ struct ConversationInbox: View {
         let summary = row.summary
         let nav = model.navigation.value
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if row.unread {
-                    Circle().fill(Amb.brandOrange).frame(width: 9, height: 9)
-                        .accessibilityHidden(true)
+            Button { open(row) } label: {
+                HStack(spacing: 8) {
+                    if row.unread {
+                        Circle().fill(Amb.brandOrange).frame(width: 9, height: 9)
+                            .accessibilityHidden(true)
+                    }
+                    Text(MentionCodec.plain(summary.title ?? summary.rootBody))
+                        .font(.amb(.body).weight(row.unread ? .bold : .regular))
+                        .foregroundStyle(Amb.foreground)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if row.unread {
+                        Text("Unread")
+                            .font(.amb(.caption2).weight(.semibold))
+                            .foregroundStyle(Amb.brandOrange)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Amb.brandOrange.opacity(0.14), in: Capsule())
+                    }
+                    Text(String(summary.lastActivityAt.prefix(10))).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 }
-                Text(MentionCodec.plain(summary.title ?? summary.rootBody))
-                    .font(.amb(.body).weight(row.unread ? .bold : .regular))
-                    .foregroundStyle(Amb.foreground)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if row.unread {
-                    Text("Unread")
-                        .font(.amb(.caption2).weight(.semibold))
-                        .foregroundStyle(Amb.brandOrange)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Amb.brandOrange.opacity(0.14), in: Capsule())
-                }
-                Text(String(summary.lastActivityAt.prefix(10))).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-            }
+            }.buttonStyle(.plain).accessibilityIdentifier("chat.conversation.\(row.id)")
             HStack(spacing: 8) {
-                Text(nav.channel(summary.channelId).map { nav.label($0) } ?? "Conversation").font(.amb(.caption).weight(.medium))
+                Button { open(row) } label: {
+                    Text(nav.channel(summary.channelId).map { nav.label($0) } ?? "Conversation").font(.amb(.caption).weight(.medium))
+                }.buttonStyle(.plain)
                 ForEach(Array(row.participants.prefix(4)), id: \.self) { npub in
-                    PersonAvatar(person: snapshot.value.people.person(npub)).frame(width: 20, height: 20).clipped()
+                    ChatProfileAvatar(person: snapshot.value.people.person(npub), workspace: workspace, sourceId: row.id).frame(width: 20, height: 20).clipped()
                 }
-                Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies")").font(.amb(.caption))
-                Text(highlighted(MentionCodec.plain(row.excerpt))).font(.amb(.subheadline)).lineLimit(1)
+                Button { open(row) } label: {
+                    HStack(spacing: 8) {
+                        Text("\(summary.replyCount) \(summary.replyCount == 1 ? "reply" : "replies")").font(.amb(.caption))
+                        Text(highlighted(MentionCodec.plain(row.excerpt))).font(.amb(.subheadline)).lineLimit(1)
+                    }
+                }.buttonStyle(.plain)
             }.foregroundStyle(Amb.mutedForeground)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Preserve the whole row's hit area while keeping participant buttons independent.
+        .background { Button { open(row) } label: { Color.clear.contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityHidden(true) }
         .background((row.unread ? Amb.brandOrange : .clear).opacity(0.06), in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
         .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
         .overlay(

@@ -178,6 +178,12 @@ extension MacThreadRegression {
         try press(window, "thread.focus.close"); await settle()
         model.focusThread(focus); await settle(); await settle()
         try require(try textView(window).string == "Unsent rich reading review", "close and reopen keep the draft")
+        // Reopen restores the last (bottom) reading position; expose the first message's menu before clicking it.
+        if let list = threadScrollView(window), let document = list.documentView {
+            let top = document.isFlipped ? 0 : max(0, document.bounds.height - list.contentView.bounds.height)
+            list.contentView.scroll(to: NSPoint(x: 0, y: top)); list.reflectScrolledClipView(list.contentView)
+            await settle()
+        }
         try await menuAction(window, title: "FD Ref")
         try require(NSPasteboard.general.string(forType: .string)?.contains("mention:chat:") == true, "message menu remains actionable")
         try await threadMenuCheck(window, model: model)

@@ -17,3 +17,7 @@ establish live Tower behaviour.
 
 Release checks that sample tests cannot give: the installed binary's build number and signature, a normal install keeping
 the account, NStack settings, caches, drafts and messages, and real Tower behaviour for rename and reactions.
+
+## Required identity interaction
+
+Every chat avatar must retain the [permanent profile-card requirement and regression contract](chat-avatar-profiles.md), including exact identity, copy/open actions and functional missing-profile fallbacks. Future chat renderer changes must run the native interaction check and explicitly record untested platform gaps.

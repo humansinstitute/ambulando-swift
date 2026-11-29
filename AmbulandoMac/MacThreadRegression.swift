@@ -74,6 +74,9 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatProfileCheck") {
+                try await chatProfileCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacOntologyCheck") {
                 try await ontologyCheck(); fflush(stdout); exit(0)
             }
@@ -238,8 +241,10 @@ enum MacThreadRegression {
                 try await channelSends(window, model: model)
                 print("PASS: channel Messages repeated sends"); fflush(stdout); exit(0)
             }
-            try press(window, "section.deck")
+            // This SwiftUI section reports false from AXPress even after selecting it; use a real mouse event.
+            try click(window, "section.deck")
             await settle()
+            try require(model.mode == .deck, "Deck mouse navigation")
             // Rich and composer checks need one selected channel before opening New thread.
             model.selectContext(WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel))
             await settle()

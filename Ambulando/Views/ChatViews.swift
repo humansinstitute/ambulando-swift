@@ -383,7 +383,7 @@ struct ThreadView: View {
             if inlineHeader { Text(snapshot.value.title).font(.amb(.subheadline)).lineLimit(1) }
             Spacer()
             ForEach(Array(snapshot.value.participants.prefix(5)), id: \.self) { npub in
-                PersonAvatar(person: snapshot.value.people.person(npub)).frame(width: 24, height: 24).clipped()
+                ChatProfileAvatar(person: snapshot.value.people.person(npub), workspace: workspace, sourceId: target.threadId ?? target.channelId).frame(width: 24, height: 24).clipped()
             }
             if let thread = target.threadId {
                 if inlineHeader {
@@ -607,6 +607,9 @@ struct MessageRow: View {
     var bodyOverride: String?
     var workspace: WorkspaceRecord?
 
+    var route: ChatRoute? = nil
+    var replyCount = 0
+
     /// Resolved from the store with the snapshot: workspace name, Tower's label, public profile, else the short npub.
     private var sender: PersonDisplay { people.person(message.senderNpub, senderLabel: message.senderLabel) }
 
@@ -619,10 +622,7 @@ struct MessageRow: View {
     }
 
     var body: some View {
-        let display = MessageDisplayCache.shared.display(message)
-        // Code, tables and images keep their own controls (copy, scroll, open), so such rows contain elements instead
-        // of being read as a single combined label.
-        let interactive = !display.attachments.isEmpty || (bodyOverride == nil && (display.blocks.map(RichBlocksInfo.hasControls) ?? false))
+        // Keep the avatar and rich content controls independently reachable to keyboard/VoiceOver.
         let sender = sender
         #if os(macOS)
         // Desktop reads as a column: the avatar stays beside the name for every sender, clear of the actions menu.
@@ -632,30 +632,13 @@ struct MessageRow: View {
         #endif
         HStack(alignment: .top, spacing: 10) {
             if mine { Spacer(minLength: 40) }
-            if !mine { PersonAvatar(person: sender) }
-            VStack(alignment: .leading, spacing: messageHeaderSpacing) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(sender.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
-                        .accessibilityIdentifier("message.author")
-                    Text(display.time).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                }
-                .richLayoutFrame("metadata")
-                if let bodyOverride {
-                    if !bodyOverride.isEmpty { MessageBody(text: bodyOverride, muted: true) }
-                } else if !message.body.isEmpty {
-                    if let blocks = display.blocks { RichBlocksView(blocks: blocks, workspace: workspace) } else { MessageBody(plain: message.body) }
-                }
-                if let workspace {
-                    ForEach(display.attachments, id: \.storageObjectId) { attachment in
-                        if attachment.textAttachment != nil {
-                            SentTextAttachmentCard(message: message, attachment: attachment, workspace: workspace)
-                        } else {
-                            AttachmentView(attachment: attachment, workspace: workspace)
-                        }
-                    }
-                }
-            }
-            if mine { PersonAvatar(person: sender) }
+            if !mine { ChatProfileAvatar(person: sender, workspace: workspace, sourceId: message.id) }
+            if let route {
+                ThreadRouteLink(route: route) { messageContent }
+                    .accessibilityHint(replyCount > 0 ? "Opens the thread" : "")
+                    .accessibilityIdentifier("thread.\(replyCount)")
+            } else { messageContent }
+            if mine { ChatProfileAvatar(person: sender, workspace: workspace, sourceId: message.id) }
             if !mine { Spacer(minLength: 40) }
         }
         #if os(macOS)
@@ -664,8 +647,38 @@ struct MessageRow: View {
         #else
         .padding(.horizontal, 16).padding(.vertical, 8)
         #endif
-        .accessibilityElement(children: interactive ? .contain : .combine)
+        // Keep blank row space opening the thread without nesting the independent avatar button.
+        .background {
+            if let route { ThreadRouteLink(route: route) { Color.clear }.accessibilityHidden(true) }
+        }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message")
+    }
+
+    private var messageContent: some View {
+        let display = MessageDisplayCache.shared.display(message)
+        return VStack(alignment: .leading, spacing: messageHeaderSpacing) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(sender.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
+                    .accessibilityIdentifier("message.author")
+                Text(display.time).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+            }
+            .richLayoutFrame("metadata")
+            if let bodyOverride {
+                if !bodyOverride.isEmpty { MessageBody(text: bodyOverride, muted: true) }
+            } else if !message.body.isEmpty {
+                if let blocks = display.blocks { RichBlocksView(blocks: blocks, workspace: workspace) } else { MessageBody(plain: message.body) }
+            }
+            if let workspace {
+                ForEach(display.attachments, id: \.storageObjectId) { attachment in
+                    if attachment.textAttachment != nil {
+                        SentTextAttachmentCard(message: message, attachment: attachment, workspace: workspace)
+                    } else {
+                        AttachmentView(attachment: attachment, workspace: workspace)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -726,7 +739,7 @@ struct OutboxRow: View {
     var body: some View {
         let me = people.person(item.signerNpub)
         HStack(alignment: .top, spacing: 10) {
-            PersonAvatar(person: me)
+            ChatProfileAvatar(person: me, workspace: model.connection?.id == item.connectionId && model.selectedWorkspaceId == item.workspaceId ? model.selectedWorkspace : nil, sourceId: item.id)
             VStack(alignment: .leading, spacing: 4) {
                 Text(me.nameSource == .npub ? "You" : me.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
                 if !item.body.isEmpty { MessageBody(text: item.body, muted: true) }

@@ -51,40 +51,31 @@ struct MessageCell: View, Equatable {
                 Text("Inherited context · read only").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
                     .padding(.leading, 60).padding(.top, 6)
             }
-            Group {
-                if let route {
+            VStack(alignment: .leading, spacing: 0) {
+                if let route, let title = distinctTitle {
                     ThreadRouteLink(route: route) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if let title = distinctTitle {
-                                Label(title, systemImage: "text.bubble")
-                                    .font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.itemHeading).lineLimit(1)
-                                    .padding(.leading, 60).padding(.trailing, 16).padding(.top, 6)
-                            }
-                            row
-                            if replyCount > 0 {
-                                // sol `.chat-post-reply-bar.channel-thread-card-open`: a rule, then the reply count in primary.
-                                VStack(spacing: 0) {
-                                    Rectangle().fill(Amb.border).frame(height: 1)
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "bubble.left.and.text.bubble.right")
-                                        Text("\(replyCount) \(replyCount == 1 ? "reply" : "replies")").fontWeight(.bold)
-                                        if let lastReplyAt { Text("· last \(ChatTime.label(lastReplyAt))").fontWeight(.regular).foregroundStyle(Amb.mutedForeground) }
-                                        Spacer(minLength: 4)
-                                        Image(systemName: "chevron.right").font(.amb(.caption2).weight(.bold)).foregroundStyle(Amb.mutedForeground)
-                                    }
-                                    .font(.amb(.caption)).foregroundStyle(Amb.primary)
-                                    .padding(.vertical, 8)
-                                }
-                                .padding(.leading, 60).padding(.trailing, 16).padding(.bottom, 2)
-                            }
-                        }
-                        .contentShape(Rectangle())
+                        Label(title, systemImage: "text.bubble")
+                            .font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.itemHeading).lineLimit(1)
+                            .padding(.leading, 60).padding(.trailing, 16).padding(.top, 6)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(replyCount > 0 ? "Opens the thread" : "")
-                    .accessibilityIdentifier("thread.\(replyCount)")
-                } else {
-                    row
+                }
+                row
+                if let route, replyCount > 0 {
+                    ThreadRouteLink(route: route) {
+                        VStack(spacing: 0) {
+                            Rectangle().fill(Amb.border).frame(height: 1)
+                            HStack(spacing: 6) {
+                                Image(systemName: "bubble.left.and.text.bubble.right")
+                                Text("\(replyCount) \(replyCount == 1 ? "reply" : "replies")").fontWeight(.bold)
+                                if let lastReplyAt { Text("· last \(ChatTime.label(lastReplyAt))").fontWeight(.regular).foregroundStyle(Amb.mutedForeground) }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.amb(.caption2).weight(.bold)).foregroundStyle(Amb.mutedForeground)
+                            }
+                            .font(.amb(.caption)).foregroundStyle(Amb.primary)
+                            .padding(.vertical, 8)
+                        }
+                        .padding(.leading, 60).padding(.trailing, 16).padding(.bottom, 2)
+                    }
                 }
             }
             .overlay(alignment: .topTrailing) { messageControls }
@@ -218,7 +209,7 @@ struct MessageCell: View, Equatable {
     #endif
 
     private var row: some View {
-        MessageRow(message: message, people: people, bodyOverride: pendingEdit?.isPending == true ? pendingEdit?.string("body") : nil, workspace: workspace)
+        MessageRow(message: message, people: people, bodyOverride: pendingEdit?.isPending == true ? pendingEdit?.string("body") : nil, workspace: workspace, route: route, replyCount: replyCount)
             .opacity(pendingDelete?.isPending == true ? 0.45 : 1)
     }
 
