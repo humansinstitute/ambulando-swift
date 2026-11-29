@@ -98,3 +98,80 @@ public extension ChiefOfStaffOntologyLogic {
         }
     }
 }
+
+
+extension ChiefOfStaffOntologyLogic {
+    /// Mirrors the engine's evidence-supported organisation projection after correction replay.
+    /// Unknown additive fields stay in the value copy; no reduced model is written back.
+    static func pruneUnsupportedOrganisation(
+        topics: [ChiefOfStaffTopic], evidence: [ChiefOfStaffEvidence], humanKindTopics: Set<String>
+    ) -> [ChiefOfStaffTopic] {
+        let ids = Set(topics.map(\.id))
+        let byTopic = Dictionary(grouping: evidence, by: \.topicId)
+        func key(_ type: String, _ record: String) -> String { "\(type):\(record.lowercased())" }
+        return topics.map { topic in
+            var raw = topic.organisation.object
+            guard let role = raw["role"] as? String, ChiefOfStaffTopic.organisationRoles.contains(role) else { return topic }
+            let support = Set((byTopic[topic.id] ?? []).map { key($0.sourceType, $0.recordId) })
+            func supported(_ value: Any?) -> Bool {
+                guard let provenance = value as? [String: Any],
+                      let refs = provenance["source_refs"] as? [[String: Any]], !refs.isEmpty else { return false }
+                return refs.allSatisfy {
+                    guard let type = $0["source_type"] as? String, let record = $0["record_id"] as? String else { return false }
+                    return support.contains(key(type, record))
+                }
+            }
+            func survivingRefs(_ value: Any?) -> [Any] {
+                guard let refs = value as? [Any] else { return [] }
+                return refs.filter {
+                    guard let ref = $0 as? [String: Any], let type = ref["source_type"] as? String,
+                          let record = ref["record_id"] as? String else { return false }
+                    return support.contains(key(type, record))
+                }
+            }
+            var classification = topic.classification
+            if topic.classificationAuthority == "human_confirmed" && !humanKindTopics.contains(topic.id) {
+                classification["authority"] = "agent_proposed"
+                classification.removeValue(forKey: "correction_id")
+                raw["classification"] = classification
+            }
+            if humanKindTopics.contains(topic.id) {
+                classification["source_refs"] = survivingRefs(classification["source_refs"])
+                raw["classification"] = classification
+            } else if raw["organisation_rules_version"] != nil && !supported(topic.classification) {
+                raw["role"] = "review"
+                for field in ["purpose", "outcome", "boundaries"] { raw[field] = "" }
+                classification["authority"] = "agent_proposed"
+                classification.removeValue(forKey: "correction_id")
+                classification["source_refs"] = survivingRefs(classification["source_refs"])
+                classification["rationale"] = "Classification support changed or was revoked; awaiting current evidence review."
+                raw["classification"] = classification
+                raw.removeValue(forKey: "organisation_rules_version")
+            }
+            if let relationships = raw["relationships"] as? [Any] {
+                raw["relationships"] = relationships.filter { value in
+                    guard let relationship = value as? [String: Any],
+                          let type = relationship["type"] as? String, ["related", "contributes_to"].contains(type) else { return true }
+                    return (relationship["target_topic_id"] as? String).map(ids.contains) == true && supported(relationship)
+                }
+            }
+            if let parent = topic.broaderTopicId, !ids.contains(parent) || !supported(raw["broader_provenance"]) {
+                raw["broader_topic_id"] = NSNull()
+                raw["broader_provenance"] = NSNull()
+            }
+            var facets = raw["facets"] as? [String: Any] ?? [:]
+            var facetProvenance = raw["facet_provenance"] as? [String: Any] ?? [:]
+            for field in ["platforms", "lifecycle", "priority"] where facetProvenance[field] != nil && !supported(facetProvenance[field]) {
+                facets[field] = field == "platforms" ? [] as [String] : "unknown" as Any
+                facetProvenance.removeValue(forKey: field)
+            }
+            if raw["facets"] is [String: Any] { raw["facets"] = facets }
+            if raw["facet_provenance"] is [String: Any] { raw["facet_provenance"] = facetProvenance }
+            if let event = raw["meaningful_event"], !(event is NSNull), !supported(event) {
+                raw["meaningful_event"] = NSNull()
+                raw["meaningful_activity_at"] = NSNull()
+            }
+            return topic.withOrganisation(raw)
+        }
+    }
+}

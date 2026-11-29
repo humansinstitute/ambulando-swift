@@ -899,6 +899,20 @@ public struct ChiefOfStaffOntology: Sendable, Equatable {
     public let topics: [ChiefOfStaffTopic]
     public let evidence: [ChiefOfStaffEvidence]
 
+    /// Sparse pre-correction records from the same authorized snapshot, never persisted by this client.
+    public let correctionReplay: ChiefOfStaffAppliedOntology?
+    public let correctionReplayFields: ChiefOfStaffPreservedFields
+
+    public func applyingCorrections(_ corrections: [ChiefOfStaffCorrection]) -> ChiefOfStaffAppliedOntology {
+        var rawTopics = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func evidenceKey(_ item: ChiefOfStaffEvidence) -> String { "\(item.topicId)::\(item.sourceType)::\(item.recordId)" }
+        var rawEvidence = Dictionary(evidence.map { (evidenceKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        for topic in correctionReplay?.topics ?? [] { rawTopics[topic.id] = topic }
+        for item in correctionReplay?.evidence ?? [] { rawEvidence[evidenceKey(item)] = item }
+        return ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: Array(rawTopics.values),
+            discoveredEvidence: Array(rawEvidence.values), corrections: corrections)
+    }
+
     public static func parse(_ doc: [String: Any], expected: ExpectedWorkspaceContext? = nil) throws -> ChiefOfStaffOntology {
         guard doc["schema"] as? String == ChiefOfStaffContract.schemaOntology,
               flexibleInt(doc["schema_version"]) == 1
@@ -989,6 +1003,48 @@ public struct ChiefOfStaffOntology: Sendable, Equatable {
             guard appNpub == expected.appNpub else { throw ChiefOfStaffError.boundaryMismatch("Ontology app mismatch.") }
         }
 
+        var replay: ChiefOfStaffAppliedOntology?
+        var replayFields = ChiefOfStaffPreservedFields.none
+        if let value = doc["correction_replay"] {
+            guard let seed = value as? [String: Any], let number = seed["schema_version"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite,
+                  number.doubleValue.rounded() == number.doubleValue,
+                  number.doubleValue >= Double(Int.min), number.doubleValue < Double(Int.max) else {
+                throw ChiefOfStaffError.invalid("Invalid ontology correction replay seed.")
+            }
+            replayFields = ChiefOfStaffPreservedFields(object: seed)
+            let version = number.intValue
+            if version == 1 {
+                guard seed["topics"] is [[String: Any]], seed["evidence"] is [[String: Any]] else {
+                    throw ChiefOfStaffError.invalid("Invalid ontology correction replay records.")
+                }
+                for field in ["workspace_id", "workspace_owner_npub", "app_npub", "cohort_id", "agent_npub", "assignment_epoch"] {
+                    if let value = seed[field], String(describing: value) != String(describing: doc[field] ?? "") {
+                        throw ChiefOfStaffError.boundaryMismatch("Correction replay namespace mismatch.")
+                    }
+                }
+                var seedDoc = doc
+                seedDoc.removeValue(forKey: "correction_replay")
+                seedDoc["topics"] = seed["topics"]
+                seedDoc["evidence"] = seed["evidence"]
+                let parsed = try Self.parse(seedDoc, expected: expected)
+                let topicIds = Set(parsed.topics.map(\.id))
+                let allIds = topicIds.union(topics.map(\.id))
+                func evidenceKey(_ item: ChiefOfStaffEvidence) -> String { "\(item.topicId)::\(item.sourceType)::\(item.recordId)" }
+                let evidenceKeys = Set(parsed.evidence.map(evidenceKey))
+                var combined = Dictionary(evidence.map { (evidenceKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+                for item in parsed.evidence { combined[evidenceKey(item)] = item }
+                guard topicIds.count == parsed.topics.count,
+                      Set(parsed.evidence.map(\.id)).count == parsed.evidence.count,
+                      evidenceKeys.count == parsed.evidence.count,
+                      Set(combined.values.map(\.id)).count == combined.count,
+                      parsed.evidence.allSatisfy({ allIds.contains($0.topicId) }) else {
+                    throw ChiefOfStaffError.invalid("Duplicate or dangling correction replay records.")
+                }
+                replay = ChiefOfStaffAppliedOntology(topics: parsed.topics, evidence: parsed.evidence)
+            }
+        }
+
         return ChiefOfStaffOntology(
             workspaceId: workspaceId,
             workspaceOwnerNpub: ownerNpub,
@@ -1001,7 +1057,9 @@ public struct ChiefOfStaffOntology: Sendable, Equatable {
             generatedAt: generatedAt,
             coverage: ChiefOfStaffCoverage.parse(rawCoverage),
             topics: topics,
-            evidence: evidence
+            evidence: evidence,
+            correctionReplay: replay,
+            correctionReplayFields: replayFields
         )
     }
 }
@@ -1535,6 +1593,7 @@ public enum ChiefOfStaffOntologyLogic {
 
         var rejectedEvidence = Set<String>()
         var pinnedEvidence = Set<String>()
+        var humanKindCorrections: [(id: String, topicId: String, role: String)] = []
 
         let ordered = corrections.sorted { a, b in
             let ta = ChiefOfStaffContract.parseTimestamp(a.createdAt)?.timeIntervalSince1970 ?? 0
@@ -1587,6 +1646,7 @@ public enum ChiefOfStaffOntologyLogic {
                 var organisation = t.organisation.object
                 let normalized = kind.lowercased().replacingOccurrences(of: " ", with: "_")
                 organisation["role"] = normalized == "goal" ? "lasting_aim" : (ChiefOfStaffTopic.organisationRoles.contains(normalized) ? normalized : "review")
+                humanKindCorrections.append((c.id, tid, organisation["role"] as? String ?? "review"))
                 var classification = t.classification
                 classification["authority"] = "human_confirmed"
                 classification["rationale"] = "Durable set_kind correction \(c.id)"
@@ -1694,7 +1754,18 @@ public enum ChiefOfStaffOntologyLogic {
             }
         }
 
-        let sortedTopics = topicMap.values.sorted { a, b in
+        // Only project pruned organisation; discovered input and durable corrections remain
+        // untouched so a later pin can restore the original proposal on replay.
+        let humanKinds = Set(topicMap.values.compactMap { topic -> String? in
+            guard let correctionId = topic.classification["correction_id"] as? String,
+                  humanKindCorrections.contains(where: { $0.id == correctionId && resolveId($0.topicId) == topic.id && $0.role == topic.role }),
+                  topic.classificationAuthority == "human_confirmed" else { return nil }
+            return topic.id
+        })
+        let projectedTopics = pruneUnsupportedOrganisation(
+            topics: Array(topicMap.values), evidence: Array(deduped.values), humanKindTopics: humanKinds
+        )
+        let sortedTopics = projectedTopics.sorted { a, b in
             if a.archived != b.archived { return !a.archived }
             let cmp = a.name.localizedCaseInsensitiveCompare(b.name)
             if cmp != .orderedSame { return cmp == .orderedAscending }

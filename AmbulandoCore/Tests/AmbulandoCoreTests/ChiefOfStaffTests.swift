@@ -1065,13 +1065,13 @@ extension ChiefOfStaffTests {
         let topics = [organised("product", "product"), organised("canvas", "capability", parent: "product"), organised("fix", "activity", parent: "canvas")]
         let applied = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: appended.corrections)
         let canvas = try #require(applied.topics.first { $0.id == "canvas" })
-        #expect(canvas.name == "Board" && canvas.role == "capability" && canvas.broaderTopicId == "product")
+        #expect(canvas.name == "Board" && canvas.role == "capability" && canvas.broaderTopicId == nil)
         #expect(canvas.organisation.object["future_field"] != nil)
         let confirmed = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: [ChiefOfStaffCorrection(kind: "set_kind", createdByNpub: ownerNpub, topicId: "canvas", topicKind: "initiative")])
         #expect(confirmed.topics.first { $0.id == "canvas" }?.classificationAuthority == "human_confirmed")
         #expect(confirmed.topics.first { $0.id == "canvas" }?.role == "initiative")
         let merged = ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: topics, discoveredEvidence: [], corrections: [ChiefOfStaffCorrection(kind: "merge_topics", createdByNpub: ownerNpub, sourceTopicId: "canvas", targetTopicId: "product")])
-        #expect(merged.topics.first { $0.id == "fix" }?.broaderTopicId == "product")
+        #expect(merged.topics.first { $0.id == "fix" }?.broaderTopicId == nil)
         #expect(merged.topics.count == 2)
     }
 }
@@ -1087,5 +1087,148 @@ extension ChiefOfStaffTests {
         #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, role: "activity", platform: "iPhone").isEmpty)
         #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, role: "review").map(\.id) == ["a-unknown"])
         #expect(ChiefOfStaffOntologyLogic.filterTopics(topics, recentFirst: true).map(\.id) == ["y-known", "z-known", "a-unknown"])
+    }
+}
+
+
+extension ChiefOfStaffTests {
+    @Test func rejectedOrganisationSupportIsProjectedAndPinRestoresRawProposal() throws {
+        let refA: [String: Any] = ["source_type": "message", "record_id": wsId]
+        let refB: [String: Any] = ["source_type": "task", "record_id": wsId]
+        func provenance(_ refs: [[String: Any]]) -> [String: Any] {
+            ["authority": "agent_proposed", "source_refs": refs, "rationale": "Fixture", "future": ["keep": true]]
+        }
+        let a = ChiefOfStaffEvidence(id: "a", topicId: "child", sourceType: "message", recordId: wsId)
+        let b = ChiefOfStaffEvidence(id: "b", topicId: "child", sourceType: "task", recordId: wsId)
+        let proposal: [String: Any] = ["role": "capability", "organisation_rules_version": 3, "purpose": "Purpose", "outcome": "Outcome", "boundaries": "Boundary",
+            "classification": provenance([refA]), "broader_topic_id": "parent", "broader_provenance": provenance([refA]),
+            "relationships": [["type": "contributes_to", "target_topic_id": "aim"].merging(provenance([refA])) { _, v in v }],
+            "facets": ["platforms": ["Mac"], "lifecycle": "active", "priority": "high", "future_facet": "keep"],
+            "facet_provenance": ["platforms": provenance([refA]), "lifecycle": provenance([refA]), "priority": provenance([refA]), "future": ["keep": true]],
+            "meaningful_activity_at": nowIso, "meaningful_event": provenance([refA]).merging(["at": nowIso, "type": "change"]) { _, v in v },
+            "future_field": ["keep": true]]
+        let child = organised("child").withOrganisation(proposal)
+        let topics = [child, organised("parent", "product"), organised("aim", "lasting_aim")]
+        let reject = ChiefOfStaffCorrection(id: "reject", kind: "reject_evidence", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T01:00:00Z", topicId: "child", sourceType: "message", recordId: wsId)
+        func replay(_ corrections: [ChiefOfStaffCorrection], topic: ChiefOfStaffTopic = child) throws -> ChiefOfStaffTopic {
+            try #require(ChiefOfStaffOntologyLogic.applyCorrections(discoveredTopics: [topic] + Array(topics.dropFirst()),
+                discoveredEvidence: [a, b], corrections: corrections).topics.first { $0.id == "child" })
+        }
+        let rejected = try replay([reject])
+        #expect(rejected.role == "review" && rejected.broaderTopicId == nil && rejected.relationships.isEmpty)
+        #expect(rejected.platforms.isEmpty && rejected.lifecycle == "unknown" && rejected.priority == "unknown")
+        #expect(rejected.meaningfulActivityAt == nil)
+        #expect(rejected.organisation.object["purpose"] as? String == "")
+        #expect(rejected.organisation.object["outcome"] as? String == "")
+        #expect(rejected.organisation.object["boundaries"] as? String == "")
+        #expect((rejected.organisation.object["future_field"] as? [String: Bool])?["keep"] == true)
+        #expect((rejected.organisation.object["facets"] as? [String: Any])?["future_facet"] as? String == "keep")
+        #expect(child.role == "capability" && child.broaderTopicId == "parent")
+        #expect(reject.toJSONObject()["kind"] as? String == "reject_evidence")
+
+        var multiSource = proposal
+        multiSource["classification"] = provenance([refA, refB])
+        #expect(try replay([reject], topic: child.withOrganisation(multiSource)).role == "review")
+        let future = child.withOrganisation(["role": "future_role", "organisation_rules_version": 99,
+            "classification": ["authority": "future", "source_refs": [refA]], "future": ["keep": true]])
+        #expect(try replay([reject], topic: future).organisation == future.organisation)
+
+        var independent = proposal
+        independent["classification"] = provenance([refB])
+        independent["broader_provenance"] = provenance([refB])
+        independent["relationships"] = [["type": "related", "target_topic_id": "parent"].merging(provenance([refB])) { _, v in v },
+            ["type": "contributes_to", "target_topic_id": "aim"].merging(provenance([refA])) { _, v in v }, ["type": "future", "payload": "keep"]]
+        independent["facet_provenance"] = ["platforms": provenance([refB]), "lifecycle": provenance([refA]), "priority": provenance([refB])]
+        let retained = try replay([reject], topic: child.withOrganisation(independent))
+        #expect(retained.role == "capability" && retained.broaderTopicId == "parent")
+        #expect(retained.relationships.count == 2 && retained.platforms == ["Mac"] && retained.priority == "high")
+        #expect(retained.lifecycle == "unknown" && retained.meaningfulActivityAt == nil)
+
+        // Losing role support must not erase organisation supported by another source.
+        independent["classification"] = provenance([refA])
+        let reviewWithSupport = try replay([reject], topic: child.withOrganisation(independent))
+        #expect(reviewWithSupport.role == "review" && reviewWithSupport.broaderTopicId == "parent")
+        #expect(reviewWithSupport.relationships.count == 2 && reviewWithSupport.platforms == ["Mac"])
+        #expect(reviewWithSupport.priority == "high" && reviewWithSupport.lifecycle == "unknown")
+        #expect(reviewWithSupport.organisation.object["organisation_rules_version"] == nil)
+
+        let pin = ChiefOfStaffCorrection(id: "pin", kind: "pin_evidence", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T02:00:00Z", topicId: "child", sourceType: "message", recordId: wsId)
+        #expect(try replay([reject, pin]).organisation == child.organisation)
+        let human = ChiefOfStaffCorrection(id: "human", kind: "set_kind", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T03:00:00Z", topicId: "child", topicKind: "initiative")
+        let confirmed = try replay([reject, human])
+        #expect(confirmed.role == "initiative" && confirmed.classificationAuthority == "human_confirmed")
+        #expect((confirmed.classification["source_refs"] as? [Any])?.isEmpty == true)
+        #expect(confirmed.broaderTopicId == nil && confirmed.relationships.isEmpty && confirmed.platforms.isEmpty)
+        var spoofed = proposal
+        spoofed["classification"] = provenance([refA]).merging(["authority": "human_confirmed", "correction_id": "human"]) { _, v in v }
+        #expect(try replay([reject], topic: child.withOrganisation(spoofed)).role == "review")
+        let unproven = try replay([], topic: child.withOrganisation(spoofed))
+        #expect(unproven.role == "capability" && unproven.classificationAuthority == "agent_proposed")
+        #expect(unproven.classification["correction_id"] == nil)
+        let wrongTopicHuman = ChiefOfStaffCorrection(id: "human", kind: "set_kind", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T03:00:00Z", topicId: "parent", topicKind: "capability")
+        #expect(try replay([reject, wrongTopicHuman], topic: child.withOrganisation(spoofed)).role == "review")
+        let restoredHuman = try replay([reject, pin, human])
+        #expect(restoredHuman.role == "initiative" && restoredHuman.broaderTopicId == "parent")
+        #expect(restoredHuman.classificationAuthority == "human_confirmed" && restoredHuman.platforms == ["Mac"])
+    }
+}
+
+
+extension ChiefOfStaffTests {
+    @Test func sparseCorrectionReplayRestoresAfterPublishedSnapshotAndRejectsBadSeeds() throws {
+        let reference: [String: Any] = ["source_type": "message", "record_id": wsId]
+        let raw: [String: Any] = ["id": "child", "name": "Child", "kind": "feature", "aliases": [],
+            "role": "capability", "organisation_rules_version": 3, "future": ["keep": true],
+            "classification": ["authority": "agent_proposed", "source_refs": [reference]]]
+        let visible: [String: Any] = ["id": "child", "name": "Child", "kind": "feature", "aliases": [], "role": "review"]
+        let unrelated: [String: Any] = ["id": "unrelated", "name": "Unrelated", "kind": "legacy", "aliases": []]
+        let evidence: [String: Any] = ["id": "raw-e", "topic_id": "child", "source_type": "message", "record_id": wsId,
+            "status": "active", "explanation": "Evidence"]
+        var doc: [String: Any] = ["schema": ChiefOfStaffContract.schemaOntology, "schema_version": 1,
+            "workspace_id": wsId, "workspace_owner_npub": ownerNpub, "app_npub": appNpub, "agent_npub": agentNpub,
+            "cohort_id": "fixture", "snapshot_revision": 1, "assignment_revision_seen": 1, "generated_at": nowIso,
+            "topics": [visible, unrelated], "evidence": [], "coverage": [:],
+            "correction_replay": ["schema_version": 1, "topics": [raw], "evidence": [evidence], "future": true]]
+        let reject = ChiefOfStaffCorrection(id: "reject", kind: "reject_evidence", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T01:00:00Z", topicId: "child", sourceType: "message", recordId: wsId)
+        let pin = ChiefOfStaffCorrection(id: "pin", kind: "pin_evidence", createdByNpub: ownerNpub,
+            createdAt: "2026-11-28T02:00:00Z", topicId: "child", sourceType: "message", recordId: wsId)
+        let parsed = try ChiefOfStaffOntology.parse(doc)
+        #expect(parsed.topics.first?.role == "review" && parsed.evidence.isEmpty)
+        let rejected = parsed.applyingCorrections([reject])
+        #expect(rejected.topics.first { $0.id == "child" }?.role == "review" && rejected.evidence.isEmpty)
+        let restored = parsed.applyingCorrections([reject, pin])
+        #expect(restored.topics.count == 2 && restored.evidence.count == 1 && restored.evidence.first?.pinned == true)
+        #expect(restored.topics.first { $0.id == "child" }?.role == "capability")
+        #expect((restored.topics.first { $0.id == "child" }?.organisation.object["future"] as? [String: Bool])?["keep"] == true)
+        doc["correction_replay"] = ["schema_version": 1, "topics": [raw, raw], "evidence": []]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": 1, "topics": [raw], "evidence": [evidence, evidence]]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["evidence"] = [evidence.merging(["topic_id": "unrelated"]) { _, v in v }]
+        doc["correction_replay"] = ["schema_version": 1, "topics": [raw], "evidence": [evidence]]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["evidence"] = [] as [Any]
+        doc["correction_replay"] = ["schema_version": 1, "topics": [], "evidence": [evidence.merging(["topic_id": "missing"]) { _, v in v }]]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": 1, "workspace_id": "other", "topics": [], "evidence": []]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": 1, "topics": "malformed", "evidence": []]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = NSNull()
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": 1.5, "topics": [], "evidence": []]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": true, "topics": [], "evidence": []]
+        #expect(throws: ChiefOfStaffError.self) { try ChiefOfStaffOntology.parse(doc) }
+        doc["correction_replay"] = ["schema_version": 99, "future": true]
+        #expect(try ChiefOfStaffOntology.parse(doc).correctionReplayFields.object["future"] as? Bool == true)
+        #expect(try ChiefOfStaffOntology.parse(doc).correctionReplay == nil)
+        doc.removeValue(forKey: "correction_replay")
+        #expect(try ChiefOfStaffOntology.parse(doc).applyingCorrections([pin]).evidence.isEmpty)
     }
 }

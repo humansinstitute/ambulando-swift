@@ -213,11 +213,7 @@ final class ChiefOfStaffModel {
             case .pendingSetup(let epoch):
                 cohortState = .pendingSetup(assignmentEpoch: epoch)
             case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _):
-                let applied = ChiefOfStaffOntologyLogic.applyCorrections(
-                    discoveredTopics: ontology.topics,
-                    discoveredEvidence: ontology.evidence,
-                    corrections: corrections.corrections
-                )
+                let applied = ontology.applyingCorrections(corrections.corrections)
                 cohortState = .ready(ReadyCohort(
                     channelId: channel.id,
                     assignmentEpoch: epoch,
@@ -307,11 +303,7 @@ final class ChiefOfStaffModel {
             )
             guard isCurrent(boundary) else { clearDerivedState(); return false }
             if case .ready(let existing) = cohortState {
-                let applied = ChiefOfStaffOntologyLogic.applyCorrections(
-                    discoveredTopics: existing.ontology.topics,
-                    discoveredEvidence: existing.ontology.evidence,
-                    corrections: updated.corrections
-                )
+                let applied = existing.ontology.applyingCorrections(updated.corrections)
                 cohortState = .ready(ReadyCohort(
                     channelId: existing.channelId,
                     assignmentEpoch: existing.assignmentEpoch,

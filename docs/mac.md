@@ -16,12 +16,14 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (156) |
+| Version | 0.1.0 (157) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run. |
 | Sandbox | App Sandbox, outgoing network, user-selected files (read/write); hardened runtime |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated) |
 | Keychain | Login keychain, services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1` |
+
+Source build 157 removes unsupported inferred topic organisation after evidence corrections, while preserving explicit human classification and restoring raw proposals when evidence is pinned again. It reads the engine’s sparse correction replay seed when available; older snapshots without that seed need an engine refresh/history recovery to restore already omitted proposals. This is source delivery; authenticated MacBook acceptance and iPhone validation remain separate.
 
 Source build 156 adds the approved [topic organisation](chief-of-staff.md#approved-organisation-rules-mac-source-build-156): expandable homes, folded activities, separate lasting aims/review, contextual search, independent filters, evidence provenance and meaningful activity dates. Correction saves preserve future fields and unknown values. Installation, authenticated MacBook acceptance and iPhone validation remain separate.
 

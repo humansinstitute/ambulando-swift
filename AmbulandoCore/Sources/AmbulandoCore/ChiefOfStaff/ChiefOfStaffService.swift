@@ -27,11 +27,7 @@ public enum CohortLoadResult: Sendable, Equatable {
 
     public var applied: ChiefOfStaffAppliedOntology? {
         guard case .ready(_, _, _, _, let ontology, _, let corrections, _, _) = self else { return nil }
-        return ChiefOfStaffOntologyLogic.applyCorrections(
-            discoveredTopics: ontology.topics,
-            discoveredEvidence: ontology.evidence,
-            corrections: corrections.corrections
-        )
+        return ontology.applyingCorrections(corrections.corrections)
     }
 }
 

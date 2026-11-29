@@ -67,3 +67,14 @@ shared tree's real rendering and expand/collapse/search/aim/review controls usin
 synthetic local records. Shared iPhone sources are updated; iPhone full-app/device
 acceptance is a separate parity check. Mac source/build evidence does not establish
 an installed MacBook update or a live rebuilt ontology/schedule.
+
+
+## Evidence correction projection (Mac source build 157)
+
+After replaying durable corrections, the client removes organisation assertions whose required source references no longer exist in that topic’s retained evidence. A versioned inferred role becomes Review and its inferred purpose/outcome/boundaries are cleared. Homes, relationships, facets and meaningful events are checked independently, so another surviving source can still support them. Record identities and the original snapshot remain unchanged.
+
+Human-confirmed role authority requires an actual replayed `set_kind` correction matching its correction ID, resolved topic and resulting role. Snapshot authority labels alone do not establish that authority. Such a correction supports the role even without model references; rejected inherited references are removed. Unknown correction kinds and additive fields retain their existing preservation behavior. No new correction type is introduced.
+
+The additive `correction_replay` object has `schema_version: 1`, `topics` and `evidence` arrays containing sparse pre-correction records. Readers overlay raw topics by topic ID and raw evidence by topic/source-type/record identity, then replay the actual corrections. The seed is part of the same authorized ontology File and does not grant source access. Malformed version-1 seeds, duplicate or dangling records, conflicting evidence IDs and explicit namespace mismatches are rejected. Unknown seed versions use the existing visible-record fallback. The client never writes a reduced ontology or replay seed back to storage.
+
+Pinning can restore a rejected proposal across refreshes when the engine supplies its raw seed. Older snapshots that have already omitted that evidence need engine refresh/history recovery; the client cannot reconstruct absent records. Engine publication, authenticated MacBook acceptance, full build157 app validation and iPhone/device parity remain separate from focused shared-core validation.
