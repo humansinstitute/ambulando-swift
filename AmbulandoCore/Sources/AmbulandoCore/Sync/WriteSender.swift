@@ -34,12 +34,16 @@ public struct WriteSender: Sendable {
     /// source document puts the new page's id into its link. Throwing keeps the write queued, and the retry finds the
     /// already created page, so a source that could not be updated yet never loses the link or creates a second page.
     public let afterWikiCreate: (@Sendable (ConnectionRecord, WriteItem, DocRecord) async throws -> Void)?
+    /// Which families of which workspaces are written through App Data instead of the typed routes.
+    public let appData: AppDataCapabilities
 
     public init(store: LocalStore, engine: SyncEngine, identity: IdentityService, transport: HTTPTransport, staging: URL,
                 transfers: BackgroundTransfers? = nil, afterNotificationWrite: (@Sendable (ConnectionRecord, String) async -> Void)? = nil,
-                afterWikiCreate: (@Sendable (ConnectionRecord, WriteItem, DocRecord) async throws -> Void)? = nil) {
+                afterWikiCreate: (@Sendable (ConnectionRecord, WriteItem, DocRecord) async throws -> Void)? = nil,
+                appData: AppDataCapabilities = .shared) {
         self.store = store; self.engine = engine; self.identity = identity; self.transport = transport; self.staging = staging
         self.transfers = transfers; self.afterNotificationWrite = afterNotificationWrite; self.afterWikiCreate = afterWikiCreate
+        self.appData = appData
     }
 
     public static func key(_ connection: ConnectionRecord) -> String { "writes:\(connection.id)" }
@@ -67,7 +71,7 @@ public struct WriteSender: Sendable {
     func drain(_ connection: ConnectionRecord) async throws {
         guard case .unlocked(let npub) = await identity.state, npub == connection.signerNpub else { return }
         let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
-        let api = TowerAPI(client: client, transfers: transfers)
+        let api = TowerAPI(client: client, transfers: transfers, appData: appData)
         var blocked = Set<String>()
         var nextRetry: Int?
         for item in try await store.reader.writes(connectionId: connection.id, signerNpub: npub) {
@@ -334,6 +338,9 @@ public struct WriteSender: Sendable {
         case .viewMark:
             let resources = (p["resources"] as? [[String: Any]]) ?? []
             guard !resources.isEmpty else { return .done(WriteAcknowledgement()) }
+            let viewAccess = await api.appDataAccess(.resourceViewState, workspaceId: w, appNpub: app)
+            if viewAccess.route == .suspended { return Self.suspended("Read positions") }
+            if viewAccess.route == .generic, let generic = viewAccess.client { return try await markViewedGeneric(item, client: generic) }
             let r: (status: Int, body: Data)
             if resources.count == 1, let type = resources[0]["resource_type"] as? String, let id = resources[0]["resource_id"] as? String,
                let version = resources[0]["viewed_activity_version"] as? Int {
@@ -355,9 +362,15 @@ public struct WriteSender: Sendable {
             return Self.classify(status: r.status, body: r.body, attempts: item.attempts + 1, what: "mark this read")
 
         case .pinSet:
+            let access = await api.appDataAccess(.personalPin, workspaceId: w, appNpub: app)
+            if access.route == .suspended { return Self.suspended("Pins") }
+            if access.route == .generic, let generic = access.client { return try await setPinGeneric(item, client: generic) }
             return try await setPin(item, api: api, send: send)
 
         case .pinMove:
+            let access = await api.appDataAccess(.personalPin, workspaceId: w, appNpub: app)
+            if access.route == .suspended { return Self.suspended("Pins") }
+            if access.route == .generic, let generic = access.client { return try await movePinGeneric(item, client: generic) }
             var body = item.payloadObject
             body.removeValue(forKey: "ambiguous")
             if body["before"] == nil { body["before"] = NSNull() }

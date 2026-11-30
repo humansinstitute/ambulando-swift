@@ -139,8 +139,12 @@ extension TowerAPI {
     // MARK: Inbox
 
     public func viewStates(workspaceId: String, appNpub: String) async throws -> [ViewStateRecord] {
+        let access = await appDataAccess(.resourceViewState, workspaceId: workspaceId, appNpub: appNpub)
+        if access.route == .suspended { throw Self.appDataSuspended }
         let rows = try await pages(try Self.base(workspaceId) + "/resource-view-states", appNpub: appNpub, key: "states", requireComplete: true)
-        return rows.compactMap { try? ViewStateRecord(raw: rawJSON($0)) }.filter { $0.workspaceId == workspaceId }
+        let states = rows.compactMap { try? ViewStateRecord(raw: rawJSON($0)) }.filter { $0.workspaceId == workspaceId }
+        guard access.route == .generic, let generic = access.client else { return states }
+        return Self.overlay(states, viewed: try await genericViewed(generic))
     }
 
     // MARK: Messages and reactions

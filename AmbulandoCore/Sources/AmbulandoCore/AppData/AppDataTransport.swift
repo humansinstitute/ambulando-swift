@@ -116,6 +116,57 @@ public enum AppDataTransport {
         }
     }
 
+    /// One operation of an atomic batch: 1-100 writes applied in order in one transaction under one receipt.
+    public struct BatchOp: @unchecked Sendable {
+        public let family: AppDataFamily, key: String, operation: Operation
+        public init(_ plan: AppDataPlan) { family = plan.family; key = plan.key; operation = plan.operation }
+    }
+
+    public static func batch(_ ctx: AppDataContext, mutationId id: String, ops: [BatchOp]) throws -> AppDataRequest {
+        guard isSafeToken(id) else { throw AppDataError.invalid("bad_mutation_id", "") }
+        guard (1...100).contains(ops.count), Set(ops.map { "\($0.family.table)/\($0.key)" }).count == ops.count else { throw AppDataError.invalid("bad_batch", "") }
+        let wire = try ops.map { op -> [String: Any] in
+            guard isSafeToken(op.key) else { throw AppDataError.invalid("bad_key", op.key) }
+            switch op.operation {
+            case .insert(let data): return ["table": op.family.table, "key": op.key, "kind": "insert", "expected_row_version": "0", "data": try AppDataCodec.validateRow(op.family, data)]
+            case .update(let data, let version):
+                try AppDataCodec.validateUpdate(op.family, data)
+                let v = try AppDataCodec.versionToWire(version)
+                guard v != "0" else { throw AppDataError.invalid("expected_version_required", "") }
+                return ["table": op.family.table, "key": op.key, "kind": "update", "expected_row_version": v, "data": data]
+            case .delete(let version):
+                let v = try AppDataCodec.versionToWire(version)
+                guard v != "0" else { throw AppDataError.invalid("expected_version_required", "") }
+                return ["table": op.family.table, "key": op.key, "kind": "delete", "expected_row_version": v]
+            }
+        }
+        return AppDataRequest(method: "POST", path: "\(ctx.base)/batch", body: try encode(["client_mutation_id": id, "ops": wire]))
+    }
+
+    public enum BatchResult: Sendable, Equatable {
+        /// One entry per op; nil when read authority was lost since a replay.
+        case committed(replayed: Bool, rows: [AppDataRow?])
+        case conflict(failedIndex: Int, currentRowVersion: String, current: AppDataRow?)
+        case failed(status: Int, code: String?, retryable: Bool)
+    }
+
+    public static func parseBatch(status: Int, body: Data) throws -> BatchResult {
+        let object = json(body)
+        if status == 409, object?["conflict"] as? Bool == true, let index = object?["failed_index"] as? Int {
+            let family = (object?["table"] as? String).flatMap(AppDataFamily.forTable)
+            let current = try family.flatMap { f in try (object?["row"] as? [String: Any]).map { try row(f, $0) } }
+            return .conflict(failedIndex: index, currentRowVersion: try AppDataCodec.versionToWire(object?["row_version"] as Any), current: current)
+        }
+        if status == 200, object?["status"] as? String == "committed", let results = object?["results"] as? [[String: Any]] {
+            let rows = try results.map { r -> AppDataRow? in
+                guard r["unavailable"] as? Bool != true, let raw = r["row"] as? [String: Any], let f = (r["table"] as? String).flatMap(AppDataFamily.forTable) else { return nil }
+                return try row(f, raw)
+            }
+            return .committed(replayed: object?["replayed"] as? Bool ?? false, rows: rows)
+        }
+        return .failed(status: status, code: code(body), retryable: [408, 429, 502, 503, 504].contains(status))
+    }
+
     public struct Filter: @unchecked Sendable {
         public enum Op: String, Sendable { case eq, neq, isNull = "is_null", `in`, lt, lte, gt, gte, prefix }
         public let column: String, op: Op, value: Any

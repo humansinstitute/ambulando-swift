@@ -1,0 +1,139 @@
+import Foundation
+
+/// What one planned write came to.
+public enum AppDataWriteOutcome: Sendable, Equatable {
+    /// `row` is nil when the receipt replayed but the row is no longer readable by this actor.
+    case committed(row: AppDataRow?, replayed: Bool)
+    /// CAS failed. `current` is the visible row (nil when absent or unreadable); nothing was written.
+    case conflict(currentRowVersion: String, current: AppDataRow?)
+    /// A unique constraint refused the insert (another row already owns this natural key).
+    case constraintViolation
+    case failed(status: Int, code: String?, retryable: Bool)
+}
+
+/// What a recovery pass (`sync`) produced. `snapshot == true` means the rows are the complete set and replace the cache.
+public struct AppDataSyncResult: Sendable, Equatable {
+    public var upserts: [AppDataRow] = []
+    public var deletes: [AppDataRow] = []
+    public var cursor: String
+    public var snapshot: Bool
+    public var unknownTables: [String] = []
+}
+
+/// Signed App Data v5 client for one workspace and one Tower connection. It owns request execution and paging; the caller owns
+/// persistence of cursors and caches (always inside the same full boundary as the connection).
+public struct AppDataClient: Sendable {
+    public static let maxPages = 500
+    public let client: TowerClient
+    public let context: AppDataContext
+
+    public init(client: TowerClient, context: AppDataContext) { self.client = client; self.context = context }
+
+    func send(_ request: AppDataRequest) async throws -> (status: Int, body: Data) {
+        try await client.exchange(method: request.method, path: request.path, appNpub: nil, jsonBody: request.body)
+    }
+
+    // MARK: Reads
+
+    public func read(_ family: AppDataFamily, key: String) async throws -> AppDataRow? {
+        let r = try await send(try AppDataTransport.read(context, family, key: key))
+        return try AppDataTransport.parseRead(family, status: r.status, body: r.body)
+    }
+
+    /// One bounded query page. Stale cursors surface as `.resetRequired`.
+    public func queryPage(_ family: AppDataFamily, where filters: [AppDataTransport.Filter] = [], after: String? = nil, limit: Int = 200) async throws -> AppDataPage {
+        let r = try await send(try AppDataTransport.query(context, family, where: filters, after: after, limit: limit))
+        return try AppDataTransport.parseQuery(family, status: r.status, body: r.body)
+    }
+
+    /// Every visible row of a family through keyset pages. Nothing is trimmed: a runaway list throws instead of truncating.
+    /// A cursor invalidated mid-read (manifest or epoch moved) restarts the read once from the beginning.
+    public func readAll(_ family: AppDataFamily, where filters: [AppDataTransport.Filter] = []) async throws -> (upserts: [AppDataRow], deletes: [AppDataRow]) {
+        for attempt in 0..<2 {
+            var upserts: [String: AppDataRow] = [:], deletes: [String: AppDataRow] = [:]
+            var after: String?, seen = Set<String>(), pages = 0
+            do {
+                repeat {
+                    pages += 1
+                    guard pages <= Self.maxPages else { throw TowerError.listLimitReached(family.table) }
+                    let page = try await queryPage(family, where: filters, after: after)
+                    for row in page.upserts { upserts[Self.identity(row)] = row; deletes[Self.identity(row)] = nil }
+                    for row in page.deletes { deletes[Self.identity(row)] = row; upserts[Self.identity(row)] = nil }
+                    after = page.hasMore ? page.after : nil
+                    if let after { guard seen.insert(after).inserted else { throw AppDataError.malformed("query cursor repeated") } }
+                } while after != nil
+                return (Array(upserts.values), Array(deletes.values))
+            } catch AppDataError.resetRequired where attempt == 0 { continue }
+        }
+        throw AppDataError.resetRequired("query restarted twice")
+    }
+
+    /// Rows are addressed by owner and id; an id alone is never an identity on an actor-keyed table.
+    public static func identity(_ row: AppDataRow) -> String { "\(row.owner ?? "")/\(row.id)" }
+
+    // MARK: Recovery
+
+    /// Snapshot, then delta, until the server reports no more. With no cursor a bounded snapshot starts: the complete row set
+    /// arrives only when its last page has, so a half-read snapshot never replaces a cache. `snapshot_limit` (413) and
+    /// `snapshot_quota` (429) are thrown, never worked around by trimming; callers fall back to `readAll`.
+    public func sync(cursor: String?) async throws -> AppDataSyncResult {
+        var upserts: [String: AppDataRow] = [:], deletes: [String: AppDataRow] = [:]
+        var unknown = Set<String>(), current = cursor, wasSnapshot = cursor == nil, seen = Set<String>(), pages = 0
+        while true {
+            pages += 1
+            guard pages <= Self.maxPages else { throw TowerError.listLimitReached("app data sync") }
+            let r = try await send(try AppDataTransport.sync(context, cursor: current))
+            switch try AppDataTransport.parseSync(status: r.status, body: r.body) {
+            case .reset(let access): throw AppDataError.resetRequired("access_changed \(access ?? "")")
+            case .page(let page):
+                if pages == 1 { wasSnapshot = page.phase == "snapshot" }
+                for row in page.upserts { upserts[Self.identity(row)] = row; deletes[Self.identity(row)] = nil }
+                for row in page.deletes { deletes[Self.identity(row)] = row; upserts[Self.identity(row)] = nil }
+                unknown.formUnion(page.unknownTables)
+                guard let next = page.cursor else { throw AppDataError.malformed("sync cursor") }
+                if !page.hasMore {
+                    return AppDataSyncResult(upserts: Array(upserts.values), deletes: Array(deletes.values), cursor: next, snapshot: wasSnapshot, unknownTables: unknown.sorted())
+                }
+                guard seen.insert(next).inserted else { throw AppDataError.malformed("sync cursor repeated") }
+                current = next
+            }
+        }
+    }
+
+    // MARK: Writes
+
+    /// Sends one planned write. Idempotent by client mutation id: resending the same plan after an ambiguous failure replays its
+    /// receipt instead of applying twice, and a reused id with a different body is a hard 409 (`mutation_id_reused`).
+    public func write(_ plan: AppDataPlan) async throws -> AppDataWriteOutcome {
+        let request = try AppDataTransport.mutation(context, family: plan.family, key: plan.key, mutationId: plan.mutationId, plan.operation)
+        let r = try await send(request)
+        switch try AppDataTransport.parseMutation(plan.family, status: r.status, body: r.body) {
+        case .committed(_, let replayed, let row): return .committed(row: row, replayed: replayed)
+        case .conflict(let version, let current): return .conflict(currentRowVersion: version, current: current)
+        case .constraintViolation: return .constraintViolation
+        case .failed(let status, let code, let retryable): return .failed(status: status, code: code, retryable: retryable)
+        }
+    }
+
+    /// An atomic multi-row write: every operation commits under one receipt, or none does (CAS conflict names the failing index).
+    public func batch(mutationId: String, _ plans: [AppDataPlan]) async throws -> AppDataTransport.BatchResult {
+        let request = try AppDataTransport.batch(context, mutationId: mutationId, ops: plans.map(AppDataTransport.BatchOp.init))
+        let r = try await send(request)
+        return try AppDataTransport.parseBatch(status: r.status, body: r.body)
+    }
+
+    // MARK: Capability probe
+
+    public enum Probe: Sendable, Equatable { case available, absent, unknown }
+
+    /// A one-row read of the family's table. 200 proves registration, an approved manifest and the table; the neutral 404 means the
+    /// workspace does not serve it generically. Anything else (auth, 5xx, transport) proves nothing either way.
+    public func probe(_ family: AppDataFamily) async -> Probe {
+        guard let request = try? AppDataTransport.query(context, family, limit: 1), let r = try? await send(request) else { return .unknown }
+        switch r.status {
+        case 200: return (try? AppDataTransport.parseQuery(family, status: 200, body: r.body)) == nil ? .unknown : .available
+        case 404: return .absent
+        default: return .unknown
+        }
+    }
+}

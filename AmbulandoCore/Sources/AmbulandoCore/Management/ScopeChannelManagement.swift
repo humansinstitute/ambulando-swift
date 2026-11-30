@@ -16,9 +16,10 @@ public struct ScopeChannelManager: Sendable {
     let store: LocalStore
     let identity: IdentityService
     let transport: HTTPTransport
+    let appData: AppDataCapabilities
 
-    public init(store: LocalStore, identity: IdentityService, transport: HTTPTransport) {
-        self.store = store; self.identity = identity; self.transport = transport
+    public init(store: LocalStore, identity: IdentityService, transport: HTTPTransport, appData: AppDataCapabilities = .shared) {
+        self.store = store; self.identity = identity; self.transport = transport; self.appData = appData
     }
 
     private func client(_ connection: ConnectionRecord) throws -> TowerClient {
@@ -226,6 +227,12 @@ public struct ScopeChannelManager: Sendable {
     /// may lag another device); if another session saved in between, Tower answers `scope_order_conflict`, the newer
     /// order is stored and the user is asked to make the move again. Nothing is replayed over the other edit.
     public func saveScopeOrder(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeIds: [String]) async throws {
+        let access = await TowerAPI(client: try client(connection), appData: appData).appDataAccess(.scopeOrder, workspaceId: workspace.id, appNpub: workspace.appNpub)
+        switch access.route {
+        case .generic: return try await saveScopeOrderGeneric(access.client!, workspace, scopeIds: scopeIds)
+        case .suspended: throw ManagementError.unexpected("Your scope order is unavailable in this workspace right now. Nothing was changed.")
+        case .typed: break
+        }
         let path = try base(workspace) + "/me/scope-order"
         let current = try await send(connection, workspace, method: "GET", path: path, operation: .scopeOrder)
         let version = (current["scope_order"] as? [String: Any]).flatMap { flexibleInt($0["row_version"]) } ?? 0
@@ -239,6 +246,33 @@ public struct ScopeChannelManager: Sendable {
             if let fresh = try? await send(connection, workspace, method: "GET", path: path, operation: .scopeOrder) { try? await storeScopeOrder(fresh, workspace) }
             throw ManagementError.conflict(message)
         }
+    }
+
+    /// App Data save: read the actor's row for its id and version, then one CAS write. A conflict stores the newer order and asks
+    /// the user to move again; nothing is replayed over another session's edit.
+    private func saveScopeOrderGeneric(_ c: AppDataClient, _ workspace: WorkspaceRecord, scopeIds: [String]) async throws {
+        let ids = scopeIds.filter { UUID(uuidString: $0) != nil }.map { $0.lowercased() }
+        func store(_ row: AppDataRow?) async throws {
+            let saved = ((row?.typedObject?["scope_ids"] as? [String]) ?? []).filter { UUID(uuidString: $0) != nil }.map { $0.lowercased() }
+            try await self.store.writer.setState(WorkspaceSync.scopeOrderKey(workspace.id), String(decoding: try JSONEncoder().encode(saved), as: UTF8.self))
+        }
+        do {
+            let current = try await c.readAll(.scopeOrder).upserts.first
+            let existing = current.flatMap { row in Int(row.rowVersion).map { AppDataPlanner.ExistingOrder(id: row.id, rowVersion: $0) } }
+            let plan = try AppDataPlanner.scopeOrder(existing: existing, scopeIds: ids, mutationId: UUID().uuidString.lowercased())
+            switch try await c.write(plan) {
+            case .committed(let row, _): try await store(row ?? current)
+            case .conflict(_, let fresh):
+                if let fresh { try? await store(fresh) }
+                throw ManagementError.conflict("Your scope order changed in another session. Try your move again.")
+            case .constraintViolation: throw ManagementError.conflict("Your scope order changed in another session. Try your move again.")
+            case .failed(let status, let code, _):
+                throw ManagementError.classify(status: status, object: ["code": code ?? ""], operation: .scopeOrder)
+            }
+        } catch let error as ManagementError { throw error }
+        catch is CancellationError { throw CancellationError() }
+        catch let error as AppDataError { throw ManagementError.unexpected("\(error). Nothing was changed.") }
+        catch { throw ManagementError.offline(error.localizedDescription) }
     }
 
     private func storeScopeOrder(_ object: [String: Any], _ workspace: WorkspaceRecord) async throws {

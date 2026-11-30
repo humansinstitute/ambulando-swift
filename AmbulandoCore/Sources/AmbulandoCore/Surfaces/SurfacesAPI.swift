@@ -181,6 +181,12 @@ extension TowerAPI {
     /// The viewer's pins through the record-sync priority feed (`family=personal_pin`), read until `has_more` is false.
     /// The feed lists each pin's newest head once; Tower makes the family visible only to its own actor.
     public func personalPins(workspaceId: String, appNpub: String, maxPages: Int = 20) async throws -> (pins: [PinRecord], deleted: [String], ordering: Bool) {
+        let access = await appDataAccess(.personalPin, workspaceId: workspaceId, appNpub: appNpub)
+        switch access.route {
+        case .generic: return try await genericPins(access.client!)
+        case .suspended: throw Self.appDataSuspended
+        case .typed: break
+        }
         let base = try Self.base(workspaceId)
         // Capability belongs to the main sync envelope; the priority family feed does not advertise it.
         let capabilities = try object(await client.request(path: base + "/record-sync", query: [URLQueryItem(name: "protocol_version", value: "1"), URLQueryItem(name: "limit", value: "1")], appNpub: appNpub), "record sync capabilities")

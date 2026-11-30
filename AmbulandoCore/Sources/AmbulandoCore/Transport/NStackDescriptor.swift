@@ -48,7 +48,11 @@ public struct TowerAPI: Sendable {
     public let client: TowerClient
     /// Background transfers for presigned object-store URLs; nil means in-process transfers.
     public let transfers: BackgroundTransfers?
-    public init(client: TowerClient, transfers: BackgroundTransfers? = nil) { self.client = client; self.transfers = transfers }
+    /// Per-boundary generic App Data negotiation. A Tower origin that was never opted in is always typed.
+    public let appData: AppDataCapabilities
+    public init(client: TowerClient, transfers: BackgroundTransfers? = nil, appData: AppDataCapabilities = .shared) {
+        self.client = client; self.transfers = transfers; self.appData = appData
+    }
 
     static func base(_ workspaceId: String) throws -> String {
         guard UUID(uuidString: workspaceId) != nil else { throw TowerError.unsafePath }
