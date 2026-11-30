@@ -67,6 +67,7 @@ struct AppDataWorld {
                             capabilities: AppDataCapabilities(optIn: optIn, memory: memory), memory: memory)
     }
 
+    var homeBoundary: AppDataBoundary { get throws { AppDataBoundary(origin: try TowerOrigin(H.homeOrigin), signerNpub: TestKeys.npub, appNpub: TestKeys.npub, workspaceId: Fixtures.workspaceId) } }
     var winnsBoundary: AppDataBoundary { get throws { AppDataBoundary(origin: try TowerOrigin(H.winnsOrigin), signerNpub: TestKeys.npub, appNpub: TestKeys.npub, workspaceId: Fixtures.workspaceId2) } }
 
     /// The cached view state the generic write needs (scope, channel, activity version) is what the typed sync already stored.
@@ -209,7 +210,19 @@ final class AppDataCapabilityTests: XCTestCase {
         XCTAssertEqual(back.route, .generic)
     }
 
-    func testDisablingAnOriginReturnsEverythingToTypedWithoutAnyRequest() async throws {
+    func testDisablingAnOriginThatWasNeverGenericReturnsToTypedWithoutAnyRequest() async throws {
+        let w = try await AppDataWorld.make(mode: .notInstalled)
+        let api = try w.api(w.winnsConnection)
+        let first = await route(api)
+        XCTAssertEqual(first.route, .typed, "not installed and never generic: the only initial typed fallback")
+        let before = w.winns.requestCount()
+        w.capabilities.optIn.disable(try TowerOrigin(H.winnsOrigin))
+        let off = await route(api)
+        XCTAssertEqual(off.route, .typed)
+        XCTAssertEqual(w.winns.requestCount(), before)
+    }
+
+    func testOptingOutAfterGenericSuspendsAndNeverReturnsToTypedEvenAcrossARestart() async throws {
         let w = try await AppDataWorld.make()
         let api = try w.api(w.winnsConnection)
         let on = await route(api)
@@ -217,8 +230,45 @@ final class AppDataCapabilityTests: XCTestCase {
         let before = w.winns.requestCount()
         w.capabilities.optIn.disable(try TowerOrigin(H.winnsOrigin))
         let off = await route(api)
-        XCTAssertEqual(off.route, .typed)
-        XCTAssertEqual(w.winns.requestCount(), before)
+        XCTAssertEqual(off.route, .suspended, "the typed table is no longer authoritative")
+        XCTAssertEqual(w.winns.requestCount(), before, "and holding costs no request")
+        let decision = await w.capabilities.decision(.resourceViewState, boundary: try w.winnsBoundary, client: TowerClient(origin: try TowerOrigin(H.winnsOrigin), transport: w.transport, signer: w.identity))
+        XCTAssertEqual(decision.reason, "opted_out_after_generic")
+        // Restart: fresh actor and a fresh opt-in object (switch stays off), only the durable memory survives.
+        let reborn = AppDataCapabilities(optIn: AppDataOptIn(defaults: nil, arguments: []), memory: w.memory)
+        let after = await route(try w.api(w.winnsConnection, capabilities: reborn))
+        XCTAssertEqual(after.route, .suspended)
+        let others = await route(try w.api(w.winnsConnection, capabilities: reborn), Fixtures.workspaceId)
+        XCTAssertEqual(others.route, .typed, "another workspace of the same Tower that was never generic is unaffected")
+        // Opting back in restores generic, never typed.
+        reborn.optIn.enable(try TowerOrigin(H.winnsOrigin))
+        let back = await route(try w.api(w.winnsConnection, capabilities: reborn))
+        XCTAssertEqual(back.route, .generic)
+    }
+
+    func testOptingOutAfterGenericHoldsTheQueueWithNoTypedAndNoGenericWrite() async throws {
+        let w = try await AppDataWorld.make()
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let on = await route(try w.api(w.winnsConnection))
+        XCTAssertEqual(on.route, .generic)
+        w.capabilities.optIn.disable(try TowerOrigin(H.winnsOrigin))
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
+        try await w.winnsSender.drain(w.winnsConnection)
+        let held = try await w.winnsStore.reader.writeItem(id: item.id)
+        XCTAssertEqual(held?.state, .retrying)
+        XCTAssertEqual(held?.lastCode, "app_data_suspended")
+        XCTAssertEqual(w.winnsTyped.putCount, 0)
+        XCTAssertTrue(w.winnsTypedPaths().isEmpty)
+        XCTAssertEqual(w.winnsWrites(), 0)
+    }
+
+    func testHomeIsNeverAskedAndNeverGeneric() async throws {
+        let w = try await AppDataWorld.make()
+        let before = w.transport.recorded.count
+        let home = await route(try w.api(w.homeConnection), Fixtures.workspaceId)
+        XCTAssertEqual(home.route, .typed)
+        XCTAssertTrue(w.transport.recorded.dropFirst(before).isEmpty)
+        XCTAssertTrue(w.memory.generic(try w.homeBoundary).isEmpty)
     }
 
     func testCapabilityParsingReadsLimitsAndToleratesANumericManifestVersion() throws {

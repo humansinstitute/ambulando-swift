@@ -104,15 +104,21 @@ public actor AppDataCapabilities {
         self.optIn = optIn; self.memory = memory; self.freshFor = freshFor; self.retryAfterBlocked = retryAfterBlocked; self.now = now
     }
 
-    /// The route for one family. A boundary whose origin is not opted in, or a family outside the approved release, answers `.typed`
-    /// without any request.
+    /// The route for one family. A boundary that was never generic and whose origin is not opted in, or a family outside the approved
+    /// release, answers `.typed` without any request. A family that was ever generic for the boundary and is opted out answers
+    /// `.suspended` without any request.
     public func route(_ family: AppDataFamily, boundary: AppDataBoundary, client: TowerClient) async -> AppDataRoute {
         await decision(family, boundary: boundary, client: client).route
     }
 
     public func decision(_ family: AppDataFamily, boundary: AppDataBoundary, client: TowerClient) async -> AppDataDecision {
         guard AppDataRelease.families.contains(family) else { return .init(route: .typed, reason: "family_not_activated", limits: nil) }
-        guard let origin = try? TowerOrigin(boundary.origin), optIn.allows(origin), origin == client.origin else { return .init(route: .typed, reason: "not_opted_in", limits: nil) }
+        guard let origin = try? TowerOrigin(boundary.origin), optIn.allows(origin), origin == client.origin else {
+            // Authority that was ever generic never returns to typed, whatever the per-device switch says: the typed table is stale.
+            // The family is held instead (queue kept, no typed write, no v5 write) and the memory survives restarts.
+            if memory.generic(boundary).contains(family) { return .init(route: .suspended, reason: "opted_out_after_generic", limits: nil) }
+            return .init(route: .typed, reason: "not_opted_in", limits: nil)
+        }
         if let cached = entries[boundary.id]?[family], now() < cached.validUntil { return cached.decision }
         if let task = probing[boundary.id], let shared = await task.value[family] { return shared }
         let task = Task<[AppDataFamily: AppDataDecision], Never> { [self] in

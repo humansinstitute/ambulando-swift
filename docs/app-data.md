@@ -23,7 +23,9 @@ A family is generic for a boundary (Tower origin + signer + app + workspace) onl
 
 1. the Tower origin was opted in on this device (Settings → App Data (advanced) → "Use App Data on this Tower", the
    `AmbulandoAppDataOrigins` default, or the `-AmbulandoAppDataOrigin <https origin>` launch argument). A Tower that was never opted in
-   is typed with no request at all, so Home can never receive a generic call; and
+   is typed with no request at all, so Home can never receive a generic call. The switch can only *stop asking*: a family that was ever
+   generic for a boundary (durable `AppDataMemory`, survives restart) is **suspended** when the origin is opted out, never typed.
+   Its queue is retained and nothing is written to the typed or the v5 store until the origin is opted in again; and
 2. that workspace's own `GET …/capabilities` reports `contract app-data-v5`, `app_slug ambulando`, `manifest_version 1`,
    `manifest_sha256` equal to the approved release checksum, `ready: true`, and the family's table binding `active` and `verified`.
 
@@ -40,6 +42,7 @@ is no table probing.
 | manifest sha / version / app mismatch | **suspended** |
 | `ready: false`, binding missing / not active / not verified | **suspended** |
 | `not_installed` after the family was ever generic here (remembered across launches) | **suspended** |
+| origin opted out after the family was ever generic here (remembered across launches; no request is sent) | **suspended** |
 
 Suspended means: cached rows stay readable, reads fail without wiping caches, and queued writes are held (`retrying`, code
 `app_data_suspended`) and delivered once capabilities recover. A generic error is **never** answered by a typed write.
@@ -79,6 +82,8 @@ workspaces sharing a Tower, signer and app, never share a decision, key, queue o
 * Server-side typed readers (notification badges, attention) do not see generic read positions.
 * Re-creating a row whose key is tombstoned: the server's answer is not specified by the contract; the client retries and reports
   `view_state_conflict` (needs a server answer before any user-visible delete of read positions exists).
+* Opt-out after generic holds writes (suspended) rather than returning to typed; the server's legacy adapter is not relied on to make
+  that safe. Cached data stays readable. Re-enabling the origin resumes generic.
 * The origin opt-in is a per-device switch (Settings) until discovery advertises App Data for the connection.
 
 ## Live smoke procedure (candidate Winns Tower)

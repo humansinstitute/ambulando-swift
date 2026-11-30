@@ -1,3 +1,7 @@
+# App Data opt-out after generic (Mac source build 160)
+
+Turning the per-device App Data switch off for a Tower whose `resource_view_state` family was ever generic now holds that family (queue kept, no typed write, no v5 write) instead of silently sending typed writes to a stale table. The memory survives relaunch; a never-opted-in Tower such as Home still sends no v5 request and stays typed. See [App Data](docs/app-data.md). Mac source delivery is separate from MacBook installation and live acceptance.
+
 # Approved topic organisation (Mac source build 156)
 
 Expandable product/subject homes, folded small changes, separate lasting aims and review, contextual search, independent kind/platform filters and evidence-backed classification are available in the shared topic screen. Meaningful recency stays unknown until supplied by the engine. Correction saves retain unknown additive fields. See [Chief of Staff](docs/chief-of-staff.md#approved-organisation-rules-mac-source-build-156). Mac source delivery is separate from MacBook installation and live index acceptance; iPhone parity remains unvalidated.
