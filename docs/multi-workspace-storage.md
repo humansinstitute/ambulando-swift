@@ -69,3 +69,13 @@ Migration neither validates current server access nor bypasses identity lock. Ru
 must revalidate access and catch up before sending pending work. Removing access and pausing
 a workspace have different meanings: pause preserves its file; authoritative access loss
 removes inaccessible cached content through that runtime's store.
+
+## Sibling workspaces
+
+Two workspaces on one Tower, signer and application namespace that differ only by workspace ID (for
+example an original workspace and a migrated copy) get distinct boundary IDs, partitions, file-cache
+roots, draft directories, queues and event cursors. `WorkspaceSiblingIsolationTests` covers identical
+content IDs, a write queued in one workspace never being sent by the other's sender, legacy-catalog
+import for both, and removal of one workspace leaving the other intact. Disconnecting the shared
+connection still retires both, by design. Recovery lookups for removed Files match by File ID in a
+shared legacy directory; a collision can only retain, never delete, local attachments.
