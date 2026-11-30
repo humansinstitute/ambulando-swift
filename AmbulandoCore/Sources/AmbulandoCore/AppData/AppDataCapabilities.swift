@@ -88,7 +88,7 @@ public actor AppDataCapabilities {
 
     struct Entry { var route: AppDataRoute; var checkedAt: Date }
 
-    public let optIn: AppDataOptIn
+    public nonisolated let optIn: AppDataOptIn
     private let memory: AppDataMemory
     private let now: @Sendable () -> Date
     private let freshFor: TimeInterval
@@ -139,6 +139,9 @@ public actor AppDataCapabilities {
         entries[boundary.id, default: [:]][family] = Entry(route: route, checkedAt: checked)
         return route
     }
+
+    /// The routes decided so far for a boundary (cached facts only; asking never sends a request).
+    public func summary(_ boundary: AppDataBoundary) -> [AppDataFamily: AppDataRoute] { (entries[boundary.id] ?? [:]).mapValues(\.route) }
 
     /// Drops every decision of a boundary (disconnect, access loss). Durable "was generic" memory is kept on purpose.
     public func forget(_ boundary: AppDataBoundary) { entries[boundary.id] = nil }

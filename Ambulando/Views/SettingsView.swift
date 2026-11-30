@@ -59,6 +59,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                AppDataSettingsSection()
                 Section {
                     TextField("Autopilot HTTPS origin", text: $autopilotAdministrationOrigin)
                 } header: { Text("Advanced connection") } footer: {
@@ -238,6 +239,48 @@ private struct AboutRow: View {
     var body: some View {
         LabeledContent(label) { Text(value).textSelection(.enabled) }
             .accessibilityIdentifier(id)
+    }
+}
+
+/// Per-Tower opt-in for App Data (advanced). Off, a Tower is only ever asked typed Flight Deck questions. On, each personal-state family
+/// (pins, scope order, read positions) is generic only where this workspace answers it generically; the rest stays typed.
+private struct AppDataSettingsSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var enabled = false
+    @State private var routes: [AppDataFamily: AppDataRoute] = [:]
+    private var origin: TowerOrigin? { model.connection.flatMap { try? TowerOrigin($0.origin) } }
+    private var boundary: AppDataBoundary? {
+        guard let origin, let workspace = model.selectedWorkspace, let npub = model.identity.npub else { return nil }
+        return AppDataBoundary(origin: origin, signerNpub: npub, appNpub: workspace.appNpub, workspaceId: workspace.id)
+    }
+    var body: some View {
+        if let origin {
+            Section {
+                Toggle("Use App Data on this Tower", isOn: Binding(get: { enabled }, set: { on in
+                    enabled = on
+                    Task {
+                        if on { AppDataCapabilities.shared.optIn.enable(origin) } else { AppDataCapabilities.shared.optIn.disable(origin) }
+                        await AppDataCapabilities.shared.forgetAll()
+                        model.refresh(force: true)
+                        try? await Task.sleep(for: .seconds(2))
+                        await load()
+                    }
+                })).accessibilityIdentifier("settings.appData.toggle")
+                if enabled {
+                    ForEach(AppDataFamily.allCases, id: \.self) { family in
+                        LabeledContent(family.rawValue, value: label(routes[family])).font(.amb(.caption))
+                            .accessibilityIdentifier("settings.appData.\(family.rawValue)")
+                    }
+                }
+            } header: { Text("App Data (advanced)") } footer: {
+                Text("Off by default. Turn on only for a Tower whose workspaces serve personal state through App Data. Each kind of data uses it only where that workspace answers it; everything else stays on the usual routes. Other Towers are never asked.")
+            }
+            .task(id: model.selectedWorkspace?.id) { enabled = AppDataCapabilities.shared.optIn.allows(origin); await load() }
+        }
+    }
+    private func load() async { if let boundary { routes = await AppDataCapabilities.shared.summary(boundary) } }
+    private func label(_ route: AppDataRoute?) -> String {
+        switch route { case .generic: "App Data"; case .typed: "Typed"; case .suspended: "Unavailable now"; case nil: "Not checked yet" }
     }
 }
 

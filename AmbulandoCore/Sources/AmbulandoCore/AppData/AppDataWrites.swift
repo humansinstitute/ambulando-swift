@@ -163,23 +163,23 @@ extension WriteSender {
             guard let type = resource["resource_type"] as? String, let id = (resource["resource_id"] as? String)?.lowercased(),
                   let state = local["\(type):\(id)"], let scope = state.scopeId, let channel = state.channelId else { continue }
             let wanted = flexibleInt(resource["viewed_activity_version"]) ?? state.activityVersion
-            for attempt in 0..<3 {
+            var settled = false
+            for attempt in 0..<3 where !settled {
                 let rows = try await c.queryPage(.resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
                 let existing = rows.first.flatMap { row -> AppDataPlanner.ExistingView? in
                     guard let t = row.typedObject, let v = Int(row.rowVersion) else { return nil }
                     return AppDataPlanner.ExistingView(id: row.id, rowVersion: v, viewed: String(describing: t["viewed_activity_version"] ?? "0"))
                 }
                 let mutation = "\(item.id).\(index)" + (attempt == 0 ? "" : ".r\(attempt)")
-                guard let plan = try AppDataPlanner.viewAdvance(existing: existing, type: type, resourceId: id, scopeId: scope, channelId: channel, activityVersion: String(wanted), mutationId: mutation) else { break }
-                var done = false
+                guard let plan = try AppDataPlanner.viewAdvance(existing: existing, type: type, resourceId: id, scopeId: scope, channelId: channel, activityVersion: String(wanted), mutationId: mutation) else { settled = true; break }
                 switch try await c.write(plan) {
-                case .committed: done = true
+                case .committed: settled = true
                 // The watermark is monotonic, so a lost race is simply planned again against the newer row.
                 case .conflict, .constraintViolation: continue
                 case .failed(let status, let code, _): return Self.classifyGeneric(status: status, code: code, attempts: item.attempts + 1, what: "mark this read")
                 }
-                if done { break }
             }
+            if !settled { return .retryable(status: 409, code: "view_state_conflict", message: "Your read position changed on another device; will retry.") }
             ack.viewStates.append(ViewStateRecord(workspaceId: state.workspaceId, resourceType: state.resourceType, resourceId: state.resourceId, scopeId: state.scopeId,
                                                   channelId: state.channelId, activityVersion: state.activityVersion, viewedActivityVersion: max(wanted, state.viewedActivityVersion),
                                                   attentionActivityVersion: state.attentionActivityVersion, mentionActivityVersion: state.mentionActivityVersion,

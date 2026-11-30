@@ -90,3 +90,8 @@ Live multi-Tower traffic, physical iPhone background expiry, and installed MacBo
 verification require their own evidence. A successful source build/push is separate
 from installing or testing an app on a user's device. Web, Android, backend routes,
 a combined Home dashboard and a second Mac content pane are outside this feature.
+
+## Generic App Data workspaces
+
+A workspace on an opted-in Tower may serve pins, read positions and scope order through NStack App Data instead of the typed
+routes, decided per boundary and per family; the original workspace stays typed. See [generic App Data](app-data.md).
