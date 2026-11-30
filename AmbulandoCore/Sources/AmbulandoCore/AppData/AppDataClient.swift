@@ -122,18 +122,15 @@ public struct AppDataClient: Sendable {
         return try AppDataTransport.parseBatch(status: r.status, body: r.body)
     }
 
-    // MARK: Capability probe
+    // MARK: Capabilities
 
-    public enum Probe: Sendable, Equatable { case available, absent, unknown }
-
-    /// A one-row read of the family's table. 200 proves registration, an approved manifest and the table; the neutral 404 means the
-    /// workspace does not serve it generically. Anything else (auth, 5xx, transport) proves nothing either way.
-    public func probe(_ family: AppDataFamily) async -> Probe {
-        guard let request = try? AppDataTransport.query(context, family, limit: 1), let r = try? await send(request) else { return .unknown }
-        switch r.status {
-        case 200: return (try? AppDataTransport.parseQuery(family, status: 200, body: r.body)) == nil ? .unknown : .available
-        case 404: return .absent
-        default: return .unknown
-        }
+    /// The workspace's own capability statement. It carries no row data and is never cached beyond the negotiation layer. A transport
+    /// failure is reported as an error status, never as "not installed".
+    public func capabilities() async -> AppDataCapabilityStatus {
+        do {
+            let r = try await send(AppDataTransport.capabilities(context))
+            return AppDataCapabilityStatus.parse(status: r.status, body: r.body)
+        } catch is CancellationError { return .error(status: 0, code: "cancelled") }
+        catch { return .error(status: 0, code: "transport") }
     }
 }

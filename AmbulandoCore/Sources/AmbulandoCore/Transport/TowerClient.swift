@@ -72,14 +72,14 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
             && id.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || [0x2E, 0x5F, 0x2D].contains($0) }
     }
 
-    /// The only App Data v5 routes the client calls: `/api/v5/workspaces/<uuid>/apps/<npub>/` then `sync`, `batch`, `tables/<known table>/query`
+    /// The only App Data v5 routes the client calls: `/api/v5/workspaces/<uuid>/apps/<npub>/` then `capabilities`, `sync`, `batch`, `tables/<known table>/query`
     /// or `tables/<known table>/rows/<key>`. Manifest and registration routes are administration and never signed here.
     static func appDataPath(_ path: String) -> Bool {
         let p = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard p.count >= 8, p[0].isEmpty, p[1] == "api", p[2] == "v5", p[3] == "workspaces", UUID(uuidString: p[4]) != nil, p[5] == "apps",
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
-        if rest == ["sync"] || rest == ["batch"] { return true }
+        if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
         guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil else { return false }
         if rest.count == 3 { return rest[2] == "query" }
         return rest.count == 4 && rest[2] == "rows" && AppDataTransport.isSafeToken(rest[3])

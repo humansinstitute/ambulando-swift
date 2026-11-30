@@ -83,6 +83,9 @@ public enum AppDataTransport {
         return "\(ctx.base)/tables/\(family.table)/rows/\(key)"
     }
 
+    /// `GET …/capabilities`: read-only status of the approved manifest and its verified table bindings (any current member).
+    public static func capabilities(_ ctx: AppDataContext) -> AppDataRequest { AppDataRequest(method: "GET", path: "\(ctx.base)/capabilities", body: nil) }
+
     public static func read(_ ctx: AppDataContext, _ family: AppDataFamily, key: String) throws -> AppDataRequest {
         AppDataRequest(method: "GET", path: try rowPath(ctx, family, key), body: nil)
     }
@@ -179,7 +182,7 @@ public enum AppDataTransport {
         guard (1...200).contains(limit), filters.count <= 8 else { throw AppDataError.invalid("bad_query", "") }
         let columns = family.columns
         let tie = ["id", "created_by_actor_id"]
-        guard orderBy == "id" || (columns[orderBy].map { !$0.nullable && $0.kind != .json && $0.kind != .bool } ?? false) else { throw AppDataError.invalid("bad_order", orderBy) }
+        guard orderBy == "id" || (columns[orderBy].map { !$0.nullable } ?? false) else { throw AppDataError.invalid("bad_order", orderBy) }
         for f in filters where f.column != "id" && f.column != "created_by_actor_id" && columns[f.column] == nil { throw AppDataError.invalid("bad_filter", f.column) }
         let equality = filters.filter { $0.op == .eq }.map(\.column).filter { $0 != orderBy }
         let indexes = [tie] + family.indexes.map { index in index + tie.filter { !index.contains($0) } }

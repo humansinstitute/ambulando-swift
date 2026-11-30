@@ -362,15 +362,9 @@ public struct WriteSender: Sendable {
             return Self.classify(status: r.status, body: r.body, attempts: item.attempts + 1, what: "mark this read")
 
         case .pinSet:
-            let access = await api.appDataAccess(.personalPin, workspaceId: w, appNpub: app)
-            if access.route == .suspended { return Self.suspended("Pins") }
-            if access.route == .generic, let generic = access.client { return try await setPinGeneric(item, client: generic) }
             return try await setPin(item, api: api, send: send)
 
         case .pinMove:
-            let access = await api.appDataAccess(.personalPin, workspaceId: w, appNpub: app)
-            if access.route == .suspended { return Self.suspended("Pins") }
-            if access.route == .generic, let generic = access.client { return try await movePinGeneric(item, client: generic) }
             var body = item.payloadObject
             body.removeValue(forKey: "ambiguous")
             if body["before"] == nil { body["before"] = NSNull() }

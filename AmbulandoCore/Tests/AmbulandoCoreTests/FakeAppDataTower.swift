@@ -22,6 +22,12 @@ final class FakeAppDataTower: @unchecked Sendable {
     private var position = 0
     private var injections: [(match: String, injection: Injection)] = []
     private var clock = 0
+    /// What `GET …/capabilities` answers.
+    enum CapabilityMode: Equatable {
+        case ready, notInstalled, neutral, notReady, unverifiedBinding, manifestMismatch(String), transient(String)
+    }
+    var capabilityMode: CapabilityMode = .ready
+    var manifestSha256 = AppDataRelease.manifestSha256
     /// Tables this workspace serves. Anything else answers the neutral 404.
     var served: Set<String>
     var snapshotRowLimit = 2000
@@ -31,6 +37,9 @@ final class FakeAppDataTower: @unchecked Sendable {
     init(origin: String, workspaceId: String, appNpub: String, served: Set<String> = Set(AppDataFamily.allCases.map(\.table))) {
         self.origin = origin; self.workspaceId = workspaceId; self.appNpub = appNpub; self.served = served
     }
+
+    /// The workspace has no registration or approved manifest: capabilities says `not_installed` and no table answers.
+    func uninstall() { capabilityMode = .notInstalled; served = [] }
 
     func inject(_ injection: Injection, matching path: String) { lock.withLock { injections.append((path, injection)) } }
 
@@ -88,7 +97,27 @@ final class FakeAppDataTower: @unchecked Sendable {
 
     private func table(_ name: String) -> AppDataFamily? { served.contains(name) ? AppDataFamily.forTable(name) : nil }
 
+    private func capabilities() -> (Int, Any) {
+        func table(verified: Bool = true, state: String = "active") -> [String: Any] {
+            ["name": "resource_view_states", "profile": "MR", "key_scope": "actor", "policy_mode": "owner_only", "binding": ["state": state, "verified": verified]]
+        }
+        func body(ready: Bool = true, sha: String? = nil, tables: [[String: Any]]? = nil) -> [String: Any] {
+            ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": "1", "manifest_sha256": sha ?? manifestSha256, "ready": ready,
+             "tables": tables ?? [table()], "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
+        }
+        switch capabilityMode {
+        case .ready: return (200, body())
+        case .notInstalled: return (404, ["code": "not_installed"])
+        case .neutral: return (404, ["code": "unavailable"])
+        case .notReady: return (200, body(ready: false))
+        case .unverifiedBinding: return (200, body(ready: true, tables: [table(verified: false)]))
+        case .manifestMismatch(let sha): return (200, body(sha: sha))
+        case .transient(let code): return (503, ["code": code])
+        }
+    }
+
     private func route(_ method: String, _ suffix: String, _ body: [String: Any]?) throws -> (Int, Any) {
+        if suffix == "capabilities", method == "GET" { return capabilities() }
         if suffix == "sync", method == "POST" { return sync(body ?? [:]) }
         if suffix == "batch", method == "POST" { return batch(body ?? [:]) }
         let parts = suffix.split(separator: "/").map(String.init)
@@ -108,6 +137,7 @@ final class FakeAppDataTower: @unchecked Sendable {
         switch apply(name, key, kind, body) {
         case .conflict(let payload): return (409, payload)
         case .constraint: return (422, ["code": "constraint_violation"])
+        case .refused(let code): return (409, ["code": code])
         case .row(let row):
             let result: [String: Any] = ["status": "committed", "client_mutation_id": mutation, "row": row, "replayed": false]
             receipts[mutation] = (hash, result)
@@ -115,9 +145,9 @@ final class FakeAppDataTower: @unchecked Sendable {
         }
     }
 
-    private enum Applied { case row([String: Any]), conflict([String: Any]), constraint }
+    private enum Applied { case row([String: Any]), conflict([String: Any]), constraint, refused(String) }
 
-    private static let natural: [String: [String]] = ["personal_pins": ["resource_type", "resource_id"], "resource_view_states": ["resource_type", "resource_id"], "scope_orders": []]
+    private static let natural: [String: [String]] = ["resource_view_states": ["resource_type", "resource_id"]]
 
     private func apply(_ name: String, _ key: String, _ kind: String, _ body: [String: Any]) -> Applied {
         let expected = body["expected_row_version"] as? String ?? "0"
@@ -137,7 +167,12 @@ final class FakeAppDataTower: @unchecked Sendable {
         default:
             guard var row = live else { return .conflict(["conflict": true, "row_version": "0", "row": NSNull()]) }
             guard row["row_version"] as? String == expected else { return .conflict(["conflict": true, "row_version": row["row_version"]!, "row": row]) }
-            for (k, v) in (body["data"] as? [String: Any] ?? [:]) { row[k] = v }
+            let patch = body["data"] as? [String: Any] ?? [:]
+            // Declared `monotonic: increase`: a smaller watermark is refused, not a CAS conflict.
+            if name == "resource_view_states", let next = patch["viewed_activity_version"] as? String, let new = Int64(next), let old = Int64(row["viewed_activity_version"] as? String ?? "0"), new < old {
+                return .refused("monotonic_violation")
+            }
+            for (k, v) in patch { row[k] = v }
             row["row_version"] = String((Int(expected) ?? 0) + 1); row["updated_at"] = stamp()
             if kind == "delete" { row["deleted_at"] = stamp() }
             rows[name, default: [:]][key] = row
@@ -160,6 +195,7 @@ final class FakeAppDataTower: @unchecked Sendable {
             switch apply(name, key, kind, op) {
             case .row(let row): results.append(["table": name, "key": key, "row": row])
             case .constraint: (rows, journal, position) = snapshot; return (422, ["code": "constraint_violation"])
+            case .refused(let code): (rows, journal, position) = snapshot; return (409, ["code": code])
             case .conflict(let payload):
                 (rows, journal, position) = snapshot
                 var out = payload; out["failed_index"] = index; out["table"] = name; out["key"] = key

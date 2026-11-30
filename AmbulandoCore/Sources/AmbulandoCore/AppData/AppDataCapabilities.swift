@@ -81,67 +81,71 @@ public final class DefaultsAppDataMemory: AppDataMemory, @unchecked Sendable {
     public func remember(_ boundary: AppDataBoundary, _ families: Set<AppDataFamily>) { defaults.set(families.map(\.rawValue).sorted(), forKey: prefix + boundary.id) }
 }
 
-/// Per-boundary, per-family capability negotiation. A family is generic only if (1) its Tower origin was explicitly opted in and
-/// (2) that workspace answers the family's table. Everything else is typed. Results are never shared across boundaries.
+/// Per-boundary capability negotiation. A family is generic only if (1) its Tower origin was explicitly opted in and (2) that
+/// workspace's own `GET …/capabilities` reports the approved release manifest, ready, with the family's table binding verified.
+/// Everything the route cannot prove is never typed: a transient or unsafe answer, a neutral 404, a manifest mismatch or an
+/// unverified binding suspends the family (writes are held, caches stay readable). Results are never shared across boundaries.
 public actor AppDataCapabilities {
     public static let shared = AppDataCapabilities(optIn: AppDataOptIn(), memory: DefaultsAppDataMemory())
 
-    struct Entry { var route: AppDataRoute; var checkedAt: Date }
+    struct Entry { var decision: AppDataDecision; var validUntil: Date }
 
     public nonisolated let optIn: AppDataOptIn
     private let memory: AppDataMemory
     private let now: @Sendable () -> Date
     private let freshFor: TimeInterval
-    private let retryAfterUnknown: TimeInterval
+    private let retryAfterBlocked: TimeInterval
     private var entries: [String: [AppDataFamily: Entry]] = [:]
-    private var probing: [String: Task<AppDataRoute, Never>] = [:]
+    private var probing: [String: Task<[AppDataFamily: AppDataDecision], Never>] = [:]
+    /// Capability requests sent, per boundary (a diagnostic and test seam).
     public private(set) var probes: [String: Int] = [:]
 
-    public init(optIn: AppDataOptIn, memory: AppDataMemory, freshFor: TimeInterval = 600, retryAfterUnknown: TimeInterval = 30, now: @escaping @Sendable () -> Date = { Date() }) {
-        self.optIn = optIn; self.memory = memory; self.freshFor = freshFor; self.retryAfterUnknown = retryAfterUnknown; self.now = now
+    public init(optIn: AppDataOptIn, memory: AppDataMemory, freshFor: TimeInterval = 600, retryAfterBlocked: TimeInterval = 30, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.optIn = optIn; self.memory = memory; self.freshFor = freshFor; self.retryAfterBlocked = retryAfterBlocked; self.now = now
     }
 
-    /// The route for one family. A boundary whose origin is not opted in answers `.typed` without any request.
+    /// The route for one family. A boundary whose origin is not opted in, or a family outside the approved release, answers `.typed`
+    /// without any request.
     public func route(_ family: AppDataFamily, boundary: AppDataBoundary, client: TowerClient) async -> AppDataRoute {
-        guard let origin = try? TowerOrigin(boundary.origin), optIn.allows(origin), origin == client.origin else { return .typed }
-        let cached = entries[boundary.id]?[family]
-        if let cached, now().timeIntervalSince(cached.checkedAt) < freshFor { return cached.route }
-        let key = boundary.id + "/" + family.rawValue
-        if let task = probing[key] { return await task.value }
-        let task = Task<AppDataRoute, Never> { [self] in
-            guard let context = try? AppDataContext(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub) else { return .typed }
-            let result = await AppDataClient(client: client, context: context).probe(family)
-            return await settle(family, boundary: boundary, result: result)
-        }
-        probing[key] = task
-        let route = await task.value
-        probing[key] = nil
-        return route
+        await decision(family, boundary: boundary, client: client).route
     }
 
-    private func settle(_ family: AppDataFamily, boundary: AppDataBoundary, result: AppDataClient.Probe) -> AppDataRoute {
-        probes[boundary.id + "/" + family.rawValue, default: 0] += 1
-        var known = memory.generic(boundary)
-        let previous = entries[boundary.id]?[family]?.route
-        let route: AppDataRoute
-        var checked = now()
-        switch result {
-        case .available:
-            route = .generic
-            if !known.contains(family) { known.insert(family); memory.remember(boundary, known) }
-        case .absent:
-            route = known.contains(family) ? .suspended : .typed
-        case .unknown:
-            // Proves nothing: keep whatever was decided, retry soon, and never promote or demote on a transient failure.
-            route = previous ?? (known.contains(family) ? .suspended : .typed)
-            checked = now().addingTimeInterval(retryAfterUnknown - freshFor)
+    public func decision(_ family: AppDataFamily, boundary: AppDataBoundary, client: TowerClient) async -> AppDataDecision {
+        guard AppDataRelease.families.contains(family) else { return .init(route: .typed, reason: "family_not_activated", limits: nil) }
+        guard let origin = try? TowerOrigin(boundary.origin), optIn.allows(origin), origin == client.origin else { return .init(route: .typed, reason: "not_opted_in", limits: nil) }
+        if let cached = entries[boundary.id]?[family], now() < cached.validUntil { return cached.decision }
+        if let task = probing[boundary.id], let shared = await task.value[family] { return shared }
+        let task = Task<[AppDataFamily: AppDataDecision], Never> { [self] in
+            guard let context = try? AppDataContext(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub) else { return [:] }
+            let status = await AppDataClient(client: client, context: context).capabilities()
+            return await settle(status, boundary: boundary)
         }
-        entries[boundary.id, default: [:]][family] = Entry(route: route, checkedAt: checked)
-        return route
+        probing[boundary.id] = task
+        let result = await task.value
+        probing[boundary.id] = nil
+        return result[family] ?? .init(route: .suspended, reason: "bad_context", limits: nil)
+    }
+
+    private func settle(_ status: AppDataCapabilityStatus, boundary: AppDataBoundary) -> [AppDataFamily: AppDataDecision] {
+        probes[boundary.id, default: 0] += 1
+        var known = memory.generic(boundary)
+        var decided: [AppDataFamily: AppDataDecision] = [:]
+        for family in AppDataRelease.families {
+            let decision = AppDataDecision.decide(status, family: family, everGeneric: known.contains(family))
+            if decision.route == .generic, !known.contains(family) { known.insert(family); memory.remember(boundary, known) }
+            // A definite answer lasts `freshFor`; anything blocked is asked again soon (never typed in between).
+            let validUntil = decision.route == .suspended ? now().addingTimeInterval(retryAfterBlocked) : now().addingTimeInterval(freshFor)
+            entries[boundary.id, default: [:]][family] = Entry(decision: decision, validUntil: validUntil)
+            decided[family] = decision
+        }
+        return decided
     }
 
     /// The routes decided so far for a boundary (cached facts only; asking never sends a request).
-    public func summary(_ boundary: AppDataBoundary) -> [AppDataFamily: AppDataRoute] { (entries[boundary.id] ?? [:]).mapValues(\.route) }
+    public func summary(_ boundary: AppDataBoundary) -> [AppDataFamily: AppDataRoute] { (entries[boundary.id] ?? [:]).mapValues(\.decision.route) }
+
+    /// Why each family of a boundary routed as it did (cached facts only).
+    public func reasons(_ boundary: AppDataBoundary) -> [AppDataFamily: String] { (entries[boundary.id] ?? [:]).mapValues(\.decision.reason) }
 
     /// Drops every decision of a boundary (disconnect, access loss). Durable "was generic" memory is kept on purpose.
     public func forget(_ boundary: AppDataBoundary) { entries[boundary.id] = nil }
@@ -151,6 +155,6 @@ public actor AppDataCapabilities {
     /// Marks a boundary's family suspended when a live request proves the namespace went away mid-session.
     public func suspend(_ family: AppDataFamily, boundary: AppDataBoundary) {
         guard memory.generic(boundary).contains(family) else { return }
-        entries[boundary.id, default: [:]][family] = Entry(route: .suspended, checkedAt: now())
+        entries[boundary.id, default: [:]][family] = Entry(decision: .init(route: .suspended, reason: "suspended_by_request", limits: nil), validUntil: now().addingTimeInterval(retryAfterBlocked))
     }
 }

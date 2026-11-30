@@ -25,25 +25,6 @@ extension TowerAPI {
 
     // MARK: Generic reads in typed shapes
 
-    func genericPins(_ c: AppDataClient) async throws -> (pins: [PinRecord], deleted: [String], ordering: Bool) {
-        let all = try await c.readAll(.personalPin)
-        let pins = try all.upserts.compactMap { row -> PinRecord? in
-            guard let typed = row.typed else { return nil }
-            let pin = try PinRecord(raw: typed)
-            guard pin.workspaceId == c.context.workspaceId, pin.id == row.id else { throw TowerError.malformed("personal pins") }
-            return pin
-        }
-        // Order positions are stored on the rows themselves, so ordering is always supported through App Data.
-        return (pins, all.deletes.map(\.id), true)
-    }
-
-    func genericScopeOrder(_ c: AppDataClient) async throws -> (ids: [String], row: AppDataRow?) {
-        let all = try await c.readAll(.scopeOrder)
-        guard let row = all.upserts.first, let typed = row.typedObject else { return ([], nil) }
-        let ids = ((typed["scope_ids"] as? [String]) ?? []).filter { UUID(uuidString: $0) != nil }.map { $0.lowercased() }
-        return (ids, row)
-    }
-
     /// `type:resource` → viewed watermark, from the generic rows.
     func genericViewed(_ c: AppDataClient) async throws -> [String: Int] {
         var viewed: [String: Int] = [:]

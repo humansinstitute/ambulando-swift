@@ -1,0 +1,1217 @@
+{
+  "workspace": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+  "actor": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+  "app": "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5",
+  "checksum": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+  "codec": [
+    {
+      "family": "resource_view_state",
+      "typed": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 17,
+        "row_version": 4,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      },
+      "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+      "data": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "17"
+      },
+      "stored": {
+        "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "row_version": "4",
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "created_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00",
+        "updated_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "deleted_at": null,
+        "container_id": null,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "17"
+      },
+      "back": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 17,
+        "row_version": 4,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      }
+    },
+    {
+      "family": "resource_view_state",
+      "typed": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "thread",
+        "resource_id": "00000000-0000-4000-8000-000000000041",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 0,
+        "row_version": 1,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      },
+      "key": "41adc8b6-f718-5bf5-809d-282ed3d921cf",
+      "data": {
+        "resource_type": "thread",
+        "resource_id": "00000000-0000-4000-8000-000000000041",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "0"
+      },
+      "stored": {
+        "id": "41adc8b6-f718-5bf5-809d-282ed3d921cf",
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "row_version": "1",
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "created_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00",
+        "updated_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "deleted_at": null,
+        "container_id": null,
+        "resource_type": "thread",
+        "resource_id": "00000000-0000-4000-8000-000000000041",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "0"
+      },
+      "back": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "thread",
+        "resource_id": "00000000-0000-4000-8000-000000000041",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 0,
+        "row_version": 1,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      }
+    },
+    {
+      "family": "resource_view_state",
+      "typed": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "document",
+        "resource_id": "00000000-0000-4000-8000-000000000042",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 9007199254740991,
+        "row_version": 2,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      },
+      "key": "52aadadd-a41c-5273-95d4-77f93f00061a",
+      "data": {
+        "resource_type": "document",
+        "resource_id": "00000000-0000-4000-8000-000000000042",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "9007199254740991"
+      },
+      "stored": {
+        "id": "52aadadd-a41c-5273-95d4-77f93f00061a",
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "row_version": "2",
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "created_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00",
+        "updated_by_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "deleted_at": null,
+        "container_id": null,
+        "resource_type": "document",
+        "resource_id": "00000000-0000-4000-8000-000000000042",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": "9007199254740991"
+      },
+      "back": {
+        "workspace_id": "2e5caefd-dd65-45d2-b747-ee874e8e5fc9",
+        "viewer_actor_id": "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9",
+        "resource_type": "document",
+        "resource_id": "00000000-0000-4000-8000-000000000042",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "channel_id": "00000000-0000-4000-8000-000000000021",
+        "viewed_activity_version": 9007199254740991,
+        "row_version": 2,
+        "created_at": "2026-11-01T10:00:00.123456+00:00",
+        "updated_at": "2026-11-02T10:00:00.654321+00:00"
+      }
+    }
+  ],
+  "derived": [
+    {
+      "parts": [
+        "resource_view_state",
+        "task",
+        "00000000-0000-4000-8000-000000000040"
+      ],
+      "id": "e93488a3-74fe-5d32-b702-3b8b360501e1"
+    },
+    {
+      "parts": [
+        "resource_view_state",
+        "thread",
+        "00000000-0000-4000-8000-000000000041"
+      ],
+      "id": "41adc8b6-f718-5bf5-809d-282ed3d921cf"
+    },
+    {
+      "parts": [
+        "resource_view_state",
+        "document",
+        "00000000-0000-4000-8000-000000000042"
+      ],
+      "id": "52aadadd-a41c-5273-95d4-77f93f00061a"
+    }
+  ],
+  "requests": [
+    {
+      "name": "insert",
+      "input": {
+        "name": "insert",
+        "family": "resource_view_state",
+        "op": "insert",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "mut-1",
+        "data": {
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "viewed_activity_version": "17"
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/rows/e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "body": {
+          "client_mutation_id": "mut-1",
+          "expected_row_version": "0",
+          "data": {
+            "resource_type": "task",
+            "resource_id": "00000000-0000-4000-8000-000000000040",
+            "scope_id": "00000000-0000-4000-8000-000000000030",
+            "channel_id": "00000000-0000-4000-8000-000000000021",
+            "viewed_activity_version": "17"
+          }
+        }
+      }
+    },
+    {
+      "name": "update",
+      "input": {
+        "name": "update",
+        "family": "resource_view_state",
+        "op": "update",
+        "key": "00000000-0000-4000-8000-000000000001",
+        "mutationId": "mut-2",
+        "expectedRowVersion": 4,
+        "data": {
+          "viewed_activity_version": "20"
+        }
+      },
+      "request": {
+        "method": "PATCH",
+        "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/rows/00000000-0000-4000-8000-000000000001",
+        "body": {
+          "client_mutation_id": "mut-2",
+          "expected_row_version": "4",
+          "data": {
+            "viewed_activity_version": "20"
+          }
+        }
+      }
+    },
+    {
+      "name": "delete",
+      "input": {
+        "name": "delete",
+        "family": "resource_view_state",
+        "op": "delete",
+        "key": "00000000-0000-4000-8000-000000000001",
+        "mutationId": "mut-3",
+        "expectedRowVersion": 5
+      },
+      "request": {
+        "method": "DELETE",
+        "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/rows/00000000-0000-4000-8000-000000000001",
+        "body": {
+          "client_mutation_id": "mut-3",
+          "expected_row_version": "5"
+        }
+      }
+    }
+  ],
+  "queries": [
+    {
+      "family": "resource_view_state",
+      "opts": {
+        "where": [
+          {
+            "column": "resource_type",
+            "op": "eq",
+            "value": "task"
+          },
+          {
+            "column": "resource_id",
+            "op": "eq",
+            "value": "00000000-0000-4000-8000-000000000040"
+          }
+        ],
+        "limit": 5
+      },
+      "request": {
+        "method": "POST",
+        "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/query",
+        "body": {
+          "where": [
+            {
+              "column": "resource_type",
+              "op": "eq",
+              "value": "task"
+            },
+            {
+              "column": "resource_id",
+              "op": "eq",
+              "value": "00000000-0000-4000-8000-000000000040"
+            }
+          ],
+          "order": [
+            {
+              "column": "id",
+              "direction": "asc"
+            }
+          ],
+          "limit": 5
+        }
+      }
+    },
+    {
+      "family": "resource_view_state",
+      "opts": {},
+      "request": {
+        "method": "POST",
+        "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/query",
+        "body": {
+          "where": [],
+          "order": [
+            {
+              "column": "id",
+              "direction": "asc"
+            }
+          ],
+          "limit": 100
+        }
+      }
+    }
+  ],
+  "sync": [
+    {
+      "method": "POST",
+      "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/sync",
+      "body": {
+        "cursor": "c",
+        "limit": 50
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/sync",
+      "body": {
+        "limit": 100
+      }
+    }
+  ],
+  "batch": {
+    "ops": [
+      {
+        "family": "resource_view_state",
+        "op": "update",
+        "key": "00000000-0000-4000-8000-000000000001",
+        "expectedRowVersion": 2,
+        "data": {
+          "viewed_activity_version": "30"
+        }
+      },
+      {
+        "family": "resource_view_state",
+        "op": "insert",
+        "key": "00000000-0000-4000-8000-000000000002",
+        "data": {
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "viewed_activity_version": "17"
+        }
+      }
+    ],
+    "request": {
+      "method": "POST",
+      "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/batch",
+      "body": {
+        "client_mutation_id": "batch-1",
+        "ops": [
+          {
+            "table": "resource_view_states",
+            "key": "00000000-0000-4000-8000-000000000001",
+            "kind": "update",
+            "expected_row_version": "2",
+            "data": {
+              "viewed_activity_version": "30"
+            }
+          },
+          {
+            "table": "resource_view_states",
+            "key": "00000000-0000-4000-8000-000000000002",
+            "kind": "insert",
+            "expected_row_version": "0",
+            "data": {
+              "resource_type": "task",
+              "resource_id": "00000000-0000-4000-8000-000000000040",
+              "scope_id": "00000000-0000-4000-8000-000000000030",
+              "channel_id": "00000000-0000-4000-8000-000000000021",
+              "viewed_activity_version": "17"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "read": {
+    "method": "GET",
+    "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/tables/resource_view_states/rows/00000000-0000-4000-8000-000000000001",
+    "body": null
+  },
+  "capabilitiesRequest": {
+    "method": "GET",
+    "path": "/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5/capabilities",
+    "body": null
+  },
+  "plans": [
+    {
+      "name": "view-new",
+      "plan": {
+        "op": "insert",
+        "family": "resource_view_state",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "m4",
+        "expectedRowVersion": 0,
+        "onConflict": "recover",
+        "data": {
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "viewed_activity_version": "17"
+        }
+      }
+    },
+    {
+      "name": "view-behind",
+      "plan": {
+        "op": "noop",
+        "reason": "watermark_not_behind"
+      }
+    },
+    {
+      "name": "view-equal",
+      "plan": {
+        "op": "noop",
+        "reason": "watermark_not_behind"
+      }
+    },
+    {
+      "name": "view-advance",
+      "plan": {
+        "op": "update",
+        "family": "resource_view_state",
+        "key": "00000000-0000-4000-8000-000000000008",
+        "mutationId": "m6",
+        "expectedRowVersion": 4,
+        "onConflict": "recover",
+        "data": {
+          "viewed_activity_version": "20"
+        }
+      }
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "ready",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "generic",
+      "reason": "ready"
+    },
+    {
+      "name": "ready",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "generic",
+      "reason": "ready"
+    },
+    {
+      "name": "sha-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "sha-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "version-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "2",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "version-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "2",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "app-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "other",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "app-mismatch",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "other",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "manifest_mismatch"
+    },
+    {
+      "name": "not-ready",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": false,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "not-ready",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": false,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "profile": "MR",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "unverified",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": false
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "unverified",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "active",
+              "verified": false
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "inactive",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "pending",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "inactive",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [
+          {
+            "name": "resource_view_states",
+            "key_scope": "actor",
+            "policy_mode": "owner_only",
+            "binding": {
+              "state": "pending",
+              "verified": true
+            }
+          }
+        ],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "table-missing",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "table-missing",
+      "status": 200,
+      "body": {
+        "contract": "app-data-v5",
+        "app_slug": "ambulando",
+        "manifest_version": "1",
+        "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+        "ready": true,
+        "tables": [],
+        "limits": {
+          "snapshot": {
+            "max_rows": 2000,
+            "max_bytes": 8000000
+          },
+          "batch": {
+            "max_ops": 100
+          }
+        },
+        "features": [
+          "atomic_batch"
+        ]
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "not_ready"
+    },
+    {
+      "name": "not-installed",
+      "status": 404,
+      "body": {
+        "code": "not_installed"
+      },
+      "everGeneric": false,
+      "route": "typed",
+      "reason": "not_installed"
+    },
+    {
+      "name": "not-installed",
+      "status": 404,
+      "body": {
+        "code": "not_installed"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "not_installed_after_generic"
+    },
+    {
+      "name": "unavailable",
+      "status": 404,
+      "body": {
+        "code": "unavailable"
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "unavailable"
+    },
+    {
+      "name": "unavailable",
+      "status": 404,
+      "body": {
+        "code": "unavailable"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "unavailable"
+    },
+    {
+      "name": "neutral-bare-404",
+      "status": 404,
+      "body": {},
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "unavailable"
+    },
+    {
+      "name": "neutral-bare-404",
+      "status": 404,
+      "body": {},
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "unavailable"
+    },
+    {
+      "name": "503-unavailable",
+      "status": 503,
+      "body": {
+        "code": "app_data_unavailable"
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "503-unavailable",
+      "status": 503,
+      "body": {
+        "code": "app_data_unavailable"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "503-not-configured",
+      "status": 503,
+      "body": {
+        "code": "app_data_not_configured"
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "503-not-configured",
+      "status": 503,
+      "body": {
+        "code": "app_data_not_configured"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "503-bad-config",
+      "status": 503,
+      "body": {
+        "code": "app_data_bad_config"
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "503-bad-config",
+      "status": 503,
+      "body": {
+        "code": "app_data_bad_config"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "transient"
+    },
+    {
+      "name": "500",
+      "status": 500,
+      "body": {},
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "error"
+    },
+    {
+      "name": "500",
+      "status": 500,
+      "body": {},
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "error"
+    },
+    {
+      "name": "401",
+      "status": 401,
+      "body": {
+        "code": "unauthorized"
+      },
+      "everGeneric": false,
+      "route": "blocked",
+      "reason": "error"
+    },
+    {
+      "name": "401",
+      "status": 401,
+      "body": {
+        "code": "unauthorized"
+      },
+      "everGeneric": true,
+      "route": "blocked",
+      "reason": "error"
+    }
+  ],
+  "held": [
+    {
+      "family": "personal_pin",
+      "route": "typed",
+      "reason": "family_not_activated"
+    },
+    {
+      "family": "scope_order",
+      "route": "typed",
+      "reason": "family_not_activated"
+    },
+    {
+      "family": "feed_subscription",
+      "route": "typed",
+      "reason": "family_not_activated"
+    },
+    {
+      "family": "feed_item_state",
+      "route": "typed",
+      "reason": "family_not_activated"
+    }
+  ]
+}

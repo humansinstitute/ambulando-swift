@@ -2,8 +2,23 @@ import Foundation
 import XCTest
 @testable import AmbulandoCore
 
-/// Two Tower connections with the same signer: the original typed workspace (Home) and a workspace served through App Data
-/// (Winns) on another origin. Each has its own store partition, queue and routes; nothing may cross.
+/// The typed `resource-view-states` routes of one Tower: a stand-in for Home and for the typed side of the Winns candidate.
+final class TypedViewTower: @unchecked Sendable {
+    private let lock = NSLock()
+    private var puts: [String] = []
+    var states: [[String: Any]] = []
+    var putCount: Int { lock.withLock { puts.count } }
+
+    func handle(_ request: URLRequest) -> (Int, Any) {
+        guard let path = request.url?.path, path.contains("/resource-view-states") else { return (404, ["code": "not_found"]) }
+        if request.httpMethod == "GET" { return (200, ["states": lock.withLock { states }, "has_more": false]) }
+        lock.withLock { puts.append(path) }
+        return (404, ["code": "not_found"])   // "gone": the typed write has nothing left to say, which retires the item
+    }
+}
+
+/// Two Tower connections with the same signer: the original typed workspace (Home) and a workspace on a second NStack candidate
+/// that serves read positions through App Data (Winns). Each has its own store partition, queue and routes; nothing may cross.
 struct AppDataWorld {
     typealias H = AppDataHarness
     let root: URL
@@ -11,7 +26,7 @@ struct AppDataWorld {
     let homeStore: LocalStore, winnsStore: LocalStore
     let homeConnection: ConnectionRecord, winnsConnection: ConnectionRecord
     let homeWorkspace: WorkspaceRecord, winnsWorkspace: WorkspaceRecord
-    let home: SampleSurfaceTower
+    let home: TypedViewTower, winnsTyped: TypedViewTower
     let winns: FakeAppDataTower
     let transport: StubTransport
     let capabilities: AppDataCapabilities
@@ -19,15 +34,15 @@ struct AppDataWorld {
 
     var homeSender: WriteSender { sender(homeStore) }
     var winnsSender: WriteSender { sender(winnsStore) }
-    func sender(_ store: LocalStore) -> WriteSender {
-        WriteSender(store: store, engine: SyncEngine(), identity: identity, transport: transport, staging: root.appendingPathComponent("Staging"), appData: capabilities)
+    func sender(_ store: LocalStore, capabilities: AppDataCapabilities? = nil) -> WriteSender {
+        WriteSender(store: store, engine: SyncEngine(), identity: identity, transport: transport, staging: root.appendingPathComponent("Staging"), appData: capabilities ?? self.capabilities)
     }
 
-    func api(_ connection: ConnectionRecord) throws -> TowerAPI {
-        TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity), appData: capabilities)
+    func api(_ connection: ConnectionRecord, capabilities: AppDataCapabilities? = nil) throws -> TowerAPI {
+        TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity), appData: capabilities ?? self.capabilities)
     }
 
-    static func make(optInWinns: Bool = true, served: Set<String>? = nil) async throws -> AppDataWorld {
+    static func make(optInWinns: Bool = true, mode: FakeAppDataTower.CapabilityMode = .ready, memory: InMemoryAppDataMemory = InMemoryAppDataMemory()) async throws -> AppDataWorld {
         let root = temporaryDirectory()
         let identity = try await makeIdentity()
         let pool = WorkspaceStorePool(catalog: try LocalStore(directory: root.appendingPathComponent("Catalog")), directory: root.appendingPathComponent("Partitions"))
@@ -37,107 +52,183 @@ struct AppDataWorld {
         let winnsWorkspace = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(Fixtures.workspaceId2, label: "Winns")))
         let homeStore = try await pool.store(connection: homeConnection, workspace: homeWorkspace)
         let winnsStore = try await pool.store(connection: winnsConnection, workspace: winnsWorkspace)
-        let home = SampleSurfaceTower(workspaceId: Fixtures.workspaceId)
-        let winns = H.winns(served: served)
+        let home = TypedViewTower(), winnsTyped = TypedViewTower()
+        let winns = H.winns()
+        winns.capabilityMode = mode
+        if mode == .notInstalled { winns.uninstall() }
         let transport = StubTransport { request in
-            if request.url?.host == "winns.example" { return try winns.handle(request) ?? (404, ["code": "unavailable"]) }
-            return try home.handle(request) ?? (404, ["code": "not_found"])
+            if request.url?.host == "winns.example" { return try winns.handle(request) ?? winnsTyped.handle(request) }
+            return home.handle(request)
         }
         let optIn = AppDataOptIn(defaults: nil, arguments: [])
         if optInWinns { optIn.enable(try TowerOrigin(H.winnsOrigin)) }
-        let memory = InMemoryAppDataMemory()
         return AppDataWorld(root: root, identity: identity, homeStore: homeStore, winnsStore: winnsStore, homeConnection: homeConnection, winnsConnection: winnsConnection,
-                            homeWorkspace: homeWorkspace, winnsWorkspace: winnsWorkspace, home: home, winns: winns, transport: transport,
+                            homeWorkspace: homeWorkspace, winnsWorkspace: winnsWorkspace, home: home, winnsTyped: winnsTyped, winns: winns, transport: transport,
                             capabilities: AppDataCapabilities(optIn: optIn, memory: memory), memory: memory)
     }
 
-    func queuePin(_ store: LocalStore, _ connection: ConnectionRecord, _ workspace: WorkspaceRecord, type: String = "task", resource: String = H.task,
-                  pinned: Bool = true, id: String = UUID().uuidString.lowercased()) async throws -> WriteItem {
-        try await store.writer.enqueueWrite(id: id, connection: connection, workspace: workspace, intent: WriteIntent(kind: .pinSet, targetId: resource, payload: [
-            "resource_type": type, "pinned": pinned, "expected_row_version": 0, "mutation_id": UUID().uuidString.lowercased()]))
+    var winnsBoundary: AppDataBoundary { get throws { AppDataBoundary(origin: try TowerOrigin(H.winnsOrigin), signerNpub: TestKeys.npub, appNpub: TestKeys.npub, workspaceId: Fixtures.workspaceId2) } }
+
+    /// The cached view state the generic write needs (scope, channel, activity version) is what the typed sync already stored.
+    func seedViewState(_ store: LocalStore, workspace: String, resource: String = H.task, activity: Int = 20, viewed: Int = 3) async throws {
+        let state = ViewStateRecord(workspaceId: workspace, resourceType: .task, resourceId: resource, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                                    activityVersion: activity, viewedActivityVersion: viewed, rowVersion: 1, updatedAt: "2026-11-02T10:00:00.000Z")
+        _ = try await store.writer.upsertViewStates(workspaceId: workspace, [state], complete: false)
+    }
+
+    @discardableResult
+    func queueMark(_ store: LocalStore, _ connection: ConnectionRecord, _ workspace: WorkspaceRecord, version: Int, resource: String = H.task, id: String = UUID().uuidString.lowercased()) async throws -> WriteItem {
+        try await store.writer.enqueueWrite(id: id, connection: connection, workspace: workspace, intent: WriteIntent(kind: .viewMark, targetId: resource, payload: [
+            "resources": [["resource_type": "task", "resource_id": resource, "viewed_activity_version": version] as [String: any Sendable]] as [any Sendable]]))
     }
 
     func hostsSeen() -> Set<String> { Set(transport.recorded.compactMap { $0.url?.host }) }
     func homePaths() -> [String] { transport.recorded.filter { $0.url?.host == "tower.example" }.compactMap { $0.url?.path } }
+    func winnsPaths() -> [String] { transport.recorded.filter { $0.url?.host == "winns.example" }.compactMap { $0.url?.path } }
+    func winnsTypedPaths() -> [String] { winnsPaths().filter { $0.hasPrefix("/api/v4/") } }
+    func winnsWrites() -> Int { winns.requestCount("POST") + winns.requestCount("PATCH") + winns.requestCount("DELETE") - winns.recorded.filter { $0.method == "POST" && ($0.path.hasSuffix("/query") || $0.path.hasSuffix("/sync")) }.count }
 }
 
+final class LockedClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = Date(timeIntervalSince1970: 1_800_000_000)
+    var value: Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+/// Per-workspace negotiation from the capabilities route.
 final class AppDataCapabilityTests: XCTestCase {
     typealias H = AppDataHarness
+    let ws2 = Fixtures.workspaceId2, app = TestKeys.npub
 
-    func testAnOriginThatWasNeverOptedInIsTypedAndNeverProbed() async throws {
+    func route(_ api: TowerAPI, _ workspace: String? = nil) async -> AppDataAccess {
+        await api.appDataAccess(.resourceViewState, workspaceId: workspace ?? ws2, appNpub: app)
+    }
+
+    func testAnOriginThatWasNeverOptedInIsTypedAndNeverAsked() async throws {
         let w = try await AppDataWorld.make(optInWinns: false)
-        for family in AppDataFamily.allCases {
-            let access = await (try w.api(w.winnsConnection)).appDataAccess(family, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-            XCTAssertEqual(access.route, .typed, family.rawValue)
-        }
-        let home = await (try w.api(w.homeConnection)).appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId, appNpub: TestKeys.npub)
-        XCTAssertEqual(home.route, .typed)
+        let winns = await route(try w.api(w.winnsConnection)), home = await route(try w.api(w.homeConnection), Fixtures.workspaceId)
+        XCTAssertEqual(winns.route, .typed); XCTAssertEqual(home.route, .typed)
         XCTAssertTrue(w.transport.recorded.isEmpty, "no request of any kind: Home can never receive a generic call")
     }
 
-    func testOptedInWorkspaceIsGenericPerFamilyOnlyWhereItAnswersTheTable() async throws {
-        let w = try await AppDataWorld.make(served: ["personal_pins", "scope_orders"])
-        let api = try w.api(w.winnsConnection)
-        let pins = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        let order = await api.appDataAccess(.scopeOrder, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        let views = await api.appDataAccess(.resourceViewState, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        XCTAssertEqual(pins.route, .generic); XCTAssertEqual(order.route, .generic)
-        XCTAssertEqual(views.route, .typed, "this workspace does not advertise the family generically, so it stays typed")
-        // Asking again inside the freshness window costs no further probes.
-        let before = w.winns.requestCount()
-        _ = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        XCTAssertEqual(w.winns.requestCount(), before)
+    func testReadyCapabilitiesMakeOnlyReadPositionsGenericAndEveryOtherFamilyIsNeverAsked() async throws {
+        let w = try await AppDataWorld.make()
+        let access = await route(try w.api(w.winnsConnection))
+        XCTAssertEqual(access.route, .generic)
+        XCTAssertNotNil(access.client)
+        let reason = await w.capabilities.reasons(try w.winnsBoundary)
+        XCTAssertEqual(reason[.resourceViewState], "ready")
+        let again = await route(try w.api(w.winnsConnection))
+        XCTAssertEqual(again.route, .generic)
+        XCTAssertEqual(w.winns.recorded.map(\.path), ["/api/v5/workspaces/\(ws2)/apps/\(app)/capabilities"], "one status request, no table probe, answered once per window")
+        XCTAssertEqual(w.winns.recorded.map(\.method), ["GET"])
         XCTAssertTrue(w.homePaths().isEmpty)
+        XCTAssertEqual(AppDataFamily.allCases, [.resourceViewState], "pins, scope order and feeds have no generic family to route")
     }
 
-    func testAnotherWorkspaceOnTheSameOriginDecidesForItself() async throws {
+    func testAnotherWorkspaceOnTheSameOriginDecidesForItselfAndNeverInheritsGeneric() async throws {
         let w = try await AppDataWorld.make()
         let api = try w.api(w.winnsConnection)
-        let served = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        let sibling = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId, appNpub: TestKeys.npub)
+        let served = await route(api)
+        let sibling = await route(api, Fixtures.workspaceId)
         XCTAssertEqual(served.route, .generic)
-        XCTAssertEqual(sibling.route, .typed, "same Tower, signer and app, different workspace id: no shared decision")
+        XCTAssertNotEqual(sibling.route, .generic, "same Tower, signer and app, different workspace id: no shared decision")
         XCTAssertNotEqual(served.boundary?.id, sibling.boundary?.id)
+        XCTAssertTrue(w.winnsPaths().contains { $0.contains(Fixtures.workspaceId) }, "the sibling asked about itself, with its own boundary")
     }
 
-    func testATransientFailureNeverFlipsARouteAndAWithdrawnFamilyIsSuspendedNotTyped() async throws {
+    func testNotInstalledFallsBackToTypedAndThatIsTheOnlyTypedFallback() async throws {
+        let w = try await AppDataWorld.make(mode: .notInstalled)
+        let access = await route(try w.api(w.winnsConnection))
+        XCTAssertEqual(access.route, .typed)
+        let reasons = await w.capabilities.reasons(try w.winnsBoundary)
+        XCTAssertEqual(reasons[.resourceViewState], "not_installed")
+        XCTAssertEqual(w.winns.recorded.count, 1)
+    }
+
+    func testEveryOtherAnswerSuspendsAndNeverFallsBackToTyped() async throws {
+        let modes: [(FakeAppDataTower.CapabilityMode, String)] = [
+            (.transient("app_data_unavailable"), "app_data_unavailable"), (.transient("app_data_not_configured"), "app_data_not_configured"),
+            (.transient("app_data_bad_config"), "app_data_bad_config"), (.neutral, "unavailable"), (.notReady, "not_ready"), (.unverifiedBinding, "not_ready"),
+            (.manifestMismatch(String(repeating: "f", count: 64)), "manifest_mismatch")]
+        for (mode, why) in modes {
+            let w = try await AppDataWorld.make(mode: mode)
+            let access = await route(try w.api(w.winnsConnection))
+            XCTAssertEqual(access.route, .suspended, "\(mode)")
+            XCTAssertNil(access.client)
+            let reasons = await w.capabilities.reasons(try w.winnsBoundary)
+            XCTAssertEqual(reasons[.resourceViewState], why, "\(mode)")
+        }
+    }
+
+    func testABlockedAnswerIsAskedAgainSoonAndRecoversWithoutEverBeingTyped() async throws {
+        let now = LockedClock()
+        let w = try await AppDataWorld.make(mode: .transient("app_data_unavailable"))
+        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, freshFor: 600, retryAfterBlocked: 30, now: { now.value })
+        let api = try w.api(w.winnsConnection, capabilities: caps)
+        let first = await route(api), cached = await route(api)
+        XCTAssertEqual(first.route, .suspended); XCTAssertEqual(cached.route, .suspended)
+        XCTAssertEqual(w.winns.requestCount(), 1, "blocked answers are not re-asked on every call")
+        w.winns.capabilityMode = .ready
+        now.advance(31)
+        let recovered = await route(api)
+        XCTAssertEqual(recovered.route, .generic)
+        XCTAssertEqual(w.winns.requestCount(), 2)
+        XCTAssertTrue(w.winnsTypedPaths().isEmpty)
+        // A definite answer is trusted for the full window, then a 503 suspends rather than demotes to typed.
+        now.advance(300)
+        w.winns.capabilityMode = .transient("app_data_bad_config")
+        let still = await route(api)
+        XCTAssertEqual(still.route, .generic)
+        now.advance(301)
+        let blocked = await route(api)
+        XCTAssertEqual(blocked.route, .suspended)
+        XCTAssertTrue(w.winnsTypedPaths().isEmpty)
+    }
+
+    func testAFamilyThatWasGenericIsSuspendedNotTypedWhenItIsLaterNotInstalledAndARestartRemembersIt() async throws {
         let now = LockedClock()
         let w = try await AppDataWorld.make()
-        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, freshFor: 600, retryAfterUnknown: 30, now: { now.value })
-        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(H.winnsOrigin), transport: w.transport, signer: w.identity), appData: caps)
-        func route() async -> AppDataRoute { await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route }
-        w.winns.inject(.status(503, "app_data_unavailable"), matching: "/query")
-        let first = await route()
-        XCTAssertEqual(first, .typed, "nothing proven yet: typed")
-        now.advance(31)
-        let second = await route()
-        XCTAssertEqual(second, .generic, "a failed probe is retried soon")
-        now.advance(601)
-        w.winns.inject(.status(503, "app_data_unavailable"), matching: "/query")
-        let third = await route()
-        XCTAssertEqual(third, .generic, "a transient failure keeps what was proven")
-        now.advance(601)
-        w.winns.served = []
-        let fourth = await route()
-        XCTAssertEqual(fourth, .suspended, "a family that was generic and disappeared never falls back to the typed table")
-        // A restarted app remembers it, even before the first probe succeeds.
+        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, now: { now.value })
+        let api = try w.api(w.winnsConnection, capabilities: caps)
+        let first = await route(api)
+        XCTAssertEqual(first.route, .generic)
+        XCTAssertEqual(w.memory.generic(try w.winnsBoundary), [.resourceViewState])
+        now.advance(601); w.winns.uninstall()
+        let gone = await route(api)
+        XCTAssertEqual(gone.route, .suspended, "authority was generic: never fork it back into the typed table")
+        let reasons = await caps.reasons(try w.winnsBoundary)
+        XCTAssertEqual(reasons[.resourceViewState], "not_installed_after_generic")
+        // A restarted app starts from the durable memory, so a first answer of not_installed still cannot demote the family.
         let reborn = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, now: { now.value })
-        let api2 = TowerAPI(client: TowerClient(origin: try TowerOrigin(H.winnsOrigin), transport: w.transport, signer: w.identity), appData: reborn)
-        let restored = await api2.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route
-        XCTAssertEqual(restored, .suspended)
-        w.winns.served = Set(AppDataFamily.allCases.map(\.table)); now.advance(601)
-        let recovered = await api2.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route
-        XCTAssertEqual(recovered, .generic)
+        let restored = await route(try w.api(w.winnsConnection, capabilities: reborn))
+        XCTAssertEqual(restored.route, .suspended)
+        w.winns.capabilityMode = .ready; w.winns.served = Set(AppDataFamily.allCases.map(\.table)); now.advance(31)
+        let back = await route(try w.api(w.winnsConnection, capabilities: reborn))
+        XCTAssertEqual(back.route, .generic)
     }
 
-    func testDisablingAnOriginReturnsEverythingToTyped() async throws {
+    func testDisablingAnOriginReturnsEverythingToTypedWithoutAnyRequest() async throws {
         let w = try await AppDataWorld.make()
         let api = try w.api(w.winnsConnection)
-        let on = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route
-        XCTAssertEqual(on, .generic)
+        let on = await route(api)
+        XCTAssertEqual(on.route, .generic)
+        let before = w.winns.requestCount()
         w.capabilities.optIn.disable(try TowerOrigin(H.winnsOrigin))
-        let off = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route
-        XCTAssertEqual(off, .typed)
+        let off = await route(api)
+        XCTAssertEqual(off.route, .typed)
+        XCTAssertEqual(w.winns.requestCount(), before)
+    }
+
+    func testCapabilityParsingReadsLimitsAndToleratesANumericManifestVersion() throws {
+        let body = #"{"contract":"app-data-v5","app_slug":"ambulando","manifest_version":1,"manifest_sha256":"\#(AppDataRelease.manifestSha256)","ready":true,"tables":[{"name":"resource_view_states","binding":{"state":"active","verified":true}}],"limits":{"snapshot":{"max_rows":2000,"max_bytes":8000000},"batch":{"max_ops":100}}}"#
+        let status = AppDataCapabilityStatus.parse(status: 200, body: Data(body.utf8))
+        let decision = AppDataDecision.decide(status, family: .resourceViewState, everGeneric: false)
+        XCTAssertEqual(decision.route, .generic)
+        XCTAssertEqual(decision.limits, .init(snapshotMaxRows: 2000, snapshotMaxBytes: 8_000_000, batchMaxOps: 100))
+        XCTAssertEqual(AppDataCapabilityStatus.parse(status: 200, body: Data("{}".utf8)), .error(status: 200, code: nil), "a 200 that is not the contract proves nothing")
+        XCTAssertEqual(AppDataDecision.decide(.error(status: 0, code: "transport"), family: .resourceViewState, everGeneric: false).route, .suspended, "a transport failure is never 'not installed'")
     }
 
     func testBoundaryIdsSeparateOriginSignerAppAndWorkspace() throws {
@@ -151,64 +242,107 @@ final class AppDataCapabilityTests: XCTestCase {
     }
 }
 
-final class LockedClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var current = Date(timeIntervalSince1970: 1_800_000_000)
-    var value: Date { lock.withLock { current } }
-    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
-}
-
 /// Queued writes, reads and the isolation of the two connections, end to end through the real `WriteSender`, `TowerAPI` and store.
 final class AppDataWriteTests: XCTestCase {
     typealias H = AppDataHarness
+    let table = "resource_view_states"
 
     func state(_ store: LocalStore, _ id: String) async throws -> WriteState? { try await store.reader.writeItem(id: id)?.state }
 
-    func testWinnsPinGoesToAppDataAndHomePinNeverLeavesTheTypedRoutes() async throws {
+    func testWinnsReadPositionGoesToAppDataAndHomeNeverLeavesTheTypedRoutes() async throws {
         let w = try await AppDataWorld.make()
-        let winnsItem = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
-        let homeItem = try await w.queuePin(w.homeStore, w.homeConnection, w.homeWorkspace, resource: Fixtures.channel1, id: "home-pin")
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        try await w.seedViewState(w.homeStore, workspace: Fixtures.workspaceId)
+        let winnsItem = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
+        let homeItem = try await w.queueMark(w.homeStore, w.homeConnection, w.homeWorkspace, version: 12, id: "home-mark")
         try await w.winnsSender.drain(w.winnsConnection)
-        let afterWinns = try await w.homeStore.reader.writeItem(id: homeItem.id)
-        XCTAssertNotNil(afterWinns, "draining Winns never touches Home's queue")
+        let homeAfterWinns = try await w.homeStore.reader.writeItem(id: homeItem.id)
+        XCTAssertNotNil(homeAfterWinns, "draining Winns never touches Home's queue")
         XCTAssertTrue(w.homePaths().isEmpty, "Winns' sender sent nothing to Home")
-        let winnsState = try await state(w.winnsStore, winnsItem.id)
-        XCTAssertNil(winnsState, "acknowledged and retired")
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").count, 1)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["resource_id"] as? String, H.task)
-        let stored = try await w.winnsStore.reader.pin(connectionId: w.winnsConnection.id, workspaceId: Fixtures.workspaceId2, type: .task, resourceId: H.task)
-        XCTAssertEqual(stored?.pinned, true, "the acknowledged generic row is stored as the typed pin the UI reads")
-        XCTAssertEqual(stored?.rowVersion, 1)
-        let winnsRequests = w.winns.recorded.map(\.path)
-        XCTAssertTrue(winnsRequests.allSatisfy { $0.hasPrefix("/api/v5/workspaces/\(Fixtures.workspaceId2)/apps/\(TestKeys.npub)/") })
+        let retired = try await state(w.winnsStore, winnsItem.id)
+        XCTAssertNil(retired, "acknowledged and retired")
+        XCTAssertEqual(w.winns.rowsOf(table).count, 1)
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "12")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["id"] as? String, AppDataCodec.NewRowKey.resourceViewState(type: "task", resourceId: H.task))
+        XCTAssertEqual(w.winnsTyped.putCount, 0, "a generic workspace sends no typed write for this family")
+        XCTAssertTrue(w.winnsTypedPaths().isEmpty)
+        let stored = try await w.winnsStore.reader.viewStates(workspaceId: Fixtures.workspaceId2)
+        XCTAssertEqual(stored.first?.viewedActivityVersion, 12)
 
         let beforeHome = w.winns.requestCount()
         try await w.homeSender.drain(w.homeConnection)
         XCTAssertEqual(w.winns.requestCount(), beforeHome, "Home's sender never reaches the Winns Tower")
-        XCTAssertFalse(w.homePaths().isEmpty)
+        XCTAssertEqual(w.home.putCount, 1, "Home stays typed")
         XCTAssertTrue(w.homePaths().allSatisfy { $0.hasPrefix("/api/v4/") }, "Home stays 100% typed: \(w.homePaths())")
-        XCTAssertFalse(w.homePaths().contains { $0.contains("/api/v5/") })
         XCTAssertEqual(w.hostsSeen(), ["tower.example", "winns.example"])
     }
 
     func testAWriteQueuedInOneWorkspaceFlushesOnlyThroughItsOwnConnectionAfterTheUserSwitches() async throws {
         let w = try await AppDataWorld.make()
-        let queued = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
-        // The user switches to Home and its sender runs first: nothing of Winns is sent or lost.
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let queued = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         try await w.homeSender.drain(w.homeConnection)
         XCTAssertEqual(w.winns.requestCount(), 0)
         let still = try await state(w.winnsStore, queued.id)
         XCTAssertEqual(still, .queued)
-        // Even handed the Home connection, the Winns sender refuses an item stamped with another origin.
-        try await w.winnsSender.drain(w.homeConnection)
+        try await w.winnsSender.drain(w.homeConnection)   // even handed the Home connection, the Winns sender refuses a foreign item
         XCTAssertEqual(w.winns.requestCount(), 0)
         try await w.winnsSender.drain(w.winnsConnection)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").count, 1)
+        XCTAssertEqual(w.winns.rowsOf(table).count, 1)
+        XCTAssertEqual(w.home.putCount, 0, "nothing of Winns reached Home")
+    }
+
+    func testCapabilityOffFallsBackToTypedOnlyWhenNotInstalled() async throws {
+        let w = try await AppDataWorld.make(mode: .notInstalled)
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertEqual(w.winnsTyped.putCount, 1, "capabilities proved the family is not generic here: the typed route serves it")
+        let done = try await state(w.winnsStore, item.id)
+        XCTAssertNil(done)
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty)
+        XCTAssertEqual(w.winns.recorded.map(\.path), ["/api/v5/workspaces/\(Fixtures.workspaceId2)/apps/\(TestKeys.npub)/capabilities"])
+    }
+
+    func testATransientOrUnsafeCapabilityAnswerHoldsTheQueueAndNeverWritesTyped() async throws {
+        for mode: FakeAppDataTower.CapabilityMode in [.transient("app_data_unavailable"), .neutral, .notReady, .unverifiedBinding, .manifestMismatch(String(repeating: "0", count: 64))] {
+            let w = try await AppDataWorld.make(mode: mode)
+            try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+            let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
+            try await w.winnsSender.drain(w.winnsConnection)
+            let held = try await w.winnsStore.reader.writeItem(id: item.id)
+            XCTAssertEqual(held?.state, .retrying, "\(mode)")
+            XCTAssertEqual(held?.lastCode, "app_data_suspended", "\(mode)")
+            XCTAssertEqual(w.winnsTyped.putCount, 0, "\(mode): no typed fallback")
+            XCTAssertTrue(w.winnsTypedPaths().isEmpty, "\(mode)")
+            XCTAssertEqual(w.winnsWrites(), 0, "\(mode): and no generic write either")
+            XCTAssertTrue(w.homePaths().isEmpty)
+        }
+    }
+
+    func testAHeldWriteIsDeliveredGenericallyOnceCapabilitiesRecover() async throws {
+        let now = LockedClock()
+        let w = try await AppDataWorld.make(mode: .transient("app_data_unavailable"))
+        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, now: { now.value })
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
+        let sender = w.sender(w.winnsStore, capabilities: caps)
+        try await sender.drain(w.winnsConnection)
+        let held = try await state(w.winnsStore, item.id)
+        XCTAssertEqual(held, .retrying)
+        w.winns.capabilityMode = .ready; now.advance(31)
+        try await w.winnsStore.writer.retryWrite(id: item.id, force: true)
+        try await sender.drain(w.winnsConnection)
+        let done = try await state(w.winnsStore, item.id)
+        XCTAssertNil(done)
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "12")
+        XCTAssertEqual(w.winnsTyped.putCount, 0)
     }
 
     func testALostResponseReplaysTheReceiptAndAppliesOnce() async throws {
         let w = try await AppDataWorld.make()
-        let item = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         w.winns.inject(.dropResponseAfterCommit, matching: "/rows/")
         try await w.winnsSender.drain(w.winnsConnection)
         let first = try await state(w.winnsStore, item.id)
@@ -217,243 +351,166 @@ final class AppDataWriteTests: XCTestCase {
         try await w.winnsSender.drain(w.winnsConnection)
         let done = try await state(w.winnsStore, item.id)
         XCTAssertNil(done)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["row_version"] as? String, "1", "applied once")
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").count, 1)
+        XCTAssertEqual(w.winns.rowsOf(table).first?["row_version"] as? String, "1", "applied once")
+        XCTAssertEqual(w.winns.rowsOf(table).count, 1)
     }
 
-    func testAStaleDeviceCannotResurrectAPinUnpinnedElsewhereButAMatchingStateIsDone() async throws {
+    func testReadPositionsAreMonotonicAndABehindWatermarkSendsNothing() async throws {
         let w = try await AppDataWorld.make()
-        let key = AppDataCodec.NewRowKey.personalPin(type: "task", resourceId: H.task)
-        w.winns.external("personal_pins", id: key, data: H.pinData(H.task, pinned: true))
-        w.winns.external("personal_pins", id: key, data: ["pinned": false])
-        let stale = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, id: "stale")
-        // The first attempt plans against the current row (unpinned, v2): pinning is a fresh, legitimate action here.
-        try await w.winnsSender.drain(w.winnsConnection)
-        let done = try await state(w.winnsStore, stale.id)
-        XCTAssertNil(done)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["pinned"] as? Bool, true)
-        // A concurrent unpin lands between this device's read and its write: CAS conflict, newer state kept, no silent rebase.
-        let unpin = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, pinned: false, id: "racer")
-        w.winns.inject(.status(409, "raced"), matching: "never")
-        let before = w.winns.rowsOf("personal_pins").first?["row_version"] as? String
-        w.winns.external("personal_pins", id: key, data: ["pinned": false])   // someone else already unpinned
-        try await w.winnsSender.drain(w.winnsConnection)
-        let after = try await state(w.winnsStore, unpin.id)
-        XCTAssertNil(after, "already in the wanted state: done without another write")
-        XCTAssertNotEqual(before, w.winns.rowsOf("personal_pins").first?["row_version"] as? String)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["pinned"] as? Bool, false)
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        func mark(_ version: Int, id: String) async throws {
+            try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: version, id: id)
+            try await w.winnsSender.drain(w.winnsConnection)
+        }
+        try await mark(12, id: "v1")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "12")
+        try await mark(7, id: "v2")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "12", "never backwards")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["row_version"] as? String, "1", "a behind watermark sends nothing")
+        try await mark(20, id: "v3")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "20")
+        let stored = try await w.winnsStore.reader.viewStates(workspaceId: Fixtures.workspaceId2)
+        XCTAssertEqual(stored.first?.viewedActivityVersion, 20)
+        XCTAssertEqual(stored.first?.unread, false)
+        XCTAssertTrue(w.homePaths().isEmpty)
     }
 
-    func testACASConflictAtWriteTimeKeepsTheNewerRowAndFailsTheWriteForTheUser() async throws {
+    func testACASConflictReplansAgainstTheNewerRowAndNeverOverwritesIt() async throws {
         let w = try await AppDataWorld.make()
-        let key = AppDataCodec.NewRowKey.personalPin(type: "task", resourceId: H.task)
-        w.winns.external("personal_pins", id: key, data: H.pinData(H.task, pinned: false))
-        let item = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, id: "racing")
-        // Another device pins and then unpins after this device's read: the PATCH meets version 3 and must not overwrite it.
-        w.winns.inject(.dropResponseAfterCommit, matching: "never")
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let key = AppDataCodec.NewRowKey.resourceViewState(type: "task", resourceId: H.task)
+        w.winns.external(table, id: key, data: H.viewData(H.task, viewed: "5"))
         let tower = w.winns
+        // Another device reads further between this device's read and its write.
         let racing = StubTransport { request in
-            if request.httpMethod == "PATCH" { tower.external("personal_pins", id: key, data: ["pinned": false]); tower.external("personal_pins", id: key, data: ["order_position": 4]) }
+            if request.httpMethod == "PATCH", tower.rowsOf("resource_view_states").first?["row_version"] as? String == "1" { tower.external("resource_view_states", id: key, data: ["viewed_activity_version": "25"]) }
             return try tower.handle(request) ?? (404, ["code": "unavailable"])
         }
-        let sender = WriteSender(store: w.winnsStore, engine: SyncEngine(), identity: w.identity, transport: racing, staging: w.root.appendingPathComponent("Staging"), appData: w.capabilities)
-        try await sender.drain(w.winnsConnection)
-        let failed = try await w.winnsStore.reader.writeItem(id: item.id)
-        XCTAssertEqual(failed?.state, .failed)
-        XCTAssertEqual(failed?.lastStatus, 409)
-        XCTAssertEqual(failed?.lastError, WriteSender.pinConflict)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["pinned"] as? Bool, false, "the other device's state was kept")
+        try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 20, id: "lower")
+        let lower = WriteSender(store: w.winnsStore, engine: SyncEngine(), identity: w.identity, transport: racing, staging: w.root.appendingPathComponent("Staging"), appData: w.capabilities)
+        try await lower.drain(w.winnsConnection)
+        let kept = try await state(w.winnsStore, "lower")
+        XCTAssertNil(kept, "the other device is already ahead: this read is covered, done")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "25", "the newer watermark stands")
+        // A higher watermark than the newer row is applied on top of it with the fresh version.
+        try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 40, id: "higher")
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertEqual(w.winns.rowsOf(table).first?["viewed_activity_version"] as? String, "40")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["row_version"] as? String, "3")
     }
 
-    func testAnExistingRowUnderAnotherIdIsAdoptedNotDuplicated() async throws {
+    func testAServerSideMonotonicRefusalMeansTheReadIsAlreadyCovered() async throws {
         let w = try await AppDataWorld.make()
-        // A row copied from the typed workspace keeps its typed id; the natural key (type, resource) is what identifies it.
-        w.winns.external("personal_pins", id: H.uuid(777), data: H.pinData(H.task, pinned: false))
-        let item = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        w.winns.inject(.status(409, "monotonic_violation"), matching: "/rows/")
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         try await w.winnsSender.drain(w.winnsConnection)
         let done = try await state(w.winnsStore, item.id)
         XCTAssertNil(done)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").count, 1)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["id"] as? String, H.uuid(777))
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").first?["pinned"] as? Bool, true)
+        XCTAssertEqual(w.winnsTyped.putCount, 0)
     }
 
-    func testAFilePinIsRefusedLocallyBecauseTheReleasedEnumHasNoFileValue() async throws {
+    func testATombstonedRowIsNotResurrectedOrWrittenTypedAndTheWriteIsKept() async throws {
         let w = try await AppDataWorld.make()
-        let item = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, type: "file")
-        let before = w.winns.requestCount()
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let key = AppDataCodec.NewRowKey.resourceViewState(type: "task", resourceId: H.task)
+        w.winns.external(table, id: key, data: H.viewData(H.task, viewed: "5"))
+        w.winns.external(table, id: key, data: [:], deleted: true)
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         try await w.winnsSender.drain(w.winnsConnection)
-        let failed = try await w.winnsStore.reader.writeItem(id: item.id)
-        XCTAssertEqual(failed?.state, .failed)
-        XCTAssertEqual(failed?.lastCode, "pin_type_unsupported")
-        XCTAssertEqual(w.winns.requestCount() - before, 1, "only the capability probe; no write left the device")
-        XCTAssertEqual(w.winns.requestCount("POST") + w.winns.requestCount("PATCH") + w.winns.requestCount("DELETE"), 1, "the probe is a POST query")
-        XCTAssertTrue(w.winns.rowsOf("personal_pins").isEmpty)
+        let held = try await w.winnsStore.reader.writeItem(id: item.id)
+        XCTAssertEqual(held?.state, .retrying, "the tombstone keeps its key: the write is retried, not lost")
+        XCTAssertEqual(held?.lastCode, "view_state_conflict")
+        XCTAssertNil(w.winns.rowsOf(table).first { $0["deleted_at"] is NSNull })
+        XCTAssertEqual(w.winnsTyped.putCount, 0)
     }
 
     func testHostingBlockIsPermanentAndRateLimitRetriesWithoutWriting() async throws {
         let w = try await AppDataWorld.make()
-        let blocked = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, id: "blocked")
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        let blocked = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12, id: "blocked")
         w.winns.inject(.status(402, "hosting_exhausted"), matching: "/rows/")
         try await w.winnsSender.drain(w.winnsConnection)
         let item = try await w.winnsStore.reader.writeItem(id: blocked.id)
         XCTAssertEqual(item?.state, .failed); XCTAssertEqual(item?.lastStatus, 402)
         XCTAssertEqual(item?.lastError, "This workspace's hosting is paused, so changes can't be saved right now.")
-        let limited = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace, resource: H.uuid(41), id: "limited")
         try await w.winnsStore.writer.discardWrite(id: blocked.id)
+        let limited = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12, id: "limited")
         w.winns.inject(.status(429, "rate_limited"), matching: "/rows/")
         try await w.winnsSender.drain(w.winnsConnection)
         let retrying = try await state(w.winnsStore, limited.id)
         XCTAssertEqual(retrying, .retrying)
-        XCTAssertTrue(w.winns.rowsOf("personal_pins").isEmpty)
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty)
+        XCTAssertEqual(w.winnsTyped.putCount, 0)
     }
 
-    func testASuspendedFamilyHoldsItsQueueAndTouchesNeitherStore() async throws {
+    func testAResourceTheCacheDoesNotKnowIsSkippedNotGuessed() async throws {
         let w = try await AppDataWorld.make()
-        let api = try w.api(w.winnsConnection)
-        let route = await api.appDataAccess(.personalPin, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).route
-        XCTAssertEqual(route, .generic)
-        w.winns.served = []
-        await w.capabilities.forgetAll()
-        let item = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
+        let item = try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         try await w.winnsSender.drain(w.winnsConnection)
-        let held = try await w.winnsStore.reader.writeItem(id: item.id)
-        XCTAssertEqual(held?.state, .retrying)
-        XCTAssertEqual(held?.lastCode, "app_data_suspended")
-        XCTAssertTrue(w.homePaths().isEmpty)
-        XCTAssertEqual(w.winns.requestCount("PUT") + w.winns.requestCount("PATCH"), 0)
-        do { _ = try await api.personalPins(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub); XCTFail("reads are suspended too") }
-        catch TowerError.http(503, "app_data_suspended", _) {}
+        let done = try await state(w.winnsStore, item.id)
+        XCTAssertNil(done)
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty, "no scope or channel to send: nothing is invented")
     }
 
-    func testPinsAreReadThroughKeysetQueriesWithTombstonesAndOrderingAlwaysSupported() async throws {
+    func testReadsOverlayTheGenericWatermarkOnTheTypedCountersAndNeverMoveItBackwards() async throws {
         let w = try await AppDataWorld.make()
         w.winns.queryPageCap = 2
-        for (n, type) in ["task", "document", "channel", "thread"].enumerated() {
-            let resource = H.uuid(300 + n)
-            var data = H.pinData(resource, type: type); data["order_position"] = n
-            w.winns.external("personal_pins", id: H.uuid(200 + n), data: data)
-        }
-        w.winns.external("personal_pins", id: H.uuid(210), data: H.pinData(H.uuid(310)), deleted: true)
-        let result = try await (try w.api(w.winnsConnection)).personalPins(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        XCTAssertEqual(result.pins.count, 4)
-        XCTAssertTrue(result.ordering)
-        XCTAssertEqual(Set(result.pins.map(\.resourceType)), [.task, .document, .channel, .thread])
-        XCTAssertEqual(result.pins.first { $0.resourceType == .thread }?.orderPosition, 3)
-        XCTAssertTrue(w.winns.recorded.filter { $0.path.hasSuffix("/query") }.count >= 3, "paged at two rows per page")
-        XCTAssertTrue(w.homePaths().isEmpty)
-    }
-
-    func testReorderCommitsEveryMovedPositionInOneAtomicBatchAndAStaleMoveKeepsTheLatestOrder() async throws {
-        let w = try await AppDataWorld.make()
-        let kinds = ["task", "document", "channel"]
-        for (n, type) in kinds.enumerated() {
-            var data = H.pinData(H.uuid(400 + n), type: type); data["order_position"] = n
-            w.winns.external("personal_pins", id: H.uuid(450 + n), data: data)
-        }
-        let api = try w.api(w.winnsConnection)
-        let pins = try await api.personalPins(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub).pins.sorted(by: PinRecord.displayOrder)
-        let target = pins[2], anchor = pins[0]
-        let move = WriteIntent(kind: .pinMove, targetId: target.resourceId, payload: [
-            "resource_type": target.resourceType.rawValue, "resource_id": target.resourceId, "expected_row_version": target.rowVersion,
-            "before": ["resource_type": anchor.resourceType.rawValue, "resource_id": anchor.resourceId, "expected_row_version": anchor.rowVersion] as [String: any Sendable],
-            "mutation_id": "move-1"])
-        _ = try await w.winnsStore.writer.enqueueWrite(id: "move", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: move)
-        try await w.winnsSender.drain(w.winnsConnection)
-        let order = w.winns.rowsOf("personal_pins").sorted { ($0["order_position"] as! Int) < ($1["order_position"] as! Int) }.map { $0["resource_id"] as! String }
-        XCTAssertEqual(order, [target.resourceId, pins[0].resourceId, pins[1].resourceId])
-        XCTAssertEqual(w.winns.recorded.filter { $0.path.hasSuffix("/batch") }.count, 1, "one atomic batch")
-        let gone = try await state(w.winnsStore, "move")
-        XCTAssertNil(gone)
-
-        // The same move prepared on stale versions conflicts without writing and the latest order is kept.
-        _ = try await w.winnsStore.writer.enqueueWrite(id: "stale-move", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: move)
-        try await w.winnsSender.drain(w.winnsConnection)
-        let failed = try await w.winnsStore.reader.writeItem(id: "stale-move")
-        XCTAssertEqual(failed?.state, .failed); XCTAssertEqual(failed?.lastCode, "pin_order_conflict")
-        let order2 = w.winns.rowsOf("personal_pins").sorted { ($0["order_position"] as! Int) < ($1["order_position"] as! Int) }.map { $0["resource_id"] as! String }
-        XCTAssertEqual(order2, order)
-    }
-
-    func testReadPositionsAreMonotonicGenericWatermarksAndTheTypedReadStaysTheSourceOfActivityCounters() async throws {
-        let w = try await AppDataWorld.make()
-        let state = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .task, resourceId: H.task, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
-                                    activityVersion: 20, viewedActivityVersion: 3, rowVersion: 1, updatedAt: "2026-11-02T10:00:00.000Z")
-        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [state], complete: true)
-        func mark(_ version: Int, id: String) async throws {
-            _ = try await w.winnsStore.writer.enqueueWrite(id: id, connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: H.task, payload: [
-                "resources": [["resource_type": "task", "resource_id": H.task, "viewed_activity_version": version] as [String: any Sendable]] as [any Sendable]]))
-            try await w.winnsSender.drain(w.winnsConnection)
-        }
-        try await mark(12, id: "v1")
-        XCTAssertEqual(w.winns.rowsOf("resource_view_states").first?["viewed_activity_version"] as? String, "12")
-        try await mark(7, id: "v2")
-        XCTAssertEqual(w.winns.rowsOf("resource_view_states").first?["viewed_activity_version"] as? String, "12", "never backwards")
-        XCTAssertEqual(w.winns.rowsOf("resource_view_states").first?["row_version"] as? String, "1", "a behind watermark sends nothing")
-        try await mark(20, id: "v3")
-        XCTAssertEqual(w.winns.rowsOf("resource_view_states").first?["viewed_activity_version"] as? String, "20")
-        let stored = try await w.winnsStore.reader.viewStates(workspaceId: Fixtures.workspaceId2)
-        XCTAssertEqual(stored.first?.viewedActivityVersion, 20)
-        XCTAssertEqual(stored.first?.unread, false)
-        // Overlay: a typed read that still reports an older watermark never shows the resource unread again.
+        for n in 0..<5 { w.winns.external(table, id: H.uuid(300 + n), data: H.viewData(H.uuid(500 + n), viewed: "20")) }
+        w.winns.external(table, id: H.uuid(310), data: H.viewData(H.uuid(520), viewed: "20"), deleted: true)
+        w.winnsTyped.states = [["workspace_id": Fixtures.workspaceId2, "resource_type": "task", "resource_id": H.uuid(500), "scope_id": Fixtures.scopeA, "channel_id": Fixtures.channel1,
+                                "activity_version": 20, "viewed_activity_version": 3, "row_version": 1, "updated_at": "2026-11-02T10:00:00.000Z"],
+                               ["workspace_id": Fixtures.workspaceId2, "resource_type": "task", "resource_id": H.uuid(501), "scope_id": Fixtures.scopeA, "channel_id": Fixtures.channel1,
+                                "activity_version": 30, "viewed_activity_version": 28, "row_version": 1, "updated_at": "2026-11-02T10:00:00.000Z"]]
+        let states = try await (try w.api(w.winnsConnection)).viewStates(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
+        XCTAssertEqual(states.count, 2)
+        XCTAssertEqual(states.first { $0.resourceId == H.uuid(500) }?.viewedActivityVersion, 20, "the generic watermark is applied")
+        XCTAssertEqual(states.first { $0.resourceId == H.uuid(501) }?.viewedActivityVersion, 28, "a larger typed value is never lowered")
+        XCTAssertEqual(states.first { $0.resourceId == H.uuid(500) }?.activityVersion, 20, "typed stays the source of activity counters")
+        XCTAssertTrue(w.winns.recorded.filter { $0.path.hasSuffix("/query") }.count >= 3, "paged at two rows per page, nothing trimmed")
         let typed = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .task, resourceId: H.task, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
                                     activityVersion: 20, viewedActivityVersion: 3, rowVersion: 1, updatedAt: "x")
-        let merged = TowerAPI.overlay([typed], viewed: ["task:\(H.task)": 20, "thread:x": 99])
-        XCTAssertEqual(merged.first?.viewedActivityVersion, 20)
-        XCTAssertEqual(merged.first?.activityVersion, 20)
         XCTAssertEqual(TowerAPI.overlay([typed], viewed: ["task:\(H.task)": 1]).first?.viewedActivityVersion, 3, "the larger watermark wins")
         XCTAssertTrue(w.homePaths().isEmpty)
     }
 
-    func testScopeOrderSavesThroughACASWriteAndReportsAConflictWithoutReplaying() async throws {
-        let w = try await AppDataWorld.make()
-        let manager = ScopeChannelManager(store: w.winnsStore, identity: w.identity, transport: w.transport, appData: w.capabilities)
-        let a = Fixtures.scopeA, b = Fixtures.scopeB
-        try await manager.saveScopeOrder(w.winnsConnection, w.winnsWorkspace, scopeIds: [a, b])
-        XCTAssertEqual(w.winns.rowsOf("scope_orders").first?["scope_ids"] as? [String], [a, b])
-        let key = AppDataCodec.NewRowKey.scopeOrder
-        XCTAssertEqual(w.winns.rowsOf("scope_orders").first?["id"] as? String, key)
-        try await manager.saveScopeOrder(w.winnsConnection, w.winnsWorkspace, scopeIds: [b, a])
-        XCTAssertEqual(w.winns.rowsOf("scope_orders").first?["row_version"] as? String, "2")
-        let stored = try await w.winnsStore.reader.state(WorkspaceSync.scopeOrderKey(Fixtures.workspaceId2))
-        XCTAssertEqual(stored, "[\"\(b)\",\"\(a)\"]".replacingOccurrences(of: "-", with: "-"))
-        // Another session saves between the read and the write.
-        let tower = w.winns
-        let racing = StubTransport { request in
-            if request.httpMethod == "PATCH" { tower.external("scope_orders", id: key, data: ["scope_ids": [a]]) }
-            return try tower.handle(request) ?? (404, ["code": "unavailable"])
-        }
-        let racer = ScopeChannelManager(store: w.winnsStore, identity: w.identity, transport: racing, appData: w.capabilities)
-        do { try await racer.saveScopeOrder(w.winnsConnection, w.winnsWorkspace, scopeIds: [b]); XCTFail("must conflict") }
-        catch ManagementError.conflict(let message) { XCTAssertEqual(message, "Your scope order changed in another session. Try your move again.") }
-        XCTAssertEqual(w.winns.rowsOf("scope_orders").first?["scope_ids"] as? [String], [a], "the other session's order stands")
-        let kept = try await w.winnsStore.reader.state(WorkspaceSync.scopeOrderKey(Fixtures.workspaceId2))
-        XCTAssertEqual(kept, "[\"\(a)\"]", "and is what the sidebar shows")
-        XCTAssertTrue(w.homePaths().isEmpty)
+    func testASuspendedWorkspaceFailsItsReadWithoutTouchingTheCachedStatesOrTheTypedRoute() async throws {
+        let w = try await AppDataWorld.make(mode: .transient("app_data_unavailable"))
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        do { _ = try await (try w.api(w.winnsConnection)).viewStates(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub); XCTFail("reads are suspended too") }
+        catch TowerError.http(503, "app_data_suspended", _) {}
+        let cached = try await w.winnsStore.reader.viewStates(workspaceId: Fixtures.workspaceId2)
+        XCTAssertEqual(cached.count, 1, "cached rows stay readable")
+        XCTAssertTrue(w.winnsTypedPaths().isEmpty)
     }
 
-    func testHomeScopeOrderStaysOnTheTypedRoute() async throws {
+    func testAHomeWorkspaceOnATowerThatWasNeverOptedInStaysTypedWhateverWinnsDoes() async throws {
         let w = try await AppDataWorld.make()
-        let manager = ScopeChannelManager(store: w.homeStore, identity: w.identity, transport: w.transport, appData: w.capabilities)
-        _ = try? await manager.saveScopeOrder(w.homeConnection, w.homeWorkspace, scopeIds: [Fixtures.scopeA])
+        try await w.seedViewState(w.homeStore, workspace: Fixtures.workspaceId)
+        try await w.queueMark(w.homeStore, w.homeConnection, w.homeWorkspace, version: 12)
+        let states = try await (try w.api(w.homeConnection)).viewStates(workspaceId: Fixtures.workspaceId, appNpub: TestKeys.npub)
+        XCTAssertTrue(states.isEmpty)
+        try await w.homeSender.drain(w.homeConnection)
         XCTAssertEqual(w.winns.requestCount(), 0)
         XCTAssertTrue(w.homePaths().allSatisfy { $0.hasPrefix("/api/v4/") })
         XCTAssertFalse(w.homePaths().isEmpty)
+        XCTAssertEqual(w.hostsSeen(), ["tower.example"])
     }
 
     func testDeletingOrLeavingOneWorkspaceNeverTouchesTheOthersGenericState() async throws {
         let w = try await AppDataWorld.make()
-        _ = try await w.queuePin(w.winnsStore, w.winnsConnection, w.winnsWorkspace)
+        try await w.seedViewState(w.winnsStore, workspace: Fixtures.workspaceId2)
+        try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 12)
         try await w.winnsSender.drain(w.winnsConnection)
-        _ = try await w.homeStore.writer.upsertPins(connectionId: w.homeConnection.id, workspaceId: Fixtures.workspaceId, [], complete: true)
-        let winnsPin = try await w.winnsStore.reader.pin(connectionId: w.winnsConnection.id, workspaceId: Fixtures.workspaceId2, type: .task, resourceId: H.task)
-        XCTAssertEqual(winnsPin?.pinned, true)
+        _ = try await w.homeStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId, [], complete: true)
+        let winnsStates = try await w.winnsStore.reader.viewStates(workspaceId: Fixtures.workspaceId2)
+        XCTAssertEqual(winnsStates.first?.viewedActivityVersion, 12)
         // Losing access to Winns forgets its negotiated routes; the durable "was generic" memory stays with that boundary only.
-        let boundary = AppDataBoundary(origin: try TowerOrigin(H.winnsOrigin), signerNpub: TestKeys.npub, appNpub: TestKeys.npub, workspaceId: Fixtures.workspaceId2)
-        XCTAssertEqual(w.memory.generic(boundary), [.personalPin])
+        let boundary = try w.winnsBoundary
+        XCTAssertEqual(w.memory.generic(boundary), [.resourceViewState])
         let homeBoundary = AppDataBoundary(origin: try TowerOrigin(H.homeOrigin), signerNpub: TestKeys.npub, appNpub: TestKeys.npub, workspaceId: Fixtures.workspaceId)
         XCTAssertTrue(w.memory.generic(homeBoundary).isEmpty)
         await w.capabilities.forget(boundary)
-        XCTAssertEqual(w.winns.rowsOf("personal_pins").count, 1, "forgetting a boundary deletes no server data")
+        XCTAssertEqual(w.winns.rowsOf(table).count, 1, "forgetting a boundary deletes no server data")
     }
 }
