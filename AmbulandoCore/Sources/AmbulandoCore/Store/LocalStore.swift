@@ -60,7 +60,7 @@ public struct ConnectionRecord: Sendable, Equatable, Identifiable, Codable {
 }
 
 enum Schema {
-    static let version = 12
+    static let version = 13
 
     static func migrate(_ db: SQLiteConnection) throws {
         let current = try db.userVersion
@@ -158,6 +158,17 @@ enum Schema {
             }
             if current < 11 { try SearchIndex.installThreadTitles(db) }
             if current < 12 { try db.execute("ALTER TABLE outbox ADD COLUMN artefact_context BLOB") }
+            if current < 13 {
+                // The viewer's personal Home/Deck inbox state (dismissed through a version, version-bound unread override).
+                let info = try db.prepare("PRAGMA table_info(view_states)")
+                var columns = Set<String>()
+                while try info.step() { if let name = info.text(1) { columns.insert(name) } }
+                for (name, definition) in [("inbox_version", "INTEGER"), ("inbox_dismissed_activity_version", "INTEGER"), ("inbox_unread_activity_version", "INTEGER"),
+                                           ("inbox_dismissed", "INTEGER NOT NULL DEFAULT 0"), ("inbox_unread", "INTEGER NOT NULL DEFAULT 0"),
+                                           ("inbox_local", "INTEGER NOT NULL DEFAULT 0")] where !columns.contains(name) {
+                    try db.execute("ALTER TABLE view_states ADD COLUMN \(name) \(definition)")
+                }
+            }
             try db.execute("PRAGMA user_version = \(version)")
         }
     }

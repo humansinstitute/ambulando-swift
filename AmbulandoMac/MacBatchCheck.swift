@@ -20,13 +20,13 @@ extension MacThreadRegression {
         model.selectContext(WorkContext(scopeId: channel.scopeId, channelId: channel.id)); model.mode = .deck
         window.setContentSize(NSSize(width: 1400, height: 1000))
         try await waitForText(window, "Inbox: #" + peer, "DM heading fallback", seconds: 15)
-        try await waitForText(window, "Chat · #" + peer, "DM card fallback", seconds: 15)
+        try await waitForText(window, "Thread · #" + peer, "DM card fallback", seconds: 15)
         let context = model.context
         let record = ProfileRecord(pubkey: peerHex, npub: peer, displayName: "Late DM Display Name", name: "dm-handle",
             eventId: String(repeating: "1", count: 64), eventCreatedAt: 1_800_000_000, status: .found, checkedAt: Date())
         try await store.writer.recordProfileCheck(connectionId: connection.id, found: [record], checked: [peerHex: peer], at: Date())
         try await waitForText(window, "Inbox: #Late DM Display Name", "same heading follows profile arrival", seconds: 15)
-        try await waitForText(window, "Chat · #Late DM Display Name", "same card follows profile arrival", seconds: 15)
+        try await waitForText(window, "Thread · #Late DM Display Name", "same card follows profile arrival", seconds: 15)
         try require(model.context == context, "DM profile arrival preserves routing context")
         let saved = try await store.reader.channel(workspaceId: workspace.id, id: channel.id)
         try require(saved?.raw == channel.raw, "DM profile arrival does not rewrite the channel")

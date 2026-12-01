@@ -140,7 +140,7 @@ extension MacThreadRegression {
             try require(!all(window, "home.briefing.fact").isEmpty, "briefing lists facts from saved goals")
             try require((find(window, "home.briefing.source").map(label) ?? "").contains("05:30 daily"), "briefing labels its schedule and keeps saved-goal facts separate")
             try await wait("latest chats") { !all(window, "home.latest.chat").isEmpty }
-            try require(all(window, "home.latest.chat").count <= 5, "at most five latest chats")
+            try require(all(window, "home.latest.chat").count <= 10, "at most ten latest updates")
             try snapshot(window, model: model, name: "home-all-goals")
             try await capture(window, "home-all-goals")
 

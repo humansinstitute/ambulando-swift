@@ -162,6 +162,12 @@ public struct WriteSender: Sendable {
                 try await store.writer.markWrite(id: item.id, state: .retrying, status: status, code: code, error: message, countAttempt: true)
                 blocked.insert(item.groupKey)
                 nextRetry = min(nextRetry ?? .max, item.attempts + 1)
+            case .permanent where item.kind == .inboxState:
+                // A personal view preference, not content: drop it and show Tower's state again.
+                if let type = item.string("resource_type").flatMap(ViewStateRecord.ResourceType.init(rawValue:)), let resource = item.string("resource_id") {
+                    try await store.writer.revertInboxLocally(workspaceId: item.workspaceId, type: type, id: resource)
+                }
+                try await store.writer.discardWrite(id: item.id, force: true)
             case .permanent(let status, let code, let message):
                 try await store.writer.markWrite(id: item.id, state: .failed, status: status, code: code, error: message, countAttempt: true)
                 blocked.insert(item.groupKey)
@@ -403,6 +409,23 @@ public struct WriteSender: Sendable {
                 }
             }
             return Self.classify(status: r.status, body: r.body, attempts: item.attempts + 1, what: "mark this read")
+
+        case .inboxState:
+            guard let type = p["resource_type"] as? String, let id = p["resource_id"] as? String else { return .permanent(status: nil, code: nil, message: "Missing resource.") }
+            var body: [String: Any] = ["expected_inbox_version": p["expected_inbox_version"] as? Int ?? 0]
+            // `dismissed_activity_version` may be an explicit null (restore); an absent key leaves the dismissal alone.
+            if let dismissed = p["dismissed_activity_version"] { body["dismissed_activity_version"] = dismissed }
+            if let unread = p["unread"] { body["unread"] = unread }
+            let r = try await send("PUT", base + "/resource-view-states/" + type + "/" + TowerAPI.uuid(id) + "/inbox", body)
+            func authoritative(_ state: ViewStateRecord) -> WriteOutcome { var a = ack(viewStates: [state]); a.viewStatesAuthoritative = true; return .done(a) }
+            if (200..<300).contains(r.status), let state = record(r.body, "state", ViewStateRecord.init(raw:)) { return authoritative(state) }
+            if r.status == 409 {
+                // Another device changed the card first: adopt Tower's current state and let the person act again on it.
+                let object = reply(r.body)
+                if (object["code"] as? String ?? object["error"] as? String) == "inbox_version_conflict",
+                   let state = record(r.body, "state", ViewStateRecord.init(raw:)) { return authoritative(state) }
+            }
+            return Self.classify(status: r.status, body: r.body, attempts: item.attempts + 1, what: "change this update")
 
         case .pinSet:
             return try await setPin(item, api: api, send: send)

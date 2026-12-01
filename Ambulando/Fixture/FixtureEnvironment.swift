@@ -1147,9 +1147,11 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         }
 
         seedNotificationsIfNeeded(task: review, doc: plan)
-        w.seedViewState(type: "task", resource: review, scope: a, channel: general, activity: 3, viewed: 1, attention: 3)
-        w.seedViewState(type: "document", resource: plan, scope: a, channel: general, activity: 2, viewed: 1)
-        w.seedViewState(type: "thread", resource: Self.uuid(39, "f1c7bbbb"), scope: a, channel: general, activity: 4, viewed: 2, mention: ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureUnreadMention") ? 3 : 0)
+        // `-AmbulandoFixtureInbox`: the sample Tower serves the viewer's personal inbox state (capability `pg_resource_inbox_state`).
+        let inbox = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureInbox")
+        w.seedViewState(type: "task", resource: review, scope: a, channel: general, activity: 3, viewed: 1, attention: 3, inbox: inbox)
+        w.seedViewState(type: "document", resource: plan, scope: a, channel: general, activity: 2, viewed: 1, inbox: inbox)
+        w.seedViewState(type: "thread", resource: Self.uuid(39, "f1c7bbbb"), scope: a, channel: general, activity: 4, viewed: 2, mention: ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureUnreadMention") ? 3 : 0, inbox: inbox)
         w.markSeeded()
     }
 

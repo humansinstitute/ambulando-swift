@@ -12,7 +12,7 @@ public struct DeckInboxSnapshot: Sendable, Equatable {
 /// The Deck Inbox read for one workspace and context, shared by the platforms' Deck cards.
 public enum DeckInboxLoader {
     public static func load(store: LocalStore, workspaceId w: String, context: WorkContext,
-                            viewer: String?, origin: String?) async throws -> DeckInboxSnapshot {
+                            viewer: String?, origin: String?, windowed: Bool = true) async throws -> DeckInboxSnapshot {
         var sources = DeckActivity.Sources()
         // The channel filter is read from the store on every load. A filter captured when the query started would be
         // empty for a context restored before its workspace's channels synced, and no later change could correct it.
@@ -38,7 +38,7 @@ public enum DeckInboxLoader {
         sources.activities = try await activities
         sources.now = ServerClock.shared.now(origin: origin)
         let types = try await store.reader.attentionTypes(workspaceId: w)
-        return DeckInboxSnapshot(items: types.deck(DeckActivity.inbox(sources, context: context)),
+        return DeckInboxSnapshot(items: types.deck(DeckActivity.inbox(sources, context: context, windowed: windowed)),
                                  viewStates: Dictionary(sources.viewStates.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
                                  channelLabels: Dictionary(channelRows.map { ($0.id, SidebarNavigation.label($0, viewerNpub: viewer, names: names)) }, uniquingKeysWith: { a, _ in a }))
     }

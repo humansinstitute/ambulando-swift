@@ -283,14 +283,14 @@ final class AgentLivenessTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         sources.now = now
         sources.activities = [record(sequence: 3, lease: now.addingTimeInterval(30))]
-        let item = DeckActivity.inbox(sources, context: .home)[0]
+        let item = DeckActivity.inbox(sources, context: .home, windowed: false)[0]
         XCTAssertTrue(item.isWorking(at: now))
         XCTAssertTrue(item.isWorking(at: now.addingTimeInterval(44)))
         XCTAssertFalse(item.isWorking(at: now.addingTimeInterval(45)), "clears at deadline + grace while the list stays on screen")
         sources.activities = [record(sequence: 3, lease: now.addingTimeInterval(-20))]
-        XCTAssertNil(DeckActivity.inbox(sources, context: .home)[0].workingUntil, "an expired non-terminal lifecycle is not working")
+        XCTAssertNil(DeckActivity.inbox(sources, context: .home, windowed: false)[0].workingUntil, "an expired non-terminal lifecycle is not working")
         sources.activities = [record(state: "queued", sequence: 1, lease: now.addingTimeInterval(100))]
-        XCTAssertNil(DeckActivity.inbox(sources, context: .home)[0].workingUntil)
+        XCTAssertNil(DeckActivity.inbox(sources, context: .home, windowed: false)[0].workingUntil)
     }
 
     func testCommentaryEntriesOfAnotherTurnOrNonPublicStateAreRefused() {

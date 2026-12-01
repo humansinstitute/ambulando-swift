@@ -46,6 +46,7 @@ extension TowerAPI {
                                        attentionActivityVersion: state.attentionActivityVersion, mentionActivityVersion: state.mentionActivityVersion,
                                        channelMentionsOnly: state.channelMentionsOnly, rowVersion: state.rowVersion, updatedAt: state.updatedAt)
             next.attentionEligible = state.attentionEligible
+            next.copyInbox(from: state)
             return next
         }
     }

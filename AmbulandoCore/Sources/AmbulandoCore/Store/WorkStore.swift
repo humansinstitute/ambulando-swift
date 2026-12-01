@@ -455,30 +455,44 @@ extension StoreWriter {
     // MARK: View states
 
     /// Stores Tower's view states. A newer local read position (marked on this device, not yet confirmed) is kept.
+    /// Tower's inbox state replaces ours only when its version is newer; a write's own reply or a conflict's current state
+    /// (`authoritative`) also replaces an equal version, which is how an optimistic local change is confirmed.
     @discardableResult
-    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false) async throws -> Int {
+    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false, authoritative: Bool = false) async throws -> Int {
         let rows = records.filter { $0.workspaceId == workspaceId }
+        let take = "(excluded.inbox_version IS NOT NULL AND excluded.inbox_version \(authoritative ? ">=" : ">") COALESCE(view_states.inbox_version, -1))"
         let changed: Int = try db.transaction {
             var changed = 0
             let s = try db.prepare("""
             INSERT INTO view_states(workspace_id, resource_type, resource_id, scope_id, channel_id, activity_version, viewed_activity_version,
-                                    attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                                    attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only,
+                                    inbox_version, inbox_dismissed_activity_version, inbox_unread_activity_version, inbox_dismissed, inbox_unread, inbox_local)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
             ON CONFLICT(workspace_id, resource_type, resource_id) DO UPDATE SET scope_id=excluded.scope_id, channel_id=excluded.channel_id,
               activity_version=MAX(view_states.activity_version, excluded.activity_version),
               viewed_activity_version=MAX(view_states.viewed_activity_version, excluded.viewed_activity_version),
               mention_activity_version=COALESCE(excluded.mention_activity_version, view_states.mention_activity_version),
               channel_mentions_only=CASE WHEN excluded.mention_activity_version IS NULL THEN view_states.channel_mentions_only ELSE excluded.channel_mentions_only END,
-              attention_activity_version=excluded.attention_activity_version, row_version=excluded.row_version, updated_at=excluded.updated_at
+              attention_activity_version=excluded.attention_activity_version, row_version=excluded.row_version, updated_at=excluded.updated_at,
+              inbox_dismissed_activity_version=CASE WHEN \(take) THEN excluded.inbox_dismissed_activity_version ELSE view_states.inbox_dismissed_activity_version END,
+              inbox_unread_activity_version=CASE WHEN \(take) THEN excluded.inbox_unread_activity_version ELSE view_states.inbox_unread_activity_version END,
+              inbox_dismissed=CASE WHEN \(take) THEN excluded.inbox_dismissed ELSE view_states.inbox_dismissed END,
+              inbox_unread=CASE WHEN \(take) THEN excluded.inbox_unread ELSE view_states.inbox_unread END,
+              inbox_local=CASE WHEN \(take) THEN 0 ELSE view_states.inbox_local END,
+              inbox_version=CASE WHEN \(take) THEN excluded.inbox_version ELSE view_states.inbox_version END
             WHERE excluded.row_version <> view_states.row_version OR excluded.activity_version <> view_states.activity_version
               OR excluded.viewed_activity_version > view_states.viewed_activity_version
               OR excluded.attention_activity_version IS NOT view_states.attention_activity_version
               OR excluded.mention_activity_version IS NOT view_states.mention_activity_version
               OR excluded.channel_mentions_only <> view_states.channel_mentions_only
+              OR \(take)
             """)
             for r in rows {
                 try s.run([.text(workspaceId), .text(r.resourceType.rawValue), .text(r.resourceId), r.scopeId.sql, r.channelId.sql,
                            .int(Int64(r.activityVersion)), .int(Int64(r.viewedActivityVersion)), r.attentionActivityVersion.map { .int(Int64($0)) } ?? .null,
-                           .int(Int64(r.rowVersion)), .text(r.updatedAt), r.mentionActivityVersion.map { .int(Int64($0)) } ?? .null, .int(r.channelMentionsOnly ? 1 : 0)])
+                           .int(Int64(r.rowVersion)), .text(r.updatedAt), r.mentionActivityVersion.map { .int(Int64($0)) } ?? .null, .int(r.channelMentionsOnly ? 1 : 0),
+                           r.inboxVersion.map { .int(Int64($0)) } ?? .null, r.inboxDismissedActivityVersion.map { .int(Int64($0)) } ?? .null,
+                           r.inboxUnreadActivityVersion.map { .int(Int64($0)) } ?? .null, .int(r.inboxDismissed ? 1 : 0), .int(r.inboxUnreadFlag ? 1 : 0)])
                 changed += db.changes
             }
             if complete {
@@ -502,9 +516,50 @@ extension StoreWriter {
             let s = try db.prepare("""
             UPDATE view_states SET viewed_activity_version = MAX(viewed_activity_version, ?) WHERE workspace_id = ? AND resource_type = ? AND resource_id = ?
             """)
-            for (type, id, version) in resources { try s.run([.int(Int64(version)), .text(workspaceId), .text(type.rawValue), .text(id)]) }
+            // A read on this device ends a "marked unread" (Tower clears it on any view write at or after its version).
+            let clear = try db.prepare("""
+            UPDATE view_states SET inbox_unread = CASE WHEN COALESCE(attention_activity_version, 0) > viewed_activity_version THEN inbox_unread ELSE 0 END,
+              inbox_unread_activity_version = NULL
+            WHERE workspace_id = ? AND resource_type = ? AND resource_id = ? AND inbox_version IS NOT NULL AND inbox_unread_activity_version IS NOT NULL
+            """)
+            for (type, id, version) in resources {
+                try s.run([.int(Int64(version)), .text(workspaceId), .text(type.rawValue), .text(id)])
+                try clear.run([.text(workspaceId), .text(type.rawValue), .text(id)])
+            }
         }
         await emit([ChangeKey(.viewStates, workspaceId)])
+    }
+
+    /// Applies an inbox change on this device before Tower confirms it. The compare-and-set version moves on by one, as Tower's
+    /// does, and the row stays "local" until Tower's reply or a newer state replaces it.
+    public func applyInboxLocally(workspaceId: String, type: ViewStateRecord.ResourceType, id: String, change: InboxChange) async throws {
+        let sets: String
+        switch change {
+        case .dismiss(let through):
+            sets = "inbox_dismissed = 1, inbox_dismissed_activity_version = MAX(COALESCE(inbox_dismissed_activity_version, 0), \(Int(through)))"
+        case .restore:
+            sets = "inbox_dismissed = 0, inbox_dismissed_activity_version = NULL"
+        case .markUnread:
+            sets = "inbox_dismissed = 0, inbox_dismissed_activity_version = NULL, inbox_unread = 1, inbox_unread_activity_version = activity_version"
+        }
+        let touched: Int = try db.transaction {
+            try db.prepare("""
+            UPDATE view_states SET \(sets), inbox_version = inbox_version + 1, inbox_local = 1
+            WHERE workspace_id = ? AND resource_type = ? AND resource_id = ? AND inbox_version IS NOT NULL
+            """).run([.text(workspaceId), .text(type.rawValue), .text(id)])
+            return db.changes
+        }
+        if touched > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
+    }
+
+    /// Drops an optimistic inbox change Tower refused, so the next refresh shows Tower's state.
+    public func revertInboxLocally(workspaceId: String, type: ViewStateRecord.ResourceType, id: String) async throws {
+        let touched: Int = try db.transaction {
+            try db.prepare("UPDATE view_states SET inbox_version = -1, inbox_local = 0 WHERE workspace_id = ? AND resource_type = ? AND resource_id = ? AND inbox_local = 1")
+                .run([.text(workspaceId), .text(type.rawValue), .text(id)])
+            return db.changes
+        }
+        if touched > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
     }
 
     // MARK: Reactions
@@ -736,7 +791,8 @@ extension StoreReader {
     private func readViewStates(workspaceId: String, resource: (ViewStateRecord.ResourceType, String)? = nil) throws -> [ViewStateRecord] {
         let predicate = resource == nil ? "" : " AND resource_type = ? AND resource_id = ?"
         let s = try db.prepare("""
-        SELECT resource_type, resource_id, scope_id, channel_id, activity_version, viewed_activity_version, attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only, (\(Self.attentionEligibleSQL))
+        SELECT resource_type, resource_id, scope_id, channel_id, activity_version, viewed_activity_version, attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only, (\(Self.attentionEligibleSQL)),
+               inbox_version, inbox_dismissed_activity_version, inbox_unread_activity_version, inbox_dismissed, inbox_unread, inbox_local
         FROM view_states WHERE workspace_id = ?\(predicate) ORDER BY updated_at DESC
         """)
         try s.bind([.text(workspaceId)] + (resource.map { [.text($0.0.rawValue), .text($0.1)] } ?? []))
@@ -747,6 +803,9 @@ extension StoreReader {
                                         activityVersion: Int(s.int(4)), viewedActivityVersion: Int(s.int(5)),
                                         attentionActivityVersion: s.isNull(6) ? nil : Int(s.int(6)), mentionActivityVersion: s.isNull(9) ? nil : Int(s.int(9)), channelMentionsOnly: s.int(10) != 0, rowVersion: Int(s.int(7)), updatedAt: s.text(8)!)
             row.attentionEligible = s.int(11) != 0
+            row.inboxVersion = s.isNull(12) ? nil : Int(s.int(12)); row.inboxDismissedActivityVersion = s.isNull(13) ? nil : Int(s.int(13))
+            row.inboxUnreadActivityVersion = s.isNull(14) ? nil : Int(s.int(14))
+            row.inboxDismissed = s.int(15) != 0; row.inboxUnreadFlag = s.int(16) != 0; row.inboxLocal = s.int(17) != 0
             rows.append(row)
         }
         return rows
@@ -832,4 +891,14 @@ extension StoreReader {
         }
         return out
     }
+}
+
+/// What the viewer did to a card's personal inbox state; applied locally at once, then sent to Tower.
+public enum InboxChange: Sendable, Equatable {
+    /// Done with this card: dismiss it through the activity version it showed.
+    case dismiss(throughActivityVersion: Int)
+    /// Bring back a card dismissed a moment ago, without changing whether it is read (Undo).
+    case restore
+    /// Mark unread: Tower also clears any dismissal in the same step.
+    case markUnread
 }

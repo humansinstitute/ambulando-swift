@@ -234,19 +234,64 @@ public final class SampleWorkTower: @unchecked Sendable {
     public var fileCount: Int { lock.withLock { table("files").count } }
     public func files() -> [[String: Any]] { lock.withLock { Array(table("files").values) } }
 
-    public func seedViewState(type: String, resource: String, scope: String?, channel: String?, activity: Int, viewed: Int, attention: Int? = nil, mention: Int = 0) {
+    /// `inbox` adds the viewer's personal inbox state (Tower capability `pg_resource_inbox_state`); without it the row is what an
+    /// older Tower serves, so a client must offer no Done or Mark unread for it.
+    public func seedViewState(type: String, resource: String, scope: String?, channel: String?, activity: Int, viewed: Int, attention: Int? = nil, mention: Int = 0,
+                              inbox: Bool = false) {
         lock.withLock {
             var row: [String: Any] = ["workspace_id": workspaceId, "viewer_actor_id": "sample", "resource_type": type, "resource_id": resource,
                                       "scope_id": scope ?? NSNull(), "channel_id": channel ?? NSNull(), "activity_version": activity,
                                       "viewed_activity_version": viewed, "unread": activity > viewed, "row_version": 1, "created_at": now(), "updated_at": now()]
             row["mention_activity_version"] = mention
             if let attention { row["attention_policy_version"] = 1; row["attention_activity_version"] = attention; row["attention_unread"] = attention > viewed }
+            if inbox {
+                row["inbox_version"] = 0; row["inbox_dismissed_activity_version"] = NSNull(); row["inbox_unread_activity_version"] = NSNull()
+                refreshInbox(&row)
+            }
             put("view_states", "\(type):\(resource)", row)
             persist()
         }
     }
 
+    /// New activity on a resource (what another person doing something does to the viewer's counters).
+    public func bumpActivity(type: String, resource: String, activity: Int, attention: Int? = nil) {
+        lock.withLock {
+            guard var row = table("view_states")["\(type):\(resource)"] else { return }
+            row["activity_version"] = activity
+            let viewed = row["viewed_activity_version"] as? Int ?? 0
+            row["unread"] = activity > viewed
+            if let attention { row["attention_activity_version"] = attention; row["attention_unread"] = attention > viewed }
+            refreshInbox(&row)
+            put("view_states", "\(type):\(resource)", row)
+            persist()
+        }
+    }
+
+    /// Tower's derived inbox fields: hidden while nothing newer than the dismissal has happened; unread while attention or an override stands.
+    private func refreshInbox(_ row: inout [String: Any]) {
+        guard row["inbox_version"] != nil else { return }
+        let through = row["inbox_dismissed_activity_version"] as? Int
+        let current = row["attention_activity_version"] as? Int ?? row["activity_version"] as? Int ?? 0
+        row["inbox_dismissed"] = through.map { current <= $0 } ?? false
+        row["inbox_unread"] = row["attention_unread"] as? Bool == true || row["inbox_unread_activity_version"] is Int
+    }
+
+    /// A view write at or after the override's version ends it, and moves the inbox version on.
+    private func clearInboxOverride(_ row: inout [String: Any]) {
+        guard row["inbox_version"] != nil else { return }
+        if let override = row["inbox_unread_activity_version"] as? Int, (row["viewed_activity_version"] as? Int ?? 0) >= override {
+            row["inbox_unread_activity_version"] = NSNull()
+            row["inbox_version"] = (row["inbox_version"] as? Int ?? 0) + 1
+        }
+        refreshInbox(&row)
+    }
+
     public func viewState(type: String, resource: String) -> [String: Any]? { lock.withLock { table("view_states")["\(type):\(resource)"] } }
+
+    /// Replaces a stored row (another device changed it).
+    public func replaceViewState(type: String, resource: String, _ row: [String: Any]) {
+        lock.withLock { var row = row; refreshInbox(&row); put("view_states", "\(type):\(resource)", row); persist() }
+    }
 
     public func reactionRows() -> [[String: Any]] { lock.withLock { Array(table("reactions").values) } }
     public func taskComments(_ task: String) -> [[String: Any]] { lock.withLock { table("task_comments").values.filter { $0["task_id"] as? String == task } } }
@@ -499,8 +544,33 @@ public final class SampleWorkTower: @unchecked Sendable {
                                                  "encoding": "base64", "base64_data": b64]])
 
         case ("GET", 1, "resource-view-states"):
-            return page(table("view_states").values.sorted { ($0["resource_id"] as! String) < ($1["resource_id"] as! String) }, key: "states", query: query,
-                        extra: ["baseline_created": false])
+            return page(table("view_states").values.map { row -> [String: Any] in var row = row; refreshInbox(&row); return row }
+                .sorted { ($0["resource_id"] as! String) < ($1["resource_id"] as! String) }, key: "states", query: query, extra: ["baseline_created": false])
+        case ("PUT", 4, "resource-view-states") where p[3] == "inbox":
+            let key = "\(p[1]):\(p[2])"
+            guard var row = table("view_states")[key] else { return error(404, "resource_not_found") }
+            guard row["inbox_version"] != nil else { return error(404, "inbox_state_not_supported") }
+            guard let expected = object["expected_inbox_version"] as? Int, expected >= 0 else { return error(400, "validation_error") }
+            let hasDismissal = object["dismissed_activity_version"] != nil
+            let dismissal = object["dismissed_activity_version"] as? Int
+            let unread = object["unread"] as? Bool, viewedBody = object["viewed_activity_version"] as? Int
+            if unread == true && (dismissal != nil || viewedBody != nil) { return error(400, "validation_error") }
+            if unread == false && viewedBody == nil { return error(400, "validation_error") }
+            if expected != (row["inbox_version"] as? Int ?? 0) { refreshInbox(&row); return error(409, "inbox_version_conflict", ["state": row]) }
+            let activity = row["activity_version"] as? Int ?? 0
+            if let dismissal, dismissal > activity { return error(409, "activity_version_ahead") }
+            if hasDismissal { row["inbox_dismissed_activity_version"] = dismissal.map { max($0, row["inbox_dismissed_activity_version"] as? Int ?? 0) } ?? NSNull() }
+            if unread == true { row["inbox_dismissed_activity_version"] = NSNull(); row["inbox_unread_activity_version"] = activity }
+            if let viewedBody {
+                if viewedBody > activity { return error(409, "activity_version_ahead") }
+                row["viewed_activity_version"] = max(viewedBody, row["viewed_activity_version"] as? Int ?? 0)
+                row["unread"] = activity > (row["viewed_activity_version"] as? Int ?? 0)
+            }
+            row["inbox_version"] = (row["inbox_version"] as? Int ?? 0) + 1
+            if viewedBody != nil { clearInboxOverride(&row) } else { refreshInbox(&row) }
+            row["updated_at"] = now()
+            put("view_states", key, row)
+            return (200, ["state": row, "changed": true])
         case ("PUT", 3, "resource-view-states"):
             guard var row = table("view_states")["\(p[1]):\(p[2])"] else { return error(404, "resource_not_found") }
             let requested = object["viewed_activity_version"] as? Int ?? -1
@@ -510,6 +580,7 @@ public final class SampleWorkTower: @unchecked Sendable {
             row["unread"] = (row["activity_version"] as? Int ?? 0) > (row["viewed_activity_version"] as? Int ?? 0)
             if let attention = row["attention_activity_version"] as? Int { row["attention_unread"] = attention > (row["viewed_activity_version"] as? Int ?? 0) }
             row["row_version"] = (row["row_version"] as? Int ?? 1) + 1
+            clearInboxOverride(&row)
             put("view_states", "\(p[1]):\(p[2])", row)
             return (200, ["state": row, "changed": true])
         case ("POST", 2, "resource-view-states") where p[1] == "mark-viewed":
@@ -519,6 +590,7 @@ public final class SampleWorkTower: @unchecked Sendable {
                 guard var row = table("view_states")[key] else { return error(404, "resource_not_found") }
                 row["viewed_activity_version"] = row["activity_version"]; row["unread"] = false; row["attention_unread"] = false
                 row["row_version"] = (row["row_version"] as? Int ?? 1) + 1
+                clearInboxOverride(&row)
                 put("view_states", key, row)
                 states.append(row)
             }

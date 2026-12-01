@@ -1,0 +1,38 @@
+# Deck Inbox: five days, personal Done, Home parity
+
+Deck's Inbox and Home's Latest updates show what is happening in the selected scope (Home: the workspace) over the **latest five days**
+(`DeckActivity.windowDays`). The boundary is inclusive: a record exactly five days old is shown, and a timestamp that cannot be read
+is kept. Cards sort by activity time (newest first), then id. No "Needs you / In progress" categories.
+
+`DeckActivity.inbox(_:context:windowed:)` is the one projection. `windowed: false` is the full history that Deck's **Activity**
+toggle shows (older records, no dismissal, no Done / Mark unread). Source labels (`DeckActivity.sourceLabel`) read
+`Thread · #channel`, `Channel post · #channel`, `Task · <State> · #channel`, `Document · #channel`, `File · #channel`; a channel that
+cannot be named reads `Unavailable channel`. `DeckActivity.updateLine` is the one-line update (a chat's latest words, a task's
+"2 recent comments" / "Task updated", a document or file's reason and summary).
+
+## Done, Undo, Dismissed, Mark unread
+
+These are the viewer's own inbox state on Tower (capability `pg_resource_inbox_state`), never device-only and never the record,
+anyone else's inbox, chat or channel badges, Activity or notifications.
+
+- **Feature detection.** A view state row carries `inbox_version`. Without it (an older Tower) no Done or Mark unread control is
+  offered, and the store refuses to change such a row locally. Files have no view state, so no Done.
+- **Done** sends `PUT …/resource-view-states/:type/:id/inbox` with `expected_inbox_version` and `dismissed_activity_version` = the
+  activity version the card showed. It never sends or changes the viewed cursor. **Undo** (a few seconds after Done) sends an explicit
+  `dismissed_activity_version: null`. **Mark unread** sends `unread: true` alone (Tower clears the dismissal in the same step). Reading
+  the card again is the existing monotonic viewed write; Tower clears the override on it.
+- **Hidden rule.** A card is dismissed iff Tower says `inbox_dismissed` and `activity_version <= inbox_dismissed_activity_version`
+  (`ViewStateRecord.isInboxDismissed`), so any new activity resurfaces it, even before Tower says so. Dismissed cards stay in a
+  **Dismissed** section (same five days) where Mark unread restores them.
+- **Optimistic and conflicts.** `applyInboxLocally` shows the change at once and bumps the local `inbox_version` by one (row marked
+  `inbox_local`). Tower's inbox state replaces ours only with a newer version; a write's own reply or an `inbox_version_conflict`
+  state replaces an equal version (`authoritative`). A conflict is adopted, never blind-retried; any other refusal reverts the
+  optimistic change and drops the write (`WriteKind.inboxState`). Offline/retryable failures stay queued.
+- **Store.** Schema 13 adds `inbox_*` columns to `view_states` (idempotent migration).
+
+`SampleWorkTower` emulates the contract (`seedViewState(…, inbox: true)`, `bumpActivity`); `-AmbulandoFixtureInbox` seeds the Mac
+fixture with it. Tests: `InboxStateTests`, `DeckActivityTests` (window, scope isolation, dismissal, labels). The Mac check
+`-AmbulandoMacThreadRegression -AmbulandoUITestFixture -AmbulandoFixtureInbox -AmbulandoMacDeckInboxCheck` drives the cards'
+VoiceOver actions ("Done with this update", "Mark unread") and reads Tower's rows back.
+
+The live Tower must be rebuilt/restarted with commit `0cafad3` of wingman-tower before persistence can be shown live.

@@ -9,6 +9,7 @@ final class DeckActivityTests: XCTestCase {
 
     private func sources() -> DeckActivity.Sources {
         var s = DeckActivity.Sources()
+        s.now = ISO8601DateFormatter.tower.date(from: "2026-10-25T12:00:00.000Z")!
         s.channelScopes = [Fixtures.channel1: Fixtures.scopeA, Fixtures.channel2: Fixtures.scopeA, otherChannel: Fixtures.scopeB]
         s.threads = [
             .init(threadId: "t1", channelId: Fixtures.channel1, isThread: true, title: nil, rootBody: "Plan the launch\nmore", latestBody: "ok",
@@ -137,5 +138,68 @@ final class DeckActivityTests: XCTestCase {
         ])
         let archived = try await h.store.reader.deckThreads(workspaceId: w, channelIds: nil)
         XCTAssertTrue(archived.isEmpty, "archived summaries and their cached messages remain excluded")
+    }
+
+    // MARK: Five-day window, personal Done and source labels
+
+    func testWindowBoundaryIsInclusiveAndUnreadableTimesAreKept() {
+        let now = ISO8601DateFormatter.tower.date(from: "2026-10-25T12:00:00.000Z")!
+        XCTAssertTrue(DeckActivity.withinWindow("2026-10-20T12:00:00.000Z", now: now), "exactly five days old is shown")
+        XCTAssertFalse(DeckActivity.withinWindow("2026-10-20T11:59:59.999Z", now: now), "a millisecond older is not")
+        XCTAssertTrue(DeckActivity.withinWindow("2026-10-24T00:00:00Z", now: now), "a stamp without fractions reads too")
+        XCTAssertTrue(DeckActivity.withinWindow("not a time", now: now), "an unreadable stamp is kept, never silently hidden")
+        var s = sources()
+        s.now = ISO8601DateFormatter.tower.date(from: "2026-10-29T00:00:00.000Z")!   // t1 at 10-24T10:00 is 4.6 days old, f1 (10-21) is 8 days
+        let windowed = DeckActivity.inbox(s, context: .home).map(\.recordId)
+        XCTAssertFalse(windowed.contains("f1"))
+        XCTAssertTrue(windowed.contains("t1"))
+        s.now = ISO8601DateFormatter.tower.date(from: "2026-11-30T00:00:00.000Z")!
+        XCTAssertTrue(DeckActivity.inbox(s, context: .home).isEmpty, "nothing in the last five days")
+        XCTAssertEqual(DeckActivity.inbox(s, context: .home, windowed: false).count, 6, "Activity keeps the full history")
+    }
+
+    func testWindowKeepsScopeIsolationAndStableOrder() {
+        var s = sources()
+        s.now = ISO8601DateFormatter.tower.date(from: "2026-10-25T12:00:00.000Z")!
+        s.threads.append(.init(threadId: "t0", channelId: Fixtures.channel1, isThread: true, title: "Same time", rootBody: nil, latestBody: "x",
+                               latestAt: "2026-10-24T10:00:00.000Z", messageCount: 1))
+        let a = DeckActivity.inbox(s, context: WorkContext(scopeId: Fixtures.scopeA)).map(\.id)
+        XCTAssertEqual(a.filter { $0 == "chat:t0" || $0 == "chat:t1" }, ["chat:t0", "chat:t1"], "equal times order by id")
+        XCTAssertFalse(a.contains("chat:t2"), "another scope's activity never shows")
+        XCTAssertFalse(a.contains("file:f1"))
+    }
+
+    func testDismissalHidesUntilNewerActivityAndMarkUnreadBringsItBack() {
+        func state(_ activity: Int, dismissed: Bool, through: Int?, unreadThrough: Int? = nil, inbox: Int? = 3) -> ViewStateRecord {
+            var v = ViewStateRecord(workspaceId: w, resourceType: .thread, resourceId: "t1", scopeId: nil, channelId: nil, activityVersion: activity,
+                                    viewedActivityVersion: activity, updatedAt: "")
+            v.inboxVersion = inbox; v.inboxDismissed = dismissed; v.inboxDismissedActivityVersion = through; v.inboxUnreadActivityVersion = unreadThrough
+            return v
+        }
+        func item(_ v: ViewStateRecord) -> DeckActivity.Item {
+            var s = sources(); s.viewStates = [v]
+            return DeckActivity.inbox(s, context: .home).first { $0.recordId == "t1" }!
+        }
+        XCTAssertTrue(item(state(4, dismissed: true, through: 4)).isDismissed)
+        XCTAssertFalse(item(state(5, dismissed: true, through: 4)).isDismissed, "new activity after Done resurfaces the card even before Tower says so")
+        XCTAssertFalse(item(state(4, dismissed: false, through: 4)).isDismissed, "only Tower's verdict dismisses")
+        let unread = item(state(4, dismissed: false, through: nil, unreadThrough: 4))
+        XCTAssertTrue(unread.isUnread, "marked unread shows unread although the cursor is read")
+        XCTAssertFalse(unread.isDismissed)
+        XCTAssertFalse(item(state(4, dismissed: false, through: nil)).isUnread)
+    }
+
+    func testSourceLabelsNameTheKindAndChannel() {
+        let labels = [Fixtures.channel1: "design"]
+        let items = DeckActivity.inbox(sources(), context: .home, windowed: false)
+        func label(_ id: String) -> String { DeckActivity.sourceLabel(items.first { $0.recordId == id }!, channelLabels: labels) }
+        XCTAssertEqual(label("t1"), "Thread · #design")
+        XCTAssertEqual(label("t2"), "Thread · Unavailable channel", "a channel that cannot be named gets the neutral fallback")
+        XCTAssertEqual(label("k-open"), "Task · Review · Unavailable channel")
+        XCTAssertEqual(label("d1"), "Document · #design")
+        XCTAssertEqual(label("f1"), "File · Unavailable channel")
+        XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "k-open" }!), "2 recent comments")
+        XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "t1" }!), "ok")
+        XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "d1" }!), "1 unresolved comment · Draft")
     }
 }

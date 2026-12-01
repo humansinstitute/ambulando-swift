@@ -1266,14 +1266,15 @@ final class AppModel {
         let boundary = selectedWorkspaceBoundary
         Task {
             guard let state = try? await store.reader.viewState(workspaceId: workspace.id, type: type, id: id),
-                  state.unread || state.needsAttention, boundary == selectedWorkspaceBoundary else { return }
+                  state.unread || state.needsAttention || state.inboxMarkedUnread, boundary == selectedWorkspaceBoundary else { return }
             markRead([state], in: workspace)
         }
     }
 
     /// Marks records read: on this iPhone at once, and on Tower through the durable write queue.
     func markRead(_ resources: [ViewStateRecord], in workspace: WorkspaceRecord) {
-        let unread = resources.filter { $0.unread || $0.needsAttention }
+        // A card the viewer marked unread is read again here too: the viewed write is what ends Tower's override.
+        let unread = resources.filter { $0.unread || $0.needsAttention || $0.inboxMarkedUnread }
         guard !unread.isEmpty, let store, let writes, let connection, workspace.id == selectedWorkspace?.id, workspace.appNpub == selectedWorkspace?.appNpub, selectedWorkspaceBoundary != nil else { return }
         Task {
             try? await store.writer.markViewedLocally(workspaceId: workspace.id, unread.map { ($0.resourceType, $0.resourceId, $0.activityVersion) })
@@ -1283,6 +1284,25 @@ final class AppModel {
                 _ = try? await writes.submit(WriteIntent(kind: .viewMark, targetId: chunk.count == 1 ? chunk[0].resourceId : nil, payload: ["resources": list]),
                                              connection: connection, workspace: workspace)
             }
+        }
+    }
+
+    /// Done, Undo or Mark unread on a Home or Deck card: shown at once, then one compare-and-set write against the inbox version the
+    /// card showed. Without Tower's inbox state (an older Tower) nothing is changed, so a control can never act on nothing. It is the
+    /// viewer's own: never the record, anyone else's inbox, chat or channel badges, Activity or notifications.
+    func changeInbox(_ state: ViewStateRecord, _ change: InboxChange, in workspace: WorkspaceRecord) {
+        guard let version = state.inboxVersion, let store, let writes, let connection, workspace.id == selectedWorkspace?.id,
+              workspace.appNpub == selectedWorkspace?.appNpub, selectedWorkspaceBoundary != nil else { return }
+        var payload: [String: any Sendable] = ["resource_type": state.resourceType.rawValue, "resource_id": state.resourceId, "expected_inbox_version": max(0, version)]
+        switch change {
+        case .dismiss(let through): payload["dismissed_activity_version"] = through
+        case .restore: payload["dismissed_activity_version"] = NSNull()
+        case .markUnread: payload["unread"] = true
+        }
+        Task {
+            try? await store.writer.applyInboxLocally(workspaceId: workspace.id, type: state.resourceType, id: state.resourceId, change: change)
+            do { try await writes.submit(WriteIntent(kind: .inboxState, targetId: state.resourceId, payload: payload), connection: connection, workspace: workspace) }
+            catch { notice = error.localizedDescription }
         }
     }
 

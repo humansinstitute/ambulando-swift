@@ -28,6 +28,9 @@ public enum DeckActivity {
         public let taskState: String?
         /// Chat: false for a channel post stored without a thread id (it opens the channel).
         public var isThread = true
+        /// The viewer's personal "done with this" for Home and Deck. Never touches the record, anyone else's inbox, chat or
+        /// channel badges, Activity or notifications.
+        public var isDismissed = false
         /// Lower-cased text searched by the Inbox search field.
         public let searchText: String
         public var id: String { "\(kind.rawValue):\(recordId)" }
@@ -85,7 +88,7 @@ public enum DeckActivity {
                                      channelScopes: [String: String]) -> [ViewStateRecord] {
         states.filter { state in
             let kind: Kind = switch state.resourceType { case .thread: .chat; case .task: .task; case .document: .document }
-            guard kinds.contains(kind), state.underlyingUnread || state.needsAttention else { return false }
+            guard kinds.contains(kind), state.underlyingUnread || state.needsAttention || state.inboxMarkedUnread else { return false }
             guard let scope = context.scopeId else { return true }
             if let channel = context.channelId { return state.channelId == channel }
             return (state.scopeId ?? state.channelId.flatMap { channelScopes[$0] }) == scope
@@ -103,9 +106,22 @@ public enum DeckActivity {
         return readResources(visible, kinds: kinds, context: context, channelScopes: channelScopes)
     }
 
-    /// Every Deck Inbox item in `context`, newest first.
-    public static func inbox(_ sources: Sources, context: WorkContext) -> [Item] {
-        let unread = Dictionary(sources.viewStates.map { ("\($0.resourceType.rawValue):\($0.resourceId)", $0.unread) }, uniquingKeysWith: { a, b in a || b })
+    /// Deck and Home show the latest five days of activity; older records stay reachable from Activity and search.
+    public static let windowDays = 5
+
+    /// True when `activityAt` is inside the window ending at `now` (inclusive: exactly five days old is still shown). A time
+    /// that cannot be read is kept rather than hidden, so a malformed stamp never silently removes a record.
+    public static func withinWindow(_ activityAt: String, now: Date) -> Bool {
+        guard let at = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return true }
+        return at >= now.addingTimeInterval(-Double(windowDays) * 24 * 60 * 60)
+    }
+
+    /// Every Deck Inbox item in `context`, newest first: the latest five days for Deck and Home, or the full history
+    /// (`windowed: false`) for Activity.
+    public static func inbox(_ sources: Sources, context: WorkContext, windowed: Bool = true) -> [Item] {
+        // Unread as Home and Deck show it: new activity, or marked unread by the viewer (the override Tower keeps for them).
+        let unread = Dictionary(sources.viewStates.map { ("\($0.resourceType.rawValue):\($0.resourceId)", $0.unread || $0.inboxMarkedUnread) }, uniquingKeysWith: { a, b in a || b })
+        let dismissed = Dictionary(sources.viewStates.map { ("\($0.resourceType.rawValue):\($0.resourceId)", $0.isInboxDismissed) }, uniquingKeysWith: { a, b in a || b })
         let mutedChannels = Set(sources.viewStates.filter(\.channelMentionsOnly).compactMap(\.channelId))
         let working = workingKeys(sources.activities, now: sources.now)
         func showsWorking(_ key: String, _ channelId: String?) -> Date? {
@@ -124,6 +140,7 @@ public enum DeckActivity {
                               title: title, subtitle: MentionCodec.plain(thread.latestBody), reason: thread.messageCount == 0 ? "Conversation updated" : thread.messageCount == 1 ? "1 message" : "\(thread.messageCount) messages",
                               activityAt: thread.latestAt, isUnread: unread["thread:\(thread.threadId)"] == true,
                               workingUntil: showsWorking("thread:\(thread.threadId)", thread.channelId), taskState: nil, isThread: thread.isThread,
+                              isDismissed: dismissed["thread:\(thread.threadId)"] == true,
                               searchText: [title, thread.latestBody, thread.rootBody ?? ""].joined(separator: " ").lowercased()))
         }
         for task in sources.tasks where matches(task.scopeId, task.channelId) {
@@ -141,6 +158,7 @@ public enum DeckActivity {
                               reason: commentDrove ? "\(comments!.count) recent \(comments!.count == 1 ? "comment" : "comments")"
                                                    : (task.updatedAt.isEmpty ? "Task created" : "Task updated"),
                               activityAt: activity, isUnread: isUnread, workingUntil: showsWorking("task:\(task.id)", task.channelId), taskState: task.state,
+                              isDismissed: dismissed["task:\(task.id)"] == true,
                               searchText: [task.title, task.description ?? "", task.state, label].joined(separator: " ").lowercased()))
         }
         for doc in sources.docs where !doc.archived && matches(doc.scopeId, doc.channelId) {
@@ -153,6 +171,7 @@ public enum DeckActivity {
                               title: doc.title.isEmpty ? "Untitled document" : doc.title, subtitle: doc.summary ?? "Document",
                               reason: open > 0 ? "\(open) unresolved \(open == 1 ? "comment" : "comments")" : (doc.updatedAt.isEmpty ? "Document created" : "Document updated"),
                               activityAt: activity, isUnread: unread["document:\(doc.id)"] == true, workingUntil: showsWorking("document:\(doc.id)", doc.channelId), taskState: nil,
+                              isDismissed: dismissed["document:\(doc.id)"] == true,
                               searchText: [doc.title, doc.summary ?? ""].joined(separator: " ").lowercased()))
         }
         for file in sources.files where !file.archived && matches(file.scopeId, file.channelId) {
@@ -163,7 +182,36 @@ public enum DeckActivity {
                               activityAt: activity, isUnread: false, workingUntil: nil, taskState: nil,
                               searchText: [file.displayName, file.description ?? "", file.contentType ?? ""].joined(separator: " ").lowercased()))
         }
-        return items.sorted { a, b in a.activityAt != b.activityAt ? a.activityAt > b.activityAt : a.id < b.id }
+        return items.filter { !windowed || withinWindow($0.activityAt, now: sources.now) }
+            .sorted { a, b in a.activityAt != b.activityAt ? a.activityAt > b.activityAt : a.id < b.id }
+    }
+
+    /// Shown where a record's channel cannot be named (not synced yet, or no longer visible to this person).
+    public static let unavailableSource = "Unavailable channel"
+
+    /// The source line of a card: what it is, then where it lives, so a row reads at a glance in Deck, Home and Activity
+    /// ("Thread · #design", "Task · Review · #launch"). A channel this person cannot name gets a neutral fallback, never the
+    /// record's id or private text.
+    public static func sourceLabel(_ item: Item, channelLabels: [String: String]) -> String {
+        let channel = item.channelId.map { id in channelLabels[id].map { "#\($0)" } ?? unavailableSource }
+        let kind: String = switch item.kind {
+        case .chat: item.isThread ? "Thread" : "Channel post"
+        case .task: "Task · \(item.subtitle)"
+        case .document: "Document"
+        case .file: "File"
+        }
+        return [kind, channel].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// What changed, in one line: a conversation's latest words, otherwise the reason it is here with the document or file summary.
+    public static func updateLine(_ item: Item) -> String {
+        switch item.kind {
+        case .chat: item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? item.reason : item.subtitle
+        case .task: item.reason
+        case .document, .file:
+            item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || item.subtitle == "Document" || item.subtitle == "File"
+                ? item.reason : "\(item.reason) · \(item.subtitle)"
+        }
     }
 
     /// The web's type toggles and search: any combination of kinds, then a case-insensitive substring match.

@@ -49,10 +49,12 @@ extension WriteSender {
                 }
             }
             if !settled { return .retryable(status: 409, code: "view_state_conflict", message: "Your read position changed on another device; will retry.") }
-            ack.viewStates.append(ViewStateRecord(workspaceId: state.workspaceId, resourceType: state.resourceType, resourceId: state.resourceId, scopeId: state.scopeId,
-                                                  channelId: state.channelId, activityVersion: state.activityVersion, viewedActivityVersion: max(wanted, state.viewedActivityVersion),
-                                                  attentionActivityVersion: state.attentionActivityVersion, mentionActivityVersion: state.mentionActivityVersion,
-                                                  channelMentionsOnly: state.channelMentionsOnly, rowVersion: state.rowVersion, updatedAt: state.updatedAt))
+            var advanced = ViewStateRecord(workspaceId: state.workspaceId, resourceType: state.resourceType, resourceId: state.resourceId, scopeId: state.scopeId,
+                                           channelId: state.channelId, activityVersion: state.activityVersion, viewedActivityVersion: max(wanted, state.viewedActivityVersion),
+                                           attentionActivityVersion: state.attentionActivityVersion, mentionActivityVersion: state.mentionActivityVersion,
+                                           channelMentionsOnly: state.channelMentionsOnly, rowVersion: state.rowVersion, updatedAt: state.updatedAt)
+            advanced.copyInbox(from: state)
+            ack.viewStates.append(advanced)
         }
         return .done(ack)
     }

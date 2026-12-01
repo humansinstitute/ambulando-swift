@@ -1,0 +1,92 @@
+#if DEBUG
+import AmbulandoCore
+import AppKit
+
+/// Deck's Inbox and Home's Latest updates: the five-day cards with source labels, and the viewer's personal Done, Undo, Dismissed
+/// and Mark unread against the sample Tower's `inbox_version` contract (`-AmbulandoFixtureInbox`). Done and Mark unread are driven
+/// through the cards' own VoiceOver actions (the same actions the menu runs); Tower's stored rows are read back after each change.
+extension MacThreadRegression {
+    private static func rows(_ window: NSWindow) -> [NSObject] { findAll(window, "deck.inbox.item") }
+
+    private static func label(_ node: NSObject) -> String { value(node, "AXDescription") as? String ?? "" }
+
+    private static func rowCount(_ window: NSWindow, containing text: String) -> Int { rows(window).filter { label($0).contains(text) }.count }
+
+    /// Runs the named custom accessibility action on a card, as VoiceOver's actions rotor does.
+    private static func perform(_ node: NSObject, action name: String) throws {
+        let names = node.accessibilityActionNames()
+        guard let match = names.first(where: { $0.rawValue.contains(name) }) else {
+            throw Failure(description: "Card has no \"\(name)\" action; offers \(names.map(\.rawValue))")
+        }
+        node.accessibilityPerformAction(match)
+        print("ACTION \(name)"); fflush(stdout)
+    }
+
+    private static func waitUntil(_ what: String, seconds: Double = 12, _ condition: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        throw Failure(description: "Timed out: \(what)")
+    }
+
+    static func deckInboxCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let tower = model.fixture?.tower.work,
+              ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureInbox") else {
+            throw Failure(description: "Deck inbox check requires the isolated Test app with -AmbulandoFixtureInbox")
+        }
+        let thread = FixtureTower.uuid(39, "f1c7bbbb")
+        window.setFrame(NSRect(x: 20, y: 20, width: 1400, height: 1000), display: true)
+        model.selectContext(.home); model.mode = .deck
+        try await waitFor(window, "deck.inbox.item", "Inbox cards", seconds: 30)
+        try await waitUntil("a thread card with its source label") { rowCount(window, containing: "Thread · #") >= 1 }
+        try await waitUntil("a task card with state and channel") { rowCount(window, containing: "Task · ") >= 1 }
+        try require(containsText(window, "Latest 5 days"), "the Inbox says it shows the latest five days")
+        print("INBOX labels=\(rows(window).map(label))")
+        try snapshot(window, model: model, name: "deck-inbox-five-days")
+
+        // Done: the card leaves the Inbox at once, Undo appears, Tower keeps the dismissal, and the cursor is untouched.
+        let before = rows(window).count
+        guard let card = rows(window).first(where: { label($0).contains("Thread · ") }) else { throw Failure(description: "No thread card") }
+        let title = label(card)
+        try perform(card, action: "Done with this update")
+        try await waitUntil("the card leaves the Inbox") { rows(window).count == before - 1 && !rows(window).contains { label($0) == title } }
+        try await waitFor(window, "deck.inbox.undoBar", "Undo notice")
+        try await waitFor(window, "deck.inbox.dismissedToggle", "Dismissed section")
+        try await waitUntil("Tower holds the dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true }
+        let dismissed = tower.viewState(type: "thread", resource: thread)!
+        try require(dismissed["viewed_activity_version"] as? Int == 2, "Done sends no viewed change")
+        try require(dismissed["inbox_dismissed_activity_version"] as? Int == 4, "dismissed through the activity version the card showed")
+        try snapshot(window, model: model, name: "deck-inbox-dismissed")
+
+        // Undo restores it.
+        try press(window, "deck.inbox.undo")
+        try await waitUntil("Undo brings the card back") { rows(window).count == before }
+        try await waitUntil("Tower holds the restore") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == false }
+
+        // Done again, then the Dismissed section lists it and Mark unread brings it back.
+        guard let again = rows(window).first(where: { label($0) == title }) else { throw Failure(description: "Card missing after Undo") }
+        try perform(again, action: "Done with this update")
+        try await waitFor(window, "deck.inbox.dismissedToggle", "Dismissed section")
+        try press(window, "deck.inbox.dismissedToggle")
+        try await waitUntil("the dismissed card is listed, marked dismissed") { rows(window).contains { label($0) == title + ", dismissed" || label($0).hasSuffix(", dismissed") } }
+        guard let listed = rows(window).first(where: { label($0).hasSuffix(", dismissed") }) else { throw Failure(description: "No dismissed card") }
+        try perform(listed, action: "Mark unread")
+        try await waitUntil("Mark unread restores the card to the Inbox") { !rows(window).contains { label($0).hasSuffix(", dismissed") } && rows(window).contains { label($0).contains(", unread") } }
+        try await waitUntil("Tower holds the override and no dismissal") {
+            let row = tower.viewState(type: "thread", resource: thread)
+            return row?["inbox_unread"] as? Bool == true && row?["inbox_dismissed"] as? Bool == false
+        }
+        try require(tower.viewState(type: "thread", resource: thread)?["viewed_activity_version"] as? Int == 2, "the viewed cursor is never lowered")
+
+        // Home's Latest updates shows the same cards, labels and state.
+        model.selectContext(.home); model.mode = .deck; model.deckSurface = .home
+        try await waitFor(window, "home.latest", "Home Latest updates", seconds: 20)
+        try await waitUntil("Home shows labelled cards") { containsText(window, "Thread · #") }
+        try require(containsText(window, "Latest updates"), "Home heading")
+        try snapshot(window, model: model, name: "home-latest-updates")
+        print("PASS DECK_INBOX five-day cards, source labels, Done/Undo/Dismissed/Mark unread against Tower's inbox state, Home parity")
+    }
+}
+#endif

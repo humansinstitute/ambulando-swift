@@ -17,6 +17,8 @@ public enum WriteKind: String, Sendable, Codable, CaseIterable {
     case reactionAdd = "reaction.add"
     case reactionRemove = "reaction.remove"
     case viewMark = "view.mark"
+    /// The viewer's personal Home/Deck inbox state: dismiss, restore or mark unread (`PUT /resource-view-states/:type/:id/inbox`).
+    case inboxState = "inbox.state"
     case fileUpload = "file.upload"
     /// Pin or unpin a thread, task, document or channel for this viewer (`PUT /me/pins/:type/:id`).
     case pinSet = "pin.set"
@@ -80,6 +82,8 @@ public struct WriteAcknowledgement: Sendable {
     public var reactions: [ReactionRecord] = []
     public var removedReactionIds: [String] = []
     public var viewStates: [ViewStateRecord] = []
+    /// The view states are Tower's answer to this very write (or its conflict), so they confirm an equal inbox version.
+    public var viewStatesAuthoritative = false
     public var files: [FileRecord] = []
     public var docs: [DocRecord] = []
     public var pins: [PinRecord] = []
@@ -185,7 +189,7 @@ extension StoreWriter {
         // Rows with their own upsert rules (comments, files, view states) use them after the retire commit.
         if !ack.comments.isEmpty { try await upsertComments(workspaceId: workspaceId, ack.comments) }
         if !ack.files.isEmpty { try await upsertFiles(workspaceId: workspaceId, ack.files) }
-        if !ack.viewStates.isEmpty { try await upsertViewStates(workspaceId: workspaceId, ack.viewStates) }
+        if !ack.viewStates.isEmpty { try await upsertViewStates(workspaceId: workspaceId, ack.viewStates, authoritative: ack.viewStatesAuthoritative) }
         if !ack.notifications.isEmpty || !ack.confirmedNotificationIds.isEmpty {
             if let owner {
                 for item in ack.notifications where item.workspaceId == workspaceId { try await acknowledgeNotification(connectionId: owner, workspaceId: workspaceId, item) }
@@ -194,9 +198,11 @@ extension StoreWriter {
         }
     }
 
-    public func discardWrite(id: String) async throws {
+    /// `force` also removes a write that is being sent (the sender dropping one Tower refused).
+    public func discardWrite(id: String, force: Bool = false) async throws {
         let workspace = try writeWorkspace(id)
-        try db.prepare("DELETE FROM writes WHERE id = ? AND state <> ?").run([.text(id), .text(WriteState.sending.rawValue)])
+        if force { try db.prepare("DELETE FROM writes WHERE id = ?").run([.text(id)]) }
+        else { try db.prepare("DELETE FROM writes WHERE id = ? AND state <> ?").run([.text(id), .text(WriteState.sending.rawValue)]) }
         if let workspace { await emit([ChangeKey(.writes, workspace)]) }
     }
 

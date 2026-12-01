@@ -21,14 +21,14 @@ struct HomeView: View {
                             HomeGoalsSection(workspace: workspace).frame(maxWidth: .infinity, alignment: .topLeading)
                             VStack(alignment: .leading, spacing: 32) {
                                 HomeBriefing(workspace: workspace)
-                                HomeLatestChats(workspace: workspace, store: store)
+                                HomeLatestUpdates(workspace: workspace, store: store)
                             }
                             .frame(width: min(440, geometry.size.width * 0.38))
                         }
                     } else {
                         HomeGoalsSection(workspace: workspace)
                         HomeBriefing(workspace: workspace)
-                        HomeLatestChats(workspace: workspace, store: store)
+                        HomeLatestUpdates(workspace: workspace, store: store)
                     }
                 }
                 .padding(.horizontal, 24).padding(.vertical, 16)
@@ -384,89 +384,61 @@ private struct HomeBriefing: View {
     }
 }
 
-private struct HomeLatestSnapshot: Equatable, Sendable {
-    var items: [DeckActivity.Item] = []
-    var labels: [String: String] = [:]
-}
-
-/// The five most recently active chats across the workspace, from the same synced activity as the Deck Inbox.
-private struct HomeLatestChats: View {
+/// Home's Latest updates: the same five-day Deck cards, source labels and personal Done / Mark unread, across the workspace.
+private struct HomeLatestUpdates: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let store: LocalStore
-    @State private var snapshot = LiveQuery<HomeLatestSnapshot>(initial: HomeLatestSnapshot())
-    static let limit = 5
+    @State private var snapshot = LiveQuery<DeckInboxSnapshot>(initial: DeckInboxSnapshot())
+    @State private var undo: DeckActivity.Item?
+    @State private var showDismissed = false
+    static let limit = 10
 
     var body: some View {
+        let actions = InboxCardActions(workspace: workspace, viewStates: snapshot.value.viewStates, model: model, onDismissed: { undo = $0 })
+        let rows = snapshot.value.items.filter { !$0.isDismissed }
+        let dismissed = snapshot.value.items.filter(\.isDismissed)
         VStack(alignment: .leading, spacing: 10) {
-            HomeHeading(title: "Latest")
-            if snapshot.value.items.isEmpty {
-                Text(snapshot.loaded ? "No recent chats." : "Loading chats…").font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
+            HomeHeading(title: "Latest updates")
+            if let undo { InboxUndoNotice(item: undo, onUndo: { actions.undo($0) }, onExpire: { self.undo = nil }) }
+            if rows.isEmpty {
+                Text(!snapshot.loaded ? "Loading updates…" : dismissed.isEmpty ? "Nothing new in the last \(DeckActivity.windowDays) days."
+                     : "All caught up. Updates you dismissed are under Dismissed.")
+                    .font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground).accessibilityIdentifier("home.latest.empty")
             }
-            ForEach(snapshot.value.items) { item in card(item) }
+            ForEach(rows.prefix(Self.limit)) { item in
+                DeckInboxRow(item: item, labels: snapshot.value.channelLabels, workspace: workspace, actions: actions, showsDeckActions: false,
+                             identifier: item.kind == .chat ? "home.latest.chat" : "home.latest.item")
+            }
+            if !dismissed.isEmpty {
+                DismissedHeader(count: dismissed.count, open: showDismissed) { showDismissed.toggle() }
+                if showDismissed {
+                    ForEach(dismissed) { item in
+                        DeckInboxRow(item: item, labels: snapshot.value.channelLabels, workspace: workspace, actions: actions, showsDeckActions: false,
+                                     identifier: item.kind == .chat ? "home.latest.chat" : "home.latest.item")
+                    }
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.latest")
         .task(id: workspace.id) { start() }
     }
 
-    private func card(_ item: DeckActivity.Item) -> some View {
-        let w = workspace.id
-        let route: WorkRoute = item.isThread && item.channelId != nil
-            ? .thread(workspaceId: w, channelId: item.channelId!, threadId: item.recordId)
-            : .channel(workspaceId: w, channelId: item.channelId ?? item.recordId)
-        let channel = item.channelId.flatMap { snapshot.value.labels[$0] }.map { "#\($0)" } ?? "Chat"
-        return ThreadRouteLink(route: route) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(channel).font(.amb(.caption).weight(.semibold)).foregroundStyle(DeckInbox.tint(.chat)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(ChatTime.label(item.activityAt)).font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
-                }
-                Text(item.title).font(.amb(.subheadline).weight(item.isUnread ? .semibold : .regular)).foregroundStyle(Amb.foreground)
-                    .lineLimit(2).multilineTextAlignment(.leading)
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
-                }
-                if item.workingUntil != nil { DeckWorkingLabel(until: item.workingUntil) }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(item.isUnread ? Amb.primary.opacity(0.7) : Amb.border, lineWidth: item.isUnread ? 1.2 : 0.8))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(channel): \(item.title)\(item.isUnread ? ", unread" : "")")
-        .accessibilityIdentifier("home.latest.chat")
-    }
-
     private func start() {
-        let w = workspace.id, store = store, viewer = model.connection?.signerNpub, limit = Self.limit
+        let w = workspace.id, store = store, viewer = model.connection?.signerNpub
         let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
         snapshot.start(store: store, matches: { key in
             (key.workspaceId == w || key.workspaceId == nil)
-                && [.access, .threads, .messages, .viewStates, .channels, .agents, .members, .profiles, .attentionPreferences].contains(key.table)
+                && [.access, .threads, .messages, .tasks, .docs, .files, .viewStates, .comments, .channels, .agents, .members, .profiles, .attentionPreferences].contains(key.table)
         }) {
-            var sources = DeckActivity.Sources()
-            let channelRows = try await store.reader.channels(workspaceId: w)
-            let names = try await store.reader.people(workspaceId: w).names
-            sources.channelScopes = Dictionary(channelRows.map { ($0.id, $0.scopeId) }, uniquingKeysWith: { a, _ in a })
-            sources.threads = try await store.reader.deckThreads(workspaceId: w, channelIds: nil)
-            sources.viewStates = try await store.reader.viewStates(workspaceId: w)
-            sources.activities = try await store.reader.agentActivities(workspaceId: w, channelIds: nil)
-            sources.now = ServerClock.shared.now(origin: origin)
-            let types = try await store.reader.attentionTypes(workspaceId: w)
-            // One card per conversation (a thread, or a channel's own posts), even if the feed repeats one.
-            var seen = Set<String>()
-            let chats = types.deck(DeckActivity.inbox(sources, context: .home)).filter { item in
-                item.kind == .chat && seen.insert(item.isThread ? "thread:\(item.recordId)" : "channel:\(item.channelId ?? item.recordId)").inserted
-            }
-            return HomeLatestSnapshot(items: Array(chats.prefix(limit)),
-                                      labels: Dictionary(channelRows.map { ($0.id, SidebarNavigation.label($0, viewerNpub: viewer, names: names)) }, uniquingKeysWith: { a, _ in a }))
+            try await DeckInboxLoader.load(store: store, workspaceId: w, context: .home, viewer: viewer, origin: origin)
         }
+        model.openInbox(workspace)
         model.openDeckActivity(workspace, channelIds: model.navigation.value.channels(in: .home).map(\.id))
+        model.openTasks(workspace, scopeId: nil)
+        model.openDocs(workspace, scopeId: nil)
+        model.openFiles(workspace, scopeId: nil)
     }
 }
 #endif

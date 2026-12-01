@@ -115,9 +115,9 @@ final class UnreadAttentionTests: XCTestCase {
         let c = Fixtures.channel1
         s.threads = [.init(threadId: "thread", channelId: c, isThread: true, title: "Research", rootBody: "root", latestBody: "ordinary", latestAt: "2026-11-01", messageCount: 3)]
         s.viewStates = [.init(workspaceId: Fixtures.workspaceId, resourceType: .thread, resourceId: "thread", scopeId: Fixtures.scopeA, channelId: c, activityVersion: 9, viewedActivityVersion: 3, attentionActivityVersion: 9, mentionActivityVersion: 2, channelMentionsOnly: true, updatedAt: "")]
-        var items = DeckActivity.inbox(s, context: .home)
+        var items = DeckActivity.inbox(s, context: .home, windowed: false)
         XCTAssertEqual(items.count, 1); XCTAssertFalse(items[0].isUnread)
         s.viewStates = [.init(workspaceId: Fixtures.workspaceId, resourceType: .thread, resourceId: "thread", scopeId: Fixtures.scopeA, channelId: c, activityVersion: 9, viewedActivityVersion: 3, mentionActivityVersion: 5, channelMentionsOnly: true, updatedAt: "")]
-        items = DeckActivity.inbox(s, context: .home); XCTAssertTrue(items[0].isUnread)
+        items = DeckActivity.inbox(s, context: .home, windowed: false); XCTAssertTrue(items[0].isUnread)
     }
 }

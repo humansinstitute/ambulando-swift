@@ -299,6 +299,27 @@ public struct ViewStateRecord: Sendable, Equatable, Identifiable {
     public let mentionActivityVersion: Int?
     public let channelMentionsOnly: Bool
     public var attentionEligible = true
+    /// The viewer's personal Home/Deck inbox state (Tower capability `pg_resource_inbox_state`). `inboxVersion` is nil from a Tower
+    /// without it, which is also how the client knows not to offer Done or Mark unread. It is the compare-and-set token of
+    /// `PUT .../inbox`, separate from the monotonic viewed cursor.
+    public var inboxVersion: Int?
+    /// The activity version the viewer dismissed the card through; nil when never dismissed or restored.
+    public var inboxDismissedActivityVersion: Int?
+    /// The version-bound "marked unread" override; nil once a later read clears it.
+    public var inboxUnreadActivityVersion: Int?
+    /// Tower's verdict: the card is hidden from Home and Deck (never from Activity, chat badges or notifications).
+    public var inboxDismissed = false
+    /// Tower's verdict: attention-unread or marked unread by the viewer (the raw attention counter is unchanged).
+    public var inboxUnreadFlag = false
+    /// True while this device holds an optimistic inbox change Tower has not confirmed yet.
+    public var inboxLocal = false
+    /// Home and Deck can offer Done and Mark unread for this resource.
+    public var supportsInbox: Bool { inboxVersion != nil }
+    /// The viewer marked this unread (Tower's override, or a local one not yet confirmed).
+    public var inboxMarkedUnread: Bool { inboxUnreadActivityVersion != nil }
+    /// Hidden from Home and Deck: dismissed, and nothing newer has happened since (new activity resurfaces the card even
+    /// before Tower says so).
+    public var isInboxDismissed: Bool { inboxDismissed && activityVersion <= (inboxDismissedActivityVersion ?? -1) }
     public var unread: Bool { attentionEligible && (channelMentionsOnly ? (mentionActivityVersion ?? 0) > viewedActivityVersion : underlyingUnread) }
     public var needsAttention: Bool { attentionEligible && (channelMentionsOnly ? (mentionActivityVersion ?? 0) : (attentionActivityVersion ?? 0)) > viewedActivityVersion }
 
@@ -313,6 +334,11 @@ public struct ViewStateRecord: Sendable, Equatable, Identifiable {
         mentionActivityVersion = flexibleInt(o["mention_activity_version"])
         channelMentionsOnly = o["channel_mentions_only"] as? Bool ?? false
         rowVersion = flexibleInt(o["row_version"]) ?? 0; updatedAt = (o["updated_at"] as? String) ?? ""
+        inboxVersion = flexibleInt(o["inbox_version"])
+        inboxDismissedActivityVersion = flexibleInt(o["inbox_dismissed_activity_version"])
+        inboxUnreadActivityVersion = flexibleInt(o["inbox_unread_activity_version"])
+        inboxDismissed = o["inbox_dismissed"] as? Bool ?? false
+        inboxUnreadFlag = o["inbox_unread"] as? Bool ?? false
     }
 
     public init(workspaceId: String, resourceType: ResourceType, resourceId: String, scopeId: String?, channelId: String?, activityVersion: Int,
@@ -432,5 +458,14 @@ public struct MessageAttachment: Sendable, Equatable, Codable, Hashable {
                                      mimeType: (a["mime_type"] as? String) ?? (a["content_type"] as? String), sizeBytes: flexibleInt(a["size_bytes"]),
                                      sha256: (a["sha256_hex"] as? String)?.lowercased(), textAttachment: TextAttachmentInfo.from(a["text_attachment"]))
         }
+    }
+}
+
+extension ViewStateRecord {
+    /// A rebuilt copy keeps the viewer's inbox state of the row it came from.
+    mutating func copyInbox(from other: ViewStateRecord) {
+        inboxVersion = other.inboxVersion; inboxDismissedActivityVersion = other.inboxDismissedActivityVersion
+        inboxUnreadActivityVersion = other.inboxUnreadActivityVersion; inboxDismissed = other.inboxDismissed
+        inboxUnreadFlag = other.inboxUnreadFlag; inboxLocal = other.inboxLocal
     }
 }

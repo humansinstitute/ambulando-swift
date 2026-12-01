@@ -194,7 +194,7 @@ private struct DeckCardFrame<Actions: View, Content: View>: View {
     }
 }
 
-private struct DeckRowStyle: ViewModifier {
+struct DeckRowStyle: ViewModifier {
     var unread = false
     var tint: Color? = nil
     func body(content: Content) -> some View {
@@ -207,7 +207,7 @@ private struct DeckRowStyle: ViewModifier {
     }
 }
 
-private struct DeckNote: View {
+struct DeckNote: View {
     let text: String
     var body: some View {
         Text(text).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 4).padding(.vertical, 8)
@@ -228,6 +228,7 @@ private struct InboxQueryIdentity: Hashable {
     let context: InboxContextIdentity
     let active: Bool
     let liveInbox: Bool
+    let history: Bool
 }
 
 /// Deck's Inbox: the context's activity with the web's type toggles, search, "Load older activity", Pin, Mark read,
@@ -251,6 +252,10 @@ struct DeckInboxCard: View {
     @State private var query = ""
     @State private var visible = DeckInbox.pageSize
     @State private var notice: String?
+    /// Activity: the full history, not the latest five days. Done and Mark unread are for the Inbox only.
+    @State private var history = false
+    @State private var undo: DeckActivity.Item?
+    @State private var showDismissed = false
     @State private var startedKey: InboxContextIdentity?
     @State private var composingThread = false
     @State private var createdThread: ThreadFocus?
@@ -268,7 +273,11 @@ struct DeckInboxCard: View {
         #else
         let liveInbox = true
         #endif
-        let filtered = DeckActivity.filter(snapshot.value.items, kinds: kinds, query: query)
+        let matching = DeckActivity.filter(snapshot.value.items, kinds: kinds, query: query)
+        // Done is the viewer's own and applies to the Inbox only: Activity is the full history and shows every record.
+        let filtered = history ? matching : matching.filter { !$0.isDismissed }
+        let dismissedRows = history ? [] : matching.filter(\.isDismissed)
+        let actions = InboxCardActions(workspace: workspace, viewStates: snapshot.value.viewStates, model: model, offersInbox: !history, onDismissed: { undo = $0 })
         let channel = nav.channel(context.channelId)
         DeckCardFrame(title: channel.map { "Inbox: #\(nav.label($0))" } ?? "Inbox", identifier: "inbox") {
             if let channel { PinButton(type: .channel, id: channel.id, title: nav.label(channel), workspace: workspace) }
@@ -276,19 +285,35 @@ struct DeckInboxCard: View {
             readMenu()
         } content: {
             controls
+            historyPicker
             if let notice { DeckNote(text: notice).accessibilityIdentifier("deck.inbox.notice") }
             if let error = model.syncError(forKey: WorkspaceSync.inboxKey(workspace.id)) { SyncNote(text: error, tone: .warning) }
-            ForEach(filtered.prefix(visible)) { item in row(item, labels: snapshot.value.channelLabels) }
+            if !history, let undo { InboxUndoNotice(item: undo, onUndo: { actions.undo($0) }, onExpire: { self.undo = nil }) }
+            if !history, !filtered.isEmpty {
+                Text("Latest \(DeckActivity.windowDays) days").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 4)
+                    .accessibilityAddTraits(.isHeader).accessibilityIdentifier("deck.inbox.window")
+            }
+            ForEach(filtered.prefix(visible)) { item in
+                DeckInboxRow(item: item, labels: snapshot.value.channelLabels, workspace: workspace, actions: actions)
+            }
             if filtered.count > visible {
-                Button("Load older activity") { visible += DeckInbox.pageSize }
+                Button(history ? "Load older activity" : "Show more") { visible += DeckInbox.pageSize }
                     .font(.amb(.subheadline).weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                     .accessibilityIdentifier("deck.inbox.more")
             }
-            if filtered.isEmpty { DeckNote(text: emptyText).accessibilityIdentifier("deck.inbox.empty") }
+            if filtered.isEmpty { DeckNote(text: emptyText(dismissed: dismissedRows.count)).accessibilityIdentifier("deck.inbox.empty") }
+            if !dismissedRows.isEmpty {
+                DismissedHeader(count: dismissedRows.count, open: showDismissed) { showDismissed.toggle() }
+                if showDismissed {
+                    ForEach(dismissedRows) { item in
+                        DeckInboxRow(item: item, labels: snapshot.value.channelLabels, workspace: workspace, actions: actions)
+                    }
+                }
+            }
         }
         .channelOptionsSheet(channelId: context.channelId, selection: $channelOptions)
         .newDirectMessageSheet(scope: $newDirectScope)
-        .task(id: InboxQueryIdentity(context: InboxContextIdentity(workspaceId: workspace.id, context: context), active: active, liveInbox: liveInbox)) {
+        .task(id: InboxQueryIdentity(context: InboxContextIdentity(workspaceId: workspace.id, context: context), active: active, liveInbox: liveInbox, history: history)) {
             if active { start(context, liveInbox: liveInbox) } else { snapshot.pause() }
         }
         .onChange(of: model.identity) { _, state in if case .unlocked = state { refresh(context) } }
@@ -297,11 +322,25 @@ struct DeckInboxCard: View {
         #endif
     }
 
-    private var emptyText: String {
+    private func emptyText(dismissed: Int) -> String {
         if kinds.isEmpty { return "All record types are hidden. Turn on a type to show activity." }
         if !snapshot.loaded { return "Loading activity…" }
         if !query.isEmpty { return "No matches for “\(query)”." }
-        return model.canRead ? "No activity here yet." : "No saved activity here. Unlock to load it."
+        if !model.canRead { return "No saved activity here. Unlock to load it." }
+        if history { return "No activity here yet." }
+        return dismissed > 0 ? "All caught up. Updates you dismissed are under Dismissed." : "Nothing new in the last \(DeckActivity.windowDays) days."
+    }
+
+    /// Inbox is the latest five days with Done; Activity is the full history, with the same source labels.
+    private var historyPicker: some View {
+        Picker("Show", selection: $history) {
+            Text("Latest \(DeckActivity.windowDays) days").tag(false)
+            Text("Activity").tag(true)
+        }
+        .pickerStyle(.segmented).labelsHidden()
+        .onChange(of: history) { _, _ in visible = DeckInbox.pageSize; undo = nil }
+        .accessibilityLabel("Show latest days or full activity")
+        .accessibilityIdentifier("deck.inbox.history")
     }
 
     /// The four type toggles and Search on one row (search flexes). At accessibility text sizes Search moves under them,
@@ -417,103 +456,14 @@ struct DeckInboxCard: View {
     }
     #endif
 
-    @ViewBuilder private func row(_ item: DeckActivity.Item, labels: [String: String]) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            ThreadRouteLink(route: route(item)) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: DeckInbox.icon(item.kind)).font(.amb(.subheadline)).foregroundStyle(DeckInbox.tint(item.kind))
-                        .frame(width: 28, height: 28)
-                        .background(DeckInbox.tint(item.kind).opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(kicker(item, labels)).font(.amb(.caption).weight(.semibold)).foregroundStyle(DeckInbox.tint(item.kind)).lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text(ChatTime.label(item.activityAt)).font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
-                        }
-                        Text(item.title).font(.amb(.subheadline).weight(item.isUnread ? .semibold : .regular)).foregroundStyle(Amb.foreground)
-                            .lineLimit(2).multilineTextAlignment(.leading)
-                        Text(item.kind == .chat ? item.subtitle : item.reason).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
-                        if item.workingUntil != nil { DeckWorkingLabel(until: item.workingUntil) }
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(kicker(item, labels)): \(item.title)\(item.isUnread ? ", unread" : "")")
-            .accessibilityIdentifier("deck.inbox.item")
-            VStack(spacing: 4) {
-                if let type = pinType(item) { PinButton(type: type, id: item.recordId, title: item.title, workspace: workspace) }
-                if item.kind == .task, item.taskState == TaskState.review.rawValue, item.isUnread {
-                    Button { markDone(item) } label: { Image(systemName: "checkmark.square").frame(width: 28, height: 26) }
-                        .buttonStyle(.plain).foregroundStyle(Amb.success)
-                        .accessibilityLabel("Mark done").accessibilityIdentifier("deck.inbox.done")
-                }
-                if item.isUnread, let state = viewState(item) {
-                    Button { model.markRead([state], in: workspace) } label: { Image(systemName: "envelope.open").frame(width: 28, height: 26) }
-                        .buttonStyle(.plain).foregroundStyle(Amb.info)
-                        .accessibilityLabel("Mark read").accessibilityIdentifier("deck.inbox.read")
-                }
-            }
-        }
-        .modifier(DeckRowStyle(unread: item.isUnread, tint: DeckInbox.tint(item.kind)))
-    }
-
-    private func kicker(_ item: DeckActivity.Item, _ labels: [String: String]) -> String {
-        let channel = item.channelId.flatMap { labels[$0] }.map { "#\($0)" }
-        switch item.kind {
-        case .chat: return ["Chat", channel].compactMap { $0 }.joined(separator: " · ")
-        case .task: return "Task · \(item.subtitle)"
-        case .document: return "Document"
-        case .file: return ["File", channel].compactMap { $0 }.joined(separator: " · ")
-        }
-    }
-
-    private func route(_ item: DeckActivity.Item) -> WorkRoute {
-        let w = workspace.id
-        switch item.kind {
-        case .chat:
-            if item.isThread, let channel = item.channelId { return .thread(workspaceId: w, channelId: channel, threadId: item.recordId) }
-            return .channel(workspaceId: w, channelId: item.channelId ?? item.recordId)
-        case .task: return .task(workspaceId: w, taskId: item.recordId)
-        case .document: return .doc(workspaceId: w, docId: item.recordId)
-        case .file: return .file(workspaceId: w, fileId: item.recordId)
-        }
-    }
-
-    private func pinType(_ item: DeckActivity.Item) -> PinRecord.ResourceType? {
-        switch item.kind {
-        case .chat: item.isThread ? .thread : nil
-        case .task: .task
-        case .document: .document
-        case .file: nil
-        }
-    }
-
-    private func viewState(_ item: DeckActivity.Item) -> ViewStateRecord? {
-        let type: ViewStateRecord.ResourceType? = switch item.kind {
-        case .chat: .thread
-        case .task: .task
-        case .document: .document
-        case .file: nil
-        }
-        return type.flatMap { snapshot.value.viewStates["\($0.rawValue):\(item.recordId)"] }
-    }
-
     private func markAll(_ kinds: Set<DeckActivity.Kind>, label: String) {
-        let displayed = Array(DeckActivity.filter(snapshot.value.items, kinds: self.kinds, query: query).prefix(visible))
+        let displayed = Array(DeckActivity.filter(snapshot.value.items, kinds: self.kinds, query: query).filter { history || !$0.isDismissed }.prefix(visible))
         let states = DeckActivity.visibleReadResources(Array(snapshot.value.viewStates.values), items: displayed,
             kinds: self.kinds.intersection(kinds), query: "", limit: displayed.count, context: model.context,
             channelScopes: Dictionary(model.navigation.value.groups.flatMap(\.channels).map { ($0.id, $0.scopeId) }, uniquingKeysWith: { a, _ in a }))
         guard !states.isEmpty else { notice = "No unread \(label) here."; return }
         model.markRead(states, in: workspace)
         notice = "Marked \(states.count) \(label) as read."
-    }
-
-    /// Mark done on a review task (as the web Deck): its state changes and it is marked read.
-    private func markDone(_ item: DeckActivity.Item) {
-        model.submit(WriteIntent(kind: .taskState, targetId: item.recordId, payload: ["state": TaskState.done.rawValue]), in: workspace)
-        if let state = viewState(item) { model.markRead([state], in: workspace) }
     }
 
     private func refresh(_ context: WorkContext) {
@@ -538,7 +488,7 @@ struct DeckInboxCard: View {
             startedKey = key
             visible = DeckInbox.pageSize; searchDraft = ""; query = ""; notice = nil
         }
-        let w = workspace.id, store = store, viewer = model.connection?.signerNpub
+        let w = workspace.id, store = store, viewer = model.connection?.signerNpub, windowed = !history
         let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
         #if os(macOS)
         snapshot.onLoad = { _ in MacHangDiagnostics.shared.mark("deck.inbox.loaded") }
@@ -550,7 +500,7 @@ struct DeckInboxCard: View {
             (key.workspaceId == w || key.workspaceId == nil) &&
                 (key.table == .access || (liveInbox && [.threads, .messages, .tasks, .docs, .files, .viewStates, .comments, .channels, .agents, .members, .profiles, .attentionPreferences].contains(key.table)))
         }) {
-            try await DeckInboxLoader.load(store: store, workspaceId: w, context: context, viewer: viewer, origin: origin)
+            try await DeckInboxLoader.load(store: store, workspaceId: w, context: context, viewer: viewer, origin: origin, windowed: windowed)
         }
         if !resuming { refresh(context) }
     }
@@ -590,7 +540,7 @@ enum DeckInbox {
 }
 
 /// Pin or unpin from a Deck row (the latest intent shows while the write is queued).
-private struct PinButton: View {
+struct PinButton: View {
     @Environment(AppModel.self) private var model
     let type: PinRecord.ResourceType
     let id: String

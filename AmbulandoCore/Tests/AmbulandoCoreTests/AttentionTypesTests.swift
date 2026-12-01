@@ -28,7 +28,7 @@ final class AttentionTypesTests: XCTestCase {
         let state = ViewStateRecord(workspaceId: Fixtures.workspaceId, resourceType: .task, resourceId: "unread", scopeId: Fixtures.scopeA,
                                     channelId: Fixtures.channel1, activityVersion: 8, viewedActivityVersion: 2, updatedAt: "2026-11-02")
         sources.viewStates = [state]
-        let all = DeckActivity.inbox(sources, context: .home)
+        let all = DeckActivity.inbox(sources, context: .home, windowed: false)
         let types = try AttentionTypes().setting("task", on: false)
         XCTAssertEqual(types.deck(all).map(\.recordId), ["read"])
         XCTAssertEqual(AttentionTypes().deck(all).count, 2)
