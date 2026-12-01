@@ -92,6 +92,9 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatVisibilityCheck") {
                 try await chatVisibilityCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatPopoutCheck") {
+                try await chatPopoutCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacConversationInboxCheck") {
                 try await conversationInboxCheck(window, model: model); fflush(stdout); exit(0)
             }

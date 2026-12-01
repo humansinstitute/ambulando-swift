@@ -624,26 +624,21 @@ struct MessageRow: View {
     var body: some View {
         // Keep the avatar and rich content controls independently reachable to keyboard/VoiceOver.
         let sender = sender
-        #if os(macOS)
-        // Desktop reads as a column: the avatar stays beside the name for every sender, clear of the actions menu.
-        let mine = false
-        #else
         let mine = message.senderNpub != nil && message.senderNpub == model.identity.npub
-        #endif
         HStack(alignment: .top, spacing: 10) {
             if mine { Spacer(minLength: 40) }
             if !mine { ChatProfileAvatar(person: sender, workspace: workspace, sourceId: message.id) }
             if let route {
-                ThreadRouteLink(route: route) { messageContent }
+                ThreadRouteLink(route: route) { bubbled(messageContent, mine: mine) }
                     .accessibilityHint(replyCount > 0 ? "Opens the thread" : "")
                     .accessibilityIdentifier("thread.\(replyCount)")
-            } else { messageContent }
+            } else { bubbled(messageContent, mine: mine) }
             if mine { ChatProfileAvatar(person: sender, workspace: workspace, sourceId: message.id) }
             if !mine { Spacer(minLength: 40) }
         }
         #if os(macOS)
         // Desktop messages get room to breathe; the iPhone keeps its compact rows.
-        .padding(.horizontal, 24).padding(.vertical, 14)
+        .padding(.leading, 24).padding(.trailing, mine ? 44 : 24).padding(.vertical, 14)
         #else
         .padding(.horizontal, 16).padding(.vertical, 8)
         #endif
@@ -653,6 +648,21 @@ struct MessageRow: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("message")
+    }
+
+    /// Your own messages sit on the right in a bubble on the Mac (the focused thread's convention); everyone else's stay a
+    /// flat column. The iPhone keeps its existing rows.
+    @ViewBuilder private func bubbled(_ content: some View, mine: Bool) -> some View {
+        #if os(macOS)
+        if mine {
+            content
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Amb.accent, in: RoundedRectangle(cornerRadius: Amb.radiusControl * 2, style: .continuous))
+                .frame(maxWidth: 640 * ChatTypography.scale, alignment: .trailing)
+        } else { content }
+        #else
+        content
+        #endif
     }
 
     private var messageContent: some View {

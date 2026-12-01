@@ -43,14 +43,20 @@ Opening it selects the existing bounded message window containing that identity.
 
 ## Reading, creation and coverage
 
-Inbox selection opens the shared thread reader inside Chat, keeping the application
-navigation visible. Its header retains channel, title, participants, Back and the
-existing pin/thread actions. Own messages sit to the right. The existing Markdown,
-attachments, mentions, agent progress, reactions, editing, signed send, draft recovery
-and earlier/newer pages remain shared with Deck. Closing returns to the inbox's
-query, filter and reading position. Deck and existing explicit links keep their
-focused thread presentation. Chat's New thread uses the existing destination chooser
-and signed composer, then opens the accepted conversation inline.
+On the Mac an inbox selection opens the same focused popout as a Deck row, link,
+mention or pin: one in-window card over the dimmed app with the thread's pin, goal,
+menu, expand and close controls (Mac source 166). There is no second inline thread
+renderer. The popout is presented over Chat, so closing returns to the inbox's
+query, filter and reading position. Your own messages are right-aligned in a bubble
+(`Amb.accent` fill, up to a capped width) in every Mac thread; other people's
+messages stay a flat column. The existing Markdown, attachments, mentions, agent
+progress, reactions, editing, signed send, draft recovery and earlier/newer pages
+are shared. Chat's New thread uses the existing destination chooser and signed
+composer, then opens the accepted conversation in the popout. On the iPhone and iPad
+inbox selections still push the thread inline with its Back button, and own
+messages keep their existing iPhone layout.
+`-AmbulandoMacChatPopoutCheck` drives the real Chat-list and Deck rows and reads
+the rendered bubble pixels in light, dark, narrow and 175% text.
 
 Search is offline over the device cache. It reports cached message count and the
 number of channel message histories downloaded. Download history uses the existing

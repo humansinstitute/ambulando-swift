@@ -1,8 +1,8 @@
 import AmbulandoCore
 import SwiftUI
 
-/// Chat follows the shared context with one compact conversation inbox. Inbox selections push the existing
-/// thread renderer inline; Deck, restored links and mentions retain their existing focused presentation.
+/// Chat follows the shared context with one compact conversation inbox. On the iPhone and iPad inbox selections push the
+/// thread renderer inline; on the Mac they open the focused popout like Deck, restored links and mentions.
 struct ChatStack<Banner: View>: View {
     @Environment(AppModel.self) private var model
     @Binding var showSettings: Bool
@@ -19,7 +19,7 @@ struct ChatStack<Banner: View>: View {
                 banner()
                 ContextBar()
                 ZStack {
-                    ChatContextRoot(active: !showingInboxThread) { model.chatPath = []; model.chatInboxRoute = $0 }
+                    ChatContextRoot(active: !showingInboxThread) { model.openChatInboxConversation($0) }
                         .opacity(showingInboxThread ? 0 : 1)
                         .accessibilityHidden(showingInboxThread)
                         .allowsHitTesting(!showingInboxThread)
@@ -71,8 +71,7 @@ struct ChatStack<Banner: View>: View {
         .onChange(of: model.chatCreatedThread) { _, focus in
             guard let focus, focus.workspaceId == model.selectedWorkspace?.id, let route = focus.chatRoute else { return }
             model.chatCreatedThread = nil
-            model.chatPath = []
-            model.chatInboxRoute = route
+            model.openChatInboxConversation(route)
         }
         .onChange(of: model.context) { _, _ in model.chatInboxRoute = nil }
         .onChange(of: model.selectedWorkspaceBoundary?.id) { _, _ in model.chatInboxRoute = nil }
@@ -83,6 +82,19 @@ struct ChatStack<Banner: View>: View {
         }) { scope in
             NewChannelSheet(scope: scope) { created = $0 }
         }
+    }
+}
+
+extension AppModel {
+    /// Opens a conversation chosen in Chat's inbox (or just created there). The Mac shows every thread in the focused
+    /// popout, the same view Deck rows open, so the Chat list never has a second thread renderer; the iPhone and iPad
+    /// keep the inline thread.
+    func openChatInboxConversation(_ route: ChatRoute) {
+        chatPath = []
+        #if os(macOS)
+        if let focus = ThreadFocus(route) { focusThread(focus); return }
+        #endif
+        chatInboxRoute = route
     }
 }
 

@@ -171,7 +171,7 @@ Source/build checks are separate from installation and real-account acceptance; 
 
 ## Chat inbox and indexed conversation search (Mac source 131)
 
-Mac source adds the conversation inbox and inline thread reader described in
+Mac source adds the conversation inbox (threads open in the focused popout from Mac source 166; inline on iPhone/iPad) described in
 [Chat inbox](chat-inbox.md). Android is the primary parallel delivery surface.
 Web/iPhone parity remains pending approved nightly catch-up; shared Swift compile
 checks do not establish iPhone delivery. Offline coverage is cache-bound, title
