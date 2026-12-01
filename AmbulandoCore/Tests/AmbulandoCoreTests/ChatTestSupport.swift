@@ -209,6 +209,7 @@ extension FakeChatTower {
             row["metadata"] = metadata
             messages[index] = row
             revisions.append(event)
+            if case .dropResponseAfterCommit = fault { throw URLError(.networkConnectionLost) }
             return (200, ["message": row, "revision": version + 1])
         }
     }

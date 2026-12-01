@@ -108,6 +108,11 @@ extension StoreWriter {
                 }
             }
         }
+        if intent.kind == .messageEdit, intent.payload["append_agent_npub"] != nil, let target = intent.targetId {
+            let pending = try db.prepare("SELECT id FROM writes WHERE connection_id = ? AND workspace_id = ? AND target_id = ? AND kind IN ('message.edit','message.delete') LIMIT 1")
+            try pending.bind([.text(connection.id), .text(workspace.id), .text(target)])
+            if try pending.step() { throw TowerError.malformed("Resolve the earlier message change before tagging it.") }
+        }
         let stamp = now()
         let payload = try JSONSerialization.data(withJSONObject: intent.payload, options: [.sortedKeys])
         try db.prepare("""
@@ -138,6 +143,11 @@ extension StoreWriter {
         for (key, value) in values { payload[key] = value }
         try db.prepare("UPDATE writes SET payload = ?, updated_at = ? WHERE id = ?")
             .run([.blob(try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])), .text(now()), .text(id)])
+    }
+
+    /// Only after a definitive 409: the rejected signed revision cannot have been applied.
+    func clearStaleMessageTagRequest(id: String) throws {
+        try db.prepare("UPDATE writes SET request = NULL WHERE id = ? AND kind = 'message.edit'").run([.text(id)])
     }
 
     /// Stores the exact request bytes once (signed instructions); later attempts resend them unchanged.

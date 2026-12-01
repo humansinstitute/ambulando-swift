@@ -30,6 +30,7 @@ struct MessageCell: View, Equatable {
     @State private var confirmDelete = false
     @State private var gettingItDone = false
     @State private var reminding = false
+    @State private var tagging = false
     @State private var autopilot: URL?
     @Environment(\.openURL) private var openURL
 
@@ -44,6 +45,38 @@ struct MessageCell: View, Equatable {
     private var pendingEdit: WriteItem? { writes.last { $0.kind == .messageEdit } }
     private var pendingDelete: WriteItem? { writes.last { $0.kind == .messageDelete } }
     private var mine: Bool { message.senderNpub != nil && message.senderNpub == model.identity.npub }
+
+    private var chiefTag: Mention? {
+        guard mine, !message.deleted, ChiefOfStaffContract.isActiveRecord(message.raw), !inherited, !tagging,
+              !writes.contains(where: { [.messageEdit, .messageDelete].contains($0.kind) }),
+              let npub = model.chiefOfStaffModel(for: workspace)?.assignedAgentNpub else { return nil }
+        let person = people.person(npub)
+        guard person.nameSource != .npub else { return nil }
+        return Mention(type: .agent, npub: npub, label: person.name)
+    }
+
+    private func tagChief() {
+        guard let agent = chiefTag, let boundary = model.selectedWorkspaceBoundary, let connection = model.connection else { return }
+        tagging = true
+        Task { @MainActor in
+            defer { tagging = false }
+            guard let cos = model.chiefOfStaffModel(for: workspace) else { return }
+            await cos.refresh(verifyAcl: false)
+            guard cos.assignedAgentNpub == agent.npub else {
+                model.notice = "Could not confirm the selected Chief of Staff. Reopen the message menu after the assignment refreshes."
+                return
+            }
+            guard let writes = model.writes, model.selectedWorkspaceBoundary == boundary, model.connection?.id == connection.id,
+                  model.selectedWorkspace?.id == workspace.id, model.selectedWorkspace?.appNpub == workspace.appNpub,
+                  model.identity.npub == message.senderNpub, !inherited else { return }
+            do {
+                try await writes.submit(WriteIntent(kind: .messageEdit, targetId: message.id, payload: [
+                    "append_agent_npub": agent.npub, "append_agent_label": agent.label,
+                    "effective_thread_id": effectiveThreadId ?? ""
+                ]), connection: connection, workspace: workspace)
+            } catch { model.notice = error.localizedDescription }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -124,6 +157,10 @@ struct MessageCell: View, Equatable {
         }
         Button { Pasteboard.copy(Self.reference(for: message)) } label: { Label("FD Ref", systemImage: "link") }
             .accessibilityIdentifier("message.ref")
+        if let agent = chiefTag {
+            Button { tagChief() } label: { Label("Tag: \(agent.label)", systemImage: "at") }
+                .accessibilityIdentifier("message.tagChiefOfStaff")
+        }
         if mine && !message.deleted && !inherited {
             Button {
                 editChatMessage?(message, pendingEdit?.string("body") ?? message.body)
@@ -200,6 +237,9 @@ struct MessageCell: View, Equatable {
             items.append(NativeMessageAction("Autopilot Link", "arrow.up.forward.app") { Task { await openAutopilot() } })
         }
         items.append(NativeMessageAction("FD Ref", "link") { Pasteboard.copy(Self.reference(for: message)) })
+        if let agent = chiefTag {
+            items.append(NativeMessageAction("Tag: \(agent.label)", "at") { tagChief() })
+        }
         if mine && !message.deleted && !inherited {
             items.append(NativeMessageAction("Edit", "pencil") { editChatMessage?(message, pendingEdit?.string("body") ?? message.body) })
             items.append(NativeMessageAction("Delete message", "trash") { confirmDelete = true })

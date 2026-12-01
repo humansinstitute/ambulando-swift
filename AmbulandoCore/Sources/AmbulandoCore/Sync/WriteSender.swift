@@ -46,6 +46,46 @@ public struct WriteSender: Sendable {
         self.appData = appData
     }
 
+    /// A confirmed stale revision can be rebased; uncertain transport failures retain frozen bytes.
+    private func appendAgent(_ agent: Mention, to messageId: String, item: WriteItem, api: TowerAPI, client: TowerClient) async throws -> WriteOutcome {
+        for _ in 0..<3 {
+            guard let current = try await api.message(workspaceId: item.workspaceId, appNpub: item.appNpub, messageId: messageId) else {
+                return .permanent(status: 404, code: nil, message: "This message no longer exists.")
+            }
+            let raw = (try? JSONSerialization.jsonObject(with: current.raw)) as? [String: Any] ?? [:]
+            let state = raw["record_state"] as? String ?? "active"
+            let archived = raw["archived_at"].map { !($0 is NSNull) } ?? false
+            let effectiveThread = item.string("effective_thread_id") ?? ""
+            guard current.senderNpub == item.signerNpub, !current.deleted, !archived, state == "active",
+                  effectiveThread.isEmpty || !current.isInherited(in: effectiveThread) else {
+                return .permanent(status: 403, code: nil, message: "Only the author can tag an active message.")
+            }
+            guard let edit = MessageAgentTag.edit(current, agent: agent) else { return .done(ack(messages: [current])) }
+            var request = try await store.reader.writeItem(id: item.id)?.request
+            if request == nil {
+                let signed = try await MessageInstructionSignature.sign(body: edit.body, workspaceId: item.workspaceId, channelId: current.channelId,
+                    threadId: current.threadId, messageId: messageId, revision: current.rowVersion + 1, signer: identity)
+                guard signed.signerNpub == item.signerNpub else { throw IdentityError.signerMismatch }
+                let built = try JSONSerialization.data(withJSONObject: ["body": edit.body, "row_version": current.rowVersion,
+                    "mentions": edit.mentions, "message_signature": signed.requestObject])
+                try await store.writer.freezeWrite(id: item.id, request: built)
+                request = try await store.reader.writeItem(id: item.id)?.request
+            }
+            guard let request else { throw TowerError.malformed("Missing signed edit") }
+            let path = try TowerAPI.base(item.workspaceId) + "/messages/" + TowerAPI.uuid(messageId)
+            let response = try await client.exchange(method: "PATCH", path: path, appNpub: item.appNpub, jsonBody: request)
+            if (200..<300).contains(response.status), let saved = record(response.body, "message", MessageRecord.init(raw:)) {
+                return .done(ack(messages: [saved]))
+            }
+            if response.status == 409 {
+                try await store.writer.clearStaleMessageTagRequest(id: item.id)
+                continue
+            }
+            return Self.classify(status: response.status, body: response.body, attempts: item.attempts + 1, what: "tag this message")
+        }
+        return .retryable(status: 409, code: "stale_row_version", message: "The message kept changing; tagging will retry after refreshing.")
+    }
+
     public static func key(_ connection: ConnectionRecord) -> String { "writes:\(connection.id)" }
 
     @discardableResult
@@ -283,6 +323,9 @@ public struct WriteSender: Sendable {
 
         case .messageEdit:
             guard let messageId = item.targetId else { return .permanent(status: nil, code: nil, message: "Missing message.") }
+            if let npub = p["append_agent_npub"] as? String, let label = p["append_agent_label"] as? String {
+                return try await appendAgent(Mention(type: .agent, npub: npub, label: label), to: messageId, item: item, api: api, client: client)
+            }
             let wantedBody = (p["body"] as? String) ?? ""
             var request = item.request
             if request == nil {
