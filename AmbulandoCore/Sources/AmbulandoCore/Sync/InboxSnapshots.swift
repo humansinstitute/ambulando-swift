@@ -1,7 +1,7 @@
 import Foundation
 
 /// Lifetime is one WorkspaceSync, never a process-global freshness cache. Keys contain the full account,
-/// connection and workspace boundary. Only navigation may reuse a baseline; reconciliation always dirties it.
+/// connection and workspace boundary. Navigation and unchanged notification polls may reuse a baseline; reconciliation always dirties it.
 actor InboxSnapshots {
     private var running: [String: Task<Void, Error>] = [:]
     private var dirty = Set<String>()

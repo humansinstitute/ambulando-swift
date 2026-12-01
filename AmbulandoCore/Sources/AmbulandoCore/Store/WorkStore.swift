@@ -730,11 +730,16 @@ extension StoreReader {
     }
 
     public func viewStates(workspaceId: String) throws -> [ViewStateRecord] {
+        try readViewStates(workspaceId: workspaceId)
+    }
+
+    private func readViewStates(workspaceId: String, resource: (ViewStateRecord.ResourceType, String)? = nil) throws -> [ViewStateRecord] {
+        let predicate = resource == nil ? "" : " AND resource_type = ? AND resource_id = ?"
         let s = try db.prepare("""
         SELECT resource_type, resource_id, scope_id, channel_id, activity_version, viewed_activity_version, attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only, (\(Self.attentionEligibleSQL))
-        FROM view_states WHERE workspace_id = ? ORDER BY updated_at DESC
+        FROM view_states WHERE workspace_id = ?\(predicate) ORDER BY updated_at DESC
         """)
-        try s.bind([.text(workspaceId)])
+        try s.bind([.text(workspaceId)] + (resource.map { [.text($0.0.rawValue), .text($0.1)] } ?? []))
         var rows: [ViewStateRecord] = []
         while try s.step() {
             guard let type = ViewStateRecord.ResourceType(rawValue: s.text(0) ?? "") else { continue }
@@ -748,7 +753,7 @@ extension StoreReader {
     }
 
     public func viewState(workspaceId: String, type: ViewStateRecord.ResourceType, id: String) throws -> ViewStateRecord? {
-        try viewStates(workspaceId: workspaceId).first { $0.resourceType == type && $0.resourceId == id }
+        try readViewStates(workspaceId: workspaceId, resource: (type, id)).first
     }
 
     public func reactions(workspaceId: String, targetIds: [String]) throws -> [ReactionRecord] {

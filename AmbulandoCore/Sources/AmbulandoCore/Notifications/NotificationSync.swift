@@ -81,7 +81,11 @@ extension WorkspaceSync {
                 }
             }
             try await replayNotifications(connection, workspace, api: api, from: status.localSeq, rulesRevision: status.rulesRevision, run: &run)
-            await refreshInbox(connection, workspace, priority: .background, force: force)
+            // A no-change notification poll is not a read-state invalidation. Reuse only a complete
+            // workspace baseline; cold/reset listings, changes and explicit refresh still reconcile.
+            // Resource-view-state events independently await a fresh snapshot before cursor commit.
+            await refreshInbox(connection, workspace, priority: .background, force: force,
+                               reuseBaseline: !run.coldStart && run.replayed == 0)
             let counts = try await api.notificationCounts(workspaceId: w, appNpub: workspace.appNpub)
             try Task.checkCancellation()
             try await store.writer.saveNotificationCounts(connectionId: c, workspaceId: w, counts)

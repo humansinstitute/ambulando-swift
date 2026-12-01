@@ -428,7 +428,14 @@ extension WorkspaceSync {
             try await store.writer.upsertDocs(workspaceId: w, page.docs, completeChannel: page.complete ? channel : nil)
             try await store.writer.saveListSync(workspaceId: w, key: Self.docsKey(w, channel), complete: page.complete)
         case .channelFiles(let channel):
-            let files = try await api.channelFiles(workspaceId: w, appNpub: app, channelId: channel)
+            let files: (files: [FileRecord], complete: Bool)
+            do { files = try await api.channelFiles(workspaceId: w, appNpub: app, channelId: channel) }
+            catch TowerError.http(400, "resource-not-found", _) {
+                // This list authorizes the channel itself before listing files. A historical event
+                // can outlive that channel. Keep cached files/drafts/outbox: this is not an empty list.
+                // All other validation, route, permission and transport errors remain replayable.
+                return
+            }
             try await store.writer.upsertFiles(workspaceId: w, files.files, completeChannel: files.complete ? channel : nil)
             let folders = try await api.channelFolders(workspaceId: w, appNpub: app, channelId: channel)
             try await store.writer.upsertFolders(workspaceId: w, channelId: channel, folders.folders, complete: folders.complete)

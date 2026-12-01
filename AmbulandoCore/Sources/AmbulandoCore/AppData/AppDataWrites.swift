@@ -24,11 +24,11 @@ extension WriteSender {
     func markViewedGeneric(_ item: WriteItem, client c: AppDataClient) async throws -> WriteOutcome {
         let resources = ((item.payloadObject["resources"] as? [[String: Any]]) ?? []).prefix(500)
         guard !resources.isEmpty else { return .done(WriteAcknowledgement()) }
-        let local = Dictionary(try await store.reader.viewStates(workspaceId: item.workspaceId).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var ack = WriteAcknowledgement()
         for (index, resource) in resources.enumerated() {
             guard let type = resource["resource_type"] as? String, let id = (resource["resource_id"] as? String)?.lowercased(),
-                  let state = local["\(type):\(id)"], let scope = state.scopeId, let channel = state.channelId else { continue }
+                  let kind = ViewStateRecord.ResourceType(rawValue: type),
+                  let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else { continue }
             let wanted = flexibleInt(resource["viewed_activity_version"]) ?? state.activityVersion
             var settled = false
             for attempt in 0..<3 where !settled {
