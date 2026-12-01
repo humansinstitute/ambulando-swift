@@ -241,9 +241,19 @@ struct ConversationInbox: View {
     }
 
     private var inboxSearchField: some View {
+        #if os(macOS)
+        // The native rounded bezel has a fixed height and clips scaled text, so the field sizes from its own text.
+        TextField("Search chats", text: $query).textFieldStyle(.plain).font(.amb(.body))
+            .padding(.horizontal, Amb.Space.sm).padding(.vertical, Amb.Space.xs + Amb.Space.xxs)
+            .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous).stroke(Amb.borderStrong, lineWidth: 0.8))
+            .frame(minWidth: 160)
+            .accessibilityIdentifier("chat.inbox.search")
+        #else
         TextField("Search chats", text: $query).textFieldStyle(.roundedBorder)
             .frame(minWidth: 160)
             .accessibilityIdentifier("chat.inbox.search")
+        #endif
     }
 
     private var inboxFilterPicker: some View {

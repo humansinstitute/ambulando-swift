@@ -1,6 +1,6 @@
 # Visual foundations
 
-Mac build 163 (shared iPhone/iPad and Grandparent Chat source). Adopts Phase 1 "Foundations" of the UX lab
+Mac build 164 (shared iPhone/iPad and Grandparent Chat source). Adopts Phase 1 "Foundations" of the UX lab
 (`andymdavid/ambulando-swift`, pinned commit `db8c30a0a55ed602eab71be700c90777308f3c05`, final values including the 1.4b
 Linear dark palette) on top of the current app. The Android mapping is `android/docs/visual-foundations.md`; the token
 values below are identical to it. The fork was not merged: only tokens, type and control styling were taken.
@@ -68,7 +68,7 @@ Ordinary unread dots, the unread chip and unread row borders use the accent (`pr
 "Unread" label). Orange remains only for urgency/activity (agent "Working", activity state) and brand artwork; in a
 multi-workspace list the dot keeps the workspace identity colour.
 
-## Validation (Mac 163, source)
+## Validation (Mac 164, source)
 
 - Mac Debug build succeeds; Geist/Geist Mono faces are present in the built bundle and resolve at runtime.
 - `-AmbulandoMacThreadRegression -AmbulandoMacVisualFoundationsCheck` (Debug fixture, in-memory stores) requires the
@@ -76,8 +76,10 @@ multi-workspace list the dot keeps the workspace identity colour.
   text sizes 85%, 130% and 175%, and at a narrow window width, each as a non-blank bitmap.
 - Observed at 175%: the system tab strip and segmented control do not scale (native AppKit). The Chat search/filter row
   hides the segmented picker's visible title (it wrapped midword; it remains the accessibility label) and stacks the
-  filter under the search field when the row does not fit; search and All/Unread/Mine stay reachable. The search
-  placeholder is slightly clipped by the native rounded field at 175%. Not compared against the pre-change baseline.
+  filter under the search field when the row does not fit; search and All/Unread/Mine stay reachable. On Mac the
+  search field is a plain text field with its own padding, border and card fill, because the native rounded bezel has
+  a fixed height and clipped scaled text at 175%; search semantics are unchanged. Caret visibility was not captured
+  (snapshots are unfocused). Not compared against the pre-change baseline.
 
 ## Known gaps
 
