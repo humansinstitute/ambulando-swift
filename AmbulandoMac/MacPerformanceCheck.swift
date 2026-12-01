@@ -1,0 +1,321 @@
+#if DEBUG
+import AmbulandoCore
+import AppKit
+import SwiftUI
+
+/// Responsiveness measurements on the isolated Test fixture: cached thread opening, channel switching, scrolling a long
+/// rich thread and typing while sync writes bursts into the store. Prints `PERF` lines (milliseconds and counters) so a
+/// build can be compared with another on the same machine and scenario. These are fixture timings on the build host,
+/// not input latency on another Mac.
+extension MacThreadRegression {
+    private static func counts() -> [String: Int] { MacHangDiagnostics.shared.snapshot() }
+    private static func delta(_ before: [String: Int], _ key: String) -> Int { (counts()[key] ?? 0) - (before[key] ?? 0) }
+    private static func ms(_ d: Duration) -> Double { Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15 }
+
+    /// CPU time the main thread has used (ms). Less sensitive than wall time to other work on a shared build host.
+    private static func mainCPU() -> Double {
+        var info = thread_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<natural_t>.size)
+        let thread = mach_thread_self()
+        defer { mach_port_deallocate(mach_task_self_, thread) }
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count) }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        return Double(info.user_time.seconds + info.system_time.seconds) * 1000 + Double(info.user_time.microseconds + info.system_time.microseconds) / 1000
+    }
+
+    private static func summary(_ samples: [Double]) -> String {
+        let r = LatencyReport(samples: samples)
+        return String(format: "n=%d p50=%.1f p95=%.1f max=%.1f", r.count, r.percentile(50), r.percentile(95), r.max)
+    }
+
+    /// Bodies with the shapes that cost most to lay out: tables, nested lists, code and diagram fences, quotes, headings,
+    /// mentions, links and images (a storage image reference and a remote one).
+    static func performanceRichBodies() -> [String] {
+        let prose = String(repeating: "A paragraph with **bold**, _emphasis_, `inline code` and a [link](https://example.com/perf) that wraps across lines. ", count: 5)
+        return [
+            RichMessageLayoutFixture.bodyText,
+            "## Deployment plan\n\n\(prose)\n\n> Quoted guidance with a **strong** phrase\n> spanning two lines.\n\n- [x] Build\n- [ ] Verify\n  - nested item one\n  - nested item two\n- [ ] Release",
+            "```swift\nstruct Probe {\n    let name: String\n    func run() -> Int { name.count }\n}\n```\n\n```mermaid\ngraph TD\n  A[Sync] --> B{Changed?}\n  B -->|yes| C[Reload]\n  B -->|no| D[Skip]\n```\n\n\(prose)",
+            "### Evidence table\n\n| Step | Owner | State |\n| --- | --- | --- |\n| Baseline | @[Ana](mention:person:\(FixtureTower.ana)) | **done** |\n| Change | Rick | _active_ |\n| Verify | Bea | pending |\n\n![Flow diagram](storage://f1c70000-0000-4000-8000-00000000e001)\n\n![Remote chart](https://example.com/chart.png)\n\n\(prose)",
+            "1. First ordered step with [a link](https://example.com/one)\n2. Second step\n3. Third step with `code`\n\n---\n\n\(prose)\n\n\(prose)"
+        ]
+    }
+
+    /// Samples main-actor responsiveness (every 2 ms, off the main actor) until `stop` is called.
+    private final class PhaseProbe {
+        private let done = StormFlag()
+        private let task: Task<[MainActorProbe.Sample], Never>
+        init() { let done = done; task = Task.detached(priority: .userInitiated) { await MainActorProbe.timeline { await done.value } } }
+        func stop() async -> String {
+            await done.set()
+            let r = LatencyReport(samples: await task.value.map(\.latency))
+            return String(format: "mainActor p99=%.1f max=%.1f", r.percentile(99), r.max)
+        }
+    }
+
+    /// Polls (yielding the main actor) until `key` has advanced past `start`, then returns the elapsed time.
+    private static func waitForMark(_ key: String, after start: [String: Int], since t0: ContinuousClock.Instant, seconds: Double = 8) async throws -> Double {
+        let end = ContinuousClock.now + .milliseconds(Int(seconds * 1000))
+        while ContinuousClock.now < end {
+            if delta(start, key) > 0 { return ms(ContinuousClock.now - t0) }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw Failure(description: "Timed out waiting for \(key)")
+    }
+
+    /// Lays out and draws the window now; returns how long that took on the main thread.
+    private static func render(_ window: NSWindow) -> Double {
+        let t0 = ContinuousClock.now
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        return ms(ContinuousClock.now - t0)
+    }
+
+    private static func messageScroll(_ window: NSWindow) throws -> NSScrollView {
+        let geometry = try popoutMessageRegion(window)
+        guard let root = window.contentView else { throw Failure(description: "No content view") }
+        let local = root.convert(window.convertFromScreen(geometry.region), from: nil)
+        var best: NSScrollView?
+        func visit(_ view: NSView) {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView, document.frame.height > 200,
+               root.convert(scroll.bounds, from: scroll).intersection(local).height > local.height * 0.6 { best = scroll }
+            view.subviews.forEach(visit)
+        }
+        visit(root)
+        guard let best else { throw Failure(description: "Popout scroll view missing") }
+        return best
+    }
+
+    private static func composerTextView(_ window: NSWindow) -> NSTextView? {
+        var found: [NSTextView] = []
+        func visit(_ view: NSView) {
+            if let text = view as? NSTextView, text.isEditable, !text.isFieldEditor { found.append(text) }
+            view.subviews.forEach(visit)
+        }
+        if let root = window.contentView { visit(root) }
+        // The channel composer is the lowest editable text view in the window.
+        return found.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+    }
+
+    static func performanceCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let fixture = model.fixture, let store = model.store,
+              let workspace = model.selectedWorkspace else {
+            throw Failure(description: "Performance check requires the isolated Test fixture")
+        }
+        let label = ProcessInfo.processInfo.environment["AMBULANDO_PERF_LABEL"] ?? "run"
+        func report(_ name: String, _ text: String) { print("PERF \(label) \(name) \(text)"); fflush(stdout) }
+        let ws = workspace.id
+        let design = FixtureTower.designChannel, general = FixtureTower.generalChannel, deploys = FixtureTower.deploysChannel
+
+        // Seed a long rich thread through the fixture Tower so sync stores it exactly as a real catch-up would.
+        let bodies = performanceRichBodies()
+        let rootBody = "Performance rich thread root"
+        fixture.tower.postAsMember(channel: design, body: rootBody)
+        model.openChannel(design, in: workspace, force: true)
+        var root: MessageRecord?
+        for _ in 0..<100 {
+            root = try await store.reader.latestMessages(workspaceId: ws, channelId: design, limit: 200).first { $0.body == rootBody }
+            if root != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard let root, let richThread = root.threadId else { throw Failure(description: "Seeded rich thread missing") }
+        for index in 0..<60 { fixture.tower.postAsMember(channel: design, body: bodies[index % bodies.count] + "\n\nReply \(index + 1)", threadId: richThread) }
+        model.openThread(richThread, channelId: design, in: workspace)
+        for _ in 0..<150 {
+            if try await store.reader.threadMessageIds(workspaceId: ws, threadId: richThread).count >= 61 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try require(try await store.reader.threadMessageIds(workspaceId: ws, threadId: richThread).count >= 61, "rich thread synced")
+        let plainThread = FixtureTower.threadReview
+        // `AMBULANDO_PERF_ONLY=typing` runs only the typing phase (no earlier thread popouts or channel switches);
+        // `opens` stops after the thread-open phase and its release count.
+        let only = ProcessInfo.processInfo.environment["AMBULANDO_PERF_ONLY"]
+        // Without accessibility clients the AX-located steps (popout presence, the scroll phase) are skipped.
+        let ax = ProcessInfo.processInfo.environment["AMBULANDO_PERF_NOAX"] != "1"
+        if only != "typing" {
+
+        // 1. Cached thread opening: the thread's rows are already local; time to its loaded snapshot and to a drawn window.
+        model.openInChat(channelId: general)
+        await settle()
+        for (name, channel, thread) in [("plain", general, plainThread), ("rich", design, richThread)] {
+            let probe = PhaseProbe(), bodiesAtStart = counts()
+            var loaded: [Double] = [], drawn: [Double] = [], cpu: [Double] = [], first: (Double, Double)?
+            for attempt in 0..<9 {
+                model.focusedThread = nil
+                try await Task.sleep(for: .milliseconds(400))
+                _ = render(window)
+                let before = counts(), t0 = ContinuousClock.now, c0 = mainCPU()
+                model.openInChat(channelId: channel, threadId: thread)
+                let query = try await waitForMark("thread.query.loaded", after: before, since: t0)
+                await Task.yield()
+                _ = render(window)
+                let total = ms(ContinuousClock.now - t0)
+                if attempt == 0 { first = (query, total) } else { loaded.append(query); drawn.append(total); cpu.append(mainCPU() - c0) }
+            }
+            if ax { try await waitFor(window, "thread.focus", "\(name) thread popout") }
+            let stalls = await probe.stop()
+            report("threadOpen.\(name)", String(format: "first query=%.1f drawn=%.1f; cached query[%@] drawn[%@] mainCPU[%@] cellBodies=%d starts=%d loads=%d reads=%d %@", first?.0 ?? 0, first?.1 ?? 0,
+                                                summary(loaded), summary(drawn), summary(cpu), delta(bodiesAtStart, "message.cell.body"), delta(bodiesAtStart, "thread.query.start"),
+                                                delta(bodiesAtStart, "thread.query.loaded"), delta(bodiesAtStart, "thread.query.read"), stalls))
+        }
+
+        // Closed popouts must release their screen state (and so stop all their reads).
+        model.focusedThread = nil
+        try await Task.sleep(for: .seconds(1))
+        let live = counts()
+        report("released", "liveThreadStates=\(live["live.threadState"] ?? 0) liveComposerStates=\(live["live.composerState"] ?? 0) livePanels=\(live["live.panelState"] ?? 0) after 18 popouts closed")
+        if only == "opens" {
+            if let hold = ProcessInfo.processInfo.environment["AMBULANDO_PERF_HOLD"].flatMap(Double.init) {
+                print("PERF \(label) holding \(hold)s"); fflush(stdout)
+                try await Task.sleep(for: .seconds(hold))
+            }
+            print("PASS performance check (\(label))"); fflush(stdout); return
+        }
+
+        // 2. Long rich thread scrolling: step through the 50-message page and back, drawing each step.
+        if ax {
+        model.focusedThread = nil
+        try await Task.sleep(for: .milliseconds(400))
+        model.openInChat(channelId: design, threadId: richThread)
+        try await waitFor(window, "thread.focus", "rich thread popout")
+        try await Task.sleep(for: .seconds(1))
+        let scroll = try messageScroll(window)
+        guard let document = scroll.documentView else { throw Failure(description: "No scroll document") }
+        let travel = max(0, document.bounds.height - scroll.contentView.bounds.height)
+        try require(travel > 2000, "rich thread page is long (\(Int(travel))pt travel)")
+        var steps: [Double] = []
+        let bodiesBefore = counts(), scrollProbe = PhaseProbe(), scrollCPU = mainCPU()
+        for pass in 0..<2 {
+            for step in 0...60 {
+                let fraction = Double(step) / 60
+                let y = document.isFlipped ? travel * (pass == 0 ? fraction : 1 - fraction) : travel * (pass == 0 ? 1 - fraction : fraction)
+                let t0 = ContinuousClock.now
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                window.displayIfNeeded()
+                steps.append(ms(ContinuousClock.now - t0))
+                await Task.yield()
+            }
+        }
+        let scrollStalls = await scrollProbe.stop()
+        report("richScroll", String(format: "travel=%.0fpt steps[%@] mainCPU=%.0f cellBodies=%d %@", travel, summary(steps), mainCPU() - scrollCPU,
+                                     delta(bodiesBefore, "message.cell.body"), scrollStalls))
+        }
+
+        // 3. Channel switching between channels whose rows are local (the Mac Chat list of the selected channel).
+        model.focusedThread = nil
+        try await Task.sleep(for: .milliseconds(400))
+        let channels = [general, design, deploys, general, deploys, design]
+        for channel in channels { model.openInChat(channelId: channel); try await Task.sleep(for: .milliseconds(500)) }
+        var switches: [Double] = [], switchDrawn: [Double] = [], switchCPU: [Double] = []
+        let switchProbe = PhaseProbe(), switchBefore = counts()
+        for round in 0..<4 {
+            for channel in [general, design, deploys] {
+                _ = round
+                _ = render(window)
+                let before = counts(), t0 = ContinuousClock.now, c0 = mainCPU()
+                model.openInChat(channelId: channel)
+                switches.append(try await waitForMark("inbox.query.loaded", after: before, since: t0))
+                await Task.yield()
+                _ = render(window)
+                switchDrawn.append(ms(ContinuousClock.now - t0))
+                switchCPU.append(mainCPU() - c0)
+                try await Task.sleep(for: .milliseconds(300))
+            }
+        }
+        let switchStalls = await switchProbe.stop()
+        report("channelSwitch", "query[\(summary(switches))] drawn[\(summary(switchDrawn))] mainCPU[\(summary(switchCPU))] inboxReads=\(delta(switchBefore, "inbox.query.read")) cellBodies=\(delta(switchBefore, "message.cell.body")) \(switchStalls)")
+        }
+
+        if let hold = ProcessInfo.processInfo.environment["AMBULANDO_PERF_HOLD"].flatMap(Double.init) {
+            // Diagnostics only: keeps the process alive so heap/leaks can inspect what closed screens left behind.
+            print("PERF \(label) holding \(hold)s"); fflush(stdout)
+            try await Task.sleep(for: .seconds(hold))
+        }
+
+        // 4. Typing in the focused thread's composer over its channel's Chat list, without and then during sync bursts
+        // (unrelated channel rows and reactions every 100 ms, a reply in the open thread every second).
+        model.openInChat(channelId: general)
+        try await Task.sleep(for: .seconds(1))
+        model.openInChat(channelId: general, threadId: plainThread)
+        if ax { try await waitFor(window, "thread.focus", "plain thread popout") }
+        try await Task.sleep(for: .seconds(1))
+        guard let composer = composerTextView(window) else { throw Failure(description: "Thread composer missing") }
+        window.makeFirstResponder(composer)
+        let burstSeed = (0..<40).map { _ in UUID().uuidString.lowercased() }
+        let seedRows = burstSeed.enumerated().map { index, id in
+            MessageRecord(workspaceId: ws, id: id, channelId: deploys, threadId: nil, body: "Burst seed \(index)",
+                          senderNpub: FixtureTower.ana, createdAt: String(format: "2026-11-30T00:00:%02d.000Z", index))
+        }
+        _ = try await store.writer.upsertMessages(seedRows)
+        try await Task.sleep(for: .milliseconds(500))
+
+        for burst in [false, true] {
+            let typed = burst ? "during sync burst typing sample " : "idle typing sample text "
+            let text = String(repeating: typed, count: 8)
+            let before = counts(), typingCPU = mainCPU()
+            let done = StormFlag()
+            async let probe = MainActorProbe.timeline { await done.value }
+            let writer = Task.detached(priority: .utility) { () -> Int in
+                guard burst else { return 0 }
+                var written = 0
+                for tick in 0..<60 {
+                    let rows = (0..<40).map { i -> MessageRecord in
+                        let n = tick * 40 + i
+                        return MessageRecord(workspaceId: ws, id: UUID().uuidString.lowercased(), channelId: deploys, threadId: nil,
+                                             body: "Burst message \(n) " + String(repeating: "lorem ipsum ", count: 10), senderNpub: FixtureTower.rick,
+                                             createdAt: String(format: "2026-11-30T01:%02d:%02d.%03dZ", (n / 60) % 60, n % 60, n % 1000))
+                    }
+                    written += (try? await store.writer.upsertMessages(rows)) ?? 0
+                    let reaction = ReactionRecord(workspaceId: ws, id: UUID().uuidString.lowercased(), targetType: "message", targetId: burstSeed[tick % burstSeed.count],
+                                                  emoji: "👍", reactorNpub: FixtureTower.rick, updatedAt: "2026-11-30T02:00:00Z")
+                    try? await store.writer.upsertReaction(reaction)
+                    if tick % 10 == 9 {
+                        let relevant = MessageRecord(workspaceId: ws, id: UUID().uuidString.lowercased(), channelId: general, threadId: plainThread,
+                                                     body: "Relevant burst message \(tick)", senderNpub: FixtureTower.ana,
+                                                     createdAt: ISO8601DateFormatter().string(from: Date()))
+                        written += (try? await store.writer.upsertMessages([relevant])) ?? 0
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                return written
+            }
+            var keys: [Double] = [], late: [Double] = []
+            let interval = 30.0
+            let start = ContinuousClock.now
+            for (index, character) in text.enumerated() {
+                let due = start + .milliseconds(Int(Double(index) * interval))
+                if ContinuousClock.now < due { try await Task.sleep(until: due, clock: .continuous) }
+                late.append(max(0, ms(ContinuousClock.now - due)))
+                let t0 = ContinuousClock.now
+                composer.insertText(String(character), replacementRange: composer.selectedRange())
+                window.displayIfNeeded()
+                keys.append(ms(ContinuousClock.now - t0))
+            }
+            let written = await writer.value
+            try await Task.sleep(for: .milliseconds(300))
+            await done.set()
+            let samples = await probe
+            let main = LatencyReport(samples: samples.map(\.latency))
+            try require(composer.string == text, "composer kept every typed character (\(composer.string.count)/\(text.count))")
+            report(burst ? "typing.burst" : "typing.idle", String(
+                format: "keys=%d keystroke[%@] lateness[%@] mainCPU=%.0f mainActor p99=%.1f max=%.1f rowsWritten=%d inboxReads=%d threadReads=%d peopleReads=%d extrasReads=%d cellBodies=%d",
+                keys.count, summary(keys), summary(late), mainCPU() - typingCPU, main.percentile(99), main.max, written, delta(before, "inbox.query.read"),
+                delta(before, "thread.query.read"), delta(before, "chat.people.read"), delta(before, "chat.extras.read"), delta(before, "message.cell.body")))
+            if burst {
+                // Selective invalidation: unrelated channel rows and reactions must not re-read people or the Chat list,
+                // and closed popouts must not read at all (one visible thread reads at most once per burst tick).
+                try require(delta(before, "chat.people.read") == 0, "no directory re-read for unrelated sync (\(delta(before, "chat.people.read")))")
+                try require(delta(before, "inbox.query.read") <= 12, "Chat list reads only for its channel's messages (\(delta(before, "inbox.query.read")))")
+                try require(delta(before, "thread.query.read") <= 70, "only the open thread reads during the burst (\(delta(before, "thread.query.read")))")
+            }
+            composer.selectAll(nil)
+            composer.insertText("", replacementRange: composer.selectedRange())
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        print("PASS performance check (\(label))"); fflush(stdout)
+    }
+}
+#endif

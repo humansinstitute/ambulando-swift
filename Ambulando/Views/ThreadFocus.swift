@@ -385,6 +385,9 @@ private struct ThreadFocusPanel: View {
     #if os(macOS)
     @State private var expansionBeforeArtefact: Bool?
     #endif
+    #if DEBUG && os(macOS)
+    @State private var lifetime = LiveInstance(.panel)
+    #endif
     var body: some View {
         VStack(spacing: 0) {
             header

@@ -1,0 +1,74 @@
+# Mac chat performance (Mac source build 170)
+
+## What reloads what
+
+Chat screens read the local store through `LiveQuery`. `ChatInvalidation` (AmbulandoCore) decides which change keys
+reload each screen, and `ChatRefresh` decides which parts of its snapshot are read again.
+
+| Screen | Reloads for | Ignores |
+| --- | --- | --- |
+| Channel feed (`ChannelView`) | messages and outbox rows of this channel, thread records, channel records, people, reactions, writes, access | other channels' messages and sends, unrelated tables |
+| Thread (`ThreadView`, Mac popout) | this conversation's messages (including inherited branch history), its thread record, outbox, people, reactions, writes, access | other conversations, channel records |
+| Chat list (`ConversationInbox`) | messages, thread records, channels, scopes, view states, people, access; with a channel selected, only that channel's messages | catch-up cursors, tasks, documents, files, comments, notifications, reactions, writes, drafts |
+
+Safe fallbacks are kept: a key without a conversation scope, a workspace-wide reset (`workspaceId == nil`) and any
+`.access` key (records removed for deletion or lost access) always reload, and the first read of every query (and of a
+resumed one) reads everything. A message moved to another channel is announced under its old and new conversations,
+so the channel it left reloads.
+
+Within a reload, a part is kept only when none of its tables changed since the last successful read of the same query:
+people (members, agents, profiles), reactions and pending writes (only messages new on screen are read), thread titles,
+the channel record and the messages themselves. A failed read keeps its changes for the next attempt. Batches that
+arrive while a read runs are merged into one following read.
+
+Channel rows receive only their own reactions and writes (`MessageExtras.forMessage`) and are `Equatable`, so a
+reaction redraws one row. `MessageDisplayCache` evicts the least recently used message at its 3,000 limit (it used to
+drop every entry) and replaces an older version of a message with its newer one.
+
+Screens out of sight stop reading: thread and channel queries pause on disappear (rows stay for a screen that comes
+back) and so do the composer's mention, draft and mention-revision queries. `.task` resumes them on appear.
+
+## Closed popouts keep their state
+
+SwiftUI keeps the state of every closed Mac thread popout alive: the main window's `DisplayList.ViewUpdater` view cache
+holds closures from the removed popout's platform views, and those closures capture the thread view (with its live
+queries and the composer's). Before build 170 each closed popout kept re-reading its thread, people and extras on every
+change; 19 opens meant 19 extra readers. The queries now pause on disappear, so retained state is inert. The state
+itself is still retained (a framework-level cache, reached through many closure sites); removing that needs a separate
+change. The performance check reports the live count (`released liveThreadStates=…`).
+
+## Performance check
+
+`-AmbulandoMacPerformanceCheck` runs in the isolated Test app (`studio.otherstuff.ambulando.mac.test`, fixture data
+only) with `-AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoUITestFixture`. It seeds a 61-message rich
+thread (tables, nested lists, code and diagram fences, quotes, mentions, links, a storage and a remote image) through the
+fixture Tower and prints `PERF` lines:
+
+- `threadOpen.plain` / `threadOpen.rich`: first and cached opens of the focused popout (time to the loaded snapshot,
+  to a drawn window, main-thread CPU), cell body evaluations, query starts, loads and reads.
+- `released`: thread, composer and panel states still alive after 18 popouts closed.
+- `richScroll`: drawing each of 122 scroll steps through the rich page.
+- `channelSwitch`: Chat list context switches between local channels.
+- `typing.idle` / `typing.burst`: 30 ms keystrokes into the popout composer, alone and while sync writes 40 unrelated
+  channel rows and a reaction every 100 ms plus a reply in the open thread every second. The burst asserts that no
+  people are re-read, the Chat list reads at most 12 times and only the open thread reads.
+
+Options: `AMBULANDO_PERF_LABEL`, `AMBULANDO_PERF_ONLY=typing|opens`, `AMBULANDO_PERF_NOAX=1` (no accessibility
+client; skips the AX-located scroll phase), `AMBULANDO_PERF_HOLD=<seconds>` (keeps the process for `heap`/`leaks`).
+
+Protocol: compare builds of the same harness on the same machine, alternating runs, and check the host load first. The
+build host is shared with other workers (an Android emulator ran at ~420% CPU during part of the build 170 work), so
+wall-clock times varied by 2× between runs; counters are exact and main-thread CPU time is steadier. Test builds are
+`-Onone`; pass `SWIFT_OPTIMIZATION_LEVEL=-O` for timing. These are fixture timings on the build host, not input
+latency on another Mac.
+
+## Rich content findings (build 170)
+
+Opening the 61-message rich page costs about 2.3–2.5 s of main-thread CPU with an accessibility client and about
+1.3 s without one; the cost is SwiftUI layout of the 50-message measured page (and accessibility focus traversal when a
+client is attached). App code — Markdown parsing (prepared off the main actor and cached), attributed strings, fonts
+and the table layout — is a few percent of the samples. Removing the empty `safeAreaInset` of the fixture label and
+reporting the scroll view's offered size removed an extra content measurement in the profile but did not change
+main-thread CPU (SwiftUI's size cache already reused it), so neither was kept. A further gain needs a smaller or
+progressively built first page, which interacts with the measured page's reading-position guarantees and is a
+product decision.

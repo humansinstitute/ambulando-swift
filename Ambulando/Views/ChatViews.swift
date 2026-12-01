@@ -63,7 +63,26 @@ struct MessageExtras: Sendable, Equatable {
     }
 }
 
-private func messageExtras(_ store: LocalStore, _ workspaceId: String, connectionId: String, ids: [String]) async throws -> MessageExtras {
+/// Extras for `ids`. With the extras of an earlier read (`kept`) and no reaction or write change since, those are kept
+/// and only messages that were not on screen then are read.
+private func messageExtras(_ store: LocalStore, _ workspaceId: String, connectionId: String, ids: [String],
+                           kept: (ids: [String], extras: MessageExtras)? = nil, refresh: ChatRefresh = ChatRefresh(nil)) async throws -> MessageExtras {
+    guard let kept, !refresh.extras else { return try await readExtras(store, workspaceId, connectionId: connectionId, ids: ids) }
+    if kept.ids == ids { return kept.extras }
+    let known = Set(kept.ids), shown = Set(ids)
+    let added = ids.filter { !known.contains($0) }
+    var result = MessageExtras(reactions: kept.extras.reactions.filter { shown.contains($0.key) }, writes: kept.extras.writes.filter { shown.contains($0.key) })
+    guard !added.isEmpty else { return result }
+    let fresh = try await readExtras(store, workspaceId, connectionId: connectionId, ids: added)
+    result.reactions.merge(fresh.reactions) { $1 }
+    result.writes.merge(fresh.writes) { $1 }
+    return result
+}
+
+private func readExtras(_ store: LocalStore, _ workspaceId: String, connectionId: String, ids: [String]) async throws -> MessageExtras {
+    #if os(macOS)
+    MacHangDiagnostics.shared.mark("chat.extras.read")
+    #endif
     async let reactions = store.reader.reactions(workspaceId: workspaceId, targetIds: ids)
     async let writes = store.reader.writes(connectionId: connectionId, workspaceId: workspaceId)
     let wanted = Set(ids)
@@ -73,14 +92,10 @@ private func messageExtras(_ store: LocalStore, _ workspaceId: String, connectio
 
 /// Names and avatars for the people of a workspace (Tower directory, agents and cached public profiles).
 private func people(_ store: LocalStore, _ target: ChatTarget) async throws -> PeopleDirectory {
-    try await store.reader.people(connectionId: target.connectionId, workspaceId: target.workspaceId)
-}
-
-private func chatMatches(_ workspaceId: String) -> @Sendable (ChangeKey) -> Bool {
-    { key in
-        (key.workspaceId == workspaceId || key.workspaceId == nil) && [.messages, .outbox, .members, .agents, .threads, .channels, .reactions, .writes].contains(key.table)
-            || (key.table == .outbox && key.workspaceId == nil) || key.table == .profiles
-    }
+    #if os(macOS)
+    MacHangDiagnostics.shared.mark("chat.people.read")
+    #endif
+    return try await store.reader.people(connectionId: target.connectionId, workspaceId: target.workspaceId)
 }
 
 // MARK: Scroll following
@@ -259,8 +274,10 @@ struct ChannelView: View {
                 ForEach(snapshot.value.posts) { post in
                     VStack(spacing: 0) {
                         if let day = snapshot.value.dayStarts[post.id] { DaySeparator(day: day) }
-                        PostRow(post: post, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras,
+                        // Each row gets only its own reactions and pending writes, so a change to one message redraws one row.
+                        PostRow(post: post, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(post.id),
                                 threadTitle: post.message.threadId.flatMap { snapshot.value.threadTitles[$0] })
+                            .equatable()
                             .conversationCard()
                     }
                 }
@@ -294,6 +311,7 @@ struct ChannelView: View {
             else { model.notice = "Save or cancel the current edit first." }
         })
         .task(id: limit) { start() }
+        .onDisappear { snapshot.pause() }
         .onChange(of: snapshot.value.posts.map(\.id)) { _, ids in model.refreshReactions(workspace, scope: target.channelId, messageIds: ids) }
     }
 
@@ -301,26 +319,38 @@ struct ChannelView: View {
 
     private func start() {
         let target = target, limit = limit, store = store, viewer = model.connection?.signerNpub, resumeAt = resumeAt
-        snapshot.start(store: store, matches: chatMatches(target.workspaceId)) {
-            async let channel = store.reader.channel(workspaceId: target.workspaceId, id: target.channelId)
-            let throughHit: Int
-            if let resumeAt { throughHit = try await store.reader.channelFeedLimit(workspaceId: target.workspaceId, channelId: target.channelId, through: resumeAt) }
-            else { throughHit = 0 }
-            async let posts = store.reader.channelFeed(workspaceId: target.workspaceId, channelId: target.channelId, limit: max(limit, throughHit))
-            async let pending = store.reader.outbox(target: target)
-            async let sync = store.reader.channelSync(workspaceId: target.workspaceId, channelId: target.channelId)
-            async let directory = people(store, target)
-            async let titles = store.reader.threadTitles(workspaceId: target.workspaceId, channelId: target.channelId)
-            let rows = try await posts
-            MessageDisplayCache.shared.prepare(rows.map(\.message))
-            let extras = try await messageExtras(store, target.workspaceId, connectionId: target.connectionId, ids: rows.map(\.id))
-            let days = ChatDay.breaks(rows, id: \.id, time: \.message.createdAt)
-            let resolvedPeople = try await directory
-            let resolvedChannel = try await channel
-            let label = resolvedChannel.map { SidebarNavigation.label($0, viewerNpub: viewer, names: resolvedPeople.names) } ?? "Conversation"
-            return ChannelSnapshot(title: label, posts: rows, pending: try await pending,
-                                   people: resolvedPeople, historyComplete: try await sync?.complete ?? false, extras: extras,
-                                   threadTitles: try await titles, dayStarts: days.starts, lastDay: days.last)
+        #if os(macOS)
+        snapshot.onLoad = { _ in MacHangDiagnostics.shared.mark("channel.query.loaded") }
+        #endif
+        // Resuming after the screen was out of sight keeps its rows until the fresh read (unless records were removed).
+        snapshot.start(store: store, keepingValue: snapshot.loaded, matches: ChatInvalidation.channel(workspaceId: target.workspaceId, channelId: target.channelId)) { changes, previous in
+            #if os(macOS)
+            MacHangDiagnostics.shared.mark("channel.query.read")
+            #endif
+            // Only the parts the changes can affect are read again; the first read of a query reads everything.
+            let refresh = ChatRefresh(changes)
+            let kept = refresh.everything ? nil : previous
+            var next = kept ?? ChannelSnapshot()
+            if kept == nil || refresh.messages {
+                let throughHit: Int
+                if let resumeAt { throughHit = try await store.reader.channelFeedLimit(workspaceId: target.workspaceId, channelId: target.channelId, through: resumeAt) }
+                else { throughHit = 0 }
+                next.posts = try await store.reader.channelFeed(workspaceId: target.workspaceId, channelId: target.channelId, limit: max(limit, throughHit))
+                next.historyComplete = try await store.reader.channelSync(workspaceId: target.workspaceId, channelId: target.channelId)?.complete ?? false
+                MessageDisplayCache.shared.prepare(next.posts.map(\.message))
+                let days = ChatDay.breaks(next.posts, id: \.id, time: \.message.createdAt)
+                next.dayStarts = days.starts; next.lastDay = days.last
+            }
+            if kept == nil || refresh.outbox { next.pending = try await store.reader.outbox(target: target) }
+            if kept == nil || refresh.people { next.people = try await people(store, target) }
+            if kept == nil || refresh.threads { next.threadTitles = try await store.reader.threadTitles(workspaceId: target.workspaceId, channelId: target.channelId) }
+            if kept == nil || refresh.channels || refresh.people {
+                let channel = try await store.reader.channel(workspaceId: target.workspaceId, id: target.channelId)
+                next.title = channel.map { SidebarNavigation.label($0, viewerNpub: viewer, names: next.people.names) } ?? "Conversation"
+            }
+            next.extras = try await messageExtras(store, target.workspaceId, connectionId: target.connectionId, ids: next.posts.map(\.id),
+                                                  kept: kept.map { ($0.posts.map(\.id), $0.extras) }, refresh: refresh)
+            return next
         }
     }
 }
@@ -361,6 +391,10 @@ struct ThreadView: View {
     #if os(macOS)
     @State private var artefacts: MacThreadArtefacts
     @Environment(\.macThreadArtefactsInParentHeader) private var artefactsInParentHeader
+    #if DEBUG
+    /// Counts thread screens whose state is alive (the performance check reports how many closed popouts keep theirs).
+    @State private var lifetime = LiveInstance(.thread)
+    #endif
     var body: some View {
         MacThreadArtefactLayout(state: artefacts, target: target, workspace: workspace, store: store) { conversation(artefacts: artefacts) }
     }
@@ -507,6 +541,10 @@ struct ThreadView: View {
         .onDisappear {
             let first = atNewest && !snapshot.value.hasNewer ? nil : snapshot.value.messages.first { visibleRows.ids.contains($0.id) }?.id
             ReadingPositions.shared.record(target, firstVisible: first)
+            // A screen out of sight must not keep reading. SwiftUI keeps a closed Mac popout's state alive (its platform-view
+            // cache holds closures that capture this view), and that state used to re-read its thread, people and extras on
+            // every change. Paused rows stay for a screen that comes back (`.task` resumes the query on appear).
+            snapshot.pause()
         }
     }
 
@@ -539,35 +577,58 @@ struct ThreadView: View {
             MacHangDiagnostics.shared.gauge("thread.historyRows", value.order.count)
         }
         #endif
-        snapshot.start(store: store, keepingValue: true, matches: { key in
-            chatMatches(target.workspaceId)(key) && key.affectsThread(workspaceId: target.workspaceId, channelId: target.channelId, threadId: threadId)
-                || (key.table == .access && (key.workspaceId == nil || key.workspaceId == target.workspaceId))
-        }) {
-            let historyLimit = 500
-            async let participantIds = store.reader.threadParticipantNpubs(workspaceId: target.workspaceId, threadId: threadId)
-            async let thread = store.reader.thread(workspaceId: target.workspaceId, id: threadId)
-            async let messages = store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId, limit: historyLimit)
-            async let pageRows = store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId, anchor: anchor,
-                                                               fallback: fallback, fallbackStart: fallbackStart)
-            async let pending = store.reader.outbox(target: target)
-            async let directory = people(store, target)
-            let history = try await messages
-            let window = try await pageRows
-            let rows = window.messages
-            MessageDisplayCache.shared.prepare(rows)
-            let record = try await thread
-            let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""
-            let extras = try await messageExtras(store, target.workspaceId, connectionId: target.connectionId, ids: rows.map(\.id))
-            let days = ChatDay.breaks(rows, id: \.id, time: \.createdAt)
-            return ThreadSnapshot(order: window.order, windowStart: window.start, hasEarlier: window.hasEarlier, hasNewer: window.hasNewer,
-                                  pageIdentity: page, title: String(title.prefix(60)), messages: rows, pending: try await pending,
-                                  people: try await directory, participants: try await participantIds, archived: record?.archived ?? false, extras: extras,
-                                  dayStarts: days.starts, lastDay: days.last,
-                                  menu: ThreadMenuContext(threadId: threadId, channelId: target.channelId, record: record, history: history,
-                                                          historyComplete: history.count < historyLimit))
+        snapshot.start(store: store, keepingValue: true, matches: ChatInvalidation.thread(workspaceId: target.workspaceId, channelId: target.channelId, threadId: threadId)) { changes, previous in
+            #if os(macOS)
+            MacHangDiagnostics.shared.mark("thread.query.read")
+            #endif
+            // Only the parts the changes can affect are read again; the first read of a query reads everything. A kept
+            // page always belongs to this query: paging restarts the query.
+            let refresh = ChatRefresh(changes)
+            let kept = refresh.everything ? nil : previous
+            var next = kept ?? ThreadSnapshot()
+            if kept == nil || refresh.messages || refresh.threads {
+                let historyLimit = 500
+                let history = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId, limit: historyLimit)
+                let window = try await store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId, anchor: anchor,
+                                                                     fallback: fallback, fallbackStart: fallbackStart)
+                let record = try await store.reader.thread(workspaceId: target.workspaceId, id: threadId)
+                MessageDisplayCache.shared.prepare(window.messages)
+                let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""
+                let days = ChatDay.breaks(window.messages, id: \.id, time: \.createdAt)
+                next.order = window.order; next.windowStart = window.start; next.hasEarlier = window.hasEarlier; next.hasNewer = window.hasNewer
+                next.title = String(title.prefix(60)); next.messages = window.messages; next.archived = record?.archived ?? false
+                next.participants = try await store.reader.threadParticipantNpubs(workspaceId: target.workspaceId, threadId: threadId)
+                next.dayStarts = days.starts; next.lastDay = days.last
+                next.menu = ThreadMenuContext(threadId: threadId, channelId: target.channelId, record: record, history: history,
+                                              historyComplete: history.count < historyLimit)
+            }
+            next.pageIdentity = page
+            if kept == nil || refresh.outbox { next.pending = try await store.reader.outbox(target: target) }
+            if kept == nil || refresh.people { next.people = try await people(store, target) }
+            next.extras = try await messageExtras(store, target.workspaceId, connectionId: target.connectionId, ids: next.messages.map(\.id),
+                                                  kept: kept.map { ($0.messages.map(\.id), $0.extras) }, refresh: refresh)
+            return next
         }
     }
 }
+
+#if DEBUG && os(macOS)
+/// Live-instance counter for screen state (Debug/Test diagnostics only). The performance check reports how many closed
+/// thread popouts still hold their state (`MacThreadRegression.performanceCheck`).
+final class LiveInstance {
+    enum Kind { case thread, composer, panel }
+    private let kind: Kind
+    init(_ kind: Kind) { self.kind = kind; Self.adjust(kind, 1) }
+    deinit { Self.adjust(kind, -1) }
+    private static func adjust(_ kind: Kind, _ delta: Int) {
+        switch kind {
+        case .thread: MacHangDiagnostics.shared.adjust("live.threadState", by: delta)
+        case .composer: MacHangDiagnostics.shared.adjust("live.composerState", by: delta)
+        case .panel: MacHangDiagnostics.shared.adjust("live.panelState", by: delta)
+        }
+    }
+}
+#endif
 
 /// A thread renders a 50-message page of its complete local history, with explicit older/newer navigation, as a plain
 /// (measured) stack. Lazy row estimates kept invalidating native text layout on the Mac while sync changed the content,
@@ -581,7 +642,10 @@ private struct ThreadMessageStack<Content: View>: View {
 
 // MARK: Rows
 
-struct PostRow: View {
+struct PostRow: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.post == rhs.post && lhs.people == rhs.people && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras && lhs.threadTitle == rhs.threadTitle
+    }
     let post: FeedPost
     let people: PeopleDirectory
     let workspace: WorkspaceRecord
@@ -1031,6 +1095,9 @@ struct Composer: View {
     }
     @State private var members = LiveQuery<[MentionCandidate]>(initial: [])
     @State private var storedDraft = LiveQuery<Draft?>(initial: nil)
+    #if DEBUG && os(macOS)
+    @State private var lifetime = LiveInstance(.composer)
+    #endif
     @State private var photos: [PhotosPickerItem] = []
     /// Upload placeholders of picked photos, put in at the caret like a paste (then replaced by their Markdown).
     @State private var insertion: String?
@@ -1395,6 +1462,8 @@ struct Composer: View {
         }
         #endif
         .onChange(of: storedDraft.value) { _, draft in replyComposer?.adopt(draft) }
+        // Out of sight, the composer's lookups stop reading; `.task(id: target)` starts them again on appear.
+        .onDisappear { members.pause(); storedDraft.pause(); mentionRevision.pause() }
         .textAttachmentModal(item: $openAttachment) { subject in
             TextAttachmentModal(subject: subject, workspace: workspace) { next in
                 guard let composer else { throw TextAttachmentError.missing }; try await composer.commitAttachment(next)

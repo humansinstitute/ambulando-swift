@@ -34,13 +34,18 @@ enum MacThreadRegression {
             fputs("FAIL: Mac interaction regression timed out\n", stderr)
             exit(2)
         }
-        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
-        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXManualAccessibility"))
+        // The performance check can run without accessibility clients (`AMBULANDO_PERF_NOAX=1`), as most people use the app.
+        if ProcessInfo.processInfo.environment["AMBULANDO_PERF_NOAX"] != "1" {
+            NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+            NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXManualAccessibility"))
+        }
         // Navigation can restore a section title before this task runs. Wait for the fixture window's actual
         // content instead of depending on its transient launch title or racing SwiftUI window creation.
         var fixtureWindow: NSWindow?
         for _ in 0..<50 {
-            fixtureWindow = NSApp.windows.first(where: { find($0, "fixture.banner") != nil })
+            fixtureWindow = ProcessInfo.processInfo.environment["AMBULANDO_PERF_NOAX"] == "1"
+                ? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain })
+                : NSApp.windows.first(where: { find($0, "fixture.banner") != nil })
             if fixtureWindow != nil { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -60,6 +65,8 @@ enum MacThreadRegression {
             // The divider check owns a common/eventTracking Timer heartbeat: async tasks need not
             // be serviced while NSSplitView holds its nested tracking loop.
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDividerCheck") { return }
+            // The performance check measures stalls itself (and reports them) instead of failing on the first one.
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacPerformanceCheck") { return }
             while !Task.isCancelled {
                 let start = ContinuousClock.now
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
@@ -94,6 +101,9 @@ enum MacThreadRegression {
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatPopoutCheck") {
                 try await chatPopoutCheck(window, model: model); fflush(stdout); exit(0)
+            }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacPerformanceCheck") {
+                try await performanceCheck(window, model: model); fflush(stdout); exit(0)
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacConversationInboxCheck") {
                 try await conversationInboxCheck(window, model: model); fflush(stdout); exit(0)

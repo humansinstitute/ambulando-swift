@@ -35,6 +35,7 @@ final class MacHangDiagnostics: @unchecked Sendable {
     }
 
     func gauge(_ label: StaticString, _ value: Int) { lock.withLock { counts[label.description] = value } }
+    func adjust(_ label: StaticString, by delta: Int) { lock.withLock { counts[label.description, default: 0] += delta } }
 
     func snapshot() -> [String: Int] { lock.withLock { counts } }
 

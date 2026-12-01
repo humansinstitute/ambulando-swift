@@ -13,39 +13,41 @@ struct MessageDisplay: Sendable {
     let attachments: [MessageAttachment]
 }
 
-/// Bounded, thread-safe memo shared by all chat screens.
+/// Bounded, thread-safe memo shared by all chat screens. At the limit it evicts the least recently used message, one
+/// at a time (it used to drop every entry, so the next screen re-derived all its rows at once); a new version of a
+/// message replaces its older version.
 final class MessageDisplayCache: @unchecked Sendable {
     static let shared = MessageDisplayCache()
 
-    private struct Key: Hashable { let workspace: String; let id: String; let rowVersion: Int; let updatedAt: String; let day: Int }
-    private let lock = NSLock()
-    private var entries: [Key: MessageDisplay] = [:]
-    private let limit = 3000
+    struct Key: Hashable, Sendable { let workspace: String; let id: String; let rowVersion: Int; let updatedAt: String; let day: Int }
+    struct Record: Hashable, Sendable { let workspace: String; let id: String }
+    private let entries: BoundedMemo<Key, Record, MessageDisplay>
 
-    private func key(_ m: MessageRecord) -> Key {
-        Key(workspace: m.workspaceId, id: m.id, rowVersion: m.rowVersion, updatedAt: m.updatedAt, day: ChatTime.dayStamp())
+    init(limit: Int = 3000) { entries = BoundedMemo(limit: limit) }
+
+    private func key(_ m: MessageRecord, day: Int = ChatTime.dayStamp()) -> Key {
+        Key(workspace: m.workspaceId, id: m.id, rowVersion: m.rowVersion, updatedAt: m.updatedAt, day: day)
     }
 
     func display(_ message: MessageRecord) -> MessageDisplay {
         let k = key(message)
-        if let hit = lock.withLock({ entries[k] }) { return hit }
+        if let hit = entries.value(k) { return hit }
         let made = Self.make(message)
-        store(k, made)
+        entries.store(made, for: k, family: Record(workspace: message.workspaceId, id: message.id))
         return made
     }
 
     /// Called from snapshot loads (reader side, off the main actor).
     func prepare(_ messages: [MessageRecord]) {
-        let missing = lock.withLock { messages.filter { entries[key($0)] == nil } }
-        for m in missing { store(key(m), Self.make(m)) }
-    }
-
-    private func store(_ k: Key, _ v: MessageDisplay) {
-        lock.withLock {
-            if entries.count >= limit { entries.removeAll(keepingCapacity: true) }
-            entries[k] = v
+        let day = ChatTime.dayStamp()
+        let keyed = messages.map { (key($0, day: day), $0) }
+        let missing = Set(entries.missing(keyed.map(\.0)))
+        for (k, m) in keyed where missing.contains(k) {
+            entries.store(Self.make(m), for: k, family: Record(workspace: m.workspaceId, id: m.id))
         }
     }
+
+    var count: Int { entries.count }
 
     static func make(_ m: MessageRecord) -> MessageDisplay {
         MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: StorageMarkdown.standalone(MessageAttachment.from(messageRaw: m.raw), body: m.body))

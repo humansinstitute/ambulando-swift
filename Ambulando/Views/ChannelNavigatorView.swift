@@ -353,11 +353,24 @@ struct ConversationInbox: View {
         let identity = "\(workspaceId):\(context.encoded()):\(filter.rawValue):\(query)"
         let resume = startedIdentity == identity
         startedIdentity = identity
-        snapshot.start(store: store, keepingValue: resume, invalidatedBy: [.access, .messages, .threads, .channels, .viewStates], matches: { key in
-            key.workspaceId == nil || key.workspaceId == workspaceId || key.table == .profiles
-        }) {
-            let rows = try await store.reader.conversations(workspaceId: workspaceId, context: context, viewer: viewer, filter: filter, query: query)
-            return ConversationInboxSnapshot(rows: rows, people: try await store.reader.people(connectionId: connectionId, workspaceId: workspaceId))
+        #if os(macOS)
+        snapshot.onLoad = { _ in MacHangDiagnostics.shared.mark("inbox.query.loaded") }
+        #endif
+        // Reloads only for the tables the list reads (with a channel selected, only that channel's messages); a change
+        // to people alone keeps the rows and a change to rows alone keeps the people.
+        snapshot.start(store: store, keepingValue: resume, invalidatedBy: [.access, .messages, .threads, .channels, .viewStates],
+                       matches: ChatInvalidation.inbox(workspaceId: workspaceId, channelId: context.scopeId == nil ? nil : context.channelId)) { changes, previous in
+            #if os(macOS)
+            MacHangDiagnostics.shared.mark("inbox.query.read")
+            #endif
+            let refresh = ChatRefresh(changes)
+            let kept = refresh.everything ? nil : previous
+            var next = kept ?? ConversationInboxSnapshot()
+            if kept == nil || !refresh.tables.subtracting(ChatInvalidation.people).isEmpty {
+                next.rows = try await store.reader.conversations(workspaceId: workspaceId, context: context, viewer: viewer, filter: filter, query: query)
+            }
+            if kept == nil || refresh.people { next.people = try await store.reader.people(connectionId: connectionId, workspaceId: workspaceId) }
+            return next
         }
     }
 }

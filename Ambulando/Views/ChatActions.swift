@@ -79,6 +79,9 @@ struct MessageCell: View, Equatable {
     }
 
     var body: some View {
+        #if os(macOS)
+        let _ = MacHangDiagnostics.shared.mark("message.cell.body")
+        #endif
         VStack(alignment: .leading, spacing: 0) {
             if inherited {
                 Text("Inherited context · read only").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
