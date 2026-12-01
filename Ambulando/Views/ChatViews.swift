@@ -632,7 +632,8 @@ struct MessageRow: View {
                 ThreadRouteLink(route: route) { bubbled(messageContent, mine: mine) }
                     .accessibilityHint(replyCount > 0 ? "Opens the thread" : "")
                     .accessibilityIdentifier("thread.\(replyCount)")
-            } else { bubbled(messageContent, mine: mine) }
+                    .ownBubbleWidth(mine)
+            } else { bubbled(messageContent, mine: mine).ownBubbleWidth(mine) }
             if mine { ChatProfileAvatar(person: sender, workspace: workspace, sourceId: message.id) }
             if !mine { Spacer(minLength: 40) }
         }
@@ -659,7 +660,6 @@ struct MessageRow: View {
             content
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Amb.accent, in: RoundedRectangle(cornerRadius: Amb.radiusControl * 2, style: .continuous))
-                .frame(maxWidth: 640 * ChatTypography.scale, alignment: .trailing)
         } else { content }
         #else
         content
@@ -1766,5 +1766,16 @@ struct ComposerMentionPills: View {
             .accessibilityLabel("Mentioning \(mention.label)")
             .accessibilityIdentifier("composer.mention.pill")
         }
+    }
+}
+
+private extension View {
+    /// Caps your own Mac bubble's width outside any thread link around it, so the bubble always sits against its avatar.
+    @ViewBuilder func ownBubbleWidth(_ mine: Bool) -> some View {
+        #if os(macOS)
+        if mine { frame(maxWidth: 640 * ChatTypography.scale, alignment: .trailing) } else { self }
+        #else
+        self
+        #endif
     }
 }

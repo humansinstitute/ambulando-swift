@@ -111,7 +111,9 @@ struct MessageCell: View, Equatable {
                     }
                 }
             }
+            #if !os(macOS)
             .overlay(alignment: .topTrailing) { messageControls }
+            #endif
             if model.identity.npub != nil && !message.deleted && !inherited {
                 ReactionBar(reactions: reactions, me: model.identity.npub) { toggle($0) }
                     .padding(.leading, 60).padding(.trailing, 16)
@@ -217,7 +219,7 @@ struct MessageCell: View, Equatable {
         }
         #if os(macOS)
         // Your own row reserves a trailing gutter for this cluster (MessageRow): the ellipsis is centred on the 34pt avatar
-        // (14pt row inset + 3pt) so the avatar, status dot and menu read as one aligned strip beside the bubble.
+        // (14pt row inset + 3pt; this overlay is anchored to the MessageRow) so the avatar, status dot and menu read as one aligned strip beside the bubble.
         .padding(.top, mine ? 17 : 6).padding(.trailing, 10)
         #else
         .padding(.top, 6).padding(.trailing, 10)
@@ -257,6 +259,11 @@ struct MessageCell: View, Equatable {
     private var row: some View {
         MessageRow(message: message, people: people, bodyOverride: pendingEdit?.isPending == true ? pendingEdit?.string("body") : nil, workspace: workspace, route: route, replyCount: replyCount)
             .opacity(pendingDelete?.isPending == true ? 0.45 : 1)
+        #if os(macOS)
+        // Anchored to the row itself (not the title/reply stack around it) so the menu keeps its place beside the avatar
+        // whether or not a distinct thread title sits above the row.
+        .overlay(alignment: .topTrailing) { messageControls }
+        #endif
     }
 
     /// Stored reactions plus unsent ones (and minus unsent removals).

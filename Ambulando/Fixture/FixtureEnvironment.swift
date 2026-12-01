@@ -1010,6 +1010,27 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         }
     }
 
+    /// Seed a thread root written by the signed-in sample identity whose thread title differs from its body, with a reply so the
+    /// thread row shows its title label and reply bar. Returns the thread id. Isolated alignment regression only.
+    @discardableResult
+    func postOwnRoot(channel: String, body: String, title: String, workspaceId: String? = nil) -> String {
+        let workspace = workspaceId ?? Self.studio
+        let thread = UUID().uuidString.lowercased(), id = UUID().uuidString.lowercased()
+        lock.withLock {
+            let now = ISO8601DateFormatter.fixture.string(from: Date())
+            posted.append(["id": id, "workspace_id": workspace, "channel_id": channel, "thread_id": thread, "thread_source_message_id": id, "body": body,
+                           "client_request_id": NSNull(), "record_state": "active", "row_version": 1,
+                           "sender_npub": _actor, "created_by_actor_label": "You", "created_at": now, "updated_at": now])
+            var edits = manageMap("threadTitles")
+            edits[thread] = ["title": title, "row_version": 2, "updated_at": now, "metadata": [String: Any]()]
+            managed["threadTitles"] = edits
+            persistManaged()
+            emitLocked(workspace: workspace, channel: channel, type: "message", id: id, rowVersion: 1)
+            persist()
+        }
+        return thread
+    }
+
     /// Seed prior attachment metadata for the isolated native editing regression, never a production transport.
     func seedMessageAttachments(id: String, attachments: [[String: Any]]) {
         lock.withLock {

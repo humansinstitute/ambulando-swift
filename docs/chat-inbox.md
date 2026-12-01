@@ -57,10 +57,13 @@ inbox selections still push the thread inline with its Back button, and own
 messages keep their existing iPhone layout.
 `-AmbulandoMacChatPopoutCheck` drives the real Chat-list and Deck rows and reads
 the rendered bubble pixels in light, dark, narrow and 175% text. On your own rows
-(Mac source 168) the avatar, sync dot and actions menu form one strip right of the
+(Mac source 168, controls anchored to the row in 169) the avatar, sync dot and actions menu form one strip right of the
 bubble: the avatar top meets the bubble top, the dot and the 28pt menu are centred on
 the 34pt avatar, in the order avatar, dot, menu with no overlap. The check measures
 those frames for short and multiline messages and really clicks the menu and avatar.
+It also renders real own `MessageCell` rows with and without a distinct thread title label
+above the row (the menu overlay is anchored to the row, not the title/reply stack), and
+the bubble width cap sits outside the thread link so the bubble stays against the avatar.
 
 Search is offline over the device cache. It reports cached message count and the
 number of channel message histories downloaded. Download history uses the existing

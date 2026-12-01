@@ -92,13 +92,13 @@ extension MacThreadRegression {
     }
 
     /// Your own rows: the avatar, status dot and actions menu form one aligned strip clear of the bubble, with real hit targets.
-    static func assertOwnCluster(_ window: NSWindow, model: AppModel, bubbleMaxX: CGFloat, label: String) throws {
+    static func assertOwnCluster(_ window: NSWindow, model: AppModel, bubbleMaxX: CGFloat, label: String, standalone: Bool = false) throws {
         guard let me = model.identity.npub else { throw Failure(description: "No identity for cluster check") }
-        let geometry = try popoutMessageRegion(window)
+        let geometry = standalone ? (panel: window.frame, region: window.frame, right: window.frame.maxX) : try popoutMessageRegion(window)
         let visible: (NSRect) -> Bool = { !$0.isEmpty && $0.midY > geometry.region.minY && $0.midY < geometry.region.maxY }
         let avatars = findAll(window, "chat.avatar." + me).map(frame(of:)).filter(visible)
             // The channel participants strip under the title also uses these avatar ids; message rows start below it.
-            .filter { $0.maxY < geometry.region.maxY - 60 }
+            .filter { standalone || $0.maxY < geometry.region.maxY - 60 }
         let actions = findAll(window, "message.actions").map(frame(of:)).filter(visible)
         let dots = (findAll(window, "message.sync.synced") + findAll(window, "message.sync.pending")).map(frame(of:)).filter(visible)
         try require(!avatars.isEmpty && !actions.isEmpty && !dots.isEmpty, "\(label): own avatar, menu and status dot are exposed (\(avatars.count)/\(actions.count)/\(dots.count))")
@@ -149,6 +149,55 @@ extension MacThreadRegression {
         try press(sheet, "chat.profile.done"); await settle()
         try require(window.attachedSheet == nil, "profile card closes")
         print("PASS own cluster presses: menu opened \(opened.count) actions, avatar opened own profile")
+    }
+
+    /// Real MessageCell rows for your own messages, with and without a distinct thread title above the row (the title label and
+    /// reply bar sit around the row): the avatar, dot and menu must stay one aligned strip beside the bubble in every variant.
+    static func ownRowAlignmentCheck(model: AppModel) async throws {
+        guard let store = model.store, let connection = model.connection, let workspace = model.selectedWorkspace, let me = model.identity.npub else {
+            throw Failure(description: "Alignment check requires the isolated fixture identity")
+        }
+        let directory = try await store.reader.people(connectionId: connection.id, workspaceId: workspace.id)
+        let bodies = ["Short own root", "Own root line one\nown root line two\nown root line three"]
+        let thread = "f1c7bbbb-0000-4000-8000-000000000001"
+        var checked = 0
+        // The standalone host does not apply the app's appearance preference, so these run in the system appearance;
+        // light/dark are covered on the popout above.
+        for appearance in ["system"] {
+            for titled in [true, false] {
+                for (index, body) in bodies.enumerated() {
+                    for scale in [0, 5] {
+                        TextScale.shared.reset(); for _ in 0..<scale { TextScale.shared.increase() }
+                        let message = try MessageRecord(raw: JSONSerialization.data(withJSONObject: [
+                            "id": "f1c7aaaa-0000-4000-8000-0000000001\(index)\(titled ? 1 : 0)", "workspace_id": workspace.id,
+                            "channel_id": FixtureTower.generalChannel, "thread_id": thread, "sender_npub": me, "body": body,
+                            "created_at": "2026-11-29T00:00:00Z", "row_version": 1
+                        ]))
+                        let label = "\(appearance) \(titled ? "distinct-title" : "no-title") \(index == 0 ? "short" : "multiline") \(scale == 0 ? "100%" : "175%") text"
+                        let testWindow = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 900, height: 700), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                        testWindow.isReleasedWhenClosed = false
+                        testWindow.contentView = NSHostingView(rootView: VStack(spacing: 0) {
+                            MessageCell(message: message, people: directory, workspace: workspace, extras: MessageExtras(),
+                                        route: .thread(workspaceId: workspace.id, channelId: FixtureTower.generalChannel, threadId: thread),
+                                        replyCount: 2, threadTitle: titled ? "A different thread title" : body)
+                            Spacer()
+                        }.environment(model).frame(width: 900, height: 700).background(Amb.background))
+                        testWindow.makeKeyAndOrderFront(nil)
+                        defer { testWindow.close() }
+                        await settle(); await settle()
+                        let titleShown = containsText(testWindow, "A different thread title")
+                        try require(titleShown == titled, "\(label): thread title label \(titled ? "shown" : "hidden") (\(titleShown))")
+                        let bubble = try bubblePixels(testWindow, region: testWindow.frame)
+                        try require(bubble.count > 100, "\(label): own bubble drawn")
+                        if scale == 0 { try snapshot(testWindow, model: model, name: "alignment-\(label.replacingOccurrences(of: " ", with: "-"))") }
+                        try assertOwnCluster(testWindow, model: model, bubbleMaxX: bubble.box.maxX, label: label, standalone: true)
+                        checked += 1
+                    }
+                }
+            }
+        }
+        TextScale.shared.reset(); UserDefaults.standard.removeObject(forKey: "appearance")
+        print("PASS own row alignment: \(checked) real MessageCell variants (distinct title and none, short and multiline, 100%/175% text) keep avatar, dot and menu aligned")
     }
 
     static func assertPopout(_ window: NSWindow, model: AppModel, thread: String, via: String) async throws {
@@ -299,6 +348,7 @@ extension MacThreadRegression {
         try snapshot(window, model: model, name: "popout-deck-wide")
         try Self.press(window, "thread.focus.close"); await settle()
         try require(model.focusedThread == nil, "Deck popout closes")
+        try await ownRowAlignmentCheck(model: model)
         print("PASS chat popout: Chat list and Deck rows open the same single focused popout, history, draft across reopen, own right-aligned bubble light/dark/narrow/175% text, expand/close kept")
     }
 }
