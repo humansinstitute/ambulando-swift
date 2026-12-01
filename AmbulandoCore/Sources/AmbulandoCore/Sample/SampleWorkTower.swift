@@ -196,11 +196,14 @@ public final class SampleWorkTower: @unchecked Sendable {
     public func releaseHeldLease(doc: String) { lock.withLock { put("leases", "held-\(doc)", nil); persist() } }
 
     @discardableResult
-    public func seedFile(channel: String, scope: String, name: String, bytes: Data, contentType: String, folder: String? = nil) -> String {
+    public func seedFile(channel: String, scope: String, name: String, bytes: Data, contentType: String, folder: String? = nil,
+                         metadata: [String: Any] = [:]) -> String {
         lock.withLock {
             let object = storeObject(bytes, contentType: contentType, name: name)
             let id = UUID().uuidString.lowercased(), stamp = now()
-            put("files", id, fileRow(id: id, channel: channel, scope: scope, object: object, name: name, folder: folder, stamp: stamp))
+            var row = fileRow(id: id, channel: channel, scope: scope, object: object, name: name, folder: folder, stamp: stamp)
+            if !metadata.isEmpty { row["metadata"] = metadata }
+            put("files", id, row)
             persist()
             return id
         }

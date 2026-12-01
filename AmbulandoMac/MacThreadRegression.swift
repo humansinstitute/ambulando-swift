@@ -232,6 +232,10 @@ enum MacThreadRegression {
                 try await commentMentionCheck(window, model: model)
                 print("PASS: task/doc comment actor picker, caret, send/reply and reopen"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacContentScreensCheck") {
+                try await contentScreensCheck(window, model: model)
+                print("PASS: content-screen tables and screens"); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacOvernightCheck") {
                 try await overnightCheck(window, model: model)
                 print("PASS: lightbox, canvas window and Board items"); fflush(stdout); exit(0)
@@ -1049,7 +1053,11 @@ enum MacThreadRegression {
         guard node.responds(to: selector) else { throw Failure(description: "Control cannot press: \(id)") }
         typealias Action = @convention(c) (AnyObject, Selector) -> Bool
         let action = unsafeBitCast(node.method(for: selector), to: Action.self)
-        try require(action(node, selector), "Press failed: \(id)")
+        // The AppKit-owned section strip reports false from AXPress even after handling it; a real mouse click is what it needs.
+        if !action(node, selector) {
+            guard id.hasPrefix("section.") else { throw Failure(description: "Press failed: \(id)") }
+            try click(window, id)
+        }
         print("PRESS \(id)"); fflush(stdout)
     }
     static func textView(_ window: NSWindow) throws -> NSTextView {

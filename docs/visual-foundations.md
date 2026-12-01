@@ -81,6 +81,14 @@ multi-workspace list the dot keeps the workspace identity colour.
   a fixed height and clipped scaled text at 175%; search semantics are unchanged. Caret visibility was not captured
   (snapshots are unfocused). Not compared against the pre-change baseline.
 
+## Content tables (Mac build 165)
+
+Tasks, Files and Artefacts are Mac tables built from the same tokens (`Theme/AmbTable.swift`): hairline rows, `hoverFill` and
+`selectedFill` rows, a `primaryButton` tick box, compact buttons that follow the text size, and size marks that use
+`warning` for Rock rather than the brand orange. Row, hover, selected, badge and preview pairs are in
+`scripts/tests/visual-foundations-contrast.py`; secondary text (not muted) is used inside selected rows. See
+`docs/content-screens.md` for behaviour and limits.
+
 ## Known gaps
 
 - iPhone/iPad and Grandparent Chat: full build and UI tests blocked, Xcode has no iOS simulator runtimes

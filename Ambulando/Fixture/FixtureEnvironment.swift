@@ -1116,6 +1116,14 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         }
 
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureWiki") { seedWikiDocuments(w) }
+        // Whiteboard and HTML artefacts, for the Docs table's mixed list (`-AmbulandoFixtureArtefacts`).
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureArtefacts") {
+            func descriptor(_ kind: String) -> [String: Any] {
+                ["artefact": ["schema_version": 1, "format_version": 1, "type": kind, "editor_id": "builtin.\(kind)"]]
+            }
+            w.seedFile(channel: general, scope: a, name: "Launch sketch", bytes: Data("{}".utf8), contentType: "application/json", metadata: descriptor("excalidraw"))
+            w.seedFile(channel: design, scope: a, name: "Release page", bytes: Data("<h1>Release</h1>".utf8), contentType: "text/html", metadata: descriptor("html"))
+        }
 
         seedNotificationsIfNeeded(task: review, doc: plan)
         w.seedViewState(type: "task", resource: review, scope: a, channel: general, activity: 3, viewed: 1, attention: 3)
