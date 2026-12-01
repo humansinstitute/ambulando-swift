@@ -638,7 +638,8 @@ struct MessageRow: View {
         }
         #if os(macOS)
         // Desktop messages get room to breathe; the iPhone keeps its compact rows.
-        .padding(.leading, 24).padding(.trailing, mine ? 44 : 24).padding(.vertical, 14)
+        // Own rows leave a gutter right of the avatar for the status dot and actions menu so they never overlap it.
+        .padding(.leading, 24).padding(.trailing, mine ? 62 : 24).padding(.vertical, 14)
         #else
         .padding(.horizontal, 16).padding(.vertical, 8)
         #endif

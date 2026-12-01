@@ -215,7 +215,13 @@ struct MessageCell: View, Equatable {
             .accessibilityIdentifier("message.actions")
             #endif
         }
+        #if os(macOS)
+        // Your own row reserves a trailing gutter for this cluster (MessageRow): the ellipsis is centred on the 34pt avatar
+        // (14pt row inset + 3pt) so the avatar, status dot and menu read as one aligned strip beside the bubble.
+        .padding(.top, mine ? 17 : 6).padding(.trailing, 10)
+        #else
         .padding(.top, 6).padding(.trailing, 10)
+        #endif
     }
 
     #if os(macOS)

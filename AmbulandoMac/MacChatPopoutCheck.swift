@@ -91,6 +91,66 @@ extension MacThreadRegression {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
     }
 
+    /// Your own rows: the avatar, status dot and actions menu form one aligned strip clear of the bubble, with real hit targets.
+    static func assertOwnCluster(_ window: NSWindow, model: AppModel, bubbleMaxX: CGFloat, label: String) throws {
+        guard let me = model.identity.npub else { throw Failure(description: "No identity for cluster check") }
+        let geometry = try popoutMessageRegion(window)
+        let visible: (NSRect) -> Bool = { !$0.isEmpty && $0.midY > geometry.region.minY && $0.midY < geometry.region.maxY }
+        let avatars = findAll(window, "chat.avatar." + me).map(frame(of:)).filter(visible)
+            // The channel participants strip under the title also uses these avatar ids; message rows start below it.
+            .filter { $0.maxY < geometry.region.maxY - 60 }
+        let actions = findAll(window, "message.actions").map(frame(of:)).filter(visible)
+        let dots = (findAll(window, "message.sync.synced") + findAll(window, "message.sync.pending")).map(frame(of:)).filter(visible)
+        try require(!avatars.isEmpty && !actions.isEmpty && !dots.isEmpty, "\(label): own avatar, menu and status dot are exposed (\(avatars.count)/\(actions.count)/\(dots.count))")
+        print("CLUSTER_ALL \(label) avatars \(avatars) menus \(actions) dots \(dots) region \(geometry.region)")
+        for avatar in avatars {
+            guard let menu = actions.min(by: { abs($0.midY - avatar.midY) < abs($1.midY - avatar.midY) }),
+                  let dot = dots.min(by: { abs($0.midY - avatar.midY) < abs($1.midY - avatar.midY) }) else { continue }
+            print("CLUSTER \(label) avatar \(avatar) dot \(dot) menu \(menu) bubbleMaxX \(bubbleMaxX)")
+            try require(abs(menu.midY - avatar.midY) <= 2, "\(label): menu is centred on the avatar (\(menu.midY) vs \(avatar.midY))")
+            try require(abs(dot.midY - avatar.midY) <= 3, "\(label): status dot is centred on the avatar (\(dot.midY) vs \(avatar.midY))")
+            try require(!avatar.intersects(menu) && !avatar.intersects(dot) && !dot.intersects(menu), "\(label): avatar, dot and menu do not overlap")
+            try require(dot.minX >= avatar.maxX + 4 && menu.minX >= dot.maxX, "\(label): order avatar, dot, menu with clear gaps")
+            try require(menu.width >= 24 && menu.height >= 24 && avatar.width >= 30, "\(label): hit targets keep their size (menu \(menu.size), avatar \(avatar.size))")
+            try require(bubbleMaxX < avatar.minX - 4 && avatar.minX - bubbleMaxX < 40, "\(label): bubble sits close beside the avatar (gap \(avatar.minX - bubbleMaxX))")
+            try require(menu.maxX <= geometry.right + 8, "\(label): menu stays inside the card")
+        }
+    }
+
+    /// Real clicks on the own row's menu and avatar: the menu opens with the own-message actions, the avatar opens the profile card.
+    static func pressOwnCluster(_ window: NSWindow, model: AppModel) async throws {
+        guard let me = model.identity.npub else { throw Failure(description: "No identity") }
+        let geometry = try popoutMessageRegion(window)
+        func ownNodes(_ id: String) -> [NSObject] { findAll(window, id).filter { let f = frame(of: $0); return !f.isEmpty && f.midY > geometry.region.minY && f.midY < geometry.region.maxY } }
+        guard let avatar = ownNodes("chat.avatar." + me).last else { throw Failure(description: "No own avatar") }
+        let avatarFrame = frame(of: avatar)
+        guard let menu = ownNodes("message.actions").min(by: { abs(frame(of: $0).midY - avatarFrame.midY) < abs(frame(of: $1).midY - avatarFrame.midY) }) else { throw Failure(description: "No own menu") }
+        let titles = MacRegressionMemory<[String]>()
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
+            let tracked = MacRegressionMemory<NSMenu>(); tracked.save(note.object as? NSMenu)
+            MainActor.assumeIsolated {
+                let timer = Timer(timeInterval: 0.15, repeats: false) { _ in
+                    MainActor.assumeIsolated { titles.save(tracked.load()?.items.map(\.title)); tracked.load()?.cancelTracking() }
+                }
+                RunLoop.main.add(timer, forMode: .eventTracking); RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let menuFrame = frame(of: menu)
+        try sendClick(window, point: window.convertPoint(fromScreen: NSPoint(x: menuFrame.midX, y: menuFrame.midY)))
+        await settle()
+        let opened = titles.load() ?? []
+        try require(opened.contains("Edit") && opened.contains("Delete message") && opened.contains("Copy message"), "own menu opens with own-message actions (\(opened))")
+        try sendClick(window, point: window.convertPoint(fromScreen: NSPoint(x: avatarFrame.midX, y: avatarFrame.midY)))
+        await settle()
+        guard let sheet = window.attachedSheet else { throw Failure(description: "Own avatar click did not open the profile card") }
+        try await waitFor(sheet, "chat.profile.done", "profile card")
+        try require(containsText(sheet, me), "profile card shows own npub")
+        try press(sheet, "chat.profile.done"); await settle()
+        try require(window.attachedSheet == nil, "profile card closes")
+        print("PASS own cluster presses: menu opened \(opened.count) actions, avatar opened own profile")
+    }
+
     static func assertPopout(_ window: NSWindow, model: AppModel, thread: String, via: String) async throws {
         try await waitFor(window, "thread.focus", "focused popout from \(via)")
         await settle()
@@ -161,7 +221,20 @@ extension MacThreadRegression {
         let wide = try bubblePixels(window, region: geometry.region)
         try snapshot(window, model: model, name: "popout-chat-list-light-wide")
         try require(wide.count > 200, "own message is drawn in a bubble (\(wide.count) fill pixels)")
-        try require(wide.box.maxX > geometry.right - 120 && wide.box.minX > geometry.panel.minX + 40, "own bubble sits at the right edge, clear of the left column (bubble \(wide.box.minX)-\(wide.box.maxX), card right \(geometry.right))")
+        try require(wide.box.maxX > geometry.right - 170 && wide.box.minX > geometry.panel.minX + 40, "own bubble sits at the right edge, clear of the left column (bubble \(wide.box.minX)-\(wide.box.maxX), card right \(geometry.right))")
+        try assertOwnCluster(window, model: model, bubbleMaxX: wide.box.maxX, label: "short wide")
+        // A multiline own message: the cluster stays aligned to the avatar at the top of a taller bubble.
+        let multiline = try textView(window)
+        multiline.insertText("Line one of my multiline message\nLine two stays inside the same bubble\nLine three ends it", replacementRange: multiline.selectedRange())
+        await settle()
+        try press(window, "composer.send")
+        try await waitForText(window, "Line three ends it", "multiline own message rendered", seconds: 20)
+        await settle(); await settle()
+        geometry = try popoutMessageRegion(window)
+        scrollPopoutToNewest(window, region: geometry.region); await settle()
+        let tall = try bubblePixels(window, region: geometry.region)
+        try assertOwnCluster(window, model: model, bubbleMaxX: tall.box.maxX, label: "multiline wide")
+        try await pressOwnCluster(window, model: model)
         try require(containsText(window, "Ana reply that stays flat on the left"), "other messages still render")
         try require(find(window, "message.actions") != nil, "message actions remain")
 
@@ -170,13 +243,16 @@ extension MacThreadRegression {
             UserDefaults.standard.set(appearance, forKey: "appearance"); await settle(); await settle()
             geometry = try popoutMessageRegion(window)
             scrollPopoutToNewest(window, region: geometry.region); await settle()
-            try require(try bubblePixels(window, region: geometry.region).count > 200, "\(appearance): own bubble drawn")
+            let wideLoop = try bubblePixels(window, region: geometry.region)
+            try require(wideLoop.count > 200, "\(appearance): own bubble drawn")
+            try assertOwnCluster(window, model: model, bubbleMaxX: wideLoop.box.maxX, label: "\(appearance) wide")
             try snapshot(window, model: model, name: "popout-\(appearance)-wide")
             window.setContentSize(NSSize(width: 900, height: 650)); await settle(); await settle()
             geometry = try popoutMessageRegion(window)
             scrollPopoutToNewest(window, region: geometry.region); await settle()
             let narrow = try bubblePixels(window, region: geometry.region)
             try require(narrow.count > 100 && narrow.box.minX > geometry.panel.minX + 40, "\(appearance) narrow: own bubble drawn inside the popout")
+            try assertOwnCluster(window, model: model, bubbleMaxX: narrow.box.maxX, label: "\(appearance) narrow")
             try snapshot(window, model: model, name: "popout-\(appearance)-narrow")
             TextScale.shared.reset(); for _ in 0..<5 { TextScale.shared.increase() }
             await settle()
@@ -188,7 +264,9 @@ extension MacThreadRegression {
             geometry = try popoutMessageRegion(window)
             scrollPopoutToNewest(window, region: geometry.region); await settle()
             try snapshot(window, model: model, name: "popout-\(appearance)-narrow-text175")
-            try require(try bubblePixels(window, region: geometry.region).count > 100, "\(appearance) enlarged text: own bubble drawn")
+            let big = try bubblePixels(window, region: geometry.region)
+            try require(big.count > 100, "\(appearance) enlarged text: own bubble drawn")
+            try assertOwnCluster(window, model: model, bubbleMaxX: big.box.maxX, label: "\(appearance) 175% text")
             TextScale.shared.reset()
             window.setContentSize(NSSize(width: 1360, height: 860)); await settle()
         }
@@ -217,7 +295,7 @@ extension MacThreadRegression {
         try require(containsText(window, own), "Deck: same history including your bubble")
         geometry = try popoutMessageRegion(window)
         let deckBubble = try bubblePixels(window, region: geometry.region)
-        try require(deckBubble.count > 200 && deckBubble.box.maxX > geometry.right - 120, "Deck: identical right-aligned own bubble")
+        try require(deckBubble.count > 200 && deckBubble.box.maxX > geometry.right - 170, "Deck: identical right-aligned own bubble")
         try snapshot(window, model: model, name: "popout-deck-wide")
         try Self.press(window, "thread.focus.close"); await settle()
         try require(model.focusedThread == nil, "Deck popout closes")

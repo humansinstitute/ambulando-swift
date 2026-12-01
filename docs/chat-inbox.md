@@ -56,7 +56,11 @@ composer, then opens the accepted conversation in the popout. On the iPhone and 
 inbox selections still push the thread inline with its Back button, and own
 messages keep their existing iPhone layout.
 `-AmbulandoMacChatPopoutCheck` drives the real Chat-list and Deck rows and reads
-the rendered bubble pixels in light, dark, narrow and 175% text.
+the rendered bubble pixels in light, dark, narrow and 175% text. On your own rows
+(Mac source 168) the avatar, sync dot and actions menu form one strip right of the
+bubble: the avatar top meets the bubble top, the dot and the 28pt menu are centred on
+the 34pt avatar, in the order avatar, dot, menu with no overlap. The check measures
+those frames for short and multiline messages and really clicks the menu and avatar.
 
 Search is offline over the device cache. It reports cached message count and the
 number of channel message histories downloaded. Download history uses the existing
