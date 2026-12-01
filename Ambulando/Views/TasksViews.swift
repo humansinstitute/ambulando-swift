@@ -62,6 +62,12 @@ struct TasksView: View {
     @State private var feedback: String?
     @State private var archiveConfirmation = false
     @State private var targeted: TaskState?
+    @State private var search = ""
+    @State private var newTaskState: TaskState?
+    @State private var editingRow: TaskRow?
+    @State private var subtaskParent: TaskRow?
+    @AppStorage("tasks.list.sort.v1") private var sortJSON = "{}"
+    @AppStorage("tasks.list.group.v1") private var groupJSON = "{}"
     @AppStorage("tasks.collapsed.v1") private var collapseJSON = "{}"
     @AppStorage("tasks.defaultAgent.v1") private var agentJSON = "{}"
 
@@ -79,6 +85,11 @@ struct TasksView: View {
     var body: some View {
         VStack(spacing: 0) {
             ListHeaderBar {
+                #if os(macOS)
+                if !board {
+                    MacTaskListControls(search: $search, sort: sortBinding, grouping: groupBinding)
+                }
+                #endif
                 if board {
                     Button(selecting ? "Cancel" : "Select") {
                         selecting.toggle(); selected.removeAll(); feedback = nil
@@ -95,7 +106,7 @@ struct TasksView: View {
                 .pickerStyle(.segmented).frame(width: 110)
                 .labelsHidden()
                 .accessibilityIdentifier("tasks.layout")
-                Button { creating = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)) }
+                Button { newTaskState = nil; creating = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)) }
                     .accessibilityLabel("New task").accessibilityIdentifier("tasks.new")
             }
             Group { if board { boardView } else { listView } }
@@ -110,9 +121,14 @@ struct TasksView: View {
         .onChange(of: model.context) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: board) { _, _ in selected.removeAll(); selecting = false }
         .onChange(of: snapshot.value.rows) { _, _ in selected.formIntersection(Set(selectable.map(\.id))) }
-        .onKeyPress(.escape) { guard selecting, !busy else { return .ignored }; selected.removeAll(); selecting = false; return .handled }
+        .onKeyPress(.escape) { guard selecting || !selected.isEmpty, !busy else { return .ignored }; selected.removeAll(); selecting = false; return .handled }
         .sheet(isPresented: $creating) {
-            TaskCreateSheet(workspace: workspace, store: store, choice: snapshot.value.choice, context: context)
+            TaskCreateSheet(workspace: workspace, store: store, choice: snapshot.value.choice, context: context, initialState: newTaskState)
+        }
+        .sheet(item: $editingRow) { row in TaskEditSheet(row: row, workspace: workspace) }
+        .sheet(item: $subtaskParent) { row in
+            TaskCreateSheet(workspace: workspace, store: store, choice: snapshot.value.choice,
+                            context: WorkContext(scopeId: row.task.scopeId, channelId: row.task.channelId), parentTaskId: row.id, parentChannelId: row.task.channelId)
         }
         .refreshable { model.openTasks(workspace, scopeId: scopeId, force: true) }
         .task(id: model.context) {
@@ -142,6 +158,41 @@ struct TasksView: View {
     }
 
     private var listView: some View {
+        #if os(macOS)
+        macTable
+        #else
+        phoneList
+        #endif
+    }
+
+    #if os(macOS)
+    private var sortBinding: Binding<MacTaskSort> {
+        Binding(get: { (decodePreferences(sortJSON)[preferenceKey] as? String).flatMap(MacTaskSort.init(rawValue:)) ?? .updated },
+                set: { savePreference($0.rawValue, in: &sortJSON) })
+    }
+    private var groupBinding: Binding<MacTaskGrouping> {
+        Binding(get: { (decodePreferences(groupJSON)[preferenceKey] as? String).flatMap(MacTaskGrouping.init(rawValue:)) ?? .status },
+                set: { savePreference($0.rawValue, in: &groupJSON) })
+    }
+
+    private var macTable: some View {
+        MacTaskList(workspace: workspace, snapshot: snapshot.value, search: search, sort: sortBinding.wrappedValue, grouping: groupBinding.wrappedValue,
+                    me: model.identity.npub, sortBinding: sortBinding, selected: $selected, canChange: canChange, canEdit: canEdit, busy: busy, canWrite: canWrite,
+                    defaultAgent: defaultAgent,
+                    newTask: { newTaskState = $0; creating = true },
+                    setState: setState, edit: { editingRow = $0 }, addSubtask: { subtaskParent = $0 },
+                    archive: { selected = $0.filter { id in snapshot.value.rows.first { $0.id == id }.map(canChange) ?? false }; if !selected.isEmpty { archiveConfirmation = true } },
+                    bulk: { applyBulk($0) }, boardAction: { apply($0) },
+                    chooseAgent: { savePreference($0, in: &agentJSON) })
+            .overlay {
+                if snapshot.loaded && snapshot.value.rows.isEmpty && snapshot.value.creating.isEmpty {
+                    EmptyNote(title: "No tasks", systemImage: "checklist", detail: model.isUnlocked ? "Tasks in this scope appear here. Click + to add one." : "Unlock to load tasks.")
+                }
+            }
+    }
+    #endif
+
+    private var phoneList: some View {
         List {
             if !snapshot.value.creating.isEmpty {
                 Section("Creating") {
@@ -325,7 +376,10 @@ struct TasksView: View {
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
 
+    /// Bulk and board changes skip parents (their subtasks follow separately) and tasks with unsent changes.
     private func canChange(_ row: TaskRow) -> Bool { canWrite && !busy && !parents.contains(row.id) && row.pending.isEmpty }
+    /// A single task's own edits (status, size, assignee, title) are allowed for parents too, each version-checked.
+    private func canEdit(_ row: TaskRow) -> Bool { canWrite && !busy && row.pending.isEmpty }
     private func toggle(_ row: TaskRow) {
         guard canChange(row) else { return }
         selecting = true
@@ -333,22 +387,28 @@ struct TasksView: View {
     }
 
     private func setState(_ row: TaskRow, _ state: TaskState) {
-        guard row.state != state.rawValue, canChange(row) else { return }
+        guard row.state != state.rawValue, canEdit(row) else { return }
         model.submit(WriteIntent(kind: .taskState, targetId: row.id, payload: ["state": state.rawValue]), in: workspace)
     }
 
     private func apply(_ action: TaskBoardAction) {
+        let agent = defaultAgent
+        applyBulk(unchangedFails: true) { action.intent(for: $0.task, agent: agent) }
+    }
+
+    /// One write per selected task that needs it. Each is leased and version-checked by the sender; tasks that could not
+    /// be queued stay selected and are counted.
+    private func applyBulk(unchangedFails: Bool = false, _ make: @escaping (TaskRow) -> WriteIntent?) {
         guard !busy, canWrite, let sender = model.writes, let connection = model.connection else { return }
         let rows = snapshot.value.rows.filter { selected.contains($0.id) && canChange($0) }
         let boundary = model.selectedWorkspaceBoundary
         let originContext = context
-        let agent = defaultAgent
         busy = true
         Task { @MainActor in
             var queued = Set<String>(), failed = 0
             for row in rows {
                 guard boundary == model.selectedWorkspaceBoundary, originContext == model.context else { break }
-                guard let intent = action.intent(for: row.task, agent: agent) else { failed += 1; continue }
+                guard let intent = make(row) else { if unchangedFails { failed += 1 } else { queued.insert(row.id) }; continue }
                 do { _ = try await sender.submit(intent, connection: connection, workspace: workspace); queued.insert(row.id) }
                 catch { failed += 1 }
             }
@@ -414,6 +474,28 @@ struct TaskRowView: View {
     }
 }
 
+/// One-line explanations of the task sizes (wire value `priority`), after the "big rocks first" idea their names come from.
+extension TaskPriority {
+    var help: String {
+        switch self {
+        case .rock: "Rock: the most important work. Do these first."
+        case .pebble: "Pebble: important, but after the rocks."
+        case .sand: "Sand: small tasks that fill the gaps."
+        case .urgent: "Urgent: needs attention now."
+        case .high: "High priority"
+        case .normal: "Normal priority"
+        case .low: "Low priority"
+        }
+    }
+
+    /// The explanation alone, for a menu item's subtitle.
+    var meaning: String {
+        guard let colon = help.firstIndex(of: ":") else { return help }
+        let rest = help[help.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        return rest.prefix(1).uppercased() + rest.dropFirst()
+    }
+}
+
 struct PriorityBadge: View {
     let priority: String
     var body: some View {
@@ -459,7 +541,12 @@ struct TaskDetailView: View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= Self.splitWidth
             Group {
+                #if os(macOS)
+                MacTaskScreen(taskId: taskId, workspace: workspace, store: store, snapshot: snapshot.value, loaded: snapshot.loaded,
+                              patch: { patch($0, $1) }, assign: { assign($0, $1) }, setState: { submit(.taskState, ["state": $0]) })
+                #else
                 if wide { splitLayout(width: proxy.size.width) } else { tabbedLayout }
+                #endif
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -699,6 +786,8 @@ struct TaskCreateSheet: View {
     let context: WorkContext
     var parentTaskId: String? = nil
     var parentChannelId: String? = nil
+    /// The status of the group a task is started from (the Mac table's +).
+    var initialState: TaskState? = nil
     @State private var title = ""
     @State private var detail = ""
     @State private var channelId: String?
@@ -710,6 +799,15 @@ struct TaskCreateSheet: View {
     private var channels: [ChannelRecord] { choice.channels(in: context).filter { parentChannelId == nil || $0.id == parentChannelId } }
 
     var body: some View {
+        #if os(macOS)
+        MacTaskComposer(workspace: workspace, store: store, choice: choice, context: context, parentTaskId: parentTaskId,
+                        parentChannelId: parentChannelId, initialState: initialState)
+        #else
+        form
+        #endif
+    }
+
+    private var form: some View {
         NavigationStack {
             Form {
                 TextField("Title", text: $title).accessibilityIdentifier("newtask.title")
@@ -737,6 +835,7 @@ struct TaskCreateSheet: View {
             }
             .task {
                 channelId = parentChannelId ?? channelId ?? context.channelId ?? channels.first?.id
+                if let initialState, TaskState.board.contains(initialState) { state = initialState }
                 members = (try? await store.reader.directoryMembers(workspaceId: workspace.id)) ?? []
             }
         }
