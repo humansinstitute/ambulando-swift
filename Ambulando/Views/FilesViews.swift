@@ -34,8 +34,61 @@ struct FilesView: View {
     private var scopeId: String? { model.context.scopeId }
     @State private var snapshot = LiveQuery<FilesSnapshot>(initial: FilesSnapshot())
     @State private var uploading = false
+    @State private var search = ""
+    @AppStorage("files.list.sort.v1") private var sortJSON = "{}"
+    @AppStorage("files.list.group.v1") private var groupJSON = "{}"
+
+    private var preferenceKey: String { "\(model.connection?.id ?? "")/\(workspace.appNpub)/\(workspace.id)/\(model.identity.npub ?? "")" }
+    private func preference(_ json: String) -> String? {
+        ((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any])?[preferenceKey] as? String
+    }
+    private func save(_ value: String, in json: inout String) {
+        var all = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        all[preferenceKey] = value
+        if let data = try? JSONSerialization.data(withJSONObject: all, options: [.sortedKeys]) { json = String(decoding: data, as: UTF8.self) }
+    }
 
     var body: some View {
+        #if os(macOS)
+        macTable
+        #else
+        phoneList
+        #endif
+    }
+
+    #if os(macOS)
+    private var sortBinding: Binding<MacFileSort> {
+        Binding(get: { preference(sortJSON).flatMap(MacFileSort.init(rawValue:)) ?? .updated }, set: { save($0.rawValue, in: &sortJSON) })
+    }
+    private var groupBinding: Binding<MacFileGrouping> {
+        Binding(get: { preference(groupJSON).flatMap(MacFileGrouping.init(rawValue:)) ?? .channel }, set: { save($0.rawValue, in: &groupJSON) })
+    }
+
+    private var macTable: some View {
+        VStack(spacing: 0) {
+            ListHeaderBar {
+                MacFileListControls(search: $search, sort: sortBinding, grouping: groupBinding)
+                Spacer()
+                Button { uploading = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)) }
+                    .accessibilityLabel("Upload").accessibilityIdentifier("files.upload")
+            }
+            MacFileList(workspace: workspace, snapshot: snapshot.value, search: search, sort: sortBinding.wrappedValue,
+                        grouping: groupBinding.wrappedValue, sortBinding: sortBinding)
+                .overlay {
+                    if snapshot.loaded && snapshot.value.groups.isEmpty && snapshot.value.uploads.isEmpty {
+                        EmptyNote(title: "No files", systemImage: "folder", detail: model.isUnlocked ? "Files in this scope appear here. Click + to upload." : "Unlock to load files.")
+                    }
+                }
+        }
+        .navigationTitle("Files")
+        .sheet(isPresented: $uploading) { UploadSheet(workspace: workspace, choice: snapshot.value.choice, context: context) }
+        .refreshable { model.openFiles(workspace, scopeId: scopeId, force: true) }
+        .task(id: model.context) { start(); model.openFiles(workspace, scopeId: scopeId) }
+        .onChange(of: model.identity) { _, state in if case .unlocked = state { model.openFiles(workspace, scopeId: scopeId) } }
+    }
+    #endif
+
+    private var phoneList: some View {
         List {
             if !snapshot.value.uploads.isEmpty {
                 Section("Uploading") {
@@ -165,7 +218,13 @@ struct FileDetailView: View {
                 GoalDetailView(fileId: file.id, workspace: workspace, store: store)
             } else if renderArtefact, let file = snapshot.value.file, let type = ArtefactType.file(file) {
                 FileArtefactView(file: file, type: type, workspace: workspace)
-            } else { detail }
+            } else {
+                #if os(macOS)
+                if renderArtefact { MacFileDetail(fileId: fileId, workspace: workspace, store: store) } else { detail }
+                #else
+                detail
+                #endif
+            }
         }
         .task {
             start()
