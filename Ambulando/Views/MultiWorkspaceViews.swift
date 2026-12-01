@@ -296,7 +296,7 @@ private struct WorkspaceChannelRow: View {
                     .font(.amb(.subheadline).weight(active ? .bold : .regular))
                     .lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
-                if entry.navigation.unread.contains(channel.id) { Circle().fill(model.enabledWorkspaceEntries.count > 1 ? entry.colour.navigationColour(in: scheme) : Amb.brandOrange).frame(width: 7, height: 7).accessibilityHidden(true) }
+                if entry.navigation.unread.contains(channel.id) { Circle().fill(model.enabledWorkspaceEntries.count > 1 ? entry.colour.navigationColour(in: scheme) : Amb.primary).frame(width: 7, height: 7).accessibilityHidden(true) }
             }
             .foregroundStyle(Amb.foreground)
             .padding(.leading, 28).padding(.trailing, 10).frame(minHeight: 36)

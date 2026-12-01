@@ -150,12 +150,11 @@ struct ConversationInbox: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                TextField("Search chats", text: $query).textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("chat.inbox.search")
-                Picker("Conversations", selection: $filter) {
-                    ForEach(ConversationFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).frame(maxWidth: 240)
+            // Search and filter share a row while they fit; at large text sizes the filter drops below the search
+            // field. The picker title is hidden (it wrapped midword) and stays as the accessibility label.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { inboxSearchField; inboxFilterPicker.frame(maxWidth: 240) }
+                VStack(spacing: 8) { inboxSearchField; inboxFilterPicker }
             }.padding(12)
             if let error = snapshot.error { SyncNote(text: error, tone: .warning) }
             ScrollView {
@@ -241,6 +240,18 @@ struct ConversationInbox: View {
         }
     }
 
+    private var inboxSearchField: some View {
+        TextField("Search chats", text: $query).textFieldStyle(.roundedBorder)
+            .frame(minWidth: 160)
+            .accessibilityIdentifier("chat.inbox.search")
+    }
+
+    private var inboxFilterPicker: some View {
+        Picker("Conversations", selection: $filter) {
+            ForEach(ConversationFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }.pickerStyle(.segmented).labelsHidden().fixedSize(horizontal: false, vertical: true)
+    }
+
     private func conversation(_ row: ConversationRow) -> some View {
         let summary = row.summary
         let nav = model.navigation.value
@@ -248,7 +259,7 @@ struct ConversationInbox: View {
             Button { open(row) } label: {
                 HStack(spacing: 8) {
                     if row.unread {
-                        Circle().fill(Amb.brandOrange).frame(width: 9, height: 9)
+                        Circle().fill(Amb.primary).frame(width: 9, height: 9)
                             .accessibilityHidden(true)
                     }
                     Text(MentionCodec.plain(summary.title ?? summary.rootBody))
@@ -259,10 +270,10 @@ struct ConversationInbox: View {
                     if row.unread {
                         Text("Unread")
                             .font(.amb(.caption2).weight(.semibold))
-                            .foregroundStyle(Amb.brandOrange)
+                            .foregroundStyle(Amb.primaryText)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(Amb.brandOrange.opacity(0.14), in: Capsule())
+                            .background(Amb.primary.opacity(0.14), in: Capsule())
                     }
                     Text(String(summary.lastActivityAt.prefix(10))).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 }
@@ -287,11 +298,11 @@ struct ConversationInbox: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         // Preserve the whole row's hit area while keeping participant buttons independent.
         .background { Button { open(row) } label: { Color.clear.contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityHidden(true) }
-        .background((row.unread ? Amb.brandOrange : .clear).opacity(0.06), in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+        .background((row.unread ? Amb.primary : .clear).opacity(0.06), in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
         .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
         .overlay(
             RoundedRectangle(cornerRadius: Amb.radiusPanel)
-                .stroke(row.unread ? Amb.brandOrange.opacity(0.8) : Amb.border, lineWidth: row.unread ? 1.5 : 0.8)
+                .stroke(row.unread ? Amb.primary.opacity(0.8) : Amb.border, lineWidth: row.unread ? 1.5 : 0.8)
         )
         .contentShape(RoundedRectangle(cornerRadius: Amb.radiusPanel))
     }

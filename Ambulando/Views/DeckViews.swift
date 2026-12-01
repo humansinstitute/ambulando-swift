@@ -203,7 +203,7 @@ private struct DeckRowStyle: ViewModifier {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background((tint ?? .clear).opacity(0.06), in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
             .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(unread ? Amb.brandOrange.opacity(0.7) : Amb.border, lineWidth: unread ? 1.2 : 0.8))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(unread ? Amb.primary.opacity(0.7) : Amb.border, lineWidth: unread ? 1.2 : 0.8))
     }
 }
 

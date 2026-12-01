@@ -458,7 +458,7 @@ private struct ChannelRow: View {
                 Text(label).font(.amb(.subheadline).weight(active ? .bold : unread ? .semibold : .regular))
                     .foregroundStyle(active ? Amb.selectedForeground : unread ? Amb.foreground : Amb.mutedForeground).lineLimit(1)
                 Spacer(minLength: 0)
-                if unread { Circle().fill(Amb.brandOrange).frame(width: 7, height: 7).accessibilityHidden(true) }
+                if unread { Circle().fill(Amb.primary).frame(width: 7, height: 7).accessibilityHidden(true) }
             }
             .padding(.leading, 28).padding(.trailing, 10)
             .frame(minHeight: 36)
@@ -572,7 +572,7 @@ struct ChannelDirectoryView: View {
                                 Text(nav.label(channel)).foregroundStyle(Amb.foreground)
                                     .fontWeight(nav.unread.contains(channel.id) ? .semibold : .regular)
                                 Spacer()
-                                if nav.unread.contains(channel.id) { Circle().fill(Amb.brandOrange).frame(width: 8, height: 8).accessibilityLabel("Unread") }
+                                if nav.unread.contains(channel.id) { Circle().fill(Amb.primary).frame(width: 8, height: 8).accessibilityLabel("Unread") }
                                 Image(systemName: "chevron.right").font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.border)
                             }
                             .contentShape(Rectangle())

@@ -433,7 +433,7 @@ private struct HomeLatestChats: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(item.isUnread ? Amb.brandOrange.opacity(0.7) : Amb.border, lineWidth: item.isUnread ? 1.2 : 0.8))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(item.isUnread ? Amb.primary.opacity(0.7) : Amb.border, lineWidth: item.isUnread ? 1.2 : 0.8))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

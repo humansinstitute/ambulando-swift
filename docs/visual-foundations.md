@@ -1,6 +1,6 @@
 # Visual foundations
 
-Mac build 162 (shared iPhone/iPad and Grandparent Chat source). Adopts Phase 1 "Foundations" of the UX lab
+Mac build 163 (shared iPhone/iPad and Grandparent Chat source). Adopts Phase 1 "Foundations" of the UX lab
 (`andymdavid/ambulando-swift`, pinned commit `db8c30a0a55ed602eab71be700c90777308f3c05`, final values including the 1.4b
 Linear dark palette) on top of the current app. The Android mapping is `android/docs/visual-foundations.md`; the token
 values below are identical to it. The fork was not merged: only tokens, type and control styling were taken.
@@ -62,14 +62,22 @@ fill only where a pointer exists (Mac, iPad); iOS targets keep 44 pt minimum.
 (exit 1 if any is under minimum). Three informational pairs remain below 4.5 and are not used for text: the brand
 orange on monogram/accent fills and `mutedForeground` on the selected fill.
 
-## Validation (Mac 162, source)
+## Unread signal (build 163)
+
+Ordinary unread dots, the unread chip and unread row borders use the accent (`primary` non-text, `primaryText` for the
+"Unread" label). Orange remains only for urgency/activity (agent "Working", activity state) and brand artwork; in a
+multi-workspace list the dot keeps the workspace identity colour.
+
+## Validation (Mac 163, source)
 
 - Mac Debug build succeeds; Geist/Geist Mono faces are present in the built bundle and resolve at runtime.
 - `-AmbulandoMacThreadRegression -AmbulandoMacVisualFoundationsCheck` (Debug fixture, in-memory stores) requires the
   fonts to resolve and renders the real window in light and dark across Deck, Chat, Tasks, Artefacts and Files, at
   text sizes 85%, 130% and 175%, and at a narrow window width, each as a non-blank bitmap.
-- Observed at 175%: the system tab strip and segmented control do not scale (native AppKit); the "Conversations"
-  label wraps in the Chat filter row. Not compared against the pre-change baseline.
+- Observed at 175%: the system tab strip and segmented control do not scale (native AppKit). The Chat search/filter row
+  hides the segmented picker's visible title (it wrapped midword; it remains the accessibility label) and stacks the
+  filter under the search field when the row does not fit; search and All/Unread/Mine stay reachable. The search
+  placeholder is slightly clipped by the native rounded field at 175%. Not compared against the pre-change baseline.
 
 ## Known gaps
 
