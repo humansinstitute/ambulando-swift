@@ -15,7 +15,7 @@ def ratio(a, b):
 # (light, dark) tokens
 T = dict(
     background=(0xFFFFFF, 0x0F1011), card=(0xFFFFFF, 0x141516), canvas=(0xF7F7F8, 0x08090A), raised=(0xFFFFFF, 0x1C1C1F),
-    muted=(0xF0F0F2, 0x191A1B), selectedFill=(0xE9E9ED, 0x232326),
+    muted=(0xF0F0F2, 0x191A1B), selectedFill=(0xE9E9ED, 0x232326), hoverFill=(0xF5F5F6, 0x1B1C1D),
     foreground=(0x1B1C1F, 0xF7F8F8), secondary=(0x45474D, 0xD0D6E0), mutedFg=(0x6B6E75, 0x8A8F98), faint=(0x72757C, 0x7A7F88),
     primaryButton=(0x6E56CF, 0x6E5BDC), white=(0xFFFFFF, 0xFFFFFF), primaryText=(0x6E56CF, 0xC6BBFF),
     accent=(0xF0EDFC, 0x24203A), accentFg=(0x5A43B8, 0xC6BBFF), monogram=(0xE4E4E8, 0x2A2B30), monogramFg=(0x3A3B40, 0xD0D1D6),
@@ -33,6 +33,10 @@ PAIRS = [
     ("accentFg", "accent", 4.5), ("monogramFg", "monogram", 4.5), ("link", "background", 4.5), ("link", "card", 4.5),
     ("destructive", "background", 4.5), ("destructive", "destructiveBg", 4.5), ("success", "successBg", 4.5),
     ("warning", "warningBg", 4.5), ("info", "infoBg", 4.5),
+    # Content tables (Tasks, Files, Docs): row text on hover and selected fills, Rock in warning, file badges, previews.
+    ("foreground", "hoverFill", 4.5), ("secondary", "hoverFill", 4.5), ("mutedFg", "hoverFill", 4.5), ("warning", "background", 4.5),
+    ("warning", "hoverFill", 4.5), ("warning", "selectedFill", 4.5), ("secondary", "muted", 4.5), ("foreground", "canvas", 4.5),
+    ("mutedFg", "raised", 4.5), ("white", "primaryButton", 4.5),
 ]
 bad = 0
 for fg, bg, need in PAIRS:
