@@ -58,7 +58,7 @@ struct BoardNapletWindow: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: "scribble.variable").foregroundStyle(Amb.primary)
+            Image(systemName: "scribble.variable").foregroundStyle(Amb.primaryText)
             Text(naplet.title).font(.amb(.subheadline).weight(.semibold)).lineLimit(1)
             Spacer(minLength: 4)
             if let session {

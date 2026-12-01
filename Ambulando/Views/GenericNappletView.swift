@@ -154,7 +154,7 @@ struct GenericNappletFileView: View {
         VStack(spacing: 8) {
             if let host, let page = host.page {
                 HStack {
-                    Text(code?.binding.title ?? "Napplet").font(.headline)
+                    Text(code?.binding.title ?? "Napplet").font(.amb(.headline))
                     Spacer()
                     if host.busy || host.authorizing { ProgressView().controlSize(.small) }
                     Menu("App") {
@@ -164,7 +164,7 @@ struct GenericNappletFileView: View {
                         Button("Close") { confirm("close") }
                     }.disabled(host.writing).accessibilityIdentifier("generic.menu")
                 }.padding(8)
-                if let notice { Text(notice).font(.caption) }
+                if let notice { Text(notice).font(.amb(.caption)) }
                 GenericNappletWebView(page:page).id(page.session)
                     .opacity(scenePhase == .active ? 1 : 0).allowsHitTesting(scenePhase == .active && model.isUnlocked && !host.busy)
             } else if let failure = host?.failure ?? failure {
@@ -172,13 +172,13 @@ struct GenericNappletFileView: View {
                 Button("Reopen") { reopen += 1 }
             } else if let code {
                 VStack(spacing:16) {
-                    Text("\(code.binding.icon) \(code.binding.title)").font(.title2)
+                    Text("\(code.binding.icon) \(code.binding.title)").font(.amb(.title2))
                     Text(code.binding.capability == "private-json-file" ? "Allow this code to read\(canWrite ? " and save" : "") its bound JSON File in your personal channel?" : code.binding.includesWorkspaceStorage ? "Allow this code to read workspace activity and workspace-wide retained storage totals, including private scopes? No message or file content is shared. Current server-verified workspace management permission is required." : "Allow this code to read authorized workspace activity and inventory totals?")
                     if canWrite && code.binding.capability == "private-json-file" {
-                        Text("Saving replaces the whole JSON object. This app is responsible for its data format.").font(.caption)
+                        Text("Saving replaces the whole JSON object. This app is responsible for its data format.").font(.amb(.caption))
                     }
-                    Text("Bound \(code.binding.capability == "private-json-file" ? "File" : "workspace"): \(code.binding.resourceId)").font(.caption).textSelection(.enabled)
-                    Text("Only enable code you trust. Authorized administrators and storage operators may still access server data. Approval is remembered on this device for this exact code and access.").font(.caption)
+                    Text("Bound \(code.binding.capability == "private-json-file" ? "File" : "workspace"): \(code.binding.resourceId)").font(.amb(.caption)).textSelection(.enabled)
+                    Text("Only enable code you trust. Authorized administrators and storage operators may still access server data. Approval is remembered on this device for this exact code and access.").font(.amb(.caption))
                     Button("Trust and open") { Task { await approve(code) } }.disabled(loading).accessibilityIdentifier("generic.approve")
                 }.padding().frame(maxWidth:480)
             } else { ProgressView("Verifying napplet…") }

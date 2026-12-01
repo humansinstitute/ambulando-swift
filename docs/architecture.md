@@ -118,10 +118,9 @@ Messages also carry `thread_id`, `client_request_id`, `attachments` and
 
 ### 1.4 Theme
 
-The tokens come from `sol/src/ambulando-tokens.css` ("perspective passage"),
-with light and dark palettes, a deep-purple primary (`#2B1B3C` light /
-`#CBB8FF` dark), navy foreground, `#F6F6FA` background, a 10 pt panel radius and
-a 44 pt touch target. Brand artwork is the approved `passage-master.png`. The
+The tokens are the visual foundations in `docs/visual-foundations.md` (neutral light and
+Linear-style dark surfaces, a single violet interaction accent, ink headings, Geist type),
+a 10 pt panel radius and a 44 pt touch target. Brand artwork is the approved `passage-master.png`. The
 app icon is a proportional resample on its original white backing; no geometry
 is redrawn. Icons map Lucide names to the closest SF Symbols. These are native
 symbols, not byte-identical Lucide glyphs.

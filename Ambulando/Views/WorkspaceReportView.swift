@@ -87,7 +87,7 @@ struct WorkspaceReportFileView: View {
         VStack(spacing: 8) {
             if let page = host?.page {
                 HStack {
-                    Label("Read-only workspace report", systemImage: "lock.shield").font(.caption)
+                    Label("Read-only workspace report", systemImage: "lock.shield").font(.amb(.caption))
                     Spacer()
                     Button("Forget approval") { forget() }.accessibilityIdentifier("report.forget")
                     Button("Reload") { host?.destroy(); reopen += 1 }.accessibilityIdentifier("report.reload")
@@ -102,9 +102,9 @@ struct WorkspaceReportFileView: View {
                 Button("Reopen") { reopen += 1 }
             } else if let code {
                 VStack(spacing: 16) {
-                    Label("Allow this report to read workspace totals?", systemImage: "lock.shield").font(.headline)
+                    Label("Allow this report to read workspace totals?", systemImage: "lock.shield").font(.amb(.headline))
                     Text("This code can read activity and current inventory totals for project channels you can currently access in this workspace. It cannot write data. Only enable code you trust.")
-                    Text("Approval is remembered on this device for this exact code, workspace and read-only capability. Current server access is checked on every read.").font(.caption)
+                    Text("Approval is remembered on this device for this exact code, workspace and read-only capability. Current server access is checked on every read.").font(.amb(.caption))
                     Button("Trust and open") { Task { await approve(code) } }.disabled(approving).accessibilityIdentifier("report.approve")
                 }.padding().frame(maxWidth: 480)
             } else { ProgressView("Verifying report…") }
@@ -217,13 +217,13 @@ struct WorkspaceReportAppView: View {
                 VStack(spacing: 16) { EmptyNote(title: "Workspace Report unavailable", systemImage: "lock", detail: failure); Button("Check again") { refresh += 1 } }
             } else if loaded && instances.isEmpty {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Set up Workspace Report").font(.headline)
+                    Text("Set up Workspace Report").font(.amb(.headline))
                     Text("See message activity and current inventory for project channels you can access. Setup saves only the report code in your personal channel.")
                     Button("Set up Workspace Report") { setupTask = Task { await setup() } }.disabled(!model.isUnlocked || uncertain)
                 }.padding().frame(maxWidth: 480).accessibilityIdentifier("workspace-report.setup")
             } else if loaded {
                 List(instances) { file in
-                    Button { selected = file } label: { VStack(alignment: .leading) { Text(file.displayName); Text(file.id).font(.caption) } }
+                    Button { selected = file } label: { VStack(alignment: .leading) { Text(file.displayName); Text(file.id).font(.amb(.caption)) } }
                 }.accessibilityIdentifier("workspace-report.choose")
             } else if !model.canRead { EmptyNote(title: "Workspace Report locked", systemImage: "lock", detail: "Unlock to open your private report.") }
             else { ProgressView("Opening Workspace Report…") }

@@ -35,7 +35,7 @@ struct WorkspaceManagementView: View {
                 NavigationStack {
                     List {
                         Section {
-                            Label(workspace.label, systemImage: "building.2").font(.headline)
+                            Label(workspace.label, systemImage: "building.2").font(.amb(.headline))
                             Text("Workspace administration").foregroundStyle(.secondary)
                         }
                         ForEach(WorkspaceManagementSection.allCases) { section in
@@ -117,7 +117,7 @@ private struct WorkspaceAdministrationPage: View {
             Section {
                 WorkspaceIdentityHeader(workspace: workspace)
                 Text("\(model.connectionStatus.label) · Changes require a connection. Saved lists may be out of date.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
                 Button("Refresh access and lists") { Task { await refresh() } }.disabled(phase.isWorking)
             }
             if !admin {
@@ -163,10 +163,10 @@ private struct WorkspaceAdministrationPage: View {
                     WorkspaceIdentityHeader(workspace: workspace)
                     if let entry = model.workspaceEntries.first(where: { $0.connection.id == connection.id && $0.workspace.id == workspace.id && $0.workspace.appNpub == workspace.appNpub }) {
                         WorkspaceColourPicker(entry: entry)
-                        Text("This device’s context colour accompanies the workspace name.").font(.caption).foregroundStyle(.secondary)
+                        Text("This device’s context colour accompanies the workspace name.").font(.amb(.caption)).foregroundStyle(.secondary)
                     }
                     editor("Edit name, description and avatar", .profile)
-                    Text(workspace.ownerNpub ?? "Owner unavailable").font(.caption).textSelection(.enabled)
+                    Text(workspace.ownerNpub ?? "Owner unavailable").font(.amb(.caption)).textSelection(.enabled)
                     NavigationLink("Delete workspace…") { WorkspaceDangerZone(workspace: workspace, connection: connection) }.disabled(!admin)
                 }
 
@@ -205,7 +205,7 @@ private struct WorkspaceAdministrationPage: View {
                 Section("Workspace members") {
                     ForEach(filtered(members.value)) { row in
                         VStack(alignment: .leading) {
-                            Text(row.title); Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                            Text(row.title); Text(row.detail).font(.amb(.caption)).foregroundStyle(.secondary)
                             editor("Edit display name", .memberProfile(row))
                             NavigationLink("Remove from workspace") {
                                 WorkspaceMemberRemovalPage(member: row, workspace: workspace, connection: connection)
@@ -222,16 +222,16 @@ private struct WorkspaceAdministrationPage: View {
                 Section { editor("New group", .group) }
                 ForEach(filtered(groups.value)) { group in
                     Section(group.title) {
-                        Text(group.detail).font(.caption).foregroundStyle(.secondary)
+                        Text(group.detail).font(.amb(.caption)).foregroundStyle(.secondary)
                         editor("Add member", .groupMember(group.id))
                         editor("Add child group", .childGroup(group.id, false))
                         editor("Remove child group", .childGroup(group.id, true))
                         ForEach(group.childGroupIds, id: \.self) { child in
-                            Text("Child group: " + (groups.value.first(where: { $0.id == child })?.title ?? child)).font(.caption)
+                            Text("Child group: " + (groups.value.first(where: { $0.id == child })?.title ?? child)).font(.amb(.caption))
                         }
                         ForEach(group.children) { member in
                             HStack {
-                                VStack(alignment: .leading) { Text(member.title); Text(member.detail).font(.caption).foregroundStyle(.secondary) }
+                                VStack(alignment: .leading) { Text(member.title); Text(member.detail).font(.amb(.caption)).foregroundStyle(.secondary) }
                                 Spacer()
                                 if admin { Button("Remove", role: .destructive) { pending = .removeGroupMember(group: group.id, actor: member.id) } }
                             }
@@ -256,7 +256,7 @@ private struct WorkspaceAdministrationPage: View {
                     }
                 }
                 Section("Your workspace permissions") {
-                    ForEach(Array(model.membership?.permissions ?? []).sorted(), id: \.self) { Text($0).font(.caption) }
+                    ForEach(Array(model.membership?.permissions ?? []).sorted(), id: \.self) { Text($0).font(.amb(.caption)) }
                 }
 
     }
@@ -270,7 +270,7 @@ private struct WorkspaceAdministrationPage: View {
                 Section("Publishing installations") {
                     ForEach(filtered(publishing.value)) { row in
                         VStack(alignment: .leading) {
-                            Text(row.title); Text(row.detail).font(.caption)
+                            Text(row.title); Text(row.detail).font(.amb(.caption))
                             editor("Edit publishing destinations", .publishing(row))
                             editor("Rotate publisher public key", .rotation(row))
                             if admin {
@@ -285,9 +285,9 @@ private struct WorkspaceAdministrationPage: View {
                     ForEach(filtered(delegations.value)) { row in
                         VStack(alignment: .leading) {
                             Text(members.value.first(where: { $0.id == row.fields["delegate_actor_id"] })?.title ?? row.title)
-                            Text(row.detail).font(.caption)
+                            Text(row.detail).font(.amb(.caption))
                             ForEach(row.filters.keys.sorted(), id: \.self) { key in
-                                Text(key.replacingOccurrences(of: "_", with: " ").capitalized + ": " + (row.filters[key] ?? []).map { filterLabel($0, key: key) }.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+                                Text(key.replacingOccurrences(of: "_", with: " ").capitalized + ": " + (row.filters[key] ?? []).map { filterLabel($0, key: key) }.joined(separator: ", ")).font(.amb(.caption)).foregroundStyle(.secondary)
                             }
                             if admin { Button("Revoke delegation", role: .destructive) { pending = .revokeDelegation(id: row.id) } }
                         }
@@ -297,7 +297,7 @@ private struct WorkspaceAdministrationPage: View {
                 Section("Managed installations") {
                     ForEach(filtered(installations.value)) { row in
                         VStack(alignment: .leading) {
-                            Text(row.title); Text(row.detail).font(.caption)
+                            Text(row.title); Text(row.detail).font(.amb(.caption))
                             if admin || AdministrationAuthority.hasInstallationDelegation(actor: model.membership?.actorId ?? "", installation: row.id, delegations: delegations.value, installationData: row) {
                                 Button("Reconcile installation") { Task { await run(.installation(id: row.id, revoke: false)) } }
                                 Button("Revoke installation", role: .destructive) { pending = .installation(id: row.id, revoke: true) }
@@ -325,7 +325,7 @@ private struct WorkspaceAdministrationPage: View {
     }
     private func directory(_ rows: [AdministrationRow], empty: String) -> some View {
         Section {
-            ForEach(rows) { row in VStack(alignment: .leading) { Text(row.title); Text(row.detail).font(.caption).foregroundStyle(.secondary) } }
+            ForEach(rows) { row in VStack(alignment: .leading) { Text(row.title); Text(row.detail).font(.amb(.caption)).foregroundStyle(.secondary) } }
             if rows.isEmpty { Text(empty).foregroundStyle(.secondary) }
         }
     }
@@ -397,30 +397,30 @@ private struct ChannelAdministrationPage: View {
     var body: some View {
         List {
             Section {
-                Text(workspace.label).font(.caption)
+                Text(workspace.label).font(.amb(.caption))
                 NavigationLink("Grant access") { AdministrationEditor(kind: .grant(channel.id, nil), workspace: workspace, connection: connection, members: members, groups: groups, channelAuthority: canManage) }
                     .disabled(!canManage)
                 Button("Refresh channel access") { Task { await refresh() } }
             }
             ForEach(query.value) { row in
                 Section(row.title) {
-                    Text(row.detail).font(.caption)
-                    if row.fields["access_level"] == "custom" { Text(row.channelPermissions.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary) }
+                    Text(row.detail).font(.amb(.caption))
+                    if row.fields["access_level"] == "custom" { Text(row.channelPermissions.joined(separator: ", ")).font(.amb(.caption)).foregroundStyle(.secondary) }
                     if canManage {
                         if row.fields["access_level"] != "custom" {
                             NavigationLink("Change access") { AdministrationEditor(kind: .grant(channel.id, row), workspace: workspace, connection: connection, members: members, groups: groups, channelAuthority: canManage) }
                         } else {
-                            Text("Custom permissions are preserved. Add access separately, or explicitly revoke this grant.").font(.caption)
+                            Text("Custom permissions are preserved. Add access separately, or explicitly revoke this grant.").font(.amb(.caption))
                         }
                         Button("Revoke access", role: .destructive) { pending = row }
                     }
                 }
             }
             Section("Scope access") {
-                Text("Scope roles manage the scope and context tree. They do not grant access to this channel; channel grants above determine who can read and contribute.").font(.caption)
+                Text("Scope roles manage the scope and context tree. They do not grant access to this channel; channel grants above determine who can read and contribute.").font(.amb(.caption))
                 if let scopeAccess {
                     ForEach(scopeAccess.grants) { row in
-                        VStack(alignment: .leading) { Text(row.title); Text(row.detail).font(.caption).foregroundStyle(.secondary) }
+                        VStack(alignment: .leading) { Text(row.title); Text(row.detail).font(.amb(.caption)).foregroundStyle(.secondary) }
                     }
                 }
             }
@@ -525,8 +525,8 @@ struct AdministrationEditor: View {
     var body: some View {
         Form {
             Section {
-                Text(workspace.label).font(.headline)
-                Text("Requires a connection. Drafts stay on this device; no administration request is queued offline.").font(.caption).foregroundStyle(.secondary)
+                Text(workspace.label).font(.amb(.headline))
+                Text("Requires a connection. Drafts stay on this device; no administration request is queued offline.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
             Section(kind.title) {
                 switch kind {
@@ -534,15 +534,15 @@ struct AdministrationEditor: View {
                     Text(row.title); field("Display name", "name")
                 case .rotation(let row):
                     Text(row.title)
-                    Text("Current publisher: \(row.fields["publisher_npub"] ?? "Unavailable")").font(.caption)
+                    Text("Current publisher: \(row.fields["publisher_npub"] ?? "Unavailable")").font(.amb(.caption))
                     field("Replacement publisher npub", "replacement")
-                    Text("Only a public key is accepted. The server may require owner step-up approval.").font(.caption)
+                    Text("Only a public key is accepted. The server may require owner step-up approval.").font(.amb(.caption))
                 case .publishing(let row):
                     if row == nil { field("Installation UUID", "installation") }
                     field("App identifier", "app"); field("Display name", "name")
                     field("Publisher npub", "publisher"); field("Owner npub", "owner")
                     ForEach(model.navigation.value.groups) { group in
-                        Text(group.scope.name).font(.caption).foregroundStyle(.secondary)
+                        Text(group.scope.name).font(.amb(.caption)).foregroundStyle(.secondary)
                         ForEach(group.channels) { channel in
                             Toggle(model.navigation.value.label(channel), isOn: Binding(get: { selectedPublishingChannels.contains(channel.id) }, set: { selected in
                                 var ids = selectedPublishingChannels
@@ -552,16 +552,16 @@ struct AdministrationEditor: View {
                         }
                     }
                     field("HTTPS open origins (one per line)", "origins", axis: .vertical)
-                    Text("Saving replaces this publishing grant’s destinations and open origins with the values shown. Feed publishing is limited to the selected destinations.").font(.caption)
+                    Text("Saving replaces this publishing grant’s destinations and open origins with the values shown. Feed publishing is limited to the selected destinations.").font(.amb(.caption))
                 case .profile:
                     field("Name", "name"); field("Slug", "slug")
-                    Text("Changing the slug changes workspace links. Confirm the new address before saving.").font(.caption)
+                    Text("Changing the slug changes workspace links. Confirm the new address before saving.").font(.amb(.caption))
                     field("Description", "description", axis: .vertical); field("Avatar HTTPS or storage URL", "avatar")
                     WorkspaceAvatarUpload(workspace: workspace, connection: connection, avatar: binding("avatar"))
                 case .member:
                     field("Full public key (npub)", "npub")
                     Picker("Member type", selection: binding("kind", fallback: "human")) { Text("Person").tag("human"); Text("Agent").tag("agent") }
-                    Text("Adds a member with the member role. Use a group or channel grant to give access.").font(.caption)
+                    Text("Adds a member with the member role. Use a group or channel grant to give access.").font(.amb(.caption))
                 case .group: field("Group name", "name")
                 case .groupMember:
                     Picker("Workspace member", selection: binding("npub")) {
@@ -584,7 +584,7 @@ struct AdministrationEditor: View {
                     Picker("Access", selection: binding("access", fallback: "view")) {
                         Text("View").tag("view"); Text("Contribute").tag("contribute"); Text("Manage").tag("manage")
                     }
-                    Text("Manage access includes authority over this channel. Tower checks the exact grant.").font(.caption)
+                    Text("Manage access includes authority over this channel. Tower checks the exact grant.").font(.amb(.caption))
                 case .scopeGrant(_, let access, let row):
                     if row == nil {
                         Picker("Principal", selection: binding("type", fallback: "actor")) { Text("Person or agent").tag("actor"); Text("Group").tag("group") }
@@ -596,7 +596,7 @@ struct AdministrationEditor: View {
                     Picker("Role", selection: binding("role", fallback: "context_editor")) {
                         Text("Context editor").tag("context_editor"); Text("Scope manager").tag("scope_manager")
                     }
-                    Text("Context editors can edit the context tree. Scope managers can also manage scope settings and access. Neither role grants access to linked content.").font(.caption)
+                    Text("Context editors can edit the context tree. Scope managers can also manage scope settings and access. Neither role grants access to linked content.").font(.amb(.caption))
                 case .delegation:
                     Picker("Delegate", selection: binding("actor")) {
                         Text("Choose a member").tag("")
@@ -608,14 +608,14 @@ struct AdministrationEditor: View {
                         ForEach(model.navigation.value.groups.flatMap(\.channels)) { Text(model.navigation.value.label($0)).tag($0.id) }
                     }
                     DatePicker("Expires", selection: Binding(get: { ISO8601DateFormatter().date(from: values["expires"] ?? "") ?? Date().addingTimeInterval(86400) }, set: { values["expires"] = ISO8601DateFormatter().string(from: $0) }), in: Date()...)
-                    Text("Limited to the specified app and destination, with Feed publishing. Does not grant workspace administration, people, billing, storage or arbitrary channel access.").font(.caption)
+                    Text("Limited to the specified app and destination, with Feed publishing. Does not grant workspace administration, people, billing, storage or arbitrary channel access.").font(.amb(.caption))
                 }
             }.disabled(!loaded || phase.isWorking)
             Section {
                 Button("Save on Tower") { endEditing(); confirm = true }
                     .disabled(!loaded || phase.isWorking || savedFingerprint == fingerprint || !canEdit || model.selectedWorkspace?.id != workspace.id || model.selectedWorkspace?.appNpub != workspace.appNpub || model.connection?.id != connection.id)
                     .accessibilityIdentifier("admin.save")
-                Text("Your draft is retained after a failure. If Tower accepted a request but the connection was interrupted, refresh the relevant list before trying again.").font(.caption).foregroundStyle(.secondary)
+                Text("Your draft is retained after a failure. If Tower accepted a request but the connection was interrupted, refresh the relevant list before trying again.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }
         .macGroupedForm()
@@ -722,14 +722,14 @@ private struct ScopeAccessAdministrationPage: View {
     var body: some View {
         List {
             Section {
-                Text(workspace.label).font(.caption)
+                Text(workspace.label).font(.amb(.caption))
                 Button("Refresh scope access") { Task { await refresh() } }
                 if let access = query.value {
                     NavigationLink("Grant scope role") { AdministrationEditor(kind: .scopeGrant(scope.id, access, nil), workspace: workspace, connection: connection, members: access.actors, groups: access.groups) }
                         .disabled(!fresh || !access.canManage)
                     ForEach(access.grants) { row in
                         VStack(alignment: .leading) {
-                            Text(row.title); Text(row.detail).font(.caption)
+                            Text(row.title); Text(row.detail).font(.amb(.caption))
                             if fresh && access.canManage {
                                 NavigationLink("Change role") { AdministrationEditor(kind: .scopeGrant(scope.id, access, row), workspace: workspace, connection: connection, members: access.actors, groups: access.groups) }
                                 Button("Revoke role grants", role: .destructive) { pending = row }
@@ -738,7 +738,7 @@ private struct ScopeAccessAdministrationPage: View {
                     }
                     if access.grants.isEmpty { Text("No scope role grants").foregroundStyle(.secondary) }
                 } else { Text(query.loaded ? "No saved scope access. Refresh to load it." : "Loading saved scope access…").foregroundStyle(.secondary) }
-                Text("Revoking role grants preserves custom permissions and group-derived access. A revision conflict requires refresh and review.").font(.caption)
+                Text("Revoking role grants preserves custom permissions and group-derived access. A revision conflict requires refresh and review.").font(.amb(.caption))
             }
         }.navigationTitle(scope.name)
         .modifier(ManagementStatusInset(phase: phase))
@@ -780,8 +780,8 @@ struct WorkspaceIdentityHeader: View {
         HStack(spacing: 12) {
             LauncherLogoView(sources: avatar.flatMap(LauncherLogoSource.init).map { [$0] } ?? [], initials: String(current.label.prefix(2)), workspace: current, size: 48)
             VStack(alignment: .leading) {
-                Text(current.label).font(.headline)
-                Text("Selected workspace").font(.caption).foregroundStyle(.secondary)
+                Text(current.label).font(.amb(.headline))
+                Text("Selected workspace").font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }.accessibilityElement(children: .combine)
     }
@@ -805,9 +805,9 @@ private struct WorkspaceMemberRemovalPage: View {
         Form {
             Section("Remove from workspace") {
                 Text(workspace.label)
-                Text(member.title).font(.headline)
+                Text(member.title).font(.amb(.headline))
                 Text(member.fields["npub"] ?? "Identity unavailable").textSelection(.enabled)
-                Text("Removes this identity’s workspace access. Messages, authorship, audit history, global identity and other workspaces are preserved. Existing conversations remain in history; Tower continues to control access and sending.").font(.caption)
+                Text("Removes this identity’s workspace access. Messages, authorship, audit history, global identity and other workspaces are preserved. Existing conversations remain in history; Tower continues to control access and sending.").font(.amb(.caption))
             }
             if !removed {
                 Section {
@@ -869,7 +869,7 @@ private struct WorkspaceMemberRemovalConsequences: View {
             Text(preview.agentManager ? "Agent-manager role will be removed." : "No agent-manager role assigned.")
             ForEach(preview.groups) { group in Text("Group: " + group.title) }
             ForEach(preview.directGrants) { grant in Text(grantLabel(grant)) }
-            ForEach(preview.consequences, id: \.self) { Text($0).font(.caption) }
+            ForEach(preview.consequences, id: \.self) { Text($0).font(.amb(.caption)) }
         }
     }
     private func grantLabel(_ grant: AdministrationRow) -> String {

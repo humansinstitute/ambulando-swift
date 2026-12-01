@@ -67,7 +67,7 @@ struct ContextBar: View {
                     let locked = model.isCurrentViewLocked
                     Button { model.toggleCurrentViewLock() } label: {
                         Image(systemName: locked ? "lock.fill" : "lock.open").font(.amb(.caption).weight(.semibold))
-                            .foregroundStyle(locked ? Amb.primary : Amb.mutedForeground)
+                            .foregroundStyle(locked ? Amb.primaryText : Amb.mutedForeground)
                             .frame(width: 30, height: 28).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -148,7 +148,7 @@ struct WorkspaceAvatar: View {
         // sol `.sidebar-workspace-avatar-fallback`: solid primary with its foreground.
         Text(initials).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(Amb.primaryForeground)
             .frame(width: size, height: size)
-            .background(Amb.primary, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+            .background(Amb.primaryButton, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
             .accessibilityHidden(true)
     }
     private var initials: String {
@@ -239,7 +239,7 @@ struct SidebarContent: View {
                                 Button { model.openChiefOfStaffTopics() } label: {
                                     Image(systemName: "books.vertical")
                                         .font(.amb(.caption).weight(.semibold))
-                                        .foregroundStyle(Amb.primary)
+                                        .foregroundStyle(Amb.primaryText)
                                         .frame(width: 32, height: 32)
                                         .contentShape(Rectangle())
                                 }
@@ -261,7 +261,7 @@ struct SidebarContent: View {
                         if model.selectedWorkspace != nil {
                             Button { sheet = .manageScopes } label: {
                                 Label("Manage scopes in \(model.selectedWorkspace?.label ?? "workspace")", systemImage: "slider.horizontal.3")
-                                    .font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.primary)
+                                    .font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.primaryText)
                                     .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
                             }
                             .buttonStyle(.plain)
@@ -297,7 +297,7 @@ struct SidebarContent: View {
                         // All accessible goals in this workspace, alongside Home.
                         Button { model.openGoals() } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primary)
+                                Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primaryText)
                                 Text("Goals").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
                                 Spacer()
                             }
@@ -339,7 +339,7 @@ struct SidebarContent: View {
                                 .accessibilityIdentifier("sidebar.collapse.\(group.scope.name)")
                                 Button { model.chooseInSidebar(WorkContext(scopeId: group.id)) } label: {
                                     Text(group.scope.name)
-                                        .font(.amb(.footnote).weight(.heavy)).foregroundStyle(context.scopeId == group.id && context.channelId == nil ? Amb.primary : Amb.mutedForeground)
+                                        .font(.amb(.footnote).weight(.heavy)).foregroundStyle(context.scopeId == group.id && context.channelId == nil ? Amb.primaryText : Amb.mutedForeground)
                                         .lineLimit(1)
                                         .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                                         .padding(.horizontal, 4)
@@ -387,7 +387,7 @@ struct SidebarContent: View {
                             // sol `.sidebar-manage-scopes-footer`.
                             Button { sheet = .manageScopes } label: {
                                 Label("Manage scopes", systemImage: "slider.horizontal.3").font(.amb(.subheadline).weight(.semibold))
-                                    .foregroundStyle(Amb.primary).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                                    .foregroundStyle(Amb.primaryText).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                                     .padding(.horizontal, 10).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)

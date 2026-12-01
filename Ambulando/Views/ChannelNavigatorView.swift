@@ -218,7 +218,7 @@ struct ConversationInbox: View {
             Image(systemName: "plus").font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(Amb.primaryForeground)
                 .frame(width: DeckLayout.newThreadButton, height: DeckLayout.newThreadButton)
-                .background(Amb.primary, in: Circle())
+                .background(Amb.primaryButton, in: Circle())
                 .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
                 .contentShape(Circle())
         }

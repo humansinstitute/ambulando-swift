@@ -87,7 +87,7 @@ struct FilesView: View {
     private func fileRow(_ file: FileRecord) -> some View {
         NavigationLink(value: WorkRoute.file(workspaceId: workspace.id, fileId: file.id)) {
             HStack(spacing: 10) {
-                Image(systemName: FileIcon.name(file.contentType)).foregroundStyle(Amb.primary).frame(width: 24)
+                Image(systemName: FileIcon.name(file.contentType)).foregroundStyle(Amb.primaryText).frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(file.displayName).font(.amb(.subheadline)).foregroundStyle(Amb.foreground).lineLimit(2)
                     Text([byteLabel(file.sizeBytes), ChatTime.label(file.updatedAt)].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -185,7 +185,7 @@ struct FileDetailView: View {
             if let file = snapshot.value.file {
                 Section {
                     HStack(spacing: 14) {
-                        Image(systemName: FileIcon.name(file.contentType)).font(.amb(.largeTitle)).foregroundStyle(Amb.primary)
+                        Image(systemName: FileIcon.name(file.contentType)).font(.amb(.largeTitle)).foregroundStyle(Amb.primaryText)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(file.displayName).font(.amb(.headline)).accessibilityIdentifier("file.name")
                             Text([file.contentType, byteLabel(file.sizeBytes)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
@@ -494,7 +494,7 @@ struct HTMLSourceSheet: View {
                 }.disabled(busy || (ready && source != loadedSource))
                 Text("Viewing an older version loads its source as a draft. Save publishes a new revision.")
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                TextEditor(text: $source).font(.system(.body, design: .monospaced)).disabled(!ready || busy || !canWrite)
+                TextEditor(text: $source).font(.amb(.body, design: .monospaced)).disabled(!ready || busy || !canWrite)
                 if let message { Text(message).foregroundStyle(Amb.warning).padding(8) }
                 if legacyRecovery != nil {
                     Button("Review older recovery draft…") { confirmLegacy = true }.disabled(!ready || busy)

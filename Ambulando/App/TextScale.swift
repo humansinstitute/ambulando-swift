@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreText
 #if os(macOS)
 import AppKit
 #endif
@@ -49,9 +50,61 @@ final class TextScale {
     #endif
 }
 
+/// Geist and Geist Mono (SIL OFL 1.1, `Resources/Fonts`), registered for the process the first time a font is asked
+/// for so the iPhone, Mac and Grandparent Chat targets all pick them up without per-target Info.plist entries.
+/// If a face is missing, SwiftUI falls back to the system font.
+enum AmbFonts {
+    static let sans = "Geist"
+    static let mono = "Geist Mono"
+
+    private static let registered: Void = {
+        let bundle = Bundle.main
+        let urls = (bundle.urls(forResourcesWithExtension: "otf", subdirectory: "Fonts") ?? [])
+            + (bundle.urls(forResourcesWithExtension: "otf", subdirectory: nil) ?? [])
+        for url in urls where url.lastPathComponent.hasPrefix("Geist") {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }()
+
+    static func ensureRegistered() { _ = registered }
+
+    /// Default point size of a text style on the iPhone and iPad (the system's Large content size).
+    static func baseSize(_ style: Font.TextStyle) -> CGFloat {
+        switch style {
+        case .largeTitle: 34
+        case .title: 28
+        case .title2: 22
+        case .title3: 20
+        case .headline, .body: 17
+        case .callout: 16
+        case .subheadline: 15
+        case .footnote: 13
+        case .caption: 12
+        case .caption2: 11
+        default: 17
+        }
+    }
+}
+
 extension Font {
-    /// A text style at the app's text size (see `TextScale`).
+    /// A text style at the app's text size (see `TextScale`) in Geist (Geist Mono for `.monospaced`). The editorial
+    /// serif became Geist semibold. On the iPhone and iPad the size follows Dynamic Type through `relativeTo`.
     @MainActor static func amb(_ style: Font.TextStyle, design: Font.Design? = nil) -> Font {
+        AmbFonts.ensureRegistered()
+        let family = design == .monospaced ? AmbFonts.mono : AmbFonts.sans
+        let weight: Font.Weight = style == .headline || design == .serif ? .semibold : .regular
+        #if os(macOS)
+        return .custom(family, fixedSize: TextScale.shared.pointSize(style)).weight(weight)
+        #else
+        return .custom(family, size: AmbFonts.baseSize(style), relativeTo: style).weight(weight)
+        #endif
+    }
+}
+
+extension Font {
+    /// The system font at the app's text size, as `Font.amb` was before Geist. Document content (the document title
+    /// and the iPhone/iPad reader) keeps this so documents are typographically unchanged.
+    @MainActor static func ambSystem(_ style: Font.TextStyle, design: Font.Design? = nil) -> Font {
         #if os(macOS)
         let scale = TextScale.shared
         if scale.factor != 1 {

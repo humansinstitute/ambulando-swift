@@ -26,7 +26,7 @@ struct RuntimeAppsSection: View {
         VStack(alignment:.leading,spacing:8) {
             if showsManagement || !apps.value.isEmpty {
                 HStack {
-                    Text("Workspace apps").font(.headline)
+                    Text("Workspace apps").font(.amb(.headline))
                     Spacer()
                     Button("Refresh apps", systemImage: "arrow.clockwise") { refresh += 1 }.labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
@@ -35,23 +35,23 @@ struct RuntimeAppsSection: View {
                 Button { selection = app } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
             }
             if showsManagement {
-                if apps.value.isEmpty { Text("Your bot can publish an app here for you. Shared access to an app does not grant access to its records.").font(.caption).foregroundStyle(.secondary) }
+                if apps.value.isEmpty { Text("Your bot can publish an app here for you. Shared access to an app does not grant access to its records.").font(.amb(.caption)).foregroundStyle(.secondary) }
                 DisclosureGroup("Reconnect a removed app") {
                     TextField("Stable app ID",text:$reconnectID)
-                    Text("Uses the current removed installation revision. Kept collection data reconnects; deleted data cannot be recovered. NStack requires installation authority.").font(.caption)
+                    Text("Uses the current removed installation revision. Kept collection data reconnects; deleted data cannot be recovered. NStack requires installation authority.").font(.amb(.caption))
                     Button("Reconnect retained app") { reconnect() }.buttonStyle(.borderless).disabled(reconnecting || !model.isUnlocked || !NappletRuntimeManifest.name(reconnectID))
                 }
-                if let failure { Text(failure).font(.caption).foregroundStyle(.secondary) }
+                if let failure { Text(failure).font(.amb(.caption)).foregroundStyle(.secondary) }
             }
             #if os(macOS)
             if let error = model.syncError(forKey: WorkspaceSync.runtimeAppsKey(workspace.id)) {
-                if showsManagement { Text(error).font(.caption).foregroundStyle(.secondary) }
+                if showsManagement { Text(error).font(.amb(.caption)).foregroundStyle(.secondary) }
                 else { loadFailure }
             } else if model.syncStatus.connectionFailures.contains(WorkspaceSync.runtimeAppsKey(workspace.id)) {
                 loadFailure
             }
             #else
-            if let error = model.syncError(forKey: WorkspaceSync.runtimeAppsKey(workspace.id)) { Text(error).font(.caption).foregroundStyle(.secondary) }
+            if let error = model.syncError(forKey: WorkspaceSync.runtimeAppsKey(workspace.id)) { Text(error).font(.amb(.caption)).foregroundStyle(.secondary) }
             #endif
         }
         .sheet(item:$selection) { item in NavigationStack { NappletRuntimeView(workspace:workspace,id:item.id) }.frame(minWidth:320,minHeight:460) }
@@ -68,7 +68,7 @@ struct RuntimeAppsSection: View {
     }
     private var loadFailure: some View {
         HStack {
-            Text("Apps could not refresh.").font(.caption).foregroundStyle(.secondary)
+            Text("Apps could not refresh.").font(.amb(.caption)).foregroundStyle(.secondary)
             Button("Retry apps") { refresh += 1 }.buttonStyle(.borderless).accessibilityIdentifier("runtime.retry")
         }
     }
@@ -120,17 +120,17 @@ struct NappletRuntimeView: View {
                 else {
                     ScrollView {
                         VStack(alignment:.leading,spacing:16) {
-                            Text("\(code.installation.manifest.icon) \(code.installation.manifest.title)").font(.title2)
+                            Text("\(code.installation.manifest.icon) \(code.installation.manifest.title)").font(.amb(.title2))
                             Text("Allow this authenticated publisher’s app to use the collections below? Approval applies to this identity and workspace. Future code updates within this access load automatically.")
                             access(code.installation.manifest)
-                            Text("Record permissions are checked by NStack. App audience, record access and personal capabilities are separate. Previously loaded content is available offline; changes require an online connection.").font(.caption)
+                            Text("Record permissions are checked by NStack. App audience, record access and personal capabilities are separate. Previously loaded content is available offline; changes require an online connection.").font(.amb(.caption))
                             Button("Approve access and open") { approve(code) }.disabled(loading).accessibilityIdentifier("runtime.approve")
                         }.padding()
                     }
                 }
             } else if failure == nil { ProgressView("Verifying workspace app…") }
             if let message = host?.failure ?? failure { Text(message).foregroundStyle(.red).padding(8); Button("Reopen") { reopen += 1 } }
-            if let notice { Text(notice).font(.caption).padding(8) }
+            if let notice { Text(notice).font(.amb(.caption)).padding(8) }
         }
         .navigationTitle(code?.installation.manifest.title ?? "Workspace app")
         .toolbar {
@@ -160,8 +160,8 @@ struct NappletRuntimeView: View {
         .sheet(isPresented:$confirmExpansion) {
             if let pending = code?.installation.pendingManifest {
                 NavigationStack { ScrollView { VStack(alignment:.leading,spacing:16) {
-                    Text("Review requested access").font(.title2); access(pending)
-                    Text("Approving activates the pending release for its audience. Device approval and NStack record grants remain separate. Only an authorized human manager can approve.").font(.caption)
+                    Text("Review requested access").font(.amb(.title2)); access(pending)
+                    Text("Approving activates the pending release for its audience. Device approval and NStack record grants remain separate. Only an authorized human manager can approve.").font(.amb(.caption))
                     if let reason = pending.unsupportedReason { Text(reason) }
                     Button("Approve expanded access") { confirmExpansion = false; Task { await manage(.approveRelease) } }.disabled(pending.unsupportedReason != nil || !model.isUnlocked)
                     Button("Decline and keep current app") { confirmExpansion = false }
@@ -188,10 +188,10 @@ struct NappletRuntimeView: View {
     }
     @ViewBuilder private func access(_ manifest: NappletRuntimeManifest) -> some View {
         ForEach(manifest.collections.keys.sorted(),id:\.self) { name in
-            if let c = manifest.collections[name] { Text("\(name) · \(c.scope) · schema \(c.schema)\n\(c.operations.sorted().joined(separator:", "))").font(.callout) }
+            if let c = manifest.collections[name] { Text("\(name) · \(c.scope) · schema \(c.schema)\n\(c.operations.sorted().joined(separator:", "))").font(.amb(.callout)) }
         }
         ForEach(manifest.capabilities.keys.sorted(),id:\.self) { name in
-            if let c = manifest.capabilities[name] { Text("\(name) v\(c.version): \(c.operations.sorted().joined(separator:", "))\n\(c.resources.sorted().joined(separator:", "))").font(.callout) }
+            if let c = manifest.capabilities[name] { Text("\(name) v\(c.version): \(c.operations.sorted().joined(separator:", "))\n\(c.resources.sorted().joined(separator:", "))").font(.amb(.callout)) }
         }
     }
     private func run() async {

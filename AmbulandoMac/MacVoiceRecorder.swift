@@ -216,7 +216,7 @@ struct MacVoiceRecorderView: View {
             Text(recorder.phase == .review ? "Recorded input: \(recorder.activeName ?? "Unknown")" :
                  "Active input: \(recorder.phase == .recording ? recorder.activeName ?? "Unknown" : "Not recording")")
             if recorder.busy {
-                Text("Microphone choice is locked until this clip stops.").font(.caption)
+                Text("Microphone choice is locked until this clip stops.").font(.amb(.caption))
                 HStack {
                     Text(recorder.phase == .recording ? "Recording" : recorder.phase == .starting ? "Starting…" : "Finishing…")
                     Text(Duration.seconds(recorder.elapsed).formatted(.time(pattern: .minuteSecond)))
@@ -233,8 +233,8 @@ struct MacVoiceRecorderView: View {
                     Button("Attach recording") { if attach(clip) { recorder.discard() } }
                 }
             } else { Button("Start recording") { Task { await recorder.start() } } }
-            if let notice = recorder.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            Text("Up to 10 minutes per recording.").font(.caption)
+            if let notice = recorder.notice { Text(notice).font(.amb(.caption)).foregroundStyle(.secondary) }
+            Text("Up to 10 minutes per recording.").font(.amb(.caption))
         }
         .padding(12)
         .task { recorder.refresh() }

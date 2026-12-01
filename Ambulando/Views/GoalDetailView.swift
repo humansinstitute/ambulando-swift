@@ -153,7 +153,7 @@ struct GoalDetailView: View {
                     Button { run(.setReached(id: checkpoint.id, expected: checkpoint.reached, reached: !checkpoint.reached)) } label: {
                         Image(systemName: checkpoint.reached ? "checkmark.circle.fill" : (goal.nextCheckpointId == checkpoint.id ? "circle.inset.filled" : "circle"))
                             .font(.amb(.title3))
-                            .foregroundStyle(checkpoint.reached ? Amb.success : (goal.nextCheckpointId == checkpoint.id ? Amb.primary : Amb.mutedForeground))
+                            .foregroundStyle(checkpoint.reached ? Amb.success : (goal.nextCheckpointId == checkpoint.id ? Amb.primaryText : Amb.mutedForeground))
                     }
                     .buttonStyle(.plain).disabled(!editable)
                     .accessibilityLabel(checkpoint.reached ? "Mark \(checkpoint.title) not reached" : "Mark \(checkpoint.title) reached")
@@ -239,7 +239,7 @@ struct GoalDetailView: View {
                     Text(item.title ?? "Not available").font(.amb(.body)).foregroundStyle(item.available ? Amb.foreground : Amb.mutedForeground)
                     Text(item.available ? [item.location, item.detail].compactMap { $0 }.joined(separator: " · ") : "You may not have access, or it hasn’t synced to this device yet.")
                         .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                    if !pinned && !manual { Text("Associated through a goal discussion").font(.amb(.caption)).foregroundStyle(Amb.primary) }
+                    if !pinned && !manual { Text("Associated through a goal discussion").font(.amb(.caption)).foregroundStyle(Amb.primaryText) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain).disabled(!item.available)

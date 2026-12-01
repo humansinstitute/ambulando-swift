@@ -58,7 +58,7 @@ struct PinToggleButton: View {
             if failure != nil { showFailure = true } else { model.setPinned(!pinned, type: type, id: id, in: workspace) }
         } label: {
             Image(systemName: failure != nil ? "pin.slash.fill" : pinned ? "pin.fill" : "pin")
-                .foregroundStyle(failure != nil ? Amb.warning : Amb.primary)
+                .foregroundStyle(failure != nil ? Amb.warning : Amb.primaryText)
         }
         .accessibilityLabel(failure != nil ? "Pin not saved" : pinned ? "Unpin" : "Pin")
         .accessibilityIdentifier("pin.toggle")

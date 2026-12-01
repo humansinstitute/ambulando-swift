@@ -351,7 +351,7 @@ private struct CodeBlockView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language.isEmpty ? "code" : language.lowercased())
-                    .font(.amb(.caption2).monospaced().weight(.semibold)).foregroundStyle(RichPalette.codeMuted).lineLimit(1)
+                    .font(.amb(.caption2, design: .monospaced).weight(.semibold)).foregroundStyle(RichPalette.codeMuted).lineLimit(1)
                 Spacer()
                 Button {
                     Pasteboard.copy(text)
@@ -531,12 +531,12 @@ enum InlineText {
                 part.underlineStyle = wiki.documentId == nil ? Text.LineStyle(pattern: .dash) : .single
             }
             if run.mention {
-                part.foregroundColor = run.mentionKind == "person" || run.mentionKind == "agent" || run.mentionKind == nil ? Amb.primary : Amb.info
+                part.foregroundColor = run.mentionKind == "person" || run.mentionKind == "agent" || run.mentionKind == nil ? Amb.primaryText : Amb.info
                 part.backgroundColor = Amb.accent
                 if !run.bold { part.inlinePresentationIntent = intent.union(.stronglyEmphasized) }
                 if let kind = run.mentionKind, let id = run.mentionId, let url = RichLinks.mentionURL(kind: kind, id: id) { part.link = url }
             } else if run.object {
-                part.foregroundColor = Amb.primary
+                part.foregroundColor = Amb.primaryText
                 part.backgroundColor = Amb.accent
             }
             out += part

@@ -143,7 +143,7 @@ struct NewChannelSheet: View {
                             }
                         }
                         if let directoryError, !candidates.isEmpty {
-                            Text(directoryError).font(.caption).foregroundStyle(.secondary)
+                            Text(directoryError).font(.amb(.caption)).foregroundStyle(.secondary)
                         }
                         if directoryError != nil {
                             Button("Retry people") { Task { await loadDirectory() } }.accessibilityIdentifier("newChannel.retryPeople")
@@ -177,7 +177,7 @@ struct NewChannelSheet: View {
                             }
                         }
                         if let accessLoadError {
-                            Text(accessLoadError).font(.caption).foregroundStyle(.secondary)
+                            Text(accessLoadError).font(.amb(.caption)).foregroundStyle(.secondary)
                             Button("Retry recipients") { Task { await loadAccessRecipients() } }.accessibilityIdentifier("newChannel.retryRecipients")
                         }
                     }
@@ -806,7 +806,7 @@ private struct ChannelMoveScopeSheet: View {
                                 }
                             }.accessibilityIdentifier("channelMove.destination")
                             Text("Tower checks management access to the channel and both scopes, plus permission to review channel grants, before a move is allowed.")
-                                .font(.footnote).foregroundStyle(.secondary)
+                                .font(.amb(.footnote)).foregroundStyle(.secondary)
                             Button("Preview access changes") { loadPreview() }
                                 .disabled(destination.isEmpty || working)
                                 .accessibilityIdentifier("channelMove.preview")

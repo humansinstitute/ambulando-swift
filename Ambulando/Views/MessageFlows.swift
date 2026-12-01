@@ -153,9 +153,9 @@ struct ReminderSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(saved == nil ? "Remind me" : "Saved to Reminders").font(.headline)
+            Text(saved == nil ? "Remind me" : "Saved to Reminders").font(.amb(.headline))
             Text(saved?.title ?? Reminders.title(title, body: message.body))
-            Text("A Ready task assigned to you in your private Notes to Self board.").font(.caption)
+            Text("A Ready task assigned to you in your private Notes to Self board.").font(.amb(.caption))
             if let failure { Text(failure).foregroundStyle(Amb.destructive) }
             HStack {
                 Button(saved == nil ? "Cancel" : "Close") { dismiss() }.disabled(saving)

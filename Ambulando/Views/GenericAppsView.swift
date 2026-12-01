@@ -45,7 +45,7 @@ struct GenericAppsSection: View {
                 }.buttonStyle(.borderless).accessibilityIdentifier("generic.app.\(app.id)")
             }
             if showsManagement {
-                Text("Install an existing NStack HTML File. Apps use personal File pins; removing an app keeps its Files and history.").font(.caption).foregroundStyle(.secondary)
+                Text("Install an existing NStack HTML File. Apps use personal File pins; removing an app keeps its Files and history.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }
         .sheet(isPresented:$adding, onDismiss:{ refreshing += 1 }) { AddGenericNappletView(workspace:workspace,store:store) }
@@ -120,29 +120,29 @@ struct AddGenericNappletView: View {
                         Text("Choose a File").tag(nil as String?)
                         ForEach(files.value) { file in Text(file.displayName).tag(file.id as String?) }
                     }
-                    Text("This picker shows locally loaded Files and may be incomplete. You can also paste a File link.").font(.caption)
+                    Text("This picker shows locally loaded Files and may be incomplete. You can also paste a File link.").font(.amb(.caption))
                     TextField("File link or UUID",text:$link).textFieldStyle(.roundedBorder).accessibilityIdentifier("generic.file-link")
                     Button("Verify File") { Task { await verify() } }.disabled(loading || requestedPin).accessibilityIdentifier("generic.verify")
                 }
                 if let candidate, let code {
                     Section("Review app") {
                         Text("\(code.binding.icon) \(code.binding.title)")
-                        Text(code.binding.capability == "private-json-file" ? "Uses an existing personal JSON File. No data is created or rebound." : "Reads authorized workspace aggregates.").font(.caption)
+                        Text(code.binding.capability == "private-json-file" ? "Uses an existing personal JSON File. No data is created or rebound." : "Reads authorized workspace aggregates.").font(.amb(.caption))
                         Button("Install in Apps") {
                             requestedPin = true
                             model.setPinned(true,type:.file,id:candidate.id,in:workspace)
                         }.disabled(requestedPin || !model.isUnlocked).accessibilityIdentifier("generic.install")
                         if requestedPin {
                             if let failed = model.pins.value.failure(.file,candidate.id) {
-                                Text(failed.lastError ?? "Installation was not confirmed.").font(.caption).foregroundStyle(.red)
+                                Text(failed.lastError ?? "Installation was not confirmed.").font(.amb(.caption)).foregroundStyle(.red)
                                 Button("Review and retry") { requestedPin = false; self.candidate = nil; self.code = nil }
-                            } else { Text("Waiting for NStack to confirm the File pin…").font(.caption) }
+                            } else { Text("Waiting for NStack to confirm the File pin…").font(.amb(.caption)) }
                         }
                     }
                 }
                 if loading { ProgressView() }
                 if let failure { Text(failure).foregroundStyle(.red) }
-                if requestedPin, let notice = model.notice { Text(notice).font(.caption) }
+                if requestedPin, let notice = model.notice { Text(notice).font(.amb(.caption)) }
             }
             .navigationTitle("Add napplet")
             .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Close") { dismiss() } } }

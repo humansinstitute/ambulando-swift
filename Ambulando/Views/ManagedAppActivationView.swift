@@ -22,8 +22,8 @@ struct ManagedAppActivationView: View {
     var body: some View {
         Form {
             Section {
-                Text(workspace.label).font(.headline)
-                Text("This signs requests as your unlocked identity to the HTTPS Autopilot origin you explicitly choose. Tower metadata does not select or trust this host. Redirects are refused.").font(.caption)
+                Text(workspace.label).font(.amb(.headline))
+                Text("This signs requests as your unlocked identity to the HTTPS Autopilot origin you explicitly choose. Tower metadata does not select or trust this host. Redirects are refused.").font(.amb(.caption))
                 TextField("Autopilot HTTPS origin", text: value("origin", fallback: configuredOrigin))
                     .disabled(!(draft["intent"] ?? "").isEmpty)
                 Button("Load activation catalog…") { confirmation = .catalog }.disabled(phase.isWorking || !validWorkspace || origin.isEmpty)
@@ -46,13 +46,13 @@ struct ManagedAppActivationView: View {
                     LabeledContent("Autopilot public key", value: shortNpub(app.autopilotNpub))
                     LabeledContent("Open origin", value: app.viewOrigin)
                 }
-                Text("Activation requests Feed publishing only for the selected channel. Tower checks the exact app, delegation, destination and origin; owner-only approvals remain required.").font(.caption)
+                Text("Activation requests Feed publishing only for the selected channel. Tower checks the exact app, delegation, destination and origin; owner-only approvals remain required.").font(.amb(.caption))
             }.disabled(phase.isWorking || !(draft["intent"] ?? "").isEmpty)
             Section {
                 if let intent = draft["intent"], !intent.isEmpty {
-                    Text("Saved activation intent: \(intent)").font(.caption).textSelection(.enabled)
+                    Text("Saved activation intent: \(intent)").font(.amb(.caption)).textSelection(.enabled)
                     Button("Process this saved intent…") { confirmation = .process }.disabled(phase.isWorking || !validWorkspace)
-                    Text("An interrupted claim may already have completed. Processing retries this exact intent. It never creates another installation.").font(.caption)
+                    Text("An interrupted claim may already have completed. Processing retries this exact intent. It never creates another installation.").font(.amb(.caption))
                 } else {
                     Button("Activate selected app…") { confirmation = .activate }.disabled(!loaded || phase.isWorking || !validWorkspace || draft["app"] == nil || draft["channel"] == nil)
                 }

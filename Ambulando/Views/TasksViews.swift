@@ -420,8 +420,8 @@ struct PriorityBadge: View {
         Text((TaskPriority(rawValue: priority)?.label ?? priority).uppercased())
             .font(.amb(.caption2).weight(.bold))
             .padding(.horizontal, 6).padding(.vertical, 2)
-            .foregroundStyle(priority == "rock" || priority == "urgent" || priority == "high" ? Amb.brandOrange : Amb.accentForeground)
-            .background(Amb.accent, in: Capsule())
+            .foregroundStyle(priority == "rock" || priority == "urgent" || priority == "high" ? Amb.warning : Amb.monogramForeground)
+            .background(Amb.monogram, in: Capsule())
     }
 }
 
@@ -558,7 +558,7 @@ struct TaskDetailView: View {
     private func chip(_ text: String, systemImage: String) -> some View {
         Label(text, systemImage: systemImage).font(.amb(.footnote).weight(.semibold)).lineLimit(1)
             .padding(.horizontal, 10).frame(minHeight: 32)
-            .background(Amb.accent, in: Capsule()).foregroundStyle(Amb.accentForeground)
+            .background(Amb.monogram, in: Capsule()).foregroundStyle(Amb.monogramForeground)
     }
 
     private var commentCount: Int { snapshot.value.comments.count + snapshot.value.pendingComments.count }

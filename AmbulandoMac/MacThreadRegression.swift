@@ -86,6 +86,9 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAppsPresentationCheck") {
                 try await appsPresentationCheck(model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacVisualFoundationsCheck") {
+                try await visualFoundationsCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatVisibilityCheck") {
                 try await chatVisibilityCheck(window, model: model); fflush(stdout); exit(0)
             }

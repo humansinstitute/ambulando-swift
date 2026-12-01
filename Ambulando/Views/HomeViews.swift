@@ -374,7 +374,7 @@ private struct HomeBriefing: View {
 
     private func row(_ symbol: String, _ text: String) -> some View {
         Label { Text(text).font(.amb(.subheadline)).foregroundStyle(Amb.foreground) } icon: {
-            Image(systemName: symbol).foregroundStyle(Amb.primary)
+            Image(systemName: symbol).foregroundStyle(Amb.primaryText)
         }
         .accessibilityIdentifier("home.briefing.fact")
     }

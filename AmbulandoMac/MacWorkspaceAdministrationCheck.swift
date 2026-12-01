@@ -184,7 +184,7 @@ extension MacThreadRegression {
         for section in WorkspaceManagementSection.allCases {
             window.contentView = NSHostingView(rootView:
                 VStack(spacing: 0) {
-                    Text("SAMPLE DATA · Isolated workspace administration check").font(.caption).padding(8)
+                    Text("SAMPLE DATA · Isolated workspace administration check").font(.amb(.caption)).padding(8)
                     WorkspaceManagementView(workspace: workspace, connection: connection, initialSection: section)
                 }.environment(model).preferredColorScheme(.light))
             window.makeKeyAndOrderFront(nil)

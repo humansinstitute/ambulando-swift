@@ -116,7 +116,7 @@ private struct DeckNewThreadButton: View {
             Image(systemName: "plus").font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(Amb.primaryForeground)
                 .frame(width: DeckLayout.newThreadButton, height: DeckLayout.newThreadButton)
-                .background(Amb.primary, in: Circle())
+                .background(Amb.primaryButton, in: Circle())
                 .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
                 .contentShape(Circle())
         }
@@ -603,7 +603,7 @@ private struct PinButton: View {
             Image(systemName: pinned ? "pin.fill" : "pin").frame(width: 28, height: 26)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(pinned ? Amb.primary : Amb.mutedForeground)
+        .foregroundStyle(pinned ? Amb.primaryText : Amb.mutedForeground)
         .accessibilityLabel(pinned ? "Unpin \(title)" : "Pin \(title)")
         .accessibilityIdentifier("deck.pin")
     }
@@ -828,7 +828,7 @@ struct DeckCanvasCard: View {
             ForEach(canvases.value) { canvas in
                 CanvasRouteLink(workspaceId: workspace.id, canvasId: canvas.id) {
                     HStack(spacing: 10) {
-                        Image(systemName: "rectangle.3.group").foregroundStyle(Amb.primary).frame(width: 20)
+                        Image(systemName: "rectangle.3.group").foregroundStyle(Amb.primaryText).frame(width: 20)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(canvas.title).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(2)
                             Text(canvas.visibilityMode == "workspace" ? "Everyone in the workspace" : "Shared with selected people")
@@ -1523,7 +1523,7 @@ struct DeckWorkingLabel: View {
         let local = until.map { ServerClock.shared.local($0, origin: origin) }
         TimelineView(.explicit(local.map { [$0] } ?? [])) { _ in
             if let until, ServerClock.shared.now(origin: origin) < until {
-                Label("Agent working", systemImage: "sparkles").font(.amb(.caption2)).foregroundStyle(Amb.primary)
+                Label("Agent working", systemImage: "sparkles").font(.amb(.caption2)).foregroundStyle(Amb.primaryText)
                     .accessibilityIdentifier("deck.inbox.working")
             }
         }

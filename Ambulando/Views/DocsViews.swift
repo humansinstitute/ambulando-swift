@@ -76,7 +76,7 @@ struct DocumentsView: View {
                 WorkRecordLink(route: WorkRoute.doc(workspaceId: workspace.id, docId: doc.id)) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Image(systemName: "doc.text").foregroundStyle(Amb.primary)
+                            Image(systemName: "doc.text").foregroundStyle(Amb.primaryText)
                             Text(doc.title).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(2)
                         }
                         HStack(spacing: 6) {
@@ -279,8 +279,8 @@ struct DocumentView: View {
                 if let version = threadVersion, let bytes = version.bytes {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Historical v\(version.rowVersion) · Read-only · Pinned").font(.caption)
-                            Text(version.title).font(.title2)
+                            Text("Historical v\(version.rowVersion) · Read-only · Pinned").font(.amb(.caption))
+                            Text(version.title).font(.amb(.title2))
                             RichBlocksView(blocks: DocumentRender.blocks(DocumentBody(bytes: bytes, contentType: version.contentType)), style: .document, workspace: workspace)
                         }.padding()
                     }.id(version.rowVersion)
@@ -306,7 +306,7 @@ struct DocumentView: View {
                                 } catch { threadVersionError = error.localizedDescription }
                             }
                         }
-                        if let threadVersionError { Text(threadVersionError).font(.caption) }
+                        if let threadVersionError { Text(threadVersionError).font(.amb(.caption)) }
                     }
                 }
     }
@@ -539,7 +539,7 @@ struct DocumentView: View {
             .help(editor != nil || openingEditor != nil ? "Save or finish editing before opening a new window." : "Open this document in its own window.")
             .accessibilityIdentifier("doc.window.open")
             if editor != nil || openingEditor != nil || macSession.editingSurfaces.isEmpty == false {
-                Text("Save or finish editing to open a new window.").font(.caption).foregroundStyle(Amb.mutedForeground)
+                Text("Save or finish editing to open a new window.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     .accessibilityIdentifier("doc.window.finishEditing")
             }
         }
@@ -812,7 +812,7 @@ struct DocumentView: View {
     private func paper(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             if let doc = snapshot.value.doc {
-                Text(doc.title).font(Amb.editorial).foregroundStyle(Amb.paperInk).accessibilityIdentifier("doc.title")
+                Text(doc.title).font(Amb.documentTitle).foregroundStyle(Amb.paperInk).accessibilityIdentifier("doc.title")
                 Text([snapshot.value.choice.scopeName(doc.scopeId), snapshot.value.choice.channelName(doc.channelId).map { "#\($0)" }, ChatTime.label(doc.updatedAt)]
                     .compactMap { $0 }.joined(separator: " · ")).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
             }
@@ -877,7 +877,7 @@ struct DocumentView: View {
                                     Text("Original selection unavailable").font(.amb(.caption))
                                 } else { Label("Locate text", systemImage: "text.magnifyingglass").font(.amb(.caption)) }
                             }
-                        }.buttonStyle(.plain).foregroundStyle(Amb.primary)
+                        }.buttonStyle(.plain).foregroundStyle(Amb.primaryText)
                     }
                 CommentRow(comment: c, people: snapshot.value.people, workspace: workspace)
                     .contextMenu {
@@ -928,7 +928,7 @@ struct DocumentView: View {
                     Spacer()
                     Button { anchor = nil; replyTo = nil; revealed = nil } label: { Image(systemName: "xmark.circle") }
                 }.font(.amb(.caption))
-                if let anchor { Text("“\(anchor.quote)”").font(.amb(.footnote)).lineLimit(4).foregroundStyle(Amb.primary) }
+                if let anchor { Text("“\(anchor.quote)”").font(.amb(.footnote)).lineLimit(4).foregroundStyle(Amb.primaryText) }
             }
             HStack(alignment: .bottom, spacing: 8) {
             ContentTextEntry(text: $comment, placeholder: replyTo == nil ? "Comment on this document" : "Reply", workspace: workspace, field: "doc-comment-\(docId)-\(replyTo?.id ?? "root")", actorMentions: true)
@@ -1221,7 +1221,7 @@ struct DocumentFormatBar: View {
             .font(.amb(.body).weight(active ? .bold : .regular))
             .frame(width: 30, height: 28)
             .foregroundStyle(active ? Amb.primaryForeground : Amb.foreground)
-            .background(active ? Amb.primary : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+            .background(active ? Amb.primaryButton : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
             .contentShape(Rectangle())
     }
 
@@ -1313,7 +1313,7 @@ struct DocumentEditSurface: View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("Title", text: $editor.title, axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(Amb.editorial)
+                .font(Amb.documentTitle)
                 .foregroundStyle(Amb.paperInk)
                 .accessibilityIdentifier("editor.title").disabled(editor.takingOver || editor.followingRemote || editor.permissionDenied || !model.isUnlocked)
             #if os(iOS)
@@ -1378,7 +1378,7 @@ enum DocumentTypography {
         let key = heading == 0 ? "body" : heading == 1 ? "h1" : heading == 2 ? "h2" : "h3"
         return .system(size: sizes[key]!)
         #else
-        return .amb(heading == 0 ? .body : heading == 1 ? .title2 : heading == 2 ? .title3 : .headline)
+        return .ambSystem(heading == 0 ? .body : heading == 1 ? .title2 : heading == 2 ? .title3 : .headline)
         #endif
     }
 }
@@ -1401,7 +1401,7 @@ struct DocumentVersionChoice: View {
     @Bindable var editor: DocEditorModel
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Saved versions").font(.headline)
+            Text("Saved versions").font(.amb(.headline))
             Picker("Version", selection: Binding(get: { editor.selectedRecovery?.id ?? "latest" }, set: { id in
                 Task { await editor.previewVersion(editor.recoveries.first { $0.id == id }) }
             })) {
@@ -1410,7 +1410,7 @@ struct DocumentVersionChoice: View {
             }
             ScrollView { Text(editor.versionPreview ?? "Loading…").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                 .frame(minHeight: 200)
-            if let status = editor.status { Text(status).font(.caption) }
+            if let status = editor.status { Text(status).font(.amb(.caption)) }
             HStack {
                 Button("Close") { editor.showingVersions = false }
                 Spacer()
@@ -1441,18 +1441,18 @@ struct DocumentRemoteReview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Review changes").font(.headline)
+                Text("Review changes").font(.amb(.headline))
                 Spacer()
                 Button("Keep editing") { Task { if await editor.persistReview() { editor.showingReview = false } } }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(versionLabel)
-                        .font(.caption).accessibilityIdentifier("editor.reviewVersions")
+                        .font(.amb(.caption)).accessibilityIdentifier("editor.reviewVersions")
                     comparison
                     mergePreview
                     preservedWork
-                    if let status = editor.status { Text(status).font(.caption).accessibilityIdentifier("editor.reviewStatus") }
+                    if let status = editor.status { Text(status).font(.amb(.caption)).accessibilityIdentifier("editor.reviewStatus") }
                 }
             }
             Button("Refresh latest") { Task { await editor.reconcileRemote() } }.disabled(editor.reconciling)
@@ -1478,7 +1478,7 @@ struct DocumentRemoteReview: View {
     }
     @ViewBuilder private var comparison: some View {
         if editor.remoteVersion != nil {
-            Text("− Local only    + Latest only").font(.caption)
+            Text("− Local only    + Latest only").font(.amb(.caption))
             if !lines.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(lines) { line in
@@ -1486,7 +1486,7 @@ struct DocumentRemoteReview: View {
                             .foregroundStyle(line.prefix == "−" ? Color.red : line.prefix == "+" ? Color.green : Color.primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                }.font(.amb(.caption, design: .monospaced)).textSelection(.enabled)
             }
             DisclosureGroup("Full local working copy") {
                 Text(editor.localReviewText).textSelection(.enabled)
@@ -1500,17 +1500,17 @@ struct DocumentRemoteReview: View {
             }
             if !editor.canMerge {
                 Text("Common saved base unavailable. Manual review only: copy your work, Accept latest, then edit or paste your resolved text before Save. Automatic merge is disabled.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }
     }
     @ViewBuilder private var mergePreview: some View {
         if editor.mergeReady {
             Divider()
-            Text("Merge preview against v\(editor.journal.mergeLatest?.rowVersion.description ?? "unknown")").font(.headline)
+            Text("Merge preview against v\(editor.journal.mergeLatest?.rowVersion.description ?? "unknown")").font(.amb(.headline))
             ForEach(editor.mergeConflicts) { conflict in
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(conflict.label).font(.caption.bold())
+                    Text(conflict.label).font(.amb(.caption).bold())
                     Text("Local: " + conflict.local).textSelection(.enabled)
                     Text("Latest: " + conflict.latest).textSelection(.enabled)
                     HStack {
@@ -1522,7 +1522,7 @@ struct DocumentRemoteReview: View {
             TextField("Merged title", text: $editor.mergeTitle).textFieldStyle(.roundedBorder)
                 .disabled(!editor.mergeConflicts.isEmpty)
             if editor.previewIsRich {
-                Text("The merged result keeps rich formatting. Edit merged result opens it in the normal document editor before you choose Save.").font(.caption)
+                Text("The merged result keeps rich formatting. Edit merged result opens it in the normal document editor before you choose Save.").font(.amb(.caption))
                 Text(editor.readableMergePreview).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -1530,7 +1530,7 @@ struct DocumentRemoteReview: View {
                     .accessibilityIdentifier("editor.mergePreview")
             }
             if editor.previewIsStale {
-                Text("Latest changed again. Your original draft and this preview are retained. Resolve outstanding overlaps, then reconcile again.").font(.caption)
+                Text("Latest changed again. Your original draft and this preview are retained. Resolve outstanding overlaps, then reconcile again.").font(.amb(.caption))
                 Button("Reconcile preview with latest") { Task { await editor.reconcilePreview() } }
                     .disabled(!editor.mergeConflicts.isEmpty)
             }
@@ -1542,7 +1542,7 @@ struct DocumentRemoteReview: View {
             Button("Edit merged result") { Task { await editor.useMergePreview() } }
                 .disabled(!editor.mergeConflicts.isEmpty || editor.previewIsStale)
                 .accessibilityIdentifier("editor.useMergePreview")
-            Text("This prepares a local draft. Save checks your access and the latest shared version before publishing.").font(.caption)
+            Text("This prepares a local draft. Save checks your access and the latest shared version before publishing.").font(.amb(.caption))
         }
     }
     @ViewBuilder private var preservedWork: some View {
@@ -1592,7 +1592,7 @@ struct ArtefactCreateSheet: View {
                 Picker("Channel", selection: $channel) {
                     ForEach(choice.channels(in: context)) { Text(choice.channelName($0.id) ?? "Channel").tag(Optional($0.id)) }
                 }.disabled(sourceThread != nil || saving)
-                if type == .html { TextEditor(text: $source).font(.system(.body, design: .monospaced)).frame(minHeight: 240) }
+                if type == .html { TextEditor(text: $source).font(.amb(.body, design: .monospaced)).frame(minHeight: 240) }
                 if let error { Text(error).foregroundStyle(Amb.destructive) }
             }
             .navigationTitle(type == .whiteboard ? "New whiteboard" : "New HTML")

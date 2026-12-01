@@ -225,7 +225,7 @@ private struct ThreadActivityCard: View {
 
     private func tint(_ phase: AgentActivityPhase) -> Color {
         switch phase {
-        case .working, .waiting: Amb.primary
+        case .working, .waiting: Amb.primaryText
         case .stopped, .failed: Amb.destructive
         default: Amb.mutedForeground
         }

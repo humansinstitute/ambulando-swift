@@ -31,10 +31,10 @@ struct TaskAssigneeControl: View {
                 if let selected { PersonAvatar(person: people.person(selected), size: 24) }
                 else { Image(systemName: "person.crop.circle.badge.questionmark") }
                 Text(selected.map { people.person($0).name } ?? "Unassigned").lineLimit(1)
-                Image(systemName: "chevron.down").font(.caption2)
+                Image(systemName: "chevron.down").font(.amb(.caption2))
             }
             .font(.amb(.footnote).weight(.semibold)).padding(.horizontal, 10).frame(minHeight: 36)
-            .background(Amb.accent, in: Capsule()).foregroundStyle(Amb.accentForeground)
+            .background(Amb.monogram, in: Capsule()).foregroundStyle(Amb.monogramForeground)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Assignee, \(selected.map { people.person($0).name } ?? "Unassigned")")
@@ -76,7 +76,7 @@ struct TaskAssigneeControl: View {
                                     PersonAvatar(person: people.person(member.npub), size: 30)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(people.person(member.npub).name)
-                                        Text(member.kind == "agent" ? "Agent" : "Person").font(.caption).foregroundStyle(Amb.mutedForeground)
+                                        Text(member.kind == "agent" ? "Agent" : "Person").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                                     }
                                     Spacer()
                                     if draft == member.npub { Image(systemName: "checkmark") }
@@ -88,7 +88,7 @@ struct TaskAssigneeControl: View {
                             .accessibilityAddTraits(draft == member.npub ? .isSelected : [])
                             .accessibilityIdentifier("task.assignee.option.\(member.npub)")
                         }
-                        if options.isEmpty { Text("No matching people or agents").font(.footnote).padding(8) }
+                        if options.isEmpty { Text("No matching people or agents").font(.amb(.footnote)).padding(8) }
                     }
                 }
                 .onChange(of: highlight) { _, index in if options.indices.contains(index) { proxy.scrollTo(options[index].id) } }

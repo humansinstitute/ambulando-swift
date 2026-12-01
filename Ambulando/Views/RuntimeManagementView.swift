@@ -35,7 +35,7 @@ struct RuntimeManagementView: View {
         NavigationStack {
             Form {
                 Section("App audience") {
-                    Text("Users and agents listed here can discover and open the app. This grants no collection access or personal capabilities.").font(.caption)
+                    Text("Users and agents listed here can discover and open the app. This grants no collection access or personal capabilities.").font(.amb(.caption))
                     TextField("Audience npubs, separated by spaces",text:$audience,axis:.vertical)
                     Button("Save audience") { perform(.audience(npubs(audience))) }
                 }
@@ -47,26 +47,26 @@ struct RuntimeManagementView: View {
                     ForEach(installation.manifest.collections.keys.sorted(),id:\.self) { name in
                         Button("Create my \(name) collection") { perform(.createCollection(name:name)) }
                     }
-                    Text("New collections are owned by your identity with no additional grants. NStack enforces creation authority and prevents duplicate datasets. An ambiguous dataset is never selected by the app.").font(.caption)
+                    Text("New collections are owned by your identity with no additional grants. NStack enforces creation authority and prevents duplicate datasets. An ambiguous dataset is never selected by the app.").font(.amb(.caption))
                 }
                 if let collection {
                     Section("Record access") {
                         Button("Use this dataset in app") { selectDataset(collection.name,collection.id); dismiss() }
-                        Text("Owner: \(collection.owner)").font(.caption).textSelection(.enabled)
+                        Text("Owner: \(collection.owner)").font(.amb(.caption)).textSelection(.enabled)
                         TextField("Read npubs",text:$read,axis:.vertical)
                         TextField("Write npubs",text:$write,axis:.vertical)
                         Button("Replace grants") { perform(.collectionGrants(id:collection.id,revision:collection.revision,read:npubs(read),write:npubs(write))) }
-                        Text("Only the collection owner can replace grants. Removing a name revokes that explicit access. Sharing the app alone leaves these grants unchanged.").font(.caption)
+                        Text("Only the collection owner can replace grants. Removing a name revokes that explicit access. Sharing the app alone leaves these grants unchanged.").font(.amb(.caption))
                     }
                     Section("Import existing JSON File") {
                         TextField("Source JSON File UUID",text:$source)
                         TextField("New record ID",text:$record)
-                        Text("Explicit compatible import copies the whole source JSON object into one new record. Use only when this app understands that object at schema \(collection.schema). Original File IDs, data and full version history remain unchanged. This does not convert tracker days into collection records. Conflicting record IDs fail without overwriting.").font(.caption)
-                        if collection.scope == "team" { Text("The imported object will be readable by this team collection’s granted identities. Review grants before importing.").font(.caption).foregroundStyle(.orange) }
+                        Text("Explicit compatible import copies the whole source JSON object into one new record. Use only when this app understands that object at schema \(collection.schema). Original File IDs, data and full version history remain unchanged. This does not convert tracker days into collection records. Conflicting record IDs fail without overwriting.").font(.amb(.caption))
+                        if collection.scope == "team" { Text("The imported object will be readable by this team collection’s granted identities. Review grants before importing.").font(.amb(.caption)).foregroundStyle(.orange) }
                         Button("Review compatible import") { importConfirmation = true }.disabled(installation.manifest.collections[collection.name]?.operations.contains("create") != true)
                     }
                 }
-                if let notice { Section { Text(notice).font(.caption) } }
+                if let notice { Section { Text(notice).font(.amb(.caption)) } }
                 if busy { ProgressView() }
             }
             .disabled(busy || !model.isUnlocked)

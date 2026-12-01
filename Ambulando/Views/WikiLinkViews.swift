@@ -583,7 +583,7 @@ struct WikiQueryPanel: View {
                 Button { wiki.sheet = .picker(.insert(query.range), query: title) } label: {
                     Label("Create “\(title)” or search more…", systemImage: "plus.circle").padding(.horizontal, 12).padding(.vertical, 8)
                 }
-                .buttonStyle(.plain).foregroundStyle(Amb.primary)
+                .buttonStyle(.plain).foregroundStyle(Amb.primaryText)
                 .accessibilityIdentifier("wiki.query.create")
             }
             if !everywhere {

@@ -24,7 +24,7 @@ struct NapletWindow<Body: View, Accessory: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: NapletCard.icon(naplet.content)).foregroundStyle(Amb.primary)
+                Image(systemName: NapletCard.icon(naplet.content)).foregroundStyle(Amb.primaryText)
                 Text(naplet.title).font(.amb(.subheadline).weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 accessory()

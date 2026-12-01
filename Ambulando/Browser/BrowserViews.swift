@@ -320,7 +320,7 @@ struct NostrApprovalSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(host, systemImage: "lock.fill").font(.amb(.title3).weight(.semibold)).foregroundStyle(Amb.foreground)
                             .accessibilityIdentifier("nostr.origin")
-                        Text(prompt.context.origin).font(.amb(.caption).monospaced()).foregroundStyle(Amb.mutedForeground)
+                        Text(prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
                         Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.foreground)
                     }
                     .padding(.vertical, 4)
@@ -333,7 +333,7 @@ struct NostrApprovalSheet: View {
                             Text("No content").foregroundStyle(Amb.mutedForeground)
                         } else {
                             ScrollView { Text(String(event.content.prefix(4000)) + (event.content.count > 4000 ? "…" : ""))
-                                    .font(.amb(.footnote).monospaced()).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                                 .frame(maxHeight: 180)
                                 .accessibilityIdentifier("nostr.content")
                         }
@@ -341,7 +341,7 @@ struct NostrApprovalSheet: View {
                     if !event.tags.isEmpty {
                         Section("Tags (\(event.tags.count))") {
                             ForEach(Array(event.tags.prefix(20).enumerated()), id: \.offset) { _, tag in
-                                Text(tag.map { String($0.prefix(120)) }.joined(separator: " · ")).font(.amb(.caption).monospaced()).lineLimit(3)
+                                Text(tag.map { String($0.prefix(120)) }.joined(separator: " · ")).font(.amb(.caption, design: .monospaced)).lineLimit(3)
                             }
                             if event.tags.count > 20 { Text("and \(event.tags.count - 20) more").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground) }
                         }
@@ -354,7 +354,7 @@ struct NostrApprovalSheet: View {
                     }
                 }
                 if let npub = prompt.npub {
-                    Section("Your key") { Text(shortNpub(npub)).font(.amb(.footnote).monospaced()) }
+                    Section("Your key") { Text(shortNpub(npub)).font(.amb(.footnote, design: .monospaced)) }
                 }
                 Section {
                     Button("Allow once") { decide(.allow(remember: false)) }

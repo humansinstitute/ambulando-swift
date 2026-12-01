@@ -37,7 +37,7 @@ struct RichMessageLayoutFixture: View {
     @State private var frames: [String: CGRect] = [:]
     var body: some View {
         VStack(spacing: 0) {
-            Text("Synthetic rich-message layout. No live account.").font(.caption)
+            Text("Synthetic rich-message layout. No live account.").font(.amb(.caption))
             Button(large ? "Use normal text" : "Use larger text") { large.toggle() }
                 .buttonStyle(.bordered).accessibilityIdentifier("rich.fixture.large")
             Text(geometryReport).font(.system(size: 8)).frame(height: 12)

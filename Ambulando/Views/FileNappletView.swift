@@ -189,7 +189,7 @@ struct TrackerHTMLFileView: View {
                         Button("Close") { confirm("close") }.disabled(host.writing).accessibilityIdentifier("napplet.close")
                     }
                 }.padding(8).disabled(updating)
-                if let rememberNotice { Text(rememberNotice).font(.caption).padding(8).accessibilityIdentifier("napplet.remember-notice") }
+                if let rememberNotice { Text(rememberNotice).font(.amb(.caption)).padding(8).accessibilityIdentifier("napplet.remember-notice") }
                 FileNappletWebView(page: page).id(page.session)
                     .opacity(!host.pending && scenePhase == .active ? 1 : 0)
                     .allowsHitTesting(!host.pending && scenePhase == .active)
@@ -200,10 +200,10 @@ struct TrackerHTMLFileView: View {
             } else if let code {
                 if code.binding != nil {
                     VStack(spacing: 16) {
-                        Label("Allow this napplet to use your tracker data?", systemImage: "lock.shield").font(.headline)
+                        Label("Allow this napplet to use your tracker data?", systemImage: "lock.shield").font(.amb(.headline))
                         Text("This code can read and save its bound JSON File in your personal channel. Authorized NStack administrators and storage operators may still access it. Only enable code you trust.")
-                        if receipt?.canWrite == false { Text("Your current data access is read-only.").font(.caption) }
-                        Text("Approval is remembered on this device for this code and data access. You can forget it in the app controls.").font(.caption)
+                        if receipt?.canWrite == false { Text("Your current data access is read-only.").font(.amb(.caption)) }
+                        Text("Approval is remembered on this device for this code and data access. You can forget it in the app controls.").font(.amb(.caption))
                         Button("Trust and open") { Task { await approve(code) } }.disabled(approving).accessibilityIdentifier("napplet.approve")
                     }.padding().frame(maxWidth: 480)
                 } else {
@@ -497,13 +497,13 @@ struct DailyMetricsAppView: View {
                 VStack(spacing: 16) { EmptyNote(title: "Daily Metrics unavailable", systemImage: "lock", detail: failure); Button("Check again") { refresh += 1 } }
             } else if loaded && instances.isEmpty {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("Set up Daily Metrics").font(.headline)
+                    Text("Set up Daily Metrics").font(.amb(.headline))
                     Text("Choose your own yes/no and number metrics. Setup saves empty private tracker Files in your personal channel. Authorized administrators and storage operators may access them.")
                     Button("Set up Daily Metrics") { setupTask = Task { await setup() } }.disabled(!model.isUnlocked || uncertain)
                 }.padding().frame(maxWidth: 480).accessibilityIdentifier("daily-metrics.setup")
             } else if loaded {
                 List(instances) { file in
-                    Button { selected = file } label: { VStack(alignment: .leading) { Text(file.displayName); Text(file.id).font(.caption) } }
+                    Button { selected = file } label: { VStack(alignment: .leading) { Text(file.displayName); Text(file.id).font(.amb(.caption)) } }
                 }.accessibilityIdentifier("daily-metrics.choose")
             } else if !model.canRead { EmptyNote(title: "Daily Metrics locked", systemImage: "lock", detail: "Unlock to open your private tracker.") }
             else { ProgressView("Opening Daily Metrics…") }

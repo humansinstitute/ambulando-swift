@@ -181,7 +181,7 @@ private struct StepTitle: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text("\(number)").font(.amb(.headline)).foregroundStyle(Amb.primaryForeground)
-                .frame(width: 34, height: 34).background(Amb.primary, in: Circle()).accessibilityHidden(true)
+                .frame(width: 34, height: 34).background(Amb.primaryButton, in: Circle()).accessibilityHidden(true)
             Text(text).font(.amb(.title2).weight(.bold)).foregroundStyle(Amb.foreground).fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)

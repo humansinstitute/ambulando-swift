@@ -37,7 +37,7 @@ struct ContextTreeView: View {
                 ForEach(nav.groups) { group in
                     Button { model.selectContext(WorkContext(scopeId: group.id)) } label: {
                         HStack {
-                            Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(Amb.primary)
+                            Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(Amb.primaryText)
                             Text(group.scope.name).foregroundStyle(Amb.foreground).appRowTextSize()
                             Spacer()
                             Image(systemName: "chevron.right").font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.border)

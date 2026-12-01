@@ -308,7 +308,7 @@ struct SectionBar: View {
                 Image(systemName: image).font(.system(size: 20, weight: active ? .semibold : .regular))
                 Text(title).font(.system(size: 11, weight: active ? .semibold : .medium)).lineLimit(1)
             }
-            .foregroundStyle(active ? Amb.primary : Amb.mutedForeground)
+            .foregroundStyle(active ? Amb.primaryText : Amb.mutedForeground)
             .frame(width: width, height: 54)
             .contentShape(Rectangle())
         }
@@ -429,7 +429,7 @@ struct BrowserButton: View {
                     if count > 0 {
                         Text("\(count)").font(.system(size: 9, weight: .bold)).foregroundStyle(Amb.primaryForeground)
                             .padding(.horizontal, 3).frame(minWidth: 14, minHeight: 14)
-                            .background(Amb.primary, in: Capsule()).offset(x: 7, y: -6)
+                            .background(Amb.primaryButton, in: Capsule()).offset(x: 7, y: -6)
                     }
                 }
         }
@@ -455,9 +455,9 @@ struct FixtureBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Sample data on this \(Device.name). Not connected to a Tower.").font(.amb(.caption).weight(.semibold))
                     .accessibilityIdentifier("fixture.banner")
-                if let storm = fixture.stormStatus { Text(storm).font(.amb(.caption2).monospaced()).accessibilityIdentifier("fixture.storm") }
-                if let launch = model.launchToCachedListMs { Text(String(format: "launch: firstFrameToCachedList=%.0fms", launch)).font(.amb(.caption2).monospaced()).accessibilityIdentifier("fixture.launch") }
-                if let simulated = fixture.backgroundSimulation { Text(simulated).font(.amb(.caption2).monospaced()).accessibilityIdentifier("fixture.background") }
+                if let storm = fixture.stormStatus { Text(storm).font(.amb(.caption2, design: .monospaced)).accessibilityIdentifier("fixture.storm") }
+                if let launch = model.launchToCachedListMs { Text(String(format: "launch: firstFrameToCachedList=%.0fms", launch)).font(.amb(.caption2, design: .monospaced)).accessibilityIdentifier("fixture.launch") }
+                if let simulated = fixture.backgroundSimulation { Text(simulated).font(.amb(.caption2, design: .monospaced)).accessibilityIdentifier("fixture.background") }
             }
             .foregroundStyle(Amb.warning)
             .padding(.horizontal, 16).padding(.vertical, 6)

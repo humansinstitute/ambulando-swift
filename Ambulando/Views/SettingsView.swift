@@ -30,7 +30,7 @@ struct SettingsView: View {
                 if let workspace = model.selectedWorkspace, model.connection != nil {
                     Section("Workspace") {
                         Button("Manage Workspace") { showWorkspaceManagement = true }.accessibilityIdentifier("settings.manageWorkspace")
-                        Text(workspace.label).font(.caption).foregroundStyle(.secondary)
+                        Text(workspace.label).font(.amb(.caption)).foregroundStyle(.secondary)
                     }
                 }
                 Section("Identity") {
@@ -221,7 +221,7 @@ private struct ProfileHeader: View {
                     Text("Public profile: \(publicName)").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                         .accessibilityIdentifier("profile.publicName")
                 }
-                Text(shortNpub(npub)).font(.amb(.caption).monospaced()).foregroundStyle(Amb.mutedForeground)
+                Text(shortNpub(npub)).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
             }
         }
         .padding(.vertical, 4)

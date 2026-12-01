@@ -39,7 +39,7 @@ struct ChiefOfStaffManagementView: View {
                 } else {
                     Section {
                         Text("Read only. Workspace managers can change the Chief of Staff assignment. Ordinary members can see who is assigned and open their own direct message.")
-                            .font(.caption)
+                            .font(.amb(.caption))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -91,7 +91,7 @@ struct ChiefOfStaffManagementView: View {
             case .error(let message):
                 Label(message, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Amb.destructive)
-                    .font(.footnote)
+                    .font(.amb(.footnote))
             case .ready(let assignment, _, _, _):
                 if assignment.isAssigned, let npub = assignment.assignedNpub {
                     let displayName = assignment.assignedDisplayName
@@ -100,18 +100,18 @@ struct ChiefOfStaffManagementView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Label(displayName, systemImage: "person.badge.shield.checkmark")
-                                .font(.headline)
+                                .font(.amb(.headline))
                             Spacer()
                             Text("Rev \(assignment.assignmentRevision)")
-                                .font(.caption.monospaced())
+                                .font(.amb(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                         Text(npub)
-                            .font(.caption.monospaced())
+                            .font(.amb(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                         Text("Updated \(assignment.updatedAt)")
-                            .font(.caption2)
+                            .font(.amb(.caption2))
                             .foregroundStyle(.secondary)
                     }
                     Button {
@@ -127,10 +127,10 @@ struct ChiefOfStaffManagementView: View {
             }
 
             if let notice = cos.actionNotice {
-                Text(notice).font(.caption).foregroundStyle(Amb.primary)
+                Text(notice).font(.amb(.caption)).foregroundStyle(Amb.primaryText)
             }
             if let err = cos.actionError {
-                Text(err).font(.caption).foregroundStyle(Amb.destructive)
+                Text(err).font(.amb(.caption)).foregroundStyle(Amb.destructive)
             }
 
             Button("Refresh assignment and index status") {
@@ -145,7 +145,7 @@ struct ChiefOfStaffManagementView: View {
         Section("Change Assignment") {
             if workspaceAgents.isEmpty {
                 Text("No agents are members of this workspace yet. Add an agent in Members first.")
-                    .font(.caption)
+                    .font(.amb(.caption))
                     .foregroundStyle(.secondary)
             } else {
                 Picker("Workspace agent", selection: $selectedAgentNpub) {
@@ -190,7 +190,7 @@ struct ChiefOfStaffManagementView: View {
                     LabeledContent("Last indexed", value: lastSuccess)
                 }
                 if let err = status.lastError, !err.isEmpty {
-                    Text(err).font(.caption).foregroundStyle(Amb.destructive)
+                    Text(err).font(.amb(.caption)).foregroundStyle(Amb.destructive)
                 }
                 Button {
                     model.openChiefOfStaffTopics()
@@ -200,14 +200,14 @@ struct ChiefOfStaffManagementView: View {
                 .accessibilityIdentifier("cos.admin.openTopics")
             case .pendingSetup:
                 Text("The assignment is saved, and background topic indexing has not published a snapshot for this assignment epoch yet.")
-                    .font(.caption)
+                    .font(.amb(.caption))
                     .foregroundStyle(.secondary)
             case .restricted:
                 Text("The living topic ontology is private to the workspace owner and the assigned Chief of Staff agent.")
-                    .font(.caption)
+                    .font(.amb(.caption))
                     .foregroundStyle(.secondary)
             case .error(let message):
-                Text(message).font(.caption).foregroundStyle(Amb.destructive)
+                Text(message).font(.amb(.caption)).foregroundStyle(Amb.destructive)
             case .idle, .loading:
                 EmptyView()
             }
@@ -217,10 +217,10 @@ struct ChiefOfStaffManagementView: View {
     private var transparencySection: some View {
         Section("Authority & Privacy") {
             Text("Assigning a Chief of Staff grants no new channel, task, document, or file access. Normal @ mentions continue to work as usual.")
-                .font(.caption)
+                .font(.amb(.caption))
                 .foregroundStyle(.secondary)
             Text("Encryption is deferred in v1 (versioned plaintext envelope). Private topic ontology data is isolated to an owner + assigned agent channel and is never surfaced to ordinary workspace members.")
-                .font(.caption)
+                .font(.amb(.caption))
                 .foregroundStyle(.secondary)
         }
     }
@@ -380,10 +380,10 @@ struct ChiefOfStaffTopicsView: View {
                         #if os(macOS)
                         Toggle("Archived", isOn: $includeArchived)
                             .toggleStyle(.checkbox)
-                            .font(.caption)
+                            .font(.amb(.caption))
                         #else
                         Toggle("Archived", isOn: $includeArchived)
-                            .font(.caption)
+                            .font(.amb(.caption))
                         #endif
                     }
                     .padding(10)
@@ -404,9 +404,9 @@ struct ChiefOfStaffTopicsView: View {
                                 ForEach(Array(Set(cohort.applied.topics.flatMap(\.platforms))).sorted(), id: \.self) { Text($0).tag($0) }
                             }
                         }
-                        Toggle("Recent meaningful activity first", isOn: $recentFirst).font(.caption)
+                        Toggle("Recent meaningful activity first", isOn: $recentFirst).font(.amb(.caption))
                         if cohort.applied.topics.allSatisfy({ $0.role == "review" }) {
-                            Text("Organisation is awaiting review or a rebuilt index. Existing topics and evidence remain searchable in Unplaced / review.").font(.caption).foregroundStyle(.secondary)
+                            Text("Organisation is awaiting review or a rebuilt index. Existing topics and evidence remain searchable in Unplaced / review.").font(.amb(.caption)).foregroundStyle(.secondary)
                         }
                     }.padding(10)
                     ChiefOfStaffTopicTreeList(hierarchy: hierarchy, filtered: filtered, searching: searching,
@@ -460,13 +460,13 @@ struct ChiefOfStaffTopicTreeList: View {
     private func topicRow(_ topic: ChiefOfStaffTopic, hierarchy: ChiefOfStaffHierarchy, showPath: Bool) -> some View {
         Button { selectedTopicId = topic.id } label: {
             VStack(alignment: .leading, spacing: 3) {
-                Text(topic.name).font(.subheadline.weight(.semibold))
-                Text(topic.roleLabel + " · " + topic.classificationLabel).font(.caption).foregroundStyle(.secondary)
+                Text(topic.name).font(.amb(.subheadline).weight(.semibold))
+                Text(topic.roleLabel + " · " + topic.classificationLabel).font(.amb(.caption)).foregroundStyle(.secondary)
                 if let value = topic.meaningfulActivityAt, let date = ChiefOfStaffContract.parseTimestamp(value) {
-                    Text("Activity " + date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary)
+                    Text("Activity " + date.formatted(date: .abbreviated, time: .omitted)).font(.amb(.caption2)).foregroundStyle(.secondary)
                 }
-                if showPath { Text((contextHierarchy ?? hierarchy).path(topic)).font(.caption2).foregroundStyle(.secondary) }
-                if let reason = hierarchy.reviewReason(topic) { Text(reason).font(.caption2).foregroundStyle(.secondary) }
+                if showPath { Text((contextHierarchy ?? hierarchy).path(topic)).font(.amb(.caption2)).foregroundStyle(.secondary) }
+                if let reason = hierarchy.reviewReason(topic) { Text(reason).font(.amb(.caption2)).foregroundStyle(.secondary) }
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityIdentifier("cos.topic.\(topic.id)")
     }
@@ -493,7 +493,7 @@ struct ChiefOfStaffTopicTreeList: View {
                 if !activities.isEmpty {
                     DisclosureGroup("Changes & incidents (\(activities.count))") {
                         ForEach(activities) { child in topicBranch(child, hierarchy: hierarchy, depth: depth + 1) }
-                    }.font(.caption).padding(.leading, 12).accessibilityIdentifier("cos.topic.activities.\(topic.id)")
+                    }.font(.amb(.caption)).padding(.leading, 12).accessibilityIdentifier("cos.topic.activities.\(topic.id)")
                 }
             }
         })
@@ -526,33 +526,33 @@ private struct ChiefOfStaffTopicDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(topic.name).font(.title2.weight(.bold))
+                        Text(topic.name).font(.amb(.title2).weight(.bold))
                         Spacer()
                         Text(topic.roleLabel)
-                            .font(.caption.weight(.semibold))
+                            .font(.amb(.caption).weight(.semibold))
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(Amb.muted, in: Capsule())
                         if topic.archived {
                             Text("Archived")
-                                .font(.caption.weight(.semibold))
+                                .font(.amb(.caption).weight(.semibold))
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(Amb.warningBackground, in: Capsule())
                         }
                     }
                     if !topic.aliases.isEmpty {
                         Text("Aliases: " + topic.aliases.joined(separator: ", "))
-                            .font(.caption)
+                            .font(.amb(.caption))
                             .foregroundStyle(.secondary)
                     }
                     if !topic.description.isEmpty {
-                        Text(topic.description).font(.body)
+                        Text(topic.description).font(.amb(.body))
                     }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(ChiefOfStaffHierarchy(topics: allTopics).path(topic)).font(.caption).foregroundStyle(.secondary)
-                    Text(topic.roleLabel + " · " + topic.classificationLabel).font(.subheadline)
-                    if let rationale = topic.classification["rationale"] as? String, !rationale.isEmpty { Text(rationale).font(.caption) }
+                    Text(ChiefOfStaffHierarchy(topics: allTopics).path(topic)).font(.amb(.caption)).foregroundStyle(.secondary)
+                    Text(topic.roleLabel + " · " + topic.classificationLabel).font(.amb(.subheadline))
+                    if let rationale = topic.classification["rationale"] as? String, !rationale.isEmpty { Text(rationale).font(.amb(.caption)) }
                     provenanceView(topic.classification, title: "Classification evidence")
                     if let parent = topic.organisation.object["broader_provenance"] as? [String: Any] {
                         provenanceView(parent, title: "Home evidence")
@@ -564,28 +564,28 @@ private struct ChiefOfStaffTopicDetailView: View {
                     }
                     ForEach(["purpose", "outcome", "boundaries"], id: \.self) { key in
                         if let value = topic.organisation.object[key] as? String, !value.isEmpty {
-                            Text(key.capitalized + ": " + value).font(.caption)
+                            Text(key.capitalized + ": " + value).font(.amb(.caption))
                         }
                     }
-                    Text(topic.meaningfulActivityAt.map { "Meaningful activity: " + $0 } ?? "Meaningful activity unknown").font(.caption).foregroundStyle(.secondary)
-                    if !topic.platforms.isEmpty { Text("Platforms: " + topic.platforms.joined(separator: ", ")).font(.caption) }
-                    if topic.lifecycle != "unknown" { Text("Lifecycle: " + topic.lifecycle).font(.caption) }
-                    if topic.priority != "unknown" { Text("Priority: " + topic.priority).font(.caption) }
+                    Text(topic.meaningfulActivityAt.map { "Meaningful activity: " + $0 } ?? "Meaningful activity unknown").font(.amb(.caption)).foregroundStyle(.secondary)
+                    if !topic.platforms.isEmpty { Text("Platforms: " + topic.platforms.joined(separator: ", ")).font(.amb(.caption)) }
+                    if topic.lifecycle != "unknown" { Text("Lifecycle: " + topic.lifecycle).font(.amb(.caption)) }
+                    if topic.priority != "unknown" { Text("Priority: " + topic.priority).font(.amb(.caption)) }
                     ForEach(Array(topic.relationships.enumerated()), id: \.offset) { _, link in
                         if let targetId = link["target_topic_id"] as? String {
                             let target = allTopics.first { $0.id == targetId }
                             let label = link["type"] as? String == "contributes_to" ? "Contributes to" : (link["type"] as? String == "related" ? "Related" : "Relationship needs review")
                             Button(label + ": " + (target?.name ?? "Unavailable topic")) { onSelectTopic(targetId) }
-                                .buttonStyle(.borderless).font(.caption).disabled(target == nil)
-                            Text(ChiefOfStaffTopic.authorityLabel(link["authority"] as? String ?? "unknown")).font(.caption).foregroundStyle(.secondary)
+                                .buttonStyle(.borderless).font(.amb(.caption)).disabled(target == nil)
+                            Text(ChiefOfStaffTopic.authorityLabel(link["authority"] as? String ?? "unknown")).font(.amb(.caption)).foregroundStyle(.secondary)
                             provenanceView(link, title: "Relationship evidence")
                         }
                     }
                     if topic.role == "lasting_aim" {
-                        Text("A continuing aim. Contribution links describe purpose; they do not establish success.").font(.caption).foregroundStyle(.secondary)
+                        Text("A continuing aim. Contribution links describe purpose; they do not establish success.").font(.amb(.caption)).foregroundStyle(.secondary)
                         ForEach(allTopics.filter { candidate in candidate.relationships.contains { ($0["type"] as? String) == "contributes_to" && ($0["target_topic_id"] as? String) == topic.id } }) { contributor in
-                            Button(contributor.name) { onSelectTopic(contributor.id) }.buttonStyle(.borderless).font(.caption)
-                            Text(ChiefOfStaffHierarchy(topics: allTopics).path(contributor)).font(.caption).foregroundStyle(.secondary)
+                            Button(contributor.name) { onSelectTopic(contributor.id) }.buttonStyle(.borderless).font(.amb(.caption))
+                            Text(ChiefOfStaffHierarchy(topics: allTopics).path(contributor)).font(.amb(.caption)).foregroundStyle(.secondary)
                             if let link = contributor.relationships.first(where: { ($0["type"] as? String) == "contributes_to" && ($0["target_topic_id"] as? String) == topic.id }) {
                                 provenanceView(link, title: "Contribution evidence")
                             }
@@ -625,19 +625,19 @@ private struct ChiefOfStaffTopicDetailView: View {
                 }
 
                 if let err = cos.actionError {
-                    Text(err).font(.caption).foregroundStyle(Amb.destructive)
+                    Text(err).font(.amb(.caption)).foregroundStyle(Amb.destructive)
                 } else if let notice = cos.actionNotice {
-                    Text(notice).font(.caption).foregroundStyle(Amb.primary)
+                    Text(notice).font(.amb(.caption)).foregroundStyle(Amb.primaryText)
                 }
 
                 Divider()
 
                 Text("Supporting Evidence (\(evidence.count))")
-                    .font(.headline)
+                    .font(.amb(.headline))
 
                 if evidence.isEmpty {
                     Text("No active supporting evidence for this topic.")
-                        .font(.subheadline)
+                        .font(.amb(.subheadline))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(evidence) { item in
@@ -650,10 +650,10 @@ private struct ChiefOfStaffTopicDetailView: View {
         }
         .sheet(isPresented: $showRename) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Rename Topic").font(.headline)
+                Text("Rename Topic").font(.amb(.headline))
                 TextField("Topic name", text: $renameText).textFieldStyle(.roundedBorder)
                 Text("Previous name is retained as an alias and survives future re-indexing.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
                     Button("Cancel") { showRename = false }
@@ -678,14 +678,14 @@ private struct ChiefOfStaffTopicDetailView: View {
         }
         .sheet(isPresented: $showMerge) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Merge “\(topic.name)” into…").font(.headline)
+                Text("Merge “\(topic.name)” into…").font(.amb(.headline))
                 Picker("Target topic", selection: $mergeTargetId) {
                     ForEach(mergeCandidates) { candidate in
                         Text(candidate.name).tag(candidate.id)
                     }
                 }
                 Text("Evidence and aliases move to the target topic and persist across rebuilds.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
                 HStack {
                     Spacer()
                     Button("Cancel") { showMerge = false }
@@ -712,10 +712,10 @@ private struct ChiefOfStaffTopicDetailView: View {
     @ViewBuilder private func provenanceView(_ provenance: [String: Any], title: String) -> some View {
         DisclosureGroup(title) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(ChiefOfStaffTopic.authorityLabel(provenance["authority"] as? String ?? "unknown")).font(.caption)
-                if let rationale = provenance["rationale"] as? String { Text(rationale).font(.caption) }
+                Text(ChiefOfStaffTopic.authorityLabel(provenance["authority"] as? String ?? "unknown")).font(.amb(.caption))
+                if let rationale = provenance["rationale"] as? String { Text(rationale).font(.amb(.caption)) }
                 let refs = provenance["source_refs"] as? [[String: Any]] ?? []
-                if refs.isEmpty { Text("No supporting source supplied").font(.caption).foregroundStyle(.secondary) }
+                if refs.isEmpty { Text("No supporting source supplied").font(.amb(.caption)).foregroundStyle(.secondary) }
                 ForEach(Array(refs.enumerated()), id: \.offset) { _, ref in
                     if let id = ref["record_id"] as? String, let type = ref["source_type"] as? String {
                         let existing = evidence.first { $0.recordId == id && $0.sourceType == type }
@@ -725,32 +725,32 @@ private struct ChiefOfStaffTopicDetailView: View {
                                 sourceRevision: ref["source_revision"] as? String))
                         }.buttonStyle(.borderless)
                         .disabled(UUID(uuidString: id) == nil || !ChiefOfStaffContract.sourceTypes.contains(type))
-                    } else { Text("Source details unavailable").font(.caption).foregroundStyle(.secondary) }
+                    } else { Text("Source details unavailable").font(.amb(.caption)).foregroundStyle(.secondary) }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.font(.caption)
+        }.font(.amb(.caption))
     }
 
     private func evidenceCard(_ item: ChiefOfStaffEvidence) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(item.sourceType.replacingOccurrences(of: "_", with: " ").capitalized)
-                    .font(.caption2.weight(.semibold))
+                    .font(.amb(.caption2).weight(.semibold))
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Amb.muted, in: Capsule())
                 if item.pinned {
                     Label("Pinned", systemImage: "pin.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Amb.primary)
+                        .font(.amb(.caption2).weight(.semibold))
+                        .foregroundStyle(Amb.primaryText)
                 }
                 if item.status != "active" {
                     Text(item.status.capitalized)
-                        .font(.caption2.weight(.semibold))
+                        .font(.amb(.caption2).weight(.semibold))
                         .foregroundStyle(Amb.warning)
                 }
                 Spacer()
                 Text(String(format: "%.2f", item.score))
-                    .font(.caption2.monospacedDigit())
+                    .font(.amb(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Text(item.sourceTitle.isEmpty ? item.recordId : item.sourceTitle)
@@ -765,7 +765,7 @@ private struct ChiefOfStaffTopicDetailView: View {
                     openEvidence(item)
                 } label: {
                     Label("Open source", systemImage: "arrow.up.right.square")
-                        .font(.caption.weight(.semibold))
+                        .font(.amb(.caption).weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -783,7 +783,7 @@ private struct ChiefOfStaffTopicDetailView: View {
                         Task { _ = await cos.appendCorrection(c) }
                     } label: {
                         Label("Pin", systemImage: "pin")
-                            .font(.caption)
+                            .font(.amb(.caption))
                     }
                     .buttonStyle(.borderless)
                     .disabled(cos.saving)
@@ -801,7 +801,7 @@ private struct ChiefOfStaffTopicDetailView: View {
                     Task { _ = await cos.appendCorrection(c) }
                 } label: {
                     Label("Wrong connection", systemImage: "xmark.circle")
-                        .font(.caption)
+                        .font(.amb(.caption))
                 }
                 .buttonStyle(.borderless)
                 .disabled(cos.saving)

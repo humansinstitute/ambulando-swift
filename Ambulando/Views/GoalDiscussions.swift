@@ -164,7 +164,7 @@ private struct GoalDiscussionChannelPicker: View {
     @State private var error: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(allowsUnset ? "Default discussion channel" : "Choose a discussion channel").font(.title2)
+            Text(allowsUnset ? "Default discussion channel" : "Choose a discussion channel").font(.amb(.title2))
             Text("Only channels available to this account are shown. Starting a discussion checks current access.").foregroundStyle(.secondary)
             List {
                 if allowsUnset { Button("Ask each time") { select(nil) }.accessibilityIdentifier("goal.channel.unset") }

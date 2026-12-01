@@ -550,7 +550,7 @@ struct CanvasBoardView: View {
             elementBar(element, value)
         } else if let id = selected, let naplet = value.scene.naplets.first(where: { $0.id == id }) {
             HStack(spacing: 10) {
-                Image(systemName: NapletCard.icon(naplet.content)).foregroundStyle(Amb.primary)
+                Image(systemName: NapletCard.icon(naplet.content)).foregroundStyle(Amb.primaryText)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(naplet.title).font(.amb(.subheadline).weight(.semibold)).lineLimit(1)
                     Text(NapletCard.kindLabel(naplet.content)).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
@@ -772,7 +772,7 @@ struct CanvasBoardView: View {
     private func elementBar(_ element: CanvasElement, _ value: CanvasBoardSnapshot) -> some View {
         HStack(spacing: 10) {
             Image(systemName: element.kind == .text ? "textformat" : element.kind == .arrow || element.kind == .line ? "arrow.right" : "square.on.circle")
-                .foregroundStyle(Amb.primary)
+                .foregroundStyle(Amb.primaryText)
             Text(element.kind == .text ? (element.text ?? "Text") : element.isGroup ? "Group" : element.kindName.capitalized)
                 .font(.amb(.subheadline).weight(.semibold)).lineLimit(1)
             Spacer()
@@ -877,7 +877,7 @@ struct CanvasBoardView: View {
                 .fill(Amb.primary.opacity(chosen ? 0.18 : 0.04))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Amb.primary, style: StrokeStyle(lineWidth: chosen ? 2.5 : 1, dash: chosen ? [] : [4, 3])))
                 .overlay(alignment: .topTrailing) {
-                    if chosen { Image(systemName: "checkmark.circle.fill").foregroundStyle(Amb.primary).padding(4) }
+                    if chosen { Image(systemName: "checkmark.circle.fill").foregroundStyle(Amb.primaryText).padding(4) }
                 }
                 .frame(width: max(rect.width, 24), height: max(rect.height, 24))
                 .position(x: rect.midX, y: rect.midY)
@@ -891,7 +891,7 @@ struct CanvasBoardView: View {
 
     private func groupBar(_ value: CanvasBoardSnapshot) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "square.on.square.dashed").foregroundStyle(Amb.primary)
+            Image(systemName: "square.on.square.dashed").foregroundStyle(Amb.primaryText)
             Text(groupKeys.count < 2 ? "Tap two or more items to group them." : "\(groupKeys.count) items")
                 .font(.amb(.subheadline)).lineLimit(2)
             Spacer()
@@ -1117,7 +1117,7 @@ struct NapletCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: Self.icon(naplet.content)).foregroundStyle(naplet.isReady ? Amb.primary : Amb.mutedForeground)
+                Image(systemName: Self.icon(naplet.content)).foregroundStyle(naplet.isReady ? Amb.primaryText : Amb.mutedForeground)
                 Text(naplet.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 0)
                 Text(Self.kindLabel(naplet.content)).font(.system(size: 11)).foregroundStyle(Amb.mutedForeground)

@@ -35,10 +35,10 @@ struct WorkspaceSelectionView: View {
         NavigationStack {
             List {
                 Section {
-                    if let status = model.workspaceIndexMessage { Text(status).font(.footnote) }
+                    if let status = model.workspaceIndexMessage { Text(status).font(.amb(.footnote)) }
                     if model.workspaceIndexPending { Button("Retry discovery announcement") { model.retryWorkspaceIndex() } }
                     Text("Checked workspaces appear together and keep syncing. Uncheck a workspace to pause its network activity; its saved content and drafts stay on this device.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.amb(.callout)).foregroundStyle(.secondary)
                 }
                 ForEach(towers, id: \.self) { tower in
                     Section(tower) {
@@ -90,8 +90,8 @@ private struct WorkspaceCheckboxStyle: ToggleStyle {
         Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 10) {
                 Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(configuration.isOn ? Amb.primary : Amb.mutedForeground)
-                    .font(.title3)
+                    .foregroundStyle(configuration.isOn ? Amb.primaryText : Amb.mutedForeground)
+                    .font(.amb(.title3))
                 configuration.label.foregroundStyle(Amb.foreground)
                 Spacer(minLength: 0)
             }
@@ -239,9 +239,9 @@ private struct WorkspaceNavigationGroup: View {
                     .accessibilityIdentifier("workspace.\(destination.lowercased()).\(entry.workspace.label)")
                 }
                 if !entry.navigation.loaded {
-                    HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Loading saved navigation…").font(.caption) }.padding(8)
+                    HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Loading saved navigation…").font(.amb(.caption)) }.padding(8)
                 } else if entry.navigation.groups.isEmpty {
-                    Text("No scopes visible").font(.caption).foregroundStyle(.secondary).padding(8)
+                    Text("No scopes visible").font(.amb(.caption)).foregroundStyle(.secondary).padding(8)
                 }
                 ForEach(entry.navigation.groups) { group in
                     let collapsed = entry.navigation.collapsed.contains(group.id)

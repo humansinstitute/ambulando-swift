@@ -27,16 +27,16 @@ struct DocumentHistorySheet: View {
                             Text("v\(row.rowVersion) · \(row.operation) · \(row.updatedAt)").tag(Optional(row.id))
                         }
                     }
-                    if let actor = version.actorNpub { Text("By \(actor)").font(.caption).textSelection(.enabled) }
+                    if let actor = version.actorNpub { Text("By \(actor)").font(.amb(.caption)).textSelection(.enabled) }
                     Toggle("Compare with previous version", isOn: $comparing)
                     Toggle("Show Markdown source", isOn: $showSource)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if comparing, let index = versions.firstIndex(where: { $0.id == version.id }), versions.indices.contains(index + 1) {
-                                Text("Previous · v\(versions[index + 1].rowVersion)").font(.headline)
+                                Text("Previous · v\(versions[index + 1].rowVersion)").font(.amb(.headline))
                                 preview(versions[index + 1])
                                 Divider()
-                                Text("Selected · v\(version.rowVersion)").font(.headline)
+                                Text("Selected · v\(version.rowVersion)").font(.amb(.headline))
                             }
                             preview(version)
                         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -48,7 +48,7 @@ struct DocumentHistorySheet: View {
                             .disabled(!canRestore || version.bytes == nil || restoring)
                             .accessibilityIdentifier("doc.history.restore")
                     }
-                    Text("Restoring preserves current work and opens a draft. Save in the editor to publish a new shared version.").font(.caption)
+                    Text("Restoring preserves current work and opens a draft. Save in the editor to publish a new shared version.").font(.amb(.caption))
                 }
             }.padding().frame(minWidth: 300, minHeight: 360)
             .onAppear { synchronizeSelection() }
@@ -71,7 +71,7 @@ struct DocumentHistorySheet: View {
         if showSource || version.bytes == nil { Text(source(version)).textSelection(.enabled) }
         else if let bytes = version.bytes {
             VStack(alignment: .leading, spacing: 12) {
-                Text(version.title).font(.title2)
+                Text(version.title).font(.amb(.title2))
                 RichBlocksView(blocks: DocumentRender.blocks(DocumentBody(bytes: bytes, contentType: version.contentType)), style: .document, workspace: workspace)
             }
         }

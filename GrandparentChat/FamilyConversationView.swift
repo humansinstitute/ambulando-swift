@@ -266,7 +266,7 @@ struct FamilyComposer: View {
                 .foregroundStyle(enabled ? Amb.primaryForeground : Amb.mutedForeground)
                 .frame(maxWidth: stacked ? .infinity : nil, minHeight: 60)
                 .frame(minWidth: 84)
-                .background(enabled ? Amb.primary : Amb.muted, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(enabled ? Amb.primaryButton : Amb.muted, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .disabled(!enabled)
         .accessibilityLabel("Send").accessibilityIdentifier("family.send")

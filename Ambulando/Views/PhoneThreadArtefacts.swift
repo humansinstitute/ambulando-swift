@@ -96,9 +96,9 @@ struct PhoneThreadArtefactLayout<Content: View>: View {
                 }.accessibilityIdentifier("thread.artefacts.switcher")
                 PhoneThreadArtefactsButton(state: state)
             }.padding(10).background(Amb.card)
-            if let failure = state.failure { Text(failure).font(.caption).foregroundStyle(Amb.warning).padding(8) }
+            if let failure = state.failure { Text(failure).font(.amb(.caption)).foregroundStyle(Amb.warning).padding(8) }
             if let tab = selected, !tab.attached {
-                Text("Removed from thread. Local recovery retained and excluded from Send.").font(.caption).foregroundStyle(Amb.warning)
+                Text("Removed from thread. Local recovery retained and excluded from Send.").font(.amb(.caption)).foregroundStyle(Amb.warning)
                 Button("Save to source and resume if attached") { Task { await state.saveRecovery(tab) } }
                     .accessibilityIdentifier("thread.artefacts.recovery.save")
             }
@@ -156,7 +156,7 @@ struct PhoneThreadArtefactTarget: View {
                 }
                 Button { state.discussionTarget = nil; state.discussionExcluded = true } label: { Image(systemName: "xmark.circle") }
                     .accessibilityLabel("Remove discussion target")
-            }.font(.caption).padding(8).accessibilityIdentifier("composer.artefact.target")
+            }.font(.amb(.caption)).padding(8).accessibilityIdentifier("composer.artefact.target")
         }
     }
 }

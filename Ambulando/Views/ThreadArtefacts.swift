@@ -58,12 +58,12 @@ struct MacThreadArtefactBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Open artefact").font(.title2.weight(.semibold))
+            Text("Open artefact").font(.amb(.title2).weight(.semibold))
             Text("Browse existing Docs, whiteboards and HTML in this workspace.").foregroundStyle(.secondary)
             if let error = state.membershipError { Text(error).foregroundStyle(Amb.warning) }
             if let error = state.failure { Text(error).foregroundStyle(Amb.warning) }
             if !state.members.isEmpty {
-                Text("Attached to this thread").font(.headline)
+                Text("Attached to this thread").font(.amb(.headline))
                 ScrollView {
                     VStack {
                         ForEach(state.members, id: \.identity) { member in
@@ -114,11 +114,11 @@ struct MacThreadArtefactBrowser: View {
                         dismiss()
                     } label: {
                         HStack(spacing: 10) {
-                            Image(systemName: row.type.icon).frame(width: 22).foregroundStyle(Amb.primary)
+                            Image(systemName: row.type.icon).frame(width: 22).foregroundStyle(Amb.primaryText)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(row.title).lineLimit(1)
                                 Text("\(row.type.label) · #\(query.value.choice.channelName(row.channel) ?? "Channel") · \(ChatTime.label(row.updated))")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.amb(.caption)).foregroundStyle(.secondary)
                             }
                             Spacer()
                         }.padding(.vertical, 4).contentShape(Rectangle())
@@ -132,12 +132,12 @@ struct MacThreadArtefactBrowser: View {
                     }
                 }
                 Text("Showing up to 500 saved Docs and 500 Files. Refresh loads authorised lists; content loads when opened.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
             }
             if refreshing { ProgressView("Refreshing authorised lists…").controlSize(.small) }
             if !model.syncStatus.connectionFailures.isDisjoint(with: listKeys) {
                 Text("Connection unavailable. Showing saved artefacts; Refresh retries the lists.")
-                    .font(.caption).foregroundStyle(Amb.warning)
+                    .font(.amb(.caption)).foregroundStyle(Amb.warning)
             }
             ForEach(query.value.choice.channels.filter { channel.isEmpty || $0.id == channel }) { c in
                 SyncErrorNote(key: WorkspaceSync.docsKey(workspace.id, c.id))

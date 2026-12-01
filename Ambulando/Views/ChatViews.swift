@@ -408,7 +408,7 @@ struct ThreadView: View {
         }
         if let failure = artefacts.failure, !artefacts.shown {
             HStack {
-                Text(failure).font(.caption).foregroundStyle(Amb.warning)
+                Text(failure).font(.amb(.caption)).foregroundStyle(Amb.warning)
                 Button("Dismiss") { artefacts.failure = nil }
             }.padding(8).accessibilityIdentifier("thread.artefacts.failure")
         }
@@ -1298,7 +1298,7 @@ struct Composer: View {
                     // list following its newest message (measured: the newest row left the screen on focus and after Send).
                     #if os(iOS)
                     Button { focused = false } label: {
-                        Image(systemName: "keyboard.chevron.compact.down").font(.body.weight(.semibold)).frame(width: 34, height: 32)
+                        Image(systemName: "keyboard.chevron.compact.down").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
                     }
                     .accessibilityLabel("Hide keyboard")
                     .accessibilityIdentifier("composer.hideKeyboard")
@@ -1308,7 +1308,7 @@ struct Composer: View {
                     .accessibilityHidden(!focused)
                     #endif
                     Button { send() } label: {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 30)).foregroundStyle(canSend ? Amb.primary : Amb.border)
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 30)).foregroundStyle(canSend ? Amb.primaryText : Amb.border)
                     }
                     .disabled(!canSend)
                     .accessibilityLabel(editing == nil ? "Send" : "Save edit")
@@ -1455,7 +1455,7 @@ struct Composer: View {
     @ViewBuilder private var composerTools: some View {
         if editing == nil {
         PhotosPicker(selection: $photos, maxSelectionCount: 4, matching: .images) {
-            Image(systemName: "photo").font(.body.weight(.semibold)).frame(width: 34, height: 32)
+            Image(systemName: "photo").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
         }
         .accessibilityLabel("Attach photos")
         .accessibilityIdentifier("composer.photo")
@@ -1466,7 +1466,7 @@ struct Composer: View {
             if showingVoice { voiceOrigin = voiceAuthority; voiceTarget = target }
             else { voice.suspend() }
         } label: {
-            Image(systemName: "mic").font(.body.weight(.semibold)).frame(width: 34, height: 32)
+            Image(systemName: "mic").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
         }
         .accessibilityLabel("Record voice")
         .accessibilityIdentifier("composer.voice")
@@ -1479,7 +1479,7 @@ struct Composer: View {
             if showingVoice { voiceOrigin = voiceAuthority; voiceTarget = target }
             else { voice.discard() }
         } label: {
-            Image(systemName: "mic").font(.body.weight(.semibold)).frame(width: 34, height: 32)
+            Image(systemName: "mic").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
         }
         .accessibilityLabel("Record voice")
         .accessibilityIdentifier("composer.voice")
@@ -1711,7 +1711,7 @@ struct MentionIcon: View {
         } else {
             Image(systemName: Self.symbol(mention.type))
                 .font(.system(size: size * 0.45, weight: .semibold))
-                .foregroundStyle(Amb.primary)
+                .foregroundStyle(Amb.primaryText)
                 .frame(width: size, height: size)
                 .background(Amb.muted, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
                 .accessibilityHidden(true)

@@ -18,7 +18,7 @@ struct ScopeSetupView: View {
         Form {
             Section {
                 WorkspaceIdentityHeader(workspace: workspace)
-                Text("Creates a top-level scope, then its starting channels. Each step is saved separately. Interrupted setup keeps its progress on this device.").font(.caption)
+                Text("Creates a top-level scope, then its starting channels. Each step is saved separately. Interrupted setup keeps its progress on this device.").font(.amb(.caption))
             }
             Section("Scope") {
                 TextField("Name", text: value("name"))
@@ -26,13 +26,13 @@ struct ScopeSetupView: View {
                 Picker("Template", selection: value("template", fallback: "blank")) { Text("Blank").tag("blank"); Text("Product").tag("product") }
                 if draft["template"] == "product" {
                     TextField("Working directory", text: value("directory"))
-                    Text("Creates Features, Implementation, Bugs and Refactoring using the current product template’s descriptions and context prompts.").font(.caption)
+                    Text("Creates Features, Implementation, Bugs and Refactoring using the current product template’s descriptions and context prompts.").font(.amb(.caption))
                 }
             }.disabled(capturedScope != nil || phase.isWorking)
             if let scope = capturedScope {
                 Section("Setup progress") {
-                    Text("Scope created: \(scope)").font(.caption).textSelection(.enabled)
-                    Text("Continue checks this scope’s current channels and creates only missing template channels. Existing channel settings are preserved.").font(.caption)
+                    Text("Scope created: \(scope)").font(.amb(.caption)).textSelection(.enabled)
+                    Text("Continue checks this scope’s current channels and creates only missing template channels. Existing channel settings are preserved.").font(.amb(.caption))
                 }
             }
             if capturedScope == nil && draft["attempted"] == "true" {
@@ -46,7 +46,7 @@ struct ScopeSetupView: View {
             Section {
                 Button(capturedScope == nil ? "Create scope…" : "Continue starting channels…") { confirm = true }
                     .disabled(!loaded || phase.isWorking || model.selectedWorkspace?.id != workspace.id || model.connection?.id != connection.id || !ManagementPermissions.canCreateScope(model.membership))
-                Text("You receive scope management. Use Permissions to grant scope roles and channel access. No setup is queued offline.").font(.caption)
+                Text("You receive scope management. Use Permissions to grant scope roles and channel access. No setup is queued offline.").font(.amb(.caption))
             }
         }.macGroupedForm().navigationTitle("New scope setup")
         .modifier(ManagementStatusInset(phase: phase))

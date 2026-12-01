@@ -153,7 +153,7 @@ struct ComposerTextView: UIViewRepresentable {
         // Long pasted text is left alone unless a name was styled before (nothing to add or take away).
         guard let view = textView as? PasteAwareTextView, view.textStorage.length > 0, !mentionTokens.isEmpty || view.mentionStyled else { return }
         view.mentionStyled = !mentionTokens.isEmpty
-        MentionStyling.apply(to: view.textStorage, tokens: mentionTokens, base: UIColor(Amb.foreground), highlight: UIColor(Amb.primary), fill: UIColor(Amb.accent))
+        MentionStyling.apply(to: view.textStorage, tokens: mentionTokens, base: UIColor(Amb.foreground), highlight: UIColor(Amb.primaryText), fill: UIColor(Amb.accent))
         view.typingAttributes = [.font: view.font ?? UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor(Amb.foreground)]
     }
 
@@ -450,7 +450,7 @@ struct ComposerTextView: NSViewRepresentable {
     fileprivate func styleMentions(_ textView: NSTextView) {
         guard let view = textView as? PasteAwareTextView, let storage = view.textStorage, storage.length > 0, !mentionTokens.isEmpty || view.mentionStyled else { return }
         view.mentionStyled = !mentionTokens.isEmpty
-        MentionStyling.apply(to: storage, tokens: mentionTokens, base: NSColor(Amb.foreground), highlight: NSColor(Amb.primary), fill: NSColor(Amb.accent))
+        MentionStyling.apply(to: storage, tokens: mentionTokens, base: NSColor(Amb.foreground), highlight: NSColor(Amb.primaryText), fill: NSColor(Amb.accent))
         view.typingAttributes = [.font: view.font ?? NSFont.preferredFont(forTextStyle: .body), .foregroundColor: NSColor(Amb.foreground)]
     }
 

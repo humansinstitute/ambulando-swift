@@ -18,10 +18,10 @@ struct GroupManagementView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "person.3.fill").font(.title2).foregroundStyle(.tint)
+                Image(systemName: "person.3.fill").font(.amb(.title2)).foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Groups").font(.title2.bold())
-                    Text("\(workspace.label) · \(groups.value.count) groups").font(.subheadline).foregroundStyle(.secondary)
+                    Text("Groups").font(.amb(.title2).bold())
+                    Text("\(workspace.label) · \(groups.value.count) groups").font(.amb(.subheadline)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }.help("Refresh groups and access")
@@ -30,7 +30,7 @@ struct GroupManagementView: View {
                     Label("New group", systemImage: "plus")
                 }.buttonStyle(.borderedProminent).disabled(!admin).accessibilityIdentifier("admin.editor.group")
             }.padding(20)
-            if !admin { Text(model.membership == nil ? "Checking access…" : "Read only · Workspace administrator access is required to change membership.").font(.caption).foregroundStyle(.secondary).padding(.bottom, 10) }
+            if !admin { Text(model.membership == nil ? "Checking access…" : "Read only · Workspace administrator access is required to change membership.").font(.amb(.caption)).foregroundStyle(.secondary).padding(.bottom, 10) }
             Divider()
             #if os(macOS)
             HSplitView {
@@ -89,7 +89,7 @@ struct GroupManagementView: View {
                         .foregroundStyle(.secondary).padding(.vertical)
                 }
             }.listStyle(.plain)
-            Text("Saved directory · \(model.connectionStatus.label)").font(.caption).foregroundStyle(.secondary).padding(12)
+            Text("Saved directory · \(model.connectionStatus.label)").font(.amb(.caption)).foregroundStyle(.secondary).padding(12)
         }
     }
     private func groupDetail(_ group: AdministrationRow) -> some View {
@@ -128,9 +128,9 @@ private struct GroupDirectoryRow: View {
         HStack(spacing: 10) {
             Image(systemName: "person.3.fill").foregroundStyle(.tint).frame(width: 30)
             VStack(alignment: .leading, spacing: 4) {
-                Text(group.title).font(.headline).lineLimit(2)
-                Text("\(group.children.count) \(group.children.count == 1 ? "person" : "people") · \(group.childGroupIds.count) \(group.childGroupIds.count == 1 ? "group" : "groups")").font(.caption).foregroundStyle(.secondary)
-                Text((group.fields["kind"] ?? "Group").capitalized).font(.caption2).foregroundStyle(.secondary)
+                Text(group.title).font(.amb(.headline)).lineLimit(2)
+                Text("\(group.children.count) \(group.children.count == 1 ? "person" : "people") · \(group.childGroupIds.count) \(group.childGroupIds.count == 1 ? "group" : "groups")").font(.amb(.caption)).foregroundStyle(.secondary)
+                Text((group.fields["kind"] ?? "Group").capitalized).font(.amb(.caption2)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -163,14 +163,14 @@ private struct GroupMembershipDetail: View {
             if let group {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(group.title).font(.largeTitle.bold()).textSelection(.enabled)
-                        HStack { Label((group.fields["kind"] ?? "Group").capitalized + " group", systemImage: "person.3"); Text("\(group.children.count) direct \(group.children.count == 1 ? "person" : "people")") }.font(.subheadline).foregroundStyle(.secondary)
-                        if group.fields["kind"] == "system" { Text("System group · Tower protects its membership rules.").font(.caption).foregroundStyle(.secondary) }
+                        Text(group.title).font(.amb(.largeTitle).bold()).textSelection(.enabled)
+                        HStack { Label((group.fields["kind"] ?? "Group").capitalized + " group", systemImage: "person.3"); Text("\(group.children.count) direct \(group.children.count == 1 ? "person" : "people")") }.font(.amb(.subheadline)).foregroundStyle(.secondary)
+                        if group.fields["kind"] == "system" { Text("System group · Tower protects its membership rules.").font(.amb(.caption)).foregroundStyle(.secondary) }
                     }
                     GroupQuickAdd(workspace: workspace, connection: connection, group: group, groups: currentGroups, members: currentMembers, people: currentPeople, canEdit: canManage)
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Direct people (\(group.children.count))").font(.headline)
-                        Text("Removing someone here keeps their workspace membership.").font(.caption).foregroundStyle(.secondary)
+                        Text("Direct people (\(group.children.count))").font(.amb(.headline))
+                        Text("Removing someone here keeps their workspace membership.").font(.amb(.caption)).foregroundStyle(.secondary)
                         if group.children.isEmpty { empty("No direct people yet", icon: "person.crop.circle.badge.plus") }
                         ForEach(group.children) { person in
                             HStack(spacing: 12) {
@@ -182,8 +182,8 @@ private struct GroupMembershipDetail: View {
                         }
                     }
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Nested groups (\(group.childGroupIds.count))").font(.headline)
-                        Text("People inherit access through these groups. Attaching a group does not invite its people to the workspace.").font(.caption).foregroundStyle(.secondary)
+                        Text("Nested groups (\(group.childGroupIds.count))").font(.amb(.headline))
+                        Text("People inherit access through these groups. Attaching a group does not invite its people to the workspace.").font(.amb(.caption)).foregroundStyle(.secondary)
                         if group.childGroupIds.isEmpty { empty("No nested groups", icon: "person.3.sequence") }
                         ForEach(group.childGroupIds, id: \.self) { childId in
                             if let child = currentGroups.first(where: { $0.id == childId }) {
@@ -191,7 +191,7 @@ private struct GroupMembershipDetail: View {
                                     NavigationLink { GroupMembershipDetail(workspace: workspace, connection: connection, groupId: child.id, groups: currentGroups, members: currentMembers, people: currentPeople, admin: admin) } label: { GroupDirectoryRow(group: child) }.buttonStyle(.plain)
                                     if canManage { Button { removeChild = true; removal = child } label: { Image(systemName: "minus.circle") }.accessibilityLabel("Detach \(child.title)").buttonStyle(.borderless) }
                                 }
-                            } else { Label("Unavailable nested group · \(childId)", systemImage: "person.3").font(.caption) }
+                            } else { Label("Unavailable nested group · \(childId)", systemImage: "person.3").font(.amb(.caption)) }
                             Divider()
                         }
                     }
@@ -222,8 +222,8 @@ private struct GroupMembershipDetail: View {
     }
     private func personDetail(_ row: AdministrationRow) -> some View {
         List {
-            Section { GroupPersonRow(row: row, people: currentPeople); Text(row.fields["npub"] ?? row.id).font(.caption.monospaced()).textSelection(.enabled) }
-            Section("Membership") { Text("Direct member of \(group?.title ?? "this group")"); Text("Workspace: \(workspace.label)"); Text("Removing group membership keeps workspace membership.").font(.caption).foregroundStyle(.secondary) }
+            Section { GroupPersonRow(row: row, people: currentPeople); Text(row.fields["npub"] ?? row.id).font(.amb(.caption, design: .monospaced)).textSelection(.enabled) }
+            Section("Membership") { Text("Direct member of \(group?.title ?? "this group")"); Text("Workspace: \(workspace.label)"); Text("Removing group membership keeps workspace membership.").font(.amb(.caption)).foregroundStyle(.secondary) }
         }.navigationTitle(currentPeople.person(row.fields["npub"], senderLabel: row.title).name)
     }
     private func remove(_ row: AdministrationRow, child: Bool) async {
@@ -244,8 +244,8 @@ private struct GroupPersonRow: View {
         HStack(spacing: 10) {
             PersonAvatar(person: person, size: 38)
             VStack(alignment: .leading, spacing: 3) {
-                Text(person.name).font(.body.weight(.medium)).lineLimit(2)
-                Label(row.fields["kind"].map { $0 == "human" ? "Person" : $0.capitalized } ?? "Person", systemImage: row.fields["kind"] == "agent" ? "cpu" : "person").font(.caption).foregroundStyle(.secondary)
+                Text(person.name).font(.amb(.body).weight(.medium)).lineLimit(2)
+                Label(row.fields["kind"].map { $0 == "human" ? "Person" : $0.capitalized } ?? "Person", systemImage: row.fields["kind"] == "agent" ? "cpu" : "person").font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
@@ -280,12 +280,12 @@ private struct GroupQuickAdd: View {
         VStack(alignment: .leading, spacing: 12) {
             ViewThatFits(in: .horizontal) {
                 HStack {
-                    Text(canEdit ? "Add to group" : "Search saved directory").font(.headline).fixedSize()
+                    Text(canEdit ? "Add to group" : "Search saved directory").font(.amb(.headline)).fixedSize()
                     Spacer()
                     modePicker.frame(width: 200)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(canEdit ? "Add to group" : "Search saved directory").font(.headline)
+                    Text(canEdit ? "Add to group" : "Search saved directory").font(.amb(.headline))
                     modePicker
                 }
             }
@@ -298,7 +298,7 @@ private struct GroupQuickAdd: View {
                 .onKeyPress(.escape) { query = ""; return .handled }
             if !loaded { ProgressView("Loading saved draft…").controlSize(.small) }
             else if results.isEmpty && !newKey {
-                Text(fullKey.hasPrefix("npub") ? "Enter a complete valid npub, including its checksum." : "No matches in the saved workspace directory.").font(.caption).foregroundStyle(.secondary)
+                Text(fullKey.hasPrefix("npub") ? "Enter a complete valid npub, including its checksum." : "No matches in the saved workspace directory.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -324,17 +324,17 @@ private struct GroupQuickAdd: View {
             }
             if newKey {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("New workspace member").font(.subheadline.bold())
-                    Text(fullKey).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text("New workspace member").font(.amb(.subheadline).bold())
+                    Text(fullKey).font(.amb(.caption, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     Picker("Identity type", selection: $kind) { Text("Person").tag("human"); Text("Agent").tag("agent") }.pickerStyle(.segmented)
-                    Text("Adds this identity to \(workspace.label) as a member, then to \(group.title).").font(.caption).foregroundStyle(.secondary)
+                    Text("Adds this identity to \(workspace.label) as a member, then to \(group.title).").font(.amb(.caption)).foregroundStyle(.secondary)
                     Button("Add to workspace and group…") { confirmNew = true }.accessibilityIdentifier("groups.enrol").buttonStyle(.borderedProminent).disabled(!current || !canEdit || working.contains(fullKey))
                 }
             }
             ForEach(messages.keys.sorted(), id: \.self) { id in
-                Text(messages[id] ?? "").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(messages[id] ?? "").font(.amb(.caption)).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Text("Searches saved workspace data. Add several people without leaving this view.").font(.caption).foregroundStyle(.secondary)
+            Text("Searches saved workspace data. Add several people without leaving this view.").font(.amb(.caption)).foregroundStyle(.secondary)
         }
         .padding(16).background(Amb.canvas, in: RoundedRectangle(cornerRadius: 12))
         .task {
@@ -375,9 +375,9 @@ private struct GroupQuickAdd: View {
     }
     @ViewBuilder private func candidateAction(_ row: AdministrationRow) -> some View {
         if working.contains(row.id) { ProgressView().controlSize(.small) }
-        else if let state = state(row) { Text(state).font(.caption).foregroundStyle(.secondary) }
+        else if let state = state(row) { Text(state).font(.amb(.caption)).foregroundStyle(.secondary) }
         else if canEdit { Image(systemName: "plus.circle.fill").foregroundStyle(.tint) }
-        else { Text("Read only").font(.caption).foregroundStyle(.secondary) }
+        else { Text("Read only").font(.amb(.caption)).foregroundStyle(.secondary) }
     }
     private var draftValue: String { String(decoding: (try? JSONEncoder().encode(["query": query, "mode": mode, "kind": kind])) ?? Data(), as: UTF8.self) }
     private func state(_ row: AdministrationRow) -> String? {

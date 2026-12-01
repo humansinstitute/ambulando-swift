@@ -28,7 +28,7 @@ struct ConnectView: View {
                         .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                     if let tower = model.pendingTowerWorkspaceChoice {
                         Button("Cancel Tower selection") { model.cancelPendingTowerSelection() }
-                        Text("Choose a workspace on " + tower).font(.headline)
+                        Text("Choose a workspace on " + tower).font(.amb(.headline))
                         ForEach(model.workspaceEntries.filter { $0.connection.origin == tower }) { entry in
                             Button(entry.workspace.label) { model.choosePendingWorkspace(entry) }
                                 .buttonStyle(PrimaryButtonStyle())
@@ -60,7 +60,7 @@ struct ConnectView: View {
                     if let notice = model.notice { Notice(tone: .error, text: notice) }
                     if !Product.isGrandparentChat, workspaceQr == nil { OnboardingEntry(origin: (try? TowerOrigin(origin).description) ?? "") }
                     if let qr = workspaceQr {
-                        Text(qr.name ?? "NStack workspace").font(.headline)
+                        Text(qr.name ?? "NStack workspace").font(.amb(.headline))
                         Text(qr.workspace_id).textSelection(.enabled)
                         Text(qr.service_npub).textSelection(.enabled)
                         Text(qr.workspace_service_npub).textSelection(.enabled)

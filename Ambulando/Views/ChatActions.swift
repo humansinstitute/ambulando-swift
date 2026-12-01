@@ -71,7 +71,7 @@ struct MessageCell: View, Equatable {
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.right").font(.amb(.caption2).weight(.bold)).foregroundStyle(Amb.mutedForeground)
                             }
-                            .font(.amb(.caption)).foregroundStyle(Amb.primary)
+                            .font(.amb(.caption)).foregroundStyle(Amb.primaryText)
                             .padding(.vertical, 8)
                         }
                         .padding(.leading, 60).padding(.trailing, 16).padding(.bottom, 2)
@@ -295,10 +295,10 @@ struct ReactionBar: View {
                 let list = counts[emoji.rawValue] ?? []
                 let mine = list.contains { $0.reactorNpub == me }
                 Button { toggle(emoji.rawValue) } label: {
-                    HStack(spacing: 4) { Image(systemName: emoji.symbol).foregroundStyle(emoji == .heart ? Amb.destructive : (mine ? Amb.primary : Amb.foreground)); Text("\(list.count)") }
-                        .font(.amb(.footnote).weight(.semibold)).foregroundStyle(mine ? Amb.primary : Amb.foreground)
+                    HStack(spacing: 4) { Image(systemName: emoji.symbol).foregroundStyle(emoji == .heart ? Amb.destructive : (mine ? Amb.primaryText : Amb.foreground)); Text("\(list.count)") }
+                        .font(.amb(.footnote).weight(.semibold)).foregroundStyle(mine ? Amb.primaryText : Amb.foreground)
                         .padding(.horizontal, 8).frame(minWidth: side, minHeight: side)
-                        .background(mine ? Amb.selectedFill : Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+                        .background(mine ? Amb.accent : Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
                         .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl).stroke(Amb.border, lineWidth: 1))
                         .contentShape(Rectangle())
                 }
@@ -327,7 +327,7 @@ struct ReactionBar: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 40))], spacing: 4) {
                     ForEach(ReactionEmoji.allCases, id: \.self) { emoji in
                         Button { picking = false; toggle(emoji.rawValue) } label: {
-                            Image(systemName: emoji.symbol).font(.system(size: 20)).foregroundStyle(emoji == .heart ? Amb.destructive : Amb.primary).frame(width: 40, height: 40).contentShape(Rectangle())
+                            Image(systemName: emoji.symbol).font(.system(size: 20)).foregroundStyle(emoji == .heart ? Amb.destructive : Amb.primaryText).frame(width: 40, height: 40).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(emoji.name)

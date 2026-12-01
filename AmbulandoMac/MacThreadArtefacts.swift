@@ -159,7 +159,7 @@ struct MacThreadArtefactLayout<Content: View>: View {
                     .accessibilityLabel("Close artefact workspace")
                     .accessibilityIdentifier("thread.artefacts.close")
             }.buttonStyle(.borderless).controlSize(.small).padding(6).background(Amb.card).disabled(state.busy)
-            if let failure = state.failure { Text(failure).font(.caption).foregroundStyle(Amb.destructive).padding(8) }
+            if let failure = state.failure { Text(failure).font(.amb(.caption)).foregroundStyle(Amb.destructive).padding(8) }
             if state.tabs.contains(where: { !$0.attached }) {
                 Menu("Detached recovery · automatic publishing held") {
                     ForEach(state.tabs.filter { !$0.attached }) { tab in
@@ -169,13 +169,13 @@ struct MacThreadArtefactLayout<Content: View>: View {
             }
             if let tab = state.tabs.first(where: { $0.id == state.selected && !$0.attached }) {
                 Text("Removed from thread. Local recovery retained; excluded from Send. Explicit source Save still publishes to the source.")
-                    .font(.caption).foregroundStyle(Amb.warning)
+                    .font(.amb(.caption)).foregroundStyle(Amb.warning)
                 Button("Save to source and resume if attached") {
                     Task { await state.saveRecovery(tab) }
                 }.accessibilityIdentifier("thread.artefacts.recovery.save")
             }
             Text("Send includes exact saved revisions of open tabs. Unsaved changes must save first.")
-                .font(.caption).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 8)
+                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 8)
             Divider()
             ZStack {
                 ForEach(state.tabs) { tab in

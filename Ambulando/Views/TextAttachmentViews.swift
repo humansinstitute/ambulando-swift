@@ -751,13 +751,13 @@ struct ComposerTextCards: View {
             VStack(spacing: 6) {
                 ForEach(cards) { a in
                     HStack(spacing: 10) {
-                        Image(systemName: "doc.plaintext").foregroundStyle(Amb.primary)
+                        Image(systemName: "doc.plaintext").foregroundStyle(Amb.primaryText)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(a.filename).font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1).truncationMode(.middle)
                                 .accessibilityIdentifier("composer.textcard.name")
                             Text(TextAttachmentCardText.detail(a)).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                             if let preview = previews[a.id], !preview.isEmpty {
-                                Text(preview).font(.system(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
+                                Text(preview).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
                                     .accessibilityIdentifier("composer.textcard.preview")
                             }
                         }
@@ -812,14 +812,14 @@ struct SentTextAttachmentCard: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "doc.plaintext").foregroundStyle(Amb.primary)
+            Image(systemName: "doc.plaintext").foregroundStyle(Amb.primaryText)
             VStack(alignment: .leading, spacing: 1) {
                 Text(attachment.filename).font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1).truncationMode(.middle)
                     .accessibilityIdentifier("message.textcard.name")
                 Text(TextAttachmentCardText.detail(bytes: attachment.sizeBytes, lines: attachment.textAttachment?.lines))
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 if !preview.isEmpty {
-                    Text(preview).font(.system(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
+                    Text(preview).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
                         .accessibilityIdentifier("message.textcard.preview")
                 }
             }

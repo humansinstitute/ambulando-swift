@@ -222,7 +222,7 @@ struct HTMLArtefactReviewView: View {
                     HStack(spacing: 4) {
                         Text(versionLabel)
                             .font(.amb(.caption).weight(.medium))
-                        Image(systemName: "chevron.down").font(.caption2)
+                        Image(systemName: "chevron.down").font(.amb(.caption2))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)

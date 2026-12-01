@@ -81,7 +81,7 @@ struct ToolboxView: View {
 
     private func row(_ wapp: PersonalWappRecord, origin: String?) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "app.dashed").font(.amb(.title3)).foregroundStyle(Amb.primary).frame(width: 28)
+            Image(systemName: "app.dashed").font(.amb(.title3)).foregroundStyle(Amb.primaryText).frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(wapp.title).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
                 if let d = wapp.description { Text(d).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(2) }

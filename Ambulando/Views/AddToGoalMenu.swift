@@ -45,7 +45,7 @@ struct AddToGoalMenu: View {
                     } label: { Label(doc.goal.name, systemImage: linked ? "checkmark" : "target") }
                 }
             } label: {
-                Image(systemName: mine.isEmpty ? "target" : "target").foregroundStyle(mine.isEmpty ? Amb.primary : Amb.success)
+                Image(systemName: mine.isEmpty ? "target" : "target").foregroundStyle(mine.isEmpty ? Amb.primaryText : Amb.success)
             }
             .menuIndicator(.hidden).fixedSize()
             .accessibilityLabel(mine.isEmpty ? "Add to goal" : "In \(mine.count) goal\(mine.count == 1 ? "" : "s")")

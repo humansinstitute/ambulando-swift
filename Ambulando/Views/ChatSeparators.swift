@@ -66,7 +66,7 @@ struct RepliesRule: View {
     var body: some View {
         HStack(spacing: 10) {
             Text("\(count) \(count == 1 ? "reply" : "replies")")
-                .font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.primary).fixedSize()
+                .font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.primaryText).fixedSize()
             Rectangle().fill(Amb.border).frame(height: 1)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)

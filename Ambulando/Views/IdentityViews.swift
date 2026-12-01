@@ -108,7 +108,7 @@ struct LockScreen: View {
             Spacer(minLength: 24)
             VStack(spacing: 12) {
                 PassageMark(size: 88)
-                Text(Product.name).font(.amb(.largeTitle, design: .serif).weight(.semibold)).foregroundStyle(Amb.foreground)
+                Text(Product.name).font(.amb(.largeTitle, design: .serif)).foregroundStyle(Amb.foreground)
                 Text("Locked").font(.amb(.headline)).foregroundStyle(Amb.itemHeading).accessibilityIdentifier("lock.screen")
                 if let npub = model.identity.npub {
                     Text(shortNpub(npub)).font(Amb.code).foregroundStyle(Amb.mutedForeground)
@@ -166,7 +166,7 @@ struct IdentityUnavailableView: View {
             Spacer(minLength: 24)
             VStack(spacing: 12) {
                 PassageMark(size: 88)
-                Text(Product.name).font(.amb(.largeTitle, design: .serif).weight(.semibold)).foregroundStyle(Amb.foreground)
+                Text(Product.name).font(.amb(.largeTitle, design: .serif)).foregroundStyle(Amb.foreground)
                 Text("Your identity is on this \(Device.name)").font(.amb(.headline)).foregroundStyle(Amb.itemHeading)
                     .accessibilityIdentifier("identity.unavailable")
             }

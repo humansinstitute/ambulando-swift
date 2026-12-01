@@ -358,7 +358,7 @@ private struct NotificationRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: NotificationCategories.systemImage(item.category))
-                .font(.amb(.subheadline)).foregroundStyle(item.isUnread ? Amb.primary : Amb.mutedForeground)
+                .font(.amb(.subheadline)).foregroundStyle(item.isUnread ? Amb.primaryText : Amb.mutedForeground)
                 .frame(width: 30, height: 30)
                 .background((item.isUnread ? Amb.accent : Amb.muted), in: RoundedRectangle(cornerRadius: 7))
             VStack(alignment: .leading, spacing: 2) {

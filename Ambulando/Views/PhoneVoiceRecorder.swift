@@ -292,7 +292,7 @@ struct PhoneVoiceRecorderView: View {
             Text(recorder.phase == .review ? "Recorded input: \(recorder.activeInput?.name ?? "Unknown")" :
                  "Active input: \(recorder.phase == .recording ? recorder.activeInput?.name ?? "Unknown" : "Not recording")")
             if recorder.busy {
-                Text("Microphone choice is locked until this clip stops.").font(.caption)
+                Text("Microphone choice is locked until this clip stops.").font(.amb(.caption))
                 Text("\(recorder.phase == .recording ? "Recording" : recorder.phase == .starting ? "Starting…" : "Finishing…") · \(Duration.seconds(recorder.elapsed).formatted(.time(pattern: .minuteSecond)))")
                 ProgressView(value: Double(recorder.level))
                     .transaction { $0.animation = nil; $0.disablesAnimations = true }
@@ -308,8 +308,8 @@ struct PhoneVoiceRecorderView: View {
             } else {
                 Button("Start recording") { Task { await recorder.start(permission: PhoneAudioCapture.permission) } }
             }
-            if let notice = recorder.notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
-            Text("Up to 10 minutes. Leaving the app stops recording and keeps the clip for review.").font(.caption)
+            if let notice = recorder.notice { Text(notice).font(.amb(.caption)).foregroundStyle(.secondary) }
+            Text("Up to 10 minutes. Leaving the app stops recording and keeps the clip for review.").font(.amb(.caption))
         }.padding(12)
     }
 }
