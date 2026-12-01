@@ -25,6 +25,18 @@ struct DocumentsView: View {
     @State private var creating = false
     @State private var type: ArtefactType?
     @State private var newType: ArtefactType?
+    @AppStorage("docs.list.sort.v1") private var sortJSON = "{}"
+    @AppStorage("docs.list.group.v1") private var groupJSON = "{}"
+
+    private var preferenceKey: String { "\(model.connection?.id ?? "")/\(workspace.appNpub)/\(workspace.id)/\(model.identity.npub ?? "")" }
+    private func preference(_ json: String) -> String? {
+        ((try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any])?[preferenceKey] as? String
+    }
+    private func save(_ value: String, in json: inout String) {
+        var all = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        all[preferenceKey] = value
+        if let data = try? JSONSerialization.data(withJSONObject: all, options: [.sortedKeys]) { json = String(decoding: data, as: UTF8.self) }
+    }
 
     private var visible: [DocRecord] {
         let q = filter.trimmingCharacters(in: .whitespaces).lowercased()
@@ -52,6 +64,52 @@ struct DocumentsView: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        macTable
+        #else
+        phoneList
+        #endif
+    }
+
+    #if os(macOS)
+    private var sortBinding: Binding<MacDocSort> {
+        Binding(get: { preference(sortJSON).flatMap(MacDocSort.init(rawValue:)) ?? .updated }, set: { save($0.rawValue, in: &sortJSON) })
+    }
+    private var groupBinding: Binding<MacDocGrouping> {
+        Binding(get: { preference(groupJSON).flatMap(MacDocGrouping.init(rawValue:)) ?? .none }, set: { save($0.rawValue, in: &groupJSON) })
+    }
+
+    private var macTable: some View {
+        VStack(spacing: 0) {
+            ListHeaderBar {
+                MacDocListControls(search: $filter, type: $type, sort: sortBinding, grouping: groupBinding)
+                Spacer()
+                Menu {
+                    Button("Document") { creating = true }
+                    Button("Whiteboard") { newType = .whiteboard }
+                    Button("HTML") { newType = .html }
+                } label: { Image(systemName: "plus.circle.fill").resizable().scaledToFit().frame(width: 22 * TextScale.shared.factor, height: 22 * TextScale.shared.factor) }
+                    .menuStyle(.button).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("New artefact").accessibilityIdentifier("docs.new")
+            }
+            MacDocList(workspace: workspace, snapshot: snapshot.value, search: filter, type: type, sort: sortBinding.wrappedValue,
+                       grouping: groupBinding.wrappedValue, sortBinding: sortBinding)
+                .overlay {
+                    if snapshot.loaded && visible.isEmpty && visibleFiles.isEmpty && snapshot.value.creating.isEmpty {
+                        EmptyNote(title: filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && type == nil ? "No artefacts" : "No matching artefacts", systemImage: "doc.text", detail: model.isUnlocked ? "Documents, whiteboards and HTML in this scope appear here." : "Unlock to load documents.")
+                    }
+                }
+        }
+        .navigationTitle("Artefacts")
+        .sheet(item: $newType) { kind in ArtefactCreateSheet(type: kind, workspace: workspace, choice: snapshot.value.choice, context: context) }
+        .sheet(isPresented: $creating) { DocumentCreateSheet(workspace: workspace, choice: snapshot.value.choice, context: context) }
+        .refreshable { model.openDocs(workspace, scopeId: scopeId, force: true); model.openFiles(workspace, scopeId: scopeId, force: true) }
+        .task(id: model.context) { start(); model.openDocs(workspace, scopeId: scopeId); model.openFiles(workspace, scopeId: scopeId) }
+        .onChange(of: model.identity) { _, state in if case .unlocked = state { model.openDocs(workspace, scopeId: scopeId); model.openFiles(workspace, scopeId: scopeId) } }
+    }
+    #endif
+
+    private var phoneList: some View {
         List {
             ForEach(snapshot.value.creating) { item in
                 VStack(alignment: .leading, spacing: 4) {
