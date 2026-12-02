@@ -47,3 +47,11 @@ release 2 of the manifest on the fixture (`SampleAppDataTower`, in-process v5 ro
 unique natural key) and the same real-app check then drives Done, Undo, Done, Mark unread and an actual read through the generic route: it reads the stored
 row back after each step, requires exactly five CAS writes (one insert, four updates, `inbox_version` 1 to 5), the profile header on every row request, and
 zero typed `PUT …/resource-view-states` calls (`PASS DECK_INBOX_GENERIC`). Both are fixture runs: no live Tower, no signer, files held.
+
+**Release note: Mac 177 token drift after a read (fixed in 178).** On a workspace that stores the inbox in App Data (release 2), a read that ended a "marked unread" marker
+moved the stored inbox token (for example 4 to 5), but the read's acknowledgement kept the card's old local token. Until the next inbox sync the card still carried 4, so the
+very next Done or Mark unread was sent with a stale token, judged a conflict and only adopted the stored state: the first click after such a read did nothing and a second
+click worked. This affects threads, tasks, documents and files alike (one shared path). In 178 the acknowledgement of a committed read carries the stored inbox state
+(token, dismissal, marker) as authoritative, the expected-token concurrency guard is unchanged, and tests cover thread/task and file sequences (unread, read, next command written; an
+older token still conflicts and writes nothing).
+

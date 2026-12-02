@@ -125,7 +125,11 @@ public struct AppDataFrozenPlans: Sendable {
     public func profile(_ key: String) -> AppDataProfile {
         plans[key].flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }.flatMap { ($0["profile"] as? String).flatMap(AppDataProfile.init(rawValue:)) } ?? .v53
     }
-    public mutating func set(_ key: String, _ plan: AppDataPlan, profile: AppDataProfile) throws { plans[key] = try plan.frozen(profile: profile) }
+    /// The source-provider selection a (file) command was decided under; nil for a command that has none.
+    public func selection(_ key: String) -> String? {
+        plans[key].flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }.flatMap { $0["selection"] as? String }
+    }
+    public mutating func set(_ key: String, _ plan: AppDataPlan, profile: AppDataProfile, selection: String? = nil) throws { plans[key] = try plan.frozen(profile: profile, selection: selection) }
     public mutating func clear(_ key: String) { plans[key] = nil }
     public func encoded() throws -> Data {
         try JSONSerialization.data(withJSONObject: ["v": 1, "plans": plans.mapValues { $0.base64EncodedString() }], options: [.sortedKeys])
@@ -134,9 +138,10 @@ public struct AppDataFrozenPlans: Sendable {
 
 extension AppDataPlan {
     /// The plan as stable JSON (sorted keys), the form that is persisted and resent.
-    func frozen(profile: AppDataProfile) throws -> Data {
+    func frozen(profile: AppDataProfile, selection: String? = nil) throws -> Data {
         var object: [String: Any] = ["profile": profile.rawValue, "op": op.rawValue, "family": family.rawValue, "key": key, "mutationId": mutationId, "expectedRowVersion": expectedRowVersion]
         if let data { object["data"] = data }
+        if let selection { object["selection"] = selection }
         return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     }
 

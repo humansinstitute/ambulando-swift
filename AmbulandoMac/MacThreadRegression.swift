@@ -131,6 +131,9 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacGoalsOverviewCheck") {
                 try await goalsOverviewCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacFileInboxCheck") {
+                try await fileInboxCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDeckInboxCheck") {
                 try await deckInboxCheck(window, model: model); fflush(stdout); exit(0)
             }

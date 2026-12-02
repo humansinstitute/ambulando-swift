@@ -433,6 +433,19 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         }
         // Pins and references resolve against the sample tasks, documents and channels the other routes serve.
         let work = work
+        // `-AmbulandoFixtureFileProvider` (with `-AmbulandoFixtureAppData`): a DRAFT, fixture-only source-revision provider selection so the real app can be driven on
+        // the file inbox path. Production never sets one; the parent revision of a file is its own sample row version.
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureFileProvider"), let appData {
+            appData.parentRevision = { id in (work.file(id)?["row_version"] as? Int).map(Int64.init) }
+            // `-AmbulandoFixtureProfile3` additionally makes the workspace answer the DRAFT read profile 3 on storage 3 (exact reviewed digest, fixture-injected only):
+            // rows, capabilities, reads, writes and snapshots then all carry header 3, and the explicit matrix accepts only (draft3, storage 3) here.
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureProfile3") {
+                appData.storageManifest = 3
+                AppDataDraftProfiles.inject3(sha: "835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc")
+                AppDataCompatibility.inject(.init(.draft3, storage: "3"))
+            }
+            AppDataSourceSelections.setFiles(.init(alias: "file_revisions", profileHeader: SampleAppDataTower.snapshotHeader, providerChecksum: "04e5accc75afd9e7fcf88a8277ef3a3f97e0a2f5f0fc482d8f4e857c2d663b19"))   // DRAFT pin, fixture only
+        }
         boards.objectBytes = { id in work.completedObjectBytes(id) }
         boards.externalSaveBeforeNextPublish = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureBoardConflict")
         work.externalSaveBeforeNextDocBodySave = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureDocConflict")
@@ -549,7 +562,24 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         (seeded + posted).map { revised[$0["id"] as? String ?? ""] ?? $0 }.sorted { (($0["created_at"] as! String), ($0["id"] as! String)) < (($1["created_at"] as! String), ($1["id"] as! String)) }
     }
 
+    /// The routes that carry a file's BYTES: the Files preview/download reads `GET …/files/:id/object` (base64 object); attachments and thumbnails read `GET /api/v4/storage/:id/content`.
+    /// (An earlier version of the preview checks matched only `/content`, which the preview never calls, so its failure and delay were never applied.)
+    static func isFileBytes(_ path: String) -> Bool { path.hasSuffix("/content") || (path.contains("/files/") && path.hasSuffix("/object")) }
+    /// While true every file-bytes download fails like a dead network (request-count independent).
+    nonisolated(unsafe) static var contentFails = false
+    /// Milliseconds a file-bytes download waits (a deterministic slow load for the preview checks); 0 = none.
+    nonisolated(unsafe) static var contentDelayMs = 0
+    private nonisolated(unsafe) static var bytesLog: [String] = []
+    private static let bytesLock = NSLock()
+    /// Every file-bytes request and what the fixture did to it, oldest first (for failure diagnostics).
+    static var fileBytesLog: [String] { bytesLock.withLock { bytesLog } }
+    private static func note(_ path: String, _ outcome: String) { bytesLock.withLock { bytesLog.append("\(outcome) …\(path.suffix(46))"); if bytesLog.count > 40 { bytesLog.removeFirst() } } }
+
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if let path = request.url?.path, Self.isFileBytes(path) {
+            if Self.contentFails { Self.note(path, "FAILED"); throw URLError(.networkConnectionLost) }
+            if Self.contentDelayMs > 0 { Self.note(path, "DELAYED \(Self.contentDelayMs)ms"); try await Task.sleep(for: .milliseconds(Self.contentDelayMs)) } else { Self.note(path, "served") }
+        }
         #if os(macOS) && DEBUG
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRemindersCheck") { MacRemindersFixture.reads.record(request) }
         if let status = MacGoalMentionFixture.fileStatus.load(),
@@ -953,6 +983,14 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         eventLog.append(["id": UUID().uuidString.lowercased(), "cursor": Self.eventCursor(row), "row_version": row, "workspace_id": workspace,
                          "scope_id": NSNull(), "channel_id": channel ?? NSNull(), "entity_type": type, "entity_id": id ?? NSNull(),
                          "operation": operation, "entity_row_version": rowVersion ?? NSNull(), "payload": payload, "event_type": "flightdeck_pg.\(type).\(operation)"])
+    }
+
+    /// A file hint as Tower emits it: the entity is the FILE whatever changed (a comment arrives as `entity_type=file`, operation `updated`).
+    func touchFile(_ id: String, channel: String) {
+        lock.withLock {
+            emitLocked(workspace: Self.studio, channel: channel, type: "file", id: id, rowVersion: nil, operation: "updated")
+            persist()
+        }
     }
 
     /// An agent's lifecycle write as Tower emits it (`flightdeck_pg.agent_activity.snapshot` with the serialized row).

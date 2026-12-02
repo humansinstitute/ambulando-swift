@@ -109,7 +109,7 @@ final class FakeAppDataTower: @unchecked Sendable {
             }
             if predatesNegotiation || answersBeforeProfiles { readProfile = 1 }
             else {
-                if let header, header != "1", header != "2" { return (400, ["code": "unsupported_read_profile"]) }
+                if let header, !["1", "2", "3"].contains(header) { return (400, ["code": "unsupported_read_profile"]) }
                 if let header, Int(header)! > storageVersion || rejectsProfileTwo && header == "2" { return (409, ["code": "unsupported_read_profile"]) }
                 readProfile = Int(header ?? "") ?? 1
             }
@@ -140,14 +140,14 @@ final class FakeAppDataTower: @unchecked Sendable {
         }
         let release2 = readProfile >= 2
         func body(ready: Bool = true, sha: String? = nil, tables: [[String: Any]]? = nil) -> [String: Any] {
-            var answer: [String: Any] = ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": release2 ? "2" : "1",
-             "manifest_sha256": sha ?? (release2 ? AppDataProfile.v53.manifestSha256 : manifestSha256), "ready": ready,
+            var answer: [String: Any] = ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": readProfile >= 3 ? "3" : release2 ? "2" : "1",
+             "manifest_sha256": sha ?? (readProfile >= 3 ? AppDataProfile.draft3.manifestSha256 : release2 ? AppDataProfile.v53.manifestSha256 : manifestSha256), "ready": ready,
              "tables": tables ?? (release2 ? [table(), table("file_resource_view_states")] : [table()]),
              "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
             if storageVersion >= 2, !predatesNegotiation {
                 answer["storage_manifest_version"] = String(storageVersion)
                 answer["storage_manifest_sha256"] = AppDataProfile.v53.manifestSha256
-                answer["read_profile"] = ["version": release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
+                answer["read_profile"] = ["version": readProfile >= 3 ? "3" : release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
                 answer["features"] = ["manifest_read_profiles_v1", "atomic_batch"]
             }
             return answer

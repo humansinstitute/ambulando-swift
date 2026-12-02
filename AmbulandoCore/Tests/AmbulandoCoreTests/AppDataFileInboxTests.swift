@@ -159,4 +159,94 @@ final class AppDataFileInboxTests: XCTestCase {
         XCTAssertEqual(AppDataCodec.canonicalJSON(resent[0].body as Any), AppDataCodec.canonicalJSON(resent[1].body as Any), "identical bytes and mutation id: \(String(describing: sentBody))")
         XCTAssertEqual(w.winns.rowsOf(table).first?["inbox_version"] as? Int, 1, "applied once")
     }
+
+    /// A file command decided under one provider selection is stored with that selection's identity; a different selection holds the original bytes untouched,
+    /// and when the same selection returns the exact stored bytes are resent and applied once.
+    func testAStoredFileCommandIsNeverReinterpretedUnderAnotherSelectionAndResendsExactlyWhenTheOriginalReturns() async throws {
+        let original = AppDataSourceSelection(alias: "file_revisions", profileHeader: "3", providerChecksum: "04e5aaaa")
+        AppDataSourceSelections.setFiles(original)
+        let w = try await world()
+        let f = H.uuid(8030)
+        try await seedFile(w, f)
+        await AppDataSourceTokens.shared.store(f, token: 12, head: "h1")
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "file-selection", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: f, payload: [
+            "resource_type": "file", "resource_id": f, "expected_inbox_version": 0, "dismissed_activity_version": 12, "observed_activity_version": 12]))
+        w.winns.inject(.dropResponseAfterCommit, matching: "/rows/")
+        try await w.winnsSender.drain(w.winnsConnection)
+        let first = try await state(w, "file-selection")
+        XCTAssertEqual(first, .retrying, "committed, response lost")
+        let storedItem = try await w.winnsStore.reader.writeItem(id: "file-selection")
+        let stored = try XCTUnwrap(storedItem?.request)
+        let mutations = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count
+
+        // The approved provider changes (another checksum): the stored command is held, bytes unchanged, nothing sent.
+        AppDataSourceSelections.setFiles(.init(alias: "file_revisions", profileHeader: "3", providerChecksum: "04e5bbbb"))
+        await AppDataSourceTokens.shared.store(f, token: 12, head: "h1")
+        try await w.winnsStore.writer.retryWrite(id: "file-selection", force: true)
+        try await w.winnsSender.drain(w.winnsConnection)
+        let held = try await state(w, "file-selection")
+        XCTAssertEqual(held, .retrying)
+        let afterHold = try await w.winnsStore.reader.writeItem(id: "file-selection")?.request
+        XCTAssertEqual(afterHold, stored, "the original bytes, id, profile and selection are untouched")
+        XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, mutations, "nothing was sent under the other selection")
+
+        // The original selection is back: the exact bytes are resent and the server applies the command once.
+        AppDataSourceSelections.setFiles(original)
+        await AppDataSourceTokens.shared.store(f, token: 12, head: "h1")
+        try await w.winnsStore.writer.retryWrite(id: "file-selection", force: true)
+        try await w.winnsSender.drain(w.winnsConnection)
+        let done = try await state(w, "file-selection")
+        XCTAssertNil(done)
+        XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_version"] as? Int, 1, "applied once")
+        XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, mutations + 1)
+    }
+
+    /// A read that ends an unread override moves the stored inbox token; the next Mark unread must be decided against THAT token, not the one the card had before the read.
+    func testTheLocalInboxTokenFollowsTheStoredOneAfterAReadSoTheNextCommandIsNotStale() async throws {
+        let w = try await world()
+        let f = H.uuid(8040)
+        try await seedFile(w, f)
+        await AppDataSourceTokens.shared.store(f, token: 12, head: "h1")
+        func enqueue(_ id: String, _ payload: [String: any Sendable]) async throws {
+            var full = payload; full["resource_type"] = "file"; full["resource_id"] = f
+            _ = try await w.winnsStore.writer.enqueueWrite(id: id, connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: f, payload: full))
+            try await w.winnsSender.drain(w.winnsConnection)
+        }
+        try await enqueue("m1", ["expected_inbox_version": 0, "unread": true, "observed_activity_version": 12])
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "r1", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: f, payload: [
+            "resources": [["resource_type": "file", "resource_id": f, "viewed_activity_version": 12] as [String: any Sendable]] as [any Sendable]]))
+        try await w.winnsSender.drain(w.winnsConnection)
+        let local = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .file, id: f)
+        XCTAssertEqual(local?.inboxVersion, 2, "after unread (1) and the read that ended it (2) the local token equals the stored one")
+        XCTAssertNil(local?.inboxUnreadActivityVersion)
+        // The next Mark unread uses the card's current token (2) and is written, not swallowed as a stale conflict.
+        try await enqueue("m2", ["expected_inbox_version": 2, "unread": true, "observed_activity_version": 12])
+        XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_version"] as? Int, 3)
+        XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_unread_activity_version"] as? String, "12")
+    }
+
+    /// A withheld capture holds the controls but keeps the stored private fields; a state without a token is "not described here" to the merge, so the hold is explicit.
+    func testHoldingInboxControlsClearsTheTokenKeepsTheDismissalAndAFreshCaptureRestoresIt() async throws {
+        let w = try await world()
+        let f = H.uuid(8050)
+        var live = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .file, resourceId: f, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                                   activityVersion: 12, viewedActivityVersion: 0, attentionActivityVersion: 12, rowVersion: 0, updatedAt: "2026-11-02T10:00:00.000Z")
+        live.setInbox(3, dismissedThrough: 12, unreadOverride: nil)
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [live], complete: true)
+        // The OLD behaviour: a nil-token state upserted over it leaves the stored token in place (controls still offered).
+        var nilToken = live; nilToken.inboxVersion = nil
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [nilToken], complete: true)
+        let kept = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .file, id: f)
+        XCTAssertEqual(kept?.inboxVersion, 3, "documents why the merge alone cannot hold the controls")
+        // The explicit hold, in the same transaction as the upsert (no intermediate state with the old token published).
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [nilToken], complete: true, holdingInboxControlsFor: ["file:\(f)"])
+        let held = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .file, id: f)
+        XCTAssertNil(held?.inboxVersion); XCTAssertFalse(held?.supportsInbox ?? true, "no Done / Mark unread")
+        XCTAssertEqual(held?.inboxDismissedActivityVersion, 12, "the stored private state is kept")
+        XCTAssertFalse(held?.isInboxDismissed ?? true, "a held card is an ordinary visible card, never hidden by an unproven dismissal")
+        // A complete fresh capture brings its token again.
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [live], complete: true)
+        let back = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .file, id: f)
+        XCTAssertEqual(back?.inboxVersion, 3); XCTAssertTrue(back?.supportsInbox ?? false); XCTAssertTrue(back?.isInboxDismissed ?? false)
+    }
 }

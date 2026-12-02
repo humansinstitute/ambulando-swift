@@ -152,6 +152,7 @@ extension WorkspaceSync {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
             var states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            var heldFileIds: [String] = []
             // File cards exist only with an approved provider selection (none in production yet): the viewer's authorized, cached files get an
             // exact activity token by full recapture; a file whose capture is withheld has no card this round.
             if AppDataSourceSelections.files != nil {
@@ -167,10 +168,12 @@ extension WorkspaceSync {
                 for old in (try? await sync.store.reader.viewStates(workspaceId: workspace.id)) ?? [] where old.resourceType == .file && !capturedIds.contains(old.resourceId) && liveIds.contains(old.resourceId) {
                     var held = old; held.inboxVersion = nil
                     states.append(held)
+                    heldFileIds.append(old.resourceId)
                 }
             }
             try Task.checkCancellation()
-            try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true)
+            // The merge never lowers a stored token, so the hold is applied explicitly and in the SAME transaction: private fields stay, the controls go.
+            try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true, holdingInboxControlsFor: Set(heldFileIds.map { "file:\($0)" }))
             var fetched = 0, attempts = 0
             for state in states where (state.unread || state.needsAttention) && fetched < Self.inboxHydrationLimit && attempts < Self.inboxHydrationAttempts {
                 try Task.checkCancellation()

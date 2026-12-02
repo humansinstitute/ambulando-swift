@@ -165,16 +165,29 @@ extension AppDataClient {
     }
 }
 
-/// Freshness of derived source tokens: a token is usable only while no hint, reconnect or reset has invalidated it since its capture.
+/// Freshness of derived source tokens. Process memory only: a cold launch has no lease, so nothing derived in an earlier process is ever trusted. A token is
+/// usable only while its lease (a local MONOTONIC time, not the wall clock) has not expired and no hint, reconnect, sync or reset has invalidated it since its capture.
 public actor AppDataSourceTokens {
-    private var tokens: [String: (value: Int64, head: String)] = [:]
-    public init() {}
+    private var tokens: [String: (value: Int64, head: String, at: TimeInterval)] = [:]
+    /// Bumped by every invalidation; a command that decided under one generation must not be sent under another.
+    private var generation = 0
+    private let ttl: TimeInterval
+    private let clock: @Sendable () -> TimeInterval
+    public init(ttl: TimeInterval = 120, clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) { self.ttl = ttl; self.clock = clock }
     /// The process-wide cache the sync owner fills and the commands consult.
     public static let shared = AppDataSourceTokens()
-    public func store(_ parentId: String, token: Int64, head: String) { tokens[parentId.lowercased()] = (token, head) }
-    public func fresh(_ parentId: String) -> Int64? { tokens[parentId.lowercased()]?.value }
+    public func store(_ parentId: String, token: Int64, head: String) { tokens[parentId.lowercased()] = (token, head, clock()) }
+    private func live(_ parentId: String) -> (value: Int64, head: String, at: TimeInterval)? {
+        guard let held = tokens[parentId.lowercased()], clock() - held.at < ttl else { return nil }
+        return held
+    }
+    public func fresh(_ parentId: String) -> Int64? { live(parentId)?.value }
     /// A source hint for this record.
-    public func invalidate(_ parentId: String) { tokens[parentId.lowercased()] = nil }
-    /// Reconnect, access change or reset: nothing derived before it is trusted.
-    public func invalidateAll() { tokens = [:] }
+    public func invalidate(_ parentId: String) { tokens[parentId.lowercased()] = nil; generation += 1 }
+    /// Reconnect, access change, sync start or reset: nothing derived before it is trusted.
+    public func invalidateAll() { tokens = [:]; generation += 1 }
+    /// The fresh token with the generation it was read under, or nil while no complete, unexpired capture is trusted.
+    public func witness(_ parentId: String) -> (token: Int64, generation: Int)? { live(parentId).map { ($0.value, generation) } }
+    /// Whether nothing was invalidated since `witness` and the lease has not expired (checked again immediately before the final send).
+    public func stillCurrent(_ parentId: String, generation seen: Int) -> Bool { generation == seen && live(parentId) != nil }
 }

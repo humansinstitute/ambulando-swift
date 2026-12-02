@@ -130,4 +130,46 @@ final class AppDataSourceSnapshotTests: XCTestCase {
         let afterReconnect = await tokens.fresh(parent)
         XCTAssertNil(afterReconnect)
     }
+
+    func testAGenerationGuardRefusesADecisionMadeBeforeAnInvalidationEvenIfAFreshCaptureLandsLater() async {
+        let tokens = AppDataSourceTokens()
+        await tokens.store(parent, token: 12, head: "h1")
+        let witness = await tokens.witness(parent)
+        XCTAssertEqual(witness?.token, 12)
+        let current = await tokens.stillCurrent(parent, generation: witness!.generation)
+        XCTAssertTrue(current)
+        await tokens.invalidate(parent)                        // a hint arrives while the command is still deciding
+        await tokens.store(parent, token: 13, head: "h2")      // and a newer capture lands before the send
+        let stale = await tokens.stillCurrent(parent, generation: witness!.generation)
+        XCTAssertFalse(stale, "the decision was made under an older generation: hold and decide again")
+        let again = await tokens.witness(parent)
+        XCTAssertEqual(again?.token, 13); XCTAssertNotEqual(again?.generation, witness?.generation)
+    }
+
+    private final class Mono: @unchecked Sendable {
+        private let lock = NSLock(); private var t: TimeInterval = 1000
+        var value: TimeInterval { lock.withLock { t } }
+        func advance(_ s: TimeInterval) { lock.withLock { t += s } }
+    }
+
+    func testALeaseExpiresOnTheMonotonicClockAndAColdLaunchHasNoLease() async {
+        let clock = Mono()
+        let tokens = AppDataSourceTokens(ttl: 30, clock: { clock.value })
+        await tokens.store(parent, token: 12, head: "h1")
+        let witness = await tokens.witness(parent)
+        XCTAssertEqual(witness?.token, 12)
+        clock.advance(29)
+        let early = await tokens.fresh(parent)
+        XCTAssertEqual(early, 12, "inside the lease")
+        clock.advance(2)
+        let late = await tokens.fresh(parent), lateWitness = await tokens.witness(parent), lateCurrent = await tokens.stillCurrent(parent, generation: witness!.generation)
+        XCTAssertNil(late); XCTAssertNil(lateWitness); XCTAssertFalse(lateCurrent, "an expired lease is never current, even with no invalidation")
+        // A new process starts with nothing: process memory only, nothing derived before the launch is trusted.
+        let cold = AppDataSourceTokens(ttl: 30, clock: { clock.value })
+        let coldToken = await cold.fresh(parent)
+        XCTAssertNil(coldToken)
+        await cold.store(parent, token: 13, head: "h2")
+        let renewed = await cold.fresh(parent)
+        XCTAssertEqual(renewed, 13)
+    }
 }

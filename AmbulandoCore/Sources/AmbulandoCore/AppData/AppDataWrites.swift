@@ -34,33 +34,46 @@ extension WriteSender {
         for (index, resource) in resources.enumerated() {
             guard let type = resource["resource_type"] as? String, let id = (resource["resource_id"] as? String)?.lowercased(),
                   let kind = ViewStateRecord.ResourceType(rawValue: type) else { continue }
+            var witnessed: Int?
             if kind == .file {
                 // File state travels in its own partition, only with release 2, an approved selection and a fresh complete capture.
-                guard profile.hasInbox, AppDataSourceSelections.files != nil, await AppDataSourceTokens.shared.fresh(id) != nil else { heldFile = true; continue }
+                guard profile.hasInbox, AppDataSourceSelections.files != nil, let witness = await AppDataSourceTokens.shared.witness(id) else { heldFile = true; continue }
+                witnessed = witness.generation
             }
             guard let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else { continue }
             let wanted = flexibleInt(resource["viewed_activity_version"]) ?? state.activityVersion
             let key = "\(index)"
             var settled = false
+            var written: AppDataInbox.Row?     // the row as the server stored it after THIS read's write (release 2), so the local inbox token follows it
             for attempt in 0..<3 where !settled {
                 let rows = try await c.queryPage(kind == .file ? .fileResourceViewState : .resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
                 if profile.hasInbox {
+                    // The canonical row as read now. If nothing needs writing (already read, current token) it is still the truth the card must show.
+                    written = rows.first.flatMap(AppDataInbox.Row.init)
                     // Release 2: the read also ends an unread override it covers and moves the inbox token, in the same write.
                     let plan: AppDataPlan
                     if let again = frozen.plan(key) {                       // an earlier attempt of this item: resend exactly what was stored
                         guard frozen.profile(key) == c.context.profile else { return Self.suspended("Read marks") }   // same profile header as the first send, or hold
+                        // A file read decided under one provider selection is never reinterpreted under another: hold the original bytes.
+                        if kind == .file, frozen.selection(key) != AppDataSourceSelections.files?.identity { return Self.fileInboxHeld }
                         plan = again
                     }
                     else {
                         let mutation = "\(item.id).\(index)" + (attempt == 0 ? "" : ".r\(attempt)")
                         guard case .write(let decided) = try AppDataInbox.plan(.view(observed: Int64(wanted)), existing: rows.first.flatMap(AppDataInbox.Row.init), expectedInboxVersion: 0,
                                                                               resource: .init(type: type, id: id, scopeId: scope, channelId: channel), mutationId: mutation) else { settled = true; break }
-                        try frozen.set(key, decided, profile: c.context.profile)
+                        try frozen.set(key, decided, profile: c.context.profile, selection: kind == .file ? AppDataSourceSelections.files?.identity : nil)
                         try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded())   // durable BEFORE the send
                         plan = decided
                     }
+                    // The capture must still be the one this read was decided under, checked again after every await and right before the send.
+                    if let witnessed, !(await AppDataSourceTokens.shared.stillCurrent(id, generation: witnessed)) { return Self.fileInboxHeld }
                     switch try await c.write(plan) {
-                    case .committed: settled = true
+                    case .committed(let row, _):
+                        settled = true
+                        // The committed row when the reply carries one; otherwise a canonical reread. Never the old local copy.
+                        if let parsed = row.flatMap(AppDataInbox.Row.init) { written = parsed }
+                        else { written = (try? await c.queryPage(kind == .file ? .fileResourceViewState : .resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5))?.upserts.first.flatMap(AppDataInbox.Row.init) }
                     // Explicit rejections only: the stored request is obsolete, so the next pass decides and stores a new one with a new id.
                     case .failed(409, "mutation_id_reused", _): return .conflict(message: "This read was already recorded differently. It will be checked again.")
                     case .conflict, .constraintViolation: frozen.clear(key); try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded()); continue
@@ -90,6 +103,18 @@ extension WriteSender {
                                            attentionActivityVersion: state.attentionActivityVersion, mentionActivityVersion: state.mentionActivityVersion,
                                            channelMentionsOnly: state.channelMentionsOnly, rowVersion: state.rowVersion, updatedAt: state.updatedAt)
             advanced.copyInbox(from: state)
+            // A read that ended an unread override moved the stored inbox token. Carrying the old local token would make the person's next Done or Mark unread look stale
+            // (a conflict that only adopts the stored state), so the acknowledgement brings the stored inbox state back with it.
+            if profile.hasInbox {
+                if let written {
+                    advanced.setInbox(written.inboxVersion, dismissedThrough: written.dismissedThrough.map(Int.init), unreadOverride: written.unreadOverride.map(Int.init))
+                    ack.viewStatesAuthoritative = true
+                } else {
+                    // No canonical row could be established (not even by a reread): the old local token is not trusted and an acknowledgement cannot clear a stored token,
+                    // so the item is retried (the committed write replays its receipt) until the canonical row can be read.
+                    return .retryable(status: 503, code: "inbox_state_unreadable", message: "Your inbox is being refreshed; will retry.")
+                }
+            }
             ack.viewStates.append(advanced)
         }
         // Other records of the item are done (a replay is a no-op); a held file read is retried with the item.
@@ -106,8 +131,10 @@ extension WriteSender {
         guard let type = p["resource_type"] as? String, let id = (p["resource_id"] as? String)?.lowercased(), let kind = ViewStateRecord.ResourceType(rawValue: type) else {
             return .permanent(status: nil, code: "inbox_not_supported", message: "This kind of update has no personal inbox state yet.")
         }
+        var witnessed: Int?
         if kind == .file {
-            guard AppDataSourceSelections.files != nil, await AppDataSourceTokens.shared.fresh(id) != nil else { return Self.fileInboxHeld }
+            guard AppDataSourceSelections.files != nil, let witness = await AppDataSourceTokens.shared.witness(id) else { return Self.fileInboxHeld }
+            witnessed = witness.generation
         }
         guard let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else {
             return .permanent(status: nil, code: nil, message: "This update is not available here.")
@@ -144,6 +171,8 @@ extension WriteSender {
             let plan: AppDataPlan
             if let again = frozen.plan("inbox") {
                 guard frozen.profile("inbox") == c.context.profile else { return Self.suspended("Inbox changes") }   // same profile header as the first send, or hold
+                // A file command decided under one provider selection is never reinterpreted under another: hold the original bytes.
+                if kind == .file, frozen.selection("inbox") != AppDataSourceSelections.files?.identity { return Self.fileInboxHeld }
                 plan = again
             }
             else {
@@ -152,11 +181,13 @@ extension WriteSender {
                 switch try AppDataInbox.plan(command, existing: existing, expectedInboxVersion: expected, resource: .init(type: type, id: id, scopeId: scope, channelId: channel), mutationId: mutation) {
                 case .noop, .conflict: return authoritative(existing)
                 case .write(let decided):
-                    try frozen.set("inbox", decided, profile: c.context.profile)
+                    try frozen.set("inbox", decided, profile: c.context.profile, selection: kind == .file ? AppDataSourceSelections.files?.identity : nil)
                     try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded())   // durable BEFORE the send
                     plan = decided
                 }
             }
+            // Nothing may have been invalidated since the decision (canonical await, local store, a hint or reconnect): re-checked right before the send.
+            if let witnessed, !(await AppDataSourceTokens.shared.stillCurrent(id, generation: witnessed)) { return Self.fileInboxHeld }
             switch try await c.write(plan) {
             case .committed(let row, _): return authoritative(row.flatMap(AppDataInbox.Row.init) ?? existing)
             // `mutation_id_reused` is NOT a plain CAS rejection: the same id may already have applied different bytes. The stored request is kept and

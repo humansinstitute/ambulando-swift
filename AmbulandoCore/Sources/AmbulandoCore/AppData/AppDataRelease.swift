@@ -11,16 +11,41 @@ public enum AppDataProfile: String, Sendable, CaseIterable, Hashable {
     /// `x-nstack-app-data-manifest-version: 2` on every v5 request.
     case v53 = "v5.3"
 
-    public var manifestVersion: String { self == .v52 ? "1" : "2" }
+    /// A DRAFT future read profile (manifest 3). It carries no production identity: its digest comes from `AppDataDraftProfiles`, which is EMPTY in production,
+    /// so no server answer can ever match it there. Tests and fixtures inject the exact reviewed digest and a (profile, storage) pair; the explicit compatibility
+    /// matrix still decides whether it is accepted.
+    case draft3 = "draft3"
+
+    public var manifestVersion: String { switch self { case .v52: "1"; case .v53: "2"; case .draft3: "3" } }
     public var manifestSha256: String {
-        self == .v52 ? "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91"
-                     : "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf"
+        switch self {
+        case .v52: "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91"
+        case .v53: "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf"
+        case .draft3: AppDataDraftProfiles.draft3Sha ?? ""
+        }
     }
     /// The header value that selects this profile, or nil for the headerless legacy profile.
     public var headerValue: String? { self == .v52 ? nil : manifestVersion }
     public var families: [AppDataFamily] { self == .v52 ? [.resourceViewState] : [.resourceViewState, .fileResourceViewState] }
     /// The viewer's personal inbox state is stored in App Data (the inbox PUT itself is unchanged: the server adapter routes it).
-    public var hasInbox: Bool { self == .v53 }
+    public var hasInbox: Bool { self != .v52 }
+}
+
+/// Where draft identities and pairs may be injected: only inside the isolated test bundle (`*.test`) or a unit-test process. A release build, the real app and any user
+/// setting can never reach them: the injection points below are no-ops everywhere else, so a draft digest, a (profile, storage) pair or a provider selection is
+/// never a trust bypass. (Reading them is always safe: with nothing injected the matrix is the explicit production one and the registry is empty.)
+public enum AppDataFixtureGate {
+    public static var open: Bool {
+        Bundle.main.bundleIdentifier?.hasSuffix(".test") == true || NSClassFromString("XCTestCase") != nil
+    }
+}
+
+/// The reviewed digest of a DRAFT read profile, set only by fixtures and tests (never in production, where it stays nil and the draft profile can match nothing).
+public enum AppDataDraftProfiles {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var sha: String?
+    public static var draft3Sha: String? { lock.withLock { sha } }
+    public static func inject3(sha value: String?) { guard value == nil || AppDataFixtureGate.open else { return }; lock.withLock { sha = value } }
 }
 
 /// The approved releases this client was built against. A workspace is generic only for a family of a known profile, and only while
@@ -38,7 +63,7 @@ public enum AppDataRelease {
 
     /// The profile a capabilities answer names, only when its version and digest are exactly one known pair.
     public static func profile(version: String, sha256: String) -> AppDataProfile? {
-        AppDataProfile.allCases.first { $0.manifestVersion == version && $0.manifestSha256 == sha256 }
+        AppDataProfile.allCases.first { !$0.manifestSha256.isEmpty && $0.manifestVersion == version && $0.manifestSha256 == sha256 }
     }
 }
 
@@ -98,7 +123,7 @@ public enum AppDataCompatibility {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var injected = Set<Pair>()
     /// Test and fixture seam for DRAFT pairs; production never injects anything.
-    public static func inject(_ pair: Pair) { lock.withLock { _ = injected.insert(pair) } }
+    public static func inject(_ pair: Pair) { guard AppDataFixtureGate.open else { return }; lock.withLock { _ = injected.insert(pair) } }
     public static func resetInjected() { lock.withLock { injected = [] } }
 
     public static func allows(_ profile: AppDataProfile, storage: String?) -> Bool {

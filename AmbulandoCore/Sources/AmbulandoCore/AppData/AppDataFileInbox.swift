@@ -4,7 +4,11 @@ import Foundation
 /// approved; while nil no file state exists, no file command is accepted and no snapshot request is made.
 public struct AppDataSourceSelection: Sendable, Equatable {
     public let alias: String, profileHeader: String
-    public init(alias: String, profileHeader: String) { self.alias = alias; self.profileHeader = profileHeader }
+    /// The approved provider's checksum (the installation-approved immutable identity behind the alias).
+    public let providerChecksum: String
+    public init(alias: String, profileHeader: String, providerChecksum: String = "") { self.alias = alias; self.profileHeader = profileHeader; self.providerChecksum = providerChecksum }
+    /// What a stored file command is bound to: a command decided under one selection is never reinterpreted under another.
+    public var identity: String { "\(alias)|\(profileHeader)|\(providerChecksum)" }
 }
 
 public enum AppDataSourceSelections {
@@ -13,6 +17,7 @@ public enum AppDataSourceSelections {
     public static var files: AppDataSourceSelection? { lock.withLock { current } }
     /// Enables (or with nil disables) file inbox cards. Allows the alias for the signable path in the same step.
     public static func setFiles(_ selection: AppDataSourceSelection?) {
+        guard selection == nil || AppDataFixtureGate.open else { return }   // fixture/test only: never reachable in the real app
         lock.withLock { current = selection }
         if let selection { AppDataSourceAliases.allow(selection.alias) } else { AppDataSourceAliases.reset() }
     }
@@ -27,7 +32,7 @@ extension TowerAPI {
     public func fileInboxStates(files: [FileRecord], workspaceId: String, appNpub: String, now: Date, limit: Int = 60) async -> [ViewStateRecord] {
         guard let selection = AppDataSourceSelections.files else { return [] }
         let access = await appDataAccess(.fileResourceViewState, workspaceId: workspaceId, appNpub: appNpub)
-        guard access.route == .generic, access.profile == .v53, let client = access.client,
+        guard access.route == .generic, access.profile?.families.contains(.fileResourceViewState) == true, let client = access.client,
               let rows = try? await client.readAll(.fileResourceViewState).upserts else { return [] }
         var stored: [String: AppDataInbox.Row] = [:]
         for row in rows { if let typed = row.typedObject, let id = (typed["resource_id"] as? String)?.lowercased(), let parsed = AppDataInbox.Row(row) { stored[id] = parsed } }

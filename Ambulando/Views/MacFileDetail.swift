@@ -32,6 +32,8 @@ struct MacFileDetail: View {
     @State private var downloading = false
     @State private var downloadError: String?
     @State private var savedDownload: URL?
+    /// The account/workspace boundary this screen opened under; a decode that finishes under another one never counts as a read.
+    @State private var openedBoundary: WorkspaceBoundary?
 
     private static let railWidth: CGFloat = 900
 
@@ -57,7 +59,7 @@ struct MacFileDetail: View {
         .fixtureLabel()
         .navigationTitle(snapshot.value.file?.displayName ?? "File")
         .quickLookPreview($quickLook)
-        .task { start() }
+        .task { openedBoundary = model.selectedWorkspaceBoundary; start() }
         .onChange(of: snapshot.value.file?.id) { _, _ in autoPreview() }
         .onChange(of: model.isUnlocked) { _, unlocked in if unlocked { autoPreview() } else { fetchTask?.cancel(); local = nil } }
         .onDisappear { downloadTask?.cancel(); fetchTask?.cancel() }
@@ -156,7 +158,10 @@ struct MacFileDetail: View {
             } else if !model.isUnlocked {
                 note(badge: FileKind.badge(file), "Unlock to preview this file.")
             } else if let cached {
-                MacFilePreview(url: cached, file: file).accessibilityIdentifier("file.previewView")
+                // A file read is recorded only when the CURRENT record's verified copy has actually decoded; a failed or withheld preview, or a
+                // copy that is not this record, never counts. (Mac has no historical-version viewer, so none can reach here.)
+                MacFilePreview(url: cached, file: file, onDecoded: { markReadIfStillCurrent(file) })
+                    .accessibilityIdentifier("file.previewView")
             } else if loading {
                 VStack(spacing: 10) { ProgressView().controlSize(.small); Text("Loading preview…") }
                     .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
@@ -186,6 +191,12 @@ struct MacFileDetail: View {
             Text(text).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).multilineTextAlignment(.center).frame(maxWidth: 320)
         }
         .padding()
+    }
+
+    /// A decoded preview counts as the person's read only while this screen is still the current one for the same account, workspace, unlock and record revision.
+    private func markReadIfStillCurrent(_ file: FileRecord) {
+        guard model.previewMayMarkRead(file, current: snapshot.value.file, workspace: workspace, boundary: openedBoundary) else { return }
+        model.markViewed(.file, file.id, in: workspace)
     }
 
     /// Previewable files up to the cap are fetched when the screen opens.
@@ -334,6 +345,8 @@ struct MacFilePreview: View {
 
     let url: URL
     let file: FileRecord
+    /// Called once an image, PDF or text has decoded and was handed to the view (not proof that it has been drawn), never for an unavailable or failed one, and never after cancellation.
+    var onDecoded: (() -> Void)? = nil
     @State private var content: Content?
 
     enum Content {
@@ -399,7 +412,14 @@ struct MacFilePreview: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: url) { content = await Self.load(url: url, file: file) }
+        .task(id: url) {
+            let loaded = await Self.load(url: url, file: file)
+            // A task cancelled while loading (navigation, another file, a new URL) neither shows nor reports anything.
+            guard !Task.isCancelled else { return }
+            content = loaded
+            if case .unavailable = loaded { return }
+            onDecoded?()    // the content decoded and was handed to the view; that it has been drawn is not claimed
+        }
     }
 
     static func load(url: URL, file: FileRecord) async -> Content {
@@ -454,3 +474,15 @@ private struct PDFPreview: NSViewRepresentable {
     }
 }
 #endif
+
+extension AppModel {
+    /// Whether a file preview that has just decoded may count as the person's read: the app is unlocked, the same account/workspace is still selected, this file is still the
+    /// screen on top of the Files path, and the stored record is still the revision (row version, checksum, not archived) that was decoded. Anything else (navigated away,
+    /// switched workspace, locked, replaced or revoked) leaves the file unread.
+    func previewMayMarkRead(_ file: FileRecord, current: FileRecord?, workspace: WorkspaceRecord, boundary: WorkspaceBoundary?) -> Bool {
+        guard isUnlocked, let boundary, selectedWorkspaceBoundary == boundary, selectedWorkspace?.id == workspace.id, selectedWorkspace?.appNpub == workspace.appNpub,
+              let key = Self.pathKey(mode), self[keyPath: key].last == .file(workspaceId: workspace.id, fileId: file.id),
+              let current, current.id == file.id, current.rowVersion == file.rowVersion, current.sha256 == file.sha256, !current.archived else { return false }
+        return true
+    }
+}

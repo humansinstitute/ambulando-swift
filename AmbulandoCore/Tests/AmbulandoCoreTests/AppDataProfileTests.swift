@@ -433,4 +433,47 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertEqual(w.winns.profileHeaders.last ?? nil, "2", "the original profile header")
         XCTAssertEqual(w.winns.rowsOf(table).first?["inbox_version"] as? Int, 1, "applied once")
     }
+
+    /// The same read-acknowledgement path serves threads, tasks and documents (the file test covers it for files). Unread -> read -> the next Done is decided against the stored token.
+    func testAfterAReadTheNextDoneOnATaskUsesTheStoredTokenAndIsWrittenNotSwallowed() async throws {
+        let w = try await world(storage: 2)
+        try await seed(w)
+        try await delivered(w, ["expected_inbox_version": 0, "unread": true, "observed_activity_version": 20], id: "unread-a")
+        XCTAssertEqual(stored(w)?["inbox_unread_activity_version"] as? String, "20")
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "read-a", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: H.task, payload: [
+            "resources": [["resource_type": "task", "resource_id": H.task, "viewed_activity_version": 20] as [String: any Sendable]] as [any Sendable]]))
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertEqual(stored(w)?["inbox_version"] as? Int, 2, "the read ended the override and moved the stored token")
+        let local = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .task, id: H.task)
+        XCTAssertEqual(local?.inboxVersion, 2, "the local card carries the stored token the read produced")
+        XCTAssertNil(local?.inboxUnreadActivityVersion)
+        // The person now acts on that card: Done is decided against token 2, so it is written (token 3), not swallowed as a stale-token conflict.
+        try await delivered(w, ["expected_inbox_version": 2, "dismissed_activity_version": 20, "observed_activity_version": 20], id: "done-a")
+        XCTAssertEqual(stored(w)?["inbox_dismissed_activity_version"] as? String, "20")
+        XCTAssertEqual(stored(w)?["inbox_version"] as? Int, 3)
+        // Concurrency guard unchanged: a card still showing the OLD token (1) is a stale decision and writes nothing.
+        let writes = w.winnsWrites()
+        try await delivered(w, ["expected_inbox_version": 1, "dismissed_activity_version": 25, "observed_activity_version": 25], id: "done-stale")
+        XCTAssertEqual(w.winnsWrites(), writes, "a decision made against a token older than the stored one still conflicts and writes nothing")
+    }
+
+    /// A read that needs no write (the server already holds the watermark and no override) must still bring the canonical inbox state to a card whose local copy is stale.
+    func testANoOpReadStillAcknowledgesTheCanonicalRowSoAStaleLocalCardCannotStayStale() async throws {
+        let w = try await world(storage: 2)
+        var state = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .task, resourceId: H.task, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                                    activityVersion: 20, viewedActivityVersion: 20, attentionActivityVersion: 20, rowVersion: 1, updatedAt: "2026-11-02T10:00:00.000Z")
+        state.setInbox(1, dismissedThrough: nil, unreadOverride: 20)           // the local card still shows a marker and token 1
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: Fixtures.workspaceId2, [state], complete: false)
+        // Another device already read it: stored watermark 20, marker cleared, token 3.
+        var data = H.viewData(H.task, viewed: "20"); data["inbox_version"] = 3; data["inbox_dismissed_activity_version"] = NSNull(); data["inbox_unread_activity_version"] = NSNull()
+        w.winns.external(table, id: AppDataCodec.NewRowKey.resourceViewState(type: "task", resourceId: H.task), data: data)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "read-noop", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: H.task, payload: [
+            "resources": [["resource_type": "task", "resource_id": H.task, "viewed_activity_version": 20] as [String: any Sendable]] as [any Sendable]]))
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertEqual(w.winnsWrites(), 0, "nothing needed writing")
+        let local = try await w.winnsStore.reader.viewState(workspaceId: Fixtures.workspaceId2, type: .task, id: H.task)
+        XCTAssertEqual(local?.inboxVersion, 3, "the canonical token replaced the stale local one")
+        XCTAssertNil(local?.inboxUnreadActivityVersion, "and the stale marker is gone")
+        XCTAssertTrue(local?.supportsInbox ?? false)
+    }
 }
