@@ -131,10 +131,16 @@ struct TasksView: View {
                             context: WorkContext(scopeId: row.task.scopeId, channelId: row.task.channelId), parentTaskId: row.id, parentChannelId: row.task.channelId)
         }
         .refreshable { model.openTasks(workspace, scopeId: scopeId, force: true) }
-        .task(id: model.context) {
+        .task(id: model.tasksPath.first == .reminders(workspaceId: workspace.id) ? nil : model.context) {
+            // The navigation root may mount underneath Note to Self. It must not start a workspace task scan.
+            guard model.mode == .tasks, model.tasksPath.first != .reminders(workspaceId: workspace.id) else { snapshot.stop(); return }
             start(); model.openTasks(workspace, scopeId: scopeId)
         }
-        .onChange(of: model.identity) { _, state in if case .unlocked = state { model.openTasks(workspace, scopeId: scopeId) } }
+        .onChange(of: model.identity) { _, state in
+            if case .unlocked = state, model.mode == .tasks, model.tasksPath.first != .reminders(workspaceId: workspace.id) {
+                model.openTasks(workspace, scopeId: scopeId)
+            }
+        }
     }
 
     private var boardFeedback: some View {

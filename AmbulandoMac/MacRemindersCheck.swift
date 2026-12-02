@@ -2,216 +2,135 @@
 import AppKit
 import AmbulandoCore
 
-// Task-owned opt-in transport delay, switched only after the cache is populated.
+// Transport delay remains opt-in and belongs only to the isolated Test fixture.
 enum MacRemindersFixture {
     static let slowTransport = MacRegressionMemory<Bool>()
+    static let reads = MacPersonalTaskReads()
+}
+
+final class MacPersonalTaskReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String] = []
+    func record(_ request: URLRequest) {
+        guard request.httpMethod == "GET", let path = request.url?.path,
+              path.contains("/channels/"), path.hasSuffix("/tasks") else { return }
+        lock.withLock { paths.append(path) }
+    }
+    func reset() { lock.withLock { paths.removeAll() } }
+    func snapshot() -> [String] { lock.withLock { paths } }
 }
 
 extension MacThreadRegression {
     static func remindersCheck(_ window: NSWindow, model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let fixture = model.fixture,
               let workspace = model.selectedWorkspace, let store = model.store, let connection = model.connection,
-              let manager = model.manager, let sync = model.sync else { throw Failure(description: "isolated Test fixture required") }
+              let manager = model.manager, let sync = model.sync, let writes = model.writes else {
+            throw Failure(description: "isolated Test fixture required")
+        }
         print("REMINDERS_FIXTURE_DIRECTORY \(fixture.directory.path)")
         let board = try await manager.createDirectMessage(connection, workspace, scopeId: FixtureTower.scopeDMs, participantNpub: connection.signerNpub)
-        let personal = fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal reminder", state: "ready", assignee: connection.signerNpub)
-        let other = fixture.tower.work.seedTask(scope: FixtureTower.scopeAmbulando, channel: FixtureTower.generalChannel, title: "Shared reminder", state: "new", assignee: connection.signerNpub)
-        fixture.tower.work.seedTask(scope: FixtureTower.scopeAmbulando, channel: FixtureTower.designChannel, title: "Other person excluded", state: "ready", assignee: FixtureTower.ana)
-        await sync.refreshTasks(connection, workspace, force: true)
-        for _ in 0..<150 {
-            if try await store.reader.task(workspaceId: workspace.id, id: personal) != nil,
-               try await store.reader.task(workspaceId: workspace.id, id: other) != nil { break }
-            try await Task.sleep(for: .milliseconds(30))
-        }
+        let personal = fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal unassigned", state: "ready")
+        fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal blocked", state: "blocked")
+        fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal review", state: "review")
+        fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal backlog", state: "backlog")
+        fixture.tower.work.seedTask(scope: board.scopeId, channel: board.id, title: "Personal completed", state: "done")
+        fixture.tower.work.seedTask(scope: FixtureTower.scopeAmbulando, channel: FixtureTower.generalChannel, title: "Shared assigned excluded", state: "new", assignee: connection.signerNpub)
+        await sync.refreshPersonalTasks(connection, workspace, force: true)
+        await sync.engine.waitUntilIdle()
         let cached = try await store.reader.task(workspaceId: workspace.id, id: personal)
-        try require(cached != nil, "cache populated before delayed navigation")
+        try require(cached != nil, "canonical personal cache populated")
         model.showWorkspaceHome(); await settle()
-        MacRemindersFixture.slowTransport.save(true)
-        let started = ContinuousClock.now
-        try press(window, "sidebar.reminders")
-        let routed = started.duration(to: .now)
-        try require(model.remindersSelected, "actual click sets destination synchronously")
-        for _ in 0..<35 {
-            if find(window, "reminder.Personal reminder") != nil { break }
-            try await Task.sleep(for: .milliseconds(20))
+        model.selectContext(WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel))
+        await settle()
+        await sync.engine.waitUntilIdle() // Settle the existing Home/Deck refresh before attributing entry work.
+        MacRemindersFixture.reads.reset()
+        var entryReads: [String] = []
+        var firstExitObservers: Int?
+        for visit in 1...6 {
+            MacRemindersFixture.slowTransport.save(true)
+            let context = model.context
+            let readStart = MacRemindersFixture.reads.snapshot().count
+            let started = ContinuousClock.now
+            try press(window, "sidebar.reminders")
+            let routed = started.duration(to: .now)
+            try require(model.remindersSelected, "sidebar opens destination synchronously")
+            try require(model.context == context, "personal navigation preserves sidebar context")
+            try await waitFor(window, "reminder.Personal unassigned", "cached personal task", seconds: 2)
+            let populated = started.duration(to: .now)
+            try require(populated < .milliseconds(750), "cached row visible within750ms with delayed transport")
+            try require(find(window, "reminder.Shared assigned excluded") == nil && find(window, "reminders.other") == nil,
+                        "no workspace aggregation")
+            for title in ["Personal blocked", "Personal review", "Personal backlog"] {
+                try require(find(window, "reminder.\(title)") != nil, "normal open states include \(title)")
+            }
+            try require(find(window, "reminder.Personal completed") == nil, "completed hidden by default")
+            await sync.engine.waitUntilIdle()
+            entryReads += MacRemindersFixture.reads.snapshot().dropFirst(readStart)
+            MacRemindersFixture.slowTransport.save(false)
+            let exitStart = ContinuousClock.now
+            model.showWorkspaceHome()
+            let exited = exitStart.duration(to: .now)
+            await settle()
+            await sync.engine.waitUntilIdle() // Home owns its independent broad refresh; measure it separately.
+            let observers = await store.changes.observerCount
+            if let firstExitObservers { try require(observers <= firstExitObservers + 1, "repeated exits do not accumulate observers") }
+            else { firstExitObservers = observers }
+            print("REMINDERS_OBSERVERS visit=\(visit) afterExit=\(observers)")
+            print("REMINDERS_NAV visit=\(visit) route=\(routed) cachedRow=\(populated) exitDispatch=\(exited)")
         }
-        let populated = started.duration(to: .now)
-        print("REMINDERS_TIMING delayed1500ms route=\(routed) firstCachedRow=\(populated)")
-        try require(populated < .milliseconds(750), "cached row visible within750ms while network delayed")
-        try require(find(window, "reminders.list") != nil && find(window, "reminders.divider") != nil, "native list with divider")
-        try require(find(window, "reminder.Shared reminder") != nil, "cross-channel own task included")
-        try require(find(window, "reminder.Other person excluded") == nil, "other assignee excluded")
-        try snapshot(window, model: model, name: "reminders-list")
+        let allReads = MacRemindersFixture.reads.snapshot()
+        let navigationReads = entryReads
+        print("REMINDERS_HOME_BOUNDARY channelTaskGETs=\(allReads.count - entryReads.count) outsideEntryWindows; Home refresh drained between visits")
+        try require(navigationReads.allSatisfy { $0.hasSuffix("/channels/\(board.id)/tasks") }, "actual sidebar visits never fetch unrelated channel tasks")
+        try require(navigationReads.count <= 1, "actual sidebar visits reuse fresh canonical cache")
+        print("REMINDERS_READS sixActualEntries channelTaskGETs=\(navigationReads.count) unrelated=0")
         MacRemindersFixture.slowTransport.save(false)
         fixture.offline = true
-        model.showWorkspaceHome(); await settle()
-        let offlineStart = ContinuousClock.now
-        try press(window, "sidebar.reminders")
-        try await waitFor(window, "reminder.Personal reminder", "offline cached list", seconds: 2)
-        print("REMINDERS_TIMING offlineCached=\(offlineStart.duration(to: .now))")
-        try press(window, "reminder.Personal reminder")
-        try await waitFor(window, "task.assignee", "existing task detail")
-        try require(model.tasksPath.last == .task(workspaceId: workspace.id, taskId: personal), "canonical detail identity")
-        try press(window, "task.assignee")
-        let picker = try await assigneeWindow()
-        try await searchAssignee(picker, "Ana")
-        try require(find(picker, "task.assignee.option.\(FixtureTower.ana)") != nil, "display name filters eligible member")
-        try require(find(picker, "task.assignee.option.\(FixtureTower.rick)") == nil, "unmatched agent hidden")
-        try press(picker, "task.assignee.cancel"); await settle()
-        let afterCancel = try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id, targetId: personal)
-        try require(afterCancel.isEmpty, "cancel never queues assignment")
-        try press(window, "task.assignee")
-        let picker2 = try await assigneeWindow()
-        try await searchAssignee(picker2, "Ana")
-        try snapshot(picker2, model: model, name: "assignee-typeahead")
-        try press(picker2, "task.assignee.option.\(FixtureTower.ana)")
-        try press(picker2, "task.assignee.save"); await settle()
-        model.tasksPath.removeLast(); await settle()
-        try require(find(window, "reminder.Personal reminder") == nil, "offline reassignment removes row immediately")
-        let queued = try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id, targetId: personal)
-        try require(queued.contains { $0.kind == .taskAssign && $0.isPending }, "existing durable assignment queue")
-        fixture.offline = false
-        await model.writes?.kick(connection, force: true)
-        for _ in 0..<100 {
-            let current = try await store.reader.task(workspaceId: workspace.id, id: personal)
-            if current?.assignedToNpub == FixtureTower.ana { break }
-            try await Task.sleep(for: .milliseconds(40))
-        }
-        let assigned = try await store.reader.task(workspaceId: workspace.id, id: personal)
-        try require(assigned?.assignedToNpub == FixtureTower.ana, "selection persisted through existing sender")
-        fixture.tower.work.externalTaskEdit(personal, fields: ["assigned_to_npub": connection.signerNpub])
-        await sync.refreshTasks(connection, workspace, force: true)
-        try await waitFor(window, "reminder.Personal reminder", "live reassignment restores row", seconds: 10)
-        fixture.tower.work.externalTaskEdit(personal, fields: ["state": "review"])
-        await sync.refreshTasks(connection, workspace, force: true)
-        for _ in 0..<100 {
-            if find(window, "reminder.Personal reminder") == nil { break }
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        try require(find(window, "reminder.Personal reminder") == nil, "live review status removes row")
-        // Keyboard staging uses the real field editor and SwiftUI submit/key handlers.
-        fixture.offline = true
-        try press(window, "reminder.Shared reminder")
-        try await waitFor(window, "task.assignee", "shared task detail")
-        try press(window, "task.assignee")
-        let keyboardPicker = try await assigneeWindow()
-        try await searchAssignee(keyboardPicker, "Rick")
-        try reminderKey(keyboardPicker, key: "\u{f701}", code: 125, modifiers: [])
-        await settle()
-        try reminderKey(keyboardPicker, key: "\u{f700}", code: 126, modifiers: [])
-        await settle()
-        try reminderKey(keyboardPicker, key: "\r", code: 36, modifiers: [])
-        await settle()
-        let directory = try await store.reader.directoryMembers(workspaceId: workspace.id)
-        let people = try await store.reader.people(workspaceId: workspace.id)
-        let expected = directory.first { people.person($0.npub).name.localizedStandardContains("Rick") || $0.label.localizedStandardContains("Rick") || $0.npub.localizedCaseInsensitiveContains("Rick") }
-        try require(expected != nil, "eligible keyboard option")
-        try press(keyboardPicker, "task.assignee.save"); await settle(); await settle()
-        let keyboardWrites = try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id, targetId: other)
-        guard let keyboardWrite = keyboardWrites.first(where: { $0.kind == .taskAssign }) else { throw Failure(description: "keyboard selection must queue assignment") }
-        try require(keyboardWrite.string("assigned_to_npub") == expected?.npub, "Up/Down/Return staged the highlighted option")
-        let allAssignments = try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id).filter { $0.kind == .taskAssign }
-        let firstUnchanged = try await store.reader.task(workspaceId: workspace.id, id: personal)
-        try require(allAssignments.map(\.targetId) == [other] && firstUnchanged?.assignedToNpub == connection.signerNpub,
-            "only the second task receives the keyboard assignment; first task remains unchanged")
-        // The canonical queue failure is the existing sender's rollback boundary. No fake UI state is substituted.
-        try await store.writer.markWrite(id: keyboardWrite.id, state: .failed, status: 403, code: "forbidden", error: "Synthetic assignment rejected")
+        model.showReminders()
+        try await waitFor(window, "reminder.Personal unassigned", "offline cached list")
+        try press(window, "reminders.completed"); await settle()
+        try await waitFor(window, "reminder.Personal completed", "Show completed uses original records")
+        try snapshot(window, model: model, name: "personal-tasks-completed")
+        try press(window, "reminders.completed"); await settle()
+        try press(window, "reminder.Personal unassigned")
+        try await waitFor(window, "task.state", "existing task detail and completion control")
+        try require(model.tasksPath.last == .task(workspaceId: workspace.id, taskId: personal), "original task detail identity")
+        // Exercise the same durable sender used by the task detail's state menu, while offline.
+        try await writes.submit(WriteIntent(kind: .taskState, targetId: personal, payload: ["state": "done"]), connection: connection, workspace: workspace)
         model.tasksPath.removeLast(); await settle(); await settle()
-        try await waitFor(window, "reminder.Shared reminder", "failed assignment rolls back to list")
-        try require(containsText(window, "Synthetic assignment rejected"), "failed write visibly explained")
-        try await store.writer.discardWrite(id: keyboardWrite.id)
-        try press(window, "reminder.Shared reminder")
-        try await waitFor(window, "task.assignee", "unassign detail")
-        try press(window, "task.assignee")
-        let escapePicker = try await assigneeWindow()
-        try reminderKey(escapePicker, key: "\u{1b}", code: 53, modifiers: [])
-        await settle(); await settle()
-        try require(!NSApp.windows.contains { $0.isVisible && find($0, "task.assignee.search") != nil }, "Escape cancels picker")
-        try press(window, "task.assignee")
-        let unassignPicker = try await assigneeWindow()
-        try press(unassignPicker, "task.assignee.unassign")
-        try press(unassignPicker, "task.assignee.save"); await settle(); await settle()
-        model.tasksPath.removeLast(); await settle()
-        try require(find(window, "reminder.Shared reminder") == nil, "pending unassign removes row")
+        try require(find(window, "reminder.Personal unassigned") == nil, "pending completion removes open row")
+        try press(window, "reminders.completed"); await settle()
+        try await waitFor(window, "reminder.Personal unassigned", "pending completion retained under Show completed")
+        let pending = try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id, targetId: personal)
+        try require(pending.contains { $0.kind == .taskState && $0.isPending }, "canonical completion queue retained")
         fixture.offline = false
-        await model.writes?.kick(connection, force: true)
-        for _ in 0..<100 {
-            if try await store.reader.task(workspaceId: workspace.id, id: other)?.assignedToNpub == nil { break }
-            try await Task.sleep(for: .milliseconds(40))
-        }
-        let unassigned = try await store.reader.task(workspaceId: workspace.id, id: other)
-        try require(unassigned?.assignedToNpub == nil, "unassign persisted")
-        // Tombstone/access notification reaches the active query, not just a reopened destination.
-        fixture.tower.work.externalTaskEdit(personal, fields: ["state": "ready"])
-        await sync.refreshTasks(connection, workspace, force: true)
-        try await waitFor(window, "reminder.Personal reminder", "ready state restores row", seconds: 10)
-        fixture.offline = true
+        await writes.kick(connection, force: true)
+        await sync.engine.waitUntilIdle()
+        let completed = try await store.reader.task(workspaceId: workspace.id, id: personal)
+        try require(completed?.state == "done", "completion persisted on original task")
         try await store.writer.applyTombstones(workspaceId: workspace.id, [.task(personal)])
         await settle(); await settle()
-        try require(find(window, "reminder.Personal reminder") == nil, "active query removes access-deleted task")
-        fixture.offline = false
-        fixture.tower.work.externalTaskEdit(other, fields: ["assigned_to_npub": connection.signerNpub])
-        await sync.refreshTasks(connection, workspace, force: true)
-        try await waitFor(window, "reminder.Shared reminder", "populated list before lock and workspace switch", seconds: 10)
+        try require(find(window, "reminder.Personal unassigned") == nil, "active query hides revoked task")
+        try snapshot(window, model: model, name: "personal-tasks-open")
+        model.tasksPath = []
+        try await waitFor(window, "tasks.new", "popping personal list restores ordinary Tasks root")
+        model.showReminders()
+        try await waitFor(window, "reminder.Personal blocked", "personal list reopens after root pop")
         fixture.offline = true
         await model.lock(); await settle()
-        try require(find(window, "reminder.Shared reminder") == nil, "lock immediately hides populated cached row")
+        try require(find(window, "reminder.Personal blocked") == nil, "lock hides personal rows")
         await model.unlock(pin: FixtureEnvironment.pin)
         model.showReminders()
-        try await waitFor(window, "reminder.Shared reminder", "unlock restores same workspace cache", seconds: 10)
-        try press(window, "reminder.Shared reminder")
-        try await waitFor(window, "task.assignee", "populated task before workspace switch")
-        try press(window, "task.assignee")
-        _ = try await assigneeWindow()
+        try await waitFor(window, "reminder.Personal blocked", "same account offline cache restored", seconds: 10)
         model.selectWorkspace(FixtureTower.lab)
         for _ in 0..<100 {
             if model.selectedWorkspace?.id == FixtureTower.lab { break }
             try await Task.sleep(for: .milliseconds(30))
         }
-        try require(model.selectedWorkspace?.id == FixtureTower.lab && find(window, "reminder.Shared reminder") == nil, "workspace switch excludes old rows")
-        for _ in 0..<25 {
-            if !NSApp.windows.contains(where: { $0.isVisible && find($0, "task.assignee.search") != nil }) { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        try require(!NSApp.windows.contains { $0.isVisible && find($0, "task.assignee.search") != nil }, "workspace boundary clears open assignee picker")
-        model.showReminders(); await settle()
-        try require(find(window, "reminder.Personal reminder") == nil, "new workspace reminder query isolated")
-        await model.lock(); await settle()
-        try require(find(window, "reminder.Personal reminder") == nil && find(window, "reminder.Shared reminder") == nil, "lock hides cached rows")
-        print("REMINDERS_PASS delayed/offline cache list; own cross-channel partition; canonical detail; avatar typeahead filter/cancel/select/offline persistence; keyboard arrows/Return/Escape; failure rollback; unassign; live reassignment/status/tombstone; workspace switch/lock")
-
-    }
-
-    /// Deliver native events to the real popover window. The unsigned Test app cannot claim
-    /// global keyboard focus on every host; posting to NSApp would send to another app/window.
-    private static func reminderKey(_ window: NSWindow, key: String, code: UInt16, modifiers: NSEvent.ModifierFlags) throws {
-        for kind in [NSEvent.EventType.keyDown, .keyUp] {
-            guard let event = NSEvent.keyEvent(with: kind, location: .zero, modifierFlags: modifiers,
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code) else { throw Failure(description: "native keyboard event") }
-            if kind == .keyDown, let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
-                editor.interpretKeyEvents([event])
-            } else { window.sendEvent(event) }
-        }
-    }
-
-    private static func assigneeWindow() async throws -> NSWindow {
-        for _ in 0..<50 {
-            if let window = NSApp.windows.first(where: { $0.isVisible && find($0, "task.assignee.search") != nil }) { return window }
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        throw Failure(description: "Missing native assignee popover")
-    }
-
-    private static func searchAssignee(_ window: NSWindow, _ query: String) async throws {
-        func fields(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields) }
-        guard let node = find(window, "task.assignee.search"), let content = window.contentView else { throw Failure(description: "search field") }
-        let bounds = frame(of: node), center = NSPoint(x: bounds.midX, y: bounds.midY)
-        guard let field = node as? NSTextField ?? fields(content).first(where: { $0.isEditable && window.convertToScreen($0.convert($0.bounds, to: nil)).contains(center) }) else { throw Failure(description: "native search NSTextField") }
-        window.makeFirstResponder(field)
-        guard let editor = field.currentEditor() as? NSTextView else { throw Failure(description: "search field editor") }
-        editor.selectAll(nil); editor.insertText(query, replacementRange: editor.selectedRange())
-        await settle()
+        model.showReminders(); await settle(); await settle()
+        try require(find(window, "reminder.Personal blocked") == nil, "workspace boundary excludes old rows")
+        fixture.offline = false
+        print("REMINDERS_PASS six delayed cached entry/exit loops; unassigned and all normal open states; no shared aggregation; Show completed; canonical detail; durable offline completion; tombstone; lock and workspace boundary. Synthetic fixture, not live MacBook acceptance.")
     }
 }
 #endif

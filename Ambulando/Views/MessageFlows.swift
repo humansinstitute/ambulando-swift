@@ -134,7 +134,6 @@ extension AppModel {
         if fileNappletNavigation?({ self.showReminders() }) == true { return }
         lockedView = nil
         focusedThread = nil
-        selectContext(.home)
         tasksPath = [.reminders(workspaceId: workspace.id)]
         show(.tasks)
     }

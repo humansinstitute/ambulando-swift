@@ -551,6 +551,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         #if os(macOS) && DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRemindersCheck") { MacRemindersFixture.reads.record(request) }
         if let status = MacGoalMentionFixture.fileStatus.load(),
            request.url?.path.hasSuffix("/channels/\(FixtureTower.generalChannel)/files") == true {
             return (try JSONSerialization.data(withJSONObject: ["code": "unavailable"]), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
