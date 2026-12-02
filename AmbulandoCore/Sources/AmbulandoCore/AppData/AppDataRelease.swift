@@ -11,17 +11,11 @@ public enum AppDataProfile: String, Sendable, CaseIterable, Hashable {
     /// `x-nstack-app-data-manifest-version: 2` on every v5 request.
     case v53 = "v5.3"
 
-    /// A DRAFT future read profile (manifest 3). It carries no production identity: its digest comes from `AppDataDraftProfiles`, which is EMPTY in production,
-    /// so no server answer can ever match it there. Tests and fixtures inject the exact reviewed digest and a (profile, storage) pair; the explicit compatibility
-    /// matrix still decides whether it is accepted.
-    case draft3 = "draft3"
-
-    public var manifestVersion: String { switch self { case .v52: "1"; case .v53: "2"; case .draft3: "3" } }
+    public var manifestVersion: String { switch self { case .v52: "1"; case .v53: "2" } }
     public var manifestSha256: String {
         switch self {
         case .v52: "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91"
         case .v53: "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf"
-        case .draft3: AppDataDraftProfiles.draft3Sha ?? ""
         }
     }
     /// The header value that selects this profile, or nil for the headerless legacy profile.
@@ -32,20 +26,11 @@ public enum AppDataProfile: String, Sendable, CaseIterable, Hashable {
 }
 
 /// Where draft identities and pairs may be injected: only inside the isolated test bundle (`*.test`) or a unit-test process. A release build, the real app and any user
-/// setting can never reach them: the injection points below are no-ops everywhere else, so a draft digest, a (profile, storage) pair or a provider selection is
-/// never a trust bypass. (Reading them is always safe: with nothing injected the matrix is the explicit production one and the registry is empty.)
+/// setting can never reach them: the injection points below are no-ops everywhere else, so a (profile, storage) pair is never a trust bypass. (Reading them is always safe: with nothing injected the matrix is the explicit production one and the registry is empty.)
 public enum AppDataFixtureGate {
     public static var open: Bool {
         Bundle.main.bundleIdentifier?.hasSuffix(".test") == true || NSClassFromString("XCTestCase") != nil
     }
-}
-
-/// The reviewed digest of a DRAFT read profile, set only by fixtures and tests (never in production, where it stays nil and the draft profile can match nothing).
-public enum AppDataDraftProfiles {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var sha: String?
-    public static var draft3Sha: String? { lock.withLock { sha } }
-    public static func inject3(sha value: String?) { guard value == nil || AppDataFixtureGate.open else { return }; lock.withLock { sha = value } }
 }
 
 /// The approved releases this client was built against. A workspace is generic only for a family of a known profile, and only while
@@ -124,7 +109,6 @@ public enum AppDataCompatibility {
 
     /// What this build was validated against: release 1 on storage 1 (or none) and 2; release 2 on storage 2 and on storage 3 with the exact digest above. NOTHING ELSE: release 1
     /// on storage 3, release 2 behind any other storage-3 digest, and every later storage manifest hold this build (queue retained, no typed fallback) until a build adds the pair.
-    /// The draft read profile 3 and the provider selection are NOT enabled here (their registries are empty in production).
     public static let production: [Pair] = [Pair(.v52, storage: nil), Pair(.v52, storage: "1"), Pair(.v52, storage: "2"), Pair(.v53, storage: "2"),
                                             Pair(.v53, storage: "3", storageSha: storage3Sha256)]
 

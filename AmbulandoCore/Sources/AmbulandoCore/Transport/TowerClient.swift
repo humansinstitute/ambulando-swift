@@ -80,8 +80,6 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
-        // Source-revision snapshots, only for a provider alias this build has been explicitly allowed to call (none in production yet).
-        if rest.count == 3, rest[0] == "sources", rest[2] == "snapshot", AppDataTransport.isSafeToken(rest[1]), AppDataSourceAliases.isAllowed(rest[1]) { return true }
         guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil else { return false }
         if rest.count == 3 { return rest[2] == "query" }
         return rest.count == 4 && rest[2] == "rows" && AppDataTransport.isSafeToken(rest[3])

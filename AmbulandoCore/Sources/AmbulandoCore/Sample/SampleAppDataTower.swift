@@ -12,16 +12,8 @@ public final class SampleAppDataTower: @unchecked Sendable {
     private var receipts: [String: (hash: String, result: [String: Any])] = [:]
     private var log: [(method: String, path: String, header: String?, body: [String: Any]?)] = []
     private var clock = 0
-    // Source-revision snapshots (draft provider, fixture only): the parent's own revision comes from `parentRevision`, children are added by the check.
-    private var children: [String: [(id: String, revision: Int64, deleted: Bool)]] = [:]
-    private var refusals: [String: (Int, String)] = [:]
-    private var captures = 0
-    /// The profile header the (draft, fixture-only) provider selection uses. Never a production pin.
-    public static let snapshotHeader = "3"
-    /// The approved manifest version in storage: 2 by default; 3 (`-AmbulandoFixtureProfile3`) lets header 3 select the injected DRAFT read profile 3.
+    /// The approved manifest version in storage: 2 by default; 3 reports the reviewed storage 3 digest behind release 2.
     public var storageManifest = 2
-    /// The revision of a parent record, or nil when the parent is unknown to this workspace (404, neutral). Set by the fixture.
-    public var parentRevision: @Sendable (String) -> Int64? = { _ in nil }
 
     public init(workspaceId: String, appNpub: String, actorId: String = "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9") {
         self.workspaceId = workspaceId; self.appNpub = appNpub; self.actorId = actorId
@@ -44,23 +36,6 @@ public final class SampleAppDataTower: @unchecked Sendable {
         rowsOf(type == "file" ? "file_resource_view_states" : "resource_view_states").first { $0["resource_type"] as? String == type && $0["resource_id"] as? String == resource }
     }
 
-    /// A retained child revision of `parent` (a comment), tombstones included. The child may reuse the parent's UUID.
-    public func addChild(parent: String, id: String, revision: Int64, deleted: Bool = false) {
-        lock.withLock { children[parent, default: []].append((id, revision, deleted)); captures += 1 }
-    }
-    /// A refused capture for `parent` (retention incomplete, quota, …) until cleared.
-    public func refuse(parent: String, status: Int, code: String) { lock.withLock { refusals[parent] = (status, code) } }
-    public func clearRefusal(parent: String) { lock.withLock { refusals[parent] = nil; captures += 1 } }
-    /// What a capture of `parent` would answer right now (head nonce, parent revision, every child), for failure diagnostics.
-    public func snapshotState(parent: String) -> String {
-        lock.withLock {
-            let kids = (children[parent] ?? []).map { "\($0.id.suffix(6)):\($0.revision)\($0.deleted ? "(deleted)" : "")" }
-            return "head=h\(captures) parentRevision=\(parentRevision(parent).map(String.init) ?? "nil") children=\(kids) refusal=\(refusals[parent].map { "\($0.0) \($0.1)" } ?? "none")"
-        }
-    }
-    /// Snapshot requests answered so far, per parent.
-    public func snapshotRequests(parent: String) -> Int { lock.withLock { log.filter { $0.method == "POST" && $0.path.hasSuffix("/snapshot") && ($0.body?["parent_id"] as? String) == parent }.count } }
-
     private func stamp() -> String { clock += 1; return String(format: "2026-10-26T11:00:%02d.000000+00:00", clock % 60) }
 
     /// Nil when the request is not addressed to this workspace and app.
@@ -73,8 +48,7 @@ public final class SampleAppDataTower: @unchecked Sendable {
         let header = request.value(forHTTPHeaderField: "x-nstack-app-data-manifest-version")
         return lock.withLock {
             log.append((method, url.path, header, body))
-            if suffix.hasPrefix("sources/") { return snapshot(suffix, method: method, header: header, body: body) }
-            if let header, !(["1", "2", "3"].contains(header)) { return (400, ["code": "unsupported_read_profile"]) }
+            if let header, !(["1", "2"].contains(header)) { return (400, ["code": "unsupported_read_profile"]) }
             if let header, let n = Int(header), n > storageManifest { return (409, ["code": "unsupported_read_profile"]) }
             let readProfile = header.flatMap(Int.init) ?? 1
             let release2 = readProfile >= 2
@@ -121,25 +95,9 @@ public final class SampleAppDataTower: @unchecked Sendable {
         }
     }
 
-    private func snapshot(_ suffix: String, method: String, header: String?, body: [String: Any]?) -> (Int, Any) {
-        let parts = suffix.split(separator: "/").map(String.init)
-        guard method == "POST", parts.count == 3, parts[2] == "snapshot", header == Self.snapshotHeader, let parent = body?["parent_id"] as? String,
-              let revision = parentRevision(parent) else { return (404, ["code": "unavailable"]) }
-        if let refusal = refusals[parent] { return (refusal.0, ["code": refusal.1]) }
-        func row(_ role: String, _ id: String, _ rev: Int64, _ deleted: Bool) -> [String: Any] {
-            ["source_role": role, "source_id": id, "parent_id": parent, "revision": String(rev), "deleted": deleted]
-        }
-        let kids = children[parent] ?? []
-        let first = ["head": "h\(captures)", "rows": [row("parent", parent, revision, false)], "after": kids.isEmpty ? (NSNull() as Any) : ("p1" as Any), "complete": kids.isEmpty,
-                     "completeness": "complete_retained", "recovery": "full_recapture"] as [String: Any]
-        guard (body?["after"] as? String) == "p1" else { return (200, first) }
-        return (200, ["head": "h\(captures)", "rows": kids.map { row("child", $0.id, $0.revision, $0.deleted) }, "after": NSNull(), "complete": true,
-                      "completeness": "complete_retained", "recovery": "full_recapture"] as [String: Any])
-    }
-
     private func capabilities(readProfile: Int) -> (Int, Any) {
         func table(_ name: String) -> [String: Any] { ["name": name, "profile": "MR", "key_scope": "actor", "policy_mode": "owner_only", "binding": ["state": "active", "verified": true]] }
-        let profile: AppDataProfile = readProfile >= 3 ? .draft3 : readProfile == 2 ? .v53 : .v52
+        let profile: AppDataProfile = readProfile >= 2 ? .v53 : .v52
         let release2 = readProfile >= 2
         return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": profile.manifestVersion, "manifest_sha256": profile.manifestSha256, "ready": true,
                       "storage_manifest_version": String(storageManifest), "storage_manifest_sha256": storageManifest >= 3 ? AppDataCompatibility.storage3Sha256 : AppDataProfile.v53.manifestSha256,

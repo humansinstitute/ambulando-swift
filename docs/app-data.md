@@ -75,23 +75,20 @@ source list; the typed list's inbox fields and the server's typed inbox routes a
 The planner replays the shared vectors of the web planner (`Fixtures/inbox-commands.v1.json`, contract `ambulando-inbox-commands` v1,
 SHA256 `f4046bd9…`; source-join verdicts in `Fixtures/inbox-joins.v1.json`, SHA256 `88d81805…`).
 
-**File cards are source-gated and off in production.** Their exact activity token (`file.row_version` plus every comment revision, tombstones included) cannot be
-rebuilt from the ordinary reads, so a file card exists only with an approved **source-revision provider selection** (`AppDataSourceSelections.files`: alias plus the
-profile header that selects the provider). Production sets none, its alias allowlist is empty, and no snapshot request leaves the device. With a selection (tests and
-fixtures inject draft pins only), `AppDataSourceSnapshot` captures a file's revisions by one full recapture (`POST …/sources/{alias}/snapshot`, all pages under one
-`head`, role-tagged parent/child rows, canonical positive int64 revisions, `complete_retained` / `full_recapture`) and reduces them in checked signed 64-bit arithmetic
-(parent + every child, deleted children included; a deleted parent has no card). Anything else (404, 409 retention/reset/unsupported, 413, 429, an unusable or
-overflowing reply) withholds freshness: no partial or approximate token, and the file keeps its source card and stored private state with its controls held.
-Candidates are the viewer's authorized, cached files inside the five-day window at Tower's clock, newest first, within a per-round capture budget. Tokens are
-invalidated at every file-enabled inbox sync and by any source hint before a refresh runs; a file command or read holds (retries, never fails or drops) until its file
-has a fresh complete capture. Commands carry the activity the card rendered (`observed_activity_version`); an older queued Mark unread without it is a conflict that asks
-for a refreshed action. A decided request is stored durably with the read profile it was sent under before it is sent; a retry resends those exact bytes, mutation id and
-profile header, a different current profile holds the item, `mutation_id_reused` stops it as a conflict, and only a plain CAS rejection rebases with a new id.
+**File cards use the same generic state, with the file's current `row_version` as the token (Mac 182).** A file's private view/dismiss/unread state lives in the viewer's
+own row of the file partition (`file_resource_view_states`) and uses the identical planner, read and command rules as every other card; the only difference is the
+activity token, which is the file's CURRENT `row_version` from the ordinary file read. A file edit or new revision moves it and resurfaces the card (newer activity outruns a
+stored dismissal); comment-only activity does not move it and never resets the state. Candidates are the viewer's authorized, unarchived, cached files inside the five-day
+window at Tower's clock, newest first, within a per-round limit. There is no per-file request, no capture, no lease and no held-controls state: a file command is decided
+against the activity the card rendered (`observed_activity_version`), stored durably with its read profile, and resent as the same bytes and mutation id after an uncertain
+outcome; `mutation_id_reused` stops it as a conflict and only a plain CAS rejection rebases with a new id. The earlier source-revision snapshot provider (source-revision
+snapshots, provider selection, draft read profile 3 registry, token leases) was never activated and has been removed from this client; a stored command that carries a
+legacy `selection` key is resent unchanged. Android uses the same token (file `row_version`); iPhone catch-up to the same token is tracked on the task.
 
 **Compatibility matrix (`AppDataCompatibility`).** A client accepts only explicit (read profile, storage manifest) pairs: manifest 1 on storage none/1/2 and manifest 2 on
 storage 2. Any other pair, including a later storage manifest behind a verified old read profile, suspends with `storage_unsupported` (queue retained, no typed fallback):
 an immutable old read profile alone does not make a client available. Discovery stays legacy-first and sends a profile header only when the matrix names a selectable
-profile for the discovered storage. Draft pairs for a later storage are injectable in tests and never present in production. Backend must test installed Mac 172 and
+profile for the discovered storage. Extra pairs are injectable in tests and never present in production. Backend must test installed Mac 172 and
 Android 120 headerless behaviour separately.
 
 Status: core-tested only (XCTest 1189, Swift Testing 174, all green on the tested tree before the 176 rebase); no Mac app build or UI run of the file path, no live call,

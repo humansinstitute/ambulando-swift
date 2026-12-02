@@ -458,8 +458,7 @@ extension StoreWriter {
     /// Tower's inbox state replaces ours only when its version is newer; a write's own reply or a conflict's current state
     /// (`authoritative`) also replaces an equal version, which is how an optimistic local change is confirmed.
     @discardableResult
-    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false, authoritative: Bool = false,
-                                 holdingInboxControlsFor held: Set<String> = []) async throws -> Int {
+    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false, authoritative: Bool = false) async throws -> Int {
         let rows = records.filter { $0.workspaceId == workspaceId }
         let take = "(excluded.inbox_version IS NOT NULL AND excluded.inbox_version \(authoritative ? ">=" : ">") COALESCE(view_states.inbox_version, -1))"
         let changed: Int = try db.transaction {
@@ -496,16 +495,6 @@ extension StoreWriter {
                            r.inboxUnreadActivityVersion.map { .int(Int64($0)) } ?? .null, .int(r.inboxDismissed ? 1 : 0), .int(r.inboxUnreadFlag ? 1 : 0)])
                 changed += db.changes
             }
-            // Cards whose activity is not proven this round (keys `type:id`) lose their inbox token in the SAME transaction as the upsert, so no reader ever sees the
-            // old canonical token published beside a failed capture. Their stored private fields stay.
-            if !held.isEmpty {
-                let h = try db.prepare("UPDATE view_states SET inbox_version = NULL WHERE workspace_id = ? AND resource_type = ? AND resource_id = ? AND inbox_version IS NOT NULL")
-                for key in held {
-                    let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
-                    guard parts.count == 2 else { continue }
-                    try h.run([.text(workspaceId), .text(parts[0]), .text(parts[1])]); changed += db.changes
-                }
-            }
             if complete {
                 let keep = Set(rows.map(\.id))
                 let q = try db.prepare("SELECT resource_type, resource_id FROM view_states WHERE workspace_id = ?")
@@ -519,20 +508,6 @@ extension StoreWriter {
         }
         if changed > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
         return changed
-    }
-
-    /// Holds the inbox CONTROLS of cards whose activity is no longer proven (a withheld file capture): their stored private fields (dismissal, marker) are kept untouched,
-    /// but the inbox token is cleared so the card offers neither Done nor Mark unread until a complete fresh capture brings a token again. An upsert cannot do this: a state
-    /// without an inbox token is read as "not described here" and leaves the stored token in place.
-    public func holdInboxControls(workspaceId: String, type: ViewStateRecord.ResourceType, ids: [String]) async throws {
-        guard !ids.isEmpty else { return }
-        let changed: Int = try db.transaction {
-            let s = try db.prepare("UPDATE view_states SET inbox_version = NULL WHERE workspace_id = ? AND resource_type = ? AND resource_id = ? AND inbox_version IS NOT NULL")
-            var n = 0
-            for id in ids { try s.run([.text(workspaceId), .text(type.rawValue), .text(id)]); n += db.changes }
-            return n
-        }
-        if changed > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
     }
 
     /// Marks resources read on this device immediately (the durable write tells Tower).

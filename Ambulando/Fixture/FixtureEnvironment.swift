@@ -433,19 +433,6 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         }
         // Pins and references resolve against the sample tasks, documents and channels the other routes serve.
         let work = work
-        // `-AmbulandoFixtureFileProvider` (with `-AmbulandoFixtureAppData`): a DRAFT, fixture-only source-revision provider selection so the real app can be driven on
-        // the file inbox path. Production never sets one; the parent revision of a file is its own sample row version.
-        if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureFileProvider"), let appData {
-            appData.parentRevision = { id in (work.file(id)?["row_version"] as? Int).map(Int64.init) }
-            // `-AmbulandoFixtureProfile3` additionally makes the workspace answer the DRAFT read profile 3 on storage 3 (exact reviewed digest, fixture-injected only):
-            // rows, capabilities, reads, writes and snapshots then all carry header 3, and the explicit matrix accepts only (draft3, storage 3) here.
-            if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureProfile3") {
-                appData.storageManifest = 3
-                AppDataDraftProfiles.inject3(sha: "835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc")
-                AppDataCompatibility.inject(.init(.draft3, storage: "3"))
-            }
-            AppDataSourceSelections.setFiles(.init(alias: "file_revisions", profileHeader: SampleAppDataTower.snapshotHeader, providerChecksum: "04e5accc75afd9e7fcf88a8277ef3a3f97e0a2f5f0fc482d8f4e857c2d663b19"))   // DRAFT pin, fixture only
-        }
         boards.objectBytes = { id in work.completedObjectBytes(id) }
         boards.externalSaveBeforeNextPublish = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureBoardConflict")
         work.externalSaveBeforeNextDocBodySave = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureDocConflict")
@@ -991,6 +978,12 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
             emitLocked(workspace: Self.studio, channel: channel, type: "file", id: id, rowVersion: nil, operation: "updated")
             persist()
         }
+    }
+
+    /// A file edit as Tower emits it: the row version moves, then the file hint follows.
+    func editFile(_ id: String, channel: String) {
+        work.editFile(id)
+        touchFile(id, channel: channel)
     }
 
     /// An agent's lifecycle write as Tower emits it (`flightdeck_pg.agent_activity.snapshot` with the serialized row).

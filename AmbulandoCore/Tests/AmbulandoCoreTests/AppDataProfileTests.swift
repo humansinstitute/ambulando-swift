@@ -269,7 +269,7 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertEqual(stored(w)?["inbox_version"] as? Int, 2)
     }
 
-    func testAFileCardHasNoInboxCommandWhileTheFileTokenIsHeld() async throws {
+    func testAFileReadWritesItsOwnPartitionWithNoTypedFallback() async throws {
         let w = try await world(storage: 2)
         let file = H.uuid(951)
         let state = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .file, resourceId: file, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
@@ -278,7 +278,8 @@ final class AppDataProfileTests: XCTestCase {
         _ = try await w.winnsStore.writer.enqueueWrite(id: "file-read-2", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: file, payload: [
             "resources": [["resource_type": "file", "resource_id": file, "viewed_activity_version": 6] as [String: any Sendable]] as [any Sendable]]))
         try await w.winnsSender.drain(w.winnsConnection)
-        XCTAssertEqual(w.winnsWrites(), 0); XCTAssertTrue(w.winns.rowsOf(files).isEmpty); XCTAssertTrue(w.winns.rowsOf(table).isEmpty)
+        XCTAssertEqual(w.winnsWrites(), 1); XCTAssertEqual(w.winns.rowsOf(files).first?["viewed_activity_version"] as? String, "6")
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty, "a file row never enters the legacy table")
         XCTAssertTrue(w.winnsTypedPaths().isEmpty, "nothing falls back to a typed call")
     }
 

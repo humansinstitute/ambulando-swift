@@ -327,8 +327,6 @@ extension WorkspaceSync {
     /// concurrency). Throws if a record could not be read, so the caller keeps the cursor and the batch is replayed.
     public func applyEvents(_ events: [TowerEvent], _ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async throws {
         let plan = EventPlan.make(events, workspaceId: workspace.id)
-        // A source hint distrusts every derived token at once, before any refresh can run: file commands hold until a fresh capture completes.
-        if plan.refreshes.contains(.inbox) { await AppDataSourceTokens.shared.invalidateAll() }
         try await store.writer.applyTombstones(workspaceId: workspace.id, plan.tombstones)
         try await applyActivityChanges(plan.activityChanges, workspaceId: workspace.id)
         let visible = await live.feed(workspace.id).visibleChannelId
@@ -366,7 +364,8 @@ extension WorkspaceSync {
         case .message(let c, _), .thread(let c, _), .channelMessages(let c), .reactions(let c, _): c == visible ? 0 : 2
         case .channelTasks(let c), .channelDocs(let c), .channelFiles(let c): c == visible ? 1 : 3
         case .task, .doc: 2
-        case .inbox, .attentionPreferences, .pins, .notifications: 3
+        case .attentionPreferences, .pins, .notifications: 3
+        case .inbox: 4      // after every channel's files: a file card's token is the cached file's row version
         case .agentActivity(let c): c == visible ? 1 : 3
         case .canvas, .contextReferences: 3
         case .structure, .directory, .access, .canvases, .contextTree, .agents, .toolbox: 4

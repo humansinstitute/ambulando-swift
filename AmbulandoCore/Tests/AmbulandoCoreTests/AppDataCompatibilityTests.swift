@@ -2,11 +2,11 @@ import Foundation
 import XCTest
 @testable import AmbulandoCore
 
-/// The explicit (read profile, storage manifest) matrix. Draft pairs exist only as injected fixtures; nothing here activates a workspace.
+/// The explicit (read profile, storage manifest) matrix. Extra pairs exist only as injected fixtures; nothing here activates a workspace.
 final class AppDataCompatibilityTests: XCTestCase {
     typealias H = AppDataHarness
     override func setUp() { AppDataCompatibility.resetInjected() }
-    override func tearDown() { AppDataCompatibility.resetInjected(); AppDataDraftProfiles.inject3(sha: nil) }
+    override func tearDown() { AppDataCompatibility.resetInjected() }
 
     private func status(_ profile: AppDataProfile, storage: String?, verified: Bool? = true, tables: [String]? = nil, storageSha: String? = nil) -> AppDataCapabilityStatus {
         let names = tables ?? profile.families.map(\.table)
@@ -22,7 +22,7 @@ final class AppDataCompatibilityTests: XCTestCase {
                                                          // Release 2 over storage 3 only with the exact reviewed digest.
                                                          (.v53, "3", sha, true), (.v53, "3", sha.uppercased(), true),
                                                          (.v53, "3", nil, false), (.v53, "3", String(repeating: "0", count: 64), false),
-                                                         (.v52, "3", sha, false), (.v52, "3", nil, false), (.draft3, "3", sha, false),
+                                                         (.v52, "3", sha, false), (.v52, "3", nil, false),
                                                          (.v53, "1", nil, false), (.v53, nil, nil, false), (.v53, "4", sha, false), (.v52, "4", nil, false)] {
             XCTAssertEqual(AppDataCompatibility.allows(profile, storage: storage, storageSha: storageSha), allowed, "\(profile) on storage \(storage ?? "none") \(storageSha?.prefix(8) ?? "no digest")")
         }
@@ -33,7 +33,6 @@ final class AppDataCompatibilityTests: XCTestCase {
         XCTAssertNil(AppDataCompatibility.selectableProfile(storage: "3", storageSha: String(repeating: "0", count: 64)))
         XCTAssertNil(AppDataCompatibility.selectableProfile(storage: nil))
         XCTAssertEqual(AppDataCompatibility.storage3Sha256, "835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc")
-        XCTAssertNil(AppDataDraftProfiles.draft3Sha, "the draft read profile registry is empty in production")
     }
 
     func testAStorageManifestThatIsNotListedHoldsEvenAVerifiedKnownReadProfile() {
@@ -60,7 +59,7 @@ final class AppDataCompatibilityTests: XCTestCase {
         XCTAssertEqual(w.winns.profileHeaders, [nil], "legacy-first discovery, then nothing: no blind header on an unlisted storage")
     }
 
-    func testAnInjectedDraftPairLetsADraftFixtureNegotiateAndNothingElse() async throws {
+    func testAnInjectedPairLetsAFixtureNegotiateAndNothingElse() async throws {
         AppDataCompatibility.inject(.init(.v52, storage: "3")); AppDataCompatibility.inject(.init(.v53, storage: "3"))
         XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "3"), .v53)
         XCTAssertEqual(AppDataDecision.decide(status(.v53, storage: "3"), family: .resourceViewState, everGeneric: false).profile, .v53)
@@ -71,52 +70,15 @@ final class AppDataCompatibilityTests: XCTestCase {
         XCTAssertEqual(AppDataDecision.decide(future, family: .resourceViewState, everGeneric: true).reason, "manifest_mismatch")
     }
 
-    // MARK: Draft read profile 3 on storage 3 (injected identity only)
-
-    let draftSha = "835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc"
-
-    func testTheDraftReadProfileMatchesNothingInProductionAndExactlyTheInjectedDigestInAFixture() {
-        XCTAssertNil(AppDataRelease.profile(version: "3", sha256: draftSha), "production has no draft digest: a server presenting it matches nothing")
-        XCTAssertNil(AppDataRelease.profile(version: "3", sha256: ""), "an empty identity never matches")
-        AppDataDraftProfiles.inject3(sha: draftSha)
-        XCTAssertEqual(AppDataRelease.profile(version: "3", sha256: draftSha), .draft3)
-        XCTAssertNil(AppDataRelease.profile(version: "3", sha256: String(repeating: "0", count: 64)), "exact digest only")
-        XCTAssertNil(AppDataRelease.profile(version: "2", sha256: draftSha), "the digest never names another version")
-        XCTAssertEqual(AppDataProfile.draft3.headerValue, "3"); XCTAssertTrue(AppDataProfile.draft3.hasInbox)
-        XCTAssertEqual(AppDataProfile.draft3.families, [.resourceViewState, .fileResourceViewState])
-        // The identity alone does not enable it: the explicit matrix still holds it until a fixture injects the pair.
-        let held = AppDataDecision.decide(status(.draft3, storage: "3"), family: .resourceViewState, everGeneric: true)
-        XCTAssertEqual(held.reason, "storage_unsupported")
-        AppDataCompatibility.inject(.init(.draft3, storage: "3"))
-        let accepted = AppDataDecision.decide(status(.draft3, storage: "3"), family: .fileResourceViewState, everGeneric: false)
-        XCTAssertEqual(accepted.route, .generic); XCTAssertEqual(accepted.profile, .draft3, "its own identity, never reported as release 2")
-        XCTAssertEqual(AppDataDecision.decide(status(.draft3, storage: "2"), family: .resourceViewState, everGeneric: true).reason, "storage_unsupported", "only the injected pair")
-    }
-
-    func testDiscoveryOptsIntoTheInjectedDraftProfileWithHeaderThreeAndEveryLaterRequestCarriesIt() async throws {
-        AppDataDraftProfiles.inject3(sha: draftSha); AppDataCompatibility.inject(.init(.draft3, storage: "3"))
-        let w = try await AppDataWorld.make()
-        w.winns.storageVersion = 3; w.winns.served = ["resource_view_states", "file_resource_view_states"]
-        let access = await (try w.api(w.winnsConnection)).appDataAccess(.fileResourceViewState, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        XCTAssertEqual(access.route, .generic); XCTAssertEqual(access.profile, .draft3)
-        XCTAssertEqual(w.winns.profileHeaders, [nil, "3"], "legacy first, then the explicit opt-in to profile 3")
-        _ = try await access.client!.readAll(.resourceViewState)
-        _ = try await access.client!.readAll(.fileResourceViewState)
-        XCTAssertEqual(w.winns.profileHeaders.dropFirst().filter { $0 != "3" }.count, 0, "rows, reads and recovery all select profile 3: \(w.winns.profileHeaders)")
-        // Without the injected pair the same workspace (reviewed storage 3) stays on read profile 2: header 2, never a blind header 3 (the draft registry is empty).
-        AppDataCompatibility.resetInjected(); AppDataDraftProfiles.inject3(sha: nil)
-        let held = try await AppDataWorld.make()
-        held.winns.storageVersion = 3; held.winns.served = ["resource_view_states", "file_resource_view_states"]
-        let heldAccess = await (try held.api(held.winnsConnection)).appDataAccess(.resourceViewState, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
-        XCTAssertEqual(heldAccess.profile, .v53); XCTAssertEqual(held.winns.profileHeaders, [nil, "2"], "read profile 2 behind the reviewed storage 3; no header 3")
-        // An unreviewed storage-3 digest holds everything.
+    func testAWorkspaceOnAnUnreviewedStorageThreeDigestStaysHeldWithNoHeaderThree() async throws {
         let unknown = try await AppDataWorld.make()
         unknown.winns.storageVersion = 3; unknown.winns.served = ["resource_view_states", "file_resource_view_states"]; unknown.winns.storageShaOverride = String(repeating: "c", count: 64)
         let unknownAccess = await (try unknown.api(unknown.winnsConnection)).appDataAccess(.resourceViewState, workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
         XCTAssertEqual(unknownAccess.route, .suspended); XCTAssertEqual(unknown.winns.profileHeaders, [nil])
+        XCTAssertNil(AppDataRelease.profile(version: "3", sha256: AppDataCompatibility.storage3Sha256), "no read profile 3 exists in this build, whatever digest a server presents")
     }
 
-    func testAFrozenReleaseTwoAttemptIsHeldNotConvertedWhenTheWorkspaceNowAnswersProfileThree() async throws {
+    func testAFrozenReleaseTwoAttemptCrossesToTheReviewedStorageThreeUnchanged() async throws {
         let w = try await AppDataWorld.make()
         w.winns.storageVersion = 2; w.winns.served = ["resource_view_states", "file_resource_view_states"]
         let clock = LockedClock()
@@ -133,20 +95,22 @@ final class AppDataCompatibilityTests: XCTestCase {
         let stored = try await w.winnsStore.reader.writeItem(id: "done-2to3")?.request
         XCTAssertNotNil(stored, "stored under release 2")
         let mutations = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count
-        // The workspace now answers read profile 3 on storage 3.
-        AppDataDraftProfiles.inject3(sha: draftSha); AppDataCompatibility.inject(.init(.draft3, storage: "3"))
+        // The workspace now reports the reviewed storage 3 behind release 2.
         w.winns.storageVersion = 3
         clock.advance(11)
         try await w.winnsStore.writer.retryWrite(id: "done-2to3", force: true)
         try await sender.drain(w.winnsConnection)
-        let held = try await w.winnsStore.reader.writeItem(id: "done-2to3")
-        XCTAssertEqual(held?.state, .retrying); XCTAssertEqual(held?.request, stored, "original bytes, id and profile untouched")
-        XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, mutations, "never reinterpreted under profile 3")
+        let delivered = try await w.winnsStore.reader.writeItem(id: "done-2to3")
+        XCTAssertNil(delivered, "delivered")
+        let sends = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }
+        XCTAssertEqual(AppDataCodec.canonicalJSON(sends[0].body as Any), AppDataCodec.canonicalJSON(sends[sends.count - 1].body as Any), "original bytes and mutation id")
+        XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, mutations + 1, "the same request was resent once")
+        XCTAssertEqual(w.winns.rowsOf("resource_view_states").first?["inbox_version"] as? Int, 1, "applied once")
     }
 
     func testInjectionPointsAreOpenOnlyInsideATestProcess() {
         XCTAssertTrue(AppDataFixtureGate.open, "this is a unit-test process")
-        // The gate is the only door to the draft registry, the draft pairs and a provider selection; the real app's bundle is not a test bundle and has no XCTest.
+        // The gate is the only door to the injected pairs; the real app's bundle is not a test bundle and has no XCTest.
         XCTAssertFalse("studio.otherstuff.ambulando.mac".hasSuffix(".test"))
         XCTAssertFalse("studio.otherstuff.ambulando".hasSuffix(".test"))
     }

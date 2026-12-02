@@ -40,11 +40,6 @@ final class FakeAppDataTower: @unchecked Sendable {
     var rejectsProfileTwo = false
     /// The storage manifest digest reported at storage version 3 (default: the reviewed storage-3 digest).
     var storageShaOverride: String?
-    /// Source-revision snapshot pages per parent id (each page a ready JSON body), served at `sources/<alias>/snapshot` for the selection header.
-    var snapshotPages: [String: [Data]] = [:]
-    /// A refusal for a parent's snapshot (status, code).
-    var snapshotRefusals: [String: (Int, String)] = [:]
-    var snapshotHeader = "3"
     /// Tables this workspace serves. Anything else answers the neutral 404.
     var served: Set<String>
     var snapshotRowLimit = 2000
@@ -102,13 +97,6 @@ final class FakeAppDataTower: @unchecked Sendable {
             let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
             profileHeaders.append(header)
             let answersBeforeProfiles: Bool = { switch capabilityMode { case .notInstalled, .neutral, .transient: return true; default: return false } }()
-            if suffix.hasPrefix("sources/") {
-                guard header == snapshotHeader, method == "POST", let parent = body?["parent_id"] as? String, let pages = snapshotPages[parent] else { return (404, ["code": "unavailable"]) }
-                if let refusal = snapshotRefusals[parent] { return (refusal.0, ["code": refusal.1]) }
-                let index = (body?["after"] as? String).flatMap { Int($0.dropFirst()) } ?? 0
-                guard index < pages.count else { return (409, ["code": "cursor_invalid"]) }
-                return (200, try JSONSerialization.jsonObject(with: pages[index]))
-            }
             if predatesNegotiation || answersBeforeProfiles { readProfile = 1 }
             else {
                 if let header, !["1", "2", "3"].contains(header) { return (400, ["code": "unsupported_read_profile"]) }
@@ -142,14 +130,14 @@ final class FakeAppDataTower: @unchecked Sendable {
         }
         let release2 = readProfile >= 2
         func body(ready: Bool = true, sha: String? = nil, tables: [[String: Any]]? = nil) -> [String: Any] {
-            var answer: [String: Any] = ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": readProfile >= 3 ? "3" : release2 ? "2" : "1",
-             "manifest_sha256": sha ?? (readProfile >= 3 ? AppDataProfile.draft3.manifestSha256 : release2 ? AppDataProfile.v53.manifestSha256 : manifestSha256), "ready": ready,
+            var answer: [String: Any] = ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": release2 ? "2" : "1",
+             "manifest_sha256": sha ?? (release2 ? AppDataProfile.v53.manifestSha256 : manifestSha256), "ready": ready,
              "tables": tables ?? (release2 ? [table(), table("file_resource_view_states")] : [table()]),
              "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
             if storageVersion >= 2, !predatesNegotiation {
                 answer["storage_manifest_version"] = String(storageVersion)
                 answer["storage_manifest_sha256"] = storageVersion >= 3 ? (storageShaOverride ?? AppDataCompatibility.storage3Sha256) : AppDataProfile.v53.manifestSha256
-                answer["read_profile"] = ["version": readProfile >= 3 ? "3" : release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
+                answer["read_profile"] = ["version": release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
                 answer["features"] = ["manifest_read_profiles_v1", "atomic_batch"]
             }
             return answer

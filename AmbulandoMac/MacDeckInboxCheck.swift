@@ -182,24 +182,17 @@ extension MacThreadRegression {
         }
     }
 
-    /// The file inbox on the generic route with a DRAFT, fixture-only provider selection (`-AmbulandoFixtureAppData -AmbulandoFixtureFileProvider`). Drives one file
-    /// card through Done, Undo, Mark unread and an actual read at the same cursor, a comment revision that resurfaces it, a withheld capture that holds only its
-    /// controls, and a task that is delivered while the file is held. The exact token is `file.row_version` plus every retained child revision, tombstones and a child
-    /// that reuses the parent's UUID included, in signed 64-bit decimals.
+    /// The file inbox on the generic route (`-AmbulandoFixtureAppData`). A file's private state token is its CURRENT `row_version`. Drives one file card through Done, Undo,
+    /// Mark unread and an actual read at the same token, a comment-only hint that must NOT reset the state, and a file edit that resurfaces it.
     static func fileInboxCheck(_ window: NSWindow, model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let tower = model.fixture?.tower, let appData = tower.appData,
-              ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureFileProvider"), let workspace = model.selectedWorkspace, let store = model.store else {
-            throw Failure(description: "File inbox check requires the isolated Test app with -AmbulandoFixtureAppData -AmbulandoFixtureFileProvider")
+              let workspace = model.selectedWorkspace, let store = model.store else {
+            throw Failure(description: "File inbox check requires the isolated Test app with -AmbulandoFixtureAppData")
         }
         window.setFrame(NSRect(x: 20, y: 20, width: 1400, height: 1000), display: true)
         model.selectContext(.home); model.mode = .deck; model.deckSurface = .dashboard
-        // The check's file: the sample palette image. Its parent revision is the sample row version; children are the comments the check adds.
         guard let file = try await store.reader.files(workspaceId: workspace.id).first(where: { $0.displayName == "palette.png" }) else { throw Failure(description: "No palette.png") }
-        let parentRevision = Int64(tower.work.file(file.id)?["row_version"] as? Int ?? 1)
-        appData.addChild(parent: file.id, id: file.id, revision: 5)                    // a child that reuses the parent's UUID
-        appData.addChild(parent: file.id, id: "00000000-0000-4000-8000-0000000000e1", revision: 9_007_199_254_740_993)
-        appData.addChild(parent: file.id, id: "00000000-0000-4000-8000-0000000000e2", revision: 2, deleted: true)   // a deleted comment still counts
-        let token = parentRevision + 5 + 9_007_199_254_740_993 + 2
+        let token = Int64(tower.work.file(file.id)?["row_version"] as? Int ?? 1)
         func filed() -> [String: Any]? { appData.row(type: "file", resource: file.id) }
         func through(_ key: String) -> Int64? { (filed()?[key] as? String).flatMap(Int64.init) }
         func card() -> NSObject? { rows(window).first { label($0).contains("File · #design: palette.png") } }
@@ -211,11 +204,8 @@ extension MacThreadRegression {
             let items = (try? await store.reader.writes(connectionId: model.connection?.id ?? "", workspaceId: workspace.id)) ?? []
             let queued = items.map { String(describing: $0).prefix(420) }
             let state = (try? await store.reader.viewState(workspaceId: workspace.id, type: .file, id: file.id)).flatMap { $0 }
-            let selection = AppDataSourceSelections.files.map { $0.identity } ?? "nil"
-            return "queue=\(queued) localActivity=\(state.map { String($0.activityVersion) } ?? "nil") expectedToken=\(token) fileId=\(file.id) fileRow=\(String(describing: filed())) seededSnapshot=[\(appData.snapshotState(parent: file.id))] selection=\(selection) tokenFresh=\(await AppDataSourceTokens.shared.fresh(file.id) as Any) typed=\(tower.work.requestLog.suffix(6).map { String($0.suffix(60)) }) fileBytes=\(FixtureTower.fileBytesLog.suffix(8)) contentFails=\(FixtureTower.contentFails) cachedNow=\(model.fileCache.map { $0.cached(file) != nil } as Any) v5=\(appData.requestLog.suffix(8).map { String($0.suffix(70)) })"
+            return "queue=\(queued) localActivity=\(state.map { String($0.activityVersion) } ?? "nil") expectedToken=\(token) fileId=\(file.id) fileRow=\(String(describing: filed())) lastV5=\(appData.requestLog.suffix(8))"
         }
-        /// Every wait of this check reports, on failure, the pending write queue (state/code/attempts), the file row, the card's local activity vs the expected token, the seeded
-        /// snapshot, the selection, token freshness and the last v5 requests: a failed step explains itself.
         /// The card the person acts on carries the LOCAL inbox token; an action is decided against it. After a write that moved the stored token (a read that ended an override)
         /// wait until the local state shows that same token, so the next action is not decided against a stale render.
         func waitLocalToken(_ expected: Int, _ what: String) async throws {
@@ -233,19 +223,10 @@ extension MacThreadRegression {
         }
         model.openInbox(workspace)
         try await waitFor(window, "deck.inbox.item", "Inbox cards", seconds: 40)
-        // The app captured the file once at launch, before the check added its comments (token = the parent revision alone). A file hint makes it recapture:
-        // wait until the card's local activity IS the exact big-integer token before acting on it (the diagnostic of the first run showed the early token 1).
-        tower.touchFile(file.id, channel: file.channelId)
-        var rendered = false
-        for _ in 0..<80 where !rendered {
-            let state = try? await store.reader.viewState(workspaceId: workspace.id, type: .file, id: file.id)
-            let fresh = await AppDataSourceTokens.shared.fresh(file.id)
-            // Both must hold: the card RENDERS the exact token and the capture behind it is fresh (the production rule is untouched; this only orders the fixture).
-            if let state, Int64(state.activityVersion) == token, fresh == token { rendered = true } else { try? await Task.sleep(for: .milliseconds(500)) }
+        try await waitD("the file card offers its controls at the file's row version \(token)", seconds: 40) {
+            has("Done with this update")
         }
-        try require(rendered, "the file card rendered the exact token \(token) with a fresh capture after the hint: \(appData.snapshotState(parent: file.id))")
-        try await waitD("the file card offers its controls after a complete capture", seconds: 40) { has("Done with this update") }
-        try require(appData.requestLog.contains { $0.contains("/sources/file_revisions/snapshot [profile 3]") }, "the exact token was captured through the selected provider")
+        try require(appData.requestLog.allSatisfy { !$0.contains("/sources/") }, "no source-snapshot request is ever made: \(appData.requestLog.filter { $0.contains("/sources/") })")
         try require(appData.rowsOf("file_resource_view_states").isEmpty, "a card alone writes nothing")
 
         // Done: the file partition row holds the exact big-integer token; the legacy table is untouched.
@@ -327,50 +308,28 @@ extension MacThreadRegression {
         model.mode = .deck; model.deckSurface = .dashboard
         try await waitLocalToken(9, "after the cached-copy read")
 
-        // A new comment revision resurfaces a dismissed card: dismiss, then add a child and send the file hint.
+        // Dismiss at the read token. A comment-only hint (the file hint Tower emits for a comment: the row version does not move) must leave the state untouched; a file edit
+        // (a new row version) resurfaces the card, unread, with controls.
         await scrollInbox(window, toEnd: false)
         try await waitD("the read card is present with controls") { has("Done with this update") }
         try perform(card()!, action: "Done with this update")
         try await waitD("dismissed again at the read token") { through("inbox_dismissed_activity_version") == token && filed()?["inbox_version"] as? Int == 10 }
-        appData.addChild(parent: file.id, id: "00000000-0000-4000-8000-0000000000e3", revision: 4)
+        let beforeComment = filed()
         tower.touchFile(file.id, channel: file.channelId)
-        try await waitD("new comment activity resurfaces the card, unread, with controls", seconds: 25) {
+        try await Task.sleep(for: .seconds(4))
+        try require(NSDictionary(dictionary: filed() ?? [:]).isEqual(to: beforeComment ?? [:]), "a comment-only hint changed the stored private state")
+        try require(card().map { label($0).hasSuffix(", dismissed") } ?? true, "a comment-only hint resurfaced the dismissed card")
+        tower.editFile(file.id, channel: file.channelId)
+        try await waitD("a file edit resurfaces the card, unread, with controls", seconds: 25) {
             card().map { !label($0).hasSuffix(", dismissed") && label($0).contains(", unread") } == true && has("Done with this update")
         }
-        try require(through("inbox_dismissed_activity_version") == token, "the stored dismissal is kept: newer activity simply outruns it")
-
-        // A withheld capture (hint, reconnect, retention gap): the neutral source card stays, its private flags are preserved, and only its controls are held.
-        let before = filed()
-        appData.refuse(parent: file.id, status: 409, code: "retention_incomplete")
-        tower.touchFile(file.id, channel: file.channelId)
-        try await waitD("the controls are held while the card stays visible", seconds: 25) { card() != nil && !has("Done with this update") && !has("Mark unread") }
-        try require(NSDictionary(dictionary: filed() ?? [:]).isEqual(to: before ?? [:]), "the stored private state was not touched while held")
-
-        // A task is delivered while the file is held.
-        await scrollInbox(window, toEnd: false)
-        // The sample task that has a personal view state is "Review the native inbox" (seeded with activity 3, viewed 1); other sample tasks have none, so their cards carry no controls.
-        guard let task = rows(window).first(where: { label($0).contains("Task · ") && label($0).contains("Review the native inbox") }), has("Done with this update") == false else { throw Failure(description: "No task card to act on while the file is held") }
-        try perform(task, action: "Done with this update")
-        try await waitD("the task command lands on the legacy table although the file is held", seconds: 20) {
-            appData.rowsOf("resource_view_states").contains { $0["resource_type"] as? String == "task" && $0["inbox_dismissed_activity_version"] is String }
-        }
-        try require(NSDictionary(dictionary: filed() ?? [:]).isEqual(to: before ?? [:]), "a held file is unaffected by the task command")
-
-        // The capture completes again: the controls come back with the larger token.
-        appData.clearRefusal(parent: file.id)
-        tower.touchFile(file.id, channel: file.channelId)
-        try await waitD("a complete capture returns the controls", seconds: 25) { has("Done with this update") || has("Mark unread") }
+        try require(through("inbox_dismissed_activity_version") == token, "the stored dismissal is kept: the newer row version simply outruns it")
         let log = tower.work.requestLog
         try require(!log.contains { $0.hasPrefix("PUT ") && $0.contains("/resource-view-states/") }, "no typed inbox or read PUT: \(log.filter { $0.hasPrefix("PUT ") })")
-        // Profile proof, stated exactly: with -AmbulandoFixtureProfile3 the workspace answers the DRAFT read profile 3 on storage 3 (exact reviewed digest injected by the fixture only);
-        // every row request, the opt-in capabilities and the snapshots then carry header 3. Without it the same check runs on read profile 2 with only the snapshot header 3.
-        let profile3 = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureProfile3")
-        let wanted = profile3 ? "[profile 3]" : "[profile 2]"
-        try require(appData.requestLog.filter { $0.contains("/tables/") }.allSatisfy { $0.hasSuffix(wanted) }, "every row request selects \(wanted): \(appData.requestLog.filter { $0.contains("/tables/") }.map { String($0.suffix(40)) })")
-        try require(appData.requestLog.contains { $0.hasSuffix("/capabilities \(wanted)") }, "the opt-in capabilities selected \(wanted)")
-        try snapshot(window, model: model, name: "file-inbox-provider")
-        let profileText = profile3 ? "TRUE 3/3: the DRAFT read profile 3 on storage 3 negotiated through the explicit matrix (digest 835d0fa7… injected by the fixture only; header 3 on rows, capabilities, reads, writes and snapshots; production pins nil)" : "profile 2 rows with draft provider header 3 for snapshots only (hybrid; NOT a 3/3 proof)"
-        print("PASS FILE_INBOX_PROVIDER_FIXTURE \(profileText). Exact token \(token) (same-UUID child, tombstone, >2^53); Done/Undo/Mark unread, DIRECT read command and REAL preview (failed preview did not read, navigated-away decode did not read, decoded current copy read) at the same cursor on the file partition; comment resurfacing; held controls with neutral card and preserved private flags; task delivered while held; zero typed inbox/read PUT; no historical-version viewer on Mac, true reconnect not simulated")
+        try require(appData.requestLog.filter { $0.contains("/tables/") }.allSatisfy { $0.hasSuffix("[profile 2]") }, "every row request selects profile 2")
+        try require(appData.requestLog.allSatisfy { !$0.contains("/sources/") }, "no source-snapshot request was made")
+        try snapshot(window, model: model, name: "file-inbox")
+        print("PASS FILE_INBOX_ROW_VERSION fixture: token = file row_version \(token); Done/Undo/Mark unread, DIRECT read command and REAL preview (failed preview did not read, navigated-away decode did not read, decoded current copy read) at the same token on the file partition; a comment-only hint kept the state, a file edit resurfaced it; profile 2 on every row request, no source request, zero typed read/inbox PUT.")
     }
 }
 #endif

@@ -16,7 +16,7 @@ These are the viewer's own inbox state on Tower (capability `pg_resource_inbox_s
 anyone else's inbox, chat or channel badges, Activity or notifications.
 
 - **Feature detection.** A view state row carries `inbox_version`. Without it (an older Tower) no Done or Mark unread control is
-  offered, and the store refuses to change such a row locally. Files have no view state, so no Done.
+  offered, and the store refuses to change such a row locally. Files have no typed view state; under release 2 they use the file partition with the file's `row_version` as the token (`app-data.md`).
 - **Done** (typed workspaces; an activated App Data workspace uses the app-owned generic command described in `app-data.md` instead) sends `PUT …/resource-view-states/:type/:id/inbox` with `expected_inbox_version` and `dismissed_activity_version` = the
   activity version the card showed. It never sends or changes the viewed cursor. **Undo** (a few seconds after Done) sends an explicit
   `dismissed_activity_version: null`. **Mark unread** sends `unread: true` alone (Tower clears the dismissal in the same step). Reading

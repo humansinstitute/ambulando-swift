@@ -168,6 +168,16 @@ public final class SampleWorkTower: @unchecked Sendable {
 
     public func doc(_ id: String) -> [String: Any]? { lock.withLock { table("docs")[id] } }
     public func file(_ id: String) -> [String: Any]? { lock.withLock { table("files")[id] } }
+    /// A file edit or new revision: the file's own row version moves (a comment does not).
+    public func editFile(_ id: String) {
+        lock.withLock {
+            guard var row = table("files")[id] else { return }
+            row["row_version"] = ((row["row_version"] as? Int) ?? 1) + 1
+            row["updated_at"] = now()
+            put("files", id, row)
+            persist()
+        }
+    }
 
     public func docBody(_ id: String) -> Data? {
         lock.withLock {
