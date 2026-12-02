@@ -56,8 +56,8 @@ extension TowerAPI {
     /// Typed states are the source of the activity and attention counters (pre-existing, authorized source reads); the personal state is
     /// App Data's. The watermark never moves backwards (the larger wins). The inbox fields the typed read may also describe are never used:
     /// under release 2 the stored generic row is the only inbox state (no row yet = token 0, nothing dismissed or marked), and under
-    /// release 1, which stores none, a card offers neither Done nor Mark unread. File state is held: its activity token cannot be
-    /// reconstructed from existing reads, so no file card carries controls.
+    /// release 1, which stores none, a card offers neither Done nor Mark unread. Typed file states are dropped here: a file's state
+    /// comes only from its own partition joined to the file's row version (`fileInboxStates`), never from the legacy table.
     static func overlay(_ states: [ViewStateRecord], views: [String: GenericView], profile: AppDataProfile) -> [ViewStateRecord] {
         states.filter { $0.resourceType != .file }.map { state in
             let stored = views[state.id]

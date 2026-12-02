@@ -23,6 +23,11 @@ final class AppDataFileInboxTests: XCTestCase {
         return w
     }
 
+    private func card(_ api: TowerAPI, _ f: FileRecord) async throws -> ViewStateRecord {
+        let states = await api.fileInboxStates(files: [f], workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now)
+        return try XCTUnwrap(states.first)
+    }
+
     private func file(_ id: String, updated: String = "2026-11-02T10:00:00.000Z", rowVersion: Int = 12, archived: Bool = false) -> FileRecord {
         FileRecord(workspaceId: Fixtures.workspaceId2, id: id, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, folderId: nil, storageObjectId: nil, displayName: "plan.pdf",
                    contentType: "application/pdf", sizeBytes: 10, sha256: nil, archived: archived, rowVersion: rowVersion, createdAt: updated, updatedAt: updated)
@@ -172,5 +177,47 @@ final class AppDataFileInboxTests: XCTestCase {
         try await enqueue("m2", ["expected_inbox_version": 2, "unread": true, "observed_activity_version": 12])
         XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_version"] as? Int, 3)
         XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_unread_activity_version"] as? String, "12")
+    }
+
+    /// End to end: Done at the row version the card showed, then a file edit. The command stores the token it saw; the next projection at the new row version resurfaces the card.
+    func testEditAfterDoneResurfacesTheFileCardThroughTheStoredCommand() async throws {
+        let w = try await world()
+        let f = H.uuid(8060), api = try w.api(w.winnsConnection)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "done-then-edit", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: f, payload: [
+            "resource_type": "file", "resource_id": f, "expected_inbox_version": 0, "dismissed_activity_version": 12, "observed_activity_version": 12]))
+        try await seedFile(w, f)
+        try await w.winnsSender.drain(w.winnsConnection)
+        let at12 = try await card(api, file(f, rowVersion: 12))
+        XCTAssertTrue(at12.isInboxDismissed)
+        let at13 = try await card(api, file(f, rowVersion: 13))
+        XCTAssertFalse(at13.isInboxDismissed, "the edit outruns the stored dismissal"); XCTAssertTrue(at13.unread)
+        XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_dismissed_activity_version"] as? String, "12", "no rewrite of the stored state was needed")
+    }
+
+    /// A stored cursor above the file's current row version (only a sum-style token from an earlier source-provider fixture could produce one) is preserved exactly: reading
+    /// the projection never writes, clamps or rebases it. Stated plainly: such a card stays dismissed until the row version passes the stored cursor.
+    func testAStoredCursorAboveTheCurrentRowVersionIsPreservedAndNeverNormalizedOnRead() async throws {
+        let w = try await world()
+        let f = H.uuid(8061)
+        var stored = H.viewData(f, viewed: "40", type: "file"); stored["inbox_version"] = 3; stored["inbox_dismissed_activity_version"] = "40"; stored["inbox_unread_activity_version"] = NSNull()
+        w.winns.external(files, id: H.uuid(8062), data: stored)
+        let api = try w.api(w.winnsConnection)
+        let before = w.winns.rowsOf(files)
+        for version in [12, 13, 39] {
+            let state = try await card(api, file(f, rowVersion: version))
+            XCTAssertEqual(state.inboxDismissedActivityVersion, 40, "the stored cursor is shown as stored"); XCTAssertTrue(state.isInboxDismissed)
+        }
+        let passed = try await card(api, file(f, rowVersion: 41))
+        XCTAssertFalse(passed.isInboxDismissed)
+        XCTAssertEqual(w.winns.rowsOf(files).count, before.count)
+        XCTAssertEqual(w.winns.recorded.filter { $0.method != "GET" && !$0.path.hasSuffix("/query") }.count, 0, "reads wrote nothing")
+        XCTAssertEqual(w.winns.rowsOf(files).first?["inbox_dismissed_activity_version"] as? String, "40")
+    }
+
+    /// Typed (legacy) file states never reach a generic workspace's cards: the overlay drops them and the file partition is the only source.
+    func testTypedFileStatesAreDroppedByTheGenericOverlay() {
+        let typed = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .file, resourceId: H.uuid(8063), scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                                    activityVersion: 99, viewedActivityVersion: 0, rowVersion: 1, updatedAt: "2026-11-02T10:00:00.000Z")
+        XCTAssertTrue(TowerAPI.overlay([typed], views: [:], profile: .v53).isEmpty)
     }
 }
