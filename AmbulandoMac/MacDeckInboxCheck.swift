@@ -53,6 +53,11 @@ extension MacThreadRegression {
             throw Failure(description: "Deck inbox check requires the isolated Test app with -AmbulandoFixtureInbox")
         }
         let thread = FixtureTower.uuid(39, "f1c7bbbb")
+        // With `-AmbulandoFixtureAppData` the workspace has activated release 2: the inbox must travel as generic row CAS writes and the
+        // typed inbox and read routes must stay unused. Without it this is the typed sample route.
+        let generic = model.fixture?.tower.appData
+        func row() -> [String: Any]? { generic?.row(type: "thread", resource: thread) }
+        func through(_ key: String) -> Int? { (row()?[key] as? String).flatMap(Int.init) }
         guard let workspace = model.selectedWorkspace else { throw Failure(description: "No selected workspace") }
         // The sample conversations are older than the sample tasks and documents, so the newest cards (the ones a Mac window realizes,
         // and Home's ten) would show none. A fresh reply makes the seeded conversation the newest update; its channel is read as in a session.
@@ -76,21 +81,29 @@ extension MacThreadRegression {
         try perform(card, action: "Done with this update")
         try await waitUntil("the card leaves the Inbox") { !rows(window).contains { label($0).contains(seeded) } }
         try await waitFor(window, "deck.inbox.undoBar", "Undo notice")
-        try await waitUntil("Tower holds the dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true }
-        let dismissed = tower.viewState(type: "thread", resource: thread)!
-        try require(dismissed["viewed_activity_version"] as? Int == 2, "Done sends no viewed change")
-        try require(dismissed["inbox_dismissed_activity_version"] as? Int == 4, "dismissed through the activity version the card showed")
+        if generic != nil {
+            try await waitUntil("the generic row holds the dismissal") { through("inbox_dismissed_activity_version") == 4 }
+            try require(row()?["viewed_activity_version"] as? String == "0", "Done writes no read position (the first row starts at 0)")
+            try require(row()?["inbox_version"] as? Int == 1 && row()?["row_version"] as? String == "1", "the first row is an insert at token 1")
+        } else {
+            try await waitUntil("Tower holds the dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true }
+            let dismissed = tower.viewState(type: "thread", resource: thread)!
+            try require(dismissed["viewed_activity_version"] as? Int == 2, "Done sends no viewed change")
+            try require(dismissed["inbox_dismissed_activity_version"] as? Int == 4, "dismissed through the activity version the card showed")
+        }
         try snapshot(window, model: model, name: "deck-inbox-dismissed")
 
         // Undo restores it.
         try press(window, "deck.inbox.undo")
         try await waitUntil("Undo brings the card back") { rows(window).contains { label($0).contains(seeded) } }
-        try await waitUntil("Tower holds the restore") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == false }
+        if generic != nil { try await waitUntil("the generic row holds the restore") { row()?["inbox_dismissed_activity_version"] is NSNull && row()?["inbox_version"] as? Int == 2 } }
+        else { try await waitUntil("Tower holds the restore") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == false } }
 
         // Done again, then the Dismissed section lists it and Mark unread brings it back.
         guard let again = rows(window).first(where: { label($0) == title }) else { throw Failure(description: "Card missing after Undo") }
         try perform(again, action: "Done with this update")
-        try await waitUntil("Tower holds the second dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true }
+        if generic != nil { try await waitUntil("the generic row holds the second dismissal") { through("inbox_dismissed_activity_version") == 4 && row()?["inbox_version"] as? Int == 3 } }
+        else { try await waitUntil("Tower holds the second dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true } }
         try await waitFor(window, "deck.inbox.undoBar", "Undo notice after the second Done")
         let undoOffered = Date()
         await scrollInbox(window, toEnd: true)
@@ -101,9 +114,15 @@ extension MacThreadRegression {
         try snapshot(window, model: model, name: "deck-inbox-dismissed-section")
         guard let listed = rows(window).first(where: { label($0).contains(seeded) && label($0).hasSuffix(", dismissed") }) else { throw Failure(description: "No dismissed card") }
         try perform(listed, action: "Mark unread")
-        try await waitUntil("Tower holds the override and no dismissal") {
-            let row = tower.viewState(type: "thread", resource: thread)
-            return row?["inbox_unread"] as? Bool == true && row?["inbox_dismissed"] as? Bool == false
+        if generic != nil {
+            try await waitUntil("the generic row holds the override and no dismissal") {
+                through("inbox_unread_activity_version") == 4 && row()?["inbox_dismissed_activity_version"] is NSNull && row()?["inbox_version"] as? Int == 4
+            }
+        } else {
+            try await waitUntil("Tower holds the override and no dismissal") {
+                let row = tower.viewState(type: "thread", resource: thread)
+                return row?["inbox_unread"] as? Bool == true && row?["inbox_dismissed"] as? Bool == false
+            }
         }
         // The Undo offer undoes a dismissal that no longer exists, so it must be gone while its short timer is still running.
         try require(Date().timeIntervalSince(undoOffered) < 5, "Mark unread ran inside the Undo window, so this proves the notice retired rather than timed out")
@@ -111,7 +130,18 @@ extension MacThreadRegression {
         await scrollInbox(window, toEnd: false)
         try snapshot(window, model: model, name: "deck-inbox-after-mark-unread")
         try await waitUntil("Mark unread restores the card to the Inbox") { rows(window).contains { label($0).contains(seeded) && !label($0).hasSuffix(", dismissed") && label($0).contains(", unread") } }
-        try require(tower.viewState(type: "thread", resource: thread)?["viewed_activity_version"] as? Int == 2, "the viewed cursor is never lowered")
+        if generic != nil {
+            try require(row()?["viewed_activity_version"] as? String == "0", "the generic cursor is never lowered")
+            // An actual read of the thread (what opening it records) at the activity the override names ends the override in the same write.
+            model.markViewed(.thread, thread, in: workspace)
+            try await waitUntil("the actual read ends the override and moves the token") {
+                row()?["inbox_unread_activity_version"] is NSNull && through("viewed_activity_version") == 4 && row()?["inbox_version"] as? Int == 5
+            }
+            try require(through("inbox_dismissed_activity_version") == nil, "a read never brings a dismissal back")
+            try await waitUntil("the card no longer shows the unread marker") { rows(window).contains { label($0).contains(seeded) && !label($0).contains(", unread") } }
+        } else {
+            try require(tower.viewState(type: "thread", resource: thread)?["viewed_activity_version"] as? Int == 2, "the viewed cursor is never lowered")
+        }
 
         // The cards stay present, labelled and readable in both appearances and at enlarged text.
         defer { UserDefaults.standard.removeObject(forKey: "appearance"); window.appearance = nil; TextScale.shared.reset() }
@@ -137,9 +167,19 @@ extension MacThreadRegression {
         // the typed inbox route and no v5 request exists. The generic App Data path (CAS rows, no typed inbox PUT) is validated by the core
         // tests against the stateful v5 fake, not by this UI check.
         let log = tower.requestLog
-        try require(log.contains { $0.hasPrefix("PUT ") && $0.hasSuffix("/inbox") }, "the typed fixture used its typed inbox route")
-        try require(!log.contains { $0.contains("/api/v5/") }, "the typed fixture made no App Data v5 request")
-        print("PASS DECK_INBOX (typed sample route only; generic App Data path not exercised here) five-day cards, source labels, Done/Undo/Dismissed/Mark unread, stale Undo retirement, Home parity")
+        if let generic {
+            let v5 = generic.requestLog, writes = generic.writes
+            try require(writes.count == 5 && writes.allSatisfy { $0.table == "resource_view_states" }, "five generic CAS writes (Done, Undo, Done, Mark unread, read) on the legacy table; saw \(writes.map { "\($0.kind)" })")
+            try require(writes.first?.kind == "insert" && writes.dropFirst().allSatisfy { $0.kind == "update" }, "one insert then updates")
+            try require(v5.contains { $0.hasPrefix("GET ") && $0.hasSuffix("/capabilities") && !$0.contains("[profile") } && v5.contains { $0.hasSuffix("/capabilities [profile 2]") }, "legacy-first discovery, then the explicit release 2 opt-in")
+            try require(v5.filter { $0.contains("/tables/") }.allSatisfy { $0.hasSuffix("[profile 2]") }, "every row request of the activated workspace selects release 2")
+            try require(!log.contains { $0.hasPrefix("PUT ") && $0.contains("/resource-view-states/") }, "no typed inbox or read PUT was used: \(log.filter { $0.hasPrefix("PUT ") })")
+            print("PASS DECK_INBOX_GENERIC release 2 route: \(writes.count) generic CAS writes (insert + updates), profile-2 header on every row request, zero typed inbox/read PUT; Done/Undo/Dismissed/Mark unread/actual read, stale Undo retirement, Home parity")
+        } else {
+            try require(log.contains { $0.hasPrefix("PUT ") && $0.hasSuffix("/inbox") }, "the typed fixture used its typed inbox route")
+            try require(!log.contains { $0.contains("/api/v5/") }, "the typed fixture made no App Data v5 request")
+            print("PASS DECK_INBOX (typed sample route only; generic App Data path not exercised here) five-day cards, source labels, Done/Undo/Dismissed/Mark unread, stale Undo retirement, Home parity")
+        }
     }
 }
 #endif

@@ -372,6 +372,10 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     let briefing = ProcessInfo.processInfo.arguments.contains("-AmbulandoMacBriefingCheck")
         ? SampleBriefingTower(workspace: FixtureTower.studio, scope: "b11ef000-0000-4000-8000-000000000010", author: FixtureTower.rick, app: FixtureTower.appNpub) : nil
     let labSurfaces: SampleSurfaceTower
+    /// The Studio workspace's App Data v5 routes with release 2 of the manifest activated (`-AmbulandoFixtureAppData`): the personal inbox
+    /// then travels as generic row CAS writes, which the check reads back here.
+    let appData: SampleAppDataTower? = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureAppData")
+        ? SampleAppDataTower(workspaceId: FixtureTower.studio, appNpub: FixtureTower.appNpub) : nil
     /// Board File versions (list, read, save with a stale-base check) and their canvas projection.
     let trustNapplet = NappletTrustFixture()
     let genericNapplet = GenericNappletFixture()
@@ -586,6 +590,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
 
     private func route(_ request: URLRequest) throws -> (Int, Any) {
         let path = request.url!.path
+        if path.hasPrefix("/api/v5/") { return appData?.handle(request) ?? (404, ["code": "unavailable"]) }
         if path.hasSuffix("/events"), lock.withLock({ _denyEvents }) { return (403, ["code": "forbidden"]) }
         if let code = lock.withLock({ missingEventResources[request.url!.lastPathComponent] }) {
             return (400, ["code": code])

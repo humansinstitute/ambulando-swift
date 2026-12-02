@@ -40,3 +40,10 @@ VoiceOver actions ("Done with this update", "Mark unread") and reads Tower's row
 Tower's clock as the sample records' time (`FixtureTower.sampleServerTime`) so the five-day window includes them.
 
 The live Tower must be rebuilt/restarted with commit `0cafad3` of wingman-tower before persistence can be shown live.
+
+**Two Mac checks, two routes.** The command above runs the typed sample route (its pass line says "typed sample route only"; it asserts the typed
+inbox PUT was used and no `/api/v5/` request was made). Adding `-AmbulandoFixtureAppData -AmbulandoAppDataOrigin https://fixture.ambulando.invalid` activates
+release 2 of the manifest on the fixture (`SampleAppDataTower`, in-process v5 routes with capabilities negotiation, row-version CAS, receipts and the
+unique natural key) and the same real-app check then drives Done, Undo, Done, Mark unread and an actual read through the generic route: it reads the stored
+row back after each step, requires exactly five CAS writes (one insert, four updates, `inbox_version` 1 to 5), the profile header on every row request, and
+zero typed `PUT …/resource-view-states` calls (`PASS DECK_INBOX_GENERIC`). Both are fixture runs: no live Tower, no signer, files held.
