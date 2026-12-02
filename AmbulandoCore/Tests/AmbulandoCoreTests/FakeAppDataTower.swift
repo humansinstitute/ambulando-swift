@@ -38,6 +38,8 @@ final class FakeAppDataTower: @unchecked Sendable {
     var readProfileVerified = true
     /// A server that refuses an explicit request for release 2 although its storage says it could serve it.
     var rejectsProfileTwo = false
+    /// The storage manifest digest reported at storage version 3 (default: the reviewed storage-3 digest).
+    var storageShaOverride: String?
     /// Source-revision snapshot pages per parent id (each page a ready JSON body), served at `sources/<alias>/snapshot` for the selection header.
     var snapshotPages: [String: [Data]] = [:]
     /// A refusal for a parent's snapshot (status, code).
@@ -146,7 +148,7 @@ final class FakeAppDataTower: @unchecked Sendable {
              "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
             if storageVersion >= 2, !predatesNegotiation {
                 answer["storage_manifest_version"] = String(storageVersion)
-                answer["storage_manifest_sha256"] = AppDataProfile.v53.manifestSha256
+                answer["storage_manifest_sha256"] = storageVersion >= 3 ? (storageShaOverride ?? AppDataCompatibility.storage3Sha256) : AppDataProfile.v53.manifestSha256
                 answer["read_profile"] = ["version": readProfile >= 3 ? "3" : release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
                 answer["features"] = ["manifest_read_profiles_v1", "atomic_batch"]
             }

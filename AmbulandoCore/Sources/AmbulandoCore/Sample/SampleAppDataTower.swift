@@ -142,7 +142,7 @@ public final class SampleAppDataTower: @unchecked Sendable {
         let profile: AppDataProfile = readProfile >= 3 ? .draft3 : readProfile == 2 ? .v53 : .v52
         let release2 = readProfile >= 2
         return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": profile.manifestVersion, "manifest_sha256": profile.manifestSha256, "ready": true,
-                      "storage_manifest_version": String(storageManifest), "storage_manifest_sha256": storageManifest >= 3 ? AppDataProfile.draft3.manifestSha256 : AppDataProfile.v53.manifestSha256,
+                      "storage_manifest_version": String(storageManifest), "storage_manifest_sha256": storageManifest >= 3 ? AppDataCompatibility.storage3Sha256 : AppDataProfile.v53.manifestSha256,
                       "read_profile": ["version": profile.manifestVersion, "verified": true, "selection": "x-nstack-app-data-manifest-version"],
                       "tables": release2 ? [table("resource_view_states"), table("file_resource_view_states")] : [table("resource_view_states")],
                       "limits": ["snapshot": ["max_rows": 2000, "max_bytes": 8_000_000], "batch": ["max_ops": 100]],

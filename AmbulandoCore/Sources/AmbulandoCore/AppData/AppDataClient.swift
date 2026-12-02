@@ -134,10 +134,10 @@ public struct AppDataClient: Sendable {
     /// negotiation layer. A transport failure is reported as an error status, never as "not installed".
     public func capabilities() async -> AppDataCapabilityStatus {
         let legacy = await probeCapabilities(profile: .v52)
-        guard case .status(_, let version, let sha, _, _, _, let verified, let storage, let features) = legacy,
+        guard case .status(_, let version, let sha, _, _, _, let verified, let storage, let features, let storageSha) = legacy,
               AppDataRelease.profile(version: version, sha256: sha) == .v52, verified == true,
               features.contains(AppDataRelease.negotiationFeature),
-              let selectable = AppDataCompatibility.selectableProfile(storage: storage) else { return legacy }
+              let selectable = AppDataCompatibility.selectableProfile(storage: storage, storageSha: storageSha) else { return legacy }
         let newest = await probeCapabilities(profile: selectable)
         if case .error(409, "unsupported_read_profile") = newest { return legacy }
         return newest

@@ -476,4 +476,41 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertNil(local?.inboxUnreadActivityVersion, "and the stale marker is gone")
         XCTAssertTrue(local?.supportsInbox ?? false)
     }
+
+    /// The user's storage moves 2 -> 3 (the reviewed digest) while an attempt is pending: read profile 2 stays selected, so the stored request, mutation id and header 2 are resent
+    /// byte for byte and the server applies it once.
+    func testAPendingAttemptCrossesStorageTwoToReviewedStorageThreeUnchanged() async throws {
+        let w = try await world(storage: 2)
+        try await seed(w)
+        let clock = LockedClock()
+        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, freshFor: 10, retryAfterBlocked: 1, now: { clock.value })
+        let sender = w.sender(w.winnsStore, capabilities: caps)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "done-2to3-same", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: H.task, payload: [
+            "resource_type": "task", "resource_id": H.task, "expected_inbox_version": 0, "dismissed_activity_version": 20, "observed_activity_version": 20]))
+        w.winns.inject(.dropResponseAfterCommit, matching: "/rows/")
+        try await sender.drain(w.winnsConnection)
+        let stored = try await w.winnsStore.reader.writeItem(id: "done-2to3-same")?.request
+        XCTAssertNotNil(stored)
+        let firstBody = w.winns.recorded.last { $0.path.contains("/rows/") }?.body
+        // Storage 3 with the reviewed digest is now approved behind the same read profile 2.
+        w.winns.storageVersion = 3
+        clock.advance(11)
+        try await w.winnsStore.writer.retryWrite(id: "done-2to3-same", force: true)
+        try await sender.drain(w.winnsConnection)
+        let done = try await state(w, "done-2to3-same")
+        XCTAssertNil(done, "delivered, not held: the stored profile equals the selected one")
+        let sent = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }
+        XCTAssertEqual(AppDataCodec.canonicalJSON(sent.last!.body as Any), AppDataCodec.canonicalJSON(firstBody as Any), "same mutation id and bytes")
+        XCTAssertEqual(w.winns.profileHeaders.last ?? nil, "2", "header 2 across the move")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["inbox_version"] as? Int, 1, "applied once")
+        // A storage 3 with another digest holds the same kind of attempt instead (nothing is sent).
+        w.winns.storageShaOverride = String(repeating: "e", count: 64)
+        clock.advance(11)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "undo-other-sha", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: H.task, payload: [
+            "resource_type": "task", "resource_id": H.task, "expected_inbox_version": 1, "dismissed_activity_version": NSNull()]))
+        let before = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count
+        try await sender.drain(w.winnsConnection)
+        let held = try await state(w, "undo-other-sha")
+        XCTAssertEqual(held, .retrying); XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, before)
+    }
 }
