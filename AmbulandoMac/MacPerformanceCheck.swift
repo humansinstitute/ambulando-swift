@@ -106,6 +106,7 @@ extension MacThreadRegression {
         }
         let label = ProcessInfo.processInfo.environment["AMBULANDO_PERF_LABEL"] ?? "run"
         func report(_ name: String, _ text: String) { print("PERF \(label) \(name) \(text)"); fflush(stdout) }
+        report("configuration", "renderPageSize=\(ThreadView.renderPageSize)")
         let ws = workspace.id
         let design = FixtureTower.designChannel, general = FixtureTower.generalChannel, deploys = FixtureTower.deploysChannel
 
@@ -159,6 +160,9 @@ extension MacThreadRegression {
             report("threadOpen.\(name)", String(format: "first query=%.1f drawn=%.1f; cached query[%@] drawn[%@] mainCPU[%@] cellBodies=%d starts=%d loads=%d reads=%d %@", first?.0 ?? 0, first?.1 ?? 0,
                                                 summary(loaded), summary(drawn), summary(cpu), delta(bodiesAtStart, "message.cell.body"), delta(bodiesAtStart, "thread.query.start"),
                                                 delta(bodiesAtStart, "thread.query.loaded"), delta(bodiesAtStart, "thread.query.read"), stalls))
+            if name == "rich", let budget = ProcessInfo.processInfo.environment["AMBULANDO_PERF_RICH_CPU_BUDGET_MS"].flatMap(Double.init) {
+                try require(LatencyReport(samples: cpu).percentile(50) < budget, "rich-thread median main CPU exceeds \(budget) ms investigation budget")
+            }
         }
 
         // Closed popouts must release their screen state (and so stop all their reads).

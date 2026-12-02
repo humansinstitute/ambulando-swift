@@ -59,6 +59,40 @@ final class BranchHistoryTests: XCTestCase {
         XCTAssertEqual(earliest.messages.map(\.id), Array(rows.prefix(50)).map(\.id))
         XCTAssertFalse(earliest.hasEarlier)
         XCTAssertTrue(earliest.hasNewer)
+        // The Mac's smaller measured page must still traverse the complete inherited transcript.
+        let unread = ViewStateRecord(workspaceId: Fixtures.workspaceId, resourceType: .thread, resourceId: child,
+            scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, activityVersion: 9, viewedActivityVersion: 2, updatedAt: "today")
+        try await h.store.writer.upsertViewStates(workspaceId: Fixtures.workspaceId, [unread])
+        for size in [20, 50] {
+            var page = try await h.store.reader.threadMessagePage(workspaceId: Fixtures.workspaceId, threadId: child, size: size)
+            XCTAssertEqual(page.messages, Array(rows.suffix(size)), "fresh selection opens the newest page")
+            XCTAssertFalse(page.hasNewer)
+            var seen = Set(page.messages.map(\.id))
+            while page.hasEarlier {
+                let anchor = rows[max(0, page.start - size)].id
+                page = try await h.store.reader.threadMessagePage(workspaceId: Fixtures.workspaceId, threadId: child, anchor: anchor, size: size)
+                XCTAssertLessThanOrEqual(page.messages.count, size)
+                seen.formUnion(page.messages.map(\.id))
+            }
+            XCTAssertEqual(seen, Set(rows.map(\.id)))
+            var steps = 0
+            while page.hasNewer {
+                let next = page.start + size
+                let anchor = next >= rows.count - size ? nil : rows[next].id
+                page = try await h.store.reader.threadMessagePage(workspaceId: Fixtures.workspaceId, threadId: child, anchor: anchor, size: size)
+                steps += 1
+                XCTAssertLessThanOrEqual(steps, rows.count / size + 1)
+                if steps > rows.count / size + 1 { break }
+            }
+            XCTAssertEqual(page.messages.last?.id, rows.last?.id)
+            let saved = try await h.store.reader.threadMessagePage(workspaceId: Fixtures.workspaceId, threadId: child, anchor: rows[123].id, size: size)
+            XCTAssertEqual(saved.messages.first?.id, rows[123].id)
+            XCTAssertTrue(saved.messages.allSatisfy { $0.isInherited(in: child) })
+            let foreign = try await h.store.reader.threadMessagePage(workspaceId: Fixtures.workspaceId2, threadId: child, size: size)
+            XCTAssertTrue(foreign.messages.isEmpty)
+        }
+        let afterPaging = try await h.store.reader.viewState(workspaceId: Fixtures.workspaceId, type: .thread, id: child)
+        XCTAssertEqual(afterPaging, unread, "render paging must never manufacture read progress")
     }
 
     func testThreadRefreshRequestsEveryEffectivePageWithoutMovingOwnership() async throws {

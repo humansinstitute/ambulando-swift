@@ -32,6 +32,15 @@ final class ThreadMessageWindowTests: XCTestCase {
         XCTAssertEqual(next.messages.first?.id, "124")
         XCTAssertLessThanOrEqual(next.messages.count, 50)
         XCTAssertEqual(ThreadMessageWindow([], anchor: "gone").messages.count, 0)
+        for size in [20, 50] {
+            let page = ThreadMessageWindow(history(500), anchor: "123", size: size)
+            var updated = history(510).filter { $0.id != "123" }
+            updated[123] = MessageRecord(workspaceId: "w", id: "124", channelId: "c", threadId: "t", body: "edited", createdAt: "124")
+            let reopened = ThreadMessageWindow(updated, anchor: "123", fallback: page.messages.map(\.id), fallbackStart: page.start, size: size)
+            XCTAssertEqual(reopened.messages.first?.id, "124")
+            XCTAssertEqual(reopened.messages.first?.body, "edited")
+            XCTAssertEqual(reopened.messages.count, size)
+        }
     }
     func testPageTransitionThenCapacityEvictionUsesSelectedHistorySuccessor() {
         let rows = history(500)

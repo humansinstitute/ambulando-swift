@@ -358,6 +358,19 @@ struct ChannelView: View {
 // MARK: Thread
 
 struct ThreadView: View {
+    /// Measured rows keep restored scroll positions exact. Bound Mac first-frame layout work;
+    /// paging uses the same size so reducing the page never skips replies.
+    static var renderPageSize: Int {
+        #if os(macOS)
+        #if DEBUG
+        if Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
+           let size = ProcessInfo.processInfo.environment["AMBULANDO_PERF_PAGE_SIZE"].flatMap(Int.init), [20, 50].contains(size) { return size }
+        #endif
+        return 20
+        #else
+        return 50
+        #endif
+    }
     @Environment(AppModel.self) private var model
     let target: ChatTarget
     let workspace: WorkspaceRecord
@@ -551,8 +564,9 @@ struct ThreadView: View {
     private func pageButton(earlier: Bool) -> some View {
         Button(earlier ? "Earlier replies" : "Newer replies") {
             let value = snapshot.value
-            let next = earlier ? max(0, value.windowStart - 50) : value.windowStart + 50
-            windowAnchor = !earlier && next >= max(0, value.order.count - 50) ? nil : value.order.indices.contains(next) ? value.order[next] : nil
+            let size = Self.renderPageSize
+            let next = earlier ? max(0, value.windowStart - size) : value.windowStart + size
+            windowAnchor = !earlier && next >= max(0, value.order.count - size) ? nil : value.order.indices.contains(next) ? value.order[next] : nil
             atNewest = false
             pageIdentity += 1
         }
@@ -565,7 +579,7 @@ struct ThreadView: View {
 
     private func start() {
         guard let threadId = target.threadId else { return }
-        let target = target, store = store, anchor = windowAnchor, page = pageIdentity
+        let target = target, store = store, anchor = windowAnchor, page = pageIdentity, pageSize = Self.renderPageSize
         let selectedStart = anchor.flatMap { snapshot.value.order.firstIndex(of: $0) }
         let fallbackStart = selectedStart ?? snapshot.value.windowStart
         let fallback = selectedStart.map { Array(snapshot.value.order.dropFirst($0)) } ?? snapshot.value.messages.map(\.id)
@@ -590,7 +604,7 @@ struct ThreadView: View {
                 let historyLimit = 500
                 let history = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId, limit: historyLimit)
                 let window = try await store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId, anchor: anchor,
-                                                                     fallback: fallback, fallbackStart: fallbackStart)
+                                                                     fallback: fallback, fallbackStart: fallbackStart, size: pageSize)
                 let record = try await store.reader.thread(workspaceId: target.workspaceId, id: threadId)
                 MessageDisplayCache.shared.prepare(window.messages)
                 let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""
@@ -630,7 +644,7 @@ final class LiveInstance {
 }
 #endif
 
-/// A thread renders a 50-message page of its complete local history, with explicit older/newer navigation, as a plain
+/// A thread renders a bounded page of its complete local history (20 on Mac, 50 on iOS), with explicit older/newer navigation, as a plain
 /// (measured) stack. Lazy row estimates kept invalidating native text layout on the Mac while sync changed the content,
 /// and on the iPhone and iPad they placed a reopened thread at estimated offsets: rows came back a few messages away
 /// from where the reader left, or not at all until a scroll (an empty screen). Measured rows put the reader exactly

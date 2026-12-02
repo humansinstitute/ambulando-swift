@@ -845,7 +845,19 @@ enum MacThreadRegression {
         try require(find(window, id) != nil, id + " menu must expose its accessibility label/identifier")
         // Hit-test the visible accessibility frame. Direct recursive NSView lookup can select a hidden
         // channel's menu behind the focused thread and bypasses the window's normal event routing.
-        try click(window, id)
+        if id == "message.actions", let document = threadScrollView(window)?.documentView {
+            func visibleButton(_ view: NSView) -> NSButton? {
+                if let button = view as? NSButton, button.identifier?.rawValue == id,
+                   !button.isHiddenOrHasHiddenAncestor,
+                   button.visibleRect.contains(NSPoint(x: button.bounds.midX, y: button.bounds.midY)) { return button }
+                return view.subviews.lazy.compactMap(visibleButton).first
+            }
+            guard let button = visibleButton(document) else { throw Failure(description: "No visible message menu") }
+            try sendClick(window, point: button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil))
+            print("CLICK visible \(id)"); fflush(stdout)
+        } else {
+            try click(window, id)
+        }
         await settle()
         try require(selected.load() == true, "native menu must open and perform " + title)
         print("MENU_PASS " + title)
@@ -874,20 +886,21 @@ enum MacThreadRegression {
         }
         func checkBound() throws {
             let count = actionButtons(window.contentView!).count
-            try require(count > 0 && count <= 50, "native materialized message controls must stay bounded to 50, got \(count)")
+            try require(count > 0 && count <= ThreadView.renderPageSize, "native materialized message controls must stay bounded to \(ThreadView.renderPageSize), got \(count)")
         }
         try checkBound()
         var seen = Set<String>()
+        let pageSize = ThreadView.renderPageSize, pageCount = (rows.count + ThreadView.renderPageSize - 1) / ThreadView.renderPageSize
         // Native controls carry each message's Copy action. Inspect every actual page through the UI controls.
-        for page in 0..<10 {
+        for page in 0..<pageCount {
             try checkBound()
-            let end = 500 - page * 50
+            let end = max(pageSize, rows.count - page * pageSize)
             let renderedText = accessibilityText(window)
-            for row in rows[(end - 50)..<end] {
+            for row in rows[max(0, end - pageSize)..<end] {
                 try require(renderedText.contains(MentionCodec.plain(row.body).components(separatedBy: "\n").first ?? row.body), "paged message must render")
                 seen.insert(row.id)
             }
-            if page < 9 {
+            if page < pageCount - 1 {
                 let started = ContinuousClock.now
                 try press(window, "thread.earlier")
                 await settle()
@@ -926,13 +939,13 @@ enum MacThreadRegression {
         try require(!containsText(window, "Capacity incremental newest"), "new reply must not interrupt older reading")
         try snapshot(window, model: model, name: "capacity-older-live")
         var pages = 0
-        while find(window, "thread.newer") != nil && pages < 11 {
+        while find(window, "thread.newer") != nil && pages <= pageCount {
             let started = ContinuousClock.now
             try press(window, "thread.newer"); await settle(); try checkBound()
             print("CAPACITY_PAGE newer=\(pages + 1) wall=\(started.duration(to: .now))")
             pages += 1
         }
-        try require(pages > 0 && pages <= 10, "newer navigation must reach latest")
+        try require(pages > 0 && pages <= pageCount, "newer navigation must reach latest")
         try require(containsText(window, "Capacity incremental newest"), "new reply must be reachable on newest page")
         try require(try textView(window).string == "Unsent responsiveness probe", "paging must retain draft")
         try snapshot(window, model: model, name: "capacity-latest")
@@ -948,7 +961,7 @@ enum MacThreadRegression {
         try checkBound()
         try require(containsText(window, "Capacity follow latest"), "cold latest open must render newest loaded page")
         print("CAPACITY_COLD_LATEST wall=\(latestOpen.duration(to: .now))")
-        print("CAPACITY_PASS rows=500 bounded50 all pages, live older reading, draft and reopen coldOpenToRendered=\(renderedOpen)")
+        print("CAPACITY_PASS rows=500 bounded\(pageSize) all pages, live older reading, draft and reopen coldOpenToRendered=\(renderedOpen)")
 
     }
 

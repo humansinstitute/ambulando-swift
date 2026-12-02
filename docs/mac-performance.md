@@ -1,4 +1,4 @@
-# Mac chat performance (Mac source build 170)
+# Mac chat performance (Mac source build 180)
 
 ## What reloads what
 
@@ -52,6 +52,18 @@ and repair, and store publication. This tests scheduling delay rather than measu
 Read-state pagination, event cursor advancement and reconciliation are unchanged; this correction does not remove
 the independent rich-thread layout cost measured below. The scheduling and store changes also apply to iOS.
 
+## Measured thread pages (Mac source build 180)
+
+Mac threads render 20 measured messages per page, using the same size for the local read and Earlier/Newer navigation.
+This bounds the rich-text layout needed to open a thread. The complete local transcript and inherited branch history
+remain available; smaller pages require more paging actions. Saved message identities still restore the reading
+position, and a deleted anchor falls forward to the surviving history. A fresh selection opens the newest page.
+Paging does not alter unread state. iOS retains its 50-message measured pages.
+
+The layout remains a measured stack: reintroducing estimated lazy row heights would lose the exact restoration and
+scroll behavior described above. A single very large message can still be expensive, and SwiftUI still retains inert
+closed popout state. The page change does not resolve every possible source of latency.
+
 ## Performance check
 
 `-AmbulandoMacPerformanceCheck` runs in the isolated Test app (`studio.otherstuff.ambulando.mac.test`, fixture data
@@ -70,6 +82,9 @@ fixture Tower and prints `PERF` lines:
 
 Options: `AMBULANDO_PERF_LABEL`, `AMBULANDO_PERF_ONLY=typing|opens`, `AMBULANDO_PERF_NOAX=1` (no accessibility
 client; skips the AX-located scroll phase), `AMBULANDO_PERF_HOLD=<seconds>` (keeps the process for `heap`/`leaks`).
+The isolated Debug Test bundle alone accepts `AMBULANDO_PERF_PAGE_SIZE=20|50` for same-binary comparisons.
+`AMBULANDO_PERF_RICH_CPU_BUDGET_MS=<milliseconds>` makes the fixture assert its median cached rich-open main-thread
+CPU against an explicit investigation budget. This is a regression probe, not a product latency guarantee.
 
 Protocol: compare builds of the same harness on the same machine, alternating runs, and check the host load first. The
 build host is shared with other workers (an Android emulator ran at ~420% CPU during part of the build 170 work), so
