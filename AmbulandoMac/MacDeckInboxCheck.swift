@@ -133,7 +133,13 @@ extension MacThreadRegression {
         try await waitUntil("Home shows labelled cards") { containsText(window, "Thread · #") }
         try require(containsText(window, "Latest updates"), "Home heading")
         try snapshot(window, model: model, name: "home-latest-updates")
-        print("PASS DECK_INBOX five-day cards, source labels, Done/Undo/Dismissed/Mark unread against Tower's inbox state, Home parity")
+        // Route evidence: this fixture is a TYPED workspace (the sample Tower has no App Data registration), so the inbox writes went through
+        // the typed inbox route and no v5 request exists. The generic App Data path (CAS rows, no typed inbox PUT) is validated by the core
+        // tests against the stateful v5 fake, not by this UI check.
+        let log = tower.requestLog
+        try require(log.contains { $0.hasPrefix("PUT ") && $0.hasSuffix("/inbox") }, "the typed fixture used its typed inbox route")
+        try require(!log.contains { $0.contains("/api/v5/") }, "the typed fixture made no App Data v5 request")
+        print("PASS DECK_INBOX (typed sample route only; generic App Data path not exercised here) five-day cards, source labels, Done/Undo/Dismissed/Mark unread, stale Undo retirement, Home parity")
     }
 }
 #endif
