@@ -422,6 +422,11 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         goals = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureGoals")
             ? SampleGoalsTower(workspaceId: Self.studio, scopeId: Self.uuid(1, "f1c7a0a1"), channelId: Self.uuid(2, "f1c7a0a1"), agentNpub: Self.rick, owner: { "" })
             : nil
+        // The sample Tower stamps its records in October 2026. With the personal inbox on, Deck and Home apply the five-day window against
+        // Tower's clock, so the fixture reports that same moment as server time; otherwise every sample card is outside the window.
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureInbox"), let sampleServerTime = ISO8601DateFormatter().date(from: Self.sampleServerTime) {
+            ServerClock.shared.observe(origin: FixtureEnvironment.origin, serverTime: sampleServerTime, roundTrip: 0, resolution: 0)
+        }
         // Pins and references resolve against the sample tasks, documents and channels the other routes serve.
         let work = work
         boards.objectBytes = { id in work.completedObjectBytes(id) }
@@ -1154,6 +1159,9 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         w.seedViewState(type: "thread", resource: Self.uuid(39, "f1c7bbbb"), scope: a, channel: general, activity: 4, viewed: 2, mention: ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureUnreadMention") ? 3 : 0, inbox: inbox)
         w.markSeeded()
     }
+
+    /// Tower time the sample records are stamped around (`SampleWorkTower`, `SampleNotificationTower`).
+    static let sampleServerTime = "2026-10-26T12:00:00Z"
 
     static let wikiTarget = "f1c70000-0000-4000-8000-0000000000d1"
     static let wikiHub = "f1c70000-0000-4000-8000-0000000000d2"

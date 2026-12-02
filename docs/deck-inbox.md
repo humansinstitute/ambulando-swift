@@ -33,6 +33,7 @@ anyone else's inbox, chat or channel badges, Activity or notifications.
 `SampleWorkTower` emulates the contract (`seedViewState(…, inbox: true)`, `bumpActivity`); `-AmbulandoFixtureInbox` seeds the Mac
 fixture with it. Tests: `InboxStateTests`, `DeckActivityTests` (window, scope isolation, dismissal, labels). The Mac check
 `-AmbulandoMacThreadRegression -AmbulandoUITestFixture -AmbulandoFixtureInbox -AmbulandoMacDeckInboxCheck` drives the cards'
-VoiceOver actions ("Done with this update", "Mark unread") and reads Tower's rows back.
+VoiceOver actions ("Done with this update", "Mark unread") and reads Tower's rows back, then snapshots the Inbox in light and dark at normal and 130% text. The fixture reports
+Tower's clock as the sample records' time (`FixtureTower.sampleServerTime`) so the five-day window includes them.
 
 The live Tower must be rebuilt/restarted with commit `0cafad3` of wingman-tower before persistence can be shown live.
