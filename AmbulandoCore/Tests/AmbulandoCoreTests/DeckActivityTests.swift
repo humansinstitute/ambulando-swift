@@ -142,12 +142,14 @@ final class DeckActivityTests: XCTestCase {
 
     // MARK: Five-day window, personal Done and source labels
 
-    func testWindowBoundaryIsInclusiveAndUnreadableTimesAreKept() {
+    func testWindowBoundaryIsInclusiveAndUnreadableOrFutureTimesAreNotShown() {
         let now = ISO8601DateFormatter.tower.date(from: "2026-10-25T12:00:00.000Z")!
         XCTAssertTrue(DeckActivity.withinWindow("2026-10-20T12:00:00.000Z", now: now), "exactly five days old is shown")
         XCTAssertFalse(DeckActivity.withinWindow("2026-10-20T11:59:59.999Z", now: now), "a millisecond older is not")
         XCTAssertTrue(DeckActivity.withinWindow("2026-10-24T00:00:00Z", now: now), "a stamp without fractions reads too")
-        XCTAssertTrue(DeckActivity.withinWindow("not a time", now: now), "an unreadable stamp is kept, never silently hidden")
+        XCTAssertFalse(DeckActivity.withinWindow("not a time", now: now), "an unreadable stamp is not shown in the five-day views (shared vectors)")
+        XCTAssertFalse(DeckActivity.withinWindow("2026-10-25T12:00:00.001Z", now: now), "a stamp after Tower's now is not shown")
+        XCTAssertTrue(DeckActivity.withinWindow("2026-10-25T12:00:00.000Z", now: now), "now itself is shown")
         var s = sources()
         s.now = ISO8601DateFormatter.tower.date(from: "2026-10-29T00:00:00.000Z")!   // t1 at 10-24T10:00 is 4.6 days old, f1 (10-21) is 8 days
         let windowed = DeckActivity.inbox(s, context: .home).map(\.recordId)
@@ -189,6 +191,34 @@ final class DeckActivityTests: XCTestCase {
         XCTAssertFalse(item(state(4, dismissed: false, through: nil)).isUnread)
     }
 
+    func testFileCardsTakeUnreadAndDismissalFromTheirOwnViewStateOnlyWhereTowerKeepsOne() {
+        var s = sources()
+        func file() -> DeckActivity.Item { DeckActivity.inbox(s, context: .home, windowed: false).first { $0.recordId == "f1" }! }
+        XCTAssertFalse(file().isUnread, "no file state (older Tower): a plain card with no controls")
+        XCTAssertFalse(file().isDismissed)
+        var v = ViewStateRecord(workspaceId: w, resourceType: .file, resourceId: "f1", scopeId: nil, channelId: nil, activityVersion: 5, viewedActivityVersion: 3, updatedAt: "")
+        v.inboxVersion = 0
+        s.viewStates = [v]
+        XCTAssertTrue(file().isUnread, "a comment or replacement moved activity past the viewed cursor")
+        v.inboxDismissed = true; v.inboxDismissedActivityVersion = 5
+        s.viewStates = [v]
+        XCTAssertTrue(file().isDismissed)
+        v = ViewStateRecord(workspaceId: w, resourceType: .file, resourceId: "f1", scopeId: nil, channelId: nil, activityVersion: 6, viewedActivityVersion: 3, updatedAt: "")
+        v.inboxVersion = 1; v.inboxDismissed = true; v.inboxDismissedActivityVersion = 5
+        s.viewStates = [v]
+        XCTAssertFalse(file().isDismissed, "new file activity resurfaces a dismissed card")
+        let resources = DeckActivity.readResources([v], kinds: [.file], context: .home, channelScopes: [:])
+        XCTAssertEqual(resources.map(\.id), ["file:f1"])
+    }
+
+    func testAViewStateOfAnUnknownTypeIsNotDecodedAndAFileOneIs() throws {
+        func raw(_ type: String) -> Data {
+            try! JSONSerialization.data(withJSONObject: ["workspace_id": w, "resource_type": type, "resource_id": UUID().uuidString.lowercased(), "activity_version": 2, "viewed_activity_version": 1])
+        }
+        XCTAssertThrowsError(try ViewStateRecord(raw: raw("hologram")))
+        XCTAssertEqual(try ViewStateRecord(raw: raw("file")).resourceType, .file)
+    }
+
     func testSourceLabelsNameTheKindAndChannel() {
         let labels = [Fixtures.channel1: "design"]
         let items = DeckActivity.inbox(sources(), context: .home, windowed: false)
@@ -201,5 +231,29 @@ final class DeckActivityTests: XCTestCase {
         XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "k-open" }!), "2 recent comments")
         XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "t1" }!), "ok")
         XCTAssertEqual(DeckActivity.updateLine(items.first { $0.recordId == "d1" }!), "1 unresolved comment · Draft")
+    }
+
+    /// The web planner's source-join vectors (`sol/tests/fixtures/app-data/inbox-joins.v1.json`, contract ambulando-inbox-source-join v1,
+    /// SHA256 88d81805…): the derived dismissed / unread verdicts and the five-day window. Authorization, deletion, archive and scope
+    /// cases are the store's and the sources' (a record that is gone, archived or unreadable has no card), covered by the other tests here.
+    func testTheSharedSourceJoinVectorsGiveTheSameVerdicts() throws {
+        let fixture = AppDataParityTests.load("inbox-joins.v1.json")
+        XCTAssertEqual(fixture["contract"] as? String, "ambulando-inbox-source-join")
+        let now = Date(timeIntervalSince1970: Double(fixture["now"] as! Int) / 1000)
+        for v in fixture["vectors"] as! [[String: Any]] {
+            let name = v["name"] as! String, source = v["source"] as! [String: Any], state = v["state"] as! [String: Any]
+            guard source["authorized"] as? Bool == true, source["deleted_at"] == nil, source["archived_at"] == nil, source["scope_id"] as? String == fixture["scopeId"] as? String else {
+                XCTAssertTrue(v["expected"] is NSNull, name); continue
+            }
+            let shown = DeckActivity.withinWindow(source["activity_at"] as! String, now: now)
+            guard let expected = v["expected"] as? [String: Bool] else { XCTAssertFalse(shown, name); continue }
+            XCTAssertTrue(shown, name)
+            var record = ViewStateRecord(workspaceId: w, resourceType: .task, resourceId: source["resource_id"] as! String, scopeId: nil, channelId: nil,
+                                         activityVersion: Int(source["activity_version"] as! String)!, viewedActivityVersion: Int(state["viewed_activity_version"] as! String)!,
+                                         attentionActivityVersion: Int(source["attention_activity_version"] as! String)!, updatedAt: "")
+            record.setInbox(0, dismissedThrough: (state["inbox_dismissed_activity_version"] as? String).flatMap(Int.init), unreadOverride: (state["inbox_unread_activity_version"] as? String).flatMap(Int.init))
+            XCTAssertEqual(record.isInboxDismissed, expected["inbox_dismissed"], name)
+            XCTAssertEqual(record.inboxUnreadFlag, expected["inbox_unread"], name)
+        }
     }
 }

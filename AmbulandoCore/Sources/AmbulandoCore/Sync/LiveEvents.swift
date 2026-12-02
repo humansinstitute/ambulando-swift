@@ -248,9 +248,11 @@ public struct EventPlan: Sendable, Equatable {
                 if deleted, let id = e.entityId { plan.tombstones.insert(.comment(id)) }
                 if let doc = e.parentId, !fold { plan.insert(.doc(doc), version: nil) }
                 else if let channel { plan.refreshes.insert(.channelDocs(channel)) }
-            case "file", "file_folder":
+            case "file", "file_folder", "file_comment":
                 if deleted, e.entityType == "file", let id = e.entityId { plan.tombstones.insert(.file(id)) }
                 if let channel { plan.refreshes.insert(.channelFiles(channel)) }
+                // A file's activity (new version, move, comment) moves its personal inbox card; the view-state projection says how.
+                if e.entityType != "file_folder" { plan.refreshes.insert(.inbox) }
             case "reaction":
                 if deleted, let id = e.entityId { plan.tombstones.insert(.reaction(id)) }
                 if let target = e.parentId, let channel, !fold { plan.refreshes.insert(.reactions(channelId: channel, messageId: target)) }

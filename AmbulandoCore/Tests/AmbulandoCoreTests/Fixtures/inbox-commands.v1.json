@@ -1,0 +1,396 @@
+{
+  "contract": "ambulando-inbox-commands",
+  "version": 1,
+  "counterEncoding": "canonical unsigned decimal string in signed bigint range; inbox_version is int32",
+  "vectors": [
+    {
+      "name": "insert-dismiss",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "0",
+        "intent": "dismiss",
+        "mutationId": "golden.1"
+      },
+      "expected": {
+        "op": "insert",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "0",
+        "data": {
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "viewed_activity_version": "0",
+          "inbox_dismissed_activity_version": "9007199254740993",
+          "inbox_unread_activity_version": null,
+          "inbox_version": 1
+        }
+      }
+    },
+    {
+      "name": "dismiss-preserves-read-and-override",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "dismiss",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740995",
+        "data": {
+          "inbox_dismissed_activity_version": "9007199254740993",
+          "inbox_version": 3
+        }
+      }
+    },
+    {
+      "name": "restore-preserves-read-and-override",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "restore",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740995",
+        "data": {
+          "inbox_dismissed_activity_version": null,
+          "inbox_version": 3
+        }
+      }
+    },
+    {
+      "name": "unread-restores",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "unread",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740995",
+        "data": {
+          "inbox_dismissed_activity_version": null,
+          "inbox_version": 3
+        }
+      }
+    },
+    {
+      "name": "same-cursor-view-clears-override",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "view",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740995",
+        "data": {
+          "inbox_unread_activity_version": null,
+          "inbox_version": 3
+        }
+      }
+    },
+    {
+      "name": "older-view-preserves-override",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740992",
+        "observedInboxVersion": "2",
+        "intent": "view",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "noop",
+        "reason": "inbox_unchanged"
+      }
+    },
+    {
+      "name": "stale-inbox-token",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "1",
+        "intent": "dismiss",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "conflict",
+        "reason": "inbox_version_conflict",
+        "inboxVersion": "2"
+      }
+    },
+    {
+      "name": "watermark-only-rebase",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "dismiss",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740996",
+          "viewed_activity_version": "9007199254740994",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740996",
+        "data": {
+          "inbox_dismissed_activity_version": "9007199254740993",
+          "inbox_version": 3
+        }
+      }
+    },
+    {
+      "name": "no-op-dismiss",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "2",
+        "intent": "dismiss",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740993",
+          "inbox_unread_activity_version": "9007199254740993",
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "noop",
+        "reason": "inbox_unchanged"
+      }
+    },
+    {
+      "name": "no-op-empty-view",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "0",
+        "observedInboxVersion": "0",
+        "intent": "view",
+        "mutationId": "golden.1"
+      },
+      "expected": {
+        "op": "noop",
+        "reason": "inbox_unchanged"
+      }
+    },
+    {
+      "name": "file-partition",
+      "input": {
+        "resourceType": "file",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740993",
+        "observedInboxVersion": "0",
+        "intent": "dismiss",
+        "mutationId": "golden.1"
+      },
+      "expected": {
+        "op": "insert",
+        "table": "file_resource_view_states",
+        "key": "572b2bd4-b788-545a-bbf0-1c2cf25c139c",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "0",
+        "data": {
+          "resource_type": "file",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "viewed_activity_version": "0",
+          "inbox_dismissed_activity_version": "9007199254740993",
+          "inbox_unread_activity_version": null,
+          "inbox_version": 1
+        }
+      }
+    },
+    {
+      "name": "watermark-only-view",
+      "input": {
+        "resourceType": "task",
+        "resourceId": "00000000-0000-4000-8000-000000000040",
+        "scopeId": "00000000-0000-4000-8000-000000000030",
+        "channelId": "00000000-0000-4000-8000-000000000021",
+        "activityVersion": "9007199254740994",
+        "observedInboxVersion": "2",
+        "intent": "view",
+        "mutationId": "golden.1",
+        "existing": {
+          "id": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+          "resource_type": "task",
+          "resource_id": "00000000-0000-4000-8000-000000000040",
+          "scope_id": "00000000-0000-4000-8000-000000000030",
+          "channel_id": "00000000-0000-4000-8000-000000000021",
+          "row_version": "9007199254740995",
+          "viewed_activity_version": "9007199254740993",
+          "inbox_version": 2,
+          "inbox_dismissed_activity_version": "9007199254740992",
+          "inbox_unread_activity_version": null,
+          "future_field": "preserve"
+        }
+      },
+      "expected": {
+        "op": "update",
+        "table": "resource_view_states",
+        "key": "e93488a3-74fe-5d32-b702-3b8b360501e1",
+        "mutationId": "golden.1",
+        "expectedRowVersion": "9007199254740995",
+        "data": {
+          "viewed_activity_version": "9007199254740994"
+        }
+      }
+    }
+  ]
+}

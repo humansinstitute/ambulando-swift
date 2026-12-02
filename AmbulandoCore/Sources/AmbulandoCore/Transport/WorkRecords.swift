@@ -280,7 +280,7 @@ public struct FolderRecord: Sendable, Equatable, Identifiable {
 
 /// `serializeFlightDeckPgResourceViewState`: the actor's read position for one task, document or thread.
 public struct ViewStateRecord: Sendable, Equatable, Identifiable {
-    public enum ResourceType: String, Sendable, CaseIterable, Codable { case task, document, thread }
+    public enum ResourceType: String, Sendable, CaseIterable, Codable { case task, document, thread, file }
     public let workspaceId: String
     public let resourceType: ResourceType
     public let resourceId: String

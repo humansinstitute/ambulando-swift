@@ -179,6 +179,32 @@ final class EventPlanTests: XCTestCase {
         XCTAssertEqual(plan.ignored, 2, "unrendered type and other workspace")
     }
 
+    func testFileAndFileCommentEventsRefreshTheFilesAndTheInboxProjectionButFoldersDoNot() {
+        let f = UUID().uuidString.lowercased()
+        let plan = EventPlan.make([event("file", f, "updated", version: 4), event("file_comment", UUID().uuidString.lowercased(), "created", parent: f)], workspaceId: w)
+        XCTAssertEqual(plan.refreshes, [.channelFiles(c), .inbox], "new file activity re-reads the viewer's view-state projection")
+        XCTAssertEqual(plan.ignored, 0)
+        let deleted = EventPlan.make([event("file", f, "deleted")], workspaceId: w)
+        XCTAssertEqual(deleted.tombstones, [.file(f)])
+        XCTAssertTrue(deleted.refreshes.contains(.inbox), "a tombstone also moves the activity the card was compared with")
+        XCTAssertEqual(EventPlan.make([event("file_folder", UUID().uuidString.lowercased())], workspaceId: w).refreshes, [.channelFiles(c)])
+    }
+
+    func testARealFileCommentEnvelopeRefreshesTheInboxProjection() throws {
+        // As the server writes it: the entity is the FILE, the operation is `updated`, and only event_type names the comment.
+        let file = UUID().uuidString.lowercased()
+        let envelope: [String: Any] = ["row_version": 7, "cursor": "c7", "workspace_id": w, "event_type": "flightdeck_pg.file_comment.created", "entity_type": "file",
+                                       "entity_id": file, "operation": "updated", "channel_id": c, "entity_row_version": 4]
+        let event = try XCTUnwrap(TowerEvent(json: envelope))
+        let plan = EventPlan.make([event], workspaceId: w)
+        XCTAssertEqual(plan.refreshes, [.channelFiles(c), .inbox])
+        XCTAssertTrue(plan.tombstones.isEmpty)
+        for type in ["flightdeck_pg.file.created", "flightdeck_pg.file.updated", "flightdeck_pg.file.version.created"] {
+            var changed = envelope; changed["event_type"] = type
+            XCTAssertTrue(EventPlan.make([try XCTUnwrap(TowerEvent(json: changed))], workspaceId: w).refreshes.contains(.inbox), type)
+        }
+    }
+
     func testBurstFoldsIntoChannelCatchUps() {
         let events = (0..<(EventPlan.targetedLimit + 1)).map { i in
             event(i % 2 == 0 ? "message" : "task", UUID().uuidString.lowercased(), "created", channel: i % 3 == 0 ? Fixtures.channel2 : Fixtures.channel1, row: i)

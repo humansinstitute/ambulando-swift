@@ -2,19 +2,19 @@ import AmbulandoCore
 import SwiftUI
 
 extension DeckActivity.Item {
-    /// The view state this card's read and inbox state live in; files have none.
+    /// The view state this card's read and inbox state live in. A file has one only where Tower keeps file state (otherwise no controls).
     var viewStateType: ViewStateRecord.ResourceType? {
         switch kind {
         case .chat: .thread
         case .task: .task
         case .document: .document
-        case .file: nil
+        case .file: .file
         }
     }
 }
 
 /// Done / Mark unread for the cards of one Inbox read (Deck and Home share it). A card offers them only when Tower keeps the
-/// viewer's inbox state for it (an `inbox_version` on its view state); a file has no read state, so it has none.
+/// viewer's inbox state for it (an `inbox_version` on its view state); a file has one only where Tower keeps file state.
 @MainActor struct InboxCardActions {
     let workspace: WorkspaceRecord
     let viewStates: [String: ViewStateRecord]
@@ -164,6 +164,17 @@ private struct InboxCardMenu: View {
 private extension View {
     @ViewBuilder func accessibilityActionIf(_ enabled: Bool, named name: String, _ action: @escaping () -> Void) -> some View {
         if enabled { accessibilityAction(named: Text(name), action) } else { self }
+    }
+}
+
+extension View {
+    /// Retires the Undo offer as soon as the card it undoes is no longer dismissed (Mark unread, a restore from anywhere, or newer
+    /// activity resurfacing it), so the notice never claims a dismissal that is gone. A card that was never seen dismissed yet (the
+    /// local change is still landing) keeps its offer; the timer still ends it a few seconds after Done.
+    func retiresStaleUndo(_ undo: Binding<DeckActivity.Item?>, dismissed: Set<String>) -> some View {
+        onChange(of: dismissed) { old, new in
+            if let offered = undo.wrappedValue, old.contains(offered.id), !new.contains(offered.id) { undo.wrappedValue = nil }
+        }
     }
 }
 

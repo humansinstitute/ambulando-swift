@@ -143,8 +143,8 @@ extension TowerAPI {
         if access.route == .suspended { throw Self.appDataSuspended }
         let rows = try await pages(try Self.base(workspaceId) + "/resource-view-states", appNpub: appNpub, key: "states", requireComplete: true)
         let states = rows.compactMap { try? ViewStateRecord(raw: rawJSON($0)) }.filter { $0.workspaceId == workspaceId }
-        guard access.route == .generic, let generic = access.client else { return states }
-        return Self.overlay(states, viewed: try await genericViewed(generic))
+        guard access.route == .generic, let generic = access.client, let profile = access.profile else { return states }
+        return Self.overlay(states, views: try await genericViews(generic), profile: profile)
     }
 
     // MARK: Messages and reactions

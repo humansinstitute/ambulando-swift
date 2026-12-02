@@ -9,14 +9,20 @@ public struct AppDataRequest: Sendable, Equatable {
     public var object: [String: Any]? { body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
 }
 
+/// The request header that selects an approved read profile of the workspace's manifest (`2` = release 2).
+extension AppDataTransport { public static let profileHeader = "x-nstack-app-data-manifest-version" }
+
 /// Where a request is addressed. The app npub is part of the path; it is never inferred from a header.
 public struct AppDataContext: Sendable, Hashable {
     public let workspaceId: String
     public let appNpub: String
+    /// The approved release this workspace's capabilities proved. It decides the columns a write may carry and whether the
+    /// profile header travels (release 1 is the headerless legacy read profile).
+    public let profile: AppDataProfile
 
-    public init(workspaceId: String, appNpub: String) throws {
+    public init(workspaceId: String, appNpub: String, profile: AppDataProfile = .v52) throws {
         guard AppDataCodec.isUUID(workspaceId), NostrKeys.isValidNpub(appNpub) else { throw AppDataError.invalid("bad_context", "") }
-        self.workspaceId = workspaceId.lowercased(); self.appNpub = appNpub
+        self.workspaceId = workspaceId.lowercased(); self.appNpub = appNpub; self.profile = profile
     }
 
     var base: String { "/api/v5/workspaces/\(workspaceId)/apps/\(appNpub)" }
@@ -103,12 +109,12 @@ public enum AppDataTransport {
         switch operation {
         case .insert(let data):
             body["expected_row_version"] = "0"
-            body["data"] = try AppDataCodec.validateRow(family, data)
+            body["data"] = try AppDataCodec.validateRow(family, data, profile: ctx.profile)
             return AppDataRequest(method: "POST", path: try rowPath(ctx, family, key), body: try encode(body))
         case .update(let data, let expected):
             let version = try AppDataCodec.versionToWire(expected)
             guard version != "0" else { throw AppDataError.invalid("expected_version_required", "") }
-            try AppDataCodec.validateUpdate(family, data)
+            try AppDataCodec.validateUpdate(family, data, profile: ctx.profile)
             body["expected_row_version"] = version; body["data"] = data
             return AppDataRequest(method: "PATCH", path: try rowPath(ctx, family, key), body: try encode(body))
         case .delete(let expected):
@@ -131,9 +137,9 @@ public enum AppDataTransport {
         let wire = try ops.map { op -> [String: Any] in
             guard isSafeToken(op.key) else { throw AppDataError.invalid("bad_key", op.key) }
             switch op.operation {
-            case .insert(let data): return ["table": op.family.table, "key": op.key, "kind": "insert", "expected_row_version": "0", "data": try AppDataCodec.validateRow(op.family, data)]
+            case .insert(let data): return ["table": op.family.table, "key": op.key, "kind": "insert", "expected_row_version": "0", "data": try AppDataCodec.validateRow(op.family, data, profile: ctx.profile)]
             case .update(let data, let version):
-                try AppDataCodec.validateUpdate(op.family, data)
+                try AppDataCodec.validateUpdate(op.family, data, profile: ctx.profile)
                 let v = try AppDataCodec.versionToWire(version)
                 guard v != "0" else { throw AppDataError.invalid("expected_version_required", "") }
                 return ["table": op.family.table, "key": op.key, "kind": "update", "expected_row_version": v, "data": data]
@@ -180,7 +186,7 @@ public enum AppDataTransport {
     public static func query(_ ctx: AppDataContext, _ family: AppDataFamily, where filters: [Filter] = [], orderBy: String = "id",
                              descending: Bool = false, after: String? = nil, limit: Int = 100) throws -> AppDataRequest {
         guard (1...200).contains(limit), filters.count <= 8 else { throw AppDataError.invalid("bad_query", "") }
-        let columns = family.columns
+        let columns = family.columns(for: ctx.profile)
         let tie = ["id", "created_by_actor_id"]
         guard orderBy == "id" || (columns[orderBy].map { !$0.nullable } ?? false) else { throw AppDataError.invalid("bad_order", orderBy) }
         for f in filters where f.column != "id" && f.column != "created_by_actor_id" && columns[f.column] == nil { throw AppDataError.invalid("bad_filter", f.column) }

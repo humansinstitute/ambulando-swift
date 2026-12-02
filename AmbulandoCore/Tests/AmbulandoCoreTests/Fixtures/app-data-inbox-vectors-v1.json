@@ -1,0 +1,412 @@
+{
+ "format": "ambulando-inbox-vectors",
+ "version": 1,
+ "note": "Pure planner vectors: counters are decimal strings (exact int64); data omits unchanged columns on update; mutation ids are caller-supplied.",
+ "cases": [
+  {
+   "name": "dismiss first row inserts at version 0 with the local cursor",
+   "existing": null,
+   "command": {
+    "kind": "dismiss",
+    "observed": "20"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-0",
+   "expect": {
+    "outcome": "write",
+    "op": "insert",
+    "expected_row_version": "0",
+    "data": {
+     "resource_type": "thread",
+     "resource_id": "00000000-0000-4000-8000-000000000040",
+     "scope_id": "00000000-0000-4000-8000-000000000030",
+     "channel_id": "00000000-0000-4000-8000-000000000031",
+     "viewed_activity_version": "0",
+     "inbox_version": 1,
+     "inbox_dismissed_activity_version": "20",
+     "inbox_unread_activity_version": null
+    }
+   }
+  },
+  {
+   "name": "dismiss raises an older dismissal",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 1,
+    "dismissed": "10",
+    "unread": null
+   },
+   "command": {
+    "kind": "dismiss",
+    "observed": "20"
+   },
+   "expected_inbox_version": 1,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-1",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "inbox_dismissed_activity_version": "20",
+     "inbox_version": 2
+    }
+   }
+  },
+  {
+   "name": "dismiss below an existing dismissal is a no-op",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 1,
+    "dismissed": "20",
+    "unread": null
+   },
+   "command": {
+    "kind": "dismiss",
+    "observed": "15"
+   },
+   "expected_inbox_version": 1,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-2",
+   "expect": {
+    "outcome": "noop"
+   }
+  },
+  {
+   "name": "restore clears the dismissal",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 1,
+    "dismissed": "20",
+    "unread": null
+   },
+   "command": {
+    "kind": "restore"
+   },
+   "expected_inbox_version": 1,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-3",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "inbox_dismissed_activity_version": null,
+     "inbox_version": 2
+    }
+   }
+  },
+  {
+   "name": "restore of nothing is a no-op and creates no row",
+   "existing": null,
+   "command": {
+    "kind": "restore"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-4",
+   "expect": {
+    "outcome": "noop"
+   }
+  },
+  {
+   "name": "mark unread sets the override and clears the dismissal",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 1,
+    "dismissed": "20",
+    "unread": null
+   },
+   "command": {
+    "kind": "markUnread",
+    "observed": "22"
+   },
+   "expected_inbox_version": 1,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-5",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "inbox_dismissed_activity_version": null,
+     "inbox_unread_activity_version": "22",
+     "inbox_version": 2
+    }
+   }
+  },
+  {
+   "name": "mark unread twice at the same activity is a no-op",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 2,
+    "dismissed": null,
+    "unread": "22"
+   },
+   "command": {
+    "kind": "markUnread",
+    "observed": "22"
+   },
+   "expected_inbox_version": 2,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-6",
+   "expect": {
+    "outcome": "noop"
+   }
+  },
+  {
+   "name": "a stale inbox token is a conflict",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 3,
+    "dismissed": null,
+    "unread": null
+   },
+   "command": {
+    "kind": "dismiss",
+    "observed": "20"
+   },
+   "expected_inbox_version": 2,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-7",
+   "expect": {
+    "outcome": "conflict"
+   }
+  },
+  {
+   "name": "a read at the same cursor ends the override and bumps the token",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "22",
+    "inbox_version": 2,
+    "dismissed": null,
+    "unread": "22"
+   },
+   "command": {
+    "kind": "view",
+    "observed": "22"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-8",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "inbox_unread_activity_version": null,
+     "inbox_version": 3
+    }
+   }
+  },
+  {
+   "name": "a read below the override keeps it and advances the watermark",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 2,
+    "dismissed": null,
+    "unread": "22"
+   },
+   "command": {
+    "kind": "view",
+    "observed": "10"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-9",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "viewed_activity_version": "10"
+    }
+   }
+  },
+  {
+   "name": "a read never lifts a dismissal or bumps the token alone",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "3",
+    "inbox_version": 1,
+    "dismissed": "20",
+    "unread": null
+   },
+   "command": {
+    "kind": "view",
+    "observed": "25"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-10",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "viewed_activity_version": "25"
+    }
+   }
+  },
+  {
+   "name": "a read behind the watermark with no override is a no-op",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "30",
+    "inbox_version": 0,
+    "dismissed": null,
+    "unread": null
+   },
+   "command": {
+    "kind": "view",
+    "observed": "25"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-11",
+   "expect": {
+    "outcome": "noop"
+   }
+  },
+  {
+   "name": "a read of an absent row inserts the watermark",
+   "existing": null,
+   "command": {
+    "kind": "view",
+    "observed": "25"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-12",
+   "expect": {
+    "outcome": "write",
+    "op": "insert",
+    "expected_row_version": "0",
+    "data": {
+     "resource_type": "thread",
+     "resource_id": "00000000-0000-4000-8000-000000000040",
+     "scope_id": "00000000-0000-4000-8000-000000000030",
+     "channel_id": "00000000-0000-4000-8000-000000000031",
+     "viewed_activity_version": "25",
+     "inbox_version": 0,
+     "inbox_dismissed_activity_version": null,
+     "inbox_unread_activity_version": null
+    }
+   }
+  },
+  {
+   "name": "exact 64-bit counters",
+   "existing": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "row_version": "4",
+    "viewed": "9007199254740993",
+    "inbox_version": 0,
+    "dismissed": null,
+    "unread": null
+   },
+   "command": {
+    "kind": "view",
+    "observed": "9007199254740995"
+   },
+   "expected_inbox_version": 0,
+   "resource": {
+    "type": "thread",
+    "id": "00000000-0000-4000-8000-000000000040",
+    "scope_id": "00000000-0000-4000-8000-000000000030",
+    "channel_id": "00000000-0000-4000-8000-000000000031"
+   },
+   "mutation_id": "m-13",
+   "expect": {
+    "outcome": "write",
+    "op": "update",
+    "expected_row_version": "4",
+    "data": {
+     "viewed_activity_version": "9007199254740995"
+    }
+   }
+  }
+ ]
+}

@@ -124,8 +124,9 @@ final class AppDataCapabilityTests: XCTestCase {
         XCTAssertEqual(again.route, .generic)
         XCTAssertEqual(w.winns.recorded.map(\.path), ["/api/v5/workspaces/\(ws2)/apps/\(app)/capabilities"], "one status request, no table probe, answered once per window")
         XCTAssertEqual(w.winns.recorded.map(\.method), ["GET"])
+        XCTAssertEqual(w.winns.profileHeaders, [nil], "a workspace on manifest 1 is asked exactly as the installed build asks")
         XCTAssertTrue(w.homePaths().isEmpty)
-        XCTAssertEqual(AppDataFamily.allCases, [.resourceViewState], "pins, scope order and feeds have no generic family to route")
+        XCTAssertEqual(AppDataFamily.allCases, [.resourceViewState, .fileResourceViewState], "pins, scope order and feeds have no generic family to route")
     }
 
     func testAnotherWorkspaceOnTheSameOriginDecidesForItselfAndNeverInheritsGeneric() async throws {
@@ -520,8 +521,23 @@ final class AppDataWriteTests: XCTestCase {
         XCTAssertTrue(w.winns.recorded.filter { $0.path.hasSuffix("/query") }.count >= 3, "paged at two rows per page, nothing trimmed")
         let typed = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .task, resourceId: H.task, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
                                     activityVersion: 20, viewedActivityVersion: 3, rowVersion: 1, updatedAt: "x")
-        XCTAssertEqual(TowerAPI.overlay([typed], viewed: ["task:\(H.task)": 1]).first?.viewedActivityVersion, 3, "the larger watermark wins")
+        XCTAssertEqual(TowerAPI.overlay([typed], views: ["task:\(H.task)": .init(viewed: 1)], profile: .v52).first?.viewedActivityVersion, 3, "the larger watermark wins")
         XCTAssertTrue(w.homePaths().isEmpty)
+    }
+
+    func testGenericRowsOfATypeThisBuildDoesNotKnowAreIgnoredAndNeverFailTheRead() async throws {
+        let w = try await AppDataWorld.make()
+        w.winns.external(table, id: H.uuid(600), data: H.viewData(H.uuid(700), viewed: "9"))
+        for (n, type) in ["file", "future_kind", "channel"].enumerated() {
+            w.winns.external(table, id: H.uuid(610 + n), data: H.viewData(H.uuid(710 + n), viewed: "50", type: type))
+        }
+        w.winnsTyped.states = [["workspace_id": Fixtures.workspaceId2, "resource_type": "task", "resource_id": H.uuid(700), "scope_id": Fixtures.scopeA, "channel_id": Fixtures.channel1,
+                                "activity_version": 20, "viewed_activity_version": 1, "row_version": 1, "updated_at": "2026-11-02T10:00:00.000Z"],
+                               ["workspace_id": Fixtures.workspaceId2, "resource_type": "future_kind", "resource_id": H.uuid(711), "scope_id": Fixtures.scopeA, "channel_id": Fixtures.channel1,
+                                "activity_version": 20, "viewed_activity_version": 1, "row_version": 1, "updated_at": "2026-11-02T10:00:00.000Z"]]
+        let states = try await (try w.api(w.winnsConnection)).viewStates(workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub)
+        XCTAssertEqual(states.map(\.resourceId), [H.uuid(700)], "an unknown typed type is skipped and the known card is unaffected")
+        XCTAssertEqual(states.first?.viewedActivityVersion, 9)
     }
 
     func testASuspendedWorkspaceFailsItsReadWithoutTouchingTheCachedStatesOrTheTypedRoute() async throws {

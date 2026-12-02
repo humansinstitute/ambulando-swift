@@ -422,6 +422,7 @@ private struct HomeLatestUpdates: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.latest")
+        .retiresStaleUndo($undo, dismissed: Set(dismissed.map(\.id)))
         .task(id: workspace.id) { start() }
     }
 

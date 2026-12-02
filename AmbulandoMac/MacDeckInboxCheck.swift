@@ -56,7 +56,9 @@ extension MacThreadRegression {
         guard let workspace = model.selectedWorkspace else { throw Failure(description: "No selected workspace") }
         // The sample conversations are older than the sample tasks and documents, so the newest cards (the ones a Mac window realizes,
         // and Home's ten) would show none. A fresh reply makes the seeded conversation the newest update; its channel is read as in a session.
-        model.fixture?.tower.postAsMember(channel: FixtureTower.generalChannel, body: "Inbox check reply", threadId: thread)
+        // The fixture clock stands at `sampleServerTime`; a stamp after Tower's now is (rightly) not shown, so the reply is an hour before it.
+        let fixtureNow = ISO8601DateFormatter().date(from: FixtureTower.sampleServerTime) ?? Date()
+        model.fixture?.tower.postAsMember(channel: FixtureTower.generalChannel, body: "Inbox check reply", threadId: thread, at: fixtureNow.addingTimeInterval(-3600))
         model.openChannel(FixtureTower.generalChannel, in: workspace, force: true)
         window.setFrame(NSRect(x: 20, y: 20, width: 1400, height: 1000), display: true)
         model.selectContext(.home); model.mode = .deck; model.deckSurface = .dashboard
@@ -89,6 +91,8 @@ extension MacThreadRegression {
         guard let again = rows(window).first(where: { label($0) == title }) else { throw Failure(description: "Card missing after Undo") }
         try perform(again, action: "Done with this update")
         try await waitUntil("Tower holds the second dismissal") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == true }
+        try await waitFor(window, "deck.inbox.undoBar", "Undo notice after the second Done")
+        let undoOffered = Date()
         await scrollInbox(window, toEnd: true)
         try await waitFor(window, "deck.inbox.dismissedToggle", "Dismissed section")
         try press(window, "deck.inbox.dismissedToggle")
@@ -101,6 +105,9 @@ extension MacThreadRegression {
             let row = tower.viewState(type: "thread", resource: thread)
             return row?["inbox_unread"] as? Bool == true && row?["inbox_dismissed"] as? Bool == false
         }
+        // The Undo offer undoes a dismissal that no longer exists, so it must be gone while its short timer is still running.
+        try require(Date().timeIntervalSince(undoOffered) < 5, "Mark unread ran inside the Undo window, so this proves the notice retired rather than timed out")
+        try await waitUntil("the stale Undo notice retires after Mark unread", seconds: 2) { findAll(window, "deck.inbox.undoBar").isEmpty }
         await scrollInbox(window, toEnd: false)
         try snapshot(window, model: model, name: "deck-inbox-after-mark-unread")
         try await waitUntil("Mark unread restores the card to the Inbox") { rows(window).contains { label($0).contains(seeded) && !label($0).hasSuffix(", dismissed") && label($0).contains(", unread") } }

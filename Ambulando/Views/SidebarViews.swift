@@ -200,6 +200,33 @@ struct SidebarDrawer: View {
     }
 }
 
+/// One Home or Goals shortcut row: the same height, fill and selection treatment for both.
+private struct SidebarShortcut<Icon: View>: View {
+    let title: String
+    let selected: Bool
+    let identifier: String
+    @ViewBuilder let icon: Icon
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                icon
+                Text(title).font(.amb(.subheadline).weight(selected ? .bold : .semibold))
+                    .foregroundStyle(selected ? Amb.selectedForeground : Amb.foreground)
+                Spacer()
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(selected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 struct SidebarContent: View {
     @Environment(AppModel.self) private var model
     @State private var sheet: SidebarSheet?
@@ -276,38 +303,16 @@ struct SidebarContent: View {
                         .accessibilityLabel("Expand \(entry.workspace.label)")
                         .accessibilityIdentifier("workspace.collapse.\(entry.workspace.label)")
                     } else {
-                        Button { model.showWorkspaceHome() } label: {
-                            HStack(spacing: 8) {
+                        // Home and Goals: two shortcuts of one style, above the unchanged scopes and channels.
+                        VStack(alignment: .leading, spacing: 2) {
+                            SidebarShortcut(title: "Home", selected: model.workspaceHomeSelected, identifier: "sidebar.home") {
                                 WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", size: 24)
-                                Text("Home").font(.amb(.subheadline).weight(model.workspaceHomeSelected ? .bold : .semibold))
-                                    .foregroundStyle(model.workspaceHomeSelected ? Amb.selectedForeground : Amb.foreground)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 7)
-                            .background(model.workspaceHomeSelected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
-                            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border, lineWidth: 1))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Home")
-                        .accessibilityAddTraits(model.workspaceHomeSelected ? .isSelected : [])
-                        .accessibilityIdentifier("sidebar.home")
-                        .padding(.bottom, 4)
-
-                        // All accessible goals in this workspace, alongside Home.
-                        Button { model.openGoals() } label: {
-                            HStack(spacing: 8) {
+                            } action: { model.showWorkspaceHome() }
+                            // All accessible goals in this workspace, alongside Home.
+                            SidebarShortcut(title: "Goals", selected: model.workspaceGoalsSelected, identifier: "sidebar.goals") {
                                 Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primaryText)
-                                Text("Goals").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .contentShape(Rectangle())
+                            } action: { model.openGoals() }
                         }
-                        .buttonStyle(.plain)
-                        .background(model.workspaceGoalsSelected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-                        .accessibilityAddTraits(model.workspaceGoalsSelected ? .isSelected : [])
-                        .accessibilityIdentifier("sidebar.goals")
                         .padding(.bottom, 8)
 
                         WorkspacePeerLinks()

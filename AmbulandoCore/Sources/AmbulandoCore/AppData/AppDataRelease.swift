@@ -1,23 +1,52 @@
 import Foundation
 
-/// The approved App Data release this client was built against: the manifest of `ambulando-app-data.release.v5.2`
-/// (tower `docs/contract/app-data-v5.md` at 76e9762, schema source sol beb2527). A workspace is generic only for a family of this
-/// release, and only while its own capabilities route reports exactly this manifest, ready and verified. Pins, scope order, feeds
-/// and every other family are not part of it and are always typed.
+/// One approved, immutable read profile of the Ambulando App Data manifest. It is identified by the exact pair of manifest version and
+/// canonical digest the capabilities route reports; no other pair, and no digest alone, is ever accepted.
+public enum AppDataProfile: String, Sendable, CaseIterable, Hashable {
+    /// Manifest 1 (`ambulando-app-data.release.v5.2`, tower `docs/contract/app-data-v5.md` at 76e9762, schema source sol beb2527): the
+    /// read-position table only. It is the declared legacy read profile, selected by sending no profile header.
+    case v52 = "v5.2"
+    /// Manifest 2 (`ambulando-app-data.release.v5.3`, tower `docs/contract/resource-inbox-v2.md`): additive. The legacy table gains the
+    /// viewer's personal inbox columns and the app-owned `file_resource_view_states` partition holds file state. Selected by sending
+    /// `x-nstack-app-data-manifest-version: 2` on every v5 request.
+    case v53 = "v5.3"
+
+    public var manifestVersion: String { self == .v52 ? "1" : "2" }
+    public var manifestSha256: String {
+        self == .v52 ? "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91"
+                     : "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf"
+    }
+    /// The header value that selects this profile, or nil for the headerless legacy profile.
+    public var headerValue: String? { self == .v52 ? nil : manifestVersion }
+    public var families: [AppDataFamily] { self == .v52 ? [.resourceViewState] : [.resourceViewState, .fileResourceViewState] }
+    /// The viewer's personal inbox state is stored in App Data (the inbox PUT itself is unchanged: the server adapter routes it).
+    public var hasInbox: Bool { self == .v53 }
+}
+
+/// The approved releases this client was built against. A workspace is generic only for a family of a known profile, and only while
+/// its own capabilities route reports exactly one profile's identity, ready, verified and bound. Pins, scope order, feeds and every
+/// other family are not part of it and are always typed.
 public enum AppDataRelease {
     public static let contract = "app-data-v5"
     public static let appSlug = "ambulando"
-    public static let manifestVersion = "1"
-    /// `checksum` of the release artefact (canonical manifest digest). The capabilities route must echo it as `manifest_sha256`.
-    public static let manifestSha256 = "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91"
-    public static let families: Set<AppDataFamily> = [.resourceViewState]
+    /// Identity of the first profile; the baseline the original fixtures and fakes name.
+    public static let manifestVersion = AppDataProfile.v52.manifestVersion
+    public static let manifestSha256 = AppDataProfile.v52.manifestSha256
+    /// The capabilities feature a server lists when it can select a read profile from the request header.
+    public static let negotiationFeature = "manifest_read_profiles_v1"
+    public static let families: Set<AppDataFamily> = Set(AppDataProfile.allCases.flatMap(\.families))
+
+    /// The profile a capabilities answer names, only when its version and digest are exactly one known pair.
+    public static func profile(version: String, sha256: String) -> AppDataProfile? {
+        AppDataProfile.allCases.first { $0.manifestVersion == version && $0.manifestSha256 == sha256 }
+    }
 }
 
 /// What `GET …/capabilities` answered, classified without interpreting it for any family.
 public enum AppDataCapabilityStatus: Sendable, Equatable {
     public struct Table: Sendable, Equatable { public let bindingState: String, verified: Bool }
     public struct Limits: Sendable, Equatable { public let snapshotMaxRows: Int?, snapshotMaxBytes: Int?, batchMaxOps: Int? }
-    case status(appSlug: String, manifestVersion: String, manifestSha256: String, ready: Bool, tables: [String: Table], limits: Limits)
+    case status(appSlug: String, manifestVersion: String, manifestSha256: String, ready: Bool, tables: [String: Table], limits: Limits, readProfileVerified: Bool? = nil, storageManifestVersion: String? = nil, features: [String] = [])
     /// 404 `not_installed`: a member, but no registration or no approved manifest.
     case notInstalled
     /// 404 neutral: not a member, or the app is not enabled for the workspace. Proves nothing about generic state.
@@ -40,7 +69,9 @@ public enum AppDataCapabilityStatus: Sendable, Equatable {
             let snapshot = limits?["snapshot"] as? [String: Any], batch = limits?["batch"] as? [String: Any]
             return .status(appSlug: object["app_slug"] as? String ?? "", manifestVersion: object["manifest_version"].map { "\($0)" } ?? "",
                            manifestSha256: object["manifest_sha256"] as? String ?? "", ready: object["ready"] as? Bool == true, tables: tables,
-                           limits: Limits(snapshotMaxRows: snapshot?["max_rows"] as? Int, snapshotMaxBytes: snapshot?["max_bytes"] as? Int, batchMaxOps: batch?["max_ops"] as? Int))
+                           limits: Limits(snapshotMaxRows: snapshot?["max_rows"] as? Int, snapshotMaxBytes: snapshot?["max_bytes"] as? Int, batchMaxOps: batch?["max_ops"] as? Int),
+                           readProfileVerified: (object["read_profile"] as? [String: Any])?["verified"] as? Bool,
+                           storageManifestVersion: object["storage_manifest_version"].map { "\($0)" }, features: (object["features"] as? [String]) ?? [])
         }
         if status == 404 { return code == "not_installed" ? .notInstalled : .unavailable }
         if status == 503 { return .transient(code: code ?? "app_data_unavailable") }
@@ -53,6 +84,8 @@ public struct AppDataDecision: Sendable, Equatable {
     public let route: AppDataRoute
     public let reason: String
     public let limits: AppDataCapabilityStatus.Limits?
+    /// The approved profile the answer proved; set only for `generic`.
+    public var profile: AppDataProfile? = nil
 
     /// `typed` only when the capabilities route proved the family is not generic here (`not_installed`, or a family outside the approved
     /// release). A boundary that was ever generic is never sent back to the typed table: it is suspended. Every other outcome that is not
@@ -65,12 +98,18 @@ public struct AppDataDecision: Sendable, Equatable {
         case .unavailable: return .init(route: .suspended, reason: "unavailable", limits: nil)
         case .transient(let code): return .init(route: .suspended, reason: code, limits: nil)
         case .error(let status, let code): return .init(route: .suspended, reason: code ?? "http_\(status)", limits: nil)
-        case .status(let slug, let version, let sha, let ready, let tables, let limits):
-            guard slug == AppDataRelease.appSlug, version == AppDataRelease.manifestVersion, sha == AppDataRelease.manifestSha256 else {
+        case .status(let slug, let version, let sha, let ready, let tables, let limits, let readProfileVerified, _, _):
+            guard slug == AppDataRelease.appSlug, let profile = AppDataRelease.profile(version: version, sha256: sha) else {
                 return .init(route: .suspended, reason: "manifest_mismatch", limits: nil)
             }
-            guard ready, let bound = tables[family.table], bound.bindingState == "active", bound.verified else { return .init(route: .suspended, reason: "not_ready", limits: nil) }
-            return .init(route: .generic, reason: "ready", limits: limits)
+            // A server that negotiates profiles must call its read profile verified; a later profile is never trusted without it.
+            guard readProfileVerified != false, profile == .v52 || readProfileVerified == true else { return .init(route: .suspended, reason: "profile_unverified", limits: nil) }
+            // Every table of the profile must be bound and verified, whichever family is being asked about.
+            let bound = profile.families.allSatisfy { f in tables[f.table].map { $0.bindingState == "active" && $0.verified } ?? false }
+            guard ready, bound else { return .init(route: .suspended, reason: "not_ready", limits: nil) }
+            // A family the proven profile does not carry (files under release 1) is not generic; it has no state to move.
+            guard profile.families.contains(family) else { return .init(route: .typed, reason: "family_not_in_profile", limits: nil) }
+            return .init(route: .generic, reason: "ready", limits: limits, profile: profile)
         }
     }
 }

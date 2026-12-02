@@ -1,0 +1,265 @@
+{
+  "contract": "ambulando-inbox-source-join",
+  "version": 1,
+  "now": 1796169600000,
+  "scopeId": "00000000-0000-4000-8000-000000000030",
+  "vectors": [
+    {
+      "name": "new-activity-resurfaces-attention-already-read",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": {
+        "inbox_dismissed": false,
+        "inbox_unread": false
+      }
+    },
+    {
+      "name": "override-zero-is-nonnull",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": "0"
+      },
+      "expected": {
+        "inbox_dismissed": false,
+        "inbox_unread": true
+      }
+    },
+    {
+      "name": "legacy-watermark-advance-preserves-override",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740995",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": "9007199254740993"
+      },
+      "expected": {
+        "inbox_dismissed": false,
+        "inbox_unread": true
+      }
+    },
+    {
+      "name": "dismissal-covers-current",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740994",
+        "inbox_unread_activity_version": null
+      },
+      "expected": {
+        "inbox_dismissed": true,
+        "inbox_unread": false
+      }
+    },
+    {
+      "name": "attention-ahead-of-view",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740994"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": {
+        "inbox_dismissed": false,
+        "inbox_unread": true
+      }
+    },
+    {
+      "name": "revoked",
+      "source": {
+        "authorized": false,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "deleted",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993",
+        "deleted_at": "2026-12-01T00:00:00Z"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "archived",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993",
+        "archived_at": "2026-12-01T00:00:00Z"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "wrong-scope",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "other",
+        "activity_at": "2026-11-27T00:00:00Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "before-five-day-boundary",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-11-26T23:59:59.999Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "future-date",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "2026-12-02T00:00:00.001Z",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    },
+    {
+      "name": "invalid-date",
+      "source": {
+        "authorized": true,
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "scope_id": "00000000-0000-4000-8000-000000000030",
+        "activity_at": "invalid",
+        "activity_version": "9007199254740994",
+        "attention_activity_version": "9007199254740993"
+      },
+      "state": {
+        "resource_type": "task",
+        "resource_id": "00000000-0000-4000-8000-000000000040",
+        "viewed_activity_version": "9007199254740993",
+        "inbox_dismissed_activity_version": "9007199254740993",
+        "inbox_unread_activity_version": null
+      },
+      "expected": null
+    }
+  ]
+}

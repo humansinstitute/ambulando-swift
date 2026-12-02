@@ -130,47 +130,54 @@ final class AppDataParityTests: XCTestCase {
             XCTAssertEqual(held["route"] as? String, "typed"); XCTAssertEqual(held["reason"] as? String, "family_not_activated")
             XCTAssertNil(AppDataFamily(rawValue: held["family"] as! String), "no generic code path exists for \(held["family"]!)")
         }
-        XCTAssertEqual(AppDataFamily.allCases, [.resourceViewState])
-        XCTAssertEqual(AppDataRelease.families, [.resourceViewState])
+        XCTAssertEqual(AppDataFamily.allCases, [.resourceViewState, .fileResourceViewState])
+        XCTAssertEqual(AppDataRelease.families, [.resourceViewState, .fileResourceViewState])
     }
 }
 
 /// The Swift declaration is the approved release manifest's table, columns, indexes and bounds; any drift fails here.
 final class AppDataSchemaTests: XCTestCase {
-    func testDeclarationMatchesTheApprovedReleaseManifestArtefact() throws {
-        let manifestArtefact = AppDataParityTests.releaseManifest
-        XCTAssertEqual(manifestArtefact["kind"] as? String, "release")
-        XCTAssertEqual(manifestArtefact["checksum"] as? String, AppDataRelease.manifestSha256)
-        XCTAssertEqual(String(describing: manifestArtefact["manifest_version"]!), AppDataRelease.manifestVersion)
-        XCTAssertEqual((manifestArtefact["contract"] as! [String: Any])["id"] as? String, AppDataRelease.contract)
-        XCTAssertEqual((manifestArtefact["contract"] as! [String: Any])["source"] as? String, "76e9762")
-        let manifest = manifestArtefact["manifest"] as! [String: Any]
-        XCTAssertEqual(manifest["app_slug"] as? String, AppDataRelease.appSlug)
-        XCTAssertTrue((manifest["verbs"] as! [String: Any]).isEmpty)
-        let families = manifestArtefact["families"] as! [[String: Any]]
-        XCTAssertEqual(families.map { $0["family"] as! String }, AppDataFamily.allCases.map(\.rawValue), "the release activates exactly the families this client can route")
-        let tables = manifest["tables"] as! [String: [String: Any]]
-        XCTAssertEqual(Set(tables.keys), Set(AppDataFamily.allCases.map(\.table)))
-        for family in AppDataFamily.allCases {
-            let declared = tables[family.table]!
-            XCTAssertEqual(declared["profile"] as? String, "MR")
-            XCTAssertEqual(declared["key_scope"] as? String, "actor", family.rawValue)
-            XCTAssertEqual((declared["policy"] as! [String: Any])["mode"] as? String, "owner_only")
-            XCTAssertEqual(family.indexes, declared["indexes"] as! [[String]], family.rawValue)
-            XCTAssertEqual(declared["unique"] as! [[String]], [["created_by_actor_id", "resource_type", "resource_id"]])
-            let columns = (declared["columns"] as! [String: [String: Any]]).filter { $0.key != "id" }
-            XCTAssertEqual(Set(columns.keys), Set(family.columns.keys), family.rawValue)
-            for (name, def) in columns {
-                let mine = family.columns[name]!
-                XCTAssertEqual(mine.kind.rawValue, def["type"] as? String, "\(family.rawValue).\(name)")
-                XCTAssertEqual(mine.nullable, def["nullable"] as? Bool ?? false, "\(family.rawValue).\(name) nullable")
-                XCTAssertEqual(mine.immutable, def["immutable"] as? Bool ?? false, "\(family.rawValue).\(name) immutable")
-                XCTAssertEqual(mine.enumValues, def["enum"] as? [String], "\(family.rawValue).\(name) enum")
-                XCTAssertEqual(mine.maxLen, def["max_len"] as? Int, "\(family.rawValue).\(name) max_len")
-                XCTAssertEqual(mine.hasDefault, def["default"] != nil, "\(family.rawValue).\(name) default")
+    func testDeclarationMatchesEveryApprovedReleaseManifestArtefact() throws {
+        for (profile, file) in [(AppDataProfile.v52, "app-data-release-v5.2.json"), (.v53, "app-data-release-v5.3.json")] {
+            let manifestArtefact = AppDataParityTests.load(file)
+            XCTAssertEqual(manifestArtefact["kind"] as? String, "release", file)
+            XCTAssertEqual(manifestArtefact["checksum"] as? String, profile.manifestSha256, file)
+            XCTAssertEqual(String(describing: manifestArtefact["manifest_version"]!), profile.manifestVersion, file)
+            XCTAssertEqual((manifestArtefact["contract"] as! [String: Any])["id"] as? String, AppDataRelease.contract)
+            XCTAssertEqual((manifestArtefact["contract"] as! [String: Any])["source"] as? String, "76e9762")
+            let manifest = manifestArtefact["manifest"] as! [String: Any]
+            XCTAssertEqual(manifest["app_slug"] as? String, AppDataRelease.appSlug)
+            XCTAssertTrue((manifest["verbs"] as! [String: Any]).isEmpty)
+            if profile == .v53 { XCTAssertEqual(manifest["legacy_read_version"] as? Int, 1, "release 2 declares release 1 as its legacy read profile") }
+            let families = manifestArtefact["families"] as! [[String: Any]]
+            XCTAssertEqual(families.map { $0["family"] as! String }, [AppDataFamily.resourceViewState.rawValue], "the activated family list names only the legacy family; the partition is app-owned")
+            let tables = manifest["tables"] as! [String: [String: Any]]
+            XCTAssertEqual(Set(tables.keys), Set(profile.families.map(\.table)), file)
+            for family in profile.families {
+                let declared = tables[family.table]!
+                XCTAssertEqual(declared["profile"] as? String, "MR")
+                XCTAssertEqual(declared["key_scope"] as? String, "actor", family.rawValue)
+                XCTAssertEqual((declared["policy"] as! [String: Any])["mode"] as? String, "owner_only")
+                XCTAssertEqual(family.indexes, declared["indexes"] as! [[String]], family.rawValue)
+                XCTAssertEqual(declared["unique"] as! [[String]], [["created_by_actor_id", "resource_type", "resource_id"]])
+                let columns = (declared["columns"] as! [String: [String: Any]]).filter { $0.key != "id" }
+                let mineAll = family.columns(for: profile)
+                XCTAssertEqual(Set(columns.keys), Set(mineAll.keys), "\(file) \(family.rawValue)")
+                for (name, def) in columns {
+                    let mine = mineAll[name]!
+                    XCTAssertEqual(mine.kind.rawValue, def["type"] as? String, "\(family.rawValue).\(name)")
+                    XCTAssertEqual(mine.nullable, def["nullable"] as? Bool ?? false, "\(family.rawValue).\(name) nullable")
+                    XCTAssertEqual(mine.immutable, def["immutable"] as? Bool ?? false, "\(family.rawValue).\(name) immutable")
+                    XCTAssertEqual(mine.enumValues, def["enum"] as? [String], "\(family.rawValue).\(name) enum")
+                    XCTAssertEqual(mine.maxLen, def["max_len"] as? Int, "\(family.rawValue).\(name) max_len")
+                    XCTAssertEqual(mine.hasDefault, def["default"] != nil, "\(family.rawValue).\(name) default")
+                }
+                XCTAssertEqual((columns["viewed_activity_version"]!)["monotonic"] as? String, "increase")
             }
-            XCTAssertEqual((columns["viewed_activity_version"]!)["monotonic"] as? String, "increase")
         }
+        XCTAssertEqual(AppDataFamily.resourceViewState.columns(for: .v53)["resource_type"]?.enumValues, ["thread", "task", "document"], "the legacy enum never gains file")
+        XCTAssertEqual(AppDataFamily.fileResourceViewState.columns(for: .v53)["resource_type"]?.enumValues, ["file"])
+        XCTAssertTrue(AppDataFamily.fileResourceViewState.columns(for: .v52).isEmpty)
     }
 
     func testRejectsUnknownImmutableNullAndOutOfRangeValues() throws {

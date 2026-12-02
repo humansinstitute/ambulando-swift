@@ -17,13 +17,16 @@ anyone else's inbox, chat or channel badges, Activity or notifications.
 
 - **Feature detection.** A view state row carries `inbox_version`. Without it (an older Tower) no Done or Mark unread control is
   offered, and the store refuses to change such a row locally. Files have no view state, so no Done.
-- **Done** sends `PUT …/resource-view-states/:type/:id/inbox` with `expected_inbox_version` and `dismissed_activity_version` = the
+- **Done** (typed workspaces; an activated App Data workspace uses the app-owned generic command described in `app-data.md` instead) sends `PUT …/resource-view-states/:type/:id/inbox` with `expected_inbox_version` and `dismissed_activity_version` = the
   activity version the card showed. It never sends or changes the viewed cursor. **Undo** (a few seconds after Done) sends an explicit
   `dismissed_activity_version: null`. **Mark unread** sends `unread: true` alone (Tower clears the dismissal in the same step). Reading
   the card again is the existing monotonic viewed write; Tower clears the override on it.
 - **Hidden rule.** A card is dismissed iff Tower says `inbox_dismissed` and `activity_version <= inbox_dismissed_activity_version`
   (`ViewStateRecord.isInboxDismissed`), so any new activity resurfaces it, even before Tower says so. Dismissed cards stay in a
   **Dismissed** section (same five days) where Mark unread restores them.
+- **Undo notice.** The offer lasts a few seconds after Done, and only while the card is still dismissed: when the card leaves the
+  dismissed set (Mark unread, a restore from any device, or newer activity resurfacing it) the notice retires at once
+  (`retiresStaleUndo`, Home and Deck). The Mac check asserts it.
 - **Optimistic and conflicts.** `applyInboxLocally` shows the change at once and bumps the local `inbox_version` by one (row marked
   `inbox_local`). Tower's inbox state replaces ours only with a newer version; a write's own reply or an `inbox_version_conflict`
   state replaces an equal version (`authoritative`). A conflict is adopted, never blind-retried; any other refusal reverts the

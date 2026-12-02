@@ -87,7 +87,7 @@ public enum DeckActivity {
     public static func readResources(_ states: [ViewStateRecord], kinds: Set<Kind>, context: WorkContext,
                                      channelScopes: [String: String]) -> [ViewStateRecord] {
         states.filter { state in
-            let kind: Kind = switch state.resourceType { case .thread: .chat; case .task: .task; case .document: .document }
+            let kind: Kind = switch state.resourceType { case .thread: .chat; case .task: .task; case .document: .document; case .file: .file }
             guard kinds.contains(kind), state.underlyingUnread || state.needsAttention || state.inboxMarkedUnread else { return false }
             guard let scope = context.scopeId else { return true }
             if let channel = context.channelId { return state.channelId == channel }
@@ -109,11 +109,12 @@ public enum DeckActivity {
     /// Deck and Home show the latest five days of activity; older records stay reachable from Activity and search.
     public static let windowDays = 5
 
-    /// True when `activityAt` is inside the window ending at `now` (inclusive: exactly five days old is still shown). A time
-    /// that cannot be read is kept rather than hidden, so a malformed stamp never silently removes a record.
+    /// True when `activityAt` is inside the window ending at `now` (inclusive: exactly five days old is still shown). Shared vectors
+    /// (`ambulando-inbox-source-join` v1): a time that cannot be read, or that lies after Tower's `now`, is not shown in the five-day
+    /// views (Activity, which is unwindowed, still lists it), so a malformed or forged stamp can neither pin nor hide a card.
     public static func withinWindow(_ activityAt: String, now: Date) -> Bool {
-        guard let at = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return true }
-        return at >= now.addingTimeInterval(-Double(windowDays) * 24 * 60 * 60)
+        guard let at = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return false }
+        return at >= now.addingTimeInterval(-Double(windowDays) * 24 * 60 * 60) && at <= now
     }
 
     /// Every Deck Inbox item in `context`, newest first: the latest five days for Deck and Home, or the full history
@@ -179,7 +180,8 @@ public enum DeckActivity {
             items.append(Item(kind: .file, recordId: file.id, channelId: file.channelId, scopeId: scope(file.scopeId, file.channelId),
                               title: file.displayName, subtitle: file.description ?? file.contentType ?? "File",
                               reason: file.updatedAt.isEmpty || file.updatedAt == file.createdAt ? "Uploaded file" : "Edited file",
-                              activityAt: activity, isUnread: false, workingUntil: nil, taskState: nil,
+                              activityAt: activity, isUnread: unread["file:\(file.id)"] == true, workingUntil: nil, taskState: nil,
+                              isDismissed: dismissed["file:\(file.id)"] == true,
                               searchText: [file.displayName, file.description ?? "", file.contentType ?? ""].joined(separator: " ").lowercased()))
         }
         return items.filter { !windowed || withinWindow($0.activityAt, now: sources.now) }

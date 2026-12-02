@@ -311,6 +311,7 @@ struct DeckInboxCard: View {
                 }
             }
         }
+        .retiresStaleUndo($undo, dismissed: Set(snapshot.value.items.filter(\.isDismissed).map(\.id)))
         .channelOptionsSheet(channelId: context.channelId, selection: $channelOptions)
         .newDirectMessageSheet(scope: $newDirectScope)
         .task(id: InboxQueryIdentity(context: InboxContextIdentity(workspaceId: workspace.id, context: context), active: active, liveInbox: liveInbox, history: history)) {

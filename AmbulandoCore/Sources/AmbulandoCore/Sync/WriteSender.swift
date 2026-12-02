@@ -389,7 +389,7 @@ public struct WriteSender: Sendable {
             guard !resources.isEmpty else { return .done(WriteAcknowledgement()) }
             let viewAccess = await api.appDataAccess(.resourceViewState, workspaceId: w, appNpub: app)
             if viewAccess.route == .suspended { return Self.suspended("Read positions") }
-            if viewAccess.route == .generic, let generic = viewAccess.client { return try await markViewedGeneric(item, client: generic) }
+            if viewAccess.route == .generic, let generic = viewAccess.client { return try await markViewedGeneric(item, client: generic, profile: viewAccess.profile ?? .v52) }
             let r: (status: Int, body: Data)
             if resources.count == 1, let type = resources[0]["resource_type"] as? String, let id = resources[0]["resource_id"] as? String,
                let version = resources[0]["viewed_activity_version"] as? Int {
@@ -412,6 +412,15 @@ public struct WriteSender: Sendable {
 
         case .inboxState:
             guard let type = p["resource_type"] as? String, let id = p["resource_id"] as? String else { return .permanent(status: nil, code: nil, message: "Missing resource.") }
+            // An activated workspace keeps the inbox in its generic row (app-owned commands); nothing falls back to a typed write.
+            let inboxAccess = await api.appDataAccess(.resourceViewState, workspaceId: w, appNpub: app)
+            if inboxAccess.route == .suspended { return Self.suspended("Inbox changes") }
+            if inboxAccess.route == .generic {
+                guard inboxAccess.profile?.hasInbox == true, let generic = inboxAccess.client else {
+                    return .permanent(status: nil, code: "inbox_not_supported", message: "This workspace does not keep a personal inbox yet.")
+                }
+                return try await inboxStateGeneric(item, client: generic)
+            }
             var body: [String: Any] = ["expected_inbox_version": p["expected_inbox_version"] as? Int ?? 0]
             // `dismissed_activity_version` may be an explicit null (restore); an absent key leaves the dismissal alone.
             if let dismissed = p["dismissed_activity_version"] { body["dismissed_activity_version"] = dismissed }

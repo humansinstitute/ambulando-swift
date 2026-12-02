@@ -181,6 +181,9 @@ extension WorkspaceSync {
                 case .thread:
                     guard try await sync.store.reader.thread(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
                     try await hydrate({ try await api.thread(workspaceId: workspace.id, appNpub: workspace.appNpub, threadId: state.resourceId) }) { try await sync.store.writer.upsertThreads(workspaceId: workspace.id, [$0]) }
+                case .file:
+                    // Files arrive with their channel's file list; a file state alone needs no separate read.
+                    continue
                 }
             }
         }

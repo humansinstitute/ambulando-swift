@@ -26,8 +26,8 @@ A family is generic for a boundary (Tower origin + signer + app + workspace) onl
    is typed with no request at all, so Home can never receive a generic call. The switch can only *stop asking*: a family that was ever
    generic for a boundary (durable `AppDataMemory`, survives restart) is **suspended** when the origin is opted out, never typed.
    Its queue is retained and nothing is written to the typed or the v5 store until the origin is opted in again; and
-2. that workspace's own `GET …/capabilities` reports `contract app-data-v5`, `app_slug ambulando`, `manifest_version 1`,
-   `manifest_sha256` equal to the approved release checksum, `ready: true`, and the family's table binding `active` and `verified`.
+2. that workspace's own `GET …/capabilities` reports `contract app-data-v5`, `app_slug ambulando`, a known
+   `(manifest_version, manifest_sha256)` pair (below), `ready: true`, and the family's table binding `active` and `verified`.
 
 One request per boundary answers every family; it is cached for 10 minutes when definite and asked again after 30 s when blocked. There
 is no table probing.
@@ -43,6 +43,43 @@ is no table probing.
 | `ready: false`, binding missing / not active / not verified | **suspended** |
 | `not_installed` after the family was ever generic here (remembered across launches) | **suspended** |
 | origin opted out after the family was ever generic here (remembered across launches; no request is sent) | **suspended** |
+
+### Approved releases and the read profile (`AppDataProfile`)
+
+The client knows exactly two approved, immutable releases, each an exact `(manifest_version, manifest_sha256)` pair; no digest alone and no
+other pair is accepted:
+
+| Profile | Manifest | Digest | Carries |
+| --- | --- | --- | --- |
+| `v52` (release 1) | version 1 | `2aa33c75…` | `resource_view_states` (thread/task/document read positions) |
+| `v53` (release 2) | version 2 | `a1372dc9…` | the same table plus the personal inbox columns, and the app-owned `file_resource_view_states` partition (enum `file`; the legacy enum never gains it). Declared in tower `docs/contract/resource-inbox-v2.md`, declaration `ambulando-app-data.release.v5.3.json` (fixture `Fixtures/app-data-release-v5.3.json`, compared by `AppDataSchemaTests`) |
+
+Discovery asks the **unversioned** capabilities first, exactly as an installed build does (release 1's declared legacy read profile). Only
+when that answer proves release 2 is ready behind it (legacy answer verified, `storage_manifest_version` 2 and the
+`manifest_read_profiles_v1` feature) does the client ask again with `x-nstack-app-data-manifest-version: 2`, and every later v5 request of
+that workspace carries the header (retries and cursor recovery included). The opt-in answer stands: an unverified, unknown or failed
+answer **suspends**, it is never quietly downgraded; only an explicit `409 unsupported_read_profile` keeps the legacy answer. A server
+without those fields stays on release 1 and is asked again later. Release 2 requires every table of its profile bound and verified.
+
+Under release 1 the client behaves as build 172: watermark-only generic writes, **no** inbox state (no Done / Mark unread is offered) and
+no file cards. Under release 2 the personal inbox of the activated workspace is **app-owned and generic**: `AppDataInbox` plans each
+command (Done, Undo, Mark unread, and the read that ends an unread override) over the viewer's own `resource_view_states` row and sends it
+as a row-version CAS write with a receipt (`POST` at expected version 0 for a first row, `PATCH` with the exact decimal row version
+otherwise). Rules: Done stores `max(existing dismissal, observed activity)`; Undo clears it; Mark unread sets the override to the observed
+activity and clears the dismissal; a read advances the watermark to `max(old, observed)` and ends a covered override even at an unchanged
+watermark; a dismissal survives a read; a command that changes nothing writes nothing and does not move `inbox_version`. A changed
+inbox token (another device acted first) is a domain conflict: the stored row is adopted, nothing is replayed. A plain row-version race
+replans against the newer row with a new mutation id; a retry after a lost response keeps the first request's id and bytes. Counters are exact
+signed 64-bit decimal strings; the 32-bit token refuses to wrap. Activity and attention counters still come from the pre-existing typed
+source list; the typed list's inbox fields and the server's typed inbox routes are **not** used, and nothing falls back to a typed write.
+The planner replays the shared vectors of the web planner (`Fixtures/inbox-commands.v1.json`, contract `ambulando-inbox-commands` v1,
+SHA256 `f4046bd9…`; source-join verdicts in `Fixtures/inbox-joins.v1.json`, SHA256 `88d81805…`).
+
+**File cards are held.** Their exact activity token (`file.row_version` plus every comment revision, tombstones included) cannot be rebuilt from the
+existing reads (the comments list hides deleted comments and replies under deleted roots), so no file card carries inbox controls and the
+file partition is neither read nor written by the Mac. Mixed-version limit: a release 1 (watermark-only) client preserves, and cannot clear,
+an unread override set by a release 2 client. Cross-device convergence of generic inbox writes relies on a refresh (no typed event is
+produced for them).
 
 Suspended means: cached rows stay readable, reads fail without wiping caches, and queued writes are held (`retrying`, code
 `app_data_suspended`) and delivered once capabilities recover. A generic error is **never** answered by a typed write.

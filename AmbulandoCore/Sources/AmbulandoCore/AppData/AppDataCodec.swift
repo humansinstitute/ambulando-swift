@@ -118,11 +118,20 @@ public enum AppDataCodec {
         func r(_ k: String) throws -> Any { guard let v = row[k] else { throw AppDataError.malformed("row.\(k)") }; return v }
         let version = try versionToNumber(row["row_version"])
         switch family {
-        case .resourceViewState:
-            return ["workspace_id": try r("workspace_id"), "viewer_actor_id": try r("created_by_actor_id"), "resource_type": try r("resource_type"),
+        case .resourceViewState, .fileResourceViewState:
+            var typed: Object = ["workspace_id": try r("workspace_id"), "viewer_actor_id": try r("created_by_actor_id"), "resource_type": try r("resource_type"),
                     "resource_id": try r("resource_id"), "scope_id": try r("scope_id"), "channel_id": try r("channel_id"),
                     "viewed_activity_version": try counterToTyped(row["viewed_activity_version"]), "row_version": version,
                     "created_at": try r("created_at"), "updated_at": try r("updated_at")]
+            // Release 2 rows carry the viewer's personal inbox state; a release 1 row has none of these keys and keeps its exact shape.
+            if let inbox = row["inbox_version"] {
+                guard let n = strictInt(inbox), n >= 0 else { throw AppDataError.invalid("bad_int", "inbox_version") }
+                typed["inbox_version"] = n
+                for key in ["inbox_dismissed_activity_version", "inbox_unread_activity_version"] {
+                    typed[key] = (row[key] == nil || row[key] is NSNull) ? NSNull() : try counterToTyped(row[key])
+                }
+            }
+            return typed
         }
     }
 
@@ -131,7 +140,7 @@ public enum AppDataCodec {
     /// The row key and `data` for a typed record. System fields are never included.
     public static func toGeneric(_ family: AppDataFamily, _ typed: Object) throws -> (key: String, data: Object) {
         switch family {
-        case .resourceViewState:
+        case .resourceViewState, .fileResourceViewState:
             let type = typed["resource_type"] as? String ?? "", resource = try requireUUID(typed["resource_id"], "resource_id")
             let data: Object = ["resource_type": type, "resource_id": resource, "scope_id": try requireUUID(typed["scope_id"], "scope_id"),
                                 "channel_id": try requireUUID(typed["channel_id"], "channel_id"),
@@ -142,14 +151,16 @@ public enum AppDataCodec {
 
     /// The key a client uses when it first creates a row for a natural key.
     public enum NewRowKey {
+        /// Both partitions derive the key from the resource, as the server's adapter does, so an adapter row and a client row never differ.
         public static func resourceViewState(type: String, resourceId: String) -> String { derivedRowId("resource_view_state", type, resourceId) }
     }
 
     // MARK: Validation
 
     /// Every declared non-defaulted column must be present, no unknown column may appear, and each value must satisfy its declaration.
-    public static func validateRow(_ family: AppDataFamily, _ data: Object) throws -> Object {
-        let columns = family.columns
+    public static func validateRow(_ family: AppDataFamily, _ data: Object, profile: AppDataProfile = .v52) throws -> Object {
+        let columns = family.columns(for: profile)
+        guard !columns.isEmpty else { throw AppDataError.invalid("family_not_in_profile", family.rawValue) }
         for key in data.keys where columns[key] == nil { throw AppDataError.invalid("unknown_column", "\(family.rawValue).\(key)") }
         for (name, def) in columns {
             guard let value = data[name] else {
@@ -162,10 +173,10 @@ public enum AppDataCodec {
     }
 
     /// A partial update: only mutable declared columns, each valid, and at least one.
-    public static func validateUpdate(_ family: AppDataFamily, _ data: Object) throws {
+    public static func validateUpdate(_ family: AppDataFamily, _ data: Object, profile: AppDataProfile = .v52) throws {
         guard !data.isEmpty else { throw AppDataError.invalid("empty_update", family.rawValue) }
         for (name, value) in data {
-            guard let def = family.columns[name] else { throw AppDataError.invalid("unknown_column", "\(family.rawValue).\(name)") }
+            guard let def = family.columns(for: profile)[name] else { throw AppDataError.invalid("unknown_column", "\(family.rawValue).\(name)") }
             if def.immutable { throw AppDataError.invalid("immutable_column", "\(family.rawValue).\(name)") }
             try def.validate(value, column: name, family: family)
         }

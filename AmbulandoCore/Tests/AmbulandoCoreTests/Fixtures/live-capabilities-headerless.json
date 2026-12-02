@@ -1,0 +1,81 @@
+{
+ "app_slug": "ambulando",
+ "contract": "app-data-v5",
+ "features": [
+  "manifest_read_profiles_v1",
+  "atomic_batch",
+  "actor_scoped_references",
+  "snapshot_limit_413_details"
+ ],
+ "limits": {
+  "batch": {
+   "max_ops": 100
+  },
+  "page": {
+   "max_bytes": 1000000,
+   "max_limit": 200
+  },
+  "query": {
+   "max_limit": 200
+  },
+  "row": {
+   "max_bytes": 262144
+  },
+  "snapshot": {
+   "expiry_seconds": 3600,
+   "hard_max_rows": 10000,
+   "max_bytes": 8000000,
+   "max_rows": 10000,
+   "per_actor_quota": 16
+  }
+ },
+ "manifest_sha256": "2aa33c758776e0cbf3c77a102ea17495b07646085f37901ce30e0a67aec9fe91",
+ "manifest_version": "1",
+ "read_profile": {
+  "selection": "x-nstack-app-data-manifest-version",
+  "verified": true,
+  "version": "1"
+ },
+ "ready": true,
+ "storage_manifest_sha256": "a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf",
+ "storage_manifest_version": "2",
+ "tables": [
+  {
+   "binding": {
+    "state": "active",
+    "verified": true
+   },
+   "columns": {
+    "channel_id": {
+     "nullable": false,
+     "type": "uuid"
+    },
+    "id": {
+     "nullable": false,
+     "type": "uuid"
+    },
+    "resource_id": {
+     "nullable": false,
+     "type": "uuid"
+    },
+    "resource_type": {
+     "nullable": false,
+     "type": "text"
+    },
+    "scope_id": {
+     "nullable": false,
+     "type": "uuid"
+    },
+    "viewed_activity_version": {
+     "nullable": false,
+     "type": "bigint"
+    }
+   },
+   "foreign_keys": [],
+   "key_scope": "actor",
+   "name": "resource_view_states",
+   "policy_mode": "owner_only",
+   "profile": "MR"
+  }
+ ]
+}

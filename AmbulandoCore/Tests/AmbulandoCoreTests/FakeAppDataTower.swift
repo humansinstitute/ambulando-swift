@@ -28,13 +28,23 @@ final class FakeAppDataTower: @unchecked Sendable {
     }
     var capabilityMode: CapabilityMode = .ready
     var manifestSha256 = AppDataRelease.manifestSha256
+    /// The approved manifest version in storage. At 2 a header-2 request is served the release 2 profile and anything else the legacy one.
+    var storageVersion = 1
+    /// The profile header of every request, in order (nil when absent).
+    private(set) var profileHeaders: [String?] = []
+    /// A server that predates profile negotiation: it ignores the header and serves its one manifest.
+    var predatesNegotiation = false
+    /// What the release 2 read profile reports about itself.
+    var readProfileVerified = true
+    /// A server that refuses an explicit request for release 2 although its storage says it could serve it.
+    var rejectsProfileTwo = false
     /// Tables this workspace serves. Anything else answers the neutral 404.
     var served: Set<String>
     var snapshotRowLimit = 2000
     var queryPageCap = 200
     var resetNextSync = false
 
-    init(origin: String, workspaceId: String, appNpub: String, served: Set<String> = Set(AppDataFamily.allCases.map(\.table))) {
+    init(origin: String, workspaceId: String, appNpub: String, served: Set<String> = [AppDataFamily.resourceViewState.table]) {
         self.origin = origin; self.workspaceId = workspaceId; self.appNpub = appNpub; self.served = served
     }
 
@@ -82,6 +92,15 @@ final class FakeAppDataTower: @unchecked Sendable {
         let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         return try lock.withLock {
             requests.append((method, url.path, body))
+            let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
+            profileHeaders.append(header)
+            let answersBeforeProfiles: Bool = { switch capabilityMode { case .notInstalled, .neutral, .transient: return true; default: return false } }()
+            if predatesNegotiation || answersBeforeProfiles { readProfile = 1 }
+            else {
+                if let header, header != "1", header != "2" { return (400, ["code": "unsupported_read_profile"]) }
+                if let header, Int(header)! > storageVersion || rejectsProfileTwo && header == "2" { return (409, ["code": "unsupported_read_profile"]) }
+                readProfile = Int(header ?? "") ?? 1
+            }
             if let i = injections.firstIndex(where: { url.path.contains($0.match) }) {
                 let (_, injection) = injections.remove(at: i)
                 switch injection {
@@ -95,15 +114,31 @@ final class FakeAppDataTower: @unchecked Sendable {
         }
     }
 
-    private func table(_ name: String) -> AppDataFamily? { served.contains(name) ? AppDataFamily.forTable(name) : nil }
+    /// The profile of the request being served. Release 1 sees only the legacy table.
+    private var readProfile = 1
+
+    private func table(_ name: String) -> AppDataFamily? {
+        guard served.contains(name), readProfile >= 2 || name == AppDataFamily.resourceViewState.table else { return nil }
+        return AppDataFamily.forTable(name)
+    }
 
     private func capabilities() -> (Int, Any) {
-        func table(verified: Bool = true, state: String = "active") -> [String: Any] {
-            ["name": "resource_view_states", "profile": "MR", "key_scope": "actor", "policy_mode": "owner_only", "binding": ["state": state, "verified": verified]]
+        func table(_ name: String = "resource_view_states", verified: Bool = true, state: String = "active") -> [String: Any] {
+            ["name": name, "profile": "MR", "key_scope": "actor", "policy_mode": "owner_only", "binding": ["state": state, "verified": verified]]
         }
+        let release2 = readProfile >= 2
         func body(ready: Bool = true, sha: String? = nil, tables: [[String: Any]]? = nil) -> [String: Any] {
-            ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": "1", "manifest_sha256": sha ?? manifestSha256, "ready": ready,
-             "tables": tables ?? [table()], "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
+            var answer: [String: Any] = ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": release2 ? "2" : "1",
+             "manifest_sha256": sha ?? (release2 ? AppDataProfile.v53.manifestSha256 : manifestSha256), "ready": ready,
+             "tables": tables ?? (release2 ? [table(), table("file_resource_view_states")] : [table()]),
+             "limits": ["snapshot": ["max_rows": snapshotRowLimit, "max_bytes": 8_000_000], "batch": ["max_ops": 100]], "features": ["atomic_batch"]]
+            if storageVersion >= 2, !predatesNegotiation {
+                answer["storage_manifest_version"] = String(storageVersion)
+                answer["storage_manifest_sha256"] = AppDataProfile.v53.manifestSha256
+                answer["read_profile"] = ["version": release2 ? "2" : "1", "verified": release2 ? readProfileVerified : true, "selection": "x-nstack-app-data-manifest-version"]
+                answer["features"] = ["manifest_read_profiles_v1", "atomic_batch"]
+            }
+            return answer
         }
         switch capabilityMode {
         case .ready: return (200, body())
@@ -147,7 +182,7 @@ final class FakeAppDataTower: @unchecked Sendable {
 
     private enum Applied { case row([String: Any]), conflict([String: Any]), constraint, refused(String) }
 
-    private static let natural: [String: [String]] = ["resource_view_states": ["resource_type", "resource_id"]]
+    private static let natural: [String: [String]] = ["resource_view_states": ["resource_type", "resource_id"], "file_resource_view_states": ["resource_type", "resource_id"]]
 
     private func apply(_ name: String, _ key: String, _ kind: String, _ body: [String: Any]) -> Applied {
         let expected = body["expected_row_version"] as? String ?? "0"
@@ -169,7 +204,7 @@ final class FakeAppDataTower: @unchecked Sendable {
             guard row["row_version"] as? String == expected else { return .conflict(["conflict": true, "row_version": row["row_version"]!, "row": row]) }
             let patch = body["data"] as? [String: Any] ?? [:]
             // Declared `monotonic: increase`: a smaller watermark is refused, not a CAS conflict.
-            if name == "resource_view_states", let next = patch["viewed_activity_version"] as? String, let new = Int64(next), let old = Int64(row["viewed_activity_version"] as? String ?? "0"), new < old {
+            if name.hasSuffix("resource_view_states"), let next = patch["viewed_activity_version"] as? String, let new = Int64(next), let old = Int64(row["viewed_activity_version"] as? String ?? "0"), new < old {
                 return .refused("monotonic_violation")
             }
             for (k, v) in patch { row[k] = v }
@@ -222,7 +257,7 @@ final class FakeAppDataTower: @unchecked Sendable {
 
     private func visible() -> [(String, [String: Any])] {
         var out: [(String, [String: Any])] = []
-        for (name, byId) in rows where served.contains(name) { for row in byId.values { out.append((name, row)) } }
+        for (name, byId) in rows where table(name) != nil { for row in byId.values { out.append((name, row)) } }
         return out.sorted { ($0.0, $0.1["id"] as! String) < ($1.0, $1.1["id"] as! String) }
     }
 
@@ -232,7 +267,7 @@ final class FakeAppDataTower: @unchecked Sendable {
         let cursor = body["cursor"] as? String
         if let cursor, cursor.hasPrefix("delta:") {
             let from = Int(cursor.dropFirst(6)) ?? 0
-            let found = journal.filter { $0.position > from && served.contains($0.table) }
+            let found = journal.filter { $0.position > from && table($0.table) != nil }
             let page = Array(found.prefix(limit)), more = found.count > limit
             let entries = page.map { ["position": String($0.position), "logical_table": $0.table, "id": "\(actorId)/\($0.row["id"]!)", "operation": $0.row["deleted_at"] is NSNull ? "upsert" : "delete", "row": $0.row] as [String: Any] }
             return (200, ["phase": "delta", "rows": entries, "has_more": more, "cursor": "delta:\(more ? page.last!.position : position)"])
