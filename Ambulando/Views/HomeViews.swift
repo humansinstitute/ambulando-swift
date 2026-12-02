@@ -139,15 +139,19 @@ private struct HomeGoalsSection: View {
     }
 }
 
-private struct HomeGoalCard: View {
+/// Home's goal card. The Goals overview reuses it with `uniform`: every goal is a full card (no focus dimming), with room
+/// for a longer title and description.
+struct HomeGoalCard: View {
     let doc: GoalDocument
     let index: Int
     let count: Int
     let busy: Bool
+    var uniform = false
+    var identifier = "home.goal"
     let open: () -> Void
     let move: (Int) -> Void
 
-    private var inFocus: Bool { index < HomeFocus.count }
+    private var inFocus: Bool { uniform || index < HomeFocus.count }
 
     private var actions: [NativeMessageAction] {
         var items: [NativeMessageAction] = []
@@ -166,12 +170,13 @@ private struct HomeGoalCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top, spacing: 12) {
                         Text(goal.name).font(.amb(inFocus ? .headline : .subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
-                            .lineLimit(2).multilineTextAlignment(.leading)
+                            .lineLimit(uniform ? 3 : 2).multilineTextAlignment(.leading)
                         Spacer(minLength: 8)
                         GoalProgressDots(goal: goal)
                     }
                     Text(goal.description).font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
-                        .lineLimit(inFocus ? 2 : 1).multilineTextAlignment(.leading)
+                        .lineLimit(uniform ? 3 : inFocus ? 2 : 1).multilineTextAlignment(.leading)
+                    if uniform { Spacer(minLength: 0) }
                     HStack(spacing: 12) {
                         if let start = GoalFormat.date(goal.startDate) { Text("Start \(start)") }
                         Spacer(minLength: 8)
@@ -181,18 +186,18 @@ private struct HomeGoalCard: View {
                     }
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: uniform ? .infinity : nil, alignment: .topLeading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(goal.name). \(GoalFormat.progress(goal))\(inFocus ? "" : ". Out of focus")")
             .accessibilityHint("Opens the goal")
-            .accessibilityIdentifier("home.goal")
+            .accessibilityIdentifier(identifier)
             .accessibilityActions {
                 ForEach(actions.indices, id: \.self) { i in Button(actions[i].title) { actions[i].perform?() } }
             }
             if !actions.isEmpty, !busy {
-                NativeMessageActions(items: actions, identifier: "home.goal.menu", label: "Goal order", help: "Move this goal")
+                NativeMessageActions(items: actions, identifier: "\(identifier).menu", label: "Goal order", help: "Move this goal")
                     .frame(width: 28, height: 28)
             }
         }

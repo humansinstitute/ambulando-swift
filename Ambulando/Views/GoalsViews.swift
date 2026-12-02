@@ -64,7 +64,20 @@ struct GoalsView: View {
         } else { creating = true }
     }
 
-    private func list(_ goals: GoalsModel) -> some View {
+    @ViewBuilder private func list(_ goals: GoalsModel) -> some View {
+        #if os(macOS)
+        GoalsOverview(goals: goals, workspace: workspace, newGoal: { newGoal(goals) })
+            .sheet(isPresented: $creating) {
+                GoalFormSheet(goals: goals, existing: nil) { document in
+                    model.push(.goal(workspaceId: workspace.id, fileId: document.id), in: model.mode)
+                }
+            }
+        #else
+        phoneList(goals)
+        #endif
+    }
+
+    private func phoneList(_ goals: GoalsModel) -> some View {
         let active = goals.goals.filter { $0.goal.status == .active }
         let completed = goals.goals.filter { $0.goal.status == .completed }
         let archived = goals.goals.filter { $0.goal.status == .archived }
@@ -140,7 +153,7 @@ private struct GoalRow: View {
 }
 
 /// Lets the owner choose which agents may add to and edit their goals. Only agents appear here; people never do.
-private struct GoalsAgentAccess: View {
+struct GoalsAgentAccess: View {
     let goals: GoalsModel
     let channel: ChannelRecord
     let agents: [GoalsAgent]

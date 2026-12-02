@@ -1,9 +1,25 @@
-# Goals (Mac source build 138)
+# Goals (Mac source build 176)
 
 A personal goal has a name, a description, optional date-only start and target dates, an ordered timeline of
 checkpoints and links to existing chats, tasks, documents and files. Progress is "checkpoints reached"; nothing is
 inferred from linked tasks and nothing is ever copied from a linked record. Completing a goal is explicit, and archiving
 keeps every checkpoint and link. Android, Mac and agents read and write the same format.
+
+## Mac overview
+
+The Goals page shows the full collection using Home's goal cards in an adaptive grid. Active goals retain focus order,
+with no preview cap or dimmed cards; completed goals have their own section and archived goals remain expandable.
+Cards keep checkpoint progress and dates, open the existing detail view, and retain the existing reorder actions.
+New goal opens the existing creation form, including from the empty state. Agent access is a secondary sheet using
+the same grant controls; opening and closing it does not save a grant.
+
+The isolated Mac Test app's `-AmbulandoMacGoalsOverviewCheck` runs with `-AmbulandoUITestFixture`,
+`-AmbulandoMacThreadRegression` and `-AmbulandoFixtureGoals`. It checks wide, mid-width and minimum-width layouts,
+light/dark appearance, card drilldown, creation through the form's Create goal button, long names, empty states and
+unchanged grants when inspecting agent access. It emits PNG snapshots for visual review. The app's minimum window
+width is 900 points, so requests below that width validate the actual 900-point minimum.
+
+iPhone keeps its existing list; its matching overview and web parity are separate follow-up work.
 
 ## Where goals live (no new backend)
 
