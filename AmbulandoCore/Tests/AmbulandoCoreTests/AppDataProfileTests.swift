@@ -37,7 +37,8 @@ final class AppDataProfileTests: XCTestCase {
         let names = tables ?? ["resource_view_states", "file_resource_view_states"]
         return .status(appSlug: "ambulando", manifestVersion: version, manifestSha256: sha, ready: ready,
                        tables: Dictionary(uniqueKeysWithValues: names.map { ($0, .init(bindingState: "active", verified: true)) }),
-                       limits: .init(snapshotMaxRows: 2000, snapshotMaxBytes: 8_000_000, batchMaxOps: 100), readProfileVerified: verified)
+                       limits: .init(snapshotMaxRows: 2000, snapshotMaxBytes: 8_000_000, batchMaxOps: 100), readProfileVerified: verified,
+                       storageManifestVersion: version == "2" ? "2" : nil)   // the pair a workspace on release 2 reports: storage 2 behind read profile 2
     }
 
     func testDecisionsAcceptEachReleaseOnlyWithItsOwnProofAndSuspendEverythingElse() {
@@ -190,6 +191,8 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertNil(left, "the queued change was delivered", file: file, line: line)
     }
 
+    private func state(_ w: AppDataWorld, _ id: String) async throws -> WriteState? { try await w.winnsStore.reader.writeItem(id: id)?.state }
+
     private func stored(_ w: AppDataWorld) -> [String: Any]? { w.winns.rowsOf(table).first }
 
     func testDoneUndoAndMarkUnreadAreAppOwnedCASWritesOnTheGenericRowAndNeverTypedCalls() async throws {
@@ -207,7 +210,7 @@ final class AppDataProfileTests: XCTestCase {
         row = try XCTUnwrap(stored(w))
         XCTAssertTrue(row["inbox_dismissed_activity_version"] is NSNull); XCTAssertEqual(row["inbox_version"] as? Int, 2); XCTAssertEqual(row["row_version"] as? String, "2")
 
-        try await delivered(w, ["expected_inbox_version": 2, "unread": true], id: "unread-1")
+        try await delivered(w, ["expected_inbox_version": 2, "unread": true, "observed_activity_version": 20], id: "unread-1")
         row = try XCTUnwrap(stored(w))
         XCTAssertEqual(row["inbox_unread_activity_version"] as? String, "20"); XCTAssertEqual(row["inbox_version"] as? Int, 3)
         XCTAssertEqual(w.winnsTypedPaths().count, beforeTyped, "no typed inbox or read call was made")
@@ -218,7 +221,7 @@ final class AppDataProfileTests: XCTestCase {
     func testAnActualReadAtTheSameCursorEndsTheOverrideAndMovesTheTokenInOneWrite() async throws {
         let w = try await world(storage: 2)
         try await seed(w, activity: 20, viewed: 20)
-        try await delivered(w, ["expected_inbox_version": 0, "unread": true], id: "unread-2")
+        try await delivered(w, ["expected_inbox_version": 0, "unread": true, "observed_activity_version": 20], id: "unread-2")
         XCTAssertEqual(stored(w)?["inbox_unread_activity_version"] as? String, "20")
         XCTAssertEqual(stored(w)?["viewed_activity_version"] as? String, "0")
         _ = try await w.winnsStore.writer.enqueueWrite(id: "read-2", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .viewMark, targetId: H.task, payload: [
@@ -260,7 +263,7 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertEqual(w.winnsWrites(), writes, "dismissing through the same version again is a no-op")
         // A watermark-only native write moved the row version but not the token: the same intent replans against the newer row.
         w.winns.external(table, id: stored(w)!["id"] as! String, data: ["viewed_activity_version": "9"])
-        try await delivered(w, ["expected_inbox_version": 1, "unread": true], id: "unread-race")
+        try await delivered(w, ["expected_inbox_version": 1, "unread": true, "observed_activity_version": 20], id: "unread-race")
         XCTAssertEqual(stored(w)?["viewed_activity_version"] as? String, "9", "the newer watermark is preserved")
         XCTAssertEqual(stored(w)?["inbox_unread_activity_version"] as? String, "20")
         XCTAssertEqual(stored(w)?["inbox_version"] as? Int, 2)
@@ -363,5 +366,71 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertEqual(plan.data?["viewed_activity_version"] as? String, "9223372036854775807")
         XCTAssertNil(AppDataInbox.counter("9223372036854775808"), "beyond signed 64-bit is not a counter")
         XCTAssertNil(AppDataInbox.counter("007")); XCTAssertNil(AppDataInbox.counter(1.5)); XCTAssertEqual(AppDataInbox.counter("0"), 0)
+    }
+
+    func testAnOldQueuedMarkUnreadWithoutItsRenderedActivityAsksForARefreshedActionAndInventsNothing() async throws {
+        let w = try await world(storage: 2)
+        try await seed(w, activity: 20)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "unread-old", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: H.task, payload: [
+            "resource_type": "task", "resource_id": H.task, "expected_inbox_version": 0, "unread": true]))
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertEqual(w.winnsWrites(), 0, "the current state's activity is never substituted for the rendered one")
+        let left = try await w.winnsStore.reader.writeItem(id: "unread-old")
+        XCTAssertNotNil(left, "the item stops as a conflict for a refreshed action; it is not silently completed")
+    }
+
+    func testMutationIdReusedStopsTheItemAndKeepsTheStoredRequestInsteadOfRebasing() async throws {
+        let w = try await world(storage: 2)
+        try await seed(w)
+        w.winns.inject(.status(409, "mutation_id_reused"), matching: "/rows/")
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "done-reused", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: H.task, payload: [
+            "resource_type": "task", "resource_id": H.task, "expected_inbox_version": 0, "dismissed_activity_version": 20, "observed_activity_version": 20]))
+        try await w.winnsSender.drain(w.winnsConnection)
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty, "no blind rebase wrote anything")
+        let item = try await w.winnsStore.reader.writeItem(id: "done-reused")
+        XCTAssertNotNil(item?.request, "the exact request that was sent is kept")
+    }
+
+    /// An attempt keeps the profile header it was first sent under. While the workspace answers a different pair the item is HELD with its stored
+    /// request, mutation id and profile untouched; once the same profile is back the exact bytes go out again and the server applies it once.
+    func testAFrozenAttemptIsHeldWhileTheProfileDiffersAndResentByteForByteWhenItIsBack() async throws {
+        let w = try await world(storage: 2)
+        try await seed(w)
+        let clock = LockedClock()
+        let caps = AppDataCapabilities(optIn: w.capabilities.optIn, memory: w.memory, freshFor: 10, retryAfterBlocked: 1, now: { clock.value })
+        let sender = w.sender(w.winnsStore, capabilities: caps)
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "done-profile", connection: w.winnsConnection, workspace: w.winnsWorkspace, intent: WriteIntent(kind: .inboxState, targetId: H.task, payload: [
+            "resource_type": "task", "resource_id": H.task, "expected_inbox_version": 0, "dismissed_activity_version": 20, "observed_activity_version": 20]))
+        w.winns.inject(.dropResponseAfterCommit, matching: "/rows/")
+        try await sender.drain(w.winnsConnection)
+        let first = try await state(w, "done-profile")
+        XCTAssertEqual(first, .retrying, "committed, response lost")
+        let stored = try await XCTUnwrapAsync(try await w.winnsStore.reader.writeItem(id: "done-profile")?.request)
+        let firstBody = w.winns.recorded.last { $0.path.contains("/rows/") }?.body
+        let mutations = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count
+
+        // The workspace now answers the legacy pair only (storage 1 behind release 1): the stored attempt was decided under release 2.
+        w.winns.storageVersion = 1
+        clock.advance(11)
+        try await w.winnsStore.writer.retryWrite(id: "done-profile", force: true)
+        try await sender.drain(w.winnsConnection)
+        let held = try await state(w, "done-profile")
+        XCTAssertEqual(held, .retrying, "held, not failed and not dropped")
+        let afterHold = try await w.winnsStore.reader.writeItem(id: "done-profile")?.request
+        XCTAssertEqual(afterHold, stored, "the stored request, its mutation id and its profile are unchanged")
+        XCTAssertEqual(w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }.count, mutations, "nothing was sent under the other profile")
+
+        // The same profile is back: the exact stored bytes are resent and the server replays its receipt (applied once).
+        w.winns.storageVersion = 2
+        clock.advance(11)
+        try await w.winnsStore.writer.retryWrite(id: "done-profile", force: true)
+        try await sender.drain(w.winnsConnection)
+        let done = try await state(w, "done-profile")
+        XCTAssertNil(done)
+        let resent = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }
+        XCTAssertEqual(resent.count, mutations + 1)
+        XCTAssertEqual(AppDataCodec.canonicalJSON(resent.last!.body as Any), AppDataCodec.canonicalJSON(firstBody as Any), "same mutation id and same body")
+        XCTAssertEqual(w.winns.profileHeaders.last ?? nil, "2", "the original profile header")
+        XCTAssertEqual(w.winns.rowsOf(table).first?["inbox_version"] as? Int, 1, "applied once")
     }
 }

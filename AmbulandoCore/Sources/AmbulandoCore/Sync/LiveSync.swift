@@ -327,6 +327,8 @@ extension WorkspaceSync {
     /// concurrency). Throws if a record could not be read, so the caller keeps the cursor and the batch is replayed.
     public func applyEvents(_ events: [TowerEvent], _ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async throws {
         let plan = EventPlan.make(events, workspaceId: workspace.id)
+        // A source hint distrusts every derived token at once, before any refresh can run: file commands hold until a fresh capture completes.
+        if plan.refreshes.contains(.inbox) { await AppDataSourceTokens.shared.invalidateAll() }
         try await store.writer.applyTombstones(workspaceId: workspace.id, plan.tombstones)
         try await applyActivityChanges(plan.activityChanges, workspaceId: workspace.id)
         let visible = await live.feed(workspace.id).visibleChannelId

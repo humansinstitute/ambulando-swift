@@ -416,9 +416,9 @@ public struct WriteSender: Sendable {
             let inboxAccess = await api.appDataAccess(.resourceViewState, workspaceId: w, appNpub: app)
             if inboxAccess.route == .suspended { return Self.suspended("Inbox changes") }
             if inboxAccess.route == .generic {
-                guard inboxAccess.profile?.hasInbox == true, let generic = inboxAccess.client else {
-                    return .permanent(status: nil, code: "inbox_not_supported", message: "This workspace does not keep a personal inbox yet.")
-                }
+                // A workspace that answers a profile without inbox state right now (a downgrade, a not-yet-upgraded server) holds the change with its
+                // stored attempt; it is never dropped, and it is sent only once the profile it was decided under is back.
+                guard inboxAccess.profile?.hasInbox == true, let generic = inboxAccess.client else { return Self.suspended("Inbox changes") }
                 return try await inboxStateGeneric(item, client: generic)
             }
             var body: [String: Any] = ["expected_inbox_version": p["expected_inbox_version"] as? Int ?? 0]

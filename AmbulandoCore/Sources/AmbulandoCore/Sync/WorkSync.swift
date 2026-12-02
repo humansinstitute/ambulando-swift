@@ -151,7 +151,24 @@ extension WorkspaceSync {
         try await inboxSnapshots.refresh(key, reuseBaseline: reuseBaseline) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
-            let states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            var states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            // File cards exist only with an approved provider selection (none in production yet): the viewer's authorized, cached files get an
+            // exact activity token by full recapture; a file whose capture is withheld has no card this round.
+            if AppDataSourceSelections.files != nil {
+                // Nothing derived before this refresh is trusted: file commands hold until their file has a complete, fresh capture again.
+                await AppDataSourceTokens.shared.invalidateAll()
+                let files = (try? await sync.store.reader.files(workspaceId: workspace.id)) ?? []
+                let captured = await api.fileInboxStates(files: files, workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                         now: ServerClock.shared.now(origin: try? TowerOrigin(connection.origin).description))
+                states += captured
+                // A cached file whose capture was withheld keeps its source card and its stored private state (dismissal, marker); only its
+                // controls are held, because its activity is no longer proven. The viewer's rows in App Data are never touched here.
+                let capturedIds = Set(captured.map(\.resourceId)), liveIds = Set(files.filter { !$0.archived }.map(\.id))
+                for old in (try? await sync.store.reader.viewStates(workspaceId: workspace.id)) ?? [] where old.resourceType == .file && !capturedIds.contains(old.resourceId) && liveIds.contains(old.resourceId) {
+                    var held = old; held.inboxVersion = nil
+                    states.append(held)
+                }
+            }
             try Task.checkCancellation()
             try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true)
             var fetched = 0, attempts = 0

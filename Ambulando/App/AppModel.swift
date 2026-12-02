@@ -1293,7 +1293,10 @@ final class AppModel {
     func changeInbox(_ state: ViewStateRecord, _ change: InboxChange, in workspace: WorkspaceRecord) {
         guard let version = state.inboxVersion, let store, let writes, let connection, workspace.id == selectedWorkspace?.id,
               workspace.appNpub == selectedWorkspace?.appNpub, selectedWorkspaceBoundary != nil else { return }
-        var payload: [String: any Sendable] = ["resource_type": state.resourceType.rawValue, "resource_id": state.resourceId, "expected_inbox_version": max(0, version)]
+        // `observed_activity_version` is what the card rendered when the person acted; the generic command decides against it, never against the
+        // state at send time.
+        var payload: [String: any Sendable] = ["resource_type": state.resourceType.rawValue, "resource_id": state.resourceId, "expected_inbox_version": max(0, version),
+                                               "observed_activity_version": state.activityVersion]
         switch change {
         case .dismiss(let through): payload["dismissed_activity_version"] = through
         case .restore: payload["dismissed_activity_version"] = NSNull()

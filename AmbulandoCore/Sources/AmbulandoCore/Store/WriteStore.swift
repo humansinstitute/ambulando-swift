@@ -161,6 +161,12 @@ extension StoreWriter {
         return db.changes > 0
     }
 
+    /// Replaces the stored request after an explicit rejection (a CAS conflict) made the old bytes obsolete: the rebased request is stored BEFORE it
+    /// is sent, so a lost response always resends exactly what was sent. Never used for an uncertain outcome.
+    public func replaceFrozenRequest(id: String, request: Data) async throws {
+        try db.prepare("UPDATE writes SET request = ?, updated_at = ? WHERE id = ?").run([.blob(request), .text(now()), .text(id)])
+    }
+
     /// Tower accepted the write: store what it returned and retire the row together.
     public func acknowledgeWrite(id: String, workspaceId: String, _ ack: WriteAcknowledgement) async throws {
         var keys: Set<ChangeKey> = [ChangeKey(.writes, workspaceId)]

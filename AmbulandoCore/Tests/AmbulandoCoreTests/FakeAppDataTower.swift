@@ -38,6 +38,11 @@ final class FakeAppDataTower: @unchecked Sendable {
     var readProfileVerified = true
     /// A server that refuses an explicit request for release 2 although its storage says it could serve it.
     var rejectsProfileTwo = false
+    /// Source-revision snapshot pages per parent id (each page a ready JSON body), served at `sources/<alias>/snapshot` for the selection header.
+    var snapshotPages: [String: [Data]] = [:]
+    /// A refusal for a parent's snapshot (status, code).
+    var snapshotRefusals: [String: (Int, String)] = [:]
+    var snapshotHeader = "3"
     /// Tables this workspace serves. Anything else answers the neutral 404.
     var served: Set<String>
     var snapshotRowLimit = 2000
@@ -95,6 +100,13 @@ final class FakeAppDataTower: @unchecked Sendable {
             let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
             profileHeaders.append(header)
             let answersBeforeProfiles: Bool = { switch capabilityMode { case .notInstalled, .neutral, .transient: return true; default: return false } }()
+            if suffix.hasPrefix("sources/") {
+                guard header == snapshotHeader, method == "POST", let parent = body?["parent_id"] as? String, let pages = snapshotPages[parent] else { return (404, ["code": "unavailable"]) }
+                if let refusal = snapshotRefusals[parent] { return (refusal.0, ["code": refusal.1]) }
+                let index = (body?["after"] as? String).flatMap { Int($0.dropFirst()) } ?? 0
+                guard index < pages.count else { return (409, ["code": "cursor_invalid"]) }
+                return (200, try JSONSerialization.jsonObject(with: pages[index]))
+            }
             if predatesNegotiation || answersBeforeProfiles { readProfile = 1 }
             else {
                 if let header, header != "1", header != "2" { return (400, ["code": "unsupported_read_profile"]) }

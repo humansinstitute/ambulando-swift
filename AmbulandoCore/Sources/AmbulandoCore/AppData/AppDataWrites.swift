@@ -18,41 +18,62 @@ extension WriteSender {
         return classify(status: status, body: body, attempts: attempts, what: what)
     }
 
+    /// The cached view state of a file, held while no selection is approved or its activity has no fresh complete capture. A held file command is
+    /// retried later with its exact attempt; it never fails permanently and never blocks the other records of the same item.
+    static var fileInboxHeld: WriteOutcome { .retryable(status: 503, code: "file_inbox_unavailable", message: "File updates are being refreshed; will retry.") }
+
     /// Records read positions. The wire needs each resource's scope, channel and activity version, which the typed route derived
     /// on the server; they come from the cached view state of that resource. A resource the cache does not know yet is skipped
-    /// (its next view re-sends it) rather than guessed.
+    /// (its next view re-sends it) rather than guessed. Release 2 stores each decided request durably before sending it.
     func markViewedGeneric(_ item: WriteItem, client c: AppDataClient, profile: AppDataProfile = .v52) async throws -> WriteOutcome {
         let resources = ((item.payloadObject["resources"] as? [[String: Any]]) ?? []).prefix(500)
         guard !resources.isEmpty else { return .done(WriteAcknowledgement()) }
         var ack = WriteAcknowledgement()
+        var frozen = AppDataFrozenPlans(try await store.reader.writeItem(id: item.id)?.request ?? item.request)
+        var heldFile = false
         for (index, resource) in resources.enumerated() {
             guard let type = resource["resource_type"] as? String, let id = (resource["resource_id"] as? String)?.lowercased(),
-                  // File state is held (no exact activity token can be built from existing reads) and the legacy table's enum rejects it.
-                  let kind = ViewStateRecord.ResourceType(rawValue: type), kind != .file,
-                  let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else { continue }
+                  let kind = ViewStateRecord.ResourceType(rawValue: type) else { continue }
+            if kind == .file {
+                // File state travels in its own partition, only with release 2, an approved selection and a fresh complete capture.
+                guard profile.hasInbox, AppDataSourceSelections.files != nil, await AppDataSourceTokens.shared.fresh(id) != nil else { heldFile = true; continue }
+            }
+            guard let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else { continue }
             let wanted = flexibleInt(resource["viewed_activity_version"]) ?? state.activityVersion
+            let key = "\(index)"
             var settled = false
             for attempt in 0..<3 where !settled {
-                let rows = try await c.queryPage(.resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
+                let rows = try await c.queryPage(kind == .file ? .fileResourceViewState : .resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
+                if profile.hasInbox {
+                    // Release 2: the read also ends an unread override it covers and moves the inbox token, in the same write.
+                    let plan: AppDataPlan
+                    if let again = frozen.plan(key) {                       // an earlier attempt of this item: resend exactly what was stored
+                        guard frozen.profile(key) == c.context.profile else { return Self.suspended("Read marks") }   // same profile header as the first send, or hold
+                        plan = again
+                    }
+                    else {
+                        let mutation = "\(item.id).\(index)" + (attempt == 0 ? "" : ".r\(attempt)")
+                        guard case .write(let decided) = try AppDataInbox.plan(.view(observed: Int64(wanted)), existing: rows.first.flatMap(AppDataInbox.Row.init), expectedInboxVersion: 0,
+                                                                              resource: .init(type: type, id: id, scopeId: scope, channelId: channel), mutationId: mutation) else { settled = true; break }
+                        try frozen.set(key, decided, profile: c.context.profile)
+                        try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded())   // durable BEFORE the send
+                        plan = decided
+                    }
+                    switch try await c.write(plan) {
+                    case .committed: settled = true
+                    // Explicit rejections only: the stored request is obsolete, so the next pass decides and stores a new one with a new id.
+                    case .failed(409, "mutation_id_reused", _): return .conflict(message: "This read was already recorded differently. It will be checked again.")
+                    case .conflict, .constraintViolation: frozen.clear(key); try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded()); continue
+                    case .failed(409, "monotonic_violation", _): settled = true
+                    case .failed(let status, let code, _): return Self.classifyGeneric(status: status, code: code, attempts: item.attempts + 1, what: "mark this read")
+                    }
+                    continue
+                }
                 let existing = rows.first.flatMap { row -> AppDataPlanner.ExistingView? in
                     guard let t = row.typedObject, let v = Int(row.rowVersion) else { return nil }
                     return AppDataPlanner.ExistingView(id: row.id, rowVersion: v, viewed: String(describing: t["viewed_activity_version"] ?? "0"))
                 }
                 let mutation = "\(item.id).\(index)" + (attempt == 0 ? "" : ".r\(attempt)")
-                if profile.hasInbox {
-                    // Release 2: the read also ends an unread override it covers and moves the inbox token, in the same write.
-                    let row = rows.first.flatMap(AppDataInbox.Row.init)
-                    guard case .write(let plan) = try AppDataInbox.plan(.view(observed: Int64(wanted)), existing: row, expectedInboxVersion: 0,
-                                                                         resource: .init(type: type, id: id, scopeId: scope, channelId: channel), mutationId: mutation) else { settled = true; break }
-                    switch try await c.write(plan) {
-                    case .committed: settled = true
-                    case .conflict, .constraintViolation: continue
-                    case .failed(409, "monotonic_violation", _): settled = true
-                    case .failed(409, "mutation_id_reused", _): continue
-                    case .failed(let status, let code, _): return Self.classifyGeneric(status: status, code: code, attempts: item.attempts + 1, what: "mark this read")
-                    }
-                    continue
-                }
                 guard let plan = try AppDataPlanner.viewAdvance(existing: existing, type: type, resourceId: id, scopeId: scope, channelId: channel, activityVersion: String(wanted), mutationId: mutation) else { settled = true; break }
                 switch try await c.write(plan) {
                 case .committed: settled = true
@@ -71,26 +92,37 @@ extension WriteSender {
             advanced.copyInbox(from: state)
             ack.viewStates.append(advanced)
         }
-        return .done(ack)
+        // Other records of the item are done (a replay is a no-op); a held file read is retried with the item.
+        return heldFile ? Self.fileInboxHeld : .done(ack)
     }
 
-    /// Done, Undo and Mark unread of an activated workspace: the app-owned command planned over the actor-private generic row. The row is
-    /// read, the command is decided against the token the card showed, and the write is a row-version CAS with a receipt. A changed token
-    /// is a domain conflict that adopts the stored state; a plain row-version race (a watermark moved) is replanned against the new row.
+    /// Done, Undo and Mark unread of an activated workspace: the app-owned command planned over the actor-private generic row. The command's
+    /// `observed_activity_version` is the activity the card RENDERED when the person acted (never the state at send time). The decided request is
+    /// stored durably before it is sent; a retry after an uncertain outcome resends those exact bytes and mutation id, and only an explicit
+    /// rejection (CAS conflict) rereads, replans and stores a new request with a new id. A changed inbox token is a domain conflict that adopts
+    /// the stored state. A file command holds (retries) until its file has a fresh complete capture; tasks and the rest are never blocked by it.
     func inboxStateGeneric(_ item: WriteItem, client c: AppDataClient) async throws -> WriteOutcome {
         let p = item.payloadObject
-        guard let type = p["resource_type"] as? String, let id = (p["resource_id"] as? String)?.lowercased(),
-              let kind = ViewStateRecord.ResourceType(rawValue: type), kind != .file else {
+        guard let type = p["resource_type"] as? String, let id = (p["resource_id"] as? String)?.lowercased(), let kind = ViewStateRecord.ResourceType(rawValue: type) else {
             return .permanent(status: nil, code: "inbox_not_supported", message: "This kind of update has no personal inbox state yet.")
+        }
+        if kind == .file {
+            guard AppDataSourceSelections.files != nil, await AppDataSourceTokens.shared.fresh(id) != nil else { return Self.fileInboxHeld }
         }
         guard let state = try await store.reader.viewState(workspaceId: item.workspaceId, type: kind, id: id), let scope = state.scopeId, let channel = state.channelId else {
             return .permanent(status: nil, code: nil, message: "This update is not available here.")
         }
         let command: AppDataInbox.Command
         if let value = p["dismissed_activity_version"] {
-            command = value is NSNull ? .restore : .dismiss(observed: Int64(flexibleInt(value) ?? state.activityVersion))
+            // Done carries the activity the card showed; Undo carries none. A Done without it cannot be decided honestly.
+            if value is NSNull { command = .restore }
+            else if let through = flexibleInt(value) { command = .dismiss(observed: Int64(through)) }
+            else { return .conflict(message: "This update changed before the change could be saved. Please try again.") }
         } else if p["unread"] as? Bool == true {
-            command = .markUnread(observed: Int64(state.activityVersion))
+            // Mark unread binds its override to the activity the card RENDERED. An older queued item that did not record it is never given the
+            // current state's activity: it asks for a refreshed action instead.
+            guard let rendered = flexibleInt(p["observed_activity_version"]) else { return .conflict(message: "This update changed before it could be marked unread. Please try again.") }
+            command = .markUnread(observed: Int64(rendered))
         } else { return .permanent(status: nil, code: nil, message: "Missing inbox change.") }
         let expected = flexibleInt(p["expected_inbox_version"]) ?? 0
         func authoritative(_ row: AppDataInbox.Row?) -> WriteOutcome {
@@ -104,20 +136,35 @@ extension WriteSender {
             var ack = WriteAcknowledgement(); ack.viewStates = [next]; ack.viewStatesAuthoritative = true
             return .done(ack)
         }
+        var frozen = AppDataFrozenPlans(try await store.reader.writeItem(id: item.id)?.request ?? item.request)
         for attempt in 0..<4 {
-            let rows = try await c.queryPage(.resourceViewState, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
+            let family: AppDataFamily = kind == .file ? .fileResourceViewState : .resourceViewState
+            let rows = try await c.queryPage(family, where: [.init("resource_type", .eq, type), .init("resource_id", .eq, id)], limit: 5).upserts
             let existing = rows.first.flatMap(AppDataInbox.Row.init)
-            // The first request of an item keeps its id (a lost response replays its receipt); a rebased request gets a new one.
-            let mutation = "\(item.id)" + (attempt == 0 ? "" : ".r\(attempt)")
-            switch try AppDataInbox.plan(command, existing: existing, expectedInboxVersion: expected, resource: .init(type: type, id: id, scopeId: scope, channelId: channel),
-                                         mutationId: mutation) {
-            case .noop, .conflict: return authoritative(existing)
-            case .write(let plan):
-                switch try await c.write(plan) {
-                case .committed(let row, _): return authoritative(row.flatMap(AppDataInbox.Row.init) ?? existing)
-                case .conflict, .constraintViolation, .failed(409, "mutation_id_reused", _): continue
-                case .failed(let status, let code, _): return Self.classifyGeneric(status: status, code: code, attempts: item.attempts + 1, what: "change this update")
+            let plan: AppDataPlan
+            if let again = frozen.plan("inbox") {
+                guard frozen.profile("inbox") == c.context.profile else { return Self.suspended("Inbox changes") }   // same profile header as the first send, or hold
+                plan = again
+            }
+            else {
+                // The first request of an item keeps the item id; a rebased request gets a new one.
+                let mutation = "\(item.id)" + (attempt == 0 ? "" : ".r\(attempt)")
+                switch try AppDataInbox.plan(command, existing: existing, expectedInboxVersion: expected, resource: .init(type: type, id: id, scopeId: scope, channelId: channel), mutationId: mutation) {
+                case .noop, .conflict: return authoritative(existing)
+                case .write(let decided):
+                    try frozen.set("inbox", decided, profile: c.context.profile)
+                    try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded())   // durable BEFORE the send
+                    plan = decided
                 }
+            }
+            switch try await c.write(plan) {
+            case .committed(let row, _): return authoritative(row.flatMap(AppDataInbox.Row.init) ?? existing)
+            // `mutation_id_reused` is NOT a plain CAS rejection: the same id may already have applied different bytes. The stored request is kept and
+            // the item stops for a refreshed action; nothing is cleared or rebased blindly.
+            case .failed(409, "mutation_id_reused", _): return .conflict(message: "This change was already applied differently. Please check the update and try again.")
+            case .conflict, .constraintViolation:
+                frozen.clear("inbox"); try await store.writer.replaceFrozenRequest(id: item.id, request: try frozen.encoded()); continue
+            case .failed(let status, let code, _): return Self.classifyGeneric(status: status, code: code, attempts: item.attempts + 1, what: "change this update")
             }
         }
         return .retryable(status: 409, code: "view_state_conflict", message: "Your inbox changed on another device; will retry.")

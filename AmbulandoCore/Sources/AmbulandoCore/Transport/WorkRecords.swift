@@ -319,7 +319,9 @@ public struct ViewStateRecord: Sendable, Equatable, Identifiable {
     public var inboxMarkedUnread: Bool { inboxUnreadActivityVersion != nil }
     /// Hidden from Home and Deck: dismissed, and nothing newer has happened since (new activity resurfaces the card even
     /// before Tower says so).
-    public var isInboxDismissed: Bool { inboxDismissed && activityVersion <= (inboxDismissedActivityVersion ?? -1) }
+    /// Local derived verdicts need the inbox state to be live (`supportsInbox`): a card whose activity is not currently proven (a withheld file capture)
+    /// keeps its stored private fields but shows as an ordinary source card, never hidden by a stale dismissal.
+    public var isInboxDismissed: Bool { supportsInbox && inboxDismissed && activityVersion <= (inboxDismissedActivityVersion ?? -1) }
     public var unread: Bool { attentionEligible && (channelMentionsOnly ? (mentionActivityVersion ?? 0) > viewedActivityVersion : underlyingUnread) }
     public var needsAttention: Bool { attentionEligible && (channelMentionsOnly ? (mentionActivityVersion ?? 0) : (attentionActivityVersion ?? 0)) > viewedActivityVersion }
 

@@ -79,6 +79,38 @@ public enum AppDataCapabilityStatus: Sendable, Equatable {
     }
 }
 
+/// The explicit (read profile, storage manifest) pairs this build accepts. A read profile is an immutable projection, but an old client's
+/// availability also depends on what the server's storage verifies behind it, so a pair is accepted only when it is listed here: no blind
+/// header for a storage version the build has not been validated against, and no acceptance of an unknown storage behind a known profile.
+/// `storage == nil` is a server that predates storage identity (no `storage_manifest_version`).
+public enum AppDataCompatibility {
+    public struct Pair: Hashable, Sendable {
+        public let profile: AppDataProfile
+        public let storage: String?
+        public init(_ profile: AppDataProfile, storage: String?) { self.profile = profile; self.storage = storage }
+    }
+
+    /// What this build was validated against: release 1 on storage 1 (or none) and 2, release 2 on storage 2. Storage 3 and anything newer
+    /// are NOT listed: a workspace that approves a later storage manifest holds this build (as it holds the other clients) until a build adds
+    /// its pairs after every client has been validated and the rollout accepted.
+    public static let production: Set<Pair> = [Pair(.v52, storage: nil), Pair(.v52, storage: "1"), Pair(.v52, storage: "2"), Pair(.v53, storage: "2")]
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var injected = Set<Pair>()
+    /// Test and fixture seam for DRAFT pairs; production never injects anything.
+    public static func inject(_ pair: Pair) { lock.withLock { _ = injected.insert(pair) } }
+    public static func resetInjected() { lock.withLock { injected = [] } }
+
+    public static func allows(_ profile: AppDataProfile, storage: String?) -> Bool {
+        production.contains(Pair(profile, storage: storage)) || lock.withLock { injected.contains(Pair(profile, storage: storage)) }
+    }
+
+    /// The newest profile that can be selected with a header for this storage version (nil: stay on the legacy profile).
+    public static func selectableProfile(storage: String?) -> AppDataProfile? {
+        AppDataProfile.allCases.filter { $0.headerValue != nil && allows($0, storage: storage) }.last
+    }
+}
+
 /// The routing decision for one family of one boundary, with why. Mirrors `routeFromCapabilities` of the reference implementation.
 public struct AppDataDecision: Sendable, Equatable {
     public let route: AppDataRoute
@@ -98,12 +130,14 @@ public struct AppDataDecision: Sendable, Equatable {
         case .unavailable: return .init(route: .suspended, reason: "unavailable", limits: nil)
         case .transient(let code): return .init(route: .suspended, reason: code, limits: nil)
         case .error(let status, let code): return .init(route: .suspended, reason: code ?? "http_\(status)", limits: nil)
-        case .status(let slug, let version, let sha, let ready, let tables, let limits, let readProfileVerified, _, _):
+        case .status(let slug, let version, let sha, let ready, let tables, let limits, let readProfileVerified, let storage, _):
             guard slug == AppDataRelease.appSlug, let profile = AppDataRelease.profile(version: version, sha256: sha) else {
                 return .init(route: .suspended, reason: "manifest_mismatch", limits: nil)
             }
             // A server that negotiates profiles must call its read profile verified; a later profile is never trusted without it.
             guard readProfileVerified != false, profile == .v52 || readProfileVerified == true else { return .init(route: .suspended, reason: "profile_unverified", limits: nil) }
+            // The (read profile, storage) pair must be one this build was validated against.
+            guard AppDataCompatibility.allows(profile, storage: storage) else { return .init(route: .suspended, reason: "storage_unsupported", limits: nil) }
             // Every table of the profile must be bound and verified, whichever family is being asked about.
             let bound = profile.families.allSatisfy { f in tables[f.table].map { $0.bindingState == "active" && $0.verified } ?? false }
             guard ready, bound else { return .init(route: .suspended, reason: "not_ready", limits: nil) }

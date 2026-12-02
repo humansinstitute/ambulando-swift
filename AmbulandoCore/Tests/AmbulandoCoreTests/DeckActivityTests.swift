@@ -256,4 +256,17 @@ final class DeckActivityTests: XCTestCase {
             XCTAssertEqual(record.inboxUnreadFlag, expected["inbox_unread"], name)
         }
     }
+
+    func testAWithheldFileKeepsItsSourceCardVisibleWithNoControlsEvenWithAStoredDismissal() {
+        var s = sources()
+        var held = ViewStateRecord(workspaceId: w, resourceType: .file, resourceId: "f1", scopeId: nil, channelId: nil, activityVersion: 5, viewedActivityVersion: 5, updatedAt: "")
+        held.inboxDismissed = true; held.inboxDismissedActivityVersion = 5     // the stored private state is kept ...
+        held.inboxVersion = nil                                                // ... but its activity is no longer proven, so the controls are held
+        s.viewStates = [held]
+        let card = DeckActivity.inbox(s, context: .home, windowed: false).first { $0.recordId == "f1" }
+        XCTAssertNotNil(card); XCTAssertFalse(card!.isDismissed, "a stale dismissal never hides a card whose activity is unproven")
+        XCTAssertFalse(held.supportsInbox, "no Done / Mark unread is offered")
+        held.inboxVersion = 3; s.viewStates = [held]
+        XCTAssertTrue(DeckActivity.inbox(s, context: .home, windowed: false).first { $0.recordId == "f1" }!.isDismissed, "with a live capture the stored dismissal applies again")
+    }
 }

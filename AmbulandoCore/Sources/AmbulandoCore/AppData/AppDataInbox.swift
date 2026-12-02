@@ -109,3 +109,41 @@ public enum AppDataInbox {
         return .write(AppDataPlan(op: .update, family: resource.type == "file" ? .fileResourceViewState : .resourceViewState, key: base.id, mutationId: mutationId, expectedRowVersion: String(base.rowVersion), data: data))
     }
 }
+
+/// The exact request(s) of one queued item, stored durably BEFORE they are sent. A retry after a lost response resends these bytes with the
+/// same mutation id (the server replays its receipt); only an explicit rejection replaces an entry, with a new mutation id.
+public struct AppDataFrozenPlans: Sendable {
+    private var plans: [String: Data] = [:]
+    public init(_ data: Data?) {
+        guard let data, let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], object["v"] as? Int == 1,
+              let stored = object["plans"] as? [String: String] else { return }
+        plans = stored.compactMapValues { Data(base64Encoded: $0) }
+    }
+    public func plan(_ key: String) -> AppDataPlan? { plans[key].flatMap(AppDataPlan.init(frozen:)) }
+    /// The read profile the request was decided and first sent under. A request stored without one was sent under release 2 (the only profile that
+    /// ever stored one), so a missing value reads as release 2: a retry or rebase never changes the profile header of an attempt.
+    public func profile(_ key: String) -> AppDataProfile {
+        plans[key].flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }.flatMap { ($0["profile"] as? String).flatMap(AppDataProfile.init(rawValue:)) } ?? .v53
+    }
+    public mutating func set(_ key: String, _ plan: AppDataPlan, profile: AppDataProfile) throws { plans[key] = try plan.frozen(profile: profile) }
+    public mutating func clear(_ key: String) { plans[key] = nil }
+    public func encoded() throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["v": 1, "plans": plans.mapValues { $0.base64EncodedString() }], options: [.sortedKeys])
+    }
+}
+
+extension AppDataPlan {
+    /// The plan as stable JSON (sorted keys), the form that is persisted and resent.
+    func frozen(profile: AppDataProfile) throws -> Data {
+        var object: [String: Any] = ["profile": profile.rawValue, "op": op.rawValue, "family": family.rawValue, "key": key, "mutationId": mutationId, "expectedRowVersion": expectedRowVersion]
+        if let data { object["data"] = data }
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    init?(frozen: Data) {
+        guard let o = (try? JSONSerialization.jsonObject(with: frozen)) as? [String: Any], let opName = o["op"] as? String, let op = Op(rawValue: opName),
+              let familyName = o["family"] as? String, let family = AppDataFamily(rawValue: familyName), let key = o["key"] as? String,
+              let mutation = o["mutationId"] as? String, let expected = o["expectedRowVersion"] as? String else { return nil }
+        self.init(op: op, family: family, key: key, mutationId: mutation, expectedRowVersion: expected, data: o["data"] as? [String: Any])
+    }
+}

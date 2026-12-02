@@ -127,17 +127,18 @@ public struct AppDataClient: Sendable {
     // MARK: Capabilities
 
     /// The workspace's own capability statement, negotiated. The unversioned (legacy profile) statement is asked first, as every installed
-    /// client does. Only a server that proves release 2 is ready behind it (verified legacy read profile, storage manifest 2 and the
-    /// `manifest_read_profiles_v1` feature) is then asked for release 2 with the profile header, and that answer stands: an unverified,
+    /// client does. Only a server that proves a selectable profile is ready behind it (verified legacy read profile, a storage manifest
+    /// this build's explicit compatibility matrix lists, and the `manifest_read_profiles_v1` feature) is then asked for that profile with its header, and that answer stands: an unverified,
     /// unknown or failed answer to the opt-in is returned as it is and suspends, never quietly downgraded. The one exception is the
     /// explicit 409 `unsupported_read_profile`, which keeps the legacy answer. It carries no row data and is never cached beyond the
     /// negotiation layer. A transport failure is reported as an error status, never as "not installed".
     public func capabilities() async -> AppDataCapabilityStatus {
         let legacy = await probeCapabilities(profile: .v52)
         guard case .status(_, let version, let sha, _, _, _, let verified, let storage, let features) = legacy,
-              AppDataRelease.profile(version: version, sha256: sha) == .v52, verified == true, storage == AppDataProfile.v53.manifestVersion,
-              features.contains(AppDataRelease.negotiationFeature) else { return legacy }
-        let newest = await probeCapabilities(profile: .v53)
+              AppDataRelease.profile(version: version, sha256: sha) == .v52, verified == true,
+              features.contains(AppDataRelease.negotiationFeature),
+              let selectable = AppDataCompatibility.selectableProfile(storage: storage) else { return legacy }
+        let newest = await probeCapabilities(profile: selectable)
         if case .error(409, "unsupported_read_profile") = newest { return legacy }
         return newest
     }
