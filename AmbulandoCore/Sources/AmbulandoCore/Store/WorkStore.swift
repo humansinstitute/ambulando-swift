@@ -591,12 +591,28 @@ extension StoreWriter {
 
     /// Replaces the reactions of the given targets (each fetch returns a target's complete list).
     public func replaceReactions(workspaceId: String, targets: [String], _ records: [ReactionRecord]) async throws {
-        try db.transaction {
+        let changed = try db.transaction {
+            // Per-target sync must not publish unchanged (usually empty) results for every message.
+            // Compare inside the writer transaction so another publication cannot race the check.
+            let q = try db.prepare("SELECT id, target_type, target_id, emoji, reactor_npub, row_version, updated_at FROM reactions WHERE workspace_id = ? AND target_id = ? AND deleted = 0 ORDER BY id")
             let d = try db.prepare("DELETE FROM reactions WHERE workspace_id = ? AND target_id = ?")
-            for target in targets { try d.run([.text(workspaceId), .text(target)]) }
-            try writeReactions(records.filter { $0.workspaceId == workspaceId && targets.contains($0.targetId) })
+            var changed = false
+            for target in Set(targets) {
+                try q.bind([.text(workspaceId), .text(target)])
+                var previous: [ReactionRecord] = []
+                while try q.step() {
+                    previous.append(ReactionRecord(workspaceId: workspaceId, id: q.text(0)!, targetType: q.text(1)!, targetId: q.text(2)!,
+                        emoji: q.text(3)!, reactorNpub: q.text(4), rowVersion: Int(q.int(5)), updatedAt: q.text(6)!))
+                }
+                let next = records.filter { $0.workspaceId == workspaceId && $0.targetId == target && !$0.deleted }.sorted { $0.id < $1.id }
+                guard previous != next else { continue }
+                try d.run([.text(workspaceId), .text(target)])
+                try writeReactions(next)
+                changed = true
+            }
+            return changed
         }
-        await emit([ChangeKey(.reactions, workspaceId)])
+        if changed { await emit([ChangeKey(.reactions, workspaceId)]) }
     }
 
     func writeReactions(_ records: [ReactionRecord]) throws {

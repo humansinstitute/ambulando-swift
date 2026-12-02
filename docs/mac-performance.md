@@ -37,6 +37,21 @@ change; 19 opens meant 19 extra readers. The queries now pause on disappear, so 
 itself is still retained (a framework-level cache, reached through many closure sites); removing that needs a separate
 change. The performance check reports the live count (`released liveThreadStates=…`).
 
+## Reaction refresh scheduling (Mac source build 179)
+
+Reaction refreshes schedule one keyed job per message through the existing shared sync engine. Previously one job
+held a slot across up to 40 sequential reads, preventing higher-priority navigation from using that slot between
+targets. Channel and thread views share a message's key, queued requests coalesce, and an in-flight request can rerun
+once when another caller asks for fresh data. The existing 40-target bound and engine concurrency limit still apply.
+Failed reads retain cached reactions; cancellation is checked again before saving a late response. Empty or identical
+reaction replacements do not publish store changes; additions, edits and removals do.
+
+`ReactionSchedulingTests` holds a real reaction transport read, queues a task-detail refresh and checks request order.
+It covers two-target and 40-target cases, a saturated three-slot pool, overlapping callers, cancellation, failed reads
+and repair, and store publication. This tests scheduling delay rather than measuring end-user input latency.
+Read-state pagination, event cursor advancement and reconciliation are unchanged; this correction does not remove
+the independent rich-thread layout cost measured below. The scheduling and store changes also apply to iOS.
+
 ## Performance check
 
 `-AmbulandoMacPerformanceCheck` runs in the isolated Test app (`studio.otherstuff.ambulando.mac.test`, fixture data

@@ -217,18 +217,20 @@ extension WorkspaceSync {
         let targets = Array(messageIds.suffix(Self.reactionTargetLimit))
         guard !targets.isEmpty else { return }
         let sync = self
-        await engine.enqueue(Self.reactionsKey(workspace.id, scope), priority: priority) {
-            try await sync.identity.requireReader(npub: connection.signerNpub)
-            let api = sync.api(origin: try TowerOrigin(connection.origin))
-            var all: [ReactionRecord] = []
-            var done: [String] = []
-            for target in targets {
+        // A conversation-sized job holds its slot through up to 40 sequential requests. Give the
+        // scheduler a boundary at every target so user navigation can run between reaction reads.
+        // The existing engine still bounds concurrency and coalesces repeated reads of each target.
+        var seen = Set<String>()
+        for target in targets where seen.insert(target).inserted {
+            // A message's reactions are the same in channel and thread views: share their key.
+            await engine.enqueue(Self.reactionsKey(workspace.id, target), priority: priority) {
+                try await sync.identity.requireReader(npub: connection.signerNpub)
+                let api = sync.api(origin: try TowerOrigin(connection.origin))
                 try Task.checkCancellation()
-                guard let list = try? await api.reactions(workspaceId: workspace.id, appNpub: workspace.appNpub, targetType: "message", targetId: target) else { continue }
-                all += list
-                done.append(target)
+                guard let list = try? await api.reactions(workspaceId: workspace.id, appNpub: workspace.appNpub, targetType: "message", targetId: target) else { return }
+                try Task.checkCancellation()
+                try await sync.store.writer.replaceReactions(workspaceId: workspace.id, targets: [target], list)
             }
-            try await sync.store.writer.replaceReactions(workspaceId: workspace.id, targets: done, all)
         }
     }
 }
