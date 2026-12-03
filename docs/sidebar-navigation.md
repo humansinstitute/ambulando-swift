@@ -1,6 +1,6 @@
 # Native sidebar navigation
 
-The shared sidebar keeps Home, Goals, Reminders and Routines above a fixed Solo section. Solo opens the current workspace's configured Chief of Staff DM, the viewer's singleton-participant Note to self DM, and the existing Chief of Staff Topics view. Routines is a presentation rename; the `loops` route and identifiers remain compatible, and its existing scheduling placeholder remains explicit.
+The shared sidebar keeps Home, Goals, Reminders and Routines above a fixed Solo section. On Mac, Solo opens Deck for the current workspace's existing viewer–Chief of Staff channel by exact participant identity, using cached metadata first and targeted discovery only when missing. It never creates a replacement; Topics retains its explicit Message action. iPhone retains the previous DM destination pending parity. Solo also opens the viewer's singleton-participant Note to self DM, and the existing Chief of Staff Topics view. Routines is a presentation rename; the `loops` route and identifiers remain compatible, and its existing scheduling placeholder remains explicit.
 
 On Mac, the fixed shortcuts (including Solo) share a 24-point neutral icon column and an 8-point gap before their left-aligned labels. Each whole row is clickable; selected rows have a fill and stronger label, unselected rows show a hover fill, and keyboard-focused rows have an outline. Home, Goals, Reminders and Routines use the same row component. The phone layout is unchanged and still needs a separate parity review.
 

@@ -107,6 +107,35 @@ final class ChiefOfStaffModel {
         }
     }
 
+    /// Cached Solo destination; network is only needed for missing navigation metadata.
+    func existingDeck(store: LocalStore) async throws -> ChannelRecord {
+        let cached = await service.cachedAssignment()
+        let assignment: ChiefOfStaffAssignment
+        if let current = cached?.assignment ?? currentAssignment { assignment = current }
+        else {
+            await refresh()
+            guard let current = currentAssignment else { throw ChiefOfStaffError.integrity("No Chief of Staff is assigned.") }
+            assignment = current
+        }
+        let assignmentCache = await service.cachedAssignment()
+        guard let agent = assignment.assignedNpub, isCurrent(boundary) else { throw CancellationError() }
+        func local() async throws -> ChannelRecord? {
+            let scopes = try await store.reader.scopes(workspaceId: boundary.workspaceId)
+            let channels = try await store.reader.channels(workspaceId: boundary.workspaceId)
+            return try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: boundary.workspaceId,
+                scopes: scopes, channels: channels, viewerNpub: boundary.signerNpub, agentNpub: agent)
+        }
+        var channel = try await local()
+        if channel == nil {
+            try await service.discoverDeckNavigation(store: store)
+            channel = try await local()
+        }
+        let latestCache = await service.cachedAssignment()
+        guard isCurrent(boundary), latestCache == assignmentCache, (latestCache?.assignment ?? currentAssignment) == assignment else { throw CancellationError() }
+        guard let channel else { throw ChiefOfStaffError.integrity("Your Chief of Staff Deck is unavailable. No replacement was created.") }
+        return channel
+    }
+
     func refresh(verifyAcl: Bool = false) async {
         guard isCurrent(boundary) else { return }
         if let inflight {
@@ -412,6 +441,26 @@ extension AppModel {
         if fileNappletNavigation?({ self.openChiefOfStaffTopics() }) == true { return }
         deckPath = [.chiefOfStaffTopics(workspaceId: workspace)]
         show(.deck)
+    }
+
+    /// Opens the existing assigned-agent Deck, preserving the explicit Message action in Topics.
+    func openChiefOfStaffDeck() {
+        guard !isCurrentViewLocked, let workspace = selectedWorkspace, let store,
+              let cos = chiefOfStaffModel(for: workspace) else { return }
+        if fileNappletNavigation?({ self.openChiefOfStaffDeck() }) == true { return }
+        let boundary = selectedWorkspaceBoundary
+        let epoch = wikiContextEpoch
+        Task { @MainActor in
+            do {
+                let channel = try await cos.existingDeck(store: store)
+                guard epoch == wikiContextEpoch, selectedWorkspaceBoundary == boundary, !isCurrentViewLocked else { return }
+                focusedThread = nil
+                chooseInSidebar(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+            } catch {
+                guard epoch == wikiContextEpoch, selectedWorkspaceBoundary == boundary else { return }
+                notice = "Could not open Chief of Staff Deck: \(error.localizedDescription)"
+            }
+        }
     }
 
     /// Revalidates the active workspace's Chief of Staff assignment and opens the viewer's OWN authorized 2-party DM

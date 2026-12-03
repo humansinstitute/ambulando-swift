@@ -1830,6 +1830,17 @@ public enum ChiefOfStaffOntologyLogic {
         }
     }
 
+    /// Resolves one existing workspace-scoped Deck without names or replacement creation.
+    public static func existingDeckChannel(workspaceId: String, scopes: [ScopeRecord], channels: [ChannelRecord],
+                                           viewerNpub: String, agentNpub: String) throws -> ChannelRecord? {
+        let localScopes = scopes.filter { $0.workspaceId == workspaceId }
+        let matches = Dictionary(grouping: channels.filter { $0.workspaceId == workspaceId }, by: \.id).compactMap { _, rows in rows.first }.filter {
+            findViewerDirectMessage(scopes: localScopes, channels: [$0], viewerNpub: viewerNpub, agentNpub: agentNpub) != nil
+        }
+        guard matches.count <= 1 else { throw ChiefOfStaffError.integrity("More than one Chief of Staff Deck was found.") }
+        return matches.first
+    }
+
     public static func directMessageScope(scopes: [ScopeRecord]) -> ScopeRecord? {
         scopes.first { ChiefOfStaffContract.isActiveRecord($0.raw) && SidebarNavigation.isDirectMessageScope($0) }
     }

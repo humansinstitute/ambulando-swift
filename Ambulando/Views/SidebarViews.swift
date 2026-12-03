@@ -295,7 +295,13 @@ struct SidebarContent: View {
                 let cos = model.activeChiefOfStaffModel
                 SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false, identifier: "sidebar.chiefOfStaff.dm") {
                     Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
-                } action: { model.openChiefOfStaffDM() }
+                } action: {
+                    #if os(macOS)
+                    model.openChiefOfStaffDeck()
+                    #else
+                    model.openChiefOfStaffDM()
+                    #endif
+                }
                 SidebarShortcut(title: "Note to self", selected: false, identifier: "sidebar.self") {
                     Image(systemName: "square.and.pencil").frame(width: 24)
                 } action: { model.openNoteToSelf() }

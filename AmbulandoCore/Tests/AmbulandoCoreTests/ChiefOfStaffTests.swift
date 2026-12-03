@@ -389,6 +389,17 @@ import Testing
             agentNpub: agentNpub
         )
         #expect(found?.id == viewerOwnDm.id)
+        let deck = try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: wsId,
+            scopes: [dmScope, workScope], channels: [otherUserDm, viewerOwnDm], viewerNpub: memberNpub, agentNpub: agentNpub)
+        #expect(deck?.id == viewerOwnDm.id)
+        #expect(try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: "different",
+            scopes: [dmScope], channels: [viewerOwnDm], viewerNpub: memberNpub, agentNpub: agentNpub) == nil)
+        let duplicate = try dmChannel("c0000000-0000-4000-8000-000000000007", scope: dmScopeId, participants: [memberNpub, agentNpub])
+        #expect(throws: ChiefOfStaffError.self) {
+            try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: wsId, scopes: [dmScope],
+                channels: [viewerOwnDm, duplicate], viewerNpub: memberNpub, agentNpub: agentNpub)
+        }
+
     }
 
     @Test func normalMemberReadsWithoutAdminEndpointsAndCohortDeniesUnauthorizedViewer() async throws {

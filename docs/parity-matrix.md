@@ -182,3 +182,7 @@ Build 131 fixes an existing-history query regression that could block Chat and
 starve Deck through their shared reader. Retained-cache upgrade and queued-loading
 regressions pass; installed-account acceptance remains pending. Nightly parity is
 held until recovery review rather than copying the unresolved build130 behavior.
+
+## Solo assigned-agent Deck (Mac source build 192)
+
+Mac Solo opens the existing viewer–assigned-agent channel in Deck, with cached metadata first, targeted discovery for missing metadata, ambiguity rejection and no replacement creation. Topics retains its explicit Message action. Android delivery is tracked on the approved task. iPhone retains its previous Solo DM destination pending nightly parity; web parity is pending. Pushed source and synthetic checks do not establish an installed MacBook update or live member acceptance.

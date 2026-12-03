@@ -168,6 +168,21 @@ public struct ChiefOfStaffService: Sendable {
     /// Ordinary read-only members call with `verifyAcl = false` so reading NEVER requires admin-only `/groups` or
     /// `/grants`, while STILL verifying authoritative NStack channel/file/version manager provenance against
     /// `/members` (failing closed on forged non-manager candidates or canonical channel/file substitution).
+    /// Missing Solo navigation metadata only, coalesced by the existing workspace scheduler.
+    public func discoverDeckNavigation(store: LocalStore) async throws {
+        guard let engine else { throw ChiefOfStaffError.integrity("Workspace sync is unavailable.") }
+        try await engine.perform("chief-of-staff:deck:\(workspace)", priority: .user) {
+            let scopes = try await api.scopes(workspaceId: workspace, appNpub: appNpub)
+            try Task.checkCancellation()
+            try await store.writer.upsertScopes(workspaceId: workspace, scopes, complete: false)
+            for scope in scopes where scope.kind == "dm" && ChiefOfStaffContract.isActiveRecord(scope.raw) {
+                let channels = try await api.channels(workspaceId: workspace, scopeId: scope.id, appNpub: appNpub)
+                try Task.checkCancellation()
+                try await store.writer.upsertChannels(workspaceId: workspace, scopeId: scope.id, channels, complete: false)
+            }
+        }
+    }
+
     public func readAssignment(
         verifyAcl: Bool = false,
         expectedCanonicalChannelId: String? = nil,
@@ -195,6 +210,7 @@ public struct ChiefOfStaffService: Sendable {
         expectedCanonicalChannelId: String?,
         expectedCanonicalFileId: String?
     ) async throws -> AssignmentLoadResult {
+        let startingCache = await cachedAssignment()
         let memberRoles = try await rawMembersWithRoles()
         let scopes = try await api.scopes(workspaceId: workspace, appNpub: appNpub)
         var found: [ChannelRecord] = []
@@ -269,6 +285,9 @@ public struct ChiefOfStaffService: Sendable {
             additionalVerifiedManagers: additionalManagers
         )
 
+        guard await cachedAssignment() == startingCache else {
+            throw ChiefOfStaffError.integrity("Chief of Staff changed during refresh.")
+        }
         await saveCachedAssignment(
             CachedChiefOfStaffAssignment(assignment: assignment, canonicalChannelId: channel.id, canonicalFileId: verifiedFile.id),
             dependencies: [channel.id, verifiedFile.id]

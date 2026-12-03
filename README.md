@@ -1,3 +1,7 @@
+# Solo assigned-agent Deck (Mac source build 192)
+
+Solo opens the existing assigned agent’s channel in Deck using exact participants and cached navigation. No replacement conversation is created. Topics retains its Message action. iPhone/web parity and installed MacBook verification remain pending.
+
 # App Data opt-out after generic (Mac source build 160)
 
 Turning the per-device App Data switch off for a Tower whose `resource_view_state` family was ever generic now holds that family (queue kept, no typed write, no v5 write) instead of silently sending typed writes to a stale table. The memory survives relaunch; a never-opted-in Tower such as Home still sends no v5 request and stays typed. See [App Data](docs/app-data.md). Mac source delivery is separate from MacBook installation and live acceptance.
