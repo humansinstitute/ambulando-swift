@@ -12,9 +12,20 @@ extension MacThreadRegression {
         guard let appWindow = NSApp.windows.first(where: { find($0, "fixture.banner") != nil }) else {
             throw Failure(description: "Production shell window required for Solo destination check")
         }
+        let originalSize = appWindow.contentView!.bounds.size
+        defer { appWindow.setContentSize(originalSize) }
+        model.sidebarOpen = true; await settle()
+        for width in [900, 1440] {
+            appWindow.setContentSize(NSSize(width: width, height: 800)); await settle()
+            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines")] {
+                try press(appWindow, id); await settle()
+                try snapshot(appWindow, model: model, name: "sidebar-shell-\(width)-\(name)")
+            }
+        }
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 600), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "Sidebar fixture"
-        let host = NSHostingView(rootView: SidebarContent().environment(model).environment(MacUI()).appTextSize())
+        window.acceptsMouseMovedEvents = true
+        let host = NSHostingView(rootView: SidebarContent().background(Amb.card).environment(model).environment(MacUI()).appTextSize())
         host.sizingOptions = []
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
@@ -24,6 +35,50 @@ extension MacThreadRegression {
         try require(groups.count >= 2, "Fixture needs two scopes")
         let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
         for id in ids { try require(find(window, id) != nil, "Fixed control \(id)") }
+        // Exercise the shared fixed rows in actual narrow and wide production renders.
+        for width in [240, 360] {
+            window.setContentSize(NSSize(width: width, height: 720)); await settle()
+            let rows = ids.prefix(4).compactMap { find(window, $0) }.map { frame(of: $0) }
+            try require(rows.count == 4 && rows.allSatisfy { abs($0.minX - rows[0].minX) < 1 && abs($0.width - rows[0].width) < 1 && $0.width >= CGFloat(width - 30) }, "Fixed shortcuts have common full-row hit bounds")
+            try press(window, "sidebar.home"); await settle()
+            try require(model.workspaceHomeSelected, "Home keeps workspace route")
+            try snapshot(window, model: model, name: "sidebar-columns-\(width)-home")
+            try press(window, "sidebar.goals"); await settle()
+            try require(model.workspaceGoalsSelected, "Goals keeps workspace route")
+            try snapshot(window, model: model, name: "sidebar-columns-\(width)-goals")
+            try press(window, "sidebar.reminders"); await settle()
+            try require(model.remindersSelected, "Reminders keeps route")
+            try press(window, "sidebar.loops"); await settle()
+            try require(model.loopsSelected, "Routines keeps loops route")
+            try snapshot(window, model: model, name: "sidebar-columns-\(width)-routines")
+            window.makeKeyAndOrderFront(nil); await settle()
+            let homeFrame = frame(of: find(window, "sidebar.home")!)
+            let oldPointer = NSEvent.mouseLocation
+            let screenTop = NSScreen.screens[0].frame.maxY
+            CGWarpMouseCursorPosition(CGPoint(x: homeFrame.midX, y: screenTop - homeFrame.midY))
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                    mouseCursorPosition: CGPoint(x: homeFrame.midX, y: screenTop - homeFrame.midY), mouseButton: .left)?.post(tap: .cghidEventTap)
+            if let move = NSEvent.mouseEvent(with: .mouseMoved,
+                location: window.convertPoint(fromScreen: NSPoint(x: homeFrame.midX, y: homeFrame.midY)), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 0, pressure: 0) { window.sendEvent(move) }
+            await settle()
+            try snapshot(window, model: model, name: "sidebar-columns-\(width)-hover")
+            CGWarpMouseCursorPosition(CGPoint(x: oldPointer.x, y: screenTop - oldPointer.y))
+            try sendClick(window, point: window.convertPoint(fromScreen: NSPoint(x: homeFrame.maxX - 5, y: homeFrame.midY)))
+            await settle()
+            try require(model.workspaceHomeSelected, "Trailing blank area activates full Home row")
+            window.makeFirstResponder(nil)
+            window.selectNextKeyView(nil); await settle()
+            try require(window.firstResponder != nil && window.firstResponder !== window, "Fixed rows accept keyboard focus")
+            try snapshot(window, model: model, name: "sidebar-columns-\(width)-focus")
+            model.openLoops(); await settle()
+            window.makeKeyAndOrderFront(nil)
+            try postKey(window, key: " ", code: 49, modifiers: []); await settle()
+            try require(model.workspaceHomeSelected, "Keyboard focused Home retains route")
+
+        }
+        window.setContentSize(NSSize(width: 280, height: 600)); await settle()
         for group in groups {
             for channel in group.channels {
                 try require(find(window, "sidebar.channel.\(model.navigation.value.label(channel))") == nil, "Scopes default collapsed")

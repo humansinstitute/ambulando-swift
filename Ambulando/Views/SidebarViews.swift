@@ -200,7 +200,7 @@ struct SidebarDrawer: View {
     }
 }
 
-/// One Home or Goals shortcut row: the same height, fill and selection treatment for both.
+/// Fixed navigation shortcuts share icon and text columns on Mac.
 private struct SidebarShortcut<Icon: View>: View {
     let title: String
     let selected: Bool
@@ -208,10 +208,20 @@ private struct SidebarShortcut<Icon: View>: View {
     @ViewBuilder let icon: Icon
     let action: () -> Void
 
+    #if os(macOS)
+    @State private var hovered = false
+    @FocusState private var focused: Bool
+    #endif
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
+                #if os(macOS)
+                icon.frame(width: 24, alignment: .center).foregroundStyle(Amb.foreground)
+                    .accessibilityHidden(true)
+                #else
                 icon
+                #endif
                 Text(title).font(.amb(.subheadline).weight(selected ? .bold : .semibold))
                     .foregroundStyle(selected ? Amb.selectedForeground : Amb.foreground)
                 Spacer()
@@ -222,6 +232,21 @@ private struct SidebarShortcut<Icon: View>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focused)
+        .onKeyPress(.space) { action(); return .handled }
+        .onKeyPress(.return) { action(); return .handled }
+        .onHover { hovered = $0 }
+        .background(hovered && !selected ? Amb.muted : Color.clear,
+                    in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+        .overlay {
+            RoundedRectangle(cornerRadius: Amb.radiusControl)
+                .strokeBorder(focused ? Amb.foreground : Color.clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        }
+        #endif
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
@@ -253,10 +278,16 @@ struct SidebarContent: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 SidebarShortcut(title: "Home", selected: model.workspaceHomeSelected, identifier: "sidebar.home") {
-                    Image(systemName: "house").frame(width: 24).foregroundStyle(Amb.primaryText)
+                    Image(systemName: "house")
+                        #if os(iOS)
+                        .frame(width: 24).foregroundStyle(Amb.primaryText)
+                        #endif
                 } action: { model.showWorkspaceHome() }
                 SidebarShortcut(title: "Goals", selected: model.workspaceGoalsSelected, identifier: "sidebar.goals") {
-                    Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primaryText)
+                    Image(systemName: "target")
+                        #if os(iOS)
+                        .frame(width: 24).foregroundStyle(Amb.primaryText)
+                        #endif
                 } action: { model.openGoals() }
                 WorkspacePeerLinks()
                 Divider().padding(.vertical, 4)
@@ -657,6 +688,14 @@ struct NavigationStatus: View {
 struct WorkspacePeerLinks: View {
     @Environment(AppModel.self) private var model
     var body: some View {
+        #if os(macOS)
+        SidebarShortcut(title: "Reminders", selected: model.remindersSelected, identifier: "sidebar.reminders") {
+            Image(systemName: "bookmark")
+        } action: { model.showReminders() }
+        SidebarShortcut(title: "Routines", selected: model.loopsSelected, identifier: "sidebar.loops") {
+            Image(systemName: "repeat")
+        } action: { model.openLoops() }
+        #else
         Button { model.showReminders() } label: {
             Label("Reminders", systemImage: "bookmark")
                 .font(.amb(.subheadline).weight(.semibold))
@@ -675,5 +714,6 @@ struct WorkspacePeerLinks: View {
         .background(model.loopsSelected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
         .accessibilityAddTraits(model.loopsSelected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.loops")
+        #endif
     }
 }
