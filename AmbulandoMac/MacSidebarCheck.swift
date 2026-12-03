@@ -11,7 +11,9 @@ extension MacThreadRegression {
         }
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 600), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "Sidebar fixture"
-        window.contentView = NSHostingView(rootView: SidebarContent().environment(model).environment(MacUI()).appTextSize())
+        let host = NSHostingView(rootView: SidebarContent().environment(model).environment(MacUI()).appTextSize())
+        host.sizingOptions = []
+        window.contentView = host
         window.makeKeyAndOrderFront(nil)
         defer { TextScale.shared.reset(); window.orderOut(nil) }
         await settle()
@@ -77,6 +79,7 @@ extension MacThreadRegression {
         }
         for _ in 0..<6 { TextScale.shared.increase() }
         window.setContentSize(NSSize(width: 240, height: 600)); await settle()
+        try require(abs(host.bounds.height - 600) < 1 && abs(host.bounds.width - 240) < 1, "Large-text test uses actual 240 by 600 viewport")
         for id in ids {
             guard let node = find(window, id) else { throw Failure(description: "Missing large-text control \(id)") }
             let rect = frame(of: node)
@@ -87,7 +90,8 @@ extension MacThreadRegression {
         TextScale.shared.reset(); window.setContentSize(NSSize(width: 280, height: 600)); await settle()
         try snapshot(window, model: model, name: "sidebar-short")
         if let original = model.workspaceEntries.first(where: { $0.boundary == model.selectedWorkspaceBoundary }),
-           let other = model.workspaceEntries.first(where: { $0.workspace.id != original.workspace.id && $0.enabled }) {
+           let other = model.workspaceEntries.first(where: { $0.workspace.id != original.workspace.id }) {
+            if !other.enabled { model.setWorkspaceEnabled(other, true); await settle(); await settle() }
             await model.activateWorkspace(other); await settle(); await settle()
             try require(model.navigation.value.workspaceId == other.workspace.id, "Workspace observer changes source")
             for group in groups {

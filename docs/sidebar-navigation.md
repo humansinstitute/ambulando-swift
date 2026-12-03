@@ -11,6 +11,6 @@ Chief of Staff assignment and ontology access continue through their existing ve
 ## Verification
 
 - `swift test --package-path AmbulandoCore --filter WorkContextTests` covers rolling boundaries, timestamp parsing, deduplication, workspace isolation and retained revoked activity.
-- Build `AmbulandoMacTest`, then run its isolated executable with `-AmbulandoMacThreadRegression -AmbulandoMacSidebarCheck`. It requires the Test bundle and sample data, and exercises the production sidebar's collapse/accordion behavior, independent DM directory, long-list scrolling, fixed controls, existing routes and 240-point-wide/600-point-high layout at 200% text.
+- Build `AmbulandoMacTest`, then run its isolated executable with `-AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacSidebarCheck`. It requires the Test bundle and sample data, and exercises the production sidebar's collapse/accordion behavior, independent DM directory, long-list scrolling, fixed controls, existing routes and 240-point-wide/600-point-high layout at 200% text.
 - Build the normal Mac scheme separately. Shared iPhone code requires an installed compatible iOS platform for a compile check. Phone Dynamic Type and short-screen behavior require device/simulator verification; the Mac fixture does not establish phone parity.
 - Signed-in Chief of Staff/self-DM operations and real membership/ACL changes require field verification. Fixture rendering and source inspection do not establish live service availability or a build installed on another Mac.
