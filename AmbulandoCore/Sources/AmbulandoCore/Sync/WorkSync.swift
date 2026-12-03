@@ -26,12 +26,18 @@ extension WorkspaceSync {
     // MARK: Tasks
 
     /// One job per channel (the task list route is per channel).
-    public func refreshTasks(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil,
+    public func refreshTasks(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil, channelId: String? = nil, reuseRecent: Bool = false,
                              priority: SyncPriority = .visible, force: Bool = false) async {
         guard let channels = try? await channelIds(workspace, scopeId: scopeId) else { return }
         let sync = self
-        for channel in channels {
-            await engine.enqueue(Self.tasksKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries) {
+        for channel in channels where channelId == nil || channel == channelId {
+            if reuseRecent && !force,
+               (try? await store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.tasksKey(workspace.id, channel))) == true { continue }
+            await engine.enqueue(Self.tasksKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries, replacePending: !reuseRecent || force) {
+                // Recheck inside the keyed job: a navigation rerun queued during the first fetch
+                // must reuse its successful result rather than immediately fetch/write the same list.
+                if reuseRecent && !force,
+                   try await sync.store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.tasksKey(workspace.id, channel)) { return }
                 try await sync.identity.requireReader(npub: connection.signerNpub)
                 let tasks = try await sync.api(origin: try TowerOrigin(connection.origin)).channelTasks(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
@@ -57,12 +63,18 @@ extension WorkspaceSync {
 
     // MARK: Documents
 
-    public func refreshDocs(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil,
+    public func refreshDocs(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil, channelId: String? = nil, reuseRecent: Bool = false,
                             priority: SyncPriority = .visible, force: Bool = false) async {
         guard let channels = try? await channelIds(workspace, scopeId: scopeId) else { return }
         let sync = self
-        for channel in channels {
-            await engine.enqueue(Self.docsKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries) {
+        for channel in channels where channelId == nil || channel == channelId {
+            if reuseRecent && !force,
+               (try? await store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.docsKey(workspace.id, channel))) == true { continue }
+            await engine.enqueue(Self.docsKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries, replacePending: !reuseRecent || force) {
+                // Recheck inside the keyed job: a navigation rerun queued during the first fetch
+                // must reuse its successful result rather than immediately fetch/write the same list.
+                if reuseRecent && !force,
+                   try await sync.store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.docsKey(workspace.id, channel)) { return }
                 try await sync.identity.requireReader(npub: connection.signerNpub)
                 let page = try await sync.api(origin: try TowerOrigin(connection.origin)).channelDocs(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
@@ -91,12 +103,18 @@ extension WorkspaceSync {
 
     // MARK: Files
 
-    public func refreshFiles(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil,
+    public func refreshFiles(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String? = nil, channelId: String? = nil, reuseRecent: Bool = false,
                              priority: SyncPriority = .visible, force: Bool = false) async {
         guard let channels = try? await channelIds(workspace, scopeId: scopeId) else { return }
         let sync = self
-        for channel in channels {
-            await engine.enqueue(Self.filesKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries) {
+        for channel in channels where channelId == nil || channel == channelId {
+            if reuseRecent && !force,
+               (try? await store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.filesKey(workspace.id, channel))) == true { continue }
+            await engine.enqueue(Self.filesKey(workspace.id, channel), priority: priority, force: force, retries: SyncBackoff.readRetries, replacePending: !reuseRecent || force) {
+                // Recheck inside the keyed job: a navigation rerun queued during the first fetch
+                // must reuse its successful result rather than immediately fetch/write the same list.
+                if reuseRecent && !force,
+                   try await sync.store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.filesKey(workspace.id, channel)) { return }
                 try await sync.identity.requireReader(npub: connection.signerNpub)
                 let api = sync.api(origin: try TowerOrigin(connection.origin))
                 let files = try await api.channelFiles(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)

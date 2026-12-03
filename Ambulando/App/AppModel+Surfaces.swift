@@ -101,7 +101,7 @@ extension AppModel {
     func openDeckActivity(_ workspace: WorkspaceRecord, channelIds: [String]) {
         let channels = Array(channelIds.prefix(WorkspaceSync.agentActivityChannelLimit))
         withWorkspace(workspace) { sync, c in
-            for channel in channels { await sync.refreshAgentActivity(c, workspace, channelId: channel, priority: .background) }
+            for channel in channels { await sync.refreshAgentActivity(c, workspace, channelId: channel, priority: .background, reuseRecent: true) }
         }
     }
 

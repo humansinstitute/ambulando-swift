@@ -46,7 +46,112 @@ struct WorkHarness {
     func pending() async throws -> [WriteItem] { try await store.reader.writes(connectionId: connection.id, workspaceId: workspace.id) }
 }
 
+private actor DeckRefreshGate {
+    private var open = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if open { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func release() { open = true; for waiter in waiters { waiter.resume() }; waiters.removeAll() }
+}
+
+private struct GatedDeckTransport: HTTPTransport {
+    let base: StubTransport
+    let entered: DeckRefreshGate
+    let release: DeckRefreshGate
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if request.url!.path.hasSuffix("/tasks") {
+            await entered.release()
+            await release.wait()
+        }
+        return try await base.send(request)
+    }
+}
+
 final class WorkTests: XCTestCase {
+    func testRapidDeckNavigationReusesSuccessfulListReads() async throws {
+        let h = try await WorkHarness.make()
+        let sync = h.sync
+        for _ in 0..<6 {
+            await sync.refreshTasks(h.connection, h.workspace, reuseRecent: true)
+            await sync.refreshDocs(h.connection, h.workspace, reuseRecent: true)
+            await sync.refreshFiles(h.connection, h.workspace, reuseRecent: true)
+            await h.engine.waitUntilIdle()
+        }
+        for suffix in ["/tasks", "/docs", "/files", "/file-folders"] {
+            let reads = h.transport.recorded.filter { $0.httpMethod == "GET" && $0.url!.path.hasSuffix(suffix) }
+            XCTAssertEqual(reads.count, 2, "Rapid navigation must read each channel once: \(suffix)")
+        }
+        await sync.refreshTasks(h.connection, h.workspace, force: true)
+        await h.engine.waitUntilIdle()
+        XCTAssertEqual(h.transport.recorded.filter { $0.url!.path.hasSuffix("/tasks") }.count, 4,
+                       "Explicit refresh must bypass navigation reuse")
+    }
+
+    func testDeckNavigationRerunReusesTheReadAlreadyInFlight() async throws {
+        let h = try await WorkHarness.make()
+        let entered = DeckRefreshGate(), release = DeckRefreshGate()
+        let sync = WorkspaceSync(store: h.store, engine: h.engine, identity: h.chat.identity,
+                                 transport: GatedDeckTransport(base: h.transport, entered: entered, release: release))
+        await sync.refreshTasks(h.connection, h.workspace, channelId: Fixtures.channel1, reuseRecent: true)
+        await entered.wait()
+        for _ in 0..<20 {
+            await sync.refreshTasks(h.connection, h.workspace, channelId: Fixtures.channel1, reuseRecent: true)
+        }
+        await release.release()
+        await h.engine.waitUntilIdle()
+        XCTAssertEqual(h.transport.recorded.filter { $0.url!.path.hasSuffix("/tasks") }.count, 1,
+                       "Navigation arriving during a successful read must not refetch after completion")
+    }
+
+    func testDeckNavigationDoesNotReplaceExplicitRefreshDuringRead() async throws {
+        let h = try await WorkHarness.make()
+        let entered = DeckRefreshGate(), release = DeckRefreshGate()
+        let sync = WorkspaceSync(store: h.store, engine: h.engine, identity: h.chat.identity,
+                                 transport: GatedDeckTransport(base: h.transport, entered: entered, release: release))
+        await sync.refreshTasks(h.connection, h.workspace, channelId: Fixtures.channel1, reuseRecent: true)
+        await entered.wait()
+        await sync.refreshTasks(h.connection, h.workspace, channelId: Fixtures.channel1, force: true)
+        await sync.refreshTasks(h.connection, h.workspace, channelId: Fixtures.channel1, reuseRecent: true)
+        await release.release()
+        await h.engine.waitUntilIdle()
+        XCTAssertEqual(h.transport.recorded.filter { $0.url!.path.hasSuffix("/tasks") }.count, 2,
+                       "Explicit refresh queued mid-read must survive subsequent navigation")
+    }
+
+    func testDeckChannelRefreshDoesNotFetchOtherChannels() async throws {
+        let h = try await WorkHarness.make(), sync = h.sync
+        for channel in [Fixtures.channel1, Fixtures.channel2, Fixtures.channel1] {
+            await sync.refreshTasks(h.connection, h.workspace, channelId: channel, reuseRecent: true)
+            await sync.refreshDocs(h.connection, h.workspace, channelId: channel, reuseRecent: true)
+            await sync.refreshFiles(h.connection, h.workspace, channelId: channel, reuseRecent: true)
+            await h.engine.waitUntilIdle()
+        }
+        for suffix in ["/tasks", "/docs", "/files", "/file-folders"] {
+            XCTAssertEqual(h.transport.recorded.filter { $0.url!.path.hasSuffix(suffix) }.count, 2)
+        }
+        // Reconciliation retains its default, uncached behavior even immediately after navigation.
+        await sync.refreshTasks(h.connection, h.workspace)
+        await h.engine.waitUntilIdle()
+        XCTAssertEqual(h.transport.recorded.filter { $0.url!.path.hasSuffix("/tasks") }.count, 4)
+    }
+
+    func testDeckListReuseRequiresRecentCompleteSuccess() async throws {
+        let h = try await WorkHarness.make()
+        let key = WorkspaceSync.tasksKey(h.workspace.id, Fixtures.channel1)
+        let missing = try await h.store.reader.listSyncFresh(workspaceId: h.workspace.id, key: key)
+        XCTAssertFalse(missing)
+        try await h.store.writer.saveListSync(workspaceId: h.workspace.id, key: key, complete: false)
+        let incomplete = try await h.store.reader.listSyncFresh(workspaceId: h.workspace.id, key: key)
+        XCTAssertFalse(incomplete)
+        try await h.store.writer.saveListSync(workspaceId: h.workspace.id, key: key, complete: true)
+        let fresh = try await h.store.reader.listSyncFresh(workspaceId: h.workspace.id, key: key)
+        let expired = try await h.store.reader.listSyncFresh(workspaceId: h.workspace.id, key: key, now: Date().addingTimeInterval(16))
+        let reversed = try await h.store.reader.listSyncFresh(workspaceId: h.workspace.id, key: key, now: Date().addingTimeInterval(-2))
+        XCTAssertTrue(fresh); XCTAssertFalse(expired); XCTAssertFalse(reversed)
+    }
+
     func testSampleTaskMetadataPreservesAppProvenance() throws {
         let provenance: [String: Any] = ["version": 1, "message_id": "reply-id", "channel_id": "source-channel"]
         let mapped = SampleWorkTower.taskMetadata(["metadata": ["ambulando_reminder": provenance, "future_app_field": "retained"]], assignee: TestKeys.npub)

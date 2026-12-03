@@ -850,6 +850,17 @@ extension StoreReader {
         return rows
     }
 
+    /// Navigation can reuse a recently completed list. Failed/truncated reads never establish freshness.
+    /// Persisted per-store keys keep workspace/account partitions intact without a process-global cache.
+    func listSyncFresh(workspaceId: String, key: String, now: Date = Date()) throws -> Bool {
+        let s = try db.prepare("SELECT complete, synced_at FROM list_sync WHERE workspace_id = ? AND key = ?")
+        try s.bind([.text(workspaceId), .text(key)])
+        guard try s.step(), s.int(0) != 0, let stamp = s.text(1),
+              let date = ISO8601DateFormatter().date(from: stamp) else { return false }
+        let age = now.timeIntervalSince(date)
+        return age >= 0 && age < 15
+    }
+
     public func listSyncComplete(workspaceId: String, key: String) throws -> Bool? {
         let s = try db.prepare("SELECT complete FROM list_sync WHERE workspace_id = ? AND key = ?")
         try s.bind([.text(workspaceId), .text(key)])

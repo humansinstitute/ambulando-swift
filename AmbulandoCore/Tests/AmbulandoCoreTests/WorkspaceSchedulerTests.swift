@@ -90,6 +90,19 @@ final class WorkspaceSchedulerTests: XCTestCase {
         XCTAssertEqual(resumed, ["other", "resumed"])
     }
 
+    func testNavigationJoinDoesNotJoinACancelledRead() async {
+        let engine = SyncEngine(maxConcurrent: 1)
+        let entered = SchedulerGate(), release = SchedulerGate(), counter = Counter()
+        await engine.enqueue("read:w") { await entered.release(); await release.wait() }
+        await entered.wait()
+        await engine.cancel("read:w")
+        await engine.enqueue("read:w", replacePending: false) { await counter.enter() }
+        await release.release()
+        await engine.waitUntilIdle()
+        let total = await counter.total
+        XCTAssertEqual(total, 1, "A fresh navigation read must survive an old cancelled completion")
+    }
+
     func testCancelKeyDoesNotRescheduleAnIgnoringCancellationFailure() async {
         let engine = SyncEngine(maxConcurrent: 1)
         let entered = SchedulerGate(), release = SchedulerGate(), counter = Counter()

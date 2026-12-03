@@ -188,19 +188,21 @@ public actor SyncEngine {
 
     /// Adds or coalesces a keyed job. `delay` schedules it for later (an automatic retry); a delayed request never
     /// postpones one already pending without delay, and an immediate request cancels an earlier delay.
+    /// `replacePending: false` joins an existing read without replacing its queued work or requesting a rerun.
+    /// Navigation uses it so it cannot overwrite a pending explicit refresh or live reconciliation.
     /// `retries` is the number of automatic, backed-off reruns after a transient connection failure (a timeout, a dropped
     /// or missing network, a 502/503/504). Only for idempotent reads: each rerun calls `work` again, so it signs afresh.
     public func enqueue(_ key: String, priority: SyncPriority = .background, force: Bool = false, delay: Duration? = nil,
-                        retries: Int = 0, _ work: @escaping Work) async {
-        await enqueue(key, priority: priority, force: force, delay: delay, retries: retries, work: work, dropped: nil)
+                        retries: Int = 0, replacePending: Bool = true, _ work: @escaping Work) async {
+        await enqueue(key, priority: priority, force: force, delay: delay, retries: retries, replacePending: replacePending, work: work, dropped: nil)
     }
 
-    private func enqueue(_ key: String, priority: SyncPriority, force: Bool, delay: Duration?, retries: Int = 0, work: @escaping Work,
+    private func enqueue(_ key: String, priority: SyncPriority, force: Bool, delay: Duration?, retries: Int = 0, replacePending: Bool = true, work: @escaping Work,
                          dropped: (@Sendable () -> Void)?, owner: UUID? = nil) async {
         guard !Task.isCancelled, let lease = try? activity.lease() else { dropped?(); return }
         if let parent {
             let activity = self.activity
-            await parent.enqueue(namespace + key, priority: priority, force: force, delay: delay, retries: retries, work: {
+            await parent.enqueue(namespace + key, priority: priority, force: force, delay: delay, retries: retries, replacePending: replacePending, work: {
                 try await activity.withLease(lease) {
                     try Task.checkCancellation()
                     try await work()
@@ -208,6 +210,7 @@ public actor SyncEngine {
             }, dropped: dropped, owner: owner)
             return
         }
+        if !replacePending && (running[key]?.isCancelled == false || queue.contains { $0.key == key }) { dropped?(); return }
         sequence &+= 1
         var job = Job(key: key, priority: priority, work: work, sequence: sequence, dropped: dropped)
         job.epoch = keyEpochs[key] ?? 0

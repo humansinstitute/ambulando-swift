@@ -134,9 +134,13 @@ extension WorkspaceSync {
     }
 
     public func refreshAgentActivity(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, channelId: String,
-                                     priority: SyncPriority = .visible, force: Bool = false) async {
+                                     priority: SyncPriority = .visible, force: Bool = false, reuseRecent: Bool = false) async {
+        if reuseRecent && !force,
+           (try? await store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.agentActivityKey(workspace.id, channelId))) == true { return }
         let sync = self
-        await engine.enqueue(Self.agentActivityKey(workspace.id, channelId), priority: priority, force: force) {
+        await engine.enqueue(Self.agentActivityKey(workspace.id, channelId), priority: priority, force: force, replacePending: !reuseRecent || force) {
+            if reuseRecent && !force,
+               try await sync.store.reader.listSyncFresh(workspaceId: workspace.id, key: Self.agentActivityKey(workspace.id, channelId)) { return }
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
             do {

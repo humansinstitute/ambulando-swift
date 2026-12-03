@@ -1197,8 +1197,8 @@ final class AppModel {
         Task { await body(sync, connection) }
     }
 
-    func openTasks(_ workspace: WorkspaceRecord, scopeId: String?, force: Bool = false) {
-        withWorkspace(workspace) { sync, c in await sync.refreshTasks(c, workspace, scopeId: scopeId, priority: .visible, force: force) }
+    func openTasks(_ workspace: WorkspaceRecord, scopeId: String?, channelId: String? = nil, reuseRecent: Bool = false, force: Bool = false) {
+        withWorkspace(workspace) { sync, c in await sync.refreshTasks(c, workspace, scopeId: scopeId, channelId: channelId, reuseRecent: reuseRecent, priority: .visible, force: force) }
     }
 
     func openTask(_ taskId: String, in workspace: WorkspaceRecord, force: Bool = false) {
@@ -1208,16 +1208,16 @@ final class AppModel {
         }
     }
 
-    func openDocs(_ workspace: WorkspaceRecord, scopeId: String?, force: Bool = false) {
-        withWorkspace(workspace) { sync, c in await sync.refreshDocs(c, workspace, scopeId: scopeId, priority: .visible, force: force) }
+    func openDocs(_ workspace: WorkspaceRecord, scopeId: String?, channelId: String? = nil, reuseRecent: Bool = false, force: Bool = false) {
+        withWorkspace(workspace) { sync, c in await sync.refreshDocs(c, workspace, scopeId: scopeId, channelId: channelId, reuseRecent: reuseRecent, priority: .visible, force: force) }
     }
 
     func openDoc(_ docId: String, in workspace: WorkspaceRecord, force: Bool = false) {
         withWorkspace(workspace) { sync, c in await sync.refreshDoc(c, workspace, docId: docId, force: force) }
     }
 
-    func openFiles(_ workspace: WorkspaceRecord, scopeId: String?, force: Bool = false) {
-        withWorkspace(workspace) { sync, c in await sync.refreshFiles(c, workspace, scopeId: scopeId, priority: .visible, force: force) }
+    func openFiles(_ workspace: WorkspaceRecord, scopeId: String?, channelId: String? = nil, reuseRecent: Bool = false, force: Bool = false) {
+        withWorkspace(workspace) { sync, c in await sync.refreshFiles(c, workspace, scopeId: scopeId, channelId: channelId, reuseRecent: reuseRecent, priority: .visible, force: force) }
     }
 
     func openInbox(_ workspace: WorkspaceRecord, force: Bool = false) {

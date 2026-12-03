@@ -486,9 +486,9 @@ struct DeckInboxCard: View {
             let rows = (try? await store.reader.channels(workspaceId: w)) ?? []
             model.openDeckActivity(workspace, channelIds: DeckInboxLoader.scopedChannelIds(context, channels: rows) ?? rows.map(\.id))
         }
-        model.openTasks(workspace, scopeId: context.scopeId)
-        model.openDocs(workspace, scopeId: context.scopeId)
-        model.openFiles(workspace, scopeId: context.scopeId)
+        model.openTasks(workspace, scopeId: context.scopeId, channelId: context.channelId, reuseRecent: true)
+        model.openDocs(workspace, scopeId: context.scopeId, channelId: context.channelId, reuseRecent: true)
+        model.openFiles(workspace, scopeId: context.scopeId, channelId: context.channelId, reuseRecent: true)
     }
 
     private func start(_ context: WorkContext, liveInbox: Bool) {

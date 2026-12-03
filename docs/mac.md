@@ -670,3 +670,22 @@ See [voice recording](voice-recording.md) for the composer recorder, input
 selection, real meter, review/attach flow and validation limits. The Mac target
 requests microphone permission and includes the sandbox audio-input entitlement.
 Source delivery does not establish installation or physical-device acceptance.
+
+## Deck navigation refresh reuse (Mac source build 191)
+
+Changing Deck channels fetches task, document and file lists for the selected channel,
+while scope and workspace views retain their wider coverage. Navigation reuses a completed
+list read for 15 seconds, including agent activity. Navigation joins an existing read without replacing queued explicit refresh or reconciliation
+work, avoiding repeated network reads and store invalidations.
+Explicit Refresh and live-event reconciliation bypass this navigation reuse. Missing,
+incomplete, expired or future-dated baselines are fetched again.
+
+The focused regression is:
+
+```sh
+swift test --package-path AmbulandoCore --filter 'WorkTests/testRapidDeck|WorkTests/testDeck'
+```
+
+It covers rapid repeats, A–B–A channel changes, explicit refresh, uncached reconciliation
+and baseline expiry. This fixes reproduced refresh amplification; it does not establish
+the exact cause of a restart-required loading failure on another Mac.
