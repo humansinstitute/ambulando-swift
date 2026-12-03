@@ -3,6 +3,19 @@ import AmbulandoCore
 import AppKit
 import SwiftUI
 
+/// Test-only read seam and accepted snapshots from the real retained Deck card.
+@MainActor
+enum MacDeckNavigationProbe {
+    static var enabled = false
+    static var delayMilliseconds = 0
+    static var renderedQuery: ObjectIdentifier?
+    static var last: (workspace: String, context: WorkContext, snapshot: DeckInboxSnapshot, query: ObjectIdentifier)?
+    static func record(_ snapshot: DeckInboxSnapshot, workspace: String, context: WorkContext, query: ObjectIdentifier) {
+        guard enabled, renderedQuery == query else { return }
+        last = (workspace, context, snapshot, query)
+    }
+}
+
 /// Responsiveness measurements on the isolated Test fixture: cached thread opening, channel switching, scrolling a long
 /// rich thread and typing while sync writes bursts into the store. Prints `PERF` lines (milliseconds and counters) so a
 /// build can be compared with another on the same machine and scenario. These are fixture timings on the build host,
@@ -133,6 +146,10 @@ extension MacThreadRegression {
         // `AMBULANDO_PERF_ONLY=typing` runs only the typing phase (no earlier thread popouts or channel switches);
         // `opens` stops after the thread-open phase and its release count.
         let only = ProcessInfo.processInfo.environment["AMBULANDO_PERF_ONLY"]
+        if only == "navigation" {
+            try await navigationLoadingCheck(window, model: model)
+            return
+        }
         if only == "loading" {
             try await loadingCheck(window, model: model, richThread: richThread)
             return
@@ -380,5 +397,81 @@ extension MacThreadRegression {
         try require(failures.isEmpty, "cached loading exceeds \(budget)ms: \(failures.joined(separator: ", "))")
         print("PASS actual Deck/thread cached loading"); fflush(stdout)
     }
+    /// Drives the actual retained Deck view through the same context selection as sidebar buttons.
+    static func navigationLoadingCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard let store = model.store, let workspace = model.selectedWorkspace, let fixture = model.fixture else {
+            throw Failure(description: "Missing navigation fixture")
+        }
+        // Verify the production diagnostics boundary independently of any customer content.
+        let diagnostics = MacHangDiagnostics(), owner = NSObject()
+        for index in 0..<100 {
+            diagnostics.deckSelection(AnyHashable("private-fixture-id-\(index)"), owner: ObjectIdentifier(owner), loaded: false)
+            let generation = diagnostics.deckStart(AnyHashable("private-fixture-id-\(index)"), owner: ObjectIdentifier(owner))
+            diagnostics.deckEvent(.readBegan, generation: generation)
+            diagnostics.deckEvent(.readFinished, generation: generation)
+            diagnostics.deckEvent(.accepted, generation: generation)
+        }
+        let diagnosticText = diagnostics.deckDiagnosticsText()
+        try require(!diagnosticText.contains("private-fixture-id") && diagnosticText.components(separatedBy: "event=").count == 49, "Deck diagnostics are bounded and never export identity values")
+        print("PASS content-free Deck diagnostics capacity=48 identityExcluded=true"); fflush(stdout)
+        MacDeckNavigationProbe.enabled = true
+        MacDeckNavigationProbe.delayMilliseconds = ProcessInfo.processInfo.environment["AMBULANDO_NAV_DELAY_MS"].flatMap(Int.init) ?? 80
+        defer { MacDeckNavigationProbe.enabled = false; MacDeckNavigationProbe.delayMilliseconds = 0 }
+        print("NAV fixtureRoot=\(fixture.directory.path)"); fflush(stdout)
+        let channels = try await store.reader.channels(workspaceId: workspace.id)
+        let selected = [FixtureTower.generalChannel, FixtureTower.designChannel, FixtureTower.deploysChannel].compactMap { id in channels.first { $0.id == id } }
+        try require(selected.count == 3, "three real channels synced")
+        model.focusedThread = nil
+        model.mode = .deck; model.deckSurface = .dashboard
+        let rounds = min(30, max(1, ProcessInfo.processInfo.environment["AMBULANDO_NAV_ROUNDS"].flatMap(Int.init) ?? 30))
+        for network in ["normal", "delayed", "offline"] {
+            fixture.offline = network == "offline"
+            MacRemindersFixture.slowTransport.save(network == "delayed")
+            defer { fixture.offline = false; MacRemindersFixture.slowTransport.save(false) }
+            for round in 0..<rounds {
+                for channel in [selected[0], selected[1], selected[0], selected[2]] {
+                    let start = ContinuousClock.now
+                    MacDeckNavigationProbe.last = nil
+                    if channel.id == selected[1].id && round % 5 == 0 { model.dataRefresh.start(model) }
+                    model.selectContext(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+                    // Yield/draw each intermediate selection so SwiftUI reuses the live card, rather than coalescing model mutations.
+                    _ = render(window)
+                    try await Task.sleep(for: .milliseconds(round % 2 == 0 ? 1 : 20))
+                    if channel.id == selected[2].id {
+                        let loadDeadline = ContinuousClock.now + .seconds(4)
+                        while (MacDeckNavigationProbe.last?.context.channelId != channel.id || MacDeckNavigationProbe.last?.workspace != workspace.id) && ContinuousClock.now < loadDeadline {
+                            try await Task.sleep(for: .milliseconds(2))
+                        }
+                        if MacDeckNavigationProbe.last?.context.channelId != channel.id || MacDeckNavigationProbe.last?.workspace != workspace.id {
+                            let exported = await model.diagnosticsText()
+                            try require(exported.contains("Mac Deck lifecycle") && exported.contains("event=readBegan"), "existing diagnostics export contains the stalled Deck lifecycle")
+                            print(MacHangDiagnostics.shared.deckDiagnosticsText()); fflush(stdout)
+                            throw Failure(description: "final visible Deck query did not leave loading within four seconds")
+                        }
+                        let elapsed = ms(ContinuousClock.now - start)
+                        print("NAV \(network) round=\(round) final=deploys loadedMs=\(elapsed)"); fflush(stdout)
+                        try require(model.context.channelId == channel.id, "final selected channel retained")
+                        try require(!containsText(window, "Loading activity"), "final inbox left loading")
+                        guard let accepted = MacDeckNavigationProbe.last else { throw Failure(description: "No accepted native snapshot") }
+                        try require(accepted.workspace == workspace.id && accepted.context.channelId == channel.id, "accepted snapshot belongs to selected workspace/channel")
+                        try require(accepted.snapshot.items.allSatisfy { $0.channelId == channel.id }, "no stale cross-channel card")
+                        let marker = "navigation-\(network)-\(round)"
+                        let stamp = Date().ISO8601Format()
+                        try await store.writer.upsertThreads(workspaceId: workspace.id, [ThreadRecord(workspaceId: workspace.id, id: marker,
+                            channelId: channel.id, sourceMessageId: nil, title: marker, latest: marker, updatedAt: stamp, raw: Data(marker.utf8))])
+                        let deadline = ContinuousClock.now + .seconds(4)
+                        while MacDeckNavigationProbe.last?.snapshot.items.contains(where: { $0.recordId == marker }) != true && ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        try require(MacDeckNavigationProbe.last?.snapshot.items.contains { $0.recordId == marker } == true, "final channel remains reactive without restart")
+                        try require(MacDeckNavigationProbe.last?.query == accepted.query, "same real view query receives the live write")
+                        try await store.writer.applyTombstones(workspaceId: workspace.id, [.thread(marker)])
+                    }
+                }
+            }
+        }
+        print("PASS reused native Deck navigation \(rounds * 3) A-B-A-C loops / \(rounds * 12) selections"); fflush(stdout)
+    }
+
 }
 #endif

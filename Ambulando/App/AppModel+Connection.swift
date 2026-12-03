@@ -105,6 +105,10 @@ extension AppModel {
         let log = await diagnostics?.exportText(app: info?["CFBundleShortVersionString"] as? String ?? "Unknown",
                                                 build: info?["CFBundleVersion"] as? String ?? "Unknown",
                                                 platform: Device.name, system: system) ?? "No diagnostics recorded.\n"
+        #if os(macOS)
+        return await workspaceStateText() + log + MacHangDiagnostics.shared.deckDiagnosticsText()
+        #else
         return await workspaceStateText() + log
+        #endif
     }
 }

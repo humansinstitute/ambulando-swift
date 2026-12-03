@@ -265,6 +265,9 @@ struct DeckInboxCard: View {
     var body: some View {
         #if os(macOS)
         let _ = MacHangDiagnostics.shared.mark("deck.inbox.body")
+        #if DEBUG
+        let _ = { if MacDeckNavigationProbe.enabled && active { MacDeckNavigationProbe.renderedQuery = ObjectIdentifier(snapshot) } }()
+        #endif
         #endif
         let nav = model.navigation.value
         let context = model.context
@@ -272,6 +275,9 @@ struct DeckInboxCard: View {
         let liveInbox = !behindModal
         #else
         let liveInbox = true
+        #endif
+        #if os(macOS)
+        let _ = { if active { MacHangDiagnostics.shared.deckSelection(AnyHashable(InboxQueryIdentity(context: InboxContextIdentity(workspaceId: workspace.id, context: context), active: active, liveInbox: liveInbox, history: history)), owner: ObjectIdentifier(snapshot), loaded: snapshot.loaded) } }()
         #endif
         let matching = DeckActivity.filter(snapshot.value.items, kinds: kinds, query: query)
         // Done is the viewer's own and applies to the Inbox only: Activity is the full history and shows every record.
@@ -315,7 +321,12 @@ struct DeckInboxCard: View {
         .channelOptionsSheet(channelId: context.channelId, selection: $channelOptions)
         .newDirectMessageSheet(scope: $newDirectScope)
         .task(id: InboxQueryIdentity(context: InboxContextIdentity(workspaceId: workspace.id, context: context), active: active, liveInbox: liveInbox, history: history)) {
-            if active { start(context, liveInbox: liveInbox) } else { snapshot.pause() }
+            if active { start(context, liveInbox: liveInbox) } else {
+                snapshot.pause()
+                #if os(macOS)
+                MacHangDiagnostics.shared.deckEvent(.paused, generation: 0)
+                #endif
+            }
         }
         .onChange(of: model.identity) { _, state in if case .unlocked = state { refresh(context) } }
         #if os(iOS)
@@ -492,7 +503,20 @@ struct DeckInboxCard: View {
         let w = workspace.id, store = store, viewer = model.connection?.signerNpub, windowed = !history
         let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
         #if os(macOS)
-        snapshot.onLoad = { _ in MacHangDiagnostics.shared.mark("deck.inbox.loaded") }
+        let diagnosticGeneration = MacHangDiagnostics.shared.deckStart(AnyHashable(InboxQueryIdentity(context: key, active: active, liveInbox: liveInbox, history: history)), owner: ObjectIdentifier(snapshot))
+        #if DEBUG
+        let navigationQueryIdentity = ObjectIdentifier(snapshot)
+        #endif
+        snapshot.onLoad = { value in
+            MacHangDiagnostics.shared.mark("deck.inbox.loaded")
+            MacHangDiagnostics.shared.deckEvent(.accepted, generation: diagnosticGeneration)
+            #if DEBUG
+            MacDeckNavigationProbe.record(value, workspace: w, context: context, query: navigationQueryIdentity)
+            #endif
+        }
+        #if DEBUG
+        let navigationDelay = MacDeckNavigationProbe.delayMilliseconds
+        #endif
         #endif
         snapshot.start(store: store, keepingValue: resuming, matches: { key in
             // The Mac Inbox behind a thread retains its place, but does not rebuild its feed/popups
@@ -501,7 +525,27 @@ struct DeckInboxCard: View {
             (key.workspaceId == w || key.workspaceId == nil) &&
                 (key.table == .access || (liveInbox && [.threads, .messages, .tasks, .docs, .files, .viewStates, .comments, .channels, .agents, .members, .profiles, .attentionPreferences].contains(key.table)))
         }) {
-            try await DeckInboxLoader.load(store: store, workspaceId: w, context: context, viewer: viewer, origin: origin, windowed: windowed)
+            #if os(macOS)
+            MacHangDiagnostics.shared.deckEvent(.readBegan, generation: diagnosticGeneration)
+            #endif
+            #if DEBUG && os(macOS)
+            // Isolated native regression only: hold an old local read across navigation cancellation.
+            if navigationDelay > 0 {
+                await Task.detached { try? await Task.sleep(for: .milliseconds(navigationDelay)) }.value
+            }
+            #endif
+            do {
+                let value = try await DeckInboxLoader.load(store: store, workspaceId: w, context: context, viewer: viewer, origin: origin, windowed: windowed)
+                #if os(macOS)
+                MacHangDiagnostics.shared.deckEvent(.readFinished, generation: diagnosticGeneration)
+                #endif
+                return value
+            } catch {
+                #if os(macOS)
+                MacHangDiagnostics.shared.deckEvent(.readFailed, generation: diagnosticGeneration)
+                #endif
+                throw error
+            }
         }
         if !resuming { refresh(context) }
     }

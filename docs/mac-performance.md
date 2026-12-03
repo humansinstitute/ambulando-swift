@@ -131,3 +131,45 @@ reported separately. Run optimized Test builds without concurrent compilation wh
 message page still incurs the SwiftUI layout cost documented above; fixing reader starvation does not establish
 instant rendering of arbitrary rich content. “First” here means the first measured screen selection after fixture
 setup, not launch-to-first-paint. The instruction-budget test is the stable regression gate.
+
+## Reopened Deck navigation stall (Mac source build 190: diagnostics only)
+
+Pete's build 189 screenshot shows the selected channel's Inbox still at “Loading activity…” while the sidebar,
+goals, pins and canvas are populated. The query optimization above is preserved. The restart-required failure has
+**not** been reproduced or fixed on the build host. Build 190 adds bounded evidence and reusable regression checks;
+it does not change query cancellation, subscriptions, store lifetime, loading policy or recovery behavior.
+
+If this happens again, **before quitting**, open **Ambulando → Settings → Diagnostics → Export diagnostics** and share
+the text with the screenshot and approximate time/channel-switch sequence. The export adds the latest 48 Mac Deck
+lifecycle events: selection, rendered loading/loaded state, query start, read begin/finish/failure, accepted snapshot
+and pause. Generations are process-local numbers; event ages use monotonic uptime. This section contains no record
+identities, message text, names, URLs or credentials. It is in memory, survives navigation into Settings and is lost
+on quit. Nothing uploads automatically. Existing connection diagnostics still include the configured Tower host.
+
+A selection without a start, an unfinished read, a completed read without acceptance, and an accepted result without
+a loaded render are distinct next probes. These are diagnostic predictions, not established causes. If the whole
+app also stops responding, a macOS process sample is needed; lifecycle events are not thread stack samples.
+
+The isolated Mac Test performance harness accepts `AMBULANDO_PERF_ONLY=navigation`. It drives the same model method
+as sidebar selection through the real retained Deck view, drawing every intermediate selection. The bounded run
+uses 30 A→B→A→C loops in each of normal, 1.5-second delayed and offline fixture transport modes (360 selections),
+starts concurrent Refresh data every five loops, and verifies the final accepted snapshot's workspace/channel,
+card scoping and a live store update on the same query object. `AMBULANDO_NAV_DELAY_MS` holds each real Deck load
+before its store reads, ignoring cancellation, to overlap replaced generations (default 80 ms, Test only).
+`AMBULANDO_NAV_ROUNDS=1` narrows the run to one loop per transport mode when validating diagnostics.
+
+```sh
+AMBULANDO_PERF_ONLY=navigation AMBULANDO_PERF_NOAX=1 \
+  '<test-build>/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
+  -AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoUITestFixture -AmbulandoMacPerformanceCheck
+```
+
+`AMBULANDO_NAV_DELAY_MS=10000` is the negative control: it must fail the four-second final-load deadline and verify
+that the existing export contains the stalled lifecycle. This is an **injected seam**, not a reproduction of Pete's
+failure. Waiting for an unscoped global load counter is insufficient: another retained card or a previous selection
+can finish before the new `.task` starts. The harness waits for the visible query's accepted final context.
+
+`DeckNavigationLoadingTests` separately holds an old workspace's actual Deck load across 30 A/B/A query replacements,
+then checks final-channel data, accepted versioned live updates and subscription retirement. This tests the shared
+iPhone/iPad core source too; native iPhone build/device delivery and real-account behavior remain unverified.
+Android is unchanged. Build-host fixtures do not establish Pete's MacBook behavior or a live-server fix.

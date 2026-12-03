@@ -21,6 +21,58 @@ final class MacHangDiagnostics: @unchecked Sendable {
     private var heartbeat: Timer?
     private var wakeObserver: NSObjectProtocol?
 
+    /// Last 48 content-free Deck lifecycle events. Identity values are used only for in-memory equality;
+    /// neither they nor record content are retained in exported events. Generations are process-local counters.
+    private var deckIdentity: AnyHashable?
+    private var deckOwner: ObjectIdentifier?
+    private var deckGeneration: UInt64 = 0
+    private var deckRenderedLoaded: Bool?
+    private var deckSelectedAt = MacHangDiagnostics.uptime
+    private var deckEvents: [(at: Double, generation: UInt64, event: DeckEvent)] = []
+    enum DeckEvent: String { case selected, started, readBegan, readFinished, readFailed, accepted, paused, renderedLoading, renderedLoaded }
+
+    func deckSelection(_ identity: AnyHashable, owner: ObjectIdentifier, loaded: Bool? = nil) {
+        lock.withLock {
+            if deckIdentity != identity || deckOwner != owner {
+                deckIdentity = identity; deckOwner = owner; deckRenderedLoaded = nil
+                deckGeneration &+= 1; deckSelectedAt = Self.uptime
+                appendDeck(.selected, generation: deckGeneration)
+            }
+            if let loaded, loaded != deckRenderedLoaded {
+                deckRenderedLoaded = loaded
+                appendDeck(loaded ? .renderedLoaded : .renderedLoading, generation: deckGeneration)
+            }
+        }
+    }
+
+    func deckStart(_ identity: AnyHashable, owner: ObjectIdentifier) -> UInt64 {
+        deckSelection(identity, owner: owner)
+        return lock.withLock {
+            appendDeck(.started, generation: deckGeneration)
+            return deckGeneration
+        }
+    }
+
+    func deckEvent(_ event: DeckEvent, generation: UInt64) {
+        lock.withLock { appendDeck(event, generation: generation) }
+    }
+
+    private func appendDeck(_ event: DeckEvent, generation: UInt64) {
+        deckEvents.append((Self.uptime, generation, event))
+        if deckEvents.count > 48 { deckEvents.removeFirst(deckEvents.count - 48) }
+    }
+
+    /// Available through Settings → Export diagnostics even when only the Inbox is stalled.
+    func deckDiagnosticsText() -> String {
+        lock.withLock {
+            let now = Self.uptime
+            var lines = ["", "Mac Deck lifecycle (latest 48 events; process-local generations; no record identities)",
+                         "Selected generation: \(deckGeneration); selection age ms: \(Int((now - deckSelectedAt) * 1000))"]
+            lines += deckEvents.map { "ageMs=\(Int(max(0, now - $0.at) * 1000)) generation=\($0.generation) event=\($0.event.rawValue)" }
+            return lines.joined(separator: "\n") + "\n"
+        }
+    }
+
     func mark(_ label: StaticString) {
         let name = label.description
         let now = Self.uptime
