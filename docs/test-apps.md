@@ -100,3 +100,14 @@ The observer script is test-only; no live workspace or user credentials are used
 Core signed-transport tests separately validate fixed-route storage opt-in,
 legacy behavior and HTTP 403 mapping. This check does not establish API activation
 or installation on Pete's MacBook.
+
+## Direct update-card actions
+
+The focused Mac check presses the visible Done, Mark read, Mark unread and Pin controls against the typed sample Inbox, verifies Done/Undo and stored read state, checks horizontal order and 44-point targets, and captures the minimum supported window layout:
+
+```sh
+'build/test-mac/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
+  -AmbulandoMacThreadRegression -AmbulandoFixtureInbox -AmbulandoMacDirectInboxActionsCheck
+```
+
+This is the typed fixture route. It does not establish generic App Data activation, authenticated production behavior or installation on another Mac. The broader `-AmbulandoMacDeckInboxCheck` additionally exercises Dismissed scrolling and Home parity; its result must be reported separately from the focused check.

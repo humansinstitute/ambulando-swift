@@ -551,10 +551,12 @@ struct PinButton: View {
     var body: some View {
         let pinned = model.pins.value.isPinned(type, id)
         Button { model.setPinned(!pinned, type: type, id: id, in: workspace) } label: {
-            Image(systemName: pinned ? "pin.fill" : "pin").frame(width: 28, height: 26)
+            Image(systemName: pinned ? "pin.fill" : "pin")
+                .frame(width: Amb.touchTarget, height: Amb.touchTarget).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(pinned ? Amb.primaryText : Amb.mutedForeground)
+        .help(pinned ? "Unpin \(title)" : "Pin \(title)")
         .accessibilityLabel(pinned ? "Unpin \(title)" : "Pin \(title)")
         .accessibilityIdentifier("deck.pin")
     }

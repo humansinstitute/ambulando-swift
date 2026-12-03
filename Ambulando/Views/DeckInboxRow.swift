@@ -61,7 +61,7 @@ struct DeckInboxRow: View {
     var body: some View {
         let done = actions.done(item), markUnread = actions.markUnread(item)
         let source = DeckActivity.sourceLabel(item, channelLabels: labels)
-        HStack(alignment: .top, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             ThreadRouteLink(route: route) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: DeckInbox.icon(item.kind)).font(.amb(.subheadline)).foregroundStyle(DeckInbox.tint(item.kind))
@@ -87,19 +87,28 @@ struct DeckInboxRow: View {
             .accessibilityIdentifier(identifier)
             .accessibilityActionIf(done != nil, named: "Done with this update") { done?() }
             .accessibilityActionIf(markUnread != nil, named: "Mark unread") { markUnread?() }
-            VStack(spacing: 4) {
+            HStack(spacing: 4) {
+                if actions.offersInbox, actions.viewState(item)?.supportsInbox == true {
+                    InboxCardActionButton(title: "Done with this update", symbol: "checkmark.circle", identifier: "deck.inbox.dismiss") { done?() }
+                        .disabled(done == nil)
+                }
                 if showsDeckActions, let type = pinType { PinButton(type: type, id: item.recordId, title: item.title, workspace: workspace) }
+                if actions.offersInbox, actions.viewState(item)?.supportsInbox == true {
+                    InboxCardActionButton(title: "Mark unread", symbol: "envelope.badge", identifier: "deck.inbox.unread") { markUnread?() }
+                        .disabled(markUnread == nil)
+                }
                 if showsDeckActions, item.kind == .task, item.taskState == TaskState.review.rawValue, item.isUnread {
-                    Button { markTaskDone() } label: { Image(systemName: "checkmark.square").frame(width: 28, height: 26) }
+                    Button { markTaskDone() } label: { Image(systemName: "checkmark.square").frame(width: Amb.touchTarget, height: Amb.touchTarget).contentShape(Rectangle()) }
                         .buttonStyle(.plain).foregroundStyle(Amb.success)
+                        .help("Mark task done")
                         .accessibilityLabel("Mark task done").accessibilityIdentifier("deck.inbox.done")
                 }
                 if item.isUnread, let state = actions.viewState(item) {
-                    Button { model.markRead([state], in: workspace) } label: { Image(systemName: "envelope.open").frame(width: 28, height: 26) }
+                    Button { model.markRead([state], in: workspace) } label: { Image(systemName: "envelope.open").frame(width: Amb.touchTarget, height: Amb.touchTarget).contentShape(Rectangle()) }
                         .buttonStyle(.plain).foregroundStyle(Amb.info)
+                        .help("Mark read")
                         .accessibilityLabel("Mark read").accessibilityIdentifier("deck.inbox.read")
                 }
-                if done != nil || markUnread != nil { InboxCardMenu(done: done, markUnread: markUnread) }
             }
         }
         .modifier(DeckRowStyle(unread: item.isUnread, tint: DeckInbox.tint(item.kind)))
@@ -135,29 +144,24 @@ struct DeckInboxRow: View {
     }
 }
 
-/// The card's "…" menu: Done with this update and Mark unread (which also brings a dismissed card back).
-private struct InboxCardMenu: View {
-    let done: (() -> Void)?
-    let markUnread: (() -> Void)?
+/// Direct, independently focusable controls; the footer leaves card text its full width.
+private struct InboxCardActionButton: View {
+    let title: String
+    let symbol: String
+    let identifier: String
+    let action: () -> Void
 
     var body: some View {
-        #if os(macOS)
-        NativeMessageActions(items: [
-            done.map { action in NativeMessageAction("Done with this update", "checkmark.circle") { action() } },
-            markUnread.map { action in NativeMessageAction("Mark unread", "envelope.badge") { action() } },
-        ].compactMap { $0 }, identifier: "deck.inbox.more", label: "Update actions", help: "Opens the actions for this update")
-            .frame(width: 28, height: 26)
-        #else
-        Menu {
-            if let done { Button("Done with this update", action: done) }
-            if let markUnread { Button("Mark unread", action: markUnread) }
-        } label: {
-            Image(systemName: "ellipsis").frame(width: 28, height: 26)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .frame(width: Amb.touchTarget, height: Amb.touchTarget)
+                .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .buttonStyle(.plain)
         .foregroundStyle(Amb.mutedForeground)
-        .accessibilityLabel("Update actions").accessibilityIdentifier("deck.inbox.more")
-        #endif
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
     }
 }
 

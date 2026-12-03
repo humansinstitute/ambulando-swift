@@ -16,12 +16,14 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (161) |
+| Version | 0.1.0 (183) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run. |
 | Sandbox | App Sandbox, outgoing network, user-selected files (read/write); hardened runtime |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated) |
 | Keychain | Login keychain, services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1` |
+
+Source build 183 exposes Done with this update, Pin/unpin and Mark unread as direct horizontal icons below update-card text. Applicable actions retain the existing Inbox, Activity, Home, resource and read-state rules; already-unread cards show Mark unread disabled, and dismissed cards show Done disabled. Separate review-task completion and Mark read controls remain available. Each button has a 44-point target, an accessible label and a tooltip. The shared view also applies this layout to iPhone source; compilation is separate from device acceptance. Pete pulls GitHub main and builds locally; source delivery does not establish installation or authenticated MacBook/iPhone verification.
 
 Source build 161 reduces background read-state work while navigating conversations. An unchanged notification poll reuses the complete workspace inbox baseline; new notification changes, cold/reset listings, read-state events and explicit refresh still reconcile. Opening one thread and writing its generic read position look up only that resource in the local store. Historical file events for a channel that explicitly returns `400/resource-not-found` no longer trap event catch-up; cached files, drafts and outgoing work are preserved. Other validation, permission, route and network errors still keep the cursor replayable. These changes are shared with iOS; MacBook installation and authenticated performance remain separate from source validation.
 

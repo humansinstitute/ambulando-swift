@@ -4,7 +4,7 @@ import AppKit
 
 /// Deck's Inbox and Home's Latest updates: the five-day cards with source labels, and the viewer's personal Done, Undo, Dismissed
 /// and Mark unread against the sample Tower's `inbox_version` contract (`-AmbulandoFixtureInbox`). Done and Mark unread are driven
-/// through the cards' own VoiceOver actions (the same actions the menu runs); Tower's stored rows are read back after each change.
+/// through the cards' own VoiceOver actions (the same handlers as the direct buttons); Tower's stored rows are read back after each change.
 extension MacThreadRegression {
     private static func rows(_ window: NSWindow) -> [NSObject] { findAll(window, "deck.inbox.item") }
 
@@ -78,11 +78,36 @@ extension MacThreadRegression {
         let seeded = "Thread · #general: Inbox counts mentions and tasks (#39)"
         guard let card = rows(window).first(where: { label($0).contains(seeded) }) else { throw Failure(description: "No seeded thread card") }
         let title = label(card)
-        try perform(card, action: "Done with this update")
+        // Verify the real direct controls in the card's containing accessibility group.
+        func path(to target: NSObject, in node: NSObject, depth: Int = 0) -> [NSObject]? {
+            guard depth < 80 else { return nil }
+            if node === target || node.isEqual(target) { return [node] }
+            for child in children(node).compactMap({ $0 as? NSObject }) {
+                if let found = path(to: target, in: child, depth: depth + 1) { return [node] + found }
+            }
+            return nil
+        }
+        let group = (path(to: card, in: window) ?? []).reversed().first { find($0, "deck.inbox.dismiss") != nil } ?? card
+        guard let doneButton = find(group, "deck.inbox.dismiss"), let pinButton = find(group, "deck.pin"),
+              let unreadButton = find(group, "deck.inbox.unread") else { throw Failure(description: "Missing direct Done, Pin or Mark unread") }
+        let controls = [doneButton, pinButton, unreadButton].map { frame(of: $0) }
+        try require(controls.allSatisfy { $0.width >= 44 && $0.height >= 44 }, "44-point direct action targets")
+        try require(controls[0].minX < controls[1].minX && controls[1].minX < controls[2].minX && abs(controls[0].midY - controls[2].midY) < 2,
+                    "Done, Pin, Mark unread share a horizontal row")
+        try require(find(group, "deck.inbox.more") == nil, "no update overflow menu")
+        let pressSelector = NSSelectorFromString("accessibilityPerformPress")
+        guard doneButton.responds(to: pressSelector) else { throw Failure(description: "Done button cannot press") }
+        typealias DirectPress = @convention(c) (AnyObject, Selector) -> Bool
+        let directPress = unsafeBitCast(doneButton.method(for: pressSelector), to: DirectPress.self)
+        try require(directPress(doneButton, pressSelector), "direct Done button performs")
         try await waitUntil("the card leaves the Inbox") { !rows(window).contains { label($0).contains(seeded) } }
         try await waitFor(window, "deck.inbox.undoBar", "Undo notice")
         if generic != nil {
-            try await waitUntil("the generic row holds the dismissal") { through("inbox_dismissed_activity_version") == 4 }
+            do {
+                try await waitUntil("the generic row holds the dismissal") { through("inbox_dismissed_activity_version") == 4 }
+            } catch {
+                throw Failure(description: "Generic dismissal: row=\(String(describing: row())) writes=\(String(describing: generic?.writes)) typed=\(tower.requestLog.filter { $0.hasPrefix("PUT ") })")
+            }
             try require(row()?["viewed_activity_version"] as? String == "0", "Done writes no read position (the first row starts at 0)")
             try require(row()?["inbox_version"] as? Int == 1 && row()?["row_version"] as? String == "1", "the first row is an insert at token 1")
         } else {
@@ -98,6 +123,23 @@ extension MacThreadRegression {
         try await waitUntil("Undo brings the card back") { rows(window).contains { label($0).contains(seeded) } }
         if generic != nil { try await waitUntil("the generic row holds the restore") { row()?["inbox_dismissed_activity_version"] is NSNull && row()?["inbox_version"] as? Int == 2 } }
         else { try await waitUntil("Tower holds the restore") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == false } }
+
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDirectInboxActionsCheck") {
+            try press(window, "deck.inbox.read")
+            try await waitUntil("direct Mark read clears unread") { rows(window).contains { label($0).contains(seeded) && !label($0).contains(", unread") } }
+            try press(window, "deck.inbox.unread")
+            try await waitUntil("direct Mark unread persists") { tower.viewState(type: "thread", resource: thread)?["inbox_unread"] as? Bool == true }
+            let pinned = model.pins.value.isPinned(.thread, thread)
+            try press(window, "deck.pin")
+            try await waitUntil("direct Pin toggles") { model.pins.value.isPinned(.thread, thread) != pinned }
+            try press(window, "deck.pin")
+            try await waitUntil("direct Pin restores") { model.pins.value.isPinned(.thread, thread) == pinned }
+            window.setContentSize(NSSize(width: 820, height: 1000))
+            try? await Task.sleep(for: .milliseconds(700))
+            try snapshot(window, model: model, name: "deck-direct-actions-narrow")
+            print("PASS DIRECT_INBOX_ACTIONS typed fixture: horizontal Done/Pin/Mark unread, 44-point targets, no menu, direct Done persistence, Undo, direct Mark read/Mark unread persistence, Pin toggle/restore, narrow capture")
+            return
+        }
 
         // Done again, then the Dismissed section lists it and Mark unread brings it back.
         guard let again = rows(window).first(where: { label($0) == title }) else { throw Failure(description: "Card missing after Undo") }
@@ -156,6 +198,11 @@ extension MacThreadRegression {
             }
         }
         TextScale.shared.reset(); UserDefaults.standard.removeObject(forKey: "appearance")
+        window.setContentSize(NSSize(width: 820, height: 1000))
+        try? await Task.sleep(for: .milliseconds(700))
+        try snapshot(window, model: model, name: "deck-direct-actions-narrow")
+        window.setFrame(NSRect(x: 20, y: 20, width: 1400, height: 1000), display: true)
+
 
         // Home's Latest updates shows the same cards, labels and state.
         model.selectContext(.home); model.mode = .deck; model.deckSurface = .home
