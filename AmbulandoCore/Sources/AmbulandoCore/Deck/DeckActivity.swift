@@ -26,7 +26,7 @@ public enum DeckActivity {
         /// evaluated when shown so a lease that passes while the list is on screen clears without a reload.
         public let workingUntil: Date?
         public let taskState: String?
-        /// Chat: false for a channel post stored without a thread id (it opens the channel).
+        /// Chat: false for a legacy saved message requiring explicit canonical thread adoption.
         public var isThread = true
         /// The viewer's personal "done with this" for Home and Deck. Never touches the record, anyone else's inbox, chat or
         /// channel badges, Activity or notifications.
@@ -41,7 +41,7 @@ public enum DeckActivity {
     public struct ThreadActivity: Sendable, Equatable {
         public let threadId: String
         public let channelId: String
-        /// False for a channel post stored without a thread id (opens the channel instead).
+        /// False for a legacy saved message requiring explicit canonical thread adoption.
         public let isThread: Bool
         public let title: String?
         public let rootBody: String?
@@ -197,7 +197,7 @@ public enum DeckActivity {
     public static func sourceLabel(_ item: Item, channelLabels: [String: String]) -> String {
         let channel = item.channelId.map { id in channelLabels[id].map { "#\($0)" } ?? unavailableSource }
         let kind: String = switch item.kind {
-        case .chat: item.isThread ? "Thread" : "Channel post"
+        case .chat: "Thread"
         case .task: "Task · \(item.subtitle)"
         case .document: "Document"
         case .file: "File"
@@ -263,17 +263,25 @@ extension StoreReader {
         let filter = channelIds.map { "AND m.channel_id IN (\(Array(repeating: "?", count: $0.count).joined(separator: ",")))" } ?? ""
         // Newest conversations first (one grouped scan), then the titles and bodies for only those rows.
         let s = try db.prepare("""
-        WITH latest AS (
-          SELECT COALESCE(m.thread_id, m.id) AS tid, MIN(m.channel_id) AS channel, MAX(m.created_at) AS at, COUNT(*) AS n,
-                 MAX(m.thread_id IS NOT NULL) AS threaded
+        WITH source_threads AS (
+          SELECT source_message_id, MIN(id) AS thread_id, MIN(channel_id) AS channel_id
+          FROM threads WHERE workspace_id = ?1 AND source_message_id IS NOT NULL
+          GROUP BY source_message_id HAVING COUNT(*) = 1
+        ), conversations AS (
+          SELECT m.*, COALESCE(m.thread_id, t.thread_id) AS canonical_thread_id,
+            CASE WHEN m.thread_id IS NULL OR m.thread_id = t.thread_id THEN t.source_message_id END AS canonical_source_id
           FROM messages m
-          WHERE m.workspace_id = ? AND m.deleted = 0 \(filter)
-          GROUP BY tid ORDER BY at DESC, tid LIMIT ?)
+          LEFT JOIN source_threads t ON t.channel_id = m.channel_id AND t.source_message_id = m.id
+          WHERE m.workspace_id = ?1 AND m.deleted = 0 \(filter)
+        ), latest AS (
+          SELECT COALESCE(canonical_thread_id, id) AS tid, MIN(channel_id) AS channel, MAX(created_at) AS at, COUNT(*) AS n,
+                 MAX(canonical_thread_id IS NOT NULL) AS threaded
+          FROM conversations GROUP BY tid ORDER BY at DESC, tid LIMIT ?)
         SELECT latest.tid, latest.channel, latest.at, latest.n, latest.threaded,
           (SELECT t.title FROM threads t WHERE t.workspace_id = ?1 AND t.id = latest.tid AND t.deleted = 0),
-          (SELECT r.body FROM messages r WHERE r.workspace_id = ?1 AND r.thread_id = latest.tid AND r.thread_source_id = r.id AND r.deleted = 0 LIMIT 1),
+          (SELECT r.body FROM conversations r WHERE r.canonical_thread_id = latest.tid AND (r.thread_source_id = r.id OR r.canonical_source_id = r.id) LIMIT 1),
           CASE WHEN latest.threaded THEN
-            (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.thread_id = latest.tid AND l.deleted = 0 ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+            (SELECT l.body FROM conversations l WHERE l.canonical_thread_id = latest.tid ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
           ELSE (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.id = latest.tid) END
         FROM latest
         WHERE NOT EXISTS (SELECT 1 FROM threads x WHERE x.workspace_id = ?1 AND x.id = latest.tid AND (x.deleted = 1 OR x.archived = 1))

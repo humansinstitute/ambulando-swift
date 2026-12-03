@@ -657,6 +657,7 @@ private struct ThreadMessageStack<Content: View>: View {
 // MARK: Rows
 
 struct PostRow: View, Equatable {
+    @Environment(AppModel.self) private var model
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.post == rhs.post && lhs.people == rhs.people && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras && lhs.threadTitle == rhs.threadTitle
     }
@@ -673,7 +674,15 @@ struct PostRow: View, Equatable {
                         route: ChatRoute.thread(workspaceId: workspace.id, channelId: post.message.channelId, threadId: thread),
                         replyCount: post.replyCount, lastReplyAt: post.lastReplyAt, threadTitle: threadTitle)
         } else {
-            MessageCell(message: post.message, people: people, workspace: workspace, extras: extras)
+            VStack(alignment: .leading, spacing: 4) {
+                MessageCell(message: post.message, people: people, workspace: workspace, extras: extras)
+                Button("Open thread") {
+                    model.openLegacyConversation(messageId: post.message.id, channelId: post.message.channelId, in: workspace)
+                }
+                .buttonStyle(.plain).foregroundStyle(Amb.info)
+                .padding(.horizontal, 24)
+                .accessibilityIdentifier("chat.adoptThread.\(post.message.id)")
+            }
         }
     }
 }

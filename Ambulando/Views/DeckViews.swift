@@ -847,7 +847,10 @@ struct DeckRecentCard: View {
         } content: {
             ForEach(rows.value, id: \.channelId) { thread in
                 let label = nav.channel(thread.channelId).map(nav.label) ?? "channel"
-                Button { model.openInChat(channelId: thread.channelId, threadId: thread.isThread ? thread.threadId : nil) } label: {
+                Button {
+                    if thread.isThread { model.openInChat(channelId: thread.channelId, threadId: thread.threadId) }
+                    else { model.openLegacyConversation(messageId: thread.threadId, channelId: thread.channelId, in: workspace) }
+                } label: {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Text("# \(label)").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)

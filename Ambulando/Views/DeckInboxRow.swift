@@ -57,12 +57,13 @@ struct DeckInboxRow: View {
     /// Deck pins and marks review tasks done from its rows; Home's Latest updates offers neither.
     var showsDeckActions = true
     var identifier = "deck.inbox.item"
+    @State private var deleteSource: MessageRecord?
 
     var body: some View {
         let done = actions.done(item), markUnread = actions.markUnread(item)
         let source = DeckActivity.sourceLabel(item, channelLabels: labels)
         VStack(alignment: .leading, spacing: 8) {
-            ThreadRouteLink(route: route) {
+            ConversationActivityLink(item: item, workspace: workspace, route: route) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: DeckInbox.icon(item.kind)).font(.amb(.subheadline)).foregroundStyle(DeckInbox.tint(item.kind))
                         .frame(width: 28, height: 28)
@@ -88,6 +89,17 @@ struct DeckInboxRow: View {
             .accessibilityActionIf(done != nil, named: "Done with this update") { done?() }
             .accessibilityActionIf(markUnread != nil, named: "Mark unread") { markUnread?() }
             HStack(spacing: 4) {
+                if item.kind == .chat, !item.isThread, let channel = item.channelId {
+                    Button("Open thread") { model.openLegacyConversation(messageId: item.recordId, channelId: channel, in: workspace) }
+                        .buttonStyle(.plain).foregroundStyle(Amb.info)
+                        .accessibilityIdentifier("deck.inbox.adoptThread")
+                    InboxCardActionButton(title: "Delete message", symbol: "trash", identifier: "deck.inbox.deleteLegacy") {
+                        Task {
+                            do { deleteSource = try await model.legacyConversationForDeletion(messageId: item.recordId, channelId: channel, in: workspace) }
+                            catch { model.notice = error.localizedDescription }
+                        }
+                    }
+                }
                 if actions.offersInbox, actions.viewState(item)?.supportsInbox == true {
                     InboxCardActionButton(title: "Done with this update", symbol: "checkmark.circle", identifier: "deck.inbox.dismiss") { done?() }
                         .disabled(done == nil)
@@ -114,6 +126,7 @@ struct DeckInboxRow: View {
         .modifier(DeckRowStyle(unread: item.isUnread, tint: DeckInbox.tint(item.kind)))
         // A card restored from Dismissed keeps its accessibility element otherwise, and VoiceOver goes on reading "dismissed".
         .id("\(item.id)/\(item.isDismissed)")
+        .sheet(item: $deleteSource) { source in LegacyConversationDeleteReview(source: source, workspace: workspace) }
     }
 
     private var route: WorkRoute {
@@ -222,5 +235,55 @@ struct DismissedHeader: View {
         .buttonStyle(.plain)
         .accessibilityValue(open ? "Shown" : "Hidden")
         .accessibilityIdentifier("deck.inbox.dismissedToggle")
+    }
+}
+
+/// A legacy message is converted by an explicit action before normal thread navigation is offered.
+private struct ConversationActivityLink<Label: View>: View {
+    @Environment(AppModel.self) private var model
+    let item: DeckActivity.Item
+    let workspace: WorkspaceRecord
+    let route: WorkRoute
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        if item.kind == .chat, !item.isThread, let channel = item.channelId {
+            Button { model.openLegacyConversation(messageId: item.recordId, channelId: channel, in: workspace) } label: { label() }
+        } else {
+            ThreadRouteLink(route: route) { label() }
+        }
+    }
+}
+
+/// Displays the exact saved body being confirmed; deletion retains its observed revision through the durable queue.
+private struct LegacyConversationDeleteReview: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let source: MessageRecord
+    let workspace: WorkspaceRecord
+    @State private var error: String?
+    @State private var saving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Delete message?").font(.headline)
+            Text("This removes the message from the shared channel.").font(.subheadline)
+            ScrollView { Text(source.body.isEmpty ? "[No text]" : source.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+            if let error { Text(error).foregroundStyle(.red).accessibilityIdentifier("deck.inbox.deleteLegacy.error") }
+            HStack {
+                Button("Cancel") { dismiss() }.disabled(saving)
+                Spacer()
+                Button("Delete", role: .destructive) {
+                    saving = true
+                    Task {
+                        do { try await model.deleteLegacyConversation(source, in: workspace); dismiss() }
+                        catch { self.error = error.localizedDescription; saving = false }
+                    }
+                }
+                .disabled(saving)
+                .accessibilityIdentifier("deck.inbox.deleteLegacy.confirm")
+            }
+        }
+        .padding(20).frame(minWidth: 320, minHeight: 320)
     }
 }
