@@ -102,3 +102,32 @@ reporting the scroll view's offered size removed an extra content measurement in
 main-thread CPU (SwiftUI's size cache already reused it), so neither was kept. A further gain needs a smaller or
 progressively built first page, which interacts with the measured page's reading-position guarantees and is a
 product decision.
+
+## Retained Deck history (Mac source build 189)
+
+Build 185's canonical-source reconciliation made each Deck card search a materialized copy of the workspace's
+messages for its root and latest body. With retained history, those repeated scans occupied the reader also used
+by thread pages. Build 189 keeps canonical-source reconciliation but groups only message identities and timestamps,
+then reads the selected cards' bodies through the existing workspace/message and workspace/thread indexes. Channel
+filters apply to those body reads as well. No schema, network contract, unread policy or transcript paging changes.
+
+`DeckLoadingLatencyTests` uses 1,200 conversations with 48,000 cached messages. The actual Deck projection must finish
+within 10 million SQLite instructions, independent of host scheduling. The regression exceeded that budget; the fixed
+projection uses about 3.54 million instructions. A second test starts Deck inside the real serialized reader before
+queuing a 20-message thread page and checks that the page is not starved, retaining all 40 history identities.
+`ChannelConversationTests` covers canonical-source deduplication, ambiguous references, retired sources and scoped
+body reads. These are synthetic local-store checks, not authenticated live or Pete-device latency guarantees.
+
+```sh
+swift test --package-path AmbulandoCore --scratch-path <owned-build-directory> -j 4 \
+  --filter 'DeckLoadingLatencyTests|ChannelConversationTests'
+```
+
+The native performance harness also accepts `AMBULANDO_PERF_ONLY=loading`. It reports first/repeated Deck, plain-thread
+and 61-message rich-thread query completion plus synchronous window drawing with normal, 1.5-second delayed and
+offline fixture transports. `AMBULANDO_LOADING_RETAINED=1` adds 48,000 retained messages through the real store writer.
+`AMBULANDO_LOADING_BUDGET_MS` sets an explicit investigation query-completion budget (default 150 ms); drawing is
+reported separately. Run optimized Test builds without concurrent compilation when comparing wall time. A rich
+message page still incurs the SwiftUI layout cost documented above; fixing reader starvation does not establish
+instant rendering of arbitrary rich content. “First” here means the first measured screen selection after fixture
+setup, not launch-to-first-paint. The instruction-budget test is the stable regression gate.

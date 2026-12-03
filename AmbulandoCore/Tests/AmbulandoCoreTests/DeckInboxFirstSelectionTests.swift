@@ -15,6 +15,8 @@ final class DeckInboxFirstSelectionTests: XCTestCase {
     }
 
     func testChannelRestoredBeforeItsChannelListSyncsStillShowsItsDiscussion() async throws {
+        // Keep these activity records inside the rolling window on every run.
+        let stamp = Date().ISO8601Format()
         let h = try await ChatHarness.make()
         let store = h.store, w = w
         let context = WorkContext(scopeId: Fixtures.scopeA, channelId: Fixtures.channel1)
@@ -28,12 +30,12 @@ final class DeckInboxFirstSelectionTests: XCTestCase {
 
         // The workspace then syncs: its channel, then the discussion.
         _ = try await store.writer.upsertChannels(workspaceId: w, scopeId: Fixtures.scopeA, [
-            ChannelRecord(workspaceId: w, id: Fixtures.channel1, scopeId: Fixtures.scopeA, name: "Discussion", updatedAt: "2026-11-27T09:00:00.000Z")
+            ChannelRecord(workspaceId: w, id: Fixtures.channel1, scopeId: Fixtures.scopeA, name: "Discussion", updatedAt: stamp)
         ], complete: true)
         let thread = UUID().uuidString.lowercased()
         try await store.writer.upsertThreads(workspaceId: w, [
             ThreadRecord(workspaceId: w, id: thread, channelId: Fixtures.channel1, sourceMessageId: nil,
-                         title: "Goals versus Process", latest: "Processes are repeatable", updatedAt: "2026-11-27T09:18:00.000Z")
+                         title: "Goals versus Process", latest: "Processes are repeatable", updatedAt: stamp)
         ])
         await eventually("the discussion appears without leaving the channel") { query.value.items.contains { $0.recordId == thread } }
     }
@@ -41,6 +43,8 @@ final class DeckInboxFirstSelectionTests: XCTestCase {
     /// Switching workspace restarts the card's query. Rows written for the workspace just left, before or after the
     /// switch, must never appear in the new workspace's Inbox.
     func testRapidWorkspaceSwitchNeverShowsTheOldWorkspacesDiscussion() async throws {
+        // Keep these activity records inside the rolling window on every run.
+        let stamp = Date().ISO8601Format()
         let h = try await ChatHarness.make()
         let store = h.store, a = Fixtures.workspaceId, b = Fixtures.workspaceId2
         let context = WorkContext(scopeId: Fixtures.scopeA, channelId: Fixtures.channel1)
@@ -52,12 +56,12 @@ final class DeckInboxFirstSelectionTests: XCTestCase {
         }
         let old = UUID().uuidString.lowercased(), new = UUID().uuidString.lowercased()
         try await store.writer.upsertThreads(workspaceId: a, [ThreadRecord(workspaceId: a, id: old, channelId: Fixtures.channel1,
-            sourceMessageId: nil, title: "Old workspace", latest: "old", updatedAt: "2026-11-27T09:00:00.000Z")])
+            sourceMessageId: nil, title: "Old workspace", latest: "old", updatedAt: stamp)])
         for _ in 0..<5 { start(a); start(b) }
         try await store.writer.upsertThreads(workspaceId: a, [ThreadRecord(workspaceId: a, id: old, channelId: Fixtures.channel1,
-            sourceMessageId: nil, title: "Late old workspace", latest: "late", updatedAt: "2026-11-27T09:30:00.000Z")])
+            sourceMessageId: nil, title: "Late old workspace", latest: "late", updatedAt: stamp)])
         try await store.writer.upsertThreads(workspaceId: b, [ThreadRecord(workspaceId: b, id: new, channelId: Fixtures.channel1,
-            sourceMessageId: nil, title: "New workspace", latest: "new", updatedAt: "2026-11-27T09:40:00.000Z")])
+            sourceMessageId: nil, title: "New workspace", latest: "new", updatedAt: stamp)])
         await eventually("new workspace discussion appears") { query.value.items.contains { $0.recordId == new } }
         XCTAssertFalse(query.value.items.contains { $0.recordId == old }, "old workspace rows must not leak")
         XCTAssertEqual(query.value.items.count, 1)

@@ -260,28 +260,34 @@ extension StoreReader {
     /// Newest `limit` conversations with their latest stored message, optionally limited to `channelIds`.
     public func deckThreads(workspaceId: String, channelIds: [String]?, limit: Int = 300) throws -> [DeckActivity.ThreadActivity] {
         if let channelIds, channelIds.isEmpty { return [] }
-        let filter = channelIds.map { "AND m.channel_id IN (\(Array(repeating: "?", count: $0.count).joined(separator: ",")))" } ?? ""
-        // Newest conversations first (one grouped scan), then the titles and bodies for only those rows.
+        let filter = channelIds.map { "AND m.channel_id IN (\($0.indices.map { "?\($0 + 2)" }.joined(separator: ",")))" } ?? ""
+        // Group lightweight identities once, then fetch bodies through the existing message indexes.
+        // Looking up each card in a materialized workspace-wide conversations CTE makes
+        // the 300-card feed quadratic and holds the same reader needed by thread opens.
         let s = try db.prepare("""
         WITH source_threads AS (
           SELECT source_message_id, MIN(id) AS thread_id, MIN(channel_id) AS channel_id
           FROM threads WHERE workspace_id = ?1 AND source_message_id IS NOT NULL
           GROUP BY source_message_id HAVING COUNT(*) = 1
         ), conversations AS (
-          SELECT m.*, COALESCE(m.thread_id, t.thread_id) AS canonical_thread_id,
+          SELECT m.id, m.channel_id, m.created_at, COALESCE(m.thread_id, t.thread_id) AS canonical_thread_id,
             CASE WHEN m.thread_id IS NULL OR m.thread_id = t.thread_id THEN t.source_message_id END AS canonical_source_id
           FROM messages m
           LEFT JOIN source_threads t ON t.channel_id = m.channel_id AND t.source_message_id = m.id
           WHERE m.workspace_id = ?1 AND m.deleted = 0 \(filter)
         ), latest AS (
           SELECT COALESCE(canonical_thread_id, id) AS tid, MIN(channel_id) AS channel, MAX(created_at) AS at, COUNT(*) AS n,
-                 MAX(canonical_thread_id IS NOT NULL) AS threaded
+                 MAX(canonical_thread_id IS NOT NULL) AS threaded, MIN(canonical_source_id) AS source_id
           FROM conversations GROUP BY tid ORDER BY at DESC, tid LIMIT ?)
         SELECT latest.tid, latest.channel, latest.at, latest.n, latest.threaded,
           (SELECT t.title FROM threads t WHERE t.workspace_id = ?1 AND t.id = latest.tid AND t.deleted = 0),
-          (SELECT r.body FROM conversations r WHERE r.canonical_thread_id = latest.tid AND (r.thread_source_id = r.id OR r.canonical_source_id = r.id) LIMIT 1),
+          (SELECT r.body FROM messages r WHERE r.workspace_id = ?1 AND r.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "r.channel_id")) AND r.id IN (
+            SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid AND thread_source_id = id AND deleted = 0
+            UNION SELECT latest.source_id) LIMIT 1),
           CASE WHEN latest.threaded THEN
-            (SELECT l.body FROM conversations l WHERE l.canonical_thread_id = latest.tid ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+            (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "l.channel_id")) AND l.id IN (
+              SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid
+              UNION SELECT latest.source_id) ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
           ELSE (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.id = latest.tid) END
         FROM latest
         WHERE NOT EXISTS (SELECT 1 FROM threads x WHERE x.workspace_id = ?1 AND x.id = latest.tid AND (x.deleted = 1 OR x.archived = 1))
