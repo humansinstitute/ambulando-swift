@@ -26,3 +26,7 @@ Before declaring build/test work complete, remove the disposable outputs created
 ## NStack contract boundary
 
 NStack is intended as a pluggable backend for independent apps. Use verified existing contracts for current Ambulando data, permissions, revisions and sync; preserve record identities and installed-client compatibility. Before proposing a NStack endpoint, table, server type enum or shared-contract change for a native feature, read the installed `wingman-be-free-platform` skill and `references/pluggable-app-boundary.md`. Keep application formats and business rules in Ambulando; identify a missing reusable platform capability instead of assuming a bespoke NStack endpoint is required. App-signed database access does not imply end-user row permissions, and source presence does not establish live availability.
+
+## Ambulando project skill
+
+Before designing, implementing or reviewing changes to Ambulando, read the installed `building-on-ambulando` skill (`SKILL.md`) and its affected-client references. It owns the shared local-first responsiveness rules, system boundaries and evolving-design guidance. If unavailable locally, read the canonical source at https://github.com/OtherStuffAI/wm-skills/blob/main/building-on-ambulando/SKILL.md and its linked references; do not silently skip it. Repository-specific instructions still apply.
