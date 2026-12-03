@@ -95,6 +95,20 @@ extension MacThreadRegression {
         try require(controls[0].minX < controls[1].minX && controls[1].minX < controls[2].minX && abs(controls[0].midY - controls[2].midY) < 2,
                     "Done, Pin, Mark unread share a horizontal row")
         try require(find(group, "deck.inbox.more") == nil, "no update overflow menu")
+        func checkTrailingActions(_ width: String) throws {
+            guard let currentCard = rows(window).first(where: { label($0).contains(seeded) }) else { throw Failure(description: "Missing geometry card") }
+            let currentGroup = (path(to: currentCard, in: window) ?? []).reversed().first { find($0, "deck.inbox.dismiss") != nil } ?? currentCard
+            let identifiers = ["deck.inbox.dismiss", "deck.pin", "deck.inbox.unread", "deck.inbox.read"]
+            let targets = identifiers.compactMap { find(currentGroup, $0) }.map { frame(of: $0) }
+            let content = frame(of: currentCard)
+            guard let last = targets.last else { throw Failure(description: "Missing geometry actions") }
+            try require(abs(last.maxX - content.maxX) < 2, "last action ends at card content right inset at \(width)")
+            try require(content.width > targets.reduce(0) { $0 + $1.width } + 40, "text retains full row width at \(width)")
+            try require(targets.allSatisfy { $0.width >= 44 && $0.height >= 44 && $0.minX >= content.minX && $0.maxX <= content.maxX + 1 }, "targets fit card content at \(width)")
+            try require(targets.allSatisfy { abs($0.midY - last.midY) < 2 }, "actions remain horizontal at \(width)")
+            print("TRAILING_ACTIONS \(width) content=\(content) targets=\(targets)")
+        }
+        try checkTrailingActions("laptop")
         let pressSelector = NSSelectorFromString("accessibilityPerformPress")
         guard doneButton.responds(to: pressSelector) else { throw Failure(description: "Done button cannot press") }
         typealias DirectPress = @convention(c) (AnyObject, Selector) -> Bool
@@ -136,6 +150,7 @@ extension MacThreadRegression {
             try await waitUntil("direct Pin restores") { model.pins.value.isPinned(.thread, thread) == pinned }
             window.setContentSize(NSSize(width: 820, height: 1000))
             try? await Task.sleep(for: .milliseconds(700))
+            try checkTrailingActions("narrow")
             try snapshot(window, model: model, name: "deck-direct-actions-narrow")
             print("PASS DIRECT_INBOX_ACTIONS typed fixture: horizontal Done/Pin/Mark unread, 44-point targets, no menu, direct Done persistence, Undo, direct Mark read/Mark unread persistence, Pin toggle/restore, narrow capture")
             return

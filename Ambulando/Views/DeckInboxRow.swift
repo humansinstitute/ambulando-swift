@@ -122,6 +122,7 @@ struct DeckInboxRow: View {
                         .accessibilityLabel("Mark read").accessibilityIdentifier("deck.inbox.read")
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .modifier(DeckRowStyle(unread: item.isUnread, tint: DeckInbox.tint(item.kind)))
         // A card restored from Dismissed keeps its accessibility element otherwise, and VoiceOver goes on reading "dismissed".

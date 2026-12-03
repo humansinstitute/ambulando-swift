@@ -103,7 +103,7 @@ or installation on Pete's MacBook.
 
 ## Direct update-card actions
 
-The focused Mac check presses the visible Done, Mark read, Mark unread and Pin controls against the typed sample Inbox, verifies Done/Undo and stored read state, checks horizontal order and 44-point targets, and captures the minimum supported window layout:
+The focused Mac check presses the visible Done, Mark read, Mark unread and Pin controls against the typed sample Inbox, verifies Done/Undo and stored read state, checks horizontal order and 44-point targets, verifies the last action ends at the full-width text region’s right edge at laptop and minimum supported window sizes, and captures both layouts:
 
 ```sh
 'build/test-mac/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
