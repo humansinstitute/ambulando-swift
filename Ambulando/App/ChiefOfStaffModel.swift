@@ -357,6 +357,54 @@ extension AppModel {
         return chiefOfStaffModel(for: workspace)
     }
 
+    /// Reuse the existing self-DM contract; no personal wiki records are moved or created.
+    func openNoteToSelf() {
+        guard let workspace = selectedWorkspace, let connection, let manager, let sync, let store,
+              isUnlocked, let boundary = selectedWorkspaceBoundary, openingSelfNotes.insert(boundary.id).inserted else { return }
+        let epoch = wikiContextEpoch
+        Task { @MainActor in
+            defer { openingSelfNotes.remove(boundary.id) }
+            @MainActor func current() -> Bool {
+                epoch == wikiContextEpoch && selectedWorkspaceBoundary == boundary && isUnlocked && self.connection?.signerNpub == connection.signerNpub
+            }
+            do {
+                // A partial cache cannot prove absence. Read all authorized pages before every manual attempt,
+                // including after an uncertain create; never automatically retry a non-idempotent POST.
+                let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: sync.transport, signer: sync.identity))
+                let scopes = try await api.scopes(workspaceId: workspace.id, appNpub: workspace.appNpub)
+                guard current() else { return }
+                guard scopes.allSatisfy({ $0.workspaceId == workspace.id }) else { throw TowerError.malformed("scope workspace") }
+                var channels: [ChannelRecord] = []
+                for scope in scopes {
+                    let rows = try await api.channels(workspaceId: workspace.id, scopeId: scope.id, appNpub: workspace.appNpub)
+                    guard current() else { return }
+                    guard rows.allSatisfy({ $0.workspaceId == workspace.id && $0.scopeId == scope.id }) else { throw TowerError.malformed("channel workspace") }
+                    channels += rows
+                }
+                let channel: ChannelRecord
+                if let existing = DirectMessagePlanner.existing(in: channels, participants: [connection.signerNpub]) {
+                    channel = existing
+                } else {
+                    guard let scope = ChiefOfStaffOntologyLogic.directMessageScope(scopes: scopes) else {
+                        notice = "Note to self is unavailable: this workspace has no direct-message scope."
+                        return
+                    }
+                    channel = try await manager.createDirectMessage(connection, workspace, scopeId: scope.id,
+                        participantNpub: connection.signerNpub, authoritativeChannels: channels)
+                }
+                guard current() else { return }
+                try await store.writer.upsertScopes(workspaceId: workspace.id, scopes, complete: false)
+                try await store.writer.upsertChannels(workspaceId: workspace.id, scopeId: channel.scopeId, [channel], complete: false)
+                guard current() else { return }
+                selectContext(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+                show(.chat)
+            } catch {
+                guard current() else { return }
+                notice = "Could not open Note to self. Refresh and try again; creation was not automatically retried. \(error.localizedDescription)"
+            }
+        }
+    }
+
     func openChiefOfStaffTopics() {
         guard let workspace = selectedWorkspace?.id else { return }
         if fileNappletNavigation?({ self.openChiefOfStaffTopics() }) == true { return }

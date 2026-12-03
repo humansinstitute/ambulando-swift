@@ -152,3 +152,29 @@ extension StoreReader {
         return titles
     }
 }
+
+
+extension StoreReader {
+    /// Only saved message creation timestamps establish recent conversation activity.
+    /// Retained revoked records, including revoked parents, must not keep a DM active.
+    public func conversationActivity(workspaceId: String) throws -> [String: String] {
+        func eligible(_ alias: String) -> String {
+            "coalesce(json_extract(\(alias).raw, '$.access_removed'), 0) = 0 AND coalesce(json_extract(\(alias).raw, '$.record_state'), 'active') NOT IN ('deleted', 'revoked', 'access_removed') AND json_extract(\(alias).raw, '$.deleted_at') IS NULL"
+        }
+        let statement = try db.prepare("""
+        SELECT m.channel_id, MAX(m.created_at) FROM messages m
+        WHERE m.workspace_id = ?1 AND m.deleted = 0 AND \(eligible("m"))
+          AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.workspace_id = m.workspace_id AND t.id = m.thread_id AND (t.deleted != 0 OR NOT (\(eligible("t")))))
+          AND NOT EXISTS (SELECT 1 FROM channels c WHERE c.workspace_id = m.workspace_id AND c.id = m.channel_id AND NOT (\(eligible("c"))))
+          AND NOT EXISTS (SELECT 1 FROM channels c JOIN scopes s ON s.workspace_id = c.workspace_id AND s.id = c.scope_id WHERE c.workspace_id = m.workspace_id AND c.id = m.channel_id AND NOT (\(eligible("s"))))
+          AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.workspace_id = m.workspace_id AND NOT (\(eligible("w"))))
+        GROUP BY m.channel_id
+        """)
+        try statement.bind([.text(workspaceId)])
+        var result: [String: String] = [:]
+        while try statement.step() {
+            if let channel = statement.text(0), let activity = statement.text(1) { result[channel] = activity }
+        }
+        return result
+    }
+}

@@ -475,11 +475,11 @@ struct DeckGoalsCard: View {
 struct LoopsView: View {
     var body: some View {
         ContentUnavailableView {
-            Label("Loops", systemImage: "repeat")
+            Label("Routines", systemImage: "repeat")
         } description: {
-            Text("Regular work and loops we delegate to our agents.\n\nThis is a placeholder. No loops are scheduled or running from this page.")
+            Text("Regular work and routines we delegate to our agents.\n\nThis is a placeholder. No routines are scheduled or running from this page.")
         }
-        .navigationTitle("Loops")
+        .navigationTitle("Routines")
         .accessibilityIdentifier("loops.placeholder")
     }
 }

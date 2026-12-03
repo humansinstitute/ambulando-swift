@@ -41,6 +41,40 @@ final class WorkContextTests: XCTestCase {
         return try TaskRecord(raw: Fixtures.json(object))
     }
 
+    func testRecentDMsUseRollingConversationActivityAndDeduplicate() throws {
+        let now = ISO8601DateFormatter().date(from: "2026-12-03T03:00:00Z")!
+        let a = try channel(Fixtures.channel1, scope: Self.dmScope, "one", kind: "dm")
+        let b = try channel(Fixtures.channel2, scope: Self.dmScope, "two", kind: "dm")
+        let c = try channel(Self.dmChannel, scope: Self.dmScope, "three", kind: "dm")
+        let activity = [a.id: "2026-11-30T03:00:00.000Z", b.id: "2026-12-03T02:00:00Z", c.id: "2026-11-30T02:59:59.999Z"]
+        XCTAssertEqual(SidebarNavigation.recentDirectMessages([a, b, a, c], activity: activity, now: now).map(\.id), [b.id, a.id])
+        XCTAssertEqual(SidebarNavigation.recentDirectMessages([a], activity: activity, now: now.addingTimeInterval(0.001)), [])
+        XCTAssertTrue(SidebarNavigation.recentDirectMessages([a, b], activity: [:], now: now).isEmpty)
+        XCTAssertTrue(SidebarNavigation.recentDirectMessages([a], activity: [a.id: "2026-12-04T00:00:00Z"], now: now).isEmpty)
+    }
+
+    func testConversationActivityIgnoresMetadataAndOtherWorkspaces() async throws {
+        let store = try LocalStore(directory: temporaryDirectory())
+        let w = Fixtures.workspaceId, c = Fixtures.channel1
+        try await store.writer.upsertThreads(workspaceId: w, [ThreadRecord(workspaceId: w, id: UUID().uuidString.lowercased(), channelId: c,
+            sourceMessageId: nil, title: "Changed title", latest: "Latest preview, never a clock", updatedAt: "2026-12-03T03:00:00Z")])
+        try await store.writer.upsertMessages([MessageRecord(workspaceId: w, id: UUID().uuidString.lowercased(), channelId: c,
+            body: "Reply", senderNpub: TestKeys.npub, createdAt: "2026-12-02T01:00:00Z")])
+        let revokedThread = UUID().uuidString.lowercased()
+        try await store.writer.upsertThreads(workspaceId: w, [ThreadRecord(workspaceId: w, id: revokedThread, channelId: c,
+            sourceMessageId: nil, title: "Revoked", deleted: true, updatedAt: "2026-12-03T02:00:00Z")])
+        try await store.writer.upsertMessages([
+            MessageRecord(workspaceId: w, id: UUID().uuidString.lowercased(), channelId: c, threadId: revokedThread,
+                body: "Revoked parent", senderNpub: TestKeys.npub, createdAt: "2026-12-03T02:00:00Z"),
+            MessageRecord(workspaceId: w, id: UUID().uuidString.lowercased(), channelId: c,
+                body: "Retained revoked message", senderNpub: TestKeys.npub, createdAt: "2026-12-03T02:30:00Z", raw: Data("{\"access_removed\":true}".utf8))
+        ])
+        let activity = try await store.reader.conversationActivity(workspaceId: w)
+        XCTAssertEqual(activity[c], "2026-12-02T01:00:00Z")
+        let other = try await store.reader.conversationActivity(workspaceId: Fixtures.workspaceId2)
+        XCTAssertTrue(other.isEmpty)
+    }
+
     // MARK: Context value
 
     func testContextKeepsAChannelOnlyUnderAScope() {

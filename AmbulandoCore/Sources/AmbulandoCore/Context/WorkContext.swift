@@ -128,6 +128,20 @@ public enum SidebarNavigation {
         return title.isEmpty ? String(channel.id.prefix(8)) : title
     }
 
+    /// Conversation activity only: never channel metadata edits or last-opened preferences.
+    public static func recentDirectMessages(_ channels: [ChannelRecord], activity: [String: String], now: Date) -> [ChannelRecord] {
+        let precise = ISO8601DateFormatter()
+        precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        var seen = Set<String>()
+        return channels.compactMap { channel -> (ChannelRecord, Date)? in
+            guard seen.insert(channel.id).inserted, let value = activity[channel.id],
+                  let date = precise.date(from: value) ?? plain.date(from: value),
+                  date >= now.addingTimeInterval(-72 * 3600), date <= now else { return nil }
+            return (channel, date)
+        }.sorted { $0.1 == $1.1 ? $0.0.id < $1.0.id : $0.1 > $1.1 }.map(\.0)
+    }
+
     private static func participantLabel(_ npub: String, name: String?) -> String {
         if let name = PersonNamePolicy.usable(name), name != "Unknown person" { return name }
         return NostrKeys.publicKeyHex(npub: npub) != nil ? npub : "Unknown person"

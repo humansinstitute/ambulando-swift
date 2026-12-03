@@ -139,6 +139,21 @@ final class ManagementTests: XCTestCase {
         XCTAssertEqual(SidebarNavigation.participants(note), [h.connection.signerNpub])
     }
 
+    func testAuthoritativeDMDiscoveryOverridesStaleCachedConversation() async throws {
+        let tower = FakeManagementTower()
+        let (h, manager) = try await harness(tower)
+        let old = try await manager.createDirectMessage(h.connection, h.workspace, scopeId: Fixtures.scopeA, participantNpub: h.connection.signerNpub)
+        tower.lock.withLock { tower.channels.removeAll { $0["id"] as? String == old.id } }
+        let fresh = try await manager.createDirectMessage(h.connection, h.workspace, scopeId: Fixtures.scopeA,
+            participantNpub: h.connection.signerNpub, authoritativeChannels: [])
+        XCTAssertNotEqual(old.id, fresh.id, "A retained cached row cannot overrule complete authorized discovery")
+        let posts = tower.bodies.filter { $0.method == "POST" }.count
+        let reused = try await manager.createDirectMessage(h.connection, h.workspace, scopeId: Fixtures.scopeA,
+            participantNpub: h.connection.signerNpub, authoritativeChannels: [fresh])
+        XCTAssertEqual(reused.id, fresh.id)
+        XCTAssertEqual(tower.bodies.filter { $0.method == "POST" }.count, posts)
+    }
+
     func testMemberRecipientUsesActorNpubDespiteStaleMetadata() throws {
         let current = TestKeys.npub
         let row = try MemberRecord(workspaceId: "w", raw: Data(#"{"actor":{"id":"a","npub":"\#(current)","kind":"agent","display_name":"Same name"},"metadata":{"npub":"old"},"npub":"old"}"#.utf8))

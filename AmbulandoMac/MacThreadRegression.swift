@@ -81,6 +81,9 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSidebarCheck") {
+                try await sidebarCheck(model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatProfileCheck") {
                 try await chatProfileCheck(window, model: model); fflush(stdout); exit(0)
             }

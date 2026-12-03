@@ -215,7 +215,7 @@ private struct WorkspaceNavigationGroup: View {
                 .buttonStyle(.plain).foregroundStyle(Amb.foreground)
                 .accessibilityLabel("Home in \(entry.workspace.label)")
                 .accessibilityIdentifier("workspace.home.\(entry.workspace.label)")
-                ForEach(["Goals", "Reminders", "Loops"], id: \.self) { destination in
+                ForEach(["Goals", "Reminders", "Routines"], id: \.self) { destination in
                     let selected = active && (destination == "Goals" ? model.workspaceGoalsSelected : destination == "Reminders" ? model.remindersSelected : model.loopsSelected)
                     Button {
                         Task {

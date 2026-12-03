@@ -218,6 +218,7 @@ final class AppModel {
     /// Goals state per workspace boundary (see `GoalsModel`).
     @ObservationIgnored var goalModels: [String: GoalsModel] = [:]
     /// Chief of Staff assignment and private cohort state per workspace boundary (see `ChiefOfStaffModel`).
+    @ObservationIgnored var openingSelfNotes: Set<String> = []
     @ObservationIgnored var chiefOfStaffModels: [String: ChiefOfStaffModel] = [:]
     /// Transient File napplet navigation gate. Never persisted; access/context loss always destroys the host.
     @ObservationIgnored var fileNappletNavigation: ((@escaping () -> Void) -> Bool)?
@@ -1515,7 +1516,7 @@ final class AppModel {
         let collapsedKey = WorkspaceSync.collapsedKey(connectionId: connection.id, workspaceId: workspaceId)
         let viewer = connection.signerNpub
         navigation.start(store: store, matches: { key in
-            ([.scopes, .channels, .viewStates, .tasks, .docs, .threads, .members].contains(key.table) && key.workspaceId == workspaceId) || key.table == .appState
+            ([.scopes, .channels, .viewStates, .tasks, .docs, .threads, .messages, .members].contains(key.table) && key.workspaceId == workspaceId) || key.table == .appState
                 || key.table == .profiles
         }) {
             async let scopes = store.reader.scopes(workspaceId: workspaceId)
@@ -1529,7 +1530,7 @@ final class AppModel {
             var labels: [String: String] = [:]
             for channel in groups.flatMap(\.channels) { labels[channel.id] = SidebarNavigation.label(channel, viewerNpub: viewer, names: names) }
             return NavigationSnapshot(workspaceId: workspaceId, groups: groups, collapsed: Set(ScopeOrdering.decode(try await collapsed)),
-                                      unread: try await unread, labels: labels, loaded: true)
+                                      unread: try await unread, labels: labels, conversationActivity: try await store.reader.conversationActivity(workspaceId: workspaceId), loaded: true)
         }
     }
 
@@ -1561,6 +1562,7 @@ struct NavigationSnapshot: Sendable, Equatable {
     var unread: Set<String> = []
     /// Display labels by channel id (direct messages are named after their participants).
     var labels: [String: String] = [:]
+    var conversationActivity: [String: String] = [:]
     var loaded = false
     var accessLost = false
 

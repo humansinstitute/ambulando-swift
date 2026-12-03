@@ -217,6 +217,7 @@ private struct SidebarShortcut<Icon: View>: View {
                 Spacer()
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(minHeight: 36)
             .background(selected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
             .contentShape(Rectangle())
         }
@@ -229,6 +230,8 @@ private struct SidebarShortcut<Icon: View>: View {
 
 struct SidebarContent: View {
     @Environment(AppModel.self) private var model
+    @State private var expandedScope: String?
+    @State private var directoryExpanded = false
     @State private var sheet: SidebarSheet?
     /// A channel created in the New channel sheet, opened in Chat once the sheet has gone (as the web selects it).
     @State private var created: ChannelRecord?
@@ -243,167 +246,143 @@ struct SidebarContent: View {
     var body: some View {
         let nav = model.navigation.value
         let context = model.context
+        let valid = nav.workspaceId == model.selectedWorkspace?.id
+        let groups = valid ? nav.groups : []
+        let scopes = groups.filter { !$0.isDirectMessages }
+        let dms = groups.filter(\.isDirectMessages).flatMap(\.channels)
         VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                SidebarShortcut(title: "Home", selected: model.workspaceHomeSelected, identifier: "sidebar.home") {
+                    Image(systemName: "house").frame(width: 24).foregroundStyle(Amb.primaryText)
+                } action: { model.showWorkspaceHome() }
+                SidebarShortcut(title: "Goals", selected: model.workspaceGoalsSelected, identifier: "sidebar.goals") {
+                    Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primaryText)
+                } action: { model.openGoals() }
+                WorkspacePeerLinks()
+                Divider().padding(.vertical, 4)
+                SidebarHeading(text: "Solo")
+                let cos = model.activeChiefOfStaffModel
+                SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false, identifier: "sidebar.chiefOfStaff.dm") {
+                    Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
+                } action: { model.openChiefOfStaffDM() }
+                SidebarShortcut(title: "Note to self", selected: false, identifier: "sidebar.self") {
+                    Image(systemName: "square.and.pencil").frame(width: 24)
+                } action: { model.openNoteToSelf() }
+                SidebarShortcut(title: "Topics", selected: false, identifier: "sidebar.chiefOfStaff.topics") {
+                    Image(systemName: "books.vertical").frame(width: 24)
+                } action: { model.openChiefOfStaffTopics() }
+                Divider().padding(.top, 4)
+            }
+            .padding(.horizontal, 12).padding(.top, 8)
+            .fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if let cos = model.activeChiefOfStaffModel, cos.assignedAgentNpub != nil {
-                        let label = cos.assignedDisplayName ?? "Chief of Staff"
-                        HStack(spacing: 4) {
-                            Button { model.openChiefOfStaffDM() } label: {
-                                Label(label, systemImage: "person.badge.shield.checkmark")
-                                    .font(.amb(.subheadline).weight(.semibold))
-                                    .foregroundStyle(Amb.foreground)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                                    .padding(.horizontal, 10)
+                    NavigationStatus(state: model.navigationState, compact: true)
+                    SidebarHeading(text: "Scopes")
+                    let unread = SidebarNavigation.unreadChannels(scopes, unreadChannelIds: nav.unread)
+                    if !unread.isEmpty {
+                        SidebarHeading(text: "Unread & Active")
+                        ForEach(unread, id: \.unreadRowId) { channel in
+                            ChannelRow(channel: channel, label: nav.label(channel), unread: true,
+                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.unread")
+                        }
+                    }
+                    ForEach(scopes) { group in
+                        let collapsed = expandedScope != group.id
+                        HStack(spacing: 2) {
+                            Button { expandedScope = collapsed ? group.id : nil } label: {
+                                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                                    .font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
+                                    .frame(width: 28, height: 32)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Message Chief of Staff \(label)")
-                            .accessibilityIdentifier("sidebar.chiefOfStaff.dm")
-
-                            if cos.viewerCanAccessCohort {
-                                Button { model.openChiefOfStaffTopics() } label: {
-                                    Image(systemName: "books.vertical")
-                                        .font(.amb(.caption).weight(.semibold))
-                                        .foregroundStyle(Amb.primaryText)
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help("Chief of Staff Topics")
-                                .accessibilityLabel("Open Chief of Staff Topics")
-                                .accessibilityIdentifier("sidebar.chiefOfStaff.topics")
-                            }
-                        }
-                    }
-                    if model.enabledWorkspaceEntries.count > 1 {
-                        StackedWorkspaceNavigation { entry, scope in
-                            Task {
-                                await model.activateWorkspace(entry)
-                                guard entry.enabled, model.selectedWorkspaceBoundary == entry.boundary else { return }
-                                sheet = .newChannel(scope)
-                            }
-                        }
-                        if model.selectedWorkspace != nil {
-                            Button { sheet = .manageScopes } label: {
-                                Label("Manage scopes in \(model.selectedWorkspace?.label ?? "workspace")", systemImage: "slider.horizontal.3")
-                                    .font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.primaryText)
-                                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
+                            .accessibilityLabel("\(collapsed ? "Expand" : "Collapse") \(group.scope.name) channels")
+                            .accessibilityIdentifier("sidebar.collapse.\(group.scope.name)")
+                            Button { model.chooseInSidebar(WorkContext(scopeId: group.id)) } label: {
+                                Text(group.scope.name)
+                                    .font(.amb(.footnote).weight(.heavy)).foregroundStyle(context.scopeId == group.id && context.channelId == nil ? Amb.primaryText : Amb.mutedForeground)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                                    .padding(.horizontal, 4)
+                                    .background(context.scopeId == group.id && context.channelId == nil ? Amb.selectedFill : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityIdentifier("sidebar.manageScopes")
-                        }
-                    } else if let entry = model.enabledWorkspaceEntries.first, entry.collapsed {
-                        Button { model.toggleWorkspaceCollapsed(entry) } label: {
-                            Label(entry.workspace.label, systemImage: "chevron.right").font(.amb(.subheadline).weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Expand \(entry.workspace.label)")
-                        .accessibilityIdentifier("workspace.collapse.\(entry.workspace.label)")
-                    } else {
-                        // Home and Goals: two shortcuts of one style, above the unchanged scopes and channels.
-                        VStack(alignment: .leading, spacing: 2) {
-                            SidebarShortcut(title: "Home", selected: model.workspaceHomeSelected, identifier: "sidebar.home") {
-                                WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", size: 24)
-                            } action: { model.showWorkspaceHome() }
-                            // All accessible goals in this workspace, alongside Home.
-                            SidebarShortcut(title: "Goals", selected: model.workspaceGoalsSelected, identifier: "sidebar.goals") {
-                                Image(systemName: "target").frame(width: 24).foregroundStyle(Amb.primaryText)
-                            } action: { model.openGoals() }
-                        }
-                        .padding(.bottom, 8)
-
-                        WorkspacePeerLinks()
-
-                        NavigationStatus(state: model.navigationState, compact: true)
-
-                        let unread = SidebarNavigation.unreadChannels(nav.groups, unreadChannelIds: nav.unread)
-                        if !unread.isEmpty {
-                            SidebarHeading(text: "Unread & Active")
-                            // Own identities: the same channel is also listed under its scope below.
-                            ForEach(unread, id: \.unreadRowId) { channel in
-                                ChannelRow(channel: channel, label: nav.label(channel), unread: true,
-                                           active: context.channelId == channel.id, identifierPrefix: "sidebar.unread")
+                            .accessibilityLabel("Open \(group.scope.name) home")
+                            .accessibilityAddTraits(context.scopeId == group.id && context.channelId == nil ? .isSelected : [])
+                            .accessibilityIdentifier("sidebar.scope.\(group.scope.name)")
+                            // sol `.sidebar-scope-add-channel`: shown where the member may create channels in the scope.
+                            if ManagementPermissions.canCreateChannel(in: group.scope, membership: model.membership) {
+                                Button { sheet = .newChannel(group.scope) } label: {
+                                    Image(systemName: "plus").font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
+                                        .frame(width: 30, height: 32).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Create channel in \(group.scope.name)")
+                                .accessibilityIdentifier("sidebar.addChannel.\(group.scope.name)")
                             }
-                            .padding(.bottom, 6)
                         }
-
-                        ForEach(nav.groups) { group in
-                            let collapsed = nav.collapsed.contains(group.id)
-                            HStack(spacing: 2) {
-                                Button { model.toggleScopeCollapsed(group.id) } label: {
-                                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                        .font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
-                                        .frame(width: 28, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(collapsed ? "Expand" : "Collapse") \(group.scope.name) channels")
-                                .accessibilityIdentifier("sidebar.collapse.\(group.scope.name)")
-                                Button { model.chooseInSidebar(WorkContext(scopeId: group.id)) } label: {
-                                    Text(group.scope.name)
-                                        .font(.amb(.footnote).weight(.heavy)).foregroundStyle(context.scopeId == group.id && context.channelId == nil ? Amb.primaryText : Amb.mutedForeground)
-                                        .lineLimit(1)
-                                        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                                        .padding(.horizontal, 4)
-                                        .background(context.scopeId == group.id && context.channelId == nil ? Amb.selectedFill : Color.clear,
-                                                    in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Open \(group.scope.name) home")
-                                .accessibilityAddTraits(context.scopeId == group.id && context.channelId == nil ? .isSelected : [])
-                                .accessibilityIdentifier("sidebar.scope.\(group.scope.name)")
-                                // sol `.sidebar-scope-add-channel`: shown where the member may create channels in the scope.
-                                if ManagementPermissions.canCreateChannel(in: group.scope, membership: model.membership) {
-                                    Button { sheet = .newChannel(group.scope) } label: {
-                                        Image(systemName: "plus").font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
-                                            .frame(width: 30, height: 32).contentShape(Rectangle())
+                        .padding(.top, 6)
+                        if !collapsed {
+                            if group.channels.isEmpty {
+                                Text("No channels visible").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.leading, 34).padding(.vertical, 4)
+                            }
+                            ForEach(group.channels) { channel in
+                                HStack(spacing: 0) {
+                                    ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
+                                               active: context.channelId == channel.id, identifierPrefix: "sidebar.channel")
+                                    // sol `.sidebar-scope-channel-menu`: Channel settings on every channel.
+                                    Button { sheet = .channelSettings(channel) } label: {
+                                        Image(systemName: "ellipsis").font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
+                                            .frame(width: 44, height: 44).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("Create channel in \(group.scope.name)")
-                                    .accessibilityIdentifier("sidebar.addChannel.\(group.scope.name)")
+                                    .accessibilityLabel("Channel settings for \(nav.label(channel))")
+                                    .accessibilityIdentifier("sidebar.channelSettings.\(nav.label(channel))")
                                 }
                             }
-                            .padding(.top, 6)
-                            if !collapsed {
-                                if group.channels.isEmpty {
-                                    Text("No channels visible").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.leading, 34).padding(.vertical, 4)
-                                }
-                                ForEach(group.channels) { channel in
-                                    HStack(spacing: 0) {
-                                        ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
-                                                   active: context.channelId == channel.id, identifierPrefix: "sidebar.channel")
-                                        // sol `.sidebar-scope-channel-menu`: Channel settings on every channel.
-                                        Button { sheet = .channelSettings(channel) } label: {
-                                            Image(systemName: "ellipsis").font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
-                                                .frame(width: 44, height: 44).contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Channel settings for \(nav.label(channel))")
-                                        .accessibilityIdentifier("sidebar.channelSettings.\(nav.label(channel))")
-                                    }
-                                }
-                            }
-                        }
-                        if !nav.groups.isEmpty {
-                            // sol `.sidebar-manage-scopes-footer`.
-                            Button { sheet = .manageScopes } label: {
-                                Label("Manage scopes", systemImage: "slider.horizontal.3").font(.amb(.subheadline).weight(.semibold))
-                                    .foregroundStyle(Amb.primaryText).frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                                    .padding(.horizontal, 10).contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.top, 10)
-                            .accessibilityIdentifier("sidebar.manageScopes")
                         }
                     }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 12)
-            }
+                    Button { sheet = .manageScopes } label: {
+                        Label("Manage scopes", systemImage: "slider.horizontal.3")
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
+                    }.buttonStyle(.plain).accessibilityIdentifier("sidebar.manageScopes")
+                    Divider().padding(.vertical, 6)
+                    SidebarHeading(text: "DMs")
+                    TimelineView(.periodic(from: .now, by: 30)) { clock in
+                        let recent = SidebarNavigation.recentDirectMessages(dms, activity: valid ? nav.conversationActivity : [:], now: clock.date)
+                        ForEach(recent) { channel in
+                            ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
+                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.recentDM")
+                        }
+                    }
+                    Button { directoryExpanded.toggle() } label: {
+                        Label("Directory", systemImage: directoryExpanded ? "chevron.down" : "chevron.right")
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(directoryExpanded ? "Collapse DM directory" : "Expand DM directory")
+                        .accessibilityIdentifier("sidebar.dmDirectory")
+                    if directoryExpanded {
+                        ForEach(dms) { channel in
+                            ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
+                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.dm")
+                        }
+                        if dms.isEmpty { Text("No direct messages available").font(.amb(.caption)).padding(10) }
+                        ForEach(groups.filter(\.isDirectMessages)) { group in
+                            if ManagementPermissions.canCreateChannel(in: group.scope, membership: model.membership) {
+                                Button("New direct message") { sheet = .newChannel(group.scope) }
+                                    .padding(10).accessibilityIdentifier("sidebar.newDM")
+                            }
+                        }
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 8)
+            }.accessibilityIdentifier("sidebar.scroll")
             WorkspaceFooter()
+        }
+        .onChange(of: model.selectedWorkspaceBoundary?.id) { _, _ in
+            expandedScope = nil; directoryExpanded = false; sheet = nil; created = nil
         }
         .onAppear { model.loadMembership() }
         .task(id: model.selectedWorkspaceBoundary?.id) {
@@ -688,7 +667,7 @@ struct WorkspacePeerLinks: View {
         .accessibilityAddTraits(model.remindersSelected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.reminders")
         Button { model.openLoops() } label: {
-            Label("Loops", systemImage: "repeat")
+            Label("Routines", systemImage: "repeat")
                 .font(.amb(.subheadline).weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
         }

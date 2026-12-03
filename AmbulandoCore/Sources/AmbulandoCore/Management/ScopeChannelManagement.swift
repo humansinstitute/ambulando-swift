@@ -90,14 +90,16 @@ public struct ScopeChannelManager: Sendable {
     /// Opens a direct message with another member in a DM scope, named and described as the web names it
     /// (`DM: <npub>`, `dm:<sorted participants>`). The caller opens an existing DM with the member instead of creating one.
     public func createDirectMessage(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, scopeId: String,
-                                    participantNpub: String) async throws -> ChannelRecord {
+                                    participantNpub: String, authoritativeChannels: [ChannelRecord]? = nil) async throws -> ChannelRecord {
         guard NostrKeys.isValidNpub(participantNpub) else { throw ManagementError.invalid("Choose a member to message.") }
         guard try await !store.reader.removedMemberNpubs(workspace: workspace.id).contains(participantNpub) else {
             throw ManagementError.forbidden("This identity has been removed from this workspace. Existing conversations and history remain available.")
         }
         let participants = Array(Set([connection.signerNpub, participantNpub])).sorted()
         // Never create a second conversation for the same participants: reuse what this workspace already holds.
-        let known = try await store.reader.channels(workspaceId: workspace.id)
+        let known: [ChannelRecord]
+        if let authoritativeChannels { known = authoritativeChannels.filter { $0.workspaceId == workspace.id } }
+        else { known = try await store.reader.channels(workspaceId: workspace.id) }
         if let existing = DirectMessagePlanner.existing(in: known, participants: participants) { return existing }
         let body: [String: Any] = ["name": "DM: \(participantNpub)", "description": "dm:" + participants.joined(separator: "|"),
                                    "kind": "dm", "participant_npubs": participants]
