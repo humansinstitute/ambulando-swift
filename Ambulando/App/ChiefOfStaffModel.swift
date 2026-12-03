@@ -398,6 +398,8 @@ extension AppModel {
                 guard current() else { return }
                 selectContext(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
                 show(.chat)
+                chatInboxRoute = nil
+                chatPath = [.channel(workspaceId: workspace.id, channelId: channel.id)]
             } catch {
                 guard current() else { return }
                 notice = "Could not open Note to self. Refresh and try again; creation was not automatically retried. \(error.localizedDescription)"
@@ -445,6 +447,8 @@ extension AppModel {
                 agentNpub: agentNpub
             ) {
                 openInChat(channelId: existing.id)
+                chatInboxRoute = nil
+                chatPath = [.channel(workspaceId: workspace.id, channelId: existing.id)]
                 return
             }
             guard let dmScope = ChiefOfStaffOntologyLogic.directMessageScope(scopes: scopes) else {
@@ -460,6 +464,8 @@ extension AppModel {
                 )
                 guard epoch == wikiContextEpoch, selectedWorkspaceBoundary == boundary else { return }
                 openInChat(channelId: channel.id)
+                chatInboxRoute = nil
+                chatPath = [.channel(workspaceId: workspace.id, channelId: channel.id)]
             } catch {
                 guard epoch == wikiContextEpoch, selectedWorkspaceBoundary == boundary else { return }
                 notice = "Could not open Chief of Staff DM: \(error.localizedDescription)"

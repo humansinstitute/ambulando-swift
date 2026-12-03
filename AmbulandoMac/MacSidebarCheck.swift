@@ -9,6 +9,9 @@ extension MacThreadRegression {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", model.fixture != nil else {
             throw Failure(description: "Isolated fixture required")
         }
+        guard let appWindow = NSApp.windows.first(where: { find($0, "fixture.banner") != nil }) else {
+            throw Failure(description: "Production shell window required for Solo destination check")
+        }
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 600), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "Sidebar fixture"
         let host = NSHostingView(rootView: SidebarContent().environment(model).environment(MacUI()).appTextSize())
@@ -44,6 +47,16 @@ extension MacThreadRegression {
         try require(model.loopsSelected, "Routines retains existing route")
         try press(window, "sidebar.chiefOfStaff.topics"); await settle()
         try require(model.deckPath.last == .chiefOfStaffTopics(workspaceId: model.selectedWorkspace!.id), "Topics uses existing route")
+        // This fixture has no assignment service/record. Check refusal, never invent an authorized agent.
+        let previousPath = model.chatPath
+        try press(window, "sidebar.chiefOfStaff.dm"); await settle(); await settle()
+        try require(model.activeChiefOfStaffModel?.assignedAgentNpub == nil && model.chatPath == previousPath,
+                    "Missing Chief of Staff assignment must not open an arbitrary DM")
+        print("SIDEBAR_LIMITATION Chief of Staff assignment unavailable in sample fixture; authorized agent composer requires live/setup review")
+        let initialSelf = model.navigation.value.groups.flatMap(\.channels).filter {
+            SidebarNavigation.isDirectMessageChannel($0) && SidebarNavigation.participants($0) == [model.connection!.signerNpub]
+        }
+        try require(initialSelf.isEmpty, "Fresh fixture must exercise self DM creation")
         try press(window, "sidebar.self")
         for _ in 0..<15 {
             await settle()
@@ -52,8 +65,27 @@ extension MacThreadRegression {
         }
         guard let selfChannel = model.navigation.value.channel(model.context.channelId) else { throw Failure(description: "Self DM route did not resolve") }
         try require(SidebarNavigation.participants(selfChannel) == [model.connection!.signerNpub], "Note to self opens viewer-only DM")
-        try press(window, "sidebar.self"); await settle()
+        func requireSelfComposer(_ phase: String) async throws {
+            try require(model.mode == .chat && model.chatInboxRoute == nil &&
+                        model.chatPath == [.channel(workspaceId: selfChannel.workspaceId, channelId: selfChannel.id)],
+                        "\(phase): actual channel navigation path, not inbox context")
+            try await waitFor(appWindow, "composer.send", "\(phase) rendered channel composer")
+            try require(find(appWindow, "chat.inbox.search") == nil, "\(phase): channel destination replaces inbox")
+            _ = try textView(appWindow)
+        }
+        try await requireSelfComposer("new self DM")
+        try snapshot(appWindow, model: model, name: "solo-self-new-composer")
+        // Leave the channel before reuse so a stale mounted composer cannot satisfy the regression.
+        model.chatPath = []; model.show(.deck); await settle()
+        try press(window, "sidebar.self"); await settle(); await settle()
         try require(model.context.channelId == selfChannel.id, "Note to self reuses same record")
+        try await requireSelfComposer("reused self DM")
+        let selfChannels = model.navigation.value.groups.flatMap(\.channels).filter {
+            SidebarNavigation.isDirectMessageChannel($0) && SidebarNavigation.participants($0) == [model.connection!.signerNpub]
+        }
+        try require(selfChannels.map(\.id) == [selfChannel.id], "Reopening self DM creates no duplicate")
+        try snapshot(appWindow, model: model, name: "solo-self-reused-composer")
+        print("SOLO_ROUTE_PASS self creation and reuse: exact channel path and rendered production channel composer; inbox absent")
         // Add only local fixture channels to force real scrolling through a long scope.
         if let store = model.store, let workspace = model.selectedWorkspace {
             let channels = try (0..<80).map { index -> ChannelRecord in
