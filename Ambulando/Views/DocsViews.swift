@@ -305,6 +305,10 @@ struct DocumentView: View {
     @State private var automaticEditing = true
     @State private var openingEditor: Task<Void, Never>?
     @State private var openingGeneration = UUID()
+    /// Edit access is being checked for longer than a moment: the reader says so and offers Cancel.
+    @State private var openingSlow = false
+    /// This device's unsaved draft as read-only text while edit access is checked (nothing is editable or published).
+    @State private var openingPreview: String?
     @State private var comment = ""
     @State private var anchor: DocumentAnchor?
     @State private var replyTo: CommentRecord?
@@ -546,6 +550,7 @@ struct DocumentView: View {
             wiki.isVisible = false
             openingGeneration = UUID()
             openingEditor?.cancel(); openingEditor = nil
+            openingSlow = false; openingPreview = nil
             if let leaving = editor {
                 editor = nil; wiki.editor = nil
                 Task { await leaving.flush(); leaving.close() }
@@ -731,11 +736,24 @@ struct DocumentView: View {
         let generation = UUID()
         openingGeneration = generation
         openingEditor = Task {
-            defer { if openingGeneration == generation { openingEditor = nil } }
+            defer { if openingGeneration == generation { openingEditor = nil; openingSlow = false; openingPreview = nil } }
             await created.load()
+            // A held inspection or lease must not hide the local draft or trap the user: after a moment the reader
+            // shows the draft as read-only text with Copy, and Cancel stops the opening.
+            let slow = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, openingGeneration == generation, editor == nil else { return }
+                openingSlow = true
+                guard let draft = snapshot.value.draft else { return }
+                let text = await Task.detached(priority: .userInitiated) { DocumentBody(bytes: draft.body, contentType: draft.contentType).markdown }.value
+                guard !Task.isCancelled, openingGeneration == generation, editor == nil, model.isUnlocked else { return }
+                openingPreview = text
+            }
             // Resolve known permission denial before displaying an editable surface.
             // Transport failures still permit the existing durable offline draft flow.
             let allowed = await created.prepareOpening()
+            slow.cancel()
+            // A cancelled or superseded opening closes its model, which releases any lease that arrives late.
             guard !Task.isCancelled, openingGeneration == generation, allowed, model.isUnlocked else { created.close(); return }
             #if os(macOS)
             guard windowScopeActive else { created.close(); return }
@@ -750,6 +768,42 @@ struct DocumentView: View {
             created.holdLease()
         }
 
+    }
+
+    /// Stops checking edit access. The check's late answer is discarded and a late lease is released.
+    private func cancelOpening() {
+        openingGeneration = UUID()
+        openingEditor?.cancel(); openingEditor = nil
+        openingSlow = false; openingPreview = nil
+        automaticEditing = false
+    }
+
+    @ViewBuilder private var openingStatus: some View {
+        if openingSlow, openingEditor != nil, editor == nil {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Checking edit access… You can keep reading or leave this page.").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+                Spacer(minLength: 0)
+                Button("Cancel") { cancelOpening() }.accessibilityIdentifier("doc.opening.cancel")
+            }
+            .accessibilityElement(children: .contain).accessibilityIdentifier("doc.opening.status")
+            if let openingPreview {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Unsaved draft on this \(Device.name) — read-only until edit access is confirmed").font(.amb(.footnote).weight(.semibold))
+                        Spacer(minLength: 0)
+                        Button("Copy") { Pasteboard.copy(openingPreview); actionMessage = "Draft text copied." }
+                            .accessibilityIdentifier("doc.opening.preview.copy")
+                    }
+                    ScrollView { Text(openingPreview).font(.amb(.body)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                        .frame(maxHeight: 320)
+                        .accessibilityIdentifier("doc.opening.preview.text")
+                }
+                .padding(12)
+                .background(Amb.muted, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityElement(children: .contain).accessibilityIdentifier("doc.opening.preview")
+            }
+        }
     }
 
     @ViewBuilder private var readerLayout: some View {
@@ -874,7 +928,8 @@ struct DocumentView: View {
                 Text([snapshot.value.choice.scopeName(doc.scopeId), snapshot.value.choice.channelName(doc.channelId).map { "#\($0)" }, ChatTime.label(doc.updatedAt)]
                     .compactMap { $0 }.joined(separator: " · ")).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
             }
-            if let draft = snapshot.value.draft {
+            openingStatus
+            if let draft = snapshot.value.draft, openingPreview == nil {
                 Button { beginEditing() } label: {
                     Notice(tone: draft.state == .recovery || draft.state == .conflict ? .warning : .info,
                            text: draft.lastError ?? "You have unsaved edits on this \(Device.name). Continue editing to save or discard them.")

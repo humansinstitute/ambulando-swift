@@ -116,6 +116,97 @@ extension MacThreadRegression {
         _ = try await prepare()
     }
 
+    /// Build 194: while thread artefact preparation is held, the native composer stays usable. The press-time text is
+    /// what is sent; text typed meanwhile stays in the field and in the durable draft.
+    static func heldPreparationSend(_ window: NSWindow, store: LocalStore, connection: ConnectionRecord, target: ChatTarget,
+                                    reply: NSTextView, tab: MacThreadArtefactTab) async throws {
+        func draftText() async -> String? { (try? await store.reader.draft(target))?.text }
+        func replace(_ text: String) async throws {
+            window.makeFirstResponder(reply); reply.selectAll(nil)
+            reply.insertText(text, replacementRange: reply.selectedRange())
+            for _ in 0..<40 { if await draftText() == text { return }; await settle() }
+            throw Failure(description: "draft save for \(text)")
+        }
+        let original = reply.string, pressed = "held preparation send 194", newer = pressed + " plus typing while held"
+        try await replace(pressed)
+        let saved = tab.prepare
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        tab.prepare = {
+            for await _ in gate { break }
+            guard let saved else { throw ArtefactChatContext.ContextError.unresolved }
+            return try await saved()
+        }
+        defer { tab.prepare = saved }
+        let started = ContinuousClock.now
+        try press(window, "composer.send"); await settle()
+        window.makeFirstResponder(reply)
+        reply.setSelectedRange(NSRange(location: reply.string.utf16.count, length: 0))
+        reply.insertText(" plus typing while held", replacementRange: reply.selectedRange())
+        await settle()
+        try require(reply.string == newer, "composer accepts typing while artefact preparation is held: \(reply.string)")
+        for _ in 0..<40 { if await draftText() == newer { break }; await settle() }
+        let heldDraft = await draftText()
+        try require(heldDraft == newer, "typing during held preparation reaches the durable draft")
+        print("HELD_PREP_DRAFT_DURABLE_MS \(Int((ContinuousClock.now - started) / .milliseconds(1)))")
+        print("HELD_PREP_STATUS_VISIBLE \(find(window, "composer.pending.status") != nil)")
+        let queued = try await store.reader.outbox(connectionId: connection.id, signerNpub: connection.signerNpub)
+        try require(!queued.contains { $0.body == pressed }, "nothing is queued while preparation is held")
+        release.yield(); release.finish()
+        var sent = false
+        for _ in 0..<80 {
+            let messages = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: target.threadId ?? "", limit: 500)
+            let outbox = try await store.reader.outbox(connectionId: connection.id, signerNpub: connection.signerNpub)
+            if messages.contains(where: { $0.body == pressed }) || outbox.contains(where: { $0.body == pressed }) { sent = true; break }
+            await settle()
+        }
+        try require(sent, "the press-time text is sent after preparation")
+        let messages = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: target.threadId ?? "", limit: 500)
+        try require(!messages.contains { $0.body == newer }, "typing during preparation is not sent with the pending message")
+        try require(reply.string == newer, "newer text stays in the composer after the send")
+        let keptDraft = await draftText()
+        try require(keptDraft == newer, "newer text stays in the durable draft after the send")
+        print("PASS: held artefact preparation keeps the composer usable and sends the press-time snapshot")
+        try await replace(original)
+    }
+
+    /// Build 194: Cancel send while artefact preparation is held. Nothing is queued after the release, the draft keeps
+    /// the text, and the conversation can send again.
+    static func heldPreparationCancel(_ window: NSWindow, store: LocalStore, connection: ConnectionRecord, target: ChatTarget,
+                                      reply: NSTextView, tab: MacThreadArtefactTab) async throws {
+        func draftText() async -> String? { (try? await store.reader.draft(target))?.text }
+        let original = reply.string, pressed = "held preparation cancel 194"
+        window.makeFirstResponder(reply); reply.selectAll(nil)
+        reply.insertText(pressed, replacementRange: reply.selectedRange())
+        for _ in 0..<40 { if await draftText() == pressed { break }; await settle() }
+        let saved = tab.prepare
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        tab.prepare = {
+            for await _ in gate { break }
+            guard let saved else { throw ArtefactChatContext.ContextError.unresolved }
+            return try await saved()
+        }
+        defer { tab.prepare = saved }
+        try press(window, "composer.send")
+        var cancel: NSObject?
+        for _ in 0..<40 { cancel = find(window, "composer.pending.cancel"); if cancel != nil { break }; await settle() }
+        try require(cancel != nil, "Cancel send is offered while preparation is held")
+        try press(window, "composer.pending.cancel"); await settle()
+        try require(store.sends.entry(target)?.phase == .cancelled, "Cancel before the commit point is accepted")
+        release.yield(); release.finish()
+        for _ in 0..<40 { if store.sends.entry(target) == nil { break }; await settle() }
+        try require(store.sends.entry(target) == nil, "the cancelled send ends once preparation finishes")
+        let queued = try await store.reader.outbox(connectionId: connection.id, signerNpub: connection.signerNpub)
+        let messages = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: target.threadId ?? "", limit: 500)
+        try require(!queued.contains { $0.body == pressed } && !messages.contains { $0.body == pressed }, "a cancelled send queues nothing")
+        try require(reply.string == pressed, "the composer keeps the cancelled text")
+        let kept = await draftText()
+        try require(kept == pressed, "the durable draft keeps the cancelled text")
+        print("PASS: Cancel send during held artefact preparation queues nothing and keeps the draft")
+        window.makeFirstResponder(reply); reply.selectAll(nil)
+        reply.insertText(original, replacementRange: reply.selectedRange())
+        for _ in 0..<40 { if await draftText() == (original.isEmpty ? nil : original) { break }; await settle() }
+    }
+
     static func threadArtefactsCheck(_ window: NSWindow, model: AppModel) async throws {
         guard let workspace = model.selectedWorkspace, let store = model.store, let connection = model.connection,
               let fixture = model.fixture else { throw Failure(description: "fixture only") }
@@ -237,6 +328,8 @@ extension MacThreadRegression {
         boardTab.prepare = savedPrepare
         _ = try await state.prepare(target: target)
         await settle()
+        try await heldPreparationSend(window, store: store, connection: connection, target: target, reply: reply, tab: boardTab)
+        try await heldPreparationCancel(window, store: store, connection: connection, target: target, reply: reply, tab: boardTab)
         // Deliver a synthetic editing peer's change to the real mounted board, then send through the native composer.
         guard let sync = model.sync else { throw Failure(description: "fixture sync") }
         let reference = try await sync.artefactBoard(connection, workspace, fileId: f.board)

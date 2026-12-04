@@ -132,9 +132,11 @@ public struct OutboxSender: Sendable {
     public static let waitingMessage = "Waiting for this workspace's connection to be verified; it will send automatically."
 
     /// Composes a message into the outbox (clearing that draft) and starts sending if unlocked.
+    /// `draftRevision` is the revision the press-time snapshot was saved as: later typing in the draft is then kept.
     @discardableResult
     public func send(text: String, mentions selected: [Mention], target: ChatTarget, connection: ConnectionRecord,
-                     workspace: WorkspaceRecord, attachments: [PendingAttachment] = [], artefactContext: Data? = nil) async throws -> OutboxItem? {
+                     workspace: WorkspaceRecord, attachments: [PendingAttachment] = [], artefactContext: Data? = nil,
+                     draftRevision: Int64? = nil) async throws -> OutboxItem? {
         guard target.connectionId == connection.id, target.workspaceId == workspace.id else { throw TowerError.unsafePath }
         let (encoded, mentions) = MentionCodec.encode(text: text, selected: selected)
         let body = OutboxRequest.normalizedBody(encoded)
@@ -142,7 +144,8 @@ public struct OutboxSender: Sendable {
         // A pasted item still uploading would otherwise be sent as its placeholder text.
         guard !UploadToken.contains(in: body) else { throw ComposerUploadError.unresolved }
         let item = try await store.writer.enqueueSend(target: target, origin: connection.origin, signerNpub: connection.signerNpub,
-                                                      appNpub: workspace.appNpub, body: body, mentions: mentions, attachments: attachments, artefactContext: artefactContext)
+                                                      appNpub: workspace.appNpub, body: body, mentions: mentions, attachments: attachments, artefactContext: artefactContext,
+                                                      draftRevision: draftRevision)
         await kick(connection)
         return item
     }

@@ -60,7 +60,7 @@ public struct ConnectionRecord: Sendable, Equatable, Identifiable, Codable {
 }
 
 enum Schema {
-    static let version = 13
+    static let version = 14
 
     static func migrate(_ db: SQLiteConnection) throws {
         let current = try db.userVersion
@@ -169,6 +169,7 @@ enum Schema {
                     try db.execute("ALTER TABLE view_states ADD COLUMN \(name) \(definition)")
                 }
             }
+            if current < 14 { try migrateV14(db) }
             try db.execute("PRAGMA user_version = \(version)")
         }
     }
@@ -692,6 +693,8 @@ public final class LocalStore: Sendable {
     public let reader: StoreReader
     public let changes: ChangeCoalescer
     public let path: String
+    /// One pending composer send per conversation, shared by every window and composer of this store.
+    public let sends = ComposerSendGate()
 
     public init(directory: URL, coalesceInterval: Duration = .milliseconds(100)) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

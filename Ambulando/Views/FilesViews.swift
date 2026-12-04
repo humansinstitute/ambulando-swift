@@ -516,125 +516,84 @@ struct HTMLSourceSheet: View {
     @Environment(\.dismiss) private var dismiss
     let file: FileRecord
     let workspace: WorkspaceRecord
-    @State private var versions: [BoardVersion] = []
-    @State private var base = ""
-    @State private var selected = ""
-    @State private var source = ""
-    @State private var message: String?
-    @State private var busy = false
-    @State private var ready = false
-    @State private var loadedSource = ""
-    @State private var draftConnectionId: String?
-    @State private var draftBoundary: WorkspaceBoundary?
-    @State private var legacyRecovery: HTMLSourceDraftStore.Draft?
+    /// Bound to the exact connection and workspace boundary that opened the sheet.
+    @State private var editing: HTMLSourceEditing?
     @State private var confirmLegacy = false
     private var canWrite: Bool {
         let row = (try? JSONSerialization.jsonObject(with: file.raw)) as? [String: Any]
         return model.isUnlocked && row?["can_write"] as? Bool == true
     }
-    private var draftStore: HTMLSourceDraftStore? {
-        guard let id = draftConnectionId, let boundary = draftBoundary else { return nil }
-        return HTMLSourceDraftStore(directory: BoardRegistry.draftsDirectory(id, dataDirectory: model.fixture?.directory),
-                                    boundary: boundary, fileId: file.id, allowLegacy: model.fixture == nil)
-    }
-    private var draftURL: URL? { draftStore?.url }
-    private func keepDraft() {
-        guard ready, let url = draftURL, model.isUnlocked, model.connection?.id == draftConnectionId, model.selectedWorkspaceBoundary == draftBoundary, model.selectedWorkspaceId == workspace.id else { return }
-        if source == loadedSource { try? FileManager.default.removeItem(at: url); return }
-        do {
-            try draftStore?.save(.init(base: base, source: source))
-        } catch { message = "Could not keep a recovery draft: \(error.localizedDescription)" }
-    }
     var body: some View {
         NavigationStack {
-            VStack {
-                Picker("Version", selection: $selected) {
-                    ForEach(versions) { Text("Version \($0.number)").tag($0.id) }
-                }.disabled(busy || (ready && source != loadedSource))
-                Text("Viewing an older version loads its source as a draft. Save publishes a new revision.")
-                    .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                TextEditor(text: $source).font(.amb(.body, design: .monospaced)).disabled(!ready || busy || !canWrite)
-                if let message { Text(message).foregroundStyle(Amb.warning).padding(8) }
-                if legacyRecovery != nil {
-                    Button("Review older recovery draft…") { confirmLegacy = true }.disabled(!ready || busy)
-                    Text("An older draft for this connection and File has no saved application boundary. Review it before saving; its original copy is kept.").font(.amb(.caption))
-                }
-                if ready && source != loadedSource {
-                    Text("Your draft is kept on close. Save before browsing another revision.").font(.amb(.caption))
-                    Button("Keep draft on latest revision…") { Task { await rebase() } }.disabled(busy)
-                }
-            }.padding()
+            Group {
+                if let editing { content(editing) } else { ProgressView() }
+            }
+            .padding()
             .navigationTitle("HTML source & history")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save revision") { Task { await save() } }.disabled(!ready || busy || !canWrite) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save revision") { Task { if await editing?.save() == true { dismiss() } } }
+                        .disabled(!(editing?.canSave ?? false) || !canWrite)
+                }
             }
-            .task { await load() }
-            .onChange(of: selected) { _, id in if ready { Task { await read(id) } } }
-            .onChange(of: source) { _, _ in keepDraft() }
-            .onDisappear { keepDraft() }
+            .task { await open() }
+            .onDisappear { editing?.persist() }
         }
         .frame(minWidth: 300, minHeight: 400)
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(editing?.busy ?? false)
         .confirmationDialog("Load the older draft for review?", isPresented: $confirmLegacy, titleVisibility: .visible) {
-            Button("Load draft for review") {
-                guard let recovery = legacyRecovery, model.selectedWorkspaceBoundary == draftBoundary, model.isUnlocked else { return }
-                base = recovery.base; source = recovery.source; legacyRecovery = nil
-                keepDraft()
-                message = "Older source loaded for review. Nothing is published until Save revision. The original recovery copy is kept."
-            }
+            Button("Load draft for review") { editing?.reviewLegacy() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This replaces the source currently in the editor. The older file did not record which application owned it. Verify its content before publishing.") }
     }
-    private func load() async {
-        guard let sync = model.sync, let c = model.connection, model.selectedWorkspaceId == workspace.id else { return }
-        draftConnectionId = c.id
-        draftBoundary = model.selectedWorkspaceBoundary
-        do {
-            let recovery = draftStore?.load()
-            legacyRecovery = draftStore?.legacyForReview()
-            let history = try await sync.htmlHistory(c, workspace, fileId: file.id)
-            guard model.connection?.id == c.id, model.selectedWorkspaceId == workspace.id, model.selectedWorkspaceBoundary == draftBoundary else { return }
-            versions = history.versions; base = history.currentVersionId ?? ""; selected = base
-            await read(base)
-            guard model.selectedWorkspaceBoundary == draftBoundary, model.canRead else { return }
-            if let recovery {
-                base = recovery.base; source = recovery.source; ready = true; message = "Recovered your unsaved source. Save checks its original revision."
+
+    @ViewBuilder private func content(_ editing: HTMLSourceEditing) -> some View {
+        @Bindable var editing = editing
+        VStack {
+            Picker("Version", selection: Binding(get: { editing.selected }, set: { editing.select($0) })) {
+                ForEach(editing.versions) { Text("Version \($0.number)").tag($0.id) }
+            }.disabled(editing.busy || !editing.historyLoaded || (editing.ready && editing.dirty))
+            Text("Viewing an older version loads its source as a draft. Save publishes a new revision.")
+                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+            if editing.historyLoading && editing.recoveredLocal {
+                Label("Checking saved versions… your recovered source can be read, copied and edited meanwhile.", systemImage: "clock")
+                    .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("htmlsource.recovery.checking")
             }
-        } catch { message = error.localizedDescription }
-    }
-    private func read(_ id: String) async {
-        guard let sync = model.sync, let c = model.connection, let version = versions.first(where: { $0.id == id }) else { return }
-        busy = true; ready = false
-        defer { busy = false }
-        do {
-            let text = try await sync.htmlSource(c, workspace, fileId: file.id, version: version)
-            guard model.connection?.id == c.id, model.selectedWorkspaceId == workspace.id, model.selectedWorkspaceBoundary == draftBoundary else { return }
-            source = text; loadedSource = source; ready = true; message = nil
+            // Plain text only: recovered source is never rendered or executed here.
+            TextEditor(text: $editing.source).font(.amb(.body, design: .monospaced)).disabled(!editing.ready || editing.busy || !canWrite)
+                .accessibilityIdentifier("htmlsource.editor")
+            if let message = editing.message { Text(message).foregroundStyle(Amb.warning).padding(8) }
+            if editing.historyFailed {
+                Button("Retry loading versions") { Task { await editing.loadHistory() } }.disabled(editing.historyLoading)
+                    .accessibilityIdentifier("htmlsource.history.retry")
+            }
+            if editing.legacyRecovery != nil {
+                Button("Review older recovery draft…") { confirmLegacy = true }.disabled(!editing.ready || editing.busy)
+                Text("An older draft for this connection and File has no saved application boundary. Review it before saving; its original copy is kept.").font(.amb(.caption))
+            }
+            if editing.ready && editing.dirty {
+                Text("Your draft is kept on close. Save before browsing another revision.").font(.amb(.caption))
+                Button("Keep draft on latest revision…") { Task { await editing.rebase() } }.disabled(editing.busy || !canWrite)
+            }
         }
-        catch { message = error.localizedDescription }
     }
-    private func rebase() async {
-        guard let sync = model.sync, let c = model.connection, model.selectedWorkspaceBoundary == draftBoundary, model.isUnlocked else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            let history = try await sync.htmlHistory(c, workspace, fileId: file.id)
-            guard model.selectedWorkspaceBoundary == draftBoundary, let current = history.currentVersionId else { return }
-            base = current; versions = history.versions; keepDraft()
-            message = "Your source is retained against the latest revision. Review it, then Save revision to publish."
-        } catch { message = error.localizedDescription }
-    }
-    private func save() async {
-        guard let sync = model.sync, let c = model.connection, !base.isEmpty, model.selectedWorkspaceBoundary == draftBoundary, model.isUnlocked else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            try await sync.saveHTML(c, workspace, fileId: file.id, base: base, source: source, title: file.displayName)
-            guard model.selectedWorkspaceBoundary == draftBoundary else { return }
-            if let url = draftURL { try? FileManager.default.removeItem(at: url) }
-            ready = false
-            dismiss()
-        } catch { keepDraft(); message = "Save failed; your source remains here. \(error.localizedDescription)" }
+
+    private func open() async {
+        guard editing == nil, let sync = model.sync, let connection = model.connection, model.selectedWorkspaceId == workspace.id,
+              let boundary = model.selectedWorkspaceBoundary else { return }
+        let fileId = file.id, title = file.displayName, workspace = workspace, model = model
+        let store = HTMLSourceDraftStore(directory: BoardRegistry.draftsDirectory(connection.id, dataDirectory: model.fixture?.directory),
+                                         boundary: boundary, fileId: fileId, allowLegacy: model.fixture == nil)
+        let loader = HTMLSourceEditing.Loader(
+            history: { try await sync.htmlHistory(connection, workspace, fileId: fileId) },
+            source: { try await sync.htmlSource(connection, workspace, fileId: fileId, version: $0) },
+            save: { base, source in try await sync.saveHTML(connection, workspace, fileId: fileId, base: base, source: source, title: title) })
+        let created = HTMLSourceEditing(store: store, loader: loader,
+            current: { model.connection?.id == connection.id && model.selectedWorkspaceId == workspace.id && model.selectedWorkspaceBoundary == boundary && model.canRead },
+            canPersist: { model.isUnlocked && model.connection?.id == connection.id && model.selectedWorkspaceId == workspace.id && model.selectedWorkspaceBoundary == boundary })
+        editing = created
+        await created.open()
     }
 }

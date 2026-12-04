@@ -60,7 +60,7 @@ the desktop workspace and its context capture are a parity gap on those platform
 
 ## Send contract
 
-Send removes editor focus, disables workspace interaction, flushes each open editor and
+Send removes editor focus, disables artefact workspace interaction, flushes each open editor and
 waits for successful canonical saves. Pending HTML source recovery is saved against its
 original base. Pending whiteboard drafts are saved even when the selected view is a pinned
 historical revision; that historical selection remains unchanged. Conflicts, offline saves,
@@ -71,6 +71,22 @@ reading it again still requires successful authorized loading.
 The app then validates the captured selections and holds the barrier through durable outbox
 insertion. The draft is separate from the generated context. Queue failure restores only the
 original user draft; retries reuse the existing frozen request and idempotency key.
+
+The composer captures the message (text, mentions, staged attachments) when Send is pressed and
+saves exactly that as the durable draft, recording its draft revision. Artefact preparation may
+wait on the network; the composer stays usable for that and every other conversation. The
+enqueue sends the press-time snapshot to the captured workspace's own outbox and clears the stored
+draft only if its revision is unchanged. Text typed during preparation is newer draft text and
+is kept. Only the attachments the queued message took leave the draft, and a staged attachment
+owned by an unsent message is never written back to a draft. One send per conversation of the
+store is pending at a time (`ComposerSendGate`, shared by every window and by a composer recreated
+after navigation), and any composer of the conversation shows and can cancel it. Cancel send lets
+preparation that is already running finish, so an artefact publish whose acceptance is uncertain
+is never abandoned. The send has one commit point, after preparation and every local draft write
+it waits for: Cancel, unlock, signer identity and the captured workspace's enabled entry are
+checked there, and Cancel is no longer offered after it. A send cancelled or refused at that point
+queues nothing, shows a notice when refused, and leaves the draft untouched. It never goes to the
+selected workspace instead.
 
 The visible and kind-33358-signed body contains only user text under existing trimming and
 mention-token semantics. Generated prose/JSON is never appended. The existing generic message

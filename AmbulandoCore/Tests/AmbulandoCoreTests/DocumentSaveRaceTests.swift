@@ -255,6 +255,33 @@ extension WorkTests {
         XCTAssertTrue(transport.recorded.contains { $0.url?.path.hasSuffix("/renew") == true }, "authority is verified before publishing the loaded base")
     }
 
+    /// Cancelling a held "Checking edit access" closes the opening editor (release of its session). The lease that
+    /// arrives afterwards is released at once and never becomes editing authority.
+    func testCancelledOpeningReleasesLeaseThatArrivesLate() async throws {
+        for (method, suffix) in [("GET", "/edit-leases"), ("POST", "/acquire")] {
+            let h = try await WorkHarness.make()
+            let (id, _) = seedDoc(h)
+            let gate = PausedDocumentTransport(h.transport, method: method, suffix: suffix)
+            let saver = DocumentSaver(store: h.store, identity: h.chat.identity, transport: gate)
+            let session = UUID().uuidString.lowercased()
+            let opening = Task { try await saver.acquire(h.connection, h.workspace, docId: id, editorSessionId: session) }
+            try await gate.waitUntilPaused()
+            await saver.release(h.connection, h.workspace, docId: id, editorSessionId: session)   // DocEditorModel.close()
+            await gate.resume()
+            do { _ = try await opening.value; XCTFail("held \(method) \(suffix): late lease became editing authority") }
+            catch is LeaseError { }
+            let held = await saver.hasLease(workspaceId: h.workspace.id, docId: id)
+            XCTAssertFalse(held, "held \(method) \(suffix)")
+            if method == "POST" {
+                XCTAssertTrue(h.transport.recorded.contains { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/release") == true },
+                              "the late lease is released on the server")
+            } else {
+                XCTAssertFalse(h.transport.recorded.contains { $0.url?.path.hasSuffix("/acquire") == true },
+                               "a closed opening does not acquire after a held inspection")
+            }
+        }
+    }
+
     func testLockForgetsInflightAcquireWithoutPermanentlyBlockingBackgroundOperations() async throws {
         let h = try await WorkHarness.make()
         let (id, _) = seedDoc(h)

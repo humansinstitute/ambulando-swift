@@ -9,6 +9,8 @@ Collapsing the panel deliberately widens the page; selecting or clearing text do
 iPhone/iPad retain their compact status and comments sheet. The iOS sheet observes the captured anchor before its
 first presentation, so the composer immediately shows the selected quote.
 
+Edit first checks edit access (inspection and lease) before the editor appears. A known 403 keeps the reader read only; a transport failure still opens the durable offline draft flow. If the check is held for more than a moment, the reader says so and offers Cancel. It also shows this device's unsaved draft as read-only text with Copy. Cancel and navigation close the opening editor, so a lease that arrives late is released and never becomes editing authority. Editing before the check answers is not offered: the edit protocol (lease or concurrent) is chosen by that check.
+
 Active native editors checkpoint changed documents every minute. Local SQLite drafts remain durable while offline. An authorized person can explicitly take over from another person or device; Tower checks write access rather than client-side holder identity. The existing `document_edit_session_v1` contract controls explicit takeover: preserve local divergent work as a typed Tower recovery, acquire against the observed lease, and load the latest canonical body and title. If the other lease has expired, the same explicit action starts a fresh session using the existing acquire contract. A superseded editor never regains authority through autosave.
 
 When another editor holds authority, use **Take over editing…** and confirm preservation

@@ -24,8 +24,11 @@ public struct Draft: Sendable, Equatable {
     public let updatedAt: Date?
     /// Staged attachments (pasted text files, photos) kept with the text until the message is sent.
     public let attachments: [PendingAttachment]
-    public init(text: String, mentions: [Mention], updatedAt: Date? = nil, attachments: [PendingAttachment] = []) {
-        self.text = text; self.mentions = mentions; self.updatedAt = updatedAt; self.attachments = attachments
+    /// The stored draft's write revision: every draft write takes the next value of one store-wide sequence, so a
+    /// send captured at press time can tell whether the user typed since (nil until read from the store).
+    public let revision: Int64?
+    public init(text: String, mentions: [Mention], updatedAt: Date? = nil, attachments: [PendingAttachment] = [], revision: Int64? = nil) {
+        self.text = text; self.mentions = mentions; self.updatedAt = updatedAt; self.attachments = attachments; self.revision = revision
     }
 }
 
@@ -138,19 +141,47 @@ public struct PendingAttachment: Sendable, Equatable, Codable, Hashable, Identif
 extension StoreWriter {
     // MARK: Drafts
 
-    /// Saves (or clears, when empty) the composer state for one target.
-    public func saveDraft(_ target: ChatTarget, _ draft: Draft) async throws {
-        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.mentions.isEmpty && draft.attachments.isEmpty {
-            try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)])
-        } else {
+    /// Saves (or clears, when empty) the composer state for one target. Returns the stored revision (nil when cleared).
+    /// A staged attachment already owned by a queued message of this conversation is never written back to the draft:
+    /// a save captured just before a send cannot give one attachment two owners.
+    @discardableResult
+    public func saveDraft(_ target: ChatTarget, _ draft: Draft) async throws -> Int64? {
+        let revision: Int64? = try db.transaction {
+            let queued = try queuedAttachmentIds(target)
+            let attachments = draft.attachments.filter { !queued.contains($0.id) }
+            if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.mentions.isEmpty && attachments.isEmpty {
+                try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)])
+                return nil
+            }
+            let revision = try nextDraftRevision()
             try db.prepare("""
-            INSERT INTO drafts(key, connection_id, workspace_id, channel_id, thread_id, text, mentions, updated_at, attachments) VALUES(?,?,?,?,?,?,?,?,?)
+            INSERT INTO drafts(key, connection_id, workspace_id, channel_id, thread_id, text, mentions, updated_at, attachments, revision) VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(key) DO UPDATE SET text = excluded.text, mentions = excluded.mentions, updated_at = excluded.updated_at,
-                                           attachments = excluded.attachments
+                                           attachments = excluded.attachments, revision = excluded.revision
             """).run([.text(target.draftKey), .text(target.connectionId), .text(target.workspaceId), .text(target.channelId), target.threadId.sql,
-                      .text(draft.text), .text(JSONText.mentions(draft.mentions)), .text(draftStamp()), .text(JSONText.attachments(draft.attachments))])
+                      .text(draft.text), .text(JSONText.mentions(draft.mentions)), .text(draftStamp()), .text(JSONText.attachments(attachments)),
+                      .int(revision)])
+            return revision
         }
         await emit([ChangeKey(.drafts, target.workspaceId)])
+        return revision
+    }
+
+    /// The next value of the store-wide draft sequence. It never goes back, even when a draft row is deleted.
+    func nextDraftRevision() throws -> Int64 {
+        try db.execute("UPDATE draft_sequence SET value = value + 1 WHERE id = 1")
+        let s = try db.prepare("SELECT value FROM draft_sequence WHERE id = 1")
+        guard try s.step() else { throw SQLiteError(code: -1, message: "draft sequence missing") }
+        return s.int(0)
+    }
+
+    /// Staged attachment ids held by unsent messages of one conversation.
+    private func queuedAttachmentIds(_ target: ChatTarget) throws -> Set<String> {
+        let s = try db.prepare("SELECT attachments FROM outbox WHERE connection_id = ? AND workspace_id = ? AND channel_id = ? AND thread_id IS ?")
+        try s.bind([.text(target.connectionId), .text(target.workspaceId), .text(target.channelId), target.threadId.sql])
+        var ids = Set<String>()
+        while try s.step() { ids.formUnion(JSONText.attachments(s.text(0)).map(\.id)) }
+        return ids
     }
 
     /// Replaces the first `token` in one target's stored draft (read and written in this writer step, so no other
@@ -160,7 +191,10 @@ extension StoreWriter {
         let s = try db.prepare("SELECT text FROM drafts WHERE key = ?")
         try s.bind([.text(target.draftKey)])
         guard try s.step(), let text = s.text(0), let next = ComposerText.replacing(token, with: replacement, in: text, selection: nil) else { return false }
-        try db.prepare("UPDATE drafts SET text = ?, updated_at = ? WHERE key = ?").run([.text(next.text), .text(draftStamp()), .text(target.draftKey)])
+        try db.transaction {
+            try db.prepare("UPDATE drafts SET text = ?, updated_at = ?, revision = ? WHERE key = ?")
+                .run([.text(next.text), .text(draftStamp()), .int(try nextDraftRevision()), .text(target.draftKey)])
+        }
         await emit([ChangeKey(.drafts, target.workspaceId)])
         return true
     }
@@ -169,9 +203,13 @@ extension StoreWriter {
 
     /// Moves a composed message into the outbox and clears that target's draft in one transaction:
     /// the text is never held only in memory between the two.
+    ///
+    /// With `draftRevision` (the revision the press-time snapshot was saved as), the draft is cleared only if it is
+    /// unchanged. A newer draft is the user's later typing: it is kept, minus the attachments this message now owns.
     @discardableResult
     public func enqueueSend(id: String = UUID().uuidString.lowercased(), target: ChatTarget, origin: String, signerNpub: String, appNpub: String,
-                            body: String, mentions: [Mention], attachments: [PendingAttachment] = [], artefactContext: Data? = nil) async throws -> OutboxItem {
+                            body: String, mentions: [Mention], attachments: [PendingAttachment] = [], artefactContext: Data? = nil,
+                            draftRevision: Int64? = nil) async throws -> OutboxItem {
         if let artefactContext { _ = try ArtefactChatContext.validate(artefactContext, for: target) }
         let stamp = now()
         try db.transaction {
@@ -183,13 +221,33 @@ extension StoreWriter {
                       .text(target.channelId), target.threadId.sql, .int(target.threadId == nil ? 1 : 0), .text(body),
                       .text(JSONText.mentions(mentions)), .text(OutboxState.awaitingSignature.rawValue), .text(stamp), .text(stamp),
                       .text(JSONText.attachments(attachments)), artefactContext.map { .blob($0) } ?? .null])
-            try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)])
+            if let draftRevision { try handOffDraft(target, snapshotRevision: draftRevision, sent: Set(attachments.map(\.id))) }
+            else { try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)]) }
         }
         await emit([ChangeKey(.outbox, target.workspaceId, chatScope: .conversation(channelId: target.channelId, threadId: target.threadId)), ChangeKey(.drafts, target.workspaceId)])
         return OutboxItem(id: id, connectionId: target.connectionId, origin: origin, signerNpub: signerNpub, workspaceId: target.workspaceId,
                           appNpub: appNpub, channelId: target.channelId, threadId: target.threadId, createThread: target.threadId == nil,
                           body: body, mentions: mentions, request: nil, state: .awaitingSignature, attempts: 0, lastStatus: nil, lastCode: nil,
                           lastError: nil, createdAt: stamp, attachments: attachments, artefactContext: artefactContext)
+    }
+
+    private func handOffDraft(_ target: ChatTarget, snapshotRevision: Int64, sent: Set<String>) throws {
+        let s = try db.prepare("SELECT text, mentions, attachments, revision FROM drafts WHERE key = ?")
+        try s.bind([.text(target.draftKey)])
+        guard try s.step() else { return }
+        let text = s.text(0) ?? "", mentions = JSONText.mentions(s.text(1)), stored = JSONText.attachments(s.text(2))
+        if s.int(3) == snapshotRevision {
+            try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)])
+            return
+        }
+        let remaining = stored.filter { !sent.contains($0.id) }
+        guard remaining.count != stored.count else { return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mentions.isEmpty && remaining.isEmpty {
+            try db.prepare("DELETE FROM drafts WHERE key = ?").run([.text(target.draftKey)])
+        } else {
+            try db.prepare("UPDATE drafts SET attachments = ?, updated_at = ?, revision = ? WHERE key = ?")
+                .run([.text(JSONText.attachments(remaining)), .text(draftStamp()), .int(try nextDraftRevision()), .text(target.draftKey)])
+        }
     }
 
     /// Records upload progress for an unsigned row's attachments (never after the request is frozen).
@@ -251,10 +309,11 @@ extension StoreWriter {
                 // Uploads are redone for the restored draft: the storage objects of an unsent message are not reused.
                 let restored = item.attachments.map { a -> PendingAttachment in var a = a; a.objectId = nil; a.uploadURL = nil; a.complete = false; return a }
                 try db.prepare("""
-                INSERT INTO drafts(key, connection_id, workspace_id, channel_id, thread_id, text, mentions, updated_at, attachments) VALUES(?,?,?,?,?,?,?,?,?)
+                INSERT INTO drafts(key, connection_id, workspace_id, channel_id, thread_id, text, mentions, updated_at, attachments, revision) VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(key) DO NOTHING
                 """).run([.text(item.target.draftKey), .text(item.connectionId), .text(item.workspaceId), .text(item.channelId), item.threadId.sql,
-                          .text(text), .text(JSONText.mentions(mentions)), .text(draftStamp()), .text(JSONText.attachments(restored))])
+                          .text(text), .text(JSONText.mentions(mentions)), .text(draftStamp()), .text(JSONText.attachments(restored)),
+                          .int(try nextDraftRevision())])
                 kept = db.changes > 0 && !item.attachments.isEmpty
             }
             try db.prepare("DELETE FROM outbox WHERE id = ?").run([.text(id)])
@@ -523,13 +582,13 @@ extension StoreReader {
     }
 
     public func draft(_ target: ChatTarget) throws -> Draft? {
-        let s = try db.prepare("SELECT text, mentions, updated_at, attachments FROM drafts WHERE key = ?")
+        let s = try db.prepare("SELECT text, mentions, updated_at, attachments, revision FROM drafts WHERE key = ?")
         try s.bind([.text(target.draftKey)])
         guard try s.step() else { return nil }
         let stamp = s.text(2)
         return Draft(text: s.text(0) ?? "", mentions: JSONText.mentions(s.text(1)),
                      updatedAt: stamp.flatMap { ISO8601DateFormatter.tower.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) },
-                     attachments: JSONText.attachments(s.text(3)))
+                     attachments: JSONText.attachments(s.text(3)), revision: s.int(4))
     }
 
     public func members(workspaceId: String, includingRemoved: Bool = false) throws -> [MemberRecord] {

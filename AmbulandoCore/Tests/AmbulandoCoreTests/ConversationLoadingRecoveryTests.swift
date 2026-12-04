@@ -113,7 +113,7 @@ final class ConversationLoadingRecoveryTests: XCTestCase {
         let version = try await reopened.writer.schemaVersion()
         let draft = try await reopened.reader.draft(target)
         let item = try await reopened.reader.outboxItem(id: pending.id)
-        XCTAssertEqual(version, 13)
+        XCTAssertEqual(version, Schema.version)
         XCTAssertEqual(draft?.text, "retained draft")
         XCTAssertEqual(item?.body, "retained outbox")
         let titles = try db.prepare("SELECT COUNT(*) FROM search_index WHERE search_index MATCH 'title : retained' AND kind = 'thread'")

@@ -199,7 +199,7 @@ struct FamilyComposer: View {
                 @Bindable var composer = composer
                 ComposerAttachmentStrip(mentions: [], people: [], removeMention: { _ in }, attachments: $composer.attachments, staging: app.staging,
                                         text: "", workspace: workspace, removeUploaded: { _ in })
-                if let failure = composer.persistenceFailure {
+                if let failure = composer.persistenceFailure ?? composer.sendNotice {
                     FamilyNotice(tone: .error, text: failure).padding(.horizontal, 12).padding(.top, 6)
                 }
                 if let problem { FamilyNotice(tone: .warning, text: problem).padding(.horizontal, 12).padding(.top, 6).accessibilityIdentifier("family.send.problem") }

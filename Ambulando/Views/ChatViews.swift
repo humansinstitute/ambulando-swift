@@ -939,6 +939,22 @@ final class ComposerModel {
     /// text back. Only drafts written after the send (an Edit restore of a rejected message) are adopted.
     @ObservationIgnored private var sentAt: Date?
 
+    /// A send captured when Send was pressed: exactly this text, these mentions and attachments are sent, whatever is
+    /// typed while its thread artefacts are prepared. The field stays usable; typing after the press is newer draft text.
+    /// Its pending, cancelled or committing phase lives in the store's send gate, shared with every composer of the
+    /// conversation (other windows, or this one recreated after navigation).
+    struct PendingSend: Equatable {
+        let id: UUID
+        let text: String
+        let mentions: [Mention]
+        let attachments: [PendingAttachment]
+    }
+    private(set) var pendingSend: PendingSend?
+    /// Why the last send did not reach the outbox (shown on this composer; the text stays in the draft).
+    private(set) var sendNotice: String?
+    /// The draft revision the pending send's press-time text was saved as (nil when that save failed).
+    @ObservationIgnored private var pendingRevision: Task<Int64?, Never>?
+
     @ObservationIgnored let canonicalRevision: Bool
     @ObservationIgnored private var finished = false
     init(target: ChatTarget, store: LocalStore, revisionBody: String? = nil) {
@@ -967,6 +983,13 @@ final class ComposerModel {
     /// A draft written to the store by someone other than this composer (for example "Edit" on a message that was
     /// not sent) is adopted when the composer is empty, so the text appears where the user is looking.
     func adopt(_ draft: Draft?) {
+        // Another composer of this conversation sent the stored draft (Send, then navigation before it was queued):
+        // an untouched copy of the sent text must not stay here to be sent twice.
+        if draft == nil, !edited, pendingSend == nil, !text.isEmpty || !attachments.isEmpty {
+            text = ""; mentions = []; attachments = []
+            edited = false
+            return
+        }
         guard let draft, text.isEmpty, attachments.isEmpty, !draft.text.isEmpty || !draft.attachments.isEmpty else { return }
         // An empty field can be an intentional local edit. A delayed read of its previous saved text must
         // not resurrect that text. A genuinely newer external draft (Edit on a rejected send) still restores.
@@ -1023,11 +1046,15 @@ final class ComposerModel {
         }
     }
 
+    private var currentDraft: Draft {
+        Draft(text: text, mentions: canonicalRevision ? CommentMentions.actors(in: text) : mentions.filter { text.contains($0.visible) }, attachments: attachments)
+    }
+
     func saveNow() {
         guard !finished else { return }
         debounce?.cancel()
         debounce = nil
-        let draft = Draft(text: text, mentions: canonicalRevision ? CommentMentions.actors(in: text) : mentions.filter { text.contains($0.visible) }, attachments: attachments), target = target, store = store
+        let draft = currentDraft, target = target, store = store
         chain { [weak self] in
             do { try await store.writer.saveDraft(target, draft); await MainActor.run { self?.persistenceFailure = nil } }
             catch { await MainActor.run { self?.persistenceFailure = "This draft could not be saved on this device. Keep it open and retry before closing." } }
@@ -1049,36 +1076,92 @@ final class ComposerModel {
     /// durable draft, so they survive relaunch and a change of conversation.
     var attachments: [PendingAttachment] = [] { didSet { if attachments != oldValue { edited = true; changedAt = Date(); scheduleSave() } } }
 
-    /// Hands the composed text to the outbox (which clears the stored draft in the same transaction).
-    func send(with outbox: OutboxSender, connection: ConnectionRecord, workspace: WorkspaceRecord,
-              onEnqueued: (@MainActor @Sendable (String) -> Void)? = nil, artefactContext: Data? = nil) {
+    /// Captures the message at press time and saves exactly that as the durable draft, so the enqueue can tell later
+    /// typing from the sent text by revision. One send per conversation is pending at a time.
+    func captureSend() -> PendingSend? {
+        guard pendingSend == nil, !finished, let id = store.sends.begin(target) else { return nil }
         debounce?.cancel()
         debounce = nil
-        let text = text, mentions = mentions, target = target, attachments = attachments
-        sentAt = Date()
-        self.text = ""
-        self.mentions = []
-        self.attachments = []
-        edited = false
-        chain {
-            do {
-                if let item = try await outbox.send(text: text, mentions: mentions, target: target, connection: connection, workspace: workspace, attachments: attachments, artefactContext: artefactContext) {
-                    await onEnqueued?(item.id)
-                }
+        let snapshot = PendingSend(id: id, text: text, mentions: mentions, attachments: attachments)
+        let draft = currentDraft, target = target, store = store, previous = tail
+        let saved = Task<Int64?, Never> { await previous?.value; return try? await store.writer.saveDraft(target, draft) }
+        tail = Task { _ = await saved.value }
+        pendingRevision = saved
+        pendingSend = snapshot
+        sendNotice = nil
+        return snapshot
+    }
+
+    /// This conversation's pending send, from any of its composers.
+    var conversationSend: ComposerSendGate.Entry? { store.sends.entry(target) }
+
+    /// Cancel stops the conversation's pending send from being queued, if it has not reached its commit point.
+    /// Preparation already under way finishes (an artefact save whose acceptance is uncertain is never abandoned);
+    /// the draft keeps the text.
+    func cancelSend() { store.sends.cancel(target) }
+
+    var sendCancelled: Bool { pendingSend.map { store.sends.isCancelled($0.id, target) } ?? true }
+
+    /// Ends a pending send that will not be queued. The draft was never touched.
+    func abandonSend(_ snapshot: PendingSend, notice: String? = nil) {
+        store.sends.end(snapshot.id, target)
+        guard pendingSend?.id == snapshot.id else { return }
+        pendingSend = nil; pendingRevision = nil
+        sendNotice = notice
+    }
+
+    /// Hands the press-time snapshot to the outbox. The stored draft is cleared in the same transaction only if it is
+    /// still the press-time revision; newer typing is kept, without the attachments this message now owns.
+    ///
+    /// The commit point comes after every local wait (earlier draft writes and the press-time save): only then is
+    /// Cancel checked for the last time, and `admit` asked whether the send is still allowed (lock, identity,
+    /// workspace). Cancel cannot succeed after it.
+    func send(_ snapshot: PendingSend, with outbox: OutboxSender, connection: ConnectionRecord, workspace: WorkspaceRecord,
+              onEnqueued: (@MainActor @Sendable (String) -> Void)? = nil, artefactContext: Data? = nil,
+              admit: @escaping @MainActor () -> String? = { nil }) {
+        guard pendingSend?.id == snapshot.id, let saved = pendingRevision else { store.sends.end(snapshot.id, target); return }
+        let target = target, gate = store.sends
+        chain { [weak self] in
+            let outcome = await gate.finish(snapshot.id, target, saved: saved, admit: admit) { revision in
+                try await outbox.send(text: snapshot.text, mentions: snapshot.mentions, target: target, connection: connection, workspace: workspace,
+                                      attachments: snapshot.attachments, artefactContext: artefactContext, draftRevision: revision)
             }
-            catch {
-                // The outbox write failed (for example, storage full): put the text back rather than lose it.
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.sentAt = nil
-                    self.text = self.text.isEmpty ? text : text + "\n" + self.text
-                    for mention in mentions where !self.mentions.contains(mention) { self.mentions.append(mention) }
-                    for attachment in attachments where !self.attachments.contains(where: { $0.id == attachment.id }) { self.attachments.append(attachment) }
-                    self.persistenceFailure = "The message could not be queued. Its text and attachments are back in this draft."
-                    self.saveNow()
-                }
+            switch outcome {
+            case .queued(let item):
+                await self?.queued(snapshot)
+                if let item { await onEnqueued?(item.id) }
+            case .cancelled:
+                await self?.abandonSend(snapshot)
+            case .refused(let reason):
+                await self?.abandonSend(snapshot, notice: reason)
+            case .unsaved:
+                await self?.abandonSend(snapshot, notice: "This message could not be saved on this device, so it was not sent. Its text is still here.")
+            case .failed:
+                // The outbox write failed (for example, storage full): nothing was removed from the draft or the field.
+                await self?.abandonSend(snapshot, notice: "The message could not be queued. Its text and attachments are still in this draft.")
             }
         }
+    }
+
+    /// Captures and queues at once (no preparation step between the press and the enqueue).
+    func send(with outbox: OutboxSender, connection: ConnectionRecord, workspace: WorkspaceRecord,
+              onEnqueued: (@MainActor @Sendable (String) -> Void)? = nil) {
+        guard let snapshot = captureSend() else { return }
+        send(snapshot, with: outbox, connection: connection, workspace: workspace, onEnqueued: onEnqueued)
+    }
+
+    private func queued(_ snapshot: PendingSend) {
+        guard pendingSend?.id == snapshot.id else { return }
+        sentAt = Date()
+        let sent = Set(snapshot.attachments.map(\.id))
+        attachments.removeAll { sent.contains($0.id) }
+        // Nothing typed since the press: the field clears as before. Newer text stays for the next message.
+        if text == snapshot.text {
+            text = ""
+            mentions = []
+            if attachments.isEmpty { edited = false }
+        }
+        pendingSend = nil; pendingRevision = nil
     }
 }
 
@@ -1096,7 +1179,8 @@ extension ComposerModel: UploadTokenHost {
 
 struct Composer: View {
     @Environment(\.macThreadArtefacts) private var artefacts
-    @State private var preparingArtefacts = false
+    /// A pending send shows its status only once preparation is noticeably slow (no flash on ordinary sends).
+    @State private var pendingShown = false
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     let target: ChatTarget
@@ -1354,6 +1438,10 @@ struct Composer: View {
                         .frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal, 14).padding(.top, 4)
                         .accessibilityIdentifier("composer.counter")
                 }
+                if let notice = composer.sendNotice {
+                    Text(notice).font(.amb(.caption)).foregroundStyle(Amb.destructive).padding(.horizontal, 14).padding(.top, 4)
+                        .accessibilityIdentifier("composer.send.notice")
+                }
                 if let error = composer.persistenceFailure {
                     Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive).padding(.horizontal, 14).padding(.top, 4)
                         .accessibilityIdentifier("composer.persistence.error")
@@ -1421,8 +1509,15 @@ struct Composer: View {
             .padding(.horizontal, 10).padding(.vertical, 8)
         }
         .disabled(savingRevision)
-        .disabled(preparingArtefacts)
         .background(Amb.card)
+        // Floats above the composer: its height stays constant, so the list keeps following its newest message.
+        .overlay(alignment: .top) { pendingSendStatus.alignmentGuide(.top) { $0[.bottom] + 4 } }
+        .task(id: replyComposer?.conversationSend?.id) {
+            pendingShown = false
+            guard replyComposer?.conversationSend != nil else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            if !Task.isCancelled { pendingShown = true }
+        }
         // Reserve the compose controls and suggestion viewport before the history takes remaining space.
         .layoutPriority(1)
         .task(id: target) {
@@ -1622,8 +1717,7 @@ struct Composer: View {
     }
 
     private var canSend: Bool {
-        guard !voice.busy, !preparingArtefacts else { return false }
-        guard let composer else { return false }
+        guard !voice.busy, let composer, composer.conversationSend == nil else { return false }
         // A pasted item still uploading (or failed) holds its placeholder in the text: nothing is sent until it is resolved.
         guard !UploadToken.contains(in: composer.text) else { return false }
         return !composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composer.attachments.isEmpty
@@ -1702,23 +1796,66 @@ struct Composer: View {
         }
     }
 
+    /// The message is captured when Send is pressed. Thread artefact preparation may wait on the network; the field
+    /// stays usable meanwhile and the enqueue goes to the captured workspace's own outbox, never the selected one.
     private func send() {
         if editing != nil { finishRevision(save: true); return }
         guard canSend, let composer, let outbox = model.outbox, let connection = model.connection,
-              connection.id == target.connectionId, workspace.id == target.workspaceId else { return }
-        guard !preparingArtefacts else { return }
-        preparingArtefacts = true
+              connection.id == target.connectionId, workspace.id == target.workspaceId,
+              model.selectedWorkspaceId == workspace.id, let boundary = model.selectedWorkspaceBoundary,
+              let snapshot = composer.captureSend() else { return }
+        let target = target, workspace = workspace, artefacts = artefacts, onEnqueued = onEnqueued, model = model
         Task { @MainActor in
-            defer { preparingArtefacts = false; artefacts?.busy = false }
-            do {
-                let context = try await artefacts?.prepare(target: target, holdForEnqueue: true)
-                guard model.connection?.id == connection.id, model.isUnlocked,
-                      model.selectedWorkspaceId == workspace.id else { return }
-                composer.send(with: outbox, connection: connection, workspace: workspace, onEnqueued: onEnqueued, artefactContext: context)
-                await composer.waitForPendingSend()
-            } catch { /* The workspace displays the actionable failure; draft stays untouched. */ }
+            let context: Data?
+            do { context = try await artefacts?.prepare(target: target, holdForEnqueue: true) }
+            catch {
+                // The conversation's artefact strip shows the actionable failure; the draft is untouched.
+                composer.abandonSend(snapshot); return
+            }
+            // A successful preparation holds the artefact tabs until the message is durable.
+            defer { artefacts?.busy = false }
+            guard !composer.sendCancelled else { composer.abandonSend(snapshot); return }
+            // Checked again at the commit point, after the local draft writes the enqueue waits for.
+            composer.send(snapshot, with: outbox, connection: connection, workspace: workspace, onEnqueued: onEnqueued, artefactContext: context) {
+                guard model.isUnlocked, model.identity.npub == connection.signerNpub,
+                      model.workspaceEntries.contains(where: { $0.boundary == boundary && $0.enabled }) else {
+                    let notice = "Send paused: this workspace is locked or disabled. Your message is kept in its draft; press Send again when it is available."
+                    artefacts?.failure = notice
+                    return notice
+                }
+                return nil
+            }
+            await composer.waitForPendingSend()
         }
+    }
 
+    private static func status(_ phase: ComposerSendGate.Phase) -> String {
+        switch phase {
+        case .pending: "Sending once thread artefacts are checked. Keep typing: new text stays in this draft."
+        case .cancelled: "Cancelling — the artefact check finishes first. Nothing will be sent."
+        case .committing: "Queuing the message on this device…"
+        }
+    }
+
+    @ViewBuilder private var pendingSendStatus: some View {
+        if pendingShown, editing == nil, let composer, let pending = composer.conversationSend {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(Self.status(pending.phase))
+                    .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("composer.pending.status")
+                Spacer(minLength: 0)
+                if pending.phase == .pending {
+                    Button("Cancel send") { composer.cancelSend() }.font(.amb(.caption))
+                        .accessibilityIdentifier("composer.pending.cancel")
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Amb.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Amb.border))
+            .padding(.horizontal, 10)
+            .accessibilityElement(children: .contain)
+        }
     }
 }
 

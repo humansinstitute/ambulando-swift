@@ -178,4 +178,15 @@ extension Schema {
         guard try !info.step() else { return }
         try db.execute("ALTER TABLE drafts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';")
     }
+
+    /// Draft write revisions: a send captured at press time clears its draft only if nothing was typed since.
+    /// One store-wide sequence keeps revisions increasing even when a draft row is cleared and written again.
+    static func migrateV14(_ db: SQLiteConnection) throws {
+        let info = try db.prepare("SELECT 1 FROM pragma_table_info('drafts') WHERE name = 'revision'")
+        if try !info.step() { try db.execute("ALTER TABLE drafts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;") }
+        try db.execute("""
+        CREATE TABLE IF NOT EXISTS draft_sequence(id INTEGER PRIMARY KEY CHECK(id = 1), value INTEGER NOT NULL);
+        INSERT OR IGNORE INTO draft_sequence(id, value) VALUES(1, 0);
+        """)
+    }
 }
