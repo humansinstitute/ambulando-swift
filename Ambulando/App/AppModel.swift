@@ -1295,6 +1295,13 @@ final class AppModel {
     @discardableResult
     func submit(_ intent: WriteIntent, in workspace: WorkspaceRecord) -> Bool {
         guard let writes, let connection, workspace.id == selectedWorkspace?.id, workspace.appNpub == selectedWorkspace?.appNpub, selectedWorkspaceBoundary != nil else { return false }
+        if selectedWorkspaceEntry?.runtime?.coreRuntime != nil,
+           [.taskComment, .docComment].contains(intent.kind),
+           let body = intent.payload["body"] as? String,
+           CommentMentions.actors(in: body).contains(where: { $0.type == .agent }) {
+            notice = FreshCoreError("agent_comment_execution_unavailable").localizedDescription
+            return false
+        }
         if let data = try? JSONSerialization.data(withJSONObject: intent.payload),
            UploadToken.contains(in: String(decoding: data, as: UTF8.self)) {
             notice = ComposerUploadError.unresolved.localizedDescription

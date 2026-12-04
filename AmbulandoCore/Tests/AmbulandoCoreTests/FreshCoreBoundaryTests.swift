@@ -11,7 +11,7 @@ final class FreshCoreBoundaryTests: XCTestCase {
         XCTAssertEqual(schema.requiredFeatures["app-object-publication.v1"], 1)
         XCTAssertEqual(schema.tables["docs"]?["edit_session_required"]?.flag, true)
         XCTAssertEqual(schema.tables["private_document_uploads"]?["key_scope"]?.text, "actor")
-        XCTAssertFalse(CoreApplicationSchema.clientRoutingEnabled)
+        XCTAssertTrue(CoreApplicationSchema.clientRoutingEnabled)
     }
     func testDescriptiveIntentUsesStableBoundaryPartitionedWireUUID() throws {
         let workspace = WorkspaceRecord(id: Fixtures.workspaceId, appNpub: TestKeys.npub, label: "Test", slug: nil, towerBaseURL: nil, role: nil, ownerNpub: nil, raw: Data())

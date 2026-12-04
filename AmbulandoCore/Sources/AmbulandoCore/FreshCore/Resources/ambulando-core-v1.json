@@ -3922,8 +3922,8 @@
     }
   ],
   "readiness": {
-    "status": "schema_source_only",
-    "client_routing_enabled": false,
+    "status": "native_candidate",
+    "client_routing_enabled": true,
     "existing_installations": "unchanged",
     "inherited_legacy_grants": false
   },
@@ -4305,7 +4305,7 @@
   "blocked_workflows": [
     {
       "id": "manager_activation",
-      "reason": "Fresh routing remains disabled until the manager accepts the complete native source, device, producer and upgrade evidence and explicitly enables the tested release."
+      "reason": "Source routing is enabled for the manager-authorized candidate. Publication and shared service activation require manager acceptance of source, device, producer and upgrade evidence."
     },
     {
       "id": "connected_agent_runtime",

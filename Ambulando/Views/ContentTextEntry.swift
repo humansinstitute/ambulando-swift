@@ -26,9 +26,11 @@ struct ContentTextEntry: View {
         actorMentions && focused ? CommentMentions.query(in: text, selection: selection) : nil
     }
 
+    private var freshComment: Bool { actorMentions && model.sync?.coreApplication != nil }
+
     private var suggestions: [MentionSuggestion] {
         guard let query, query != dismissedQuery else { return [] }
-        return MentionRanking.merge(actors: members.value.filter { NostrKeys.isValidNpub($0.member.npub) }
+        return MentionRanking.merge(actors: members.value.filter { NostrKeys.isValidNpub($0.member.npub) && (!freshComment || $0.member.mentionType != .agent) }
             .map { (Mention(member: $0.member), $0.member.npub) }, records: [], query: MentionQuery(query.text))
     }
 
@@ -58,6 +60,7 @@ struct ContentTextEntry: View {
                 MentionPicker(suggestions: suggestions, people: members.value, highlighted: min(highlighted, suggestions.count - 1)) { pick($0.mention) }
             }
             editor
+            if freshComment { Text("Person mentions are supported. Agent execution from comments is unavailable.").font(.caption).foregroundStyle(Amb.mutedForeground) }
             if let uploads = model.uploads, let host { ComposerPastedUploads(uploads: uploads, target: host.uploadTarget, text: text) }
         }
         .task(id: "\(model.connection?.id ?? ""):\(workspace.id):\(field)") {

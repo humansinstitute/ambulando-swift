@@ -3,6 +3,15 @@ import XCTest
 @testable import AmbulandoCore
 
 final class FreshCoreProofTests: XCTestCase {
+    func testFreshCommentAgentMentionFailsExplicitlyWhilePersonMentionsRemainSupported() throws {
+        let person = "Hello @[Person](mention:person:" + TestKeys.npub + ")"
+        XCTAssertEqual(try CoreAuthoredComment.mentions(person).first?["type"]?.text, "person")
+        let agent = "Run @[Agent](mention:agent:" + TestKeys.npub + ")"
+        XCTAssertThrowsError(try CoreAuthoredComment.mentions(agent)) { error in
+            XCTAssertEqual((error as? FreshCoreError)?.code, "agent_comment_execution_unavailable")
+            XCTAssertTrue(error.localizedDescription.contains("unavailable"))
+        }
+    }
     func testRawEnrollmentPlanPreservesOrderingEscapesAndRejectsDuplicateKeys() throws {
         let plan = Data(#"{"z":[{"body":"quote\" brace} and slash/"}],"a":1}"#.utf8)
         var response = Data("{\"plan\":".utf8); response.append(plan); response.append(Data(",\"planSha256\":\"test\"}".utf8))

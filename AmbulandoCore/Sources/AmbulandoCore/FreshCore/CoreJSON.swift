@@ -7,6 +7,7 @@ public struct FreshCoreError: LocalizedError, Equatable, Sendable {
     public init(_ code: String, status: Int? = nil) { self.code = code; self.status = status }
     public var errorDescription: String? {
         switch code {
+        case "agent_comment_execution_unavailable": return "Agent execution from comments is unavailable. Remove the agent mention to save this comment; person mentions are supported."
         case "application_update_required": return "This workspace needs an app storage update. Cached work is still available."
         case "application_runtime_validation_pending": return "This fresh workspace is awaiting native workflow validation."
         case "private_object_request_invalid": return "This private upload needs a valid target and must be between 1 byte and 8 MiB."

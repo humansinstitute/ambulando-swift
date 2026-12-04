@@ -8,10 +8,12 @@ enum CoreAuthoredComment {
         }
         var seen = Set<String>()
         let unique = entries.filter { seen.insert($0["type"]!.text! + ":" + $0["npub"]!.text!).inserted }
+        guard !unique.contains(where: { $0["type"]?.text == "agent" }) else { throw FreshCoreError("agent_comment_execution_unavailable") }
         return try CoreMessageMentions.validate(body: body, encoded: .array(unique))
     }
     static func metadata(app: CoreApplicationClient, table: String, id: String, parent: String, channel: String, version: String,
                          body: String, original: CoreJSON, mentions: [CoreJSON]) async throws -> CoreJSON {
+        guard !mentions.contains(where: { $0["type"]?.text == "agent" }) else { throw FreshCoreError("agent_comment_execution_unavailable") }
         _ = try CoreMessageMentions.validate(body: body, encoded: .array(mentions))
         guard ["task_comments", "doc_comments", "file_comments"].contains(table), Int64(version).map({ $0 > 0 && String($0) == version }) == true else { throw FreshCoreError("invalid_comment_proof_context") }
         let tags = [["protocol", MessageInstructionSignature.protocolName], ["purpose", "ambulando_comment_v1"], ["workspace_id", app.boundary.workspaceId], ["app_npub", app.boundary.appNpub],

@@ -66,7 +66,7 @@ struct FreshCoreConnectionView: View {
                     }
                     if review.phase == .submitted {
                         Button("Check approval status") { run { guard let flow else { return }; status = try await flow.reconcile(); self.review = try await flow.restoreReview() } }
-                        Button("Retry exact approval") { run { guard let flow else { return }; try await flow.retry(reviewedApprovalSha256: review.review.approvalSha256); self.review = try await flow.restoreReview() } }
+                        Button("Retry exact approval") { run { guard let flow else { return }; try await flow.retry(reviewedApprovalSha256: review.review.approvalSha256); self.review = try await flow.restoreReview(); status = try await flow.reconcile() } }
                     } else if review.phase != .installed {
                         Button("Cancel review") { run { guard let flow else { return }; try await flow.cancelReview(); self.review = nil } }
                     }
@@ -75,7 +75,13 @@ struct FreshCoreConnectionView: View {
                         guard let flow else { return }; _ = try await flow.review(); review = try await flow.restoreReview()
                     } }.disabled(status?.sha256 == CoreApplicationSchema.bundledSHA256)
                 } else { Text("Ask the workspace owner to approve Ambulando’s storage changes.") }
-                Text("Fresh workspace access is awaiting complete native workflow validation. Installing storage does not enable this workspace in the app.").font(.caption)
+                if CoreApplicationSchema.clientRoutingEnabled, status?.installed == true, status?.sha256 == CoreApplicationSchema.bundledSHA256 {
+                    Button("Open app workspace") { run {
+                        guard let flow else { return }
+                        try await model.attachApprovedFreshWorkspace(flow: flow, workspace: selected)
+                    } }
+                }
+                Text("Approved storage enables this app workspace after its access and schema are verified. Agent execution requires a compatible, activated Autopilot host; background push is unavailable.").font(.caption)
             }
             if working { ProgressView() }
             if let message { Text(message).foregroundStyle(.red).font(.caption) }

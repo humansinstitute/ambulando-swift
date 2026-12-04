@@ -171,6 +171,6 @@ extension CoreApplicationSchema {
     }()
     public static func bundled() throws -> Self { try cachedBundled.get() }
     public static func loadBundled() async throws -> Self { try await Task.detached(priority: .userInitiated) { try bundled() }.value }
-    /// Source capability is separate from acceptance of the complete fresh application.
-    public static let clientRoutingEnabled = false
+    /// Controlled native source candidate; host activation and device delivery remain separate.
+    public static let clientRoutingEnabled = true
 }
