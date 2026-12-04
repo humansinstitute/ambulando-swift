@@ -925,8 +925,11 @@ enum ChatTime {
 @MainActor
 @Observable
 final class ComposerModel {
-    var text = "" { didSet { if text != oldValue { edited = true; changedAt = Date(); scheduleSave() } } }
-    private(set) var mentions: [Mention] = []
+    var text = "" { didSet { if text != oldValue { edited = true; changedAt = Date(); editGeneration += 1; scheduleSave() } } }
+    private(set) var mentions: [Mention] = [] { didSet { if mentions != oldValue { editGeneration += 1 } } }
+    /// Counts every change to the field's text, mentions or attachments. A send compares the value captured at the
+    /// press, not the text: typing away and back to identical text is still a newer draft that must not be cleared.
+    @ObservationIgnored private var editGeneration = 0
     private(set) var persistenceFailure: String?
     @ObservationIgnored let target: ChatTarget
     @ObservationIgnored private let store: LocalStore
@@ -948,6 +951,8 @@ final class ComposerModel {
         let text: String
         let mentions: [Mention]
         let attachments: [PendingAttachment]
+        /// The composer's edit generation at the press.
+        let generation: Int
     }
     private(set) var pendingSend: PendingSend?
     /// Why the last send did not reach the outbox (shown on this composer; the text stays in the draft).
@@ -1074,7 +1079,7 @@ final class ComposerModel {
 
     /// Photos and pasted text files chosen for the next message, already staged on the device. They are part of the
     /// durable draft, so they survive relaunch and a change of conversation.
-    var attachments: [PendingAttachment] = [] { didSet { if attachments != oldValue { edited = true; changedAt = Date(); scheduleSave() } } }
+    var attachments: [PendingAttachment] = [] { didSet { if attachments != oldValue { edited = true; changedAt = Date(); editGeneration += 1; scheduleSave() } } }
 
     /// Captures the message at press time and saves exactly that as the durable draft, so the enqueue can tell later
     /// typing from the sent text by revision. One send per conversation is pending at a time.
@@ -1082,7 +1087,7 @@ final class ComposerModel {
         guard pendingSend == nil, !finished, let id = store.sends.begin(target) else { return nil }
         debounce?.cancel()
         debounce = nil
-        let snapshot = PendingSend(id: id, text: text, mentions: mentions, attachments: attachments)
+        let snapshot = PendingSend(id: id, text: text, mentions: mentions, attachments: attachments, generation: editGeneration)
         let draft = currentDraft, target = target, store = store, previous = tail
         let saved = Task<Int64?, Never> { await previous?.value; return try? await store.writer.saveDraft(target, draft) }
         tail = Task { _ = await saved.value }
@@ -1153,13 +1158,19 @@ final class ComposerModel {
     private func queued(_ snapshot: PendingSend) {
         guard pendingSend?.id == snapshot.id else { return }
         sentAt = Date()
-        let sent = Set(snapshot.attachments.map(\.id))
-        attachments.removeAll { sent.contains($0.id) }
-        // Nothing typed since the press: the field clears as before. Newer text stays for the next message.
-        if text == snapshot.text {
+        // Untouched since the press: the field clears as before. The enqueue already removed the stored draft, so no
+        // save is scheduled (a late save of the empty field must not delete a draft written elsewhere meanwhile).
+        if editGeneration == snapshot.generation {
             text = ""
             mentions = []
-            if attachments.isEmpty { edited = false }
+            attachments = []
+            debounce?.cancel(); debounce = nil
+            edited = false
+        } else {
+            // Edited since the press, even back to identical text: that is the newer draft. Only the attachments the
+            // queued message took leave it (the store already dropped them from the newer draft).
+            let sent = Set(snapshot.attachments.map(\.id))
+            attachments.removeAll { sent.contains($0.id) }
         }
         pendingSend = nil; pendingRevision = nil
     }

@@ -207,6 +207,87 @@ extension MacThreadRegression {
         for _ in 0..<40 { if await draftText() == (original.isEmpty ? nil : original) { break }; await settle() }
     }
 
+    /// Build 195: after Send, while preparation is held, the user types something else and then the identical text
+    /// again (A-B-A). That is a newer draft: the queued send must not clear the field or let a save delete the draft.
+    static func heldPreparationSameText(_ window: NSWindow, store: LocalStore, connection: ConnectionRecord, target: ChatTarget,
+                                        reply: NSTextView, tab: MacThreadArtefactTab) async throws {
+        func draft() async -> Draft? { try? await store.reader.draft(target) }
+        func replace(_ text: String) async throws -> Int64? {
+            window.makeFirstResponder(reply); reply.selectAll(nil)
+            reply.insertText(text, replacementRange: reply.selectedRange())
+            for _ in 0..<40 { if let d = await draft(), d.text == text { return d.revision }; await settle() }
+            throw Failure(description: "draft save for \(text)")
+        }
+        let original = reply.string, pressed = "same text after send 195"
+        let pressRevision = try await replace(pressed)
+        let saved = tab.prepare
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        tab.prepare = {
+            for await _ in gate { break }
+            guard let saved else { throw ArtefactChatContext.ContextError.unresolved }
+            return try await saved()
+        }
+        defer { tab.prepare = saved }
+        try press(window, "composer.send"); await settle()
+        _ = try await replace("something else entirely")
+        let retyped = try await replace(pressed)
+        try require((retyped ?? 0) > (pressRevision ?? 0), "identical retyped text is a newer durable draft revision")
+        release.yield(); release.finish()
+        var sent = 0
+        for _ in 0..<80 {
+            let messages = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: target.threadId ?? "", limit: 500)
+            let outbox = try await store.reader.outbox(connectionId: connection.id, signerNpub: connection.signerNpub)
+            sent = messages.filter { $0.body == pressed }.count + outbox.filter { $0.body == pressed }.count
+            if sent > 0, store.sends.entry(target) == nil { break }
+            await settle()
+        }
+        try require(sent == 1, "the press-time message is sent once: \(sent)")
+        await settle(); await settle()   // past the draft debounce
+        try require(reply.string == pressed, "the retyped identical text stays in the composer: \(reply.string)")
+        let kept = await draft()
+        try require(kept?.text == pressed, "the retyped identical text stays in the durable draft: \(kept?.text ?? "nil")")
+        print("PASS: identical text retyped during held preparation is kept as the newer draft after the send")
+        window.makeFirstResponder(reply); reply.selectAll(nil)
+        reply.insertText(original, replacementRange: reply.selectedRange())
+        for _ in 0..<40 { if await draft()?.text == (original.isEmpty ? nil : original) { break }; await settle() }
+    }
+
+    /// Build 195, model level with the real store and outbox: the queued send clears the composer only when nothing
+    /// changed since the press (edit generation, not text equality), and attachments follow the same rule.
+    static func sendGenerationAttachments(model: AppModel, store: LocalStore, connection: ConnectionRecord, workspace: WorkspaceRecord,
+                                          channelId: String) async throws {
+        guard let outbox = model.outbox else { throw Failure(description: "fixture outbox") }
+        func file(_ name: String) -> PendingAttachment {
+            PendingAttachment(filename: name, mimeType: "text/plain", sizeBytes: 1, sha256: String(repeating: "0", count: 64), staged: "fixture-only-\(name)")
+        }
+        let target = ChatTarget(connectionId: connection.id, workspaceId: workspace.id, channelId: channelId, threadId: "send-generation-regression-195")
+        let probe = ComposerModel(target: target, store: store)
+        // Unchanged text and attachment: cleared, and the draft stays gone after the debounce.
+        let sentFile = file("unchanged.txt")
+        probe.text = "unchanged send 195"; probe.attachments = [sentFile]
+        guard let unchanged = probe.captureSend() else { throw Failure(description: "capture unchanged send") }
+        probe.send(unchanged, with: outbox, connection: connection, workspace: workspace)
+        await probe.waitForPendingSend(); await settle()
+        try require(probe.text.isEmpty && probe.attachments.isEmpty, "an unchanged text and attachment send clears the composer")
+        let cleared = try await store.reader.draft(target)
+        try require(cleared == nil, "an unchanged send leaves no draft")
+        // A-B-A text with a newer attachment staged after the press: the text and only the newer attachment remain.
+        let pressedFile = file("pressed.txt"), newerFile = file("newer.txt")
+        probe.text = "same text 195"; probe.attachments = [pressedFile]
+        guard let aba = probe.captureSend() else { throw Failure(description: "capture ABA send") }
+        probe.text = "other text"; probe.text = "same text 195"
+        probe.attachments = [pressedFile, newerFile]
+        probe.saveNow()
+        probe.send(aba, with: outbox, connection: connection, workspace: workspace)
+        await probe.waitForPendingSend(); await settle()
+        try require(probe.text == "same text 195", "retyped identical text stays in the composer: \(probe.text)")
+        try require(probe.attachments == [newerFile], "only the newer attachment stays: \(probe.attachments.map(\.filename))")
+        let kept = try await store.reader.draft(target)
+        try require(kept?.text == "same text 195" && kept?.attachments.map(\.id) == [newerFile.id], "the newer draft stays durable after the debounce")
+        probe.text = ""; probe.attachments = []; probe.saveNow(); await probe.waitForPendingSend()
+        print("PASS: send clears only an unchanged composer (text and attachments); A-B-A text and newer attachments are kept")
+    }
+
     static func threadArtefactsCheck(_ window: NSWindow, model: AppModel) async throws {
         guard let workspace = model.selectedWorkspace, let store = model.store, let connection = model.connection,
               let fixture = model.fixture else { throw Failure(description: "fixture only") }
@@ -330,6 +411,8 @@ extension MacThreadRegression {
         await settle()
         try await heldPreparationSend(window, store: store, connection: connection, target: target, reply: reply, tab: boardTab)
         try await heldPreparationCancel(window, store: store, connection: connection, target: target, reply: reply, tab: boardTab)
+        try await heldPreparationSameText(window, store: store, connection: connection, target: target, reply: reply, tab: boardTab)
+        try await sendGenerationAttachments(model: model, store: store, connection: connection, workspace: workspace, channelId: target.channelId)
         // Deliver a synthetic editing peer's change to the real mounted board, then send through the native composer.
         guard let sync = model.sync else { throw Failure(description: "fixture sync") }
         let reference = try await sync.artefactBoard(connection, workspace, fileId: f.board)
