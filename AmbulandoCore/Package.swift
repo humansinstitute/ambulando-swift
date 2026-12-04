@@ -19,6 +19,7 @@ let package = Package(
                 .product(name: "P256K", package: "swift-secp256k1"),
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
             ],
+            resources: [.copy("FreshCore/Resources/ambulando-core-v1.json")],
             linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .testTarget(name: "AmbulandoCoreTests", dependencies: ["AmbulandoCore"], exclude: ["Fixtures"]),

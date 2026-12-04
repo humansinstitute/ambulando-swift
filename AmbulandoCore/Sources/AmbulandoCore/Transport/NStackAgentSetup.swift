@@ -20,6 +20,9 @@ public struct NStackAgentSetup: Sendable {
     public let workspaceId: String
     public let appNpub: String
     public let agents: [NStackAgentChoice]
+    public var freshTargets: [FreshHostTarget] = []
+    public var freshPendingReviews: [CoreEnrollmentReview] = []
+    public var freshGrantVersions: [String: Int64] = [:]
 }
 
 public struct NStackAutopilotConnection: Sendable, Decodable, Identifiable {
@@ -38,6 +41,16 @@ extension WorkspaceSync {
         try await identity.requireReader(npub: connection.signerNpub)
         let tower = api(origin: try TowerOrigin(connection.origin)).client
         guard let owner = workspace.ownerNpub, NostrKeys.isValidNpub(owner), NostrKeys.isValidNpub(workspace.appNpub) else { throw TowerError.descriptor("Select a verified Ambulando workspace first") }
+        if let services = tower.coreServices {
+            try services.require(workspace: workspace.id, app: workspace.appNpub)
+            let rows = try await services.app.queryRows(table: "autopilot_connections")
+            let records: [CoreJSON] = try rows.filter { !$0.deleted && $0.row["archived_at"]?.text == nil && $0.row["enabled"]?.flag == true }.map { row in
+                guard let service = row.row["service_npub"]?.text, let key = NostrKeys.publicKeyHex(npub: service), let endpoint = row.row["endpoint_url"]?.text else { throw FreshCoreError("agent_connection_invalid") }
+                _ = try TowerOrigin(endpoint)
+                return .object(["id": .string(row.id), "workspace_id": .string(workspace.id), "installation_id": .string("autopilot_" + String(SHA256Hex.of(key).prefix(32))), "display_name": row.row["name"] ?? .string("Autopilot"), "https_endpoint": .string(endpoint), "metadata": .object(["installation_npub": .string(service)])])
+            }
+            return try JSONDecoder().decode([NStackAutopilotConnection].self, from: CoreJSON.array(records).canonicalData())
+        }
         let registration = try await tower.request(path: "/api/v4/flightdeck-pg/workspaces/\(try TowerAPI.uuid(workspace.id))/app-registration", appNpub: workspace.appNpub)
         let object = try JSONSerialization.jsonObject(with: registration) as? [String: Any]
         guard let registeredIdentity = object?["identity"] as? [String: Any], registeredIdentity["workspace_id"] as? String == workspace.id,
@@ -83,6 +96,7 @@ extension WorkspaceSync {
             guard let value = stored.https_endpoint else { throw TowerError.descriptor("This installation has no stored HTTPS address. Enter its HTTPS address explicitly") }
             endpoint = try TowerOrigin(value)
         } else {
+            if api(origin: try TowerOrigin(connection.origin)).client.coreServices != nil { throw TowerError.descriptor("Enter the Autopilot HTTPS or FIPS address, then discover its agents.") }
             // A descriptor hint is optional, and never overrides stored records or explicit input.
             let descriptor = try await TowerAPI(client: api(origin: try TowerOrigin(connection.origin)).client).descriptor()
             let services = descriptor.services.filter { $0.kind == "autopilot" }
@@ -90,8 +104,13 @@ extension WorkspaceSync {
             guard let value = services.first?.endpoint else { throw TowerError.descriptor("Enter the Autopilot HTTPS address, then retry. No Tower configuration change is needed") }
             endpoint = try TowerOrigin(value)
         }
-        let client = TowerClient(origin: endpoint, transport: transport, signer: identity)
-        let base = "/api/owners/\(owner)/control-plane/v1"
+        let fresh = api(origin: try TowerOrigin(connection.origin)).client.coreServices
+        try await fresh?.app.requireBoundary()
+        let hostTransport: HTTPTransport = fresh.map { CoreHostTransport(base: $0.app.backend.transport, app: $0.app) } ?? transport
+        let hostSigner: EventSigner = fresh.map { CoreBoundSigner(inner: identity, client: $0.app.backend) } ?? identity
+        let client = TowerClient(origin: endpoint, transport: hostTransport, signer: hostSigner)
+        let profileOwner = fresh == nil ? owner : connection.signerNpub
+        let base = "/api/owners/\(profileOwner)/control-plane/v1"
         let health = try JSONSerialization.jsonObject(with: await client.request(path: base + "/health")) as? [String: Any]
         guard health?["ok"] as? Bool == true, health?["api_version"] as? Int == 1,
               let npub = health?["installation_npub"] as? String, NostrKeys.isValidNpub(npub),
@@ -107,15 +126,34 @@ extension WorkspaceSync {
         let choices = try JSONDecoder().decode(Agents.self, from: await client.request(path: base + "/agents"))
         guard choices.installation_id == installation,
               choices.agents.allSatisfy({ NostrKeys.isValidNpub($0.bot_npub) && !$0.agent_id.isEmpty }) else { throw TowerError.malformed("Autopilot agent identity") }
-        return NStackAgentSetup(towerOrigin: try TowerOrigin(connection.origin), signerNpub: connection.signerNpub, endpoint: endpoint, installationId: installation, installationNpub: npub, owner: owner,
+        var result = NStackAgentSetup(towerOrigin: try TowerOrigin(connection.origin), signerNpub: connection.signerNpub, endpoint: endpoint, installationId: installation, installationNpub: npub, owner: owner,
                                 workspaceId: workspace.id, appNpub: workspace.appNpub, agents: choices.agents)
+        if let fresh {
+            let catalog = try await CoreAgentEnrollment(services: fresh).targets(result)
+            result.freshPendingReviews = try await CoreAgentEnrollment(services: fresh).restore(result)
+            result.freshTargets = catalog.connections.filter { $0.origin == fresh.app.boundary.origin && $0.serviceNpub == fresh.app.backend.boundary.serviceNpub }
+            let directory = try await fresh.app.authority(), grants = try await fresh.app.queryRows(table: "notification_producer_grants")
+            for choice in choices.agents {
+                let actor = directory["members"]?.values?.first { $0["npub"]?.text == choice.bot_npub }?["actor_id"]?.text
+                result.freshGrantVersions[choice.bot_npub] = grants.first { $0.row["grantee_actor_id"]?.text == actor }?.row["row_version"]?.text.flatMap(Int64.init) ?? 0
+            }
+            try await fresh.app.requireBoundary()
+        }
+        return result
     }
 
-    public func installNStackAgents(_ setup: NStackAgentSetup, selected: Set<String>, connection: ConnectionRecord, workspace: WorkspaceRecord) async throws {
+    public func installNStackAgents(_ setup: NStackAgentSetup, selected: Set<String>, connection: ConnectionRecord, workspace: WorkspaceRecord, freshChannelId: String? = nil, freshHostConnectionId: String? = nil, watching: Bool = false, allowInbox: Bool = false) async throws -> [CoreEnrollmentReview] {
         guard setup.towerOrigin == (try TowerOrigin(connection.origin)), setup.signerNpub == connection.signerNpub, setup.workspaceId == workspace.id, setup.owner == workspace.ownerNpub, setup.appNpub == workspace.appNpub else { throw TowerError.malformed("changed workspace selection") }
         guard !selected.isEmpty, selected.isSubset(of: Set(setup.agents.map(\.id))) else { throw TowerError.descriptor("Select at least one agent") }
         try await identity.requireReader(npub: connection.signerNpub)
         let client = api(origin: try TowerOrigin(connection.origin)).client
+        if let services = client.coreServices {
+            try services.require(workspace: workspace.id, app: workspace.appNpub)
+            guard let channel = freshChannelId, let target = freshHostConnectionId else { throw FreshCoreError("agent_channel_and_host_target_required") }
+            let reviews = try await CoreAgentEnrollment(services: services).install(setup, selected: selected, channel: channel, hostConnection: target, watching: watching, allowInbox: allowInbox)
+            await refreshAgents(connection, workspace, channelIds: [channel], force: true)
+            return reviews
+        }
         let base = try TowerAPI.base(workspace.id)
         let ownerBase = "/api/owners/\(setup.owner)/control-plane/v1"
         let address = setup.endpoint.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -141,5 +179,6 @@ extension WorkspaceSync {
             _ = try await client.request(method: "POST", path: base + "/workspace-agents", appNpub: workspace.appNpub, jsonBody: rawJSON(payload))
         }
         await refreshAgents(connection, workspace, channelIds: [], force: true)
+        return []
     }
 }

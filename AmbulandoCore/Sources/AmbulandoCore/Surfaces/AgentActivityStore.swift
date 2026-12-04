@@ -142,7 +142,7 @@ extension StoreWriter {
         }
         if seedProgress {
             let seed = try db.prepare("UPDATE agent_activities SET commentary_progress = ? WHERE workspace_id = ? AND id = ? AND commentary_progress IS NULL")
-            for record in records { if let cursor = record.commentaryCursor { try seed.run([.text(cursor), .text(workspaceId), .text(record.id)]) } }
+            for record in records { if let cursor = record.commentaryVerifiedCursor ?? record.commentaryCursor { try seed.run([.text(cursor), .text(workspaceId), .text(record.id)]) } }
         }
         let advance = try db.prepare("""
         UPDATE agent_activities SET commentary_progress = ?1 WHERE workspace_id = ?2 AND id = ?3

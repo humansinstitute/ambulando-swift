@@ -265,6 +265,7 @@ extension WorkspaceSync {
 extension GoalsService {
     /// A cached authority stamp prevents an outage or a missing namespace from re-enabling the legacy writer.
     private func relational(channelId: String, owner: String? = nil, invalidateDenied: Bool = true) async throws -> (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)? {
+        if api.client.coreServices != nil { return nil } // Explicit fresh profile uses canonical Goal v1 Files.
         let authoritySlot = "goals-authority:" + channelId
         let prior = try await cache?.read(authoritySlot)
         guard let workspaceOwner else {
@@ -299,6 +300,7 @@ extension GoalsService {
     }
 
     private func personalRelational() async throws -> (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)? {
+        if api.client.coreServices != nil { return nil }
         if workspaceOwner == nil {
             guard await cached()?.goals.contains(where: { $0.storage == .relational }) != true else { throw GoalsRelationalRows.invalid }
             return nil
@@ -312,6 +314,7 @@ extension GoalsService {
     }
 
     private func referenceRepository(_ id: String) async throws -> (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)? {
+        if api.client.coreServices != nil { return nil }
         guard let workspaceOwner, var repository = try await GoalsRelationalRepository.resolve(api: api, workspaceId: workspaceId, workspaceOwner: workspaceOwner, appNpub: appNpub, id: id) else { return nil }
         repository.cache = cache
         repository.requireWriteSigner = { try await self.requireSigner() }

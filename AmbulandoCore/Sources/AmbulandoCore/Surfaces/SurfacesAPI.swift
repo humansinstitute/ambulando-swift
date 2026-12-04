@@ -68,6 +68,15 @@ extension TowerAPI {
 
     /// The HTML of an HTML naplet (web content), as Tower resolves it for this viewer.
     public func napletHTML(workspaceId: String, appNpub: String, canvasId: String, napletId: String) async throws -> (title: String, html: String) {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            _ = try await services.app.read(table: "canvases", key: canvasId)
+            let element = try await services.app.read(table: "canvas_elements", key: napletId)
+            guard element.row["canvas_id"]?.text == canvasId, element.row["source_type"]?.text == "html", let file = element.row["source_record_id"]?.text else { throw FreshCoreError("canvas_html_binding_mismatch") }
+            let payload = try await freshHTMLPayload(services, file: file, requested: element.row["source_version_id"]?.text)
+            let head = try await services.app.read(table: "files", key: file)
+            return (head.row["display_name"]?.text ?? "HTML", payload.html)
+        }
         let path = try Self.base(workspaceId) + "/canvases/" + Self.uuid(canvasId) + "/naplets/" + Self.uuid(napletId) + "/html"
         let o = try object(try await client.request(path: path, appNpub: appNpub), "HTML naplet")
         guard lowerUUID(o["workspace_id"] as? String) == workspaceId, lowerUUID(o["naplet_id"] as? String) == napletId.lowercased(),
@@ -181,6 +190,23 @@ extension TowerAPI {
     /// The viewer's pins through the record-sync priority feed (`family=personal_pin`), read until `has_more` is false.
     /// The feed lists each pin's newest head once; Tower makes the family visible only to its own actor.
     public func personalPins(workspaceId: String, appNpub: String, maxPages: Int = 20) async throws -> (pins: [PinRecord], deleted: [String], ordering: Bool) {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            guard services.app.boundary.workspaceId == workspaceId, services.app.boundary.appNpub == appNpub else { throw FreshCoreError("native_personal_boundary_mismatch") }
+            var pins: [PinRecord] = []
+            for row in try await services.app.queryRows(table: "personal_pins") {
+                guard let type = row.row["resource_type"]?.text, let id = row.row["resource_id"]?.text else { throw FreshCoreError("invalid_private_pin") }
+                let table: String
+                switch type { case "thread": table = "threads"; case "task": table = "tasks"; case "document": table = "docs"; case "file": table = "files"; case "channel": table = "channels"; default: throw FreshCoreError("unsupported_pin_source") }
+                do {
+                    let source = try await services.app.read(table: table, key: id), graph = try await services.app.graph(), directory = try await services.app.authority()
+                    let target = try CoreJSON.parse(CoreNativeProjection.row(source, boundary: services.app.boundary, schema: services.app.schema, graph: graph, authority: directory))
+                    var fields = row.row.fields!; fields["channel_id"] = type == "channel" ? .string(id) : target["channel_id"] ?? .null; fields["scope_id"] = target["scope_id"] ?? .null
+                    pins.append(try PinRecord(raw: CoreJSON.object(fields).canonicalData()))
+                } catch let error as FreshCoreError where error.status == 404 { /* A private pin cannot revive an unreadable source. */ }
+            }
+            return (pins, [], false)
+        }
         let base = try Self.base(workspaceId)
         // Capability belongs to the main sync envelope; the priority family feed does not advertise it.
         let capabilities = try object(await client.request(path: base + "/record-sync", query: [URLQueryItem(name: "protocol_version", value: "1"), URLQueryItem(name: "limit", value: "1")], appNpub: appNpub), "record sync capabilities")

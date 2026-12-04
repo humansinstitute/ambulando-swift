@@ -95,6 +95,22 @@ public enum GoalsSpaceResolver {
 
 extension TowerAPI {
     public func channelGrants(workspaceId: String, appNpub: String, channelId: String) async throws -> [GoalsChannelGrant] {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            let response = try await services.app.send("GET", "/resources/\(try Self.uuid(channelId))/grants")
+            guard response["resource"]?["id"]?.text == channelId,
+                  response["resource"]?["inherit_permissions"]?.values?.isEmpty == true,
+                  let owner = response["resource"]?["owner_actor_id"]?.text,
+                  let grants = response["grants"]?.values else { throw FreshCoreError("goals_authority_unavailable") }
+            let members = try await services.app.authority()["members"]?.values ?? []
+            var result = [GoalsChannelGrant(actorId: owner, npub: members.first { $0["actor_id"]?.text == owner }?["npub"]?.text, isGroup: false, access: "manage")]
+            for grant in grants {
+                guard grant["principal_type"]?.text == "actor", let actor = grant["principal_id"]?.text else { throw GoalError.invalid("Your Goals channel has a shared audience. Review its access before using it.") }
+                result.append(.init(actorId: actor, npub: members.first { $0["actor_id"]?.text == actor }?["npub"]?.text, isGroup: false,
+                    access: grant["manage"]?.flag == true ? "manage" : grant["write"]?.flag == true ? "contribute" : "read"))
+            }
+            return result
+        }
         let o = try object(try await client.request(path: Self.base(workspaceId) + "/channels/" + Self.uuid(channelId) + "/grants", appNpub: appNpub), "channel grants")
         guard let rows = o["grants"] as? [[String: Any]] else { throw TowerError.malformed("channel grants") }
         return rows.map(GoalsChannelGrant.init(row:))
@@ -123,6 +139,24 @@ extension TowerAPI {
     /// creator keeps Tower's own creator bundle (it is never named here). Tower decides whether this identity may create
     /// channels there; a refusal surfaces as the Tower error and nothing is created.
     public func createGoalsSpace(workspaceId: String, appNpub: String, viewer: String, scopeId: String, agentActorIds: [String]) async throws -> ChannelRecord {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            guard viewer == services.app.boundary.signerNpub else { throw FreshCoreError("identity_changed") }
+            let members = try await services.app.authority()["members"]?.values ?? []
+            let agents = Set(members.filter { $0["kind"]?.text == "agent" }.compactMap { $0["actor_id"]?.text })
+            guard Set(agentActorIds).isSubset(of: agents) else { throw FreshCoreError("invalid_goals_agent") }
+            let id = UUID().uuidString.lowercased(), operations = CoreNativeOperations(app: services.app, store: services.store)
+            let resource: CoreJSON = .object(["kind": .string("resource_create"), "resource_id": .string(id), "parent_resource_id": .string(try Self.uuid(scopeId)), "inherit_permissions": .array([])])
+            let metadata = try CoreJSON.parse(rawJSON(GoalsSpace.metadata(owner: viewer)))
+            let row = try operations.insert("channels", id: id, data: ["name": .string(GoalsSpace.channelName), "kind": .string("channel"), "metadata_json": .string(String(decoding: metadata.canonicalData(), as: UTF8.self))], container: id)
+            let grants = agentActorIds.sorted().map { CoreJSON.object(["principal_type": .string("actor"), "principal_id": .string($0), "read": .bool(true), "write": .bool(true), "manage": .bool(false)]) }
+            let audience: CoreJSON = .object(["kind": .string("resource_grants"), "resource_id": .string(id), "expected_revision": .string("1"), "grants": .array(grants)])
+            let ops = [resource, row] + (grants.isEmpty ? [] : [audience])
+            _ = try await operations.mutations.transact(intentId: id, input: .array(ops)) { ops }
+            let response = try await client.request(path: Self.base(workspaceId) + "/channels/" + id, appNpub: appNpub)
+            guard let channel = try JSONValue.parse(response)["channel"] else { throw FreshCoreError("missing_transaction_row") }
+            return try ChannelRecord(raw: channel.serialized())
+        }
         let grants = try Array(Set(agentActorIds.map { $0.lowercased() })).sorted().map {
             ["principal_type": "actor", "principal_id": try Self.uuid($0), "access_level": "contribute"]
         }

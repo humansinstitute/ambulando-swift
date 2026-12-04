@@ -172,6 +172,13 @@ extension TowerAPI {
     public func createGoal(workspaceId: String, appNpub: String, channelId: String, goal: Goal) async throws -> GoalDocument {
         try goal.validated()
         let bytes = goal.encode(), name = GoalFiles.fileName(goal)
+        if let services = client.coreServices {
+            guard services.app.boundary.workspaceId == workspaceId, services.app.boundary.appNpub == appNpub else { throw FreshCoreError("native_request_boundary_mismatch") }
+            let id = UUID().uuidString.lowercased()
+            _ = try await CoreFileService(app: services.app, store: services.store).create(id: id, channelId: channelId, name: name, bytes: bytes, contentType: Goal.mime,
+                metadata: .object([GoalFiles.metadataKey: .object(["schema_version": .integer(Int64(Goal.version))])]), mutationId: id)
+            return try await readGoal(workspaceId: workspaceId, appNpub: appNpub, fileId: id)
+        }
         let objectId = try await store(workspaceId: workspaceId, appNpub: appNpub, bytes: bytes, contentType: Goal.mime, fileName: name, prepared: nil, onPrepared: { _ in })
         let body = try rawJSON(["storage_object_id": objectId, "display_name": name, "metadata": GoalFiles.metadata])
         let reply = try object(try await client.request(method: "POST", path: Self.base(workspaceId) + "/channels/" + Self.uuid(channelId) + "/files", appNpub: appNpub, jsonBody: body), "goal file")
@@ -187,6 +194,16 @@ extension TowerAPI {
             read: { try await self.readGoal(workspaceId: workspaceId, appNpub: appNpub, fileId: $0) },
             save: { fileId, base, bytes, name in
                 try await requireSigner()
+                if let services = self.client.coreServices {
+                    try services.require(workspace: workspaceId, app: appNpub)
+                    do {
+                        let receipt = try await services.saveFile(fileId: fileId, baseVersionId: base, bytes: bytes, contentType: Goal.mime, title: name)
+                        guard let version = receipt["results"]?.values?.first(where: { $0["table"]?.text == "file_versions" })?["row"]?["id"]?.text else { throw FreshCoreError("missing_transaction_row") }
+                        return .saved(versionId: version)
+                    } catch let error as FreshCoreError where error.status == 409 { return .conflict }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { return .retryable(error.localizedDescription) }
+                }
                 let objectId = try await self.store(workspaceId: workspaceId, appNpub: appNpub, bytes: bytes, contentType: Goal.mime, fileName: name, prepared: nil, onPrepared: { _ in })
                 let body = try rawJSON(["base_version_id": try Self.uuid(base), "storage_object_id": objectId, "client_mutation_id": UUID().uuidString.lowercased()])
                 let reply: (status: Int, body: Data)

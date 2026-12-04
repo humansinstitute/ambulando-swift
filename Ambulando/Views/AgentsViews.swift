@@ -19,6 +19,8 @@ struct AgentsView: View {
     @State private var snapshot = LiveQuery<AgentsSnapshot>(initial: AgentsSnapshot())
 
     @State private var showingSetup = false
+    @State private var grantPending: String?
+    @State private var grantProblem: String?
     private var channelIds: [String] { model.navigation.value.channels(in: model.context).map(\.id) }
 
     var body: some View {
@@ -35,6 +37,7 @@ struct AgentsView: View {
                 if value.agents.isEmpty {
                     Text(snapshot.loaded ? "No agents are installed in this workspace." : "Loading…").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                 }
+                if let grantProblem { Text(grantProblem).font(.amb(.footnote)).foregroundStyle(Amb.destructive) }
                 ForEach(value.agents) { agent in
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles").foregroundStyle(Amb.primaryText).frame(width: 24)
@@ -45,11 +48,24 @@ struct AgentsView: View {
                         }
                         Spacer()
                         let busy = live.contains { $0.agentNpub == agent.agentNpub && AgentLiveness.isWorking($0, now: now) }
-                        Text(busy ? "Working" : "Idle").font(.amb(.caption).weight(.semibold))
+                        Text(busy ? "Working" : agent.freshRuntimeVerified == false ? "Setup needed" : "Idle").font(.amb(.caption).weight(.semibold))
                             .foregroundStyle(busy ? Amb.brandOrange : Amb.mutedForeground)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("agent.\(agent.displayName)")
+                    if model.isFreshWorkspace {
+                        Toggle("Allow this agent to deliver inbox updates", isOn: Binding(get: { agent.inboxUpdatesAllowed }, set: { enabled in
+                            grantPending = agent.id; grantProblem = nil
+                            Task {
+                                do { try await model.setFreshInboxProducer(agent, enabled: enabled, workspace: workspace) }
+                                catch { grantProblem = error.localizedDescription }
+                                grantPending = nil
+                            }
+                        })).disabled(grantPending != nil || !model.isUnlocked || agent.freshRuntimeVerified != true && !agent.inboxUpdatesAllowed)
+                        Text("Shares your inbox state and notification rules with this agent. Document and message access stays separate.")
+                            .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    }
+
                 }
             }
             activitySection("Working now", live, value)
@@ -151,6 +167,11 @@ struct NStackAgentSetupView: View {
     @State private var address = ""
     @State private var setup: NStackAgentSetup?
     @State private var selected: Set<String> = []
+    @State private var freshChannel = ""
+    @State private var freshTarget = ""
+    @State private var watching = false
+    @State private var allowInbox = false
+    @State private var reviews: [CoreEnrollmentReview] = []
     @State private var working = false
     @State private var error: String?
     private func setupError(_ error: Error) -> String {
@@ -172,9 +193,9 @@ struct NStackAgentSetupView: View {
                     Text(connectionLabel(record)).tag(record.id)
                 }
                 Text("Enter an HTTPS address").tag("__manual__")
-            }.disabled(working)
+            }.disabled(working || !reviews.isEmpty)
             TextField("Autopilot HTTPS address", text: $address)
-                .disabled(working)
+                .disabled(working || !reviews.isEmpty)
                 .onChange(of: address) { _, _ in connectionId = "__manual__"; setup = nil; selected = [] }
             Text("The address and installation identity are verified before you select agents.").font(.amb(.footnote))
         }
@@ -190,6 +211,24 @@ struct NStackAgentSetupView: View {
                 connectionSection
                 if let error { Section { Notice(tone: .error, text: error) } }
                 if let setup {
+                    if model.isFreshWorkspace {
+                        Section("Channel connection") {
+                            Picker("Channel", selection: $freshChannel) {
+                                Text("Choose a channel").tag("")
+                                ForEach(model.navigation.value.groups.flatMap(\.channels)) { channel in Text(channel.name).tag(channel.id) }
+                            }
+                            Picker("Backend connection in Autopilot", selection: $freshTarget) {
+                                Text("Choose a connection").tag("")
+                                Text("Create or reuse a private connection").tag("__create__")
+                                ForEach(setup.freshTargets) { target in Text(target.origin + " · " + String(target.id.prefix(8))).tag(target.id) }
+                            }
+                            Toggle("Watch this channel for requests", isOn: $watching)
+                            Toggle("Allow selected agents to deliver inbox updates", isOn: $allowInbox)
+                            Text("Selected agents become workspace members and can read this channel. Watching listens for authorized requests. Inbox permission shares your inbox state and rules, with no extra access to documents or messages.")
+                                .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+                            Text("Agent setup currently requires ownership of the channel.").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+                        }
+                    }
                     Section("Available agents") {
                         Text("Verified Autopilot: " + setup.endpoint.description).font(.amb(.caption))
                         Text(setup.installationId).font(.amb(.caption)).textSelection(.enabled)
@@ -197,27 +236,72 @@ struct NStackAgentSetupView: View {
                         ForEach(setup.agents) { agent in
                             Toggle(isOn: Binding(get: { selected.contains(agent.id) }, set: { if $0 { selected.insert(agent.id) } else { selected.remove(agent.id) } })) {
                                 VStack(alignment: .leading) { Text(agent.name); Text(agent.description).font(.amb(.caption)) }
-                            }
+                            }.disabled(working || !reviews.isEmpty || model.isFreshWorkspace && !agent.can_instruct)
                         }
                     }
                     Text("Adding over HTTPS selects HTTPS for this installation and keeps existing verified FIPS details.").font(.amb(.footnote))
-                    Button("Add selected agents over HTTPS") {
+                    Button(model.isFreshWorkspace ? "Prepare selected agent connections" : "Add selected agents over HTTPS") {
                         working = true; error = nil
                         Task {
-                            do { try await model.installNStackAgents(setup, selected: selected, workspace: workspace); dismiss() }
+                            do {
+                                let pending = try await model.installNStackAgents(setup, selected: selected, workspace: workspace, freshChannelId: model.isFreshWorkspace ? freshChannel : nil, freshHostConnectionId: model.isFreshWorkspace ? freshTarget : nil, watching: watching, allowInbox: allowInbox)
+                                if pending.isEmpty { dismiss() } else { reviews = pending }
+                            }
                             catch { self.error = setupError(error) }
                             working = false
                         }
-                    }.disabled(working || selected.isEmpty)
+                    }.disabled(working || !reviews.isEmpty || selected.isEmpty || model.isFreshWorkspace && (freshChannel.isEmpty || freshTarget.isEmpty))
+                }
+                if let setup, !reviews.isEmpty {
+                    Section("Review Autopilot access") {
+                        Text("Autopilot can sign requests for this app in this workspace, within the agent’s current access. The watcher targets the selected channel. Inbox permission is separate.")
+                            .font(.amb(.footnote))
+                        ForEach(reviews) { review in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(review.label).font(.amb(.headline))
+                                if let plan = try? review.plan {
+                                    LabeledContent("Backend", value: plan["configuration"]?["binding"]?["origin"]?.text ?? "")
+                                    LabeledContent("Watching", value: plan["configuration"]?["enabled"]?.flag == true ? "On" : "Off")
+                                }
+                                Text(review.changes["backend"]?.text ?? "Review the backend connection")
+                                    .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+                                DisclosureGroup("Technical details") {
+                                    Text(String(decoding: review.planJSON, as: UTF8.self)).font(.amb(.caption)).textSelection(.enabled)
+                                    Text(review.sha256).font(.amb(.caption)).textSelection(.enabled)
+                                }
+                            }
+                        }
+                        Button("Approve Autopilot access") {
+                            working = true; error = nil
+                            Task {
+                                do {
+                                    while let review = reviews.first {
+                                        try await model.approveFreshAgentEnrollment(setup, review: review)
+                                        reviews.removeFirst()
+                                    }
+                                    dismiss()
+                                } catch { self.error = setupError(error) }
+                                working = false
+                            }
+                        }.disabled(working || !model.isUnlocked)
+                        Button("Cancel pending review") {
+                            working = true; error = nil
+                            Task {
+                                do { for review in reviews { try await model.cancelFreshAgentEnrollment(review) }; reviews = [] }
+                                catch { self.error = setupError(error) }
+                                working = false
+                            }
+                        }.disabled(working)
+                    }
                 }
                 Button(setup == nil ? "Discover available agents" : "Retry discovery") {
                     working = true; error = nil; setup = nil; selected = []
                     Task {
-                        do { connections = try await model.nstackAgentConnections(workspace); setup = try await model.discoverNStackAgents(workspace, connectionId: connectionId, address: address) }
+                        do { connections = try await model.nstackAgentConnections(workspace); setup = try await model.discoverNStackAgents(workspace, connectionId: connectionId, address: address); if let setup { reviews = setup.freshPendingReviews; freshTarget = setup.freshTargets.count == 1 ? setup.freshTargets[0].id : setup.freshTargets.isEmpty ? "__create__" : "" }; if freshChannel.isEmpty { freshChannel = model.context.channelId ?? "" } }
                         catch { self.error = setupError(error) }
                         working = false
                     }
-                }.disabled(working)
+                }.disabled(working || !reviews.isEmpty)
                 if working { ProgressView() }
             }
             .navigationTitle("Connect agents")

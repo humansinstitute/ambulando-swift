@@ -15,6 +15,12 @@ extension TowerAPI {
     /// Resolves the route of a family inside this connection's boundary (origin + signer + app + workspace). A Tower that was never
     /// opted in answers `.typed` without any request, so the original workspace never sees a generic call.
     public func appDataAccess(_ family: AppDataFamily, workspaceId: String, appNpub: String) async -> AppDataAccess {
+        // Fresh workspaces keep the existing native facade, whose transport signs only generic core requests.
+        // They must never negotiate or write a legacy v5.2/v5.3 storage profile.
+        if let services = client.coreServices {
+            guard services.app.boundary.workspaceId == workspaceId, services.app.boundary.appNpub == appNpub else { return .init(route: .suspended, client: nil, boundary: nil, profile: nil) }
+            return .typed
+        }
         guard let signer = client.signer, let hex = try? await signer.publicKeyHex(), let signerNpub = NostrKeys.npub(publicKeyHex: hex),
               (try? AppDataContext(workspaceId: workspaceId, appNpub: appNpub)) != nil else { return .typed }
         let boundary = AppDataBoundary(origin: client.origin, signerNpub: signerNpub, appNpub: appNpub, workspaceId: workspaceId)

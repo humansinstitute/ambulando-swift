@@ -455,7 +455,19 @@ struct NotificationSettingsSection: View {
                         .accessibilityIdentifier("settings.notifications.started")
                 }
             }
-            if status.state == .unsupported {
+            if model.isFreshWorkspace, status.state != .ready {
+                Button("Start my inbox") {
+                    savingId = "start"; problem = nil
+                    Task {
+                        do { try await model.startFreshInbox(); await load() }
+                        catch { problem = error.localizedDescription }
+                        savingId = nil
+                    }
+                }.disabled(savingId != nil || !model.isUnlocked)
+                Text("Start collecting future updates. Agents need your separate permission to deliver them.")
+                    .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+            }
+            if status.state == .unsupported, !model.isFreshWorkspace {
                 Text("This Tower has no notification inbox yet. Deck's Inbox and Needs You are unaffected.")
                     .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
             }
@@ -487,11 +499,11 @@ struct NotificationSettingsSection: View {
             Text("New notifications appear in the bell while Ambulando is open and when it refreshes in the background. Your choice for each kind applies to what Ambulando shows; other apps keep their own. Reading a notification here is shared with them. Alerts outside the app are not available on the Mac in this version.")
             #endif
         }
-        .task(id: model.selectedWorkspace?.id) { await load() }
+        .task(id: (model.selectedWorkspace?.id ?? "") + ":" + status.state.rawValue) { await load() }
     }
 
     private func load() async {
-        guard model.canRead, status.state != .unsupported else { return }
+        guard model.canRead, status.state != .unsupported || model.isFreshWorkspace else { return }
         switch await model.loadNotificationPreferences() {
         case .success(let loaded): preferences = loaded; loadFailed = false
         case .failure: loadFailed = true

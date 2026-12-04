@@ -15,13 +15,14 @@ public struct WorkspaceSync: Sendable {
     let attentionAccess = AttentionPreferenceAccess()
     let inboxSnapshots = InboxSnapshots()
     public let discoveryOnly: Bool
+    public let coreApplication: CoreApplicationRuntime?
 
     public init(store: LocalStore, engine: SyncEngine, identity: IdentityService, transport: HTTPTransport,
                 live: LiveRegistry = LiveRegistry(), transfers: BackgroundTransfers? = nil,
-                boundary: WorkspaceBoundary? = nil, discoveryOnly: Bool = false) {
+                boundary: WorkspaceBoundary? = nil, discoveryOnly: Bool = false, coreApplication: CoreApplicationRuntime? = nil) {
         self.store = store; self.engine = engine; self.identity = identity; self.transport = transport
         self.live = live; self.transfers = transfers
-        self.boundary = boundary; self.discoveryOnly = discoveryOnly
+        self.boundary = boundary; self.discoveryOnly = discoveryOnly; self.coreApplication = coreApplication
     }
 
     func api(origin: TowerOrigin, signed: Bool = true) -> TowerAPI {
@@ -46,7 +47,10 @@ public struct WorkspaceSync: Sendable {
         await engine.enqueue("discover:\(connection.id)", priority: priority, force: force, retries: SyncBackoff.readRetries) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let origin = try TowerOrigin(connection.origin)
-            var workspaces = try await sync.api(origin: origin).workspaces()
+            let typed: [WorkspaceRecord]
+            if try await CoreWorkspaceDiscovery.needsTypedDiscovery(connection: connection, store: sync.store) { typed = try await sync.api(origin: origin).workspaces() }
+            else { typed = [] }
+            var workspaces = try await CoreWorkspaceDiscovery.merge(connection: connection, typed: typed, store: sync.store, identity: sync.identity, transport: sync.transport)
             if let boundary = sync.boundary {
                 workspaces = workspaces.filter { $0.id == boundary.workspaceId && $0.appNpub == boundary.appNpub }
             }
@@ -63,6 +67,7 @@ public struct WorkspaceSync: Sendable {
     /// Scopes job for one workspace; on success schedules one channel job per scope.
     public func refreshWorkspace(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, priority: SyncPriority = .visible, force: Bool = false,
                                  includeDirectory: Bool = true) async {
+        if await refreshCoreApplication(priority: priority, force: force) { return }
         let sync = self
         await engine.enqueue("scopes:\(workspace.id)", priority: priority, force: force, retries: SyncBackoff.readRetries) {
             try await sync.identity.requireReader(npub: connection.signerNpub)

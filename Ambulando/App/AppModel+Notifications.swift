@@ -90,6 +90,11 @@ extension AppModel {
 // MARK: Preferences
 
 extension AppModel {
+    var isFreshWorkspace: Bool { sync?.coreApplication != nil }
+    func startFreshInbox() async throws {
+        guard let sync, let connection, let workspace = selectedWorkspace else { throw TowerError.unsafePath }
+        try await sync.initializeFreshInbox(connection, workspace)
+    }
     func loadNotificationPreferences() async -> Result<NotificationPreferences, Error> {
         guard let sync, let connection, let workspace = selectedWorkspace else { return .failure(TowerError.unsafePath) }
         do { return .success(try await sync.loadNotificationPreferences(connection, workspace)) } catch { return .failure(error) }

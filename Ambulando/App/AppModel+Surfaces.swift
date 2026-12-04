@@ -81,10 +81,24 @@ extension AppModel {
         return try await sync.discoverNStackAgents(connection, workspace, connectionId: connectionId, address: address)
     }
 
-    func installNStackAgents(_ setup: NStackAgentSetup, selected: Set<String>, workspace: WorkspaceRecord) async throws {
+    func installNStackAgents(_ setup: NStackAgentSetup, selected: Set<String>, workspace: WorkspaceRecord, freshChannelId: String? = nil, freshHostConnectionId: String? = nil, watching: Bool = false, allowInbox: Bool = false) async throws -> [CoreEnrollmentReview] {
         guard let sync, let connection, isUnlocked, workspace.id == selectedWorkspace?.id,
               workspace.appNpub == selectedWorkspace?.appNpub else { throw IdentityError.locked }
-        try await sync.installNStackAgents(setup, selected: selected, connection: connection, workspace: workspace)
+        return try await sync.installNStackAgents(setup, selected: selected, connection: connection, workspace: workspace, freshChannelId: freshChannelId, freshHostConnectionId: freshHostConnectionId, watching: watching, allowInbox: allowInbox)
+    }
+
+    func approveFreshAgentEnrollment(_ setup: NStackAgentSetup, review: CoreEnrollmentReview) async throws {
+        guard let sync, let connection, let workspace = selectedWorkspace, isUnlocked else { throw IdentityError.locked }
+        try await sync.approveFreshAgentEnrollment(connection, workspace, setup: setup, review: review)
+    }
+    func cancelFreshAgentEnrollment(_ review: CoreEnrollmentReview) async throws {
+        guard let sync, let connection, let workspace = selectedWorkspace else { throw TowerError.unsafePath }
+        try await sync.cancelFreshAgentEnrollment(connection, workspace, review: review)
+    }
+
+    func setFreshInboxProducer(_ agent: WorkspaceAgentRecord, enabled: Bool, workspace: WorkspaceRecord) async throws {
+        guard let sync, let connection, isUnlocked, workspace.id == selectedWorkspace?.id else { throw IdentityError.locked }
+        try await sync.setFreshInboxProducer(connection, workspace, agent: agent, enabled: enabled)
     }
 
     /// Agents and the activity of the context's channels (bounded by `WorkspaceSync.agentActivityChannelLimit`).

@@ -46,6 +46,7 @@ extension WorkspaceSync {
     /// - Cancelling the calling task (BGTask expiration) cancels all jobs; cursors and pages already stored are kept.
     public func backgroundRefresh(_ connection: ConnectionRecord, workspaces: [WorkspaceRecord], outbox: OutboxSender?, writes: WriteSender?,
                                   budget: Duration) async -> BackgroundRefreshReport {
+        if coreApplication != nil { return await backgroundRefreshCore(connection, outbox: outbox, writes: writes, budget: budget) }
         let started = Date()
         var report = BackgroundRefreshReport(result: .completed, startedAt: started, finishedAt: started)
         do {

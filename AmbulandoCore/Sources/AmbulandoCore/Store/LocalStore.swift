@@ -712,3 +712,47 @@ public final class LocalStore: Sendable {
         reader = try StoreReader(path: path)
     }
 }
+
+extension StoreWriter {
+    /// Fresh resource authority is independent of sidebar display placement (notably private root DMs).
+    /// Prune only absent canonical resources; removing a display scope must not revoke an independently readable channel.
+    func reconcileCoreNavigation(boundary: WorkspaceBoundary, snapshot: Bool) async throws {
+        let source = snapshot ? "native_core_snapshot" : "native_core_rows"
+        var removals: [ChannelCacheRemoval] = []
+        var changed = false
+        try db.transaction {
+            for (native, logical) in [("channels", "channels"), ("scopes", "scopes")] {
+                let query = try db.prepare("SELECT n.id FROM \(native) n WHERE n.workspace_id=? AND NOT EXISTS(SELECT 1 FROM \(source) s WHERE s.boundary=? AND s.logical_table=? AND s.row_key=n.id AND json_extract(CAST(s.raw AS TEXT),'$.operation')!='delete' AND json_extract(CAST(s.raw AS TEXT),'$.row.deleted_at') IS NULL)")
+                try query.bind([.text(boundary.workspaceId),.text(boundary.id),.text(logical)])
+                var ids: [String] = []
+                while try query.step() { if let id = query.text(0) { ids.append(id) } }
+                for id in ids {
+                    if native == "channels" { removals.append(try purgeChannelContent(workspaceId: boundary.workspaceId, channelId: id)) }
+                    else { try purgeScopeSurfaces(workspaceId: boundary.workspaceId, scopeId: id) }
+                    try db.prepare("DELETE FROM \(native) WHERE workspace_id=? AND id=?").run([.text(boundary.workspaceId),.text(id)])
+                    changed = true
+                }
+            }
+        }
+        if !removals.isEmpty { cacheAccessGeneration &+= 1 }
+        try finishCacheRemovals(removals, workspaceId: boundary.workspaceId)
+        if changed { await emit(Self.channelContentKeys(boundary.workspaceId).union([ChangeKey(.scopes, boundary.workspaceId),ChangeKey(.channels,boundary.workspaceId),ChangeKey(.access,boundary.workspaceId)])) }
+    }
+}
+
+extension StoreWriter {
+    /// An authoritative neutral-workspace denial clears only server cache for this partition. Local drafts/queues/intents remain.
+    func invalidateCoreWorkspaceAccess(boundary: WorkspaceBoundary, connectionId: String?) async throws {
+        try db.transaction {
+            try deleteWorkspaceRows(boundary.workspaceId)
+            try db.prepare("DELETE FROM native_core_rows WHERE boundary=?").run([.text(boundary.id)])
+            try db.prepare("DELETE FROM native_core_snapshot WHERE boundary=?").run([.text(boundary.id)])
+            try db.prepare("DELETE FROM app_state WHERE key=?").run([.text("ambulando.core.cursor.v1:" + boundary.id)])
+            for prefix in ["ambulando.core.file-comment.v1:", "ambulando.core.doc-comment.v1:"] {
+                try db.prepare("DELETE FROM app_state WHERE key LIKE ?").run([.text(prefix + boundary.id + ":%")])
+            }
+            if let connectionId { try db.prepare("DELETE FROM workspaces WHERE connection_id=? AND workspace_id=?").run([.text(connectionId),.text(boundary.workspaceId)]) }
+        }
+        await emit(Self.channelContentKeys(boundary.workspaceId).union([ChangeKey(.workspaces),ChangeKey(.access,boundary.workspaceId)]))
+    }
+}

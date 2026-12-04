@@ -59,7 +59,15 @@ struct ConnectView: View {
                     #endif
                     Button("Scan workspace QR image") { chooseQrImage = true }.disabled(working)
                     if let checkError { Notice(tone: .error, text: checkError) }
-                    if let descriptor { DescriptorSummary(descriptor: descriptor) }
+                    if let descriptor {
+                        DescriptorSummary(descriptor: descriptor)
+                        if !Product.isGrandparentChat {
+                            DisclosureGroup("Set up an app workspace") {
+                                FreshCoreConnectionView(origin: (try? TowerOrigin(origin).description) ?? origin)
+                                    .id(origin)
+                            }
+                        }
+                    }
                     if let notice = model.notice { Notice(tone: .error, text: notice) }
                     if !Product.isGrandparentChat, workspaceQr == nil { OnboardingEntry(origin: (try? TowerOrigin(origin).description) ?? "") }
                     if let qr = workspaceQr {

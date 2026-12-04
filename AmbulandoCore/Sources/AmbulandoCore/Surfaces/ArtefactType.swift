@@ -53,6 +53,10 @@ extension TowerAPI {
                               sizeBytes: f.sizeBytes ?? 0, updatedAt: f.updatedAt, canWrite: row["can_write"] as? Bool == true)
     }
     public func artefactHTML(workspaceId: String, appNpub: String, fileId: String) async throws -> String {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            return try await freshHTMLPayload(services, file: fileId, requested: nil).html
+        }
         let o = try object(try await client.request(path: try Self.base(workspaceId) + "/files/" + Self.uuid(fileId) + "/html", appNpub: appNpub), "HTML artefact")
         guard o["workspace_id"] as? String == workspaceId,
               let source = o["source"] as? [String: Any], source["id"] as? String == fileId,
@@ -89,6 +93,12 @@ extension WorkspaceSync {
     public func saveHTML(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, fileId: String, base: String, source: String, title: String) async throws {
         try await identity.requireSigner(npub: connection.signerNpub)
         let api = try api(origin: TowerOrigin(connection.origin))
+        if let services = api.client.coreServices {
+            try services.require(workspace: workspace.id, app: workspace.appNpub)
+            guard services.app.boundary.workspaceId == workspace.id, services.app.boundary.appNpub == workspace.appNpub else { throw FreshCoreError("native_file_boundary_mismatch") }
+            _ = try await services.saveFile(fileId: fileId, baseVersionId: base, bytes: Data(source.utf8), contentType: "text/html", title: title)
+            return
+        }
         let objectId = try await api.store(workspaceId: workspace.id, appNpub: workspace.appNpub, bytes: Data(source.utf8), contentType: "text/html", fileName: title, prepared: nil, onPrepared: { _ in })
         let body: [String: Any] = ["base_version_id": base, "storage_object_id": objectId, "client_mutation_id": UUID().uuidString.lowercased()]
         _ = try await api.client.request(method: "POST", path: try TowerAPI.base(workspace.id) + "/files/" + TowerAPI.uuid(fileId) + "/versions", appNpub: workspace.appNpub, jsonBody: rawJSON(body))
@@ -127,7 +137,12 @@ extension TowerAPI {
                   let mime = asset["content_type"] as? String, types.contains(mime),
                   let size = flexibleInt(asset["size_bytes"]), size >= 0, size <= 8 * 1024 * 1024, total + size <= 32 * 1024 * 1024 else { continue }
             try Task.checkCancellation()
-            guard let bytes = try? await boardVersionBytes(workspaceId: workspaceId, appNpub: appNpub, fileId: file, versionId: version, sha256: sha), bytes.count == size else { continue }
+            let loaded: Data?
+            if let services = client.coreServices, let object = asset["object_id"] as? String {
+                try services.require(workspace: workspaceId, app: appNpub)
+                loaded = try? await services.app.object(table: "files", key: file, objectId: object, sha256: sha, size: size)
+            } else { loaded = try? await boardVersionBytes(workspaceId: workspaceId, appNpub: appNpub, fileId: file, versionId: version, sha256: sha) }
+            guard let bytes = loaded, bytes.count == size else { continue }
             total += size
             urls[name] = "data:\(mime);base64,\(bytes.base64EncodedString())"
         }

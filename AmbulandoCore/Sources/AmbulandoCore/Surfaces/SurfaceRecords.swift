@@ -202,6 +202,9 @@ public struct WorkspaceAgentRecord: Sendable, Equatable, Identifiable {
     public let updatedAt: String
     public let raw: Data
 
+    public var freshRuntimeVerified: Bool? { ((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["fresh_runtime_verified"] as? Bool }
+    public var inboxUpdatesAllowed: Bool { ((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["inbox_updates_allowed"] as? Bool ?? false }
+
     public init(raw: Data) throws {
         let o = try object(raw, "workspace agent")
         guard let id = lowerUUID(o["id"] as? String), let w = lowerUUID(o["workspace_id"] as? String),
@@ -250,6 +253,9 @@ public struct AgentActivityRecord: Sendable, Equatable, Identifiable {
     public let terminalAt: String?
     /// Tower's high-water delivery cursor of this lifecycle's commentary (a hint, never recovery progress).
     public let commentaryCursor: String?
+    /// Fresh proof state is decoded once; view liveness never reparses the stored JSON.
+    public let freshRuntimeProofCurrent: Bool?
+    public let commentaryVerifiedCursor: String?
     public let createdAt: String
     public let updatedAt: String
     public let raw: Data
@@ -284,6 +290,8 @@ public struct AgentActivityRecord: Sendable, Equatable, Identifiable {
         terminalAt = nonEmpty(o["terminal_at"])
         commentaryCursor = ((o["commentary_cursor"] as? String) ?? flexibleInt(o["commentary_cursor"]).map(String.init))
             .flatMap { AgentCommentaryEntry.validCursor($0) ? $0 : nil }
+        freshRuntimeProofCurrent = o["fresh_runtime_proof_current"] as? Bool
+        commentaryVerifiedCursor = (o["commentary_verified_cursor"] as? String).flatMap { AgentCommentaryEntry.validCursor($0) ? $0 : nil }
         createdAt = (o["created_at"] as? String) ?? ""
         updatedAt = (o["updated_at"] as? String) ?? createdAt
         if Self.pageKeys.contains(where: { o[$0] != nil }) {

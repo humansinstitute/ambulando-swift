@@ -183,7 +183,8 @@ extension WorkspaceSync {
                                                                    limit: Self.threadActivityLimit, seedProgress: true)
                 await sync.persistServerClock(connection)
                 for activity in page.activities {
-                    guard let from = saved[activity.id], let high = activity.commentaryCursor, Int64(from) ?? 0 < Int64(high) ?? 0 else { continue }
+                    let fresh = activity.freshRuntimeProofCurrent != nil
+                    guard let from = saved[activity.id] ?? (fresh ? "0" : nil), let high = activity.commentaryCursor, Int64(from) ?? 0 < Int64(high) ?? 0 else { continue }
                     try await sync.recoverCommentary(api: api, workspace: workspace, channelId: channelId, activity: activity, from: from)
                 }
             } catch where Self.lost(error) {

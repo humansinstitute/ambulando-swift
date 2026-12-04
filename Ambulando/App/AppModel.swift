@@ -330,6 +330,7 @@ final class AppModel {
     // The catalog owns connection/discovery metadata only. Content is always read from a boundary partition.
     @ObservationIgnored private(set) var catalogStore: LocalStore?
     @ObservationIgnored private var catalogSync: WorkspaceSync?
+    @ObservationIgnored var freshCoreConnectionEpoch = 0
     /// Identity and transport for features that sign their own requests (invited onboarding).
     var signingSync: WorkspaceSync? { catalogSync ?? sync }
     @ObservationIgnored private var connectionDiscoveries: [String: WorkspaceSync] = [:]
@@ -1069,7 +1070,7 @@ final class AppModel {
     func sceneDidEnterBackground() {
         isActive = false
         probeTask?.cancel(); probeTask = nil
-        Task { for entry in workspaceEntries { await entry.runtime?.stream.stop() } }
+        Task { for entry in workspaceEntries { await entry.runtime?.stopForeground() } }
         scheduleBackgroundRefresh()
         finishPendingWorkInBackground()
     }
@@ -1081,7 +1082,8 @@ final class AppModel {
                 Task { @MainActor in
                 await resumeWorkspace(entry)
                 guard isActive, entry.enabled, let runtime = entry.runtime, runtime.activity.isEnabled else { return }
-                await runtime.stream.start(entry.connection, entry.workspace)
+                if runtime.coreRuntime == nil { await runtime.stream.start(entry.connection, entry.workspace) }
+                else { runtime.startCorePolling() }
                 }
             }
         }
@@ -1767,15 +1769,65 @@ extension AppModel {
         if isActive { startLive() }
     }
 
+    /// Exact approved attachment rebuilds only this runtime, retaining its full-boundary partition and durable queues.
+    func attachApprovedFreshWorkspace(flow: CoreConnectionFlow, workspace: CoreWorkspace) async throws {
+        guard CoreApplicationSchema.clientRoutingEnabled else { throw FreshCoreError("application_runtime_validation_pending") }
+        guard let catalogStore, let boundary = await flow.selectedBoundary(), boundary.workspaceId == workspace.id,
+              identity.npub == boundary.signerNpub, isUnlocked else { throw IdentityError.locked }
+        let backend = await flow.backend, schema = await flow.schema
+        let app = try CoreApplicationClient(backend: backend, boundary: boundary, schema: schema) { await flow.selectedBoundary() }
+        try await app.validateInstallation()
+        let connection = try await catalogStore.writer.saveConnection(ConnectionRecord(origin: TowerOrigin(boundary.origin), signerNpub: boundary.signerNpub, towerNpub: backend.boundary.serviceNpub))
+        let raw = try JSONSerialization.data(withJSONObject: ["identity": ["workspace_id": workspace.id, "app_npub": boundary.appNpub, "workspace_owner_npub": workspace.ownerNpub, "workspace_service_npub": workspace.namespaceNpub, "tower_service_npub": workspace.serviceNpub], "label": workspace.name, "tower_base_url": boundary.origin])
+        let record = try WorkspaceRecord(raw: raw)
+        let current = try await catalogStore.reader.workspaces(connectionId: connection.id)
+        let existing = workspaceEntries.first { $0.boundary == boundary }
+        await existing?.runtime?.pause()
+        existing?.runtime = nil
+        try await catalogStore.writer.setState(CoreWorkspaceMode.key(boundary), String(decoding: JSONEncoder().encode(CoreWorkspaceMode(app: app)), as: UTF8.self))
+        try await catalogStore.writer.replaceWorkspaces(connectionId: connection.id, current.filter { $0.id != workspace.id || $0.appNpub != boundary.appNpub } + [record])
+        if let existing { try await ensureRuntime(existing); if existing.enabled { await resumeWorkspace(existing) } }
+    }
+
     private func ensureRuntime(_ entry: EnabledWorkspaceEntry) async throws {
         guard entry.runtime == nil, let pool = storePool, let sharedEngine, let identity = catalogSync?.identity,
               let workspaceTransport, let workspaceEvents, let staging, let workspaceCacheRoot else { return }
         let partition = try await pool.store(connection: entry.connection, workspace: entry.workspace)
         if entry.runtime != nil { return }
+        entry.observe(partition)
+        var freshFactory: ((WorkspaceActivity, WorkspaceActivity) throws -> CoreApplicationClient)?
+        if let encoded = try await catalogStore?.reader.state(CoreWorkspaceMode.key(entry.boundary)) {
+            let mode = try JSONDecoder().decode(CoreWorkspaceMode.self, from: Data(encoded.utf8))
+            try mode.validate(boundary: entry.boundary)
+            let schema = try await CoreApplicationSchema.loadBundled()
+            guard CoreApplicationSchema.clientRoutingEnabled else {
+                entry.observe(partition)
+                throw FreshCoreError("application_runtime_validation_pending")
+            }
+            guard mode.manifestVersion == schema.version, mode.manifestSha256 == schema.sha256 else {
+                entry.observe(partition)
+                throw FreshCoreError("application_update_required")
+            }
+            freshFactory = { [weak self, weak entry] activity, writeGate in
+                guard let self, let entry, entry.connection.towerNpub == mode.serviceNpub else { throw FreshCoreError("backend_service_changed") }
+                let backendBoundary = try CoreBackendBoundary(origin: TowerOrigin(entry.boundary.origin), signerNpub: entry.boundary.signerNpub, serviceNpub: mode.serviceNpub)
+                let client = TowerClient(origin: try TowerOrigin(entry.boundary.origin), transport: WorkspaceHTTPTransport(base: workspaceTransport, activity: activity), signer: identity)
+                let backend = try CoreBackendClient(client: client, boundary: backendBoundary, writeActivity: writeGate) { [weak self, weak entry] in
+                    await MainActor.run {
+                        guard let self, let entry, self.isUnlocked, self.identity.npub == entry.boundary.signerNpub,
+                              entry.enabled, entry.runtime?.activity === activity, activity.isEnabled else { return nil }
+                        return backendBoundary
+                    }
+                }
+                return try CoreApplicationClient(backend: backend, boundary: entry.boundary, schema: schema) { [weak entry] in
+                    await MainActor.run { guard let entry, entry.enabled, entry.runtime?.activity === activity, activity.isEnabled else { return nil }; return entry.boundary }
+                }
+            }
+        }
         try await partition.writer.resetInterruptedSends()
         try await partition.writer.resetInterruptedWrites()
-        let runtime = NativeWorkspaceRuntime(entry: entry, store: partition, shared: sharedEngine, identity: identity, outboxGuard: outboxGuard,
-                                             transport: workspaceTransport, events: workspaceEvents, staging: staging, cacheRoot: workspaceCacheRoot,
+        let runtime = try NativeWorkspaceRuntime(entry: entry, store: partition, shared: sharedEngine, identity: identity, outboxGuard: outboxGuard,
+                                             transport: workspaceTransport, freshApplication: freshFactory, events: workspaceEvents, staging: staging, cacheRoot: workspaceCacheRoot,
                                              afterWikiCreate: { [weak self] connection, item, created, capturedStore, capturedSaver, capturedWorkspace in
             try await self?.bindCreatedWikiPage(connection, item, created, capturedStore: capturedStore,
                                                capturedSaver: capturedSaver, capturedWorkspace: capturedWorkspace)
@@ -1794,7 +1846,6 @@ extension AppModel {
                 if let catalogSync = self?.catalogSync { await catalogSync.discover(entry.connection, priority: .visible, force: true) }
             }
         }
-        entry.observe(partition)
         Task {
             let boardRoot = BoardRegistry.draftsDirectory(entry.connection.id, dataDirectory: fixture?.directory)
             _ = try? await pool.restoreBoardDrafts(store: partition, workspace: entry.workspace,
@@ -1947,6 +1998,16 @@ extension AppModel {
                 try Task.checkCancellation()
                 try runtime.activity.check(lease)
                 guard entry.enabled, entry.runtime === runtime else { return }
+                if let fresh = runtime.coreRuntime {
+                    stage = "app-catch-up"
+                    try await runtime.engine.perform("app-catch-up:\(entry.workspace.id)", priority: .visible) { try await fresh.catchUp() }
+                    try runtime.activity.check(lease)
+                    guard entry.enabled, entry.runtime === runtime else { return }
+                    runtime.accessValidated = true; runtime.validated = true
+                    runtime.lastStartupFailure = nil
+                    try await openWrites(lease: lease)
+                    return
+                }
                 if needsValidation {
                     // Revalidate membership/application before any durable sender is resumed. A cached membership is insufficient.
                     let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(entry.connection.origin), transport: runtime.sync.transport,

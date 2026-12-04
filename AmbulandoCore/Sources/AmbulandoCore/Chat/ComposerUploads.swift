@@ -96,6 +96,10 @@ public struct ComposerUploadTransfer: Sendable {
             let bytes = try Data(contentsOf: job.staged)
             guard SHA256Hex.of(bytes) == job.sha256 else { throw FileTransferError.integrity }
             let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
+            if let services = client.coreServices {
+                guard services.app.boundary.workspaceId == job.target.workspaceId, services.app.boundary.appNpub == job.appNpub else { throw FreshCoreError("native_request_boundary_mismatch") }
+                return try await CoreMessageAssets(services: services).upload(channel: job.target.channelId, id: job.id, bytes: bytes, type: job.mimeType, name: job.filename)
+            }
             return try await TowerAPI(client: client, transfers: transfers).store(
                 workspaceId: job.target.workspaceId, appNpub: job.appNpub, bytes: bytes, contentType: job.mimeType,
                 fileName: job.filename, prepared: job.prepared, onPrepared: job.onPrepared)

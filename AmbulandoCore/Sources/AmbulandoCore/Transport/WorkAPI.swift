@@ -133,7 +133,8 @@ extension TowerAPI {
 
     /// Raw storage content (`GET /api/v4/storage/:id/content`) for chat attachments, signed, on the pinned origin only.
     public func storageContent(objectId: String) async throws -> Data {
-        try await client.request(path: "/api/v4/storage/" + Self.uuid(objectId) + "/content")
+        if let services = client.coreServices { return try await services.messageObject(objectId).bytes }
+        return try await client.request(path: "/api/v4/storage/" + Self.uuid(objectId) + "/content")
     }
 
     // MARK: Inbox
@@ -228,6 +229,7 @@ extension TowerAPI {
         let reply = try await client.exchange(method: "POST", path: try Self.base(workspaceId) + "/edit-leases/acquire", appNpub: appNpub, jsonBody: body)
         let o = (try? JSONSerialization.jsonObject(with: reply.body)) as? [String: Any]
         if reply.status == 409 {
+            if o?["code"] as? String == "edit_session_invalid" { throw LeaseError.invalid("edit_session_invalid") }
             let details = (o?["details"] as? [String: Any]) ?? o
             throw LeaseError.held(by: details?["holder_actor_npub"] as? String, until: details?["expires_at"] as? String)
         }
@@ -301,6 +303,14 @@ extension TowerAPI {
 
     /// Storage metadata (`GET /api/v4/storage/:id`), or nil when the object is gone.
     public func storageObject(objectId: String) async throws -> [String: Any]? {
+        if let services = client.coreServices {
+            do {
+                let (entry, _) = try await services.messageObject(objectId)
+                let value: CoreJSON = .object(["id": .string(objectId), "content_type": entry.row["content_type"] ?? .null, "size_bytes": entry.row["size_bytes"] ?? .null,
+                    "sha256_hex": entry.row["sha256_hex"] ?? .null, "file_name": entry.row["display_name"] ?? entry.row["file_name"] ?? .null])
+                return try object(value.canonicalData(), "message object")
+            } catch let error as FreshCoreError where error.status == 404 { return nil }
+        }
         do { return try object(try await client.request(path: "/api/v4/storage/" + Self.uuid(objectId)), "storage object") }
         catch TowerError.http(404, _, _) { return nil }
     }

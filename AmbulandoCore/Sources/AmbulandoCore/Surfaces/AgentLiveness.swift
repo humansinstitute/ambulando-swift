@@ -120,7 +120,7 @@ public enum AgentLiveness {
     /// The server time at which a live lifecycle stops counting as live: its lease deadline plus grace, or nil when it
     /// has none (terminal, expired by Tower, or no lease at all).
     public static func clearsAt(_ a: AgentActivityRecord) -> Date? {
-        guard !a.isTerminal, a.expiredAt == nil, let deadline = a.leaseExpiresAt else { return nil }
+        guard a.freshRuntimeProofCurrent != false, !a.isTerminal, a.expiredAt == nil, let deadline = a.leaseExpiresAt else { return nil }
         return deadline.addingTimeInterval(grace)
     }
 

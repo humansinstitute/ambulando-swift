@@ -121,6 +121,8 @@ public struct CommentRecord: Sendable, Equatable, Identifiable {
     public let clientRecordId: String?
     public let raw: Data
 
+    public var statusRowVersion: Int? { flexibleInt(authorFields["status_row_version"]) }
+
     /// Kept in the original record so cached actor-only create responses can be resolved after an upgrade.
     public var creatorActorId: String? { lowerUUID(authorFields["created_by_actor_id"] as? String) }
     public var senderLabel: String? { authorFields["created_by_actor_label"] as? String }

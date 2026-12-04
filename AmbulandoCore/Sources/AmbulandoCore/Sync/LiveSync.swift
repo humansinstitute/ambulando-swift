@@ -145,6 +145,7 @@ extension WorkspaceSync {
     /// Bounded event catch-up from the stored cursor (foreground resume, background refresh, pull to refresh).
     public func catchUpEvents(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, pages: Int = WorkspaceSync.eventPageBudget,
                               priority: SyncPriority = .background, force: Bool = false) async {
+        if await refreshCoreApplication(priority: priority, force: force) { return }
         let feed = await live.feed(workspace.id)
         await feed.requestPoll(pages: max(1, pages))
         await scheduleEvents(connection, workspace, priority: priority, force: force)
@@ -153,6 +154,10 @@ extension WorkspaceSync {
     /// Like `catchUpEvents`, then waits for that catch-up to finish (the event stream opens only afterwards).
     public func catchUpEventsAndWait(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, pages: Int = WorkspaceSync.eventPageBudget,
                                      priority: SyncPriority = .visible) async throws -> EventCatchUp {
+        if let coreApplication {
+            try await engine.perform("core-journal", priority: priority) { try await coreApplication.catchUp() }
+            var result = EventCatchUp(); result.complete = true; return result
+        }
         let feed = await live.feed(workspace.id)
         let slot = await feed.expectPoll()
         await feed.requestPoll(pages: max(1, pages))

@@ -565,7 +565,7 @@ struct HTMLArtefactReviewView: View {
         commentsBusy = true; commentsError = nil
         defer { if boundaryKey == capturedBoundary { commentsBusy = false } }
         do {
-            _ = try await sync.updateFileComment(c, workspace, fileId: file.id, commentId: comment.id, rowVersion: comment.rowVersion, commentStatus: comment.isResolved ? "open" : "resolved")
+            _ = try await sync.updateFileComment(c, workspace, fileId: file.id, commentId: comment.id, rowVersion: comment.rowVersion, statusRowVersion: comment.statusRowVersion, commentStatus: comment.isResolved ? "open" : "resolved")
             guard boundaryKey == capturedBoundary else { return }
             await loadComments()
         } catch {

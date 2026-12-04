@@ -218,6 +218,12 @@ public struct WriteSender: Sendable {
     }
 
     func perform(_ item: WriteItem, api: TowerAPI, client: TowerClient) async throws -> WriteOutcome {
+        try await CoreNativeWriteContext.$intent.withValue(.init(item)) {
+            try await performWithIntent(item, api: api, client: client)
+        }
+    }
+
+    private func performWithIntent(_ item: WriteItem, api: TowerAPI, client: TowerClient) async throws -> WriteOutcome {
         let p = item.payloadObject
         let w = item.workspaceId, app = item.appNpub
         let base = try TowerAPI.base(w)
@@ -315,6 +321,12 @@ public struct WriteSender: Sendable {
         case .docCommentStatus:
             guard let comment = item.targetId, let doc = p["doc_id"] as? String, let status = p["status"] as? String,
                   var version = p["row_version"] as? Int else { return .permanent(status: nil, code: nil, message: "Missing comment.") }
+            if let services = api.client.coreServices {
+                try services.require(workspace: w, app: app)
+                guard let expected = p["expected_status_row_version"] as? Int else { throw FreshCoreError("doc_comment_status_version_required") }
+                let row = try await CoreDocComments(services: services).resolve(doc: doc, comment: comment, status: status, expected: expected, mutation: item.id)
+                return .done(ack(comments: [try CommentRecord(raw: row.canonicalData(), parent: .doc)]))
+            }
             for _ in 0..<2 {
                 let r = try await send("PATCH", base + "/docs/" + TowerAPI.uuid(doc) + "/comments/" + TowerAPI.uuid(comment), ["comment_status": status, "row_version": version])
                 if (200..<300).contains(r.status), let c = record(r.body, "comment", { try CommentRecord(raw: $0, parent: .doc) }) { return .done(ack(comments: [c])) }
@@ -466,6 +478,22 @@ public struct WriteSender: Sendable {
             guard let channel = p["channel_id"] as? String, let staged = p["staged"] as? String, let contentType = p["content_type"] as? String,
                   let name = p["file_name"] as? String else { return .permanent(status: nil, code: nil, message: "Missing upload.") }
             let bytes = try Data(contentsOf: staging.appendingPathComponent(staged))
+            if let services = api.client.coreServices {
+                try services.require(workspace: w, app: app)
+                let recordId = CoreApplicationMutations.transactionId(item.id, boundary: services.app.boundary)
+                let metadata = try CoreJSON.parse(rawJSON(p["metadata"] as? [String: Any] ?? [:]))
+                if item.kind == .fileUpload {
+                    if p["folder_id"] != nil { throw FreshCoreError("fresh_folder_upload_context_required") }
+                    _ = try await CoreFileService(app: services.app, store: services.store).create(id: recordId, channelId: channel, name: p["display_name"] as? String ?? name,
+                        bytes: bytes, contentType: contentType, metadata: metadata, mutationId: item.id)
+                    let response = try await api.client.request(path: base + "/files/" + recordId, appNpub: app)
+                    guard let file = record(response, "file", FileRecord.init(raw:)) else { throw FreshCoreError("file_confirmation_unavailable") }
+                    return .done(ack(files: [file]))
+                }
+                let doc = try await CoreDocumentService(app: services.app, store: services.store).create(id: recordId, channelId: channel, title: p["title"] as? String ?? "Untitled document",
+                    bytes: bytes, contentType: contentType, metadata: metadata, mutationId: item.id)
+                return .done(ack(docs: [doc]))
+            }
             let previous = (p["prepared_object_id"] as? String).flatMap { id in (p["prepared_upload_url"] as? String).map { PreparedObject(objectId: id, uploadURL: $0) } }
             let store = store, id = item.id
             let objectId = try await api.store(workspaceId: w, appNpub: app, bytes: bytes, contentType: contentType, fileName: name, prepared: previous) { fresh in

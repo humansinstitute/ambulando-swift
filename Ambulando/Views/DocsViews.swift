@@ -997,7 +997,7 @@ struct DocumentView: View {
                         let resolved = c.status == "resolved"
                         Button(resolved ? "Reopen" : "Resolve") {
                             model.submit(WriteIntent(kind: .docCommentStatus, targetId: c.id,
-                                                     payload: ["doc_id": docId, "status": resolved ? "open" : "resolved", "row_version": c.rowVersion]), in: workspace)
+                                                     payload: ["doc_id": docId, "status": resolved ? "open" : "resolved", "row_version": c.rowVersion, "expected_status_row_version": c.statusRowVersion ?? 0]), in: workspace)
                         }
                     }
                     ForEach(snapshot.value.comments.filter { $0.parentCommentId == c.id }) { reply in
@@ -1011,7 +1011,7 @@ struct DocumentView: View {
                         Spacer()
                         Button(c.status == "resolved" ? "Reopen" : "Resolve") {
                             model.submit(WriteIntent(kind: .docCommentStatus, targetId: c.id,
-                                payload: ["doc_id": docId, "status": c.status == "resolved" ? "open" : "resolved", "row_version": c.rowVersion]), in: workspace)
+                                payload: ["doc_id": docId, "status": c.status == "resolved" ? "open" : "resolved", "row_version": c.rowVersion, "expected_status_row_version": c.statusRowVersion ?? 0]), in: workspace)
                         }.font(.amb(.caption)).accessibilityIdentifier("doccomment.status.\(c.id)")
                     }
                 }

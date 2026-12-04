@@ -1,0 +1,468 @@
+{
+  "contract": "ambulando-runtime-golden-v1",
+  "capturedAt": "2026-12-04T11:32:05.162Z",
+  "binding": {
+    "profile": "fresh_app",
+    "origin": "https://fresh.example",
+    "serviceNpub": "npub1pnr8gnxfqrdmkgh58mhttqh062czj8s8nchqzgnthvrjykxu8qvqypmvmw",
+    "connectionId": "787eb82a-4574-4382-b766-1f68c4e255b1",
+    "workspaceId": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "appNpub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+    "signerNpub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+    "manifestVersion": "1",
+    "manifestSha256": "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113",
+    "channelId": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d"
+  },
+  "source": {
+    "eventId": "6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b",
+    "messageId": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159",
+    "channelId": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+    "threadId": "bf08c916-7f07-3b01-b803-2501e5d70807",
+    "rowVersion": "1",
+    "authorNpub": "npub1n2qm4tmr7kfytm679q52a3pwv9e4h0r0pp73r0jlxyxp8j0hpu5qtujhgn",
+    "recipientNpub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+    "body": "@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task",
+    "bodySha256": "698d060e69189e1ea832d428e0f825706ba409af0d897d5fe2484c0e2773721c"
+  },
+  "currentMessage": {
+    "id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159",
+    "body": "@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task (ordinary retained-recipient edit)",
+    "edited_at": null,
+    "thread_id": "bf08c916-7f07-3b01-b803-2501e5d70807",
+    "created_at": "2026-12-04T11:31:50.1+00:00",
+    "deleted_at": null,
+    "updated_at": "2026-12-04T11:31:54.919+00:00",
+    "row_version": "2",
+    "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "metadata_json": "{\"mentions\":[{\"type\":\"agent\",\"npub\":\"npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my\",\"label\":\"Bot\"}]}",
+    "client_request_id": "composed-source",
+    "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+    "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+    "instruction_event_json": "{\"kind\":33358,\"created_at\":1796383914,\"content\":\"@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task (ordinary retained-recipient edit)\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"body_sha256\",\"687336467466b28d8ecf1555aa831d7410d7eaac90fe8a71c6a58b679f1bd5e8\"],[\"revision\",\"2\"]],\"pubkey\":\"9a81baaf63f59245ef5e2828aec42e61735bbc6f087d11be5f310c13c9f70f28\",\"id\":\"03d6bc294b4e155725545bad24467ed35af9132c281a9355581fd630031e13cd\",\"sig\":\"7a08bc61270517103e91d1786abbe4070774e8d911a5f150de4f7f1dc2053bca6d62333f459eeba826528b56764cb8a65d7a8decb9bde3d06aa6ff63c0b85843\"}",
+    "thread_source_message_id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159"
+  },
+  "messageHistory": {
+    "revisions": [
+      {
+        "row_version": "1",
+        "manifest_version": 1,
+        "capture_kind": "mutation",
+        "actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+        "saved_at": "2026-12-04T11:31:50.065Z",
+        "row": {
+          "id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159",
+          "body": "@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task",
+          "edited_at": null,
+          "thread_id": "bf08c916-7f07-3b01-b803-2501e5d70807",
+          "created_at": "2026-12-04T11:31:50.1+00:00",
+          "deleted_at": null,
+          "updated_at": "2026-12-04T11:31:50.1+00:00",
+          "row_version": "1",
+          "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+          "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+          "metadata_json": "{\"mentions\":[{\"type\":\"agent\",\"npub\":\"npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my\",\"label\":\"Bot\"}]}",
+          "client_request_id": "composed-source",
+          "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "instruction_event_json": "{\"kind\":33358,\"created_at\":1796383910,\"content\":\"@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"body_sha256\",\"698d060e69189e1ea832d428e0f825706ba409af0d897d5fe2484c0e2773721c\"]],\"pubkey\":\"9a81baaf63f59245ef5e2828aec42e61735bbc6f087d11be5f310c13c9f70f28\",\"id\":\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\",\"sig\":\"d662417591eead8f2a8445162e24edf37a7d680e967235c1f627d56d493a52ec66305a037de4f413ee02806eeb639aedd4b9ace4664bf65e3c1677545943011e\"}",
+          "thread_source_message_id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159"
+        }
+      },
+      {
+        "row_version": "2",
+        "manifest_version": 1,
+        "capture_kind": "mutation",
+        "actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+        "saved_at": "2026-12-04T11:31:54.900Z",
+        "row": {
+          "id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159",
+          "body": "@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task (ordinary retained-recipient edit)",
+          "edited_at": null,
+          "thread_id": "bf08c916-7f07-3b01-b803-2501e5d70807",
+          "created_at": "2026-12-04T11:31:50.1+00:00",
+          "deleted_at": null,
+          "updated_at": "2026-12-04T11:31:54.919+00:00",
+          "row_version": "2",
+          "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+          "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+          "metadata_json": "{\"mentions\":[{\"type\":\"agent\",\"npub\":\"npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my\",\"label\":\"Bot\"}]}",
+          "client_request_id": "composed-source",
+          "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "instruction_event_json": "{\"kind\":33358,\"created_at\":1796383914,\"content\":\"@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Create and inspect a synthetic task (ordinary retained-recipient edit)\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"body_sha256\",\"687336467466b28d8ecf1555aa831d7410d7eaac90fe8a71c6a58b679f1bd5e8\"],[\"revision\",\"2\"]],\"pubkey\":\"9a81baaf63f59245ef5e2828aec42e61735bbc6f087d11be5f310c13c9f70f28\",\"id\":\"03d6bc294b4e155725545bad24467ed35af9132c281a9355581fd630031e13cd\",\"sig\":\"7a08bc61270517103e91d1786abbe4070774e8d911a5f150de4f7f1dc2053bca6d62333f459eeba826528b56764cb8a65d7a8decb9bde3d06aa6ff63c0b85843\"}",
+          "thread_source_message_id": "27d34aac-e0c5-3693-9e71-8bcc2e1cf159"
+        }
+      }
+    ],
+    "has_more": false,
+    "next_after_version": null
+  },
+  "directory": [
+    {
+      "actor_id": "6f5528fb-1d1f-4ceb-bee3-0200e565ab9f",
+      "npub": "npub197vw60gf8r4qj5lu3t6vl4u8a2dfmtwse67us8309nphg7cglphqvgkwgl",
+      "kind": "agent",
+      "role": "member"
+    },
+    {
+      "actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+      "npub": "npub1n2qm4tmr7kfytm679q52a3pwv9e4h0r0pp73r0jlxyxp8j0hpu5qtujhgn",
+      "kind": "human",
+      "role": "owner"
+    },
+    {
+      "actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627",
+      "npub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+      "kind": "agent",
+      "role": "member"
+    }
+  ],
+  "connection": {
+    "id": "35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd",
+    "name": "Synthetic actual runtime",
+    "enabled": true,
+    "created_at": "2026-12-04T11:31:49.875+00:00",
+    "deleted_at": null,
+    "updated_at": "2026-12-04T11:31:49.875+00:00",
+    "archived_at": null,
+    "row_version": "1",
+    "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+    "endpoint_url": "https://synthetic-autopilot.example",
+    "service_npub": "npub1pd7de2q8kxfqfgw0ehcmy536sllehngwjtkhxwye56h0ls5sme8sxcfrty",
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "metadata_json": "{}",
+    "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+    "fips_transport_npub": null,
+    "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5"
+  },
+  "roster": {
+    "id": "bed98e94-35a9-4b55-852a-c227dbb6fc82",
+    "agent_npub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+    "avatar_url": null,
+    "created_at": "2026-12-04T11:31:49.891+00:00",
+    "deleted_at": null,
+    "is_visible": true,
+    "sort_order": 0,
+    "updated_at": "2026-12-04T11:31:49.891+00:00",
+    "archived_at": null,
+    "row_version": "1",
+    "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+    "display_name": "Bot",
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "connection_id": "35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd",
+    "metadata_json": "{}",
+    "binding_revision": "1",
+    "runtime_actor_npub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+    "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+    "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+    "producer_resource_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+    "runtime_endpoint_url": "https://synthetic-autopilot.example",
+    "runtime_service_npub": "npub1pd7de2q8kxfqfgw0ehcmy536sllehngwjtkhxwye56h0ls5sme8sxcfrty",
+    "runtime_installation_id": "autopilot_ab97872a7ce1de0b0488a983ccc4df4b"
+  },
+  "resources": {
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+    "access_revision": "7",
+    "resources": [
+      {
+        "id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+        "owner_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+        "revision": "2",
+        "created_at": "2026-12-04T11:31:49.796Z",
+        "parent_resource_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+        "inherit_permissions": [
+          "read"
+        ],
+        "effective_permissions": {
+          "read": true,
+          "write": true,
+          "manage": true
+        }
+      },
+      {
+        "id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+        "owner_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+        "revision": "2",
+        "created_at": "2026-12-04T11:31:49.673Z",
+        "parent_resource_id": null,
+        "inherit_permissions": [],
+        "effective_permissions": {
+          "read": true,
+          "write": true,
+          "manage": true
+        }
+      }
+    ],
+    "ancestor_links": []
+  },
+  "activity": {
+    "id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+    "body": "Waiting for the agent",
+    "label": null,
+    "state": "queued",
+    "summary": null,
+    "sequence": "7",
+    "thread_id": "bf08c916-7f07-3b01-b803-2501e5d70807",
+    "agent_npub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+    "created_at": "2026-12-04T11:31:52.761+00:00",
+    "deleted_at": null,
+    "updated_at": "2026-12-04T11:32:05.114+00:00",
+    "visibility": "user_visible",
+    "activity_id": "dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd",
+    "row_version": "11",
+    "terminal_at": null,
+    "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+    "lease_health": "live",
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-activity-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"queued\\\",\\\"7\\\",\\\"live\\\",\\\"2026-12-04T11:35:04.404Z\\\",\\\"acda3edd1902381a37cf66b31c3ad74c2bc29e5033a638a3dc7d09cd15b607ce\\\",\\\"2\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"8d3c0a82dda09e2767663afb332ffe866c3987f207bb46892be23a31b56f7231\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"89a8c16b-2dda-34f9-9acc-765066d3420e\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_activity_v1\"]],\"created_at\":1796383924,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"261be3890050c8fb8953e7b8fba3c46e76e97324c3627c4365bf7dab61e4125e\",\"sig\":\"1dd25ffffb2fa5c8b47abe718a16b68e506dc94a0fe0633832493d04fb459e5d54d7252f86c9eb65ff32584b31ea0fe14d52b75474d6248063abe8bc4f8820ea\"},\"source_event_id\":\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\",\"source_message_id\":\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\",\"source_row_version\":\"1\"}",
+    "queue_position": null,
+    "commentary_head_seq": "4",
+    "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627",
+    "updated_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+  },
+  "commentary": [
+    {
+      "id": "478f4f7c-ca5c-35d9-9187-631c73581ff3",
+      "body": "task list: started",
+      "sequence": "1",
+      "created_at": "2026-12-04T11:32:00.153+00:00",
+      "deleted_at": null,
+      "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+      "row_version": "1",
+      "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"478f4f7c-ca5c-35d9-9187-631c73581ff3\\\",\\\"1\\\",\\\"tool\\\",\\\"started\\\",\\\"task_list\\\",\\\"357b251e8f716db09a93cb7948dcaaac02fa7096881703fb19c8455fcd5c8580\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"239616a0dd1ec901f66d46879377771512462cbcd4b370fe614c50797e21b5a1\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"478f4f7c-ca5c-35d9-9187-631c73581ff3\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383920,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"9ae46a0e71dd1df28d7dc86c495512f1b6a5bcef46a690d39c097f285b00386d\",\"sig\":\"d60bbdf1eb6cd3bc6aebaa5fe5922b4119befb4a97f1d0b53edf317b74c6e66ba703568784d45d0ad569fde497d0a253d456af9c6260ded349b6015d67ac35b0\"}}",
+      "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+    },
+    {
+      "id": "7798e727-bb74-3b8f-a7b2-b5a97dc2d95b",
+      "body": "synthetic fence tool: started",
+      "sequence": "4",
+      "created_at": "2026-12-04T11:32:05.126+00:00",
+      "deleted_at": null,
+      "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+      "row_version": "1",
+      "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"7798e727-bb74-3b8f-a7b2-b5a97dc2d95b\\\",\\\"4\\\",\\\"tool\\\",\\\"started\\\",\\\"synthetic_fence_tool\\\",\\\"b3361f89db6ba10ca9b6136595a0dac6738d08af429098296b484dd60a1c4d8f\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"8ee93ff3758c185f014b4a689c418df8b2c031cff19ca4e9eae603c9220718c8\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"7798e727-bb74-3b8f-a7b2-b5a97dc2d95b\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383925,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"5d9bee2e4f5974a798c2d4db2d5d4efa0e6a7eba425f5c3b6025d405ee02bc1a\",\"sig\":\"a5bbcf5f67a6ad06dc4c5cd89c21d74559a5fb51cfb1ad04feb3fb468f39beb169cbb76f79887ff955e36e72dc7bce8a3761b252ed317a0f76c3ca8e0f086d8b\"}}",
+      "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+    },
+    {
+      "id": "ac0fc059-25a4-31e8-bb25-9b3a115b893b",
+      "body": "task list: completed",
+      "sequence": "2",
+      "created_at": "2026-12-04T11:32:00.896+00:00",
+      "deleted_at": null,
+      "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+      "row_version": "1",
+      "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"ac0fc059-25a4-31e8-bb25-9b3a115b893b\\\",\\\"2\\\",\\\"tool\\\",\\\"completed\\\",\\\"task_list\\\",\\\"48945efa63d0e29c2b6c18ada922708fa249f1a0692a5f9514071a5c07d1e6be\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"c6077741fd2d5f49a9694d7eb4e2f644cd39ce2e6d2f40aaf155785a44d37f35\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"ac0fc059-25a4-31e8-bb25-9b3a115b893b\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383920,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"8068a4bc15b3bbe3d7c25ef93568afb01e0829c699da355ae71b7cda69afccbf\",\"sig\":\"1c843ba301ef31a9b3f586ee1e42e961d89247a0d90b364db49a96113cbe2c70fed4ed3dbaf1bd3f2390114344bcfa20b64030863fdae6cfc32c4b2253a6852d\"}}",
+      "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+    },
+    {
+      "id": "d716264a-4e62-3132-a9b2-f3522b536df1",
+      "body": "synthetic fence tool: completed",
+      "sequence": "3",
+      "created_at": "2026-12-04T11:32:03.519+00:00",
+      "deleted_at": null,
+      "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+      "row_version": "1",
+      "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"d716264a-4e62-3132-a9b2-f3522b536df1\\\",\\\"3\\\",\\\"tool\\\",\\\"completed\\\",\\\"synthetic_fence_tool\\\",\\\"55f9ac4891fcf3d85655426abd65e145c10b184f1c5e8e4c16f779350567947e\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"5310731b87b7e42348511295e65a3abc1652b0de9899e869f371c966b916d22f\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"d716264a-4e62-3132-a9b2-f3522b536df1\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383923,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"0d82ddcf48f3ea8d7d25f5526feca1c7e4269ebfea40ebd56c66e326c7efd921\",\"sig\":\"7f4db95ee87eb41e8ee9eaee35618adc6e6974c92f20f29c7ae534b836252890b3a19528a09bd4c8a1020699379386ef0667920189a0e32040486ec9df3a69c8\"}}",
+      "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+    }
+  ],
+  "comment": {
+    "id": "b1758f09-470e-3a52-80cf-26827070b976",
+    "body": "Synthetic tool comment",
+    "status": "open",
+    "task_id": "2917df24-cfc2-3779-a74f-03c00f4dffaa",
+    "anchor_to": null,
+    "created_at": "2026-12-04T11:31:57.275+00:00",
+    "deleted_at": null,
+    "updated_at": "2026-12-04T11:31:57.275+00:00",
+    "anchor_from": null,
+    "row_version": "1",
+    "anchor_quote": null,
+    "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+    "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+    "metadata_json": "{\"mentions\":[],\"authored_comment_v1\":{\"version\":1,\"event\":{\"kind\":33358,\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"purpose\",\"ambulando_comment_v1\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"b1758f09-470e-3a52-80cf-26827070b976\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"source_table\",\"task_comments\"],[\"parent_id\",\"2917df24-cfc2-3779-a74f-03c00f4dffaa\"],[\"source_row_version\",\"1\"],[\"body_sha256\",\"c3ecf6156156e5352ab393c69bd5fb08d70cc269abc0feac0cab6ad9b008ccfb\"]],\"created_at\":1796383917,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"e060091ccc34db6c4f27517159a9c864ccb95c5ebee02f14e372c1407514041e\",\"sig\":\"efd593876c68bba31d012cc4e35d943c688ce6f8a62564ee4155d6163c99f81e81df903e62b1dc29cd09dae02adbaec5aec42b9aa17403fcfd6c7f8de5a21948\"}}}",
+    "anchor_version": null,
+    "client_record_id": null,
+    "parent_comment_id": null,
+    "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627",
+    "updated_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+  },
+  "producerRevoked": {
+    "capturedAt": "2026-12-04T11:32:08.105Z",
+    "graph": {
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+      "access_revision": "8",
+      "resources": [
+        {
+          "id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+          "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+          "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+          "owner_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "revision": "3",
+          "created_at": "2026-12-04T11:31:49.796Z",
+          "parent_resource_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+          "inherit_permissions": [
+            "read"
+          ],
+          "effective_permissions": {
+            "read": true,
+            "write": true,
+            "manage": true
+          }
+        },
+        {
+          "id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+          "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+          "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+          "owner_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+          "revision": "2",
+          "created_at": "2026-12-04T11:31:49.673Z",
+          "parent_resource_id": null,
+          "inherit_permissions": [],
+          "effective_permissions": {
+            "read": true,
+            "write": true,
+            "manage": true
+          }
+        }
+      ],
+      "ancestor_links": []
+    },
+    "grants": {
+      "resource": {
+        "id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "app_npub": "npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk",
+        "owner_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+        "revision": "3",
+        "created_at": "2026-12-04T11:31:49.796Z",
+        "parent_resource_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+        "inherit_permissions": [
+          "read"
+        ]
+      },
+      "grants": [
+        {
+          "principal_type": "actor",
+          "principal_id": "a0c02454-9025-4f8f-90d0-273b1332a627",
+          "read": true,
+          "write": false,
+          "manage": false
+        }
+      ]
+    },
+    "liveActivity": {
+      "id": "ec6ea782-49a8-3f76-9b07-0a088166558b",
+      "body": "Waiting for the agent",
+      "label": null,
+      "state": "queued",
+      "summary": null,
+      "sequence": "1",
+      "thread_id": "ac4b131f-8cd1-39ab-82ac-e17286b7f1dd",
+      "agent_npub": "npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my",
+      "created_at": "2026-12-04T11:32:08.019+00:00",
+      "deleted_at": null,
+      "updated_at": "2026-12-04T11:32:08.019+00:00",
+      "visibility": "user_visible",
+      "activity_id": "dispatch_ae59ccab-7d06-43ca-a3af-eb911257ec1e",
+      "row_version": "1",
+      "terminal_at": null,
+      "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+      "lease_health": "live",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-activity-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"ac4b131f-8cd1-39ab-82ac-e17286b7f1dd\\\",\\\"01650716-8a28-3e32-87b7-a2f800f48f64\\\",\\\"21221d3c28b00146663e58fda4ca1977118183b681c9c5bb3910b52973af1cd8\\\",\\\"dispatch_ae59ccab-7d06-43ca-a3af-eb911257ec1e\\\",\\\"3d4f382d-be6d-4fa8-9994-ccf462af2f56\\\",\\\"queued\\\",\\\"1\\\",\\\"live\\\",\\\"2026-12-04T11:35:07.998Z\\\",\\\"acda3edd1902381a37cf66b31c3ad74c2bc29e5033a638a3dc7d09cd15b607ce\\\",\\\"2\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"794c1784853c8ea7a962db04e942672544a95d12460378dd6cb0388eb8125eaf\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"ec6ea782-49a8-3f76-9b07-0a088166558b\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"ac4b131f-8cd1-39ab-82ac-e17286b7f1dd\"],[\"purpose\",\"ambulando_agent_activity_v1\"]],\"created_at\":1796383927,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"16acff8b02b9911b7413ddbeb0f22e0ea56d6825f234a5b9d80385f9d64548d4\",\"sig\":\"d2b36095130d62cd182d9d17a65dd662252d3618f937e76ead23fc9da44c3137d739aadf5af7288645cd1b140135c570fcffe5a3a7faf33d48dd47964987964b\"},\"source_event_id\":\"21221d3c28b00146663e58fda4ca1977118183b681c9c5bb3910b52973af1cd8\",\"source_message_id\":\"01650716-8a28-3e32-87b7-a2f800f48f64\",\"source_row_version\":\"1\"}",
+      "queue_position": null,
+      "commentary_head_seq": "0",
+      "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627",
+      "updated_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+    },
+    "liveSource": {
+      "id": "01650716-8a28-3e32-87b7-a2f800f48f64",
+      "body": "@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Synthetic live revoke check",
+      "edited_at": null,
+      "thread_id": "ac4b131f-8cd1-39ab-82ac-e17286b7f1dd",
+      "created_at": "2026-12-04T11:32:06.681+00:00",
+      "deleted_at": null,
+      "updated_at": "2026-12-04T11:32:06.681+00:00",
+      "row_version": "1",
+      "container_id": "f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d",
+      "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+      "metadata_json": "{\"mentions\":[{\"type\":\"agent\",\"npub\":\"npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my\",\"label\":\"Bot\"}]}",
+      "client_request_id": "second-live-work",
+      "created_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+      "updated_by_actor_id": "81651c73-d7a4-4ac1-8c34-a071f87e50b5",
+      "instruction_event_json": "{\"kind\":33358,\"created_at\":1796383926,\"content\":\"@[Bot](mention:agent:npub1zkr5x43pswsn3n5tp86fae5fu5qe268uc85f5traecxavytgrapsf8k4my) Synthetic live revoke check\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"01650716-8a28-3e32-87b7-a2f800f48f64\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"ac4b131f-8cd1-39ab-82ac-e17286b7f1dd\"],[\"body_sha256\",\"d05a9f6b72bfca0cebfdbdd5632c0921d89e01f2549f112ec6cf130c010f639d\"]],\"pubkey\":\"9a81baaf63f59245ef5e2828aec42e61735bbc6f087d11be5f310c13c9f70f28\",\"id\":\"21221d3c28b00146663e58fda4ca1977118183b681c9c5bb3910b52973af1cd8\",\"sig\":\"107832efb0d044105cac0dab8f1b9dd44c6b6525cd493ddcc3da7a8cff7c03f9e432119678bbc10aec2cd31024b1cc2e88de4f83ad06ee2989dd7f868277f82d\"}",
+      "thread_source_message_id": "01650716-8a28-3e32-87b7-a2f800f48f64"
+    },
+    "commentary": [
+      {
+        "id": "478f4f7c-ca5c-35d9-9187-631c73581ff3",
+        "body": "task list: started",
+        "sequence": "1",
+        "created_at": "2026-12-04T11:32:00.153+00:00",
+        "deleted_at": null,
+        "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+        "row_version": "1",
+        "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"478f4f7c-ca5c-35d9-9187-631c73581ff3\\\",\\\"1\\\",\\\"tool\\\",\\\"started\\\",\\\"task_list\\\",\\\"357b251e8f716db09a93cb7948dcaaac02fa7096881703fb19c8455fcd5c8580\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"239616a0dd1ec901f66d46879377771512462cbcd4b370fe614c50797e21b5a1\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"478f4f7c-ca5c-35d9-9187-631c73581ff3\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383920,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"9ae46a0e71dd1df28d7dc86c495512f1b6a5bcef46a690d39c097f285b00386d\",\"sig\":\"d60bbdf1eb6cd3bc6aebaa5fe5922b4119befb4a97f1d0b53edf317b74c6e66ba703568784d45d0ad569fde497d0a253d456af9c6260ded349b6015d67ac35b0\"}}",
+        "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+      },
+      {
+        "id": "7798e727-bb74-3b8f-a7b2-b5a97dc2d95b",
+        "body": "synthetic fence tool: started",
+        "sequence": "4",
+        "created_at": "2026-12-04T11:32:05.126+00:00",
+        "deleted_at": null,
+        "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+        "row_version": "1",
+        "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"7798e727-bb74-3b8f-a7b2-b5a97dc2d95b\\\",\\\"4\\\",\\\"tool\\\",\\\"started\\\",\\\"synthetic_fence_tool\\\",\\\"b3361f89db6ba10ca9b6136595a0dac6738d08af429098296b484dd60a1c4d8f\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"8ee93ff3758c185f014b4a689c418df8b2c031cff19ca4e9eae603c9220718c8\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"7798e727-bb74-3b8f-a7b2-b5a97dc2d95b\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383925,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"5d9bee2e4f5974a798c2d4db2d5d4efa0e6a7eba425f5c3b6025d405ee02bc1a\",\"sig\":\"a5bbcf5f67a6ad06dc4c5cd89c21d74559a5fb51cfb1ad04feb3fb468f39beb169cbb76f79887ff955e36e72dc7bce8a3761b252ed317a0f76c3ca8e0f086d8b\"}}",
+        "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+      },
+      {
+        "id": "ac0fc059-25a4-31e8-bb25-9b3a115b893b",
+        "body": "task list: completed",
+        "sequence": "2",
+        "created_at": "2026-12-04T11:32:00.896+00:00",
+        "deleted_at": null,
+        "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+        "row_version": "1",
+        "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"ac0fc059-25a4-31e8-bb25-9b3a115b893b\\\",\\\"2\\\",\\\"tool\\\",\\\"completed\\\",\\\"task_list\\\",\\\"48945efa63d0e29c2b6c18ada922708fa249f1a0692a5f9514071a5c07d1e6be\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"c6077741fd2d5f49a9694d7eb4e2f644cd39ce2e6d2f40aaf155785a44d37f35\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"ac0fc059-25a4-31e8-bb25-9b3a115b893b\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383920,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"8068a4bc15b3bbe3d7c25ef93568afb01e0829c699da355ae71b7cda69afccbf\",\"sig\":\"1c843ba301ef31a9b3f586ee1e42e961d89247a0d90b364db49a96113cbe2c70fed4ed3dbaf1bd3f2390114344bcfa20b64030863fdae6cfc32c4b2253a6852d\"}}",
+        "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+      },
+      {
+        "id": "d716264a-4e62-3132-a9b2-f3522b536df1",
+        "body": "synthetic fence tool: completed",
+        "sequence": "3",
+        "created_at": "2026-12-04T11:32:03.519+00:00",
+        "deleted_at": null,
+        "activity_id": "89a8c16b-2dda-34f9-9acc-765066d3420e",
+        "row_version": "1",
+        "container_id": "cd5476f7-8b9f-4fff-a580-9c4d44900bbe",
+        "workspace_id": "f3078cac-5ba7-46c9-9d35-8d8f74a6acfb",
+        "metadata_json": "{\"runtime_event\":{\"kind\":33358,\"content\":\"[\\\"ambulando-agent-commentary-v1\\\",\\\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\\\",\\\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\\\",\\\"35cfb86f-2dba-4f1f-be35-c4e7ba63c7bd\\\",\\\"bed98e94-35a9-4b55-852a-c227dbb6fc82\\\",\\\"cd5476f7-8b9f-4fff-a580-9c4d44900bbe\\\",\\\"2\\\",\\\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\\\",\\\"bf08c916-7f07-3b01-b803-2501e5d70807\\\",\\\"27d34aac-e0c5-3693-9e71-8bcc2e1cf159\\\",\\\"6059d579dc4d05cf98848ac0697fd8367f2997670491283e6385c1e9d7d0245b\\\",\\\"89a8c16b-2dda-34f9-9acc-765066d3420e\\\",\\\"dispatch_c30722f8-b1cc-4759-b04a-e5911e3a13fd\\\",\\\"a22205ba-8ecd-4e4b-a212-ef3f342786a1\\\",\\\"d716264a-4e62-3132-a9b2-f3522b536df1\\\",\\\"3\\\",\\\"tool\\\",\\\"completed\\\",\\\"synthetic_fence_tool\\\",\\\"55f9ac4891fcf3d85655426abd65e145c10b184f1c5e8e4c16f779350567947e\\\"]\",\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"5310731b87b7e42348511295e65a3abc1652b0de9899e869f371c966b916d22f\"],[\"workspace_id\",\"f3078cac-5ba7-46c9-9d35-8d8f74a6acfb\"],[\"app_npub\",\"npub1tycln2qltqpc3y5gqxu9mrvj7ny4x0dc7uh8sshvln7uzq6ghedqllwjlk\"],[\"record_id\",\"d716264a-4e62-3132-a9b2-f3522b536df1\"],[\"channel_id\",\"f33cd145-d4b9-4ac3-b0fb-8b2fa421e28d\"],[\"thread_id\",\"bf08c916-7f07-3b01-b803-2501e5d70807\"],[\"purpose\",\"ambulando_agent_commentary_v1\"]],\"created_at\":1796383923,\"pubkey\":\"158743562183a138ce8b09f49ee689e5019568fcc1e89a2c7dce0dd611681f43\",\"id\":\"0d82ddcf48f3ea8d7d25f5526feca1c7e4269ebfea40ebd56c66e326c7efd921\",\"sig\":\"7f4db95ee87eb41e8ee9eaee35618adc6e6974c92f20f29c7ae534b836252890b3a19528a09bd4c8a1020699379386ef0667920189a0e32040486ec9df3a69c8\"}}",
+        "created_by_actor_id": "a0c02454-9025-4f8f-90d0-273b1332a627"
+      }
+    ],
+    "sourceReadable": true
+  }
+}

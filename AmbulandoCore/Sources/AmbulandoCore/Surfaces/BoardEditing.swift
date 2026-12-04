@@ -93,6 +93,14 @@ extension TowerAPI {
     /// Publishes `bytes` as the board's next version, against `baseVersionId`.
     public func createBoardVersion(workspaceId: String, appNpub: String, fileId: String, baseVersionId: String, bytes: Data, title: String,
                                    summary: String) async throws -> BoardVersion {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            guard services.app.boundary.workspaceId == workspaceId, services.app.boundary.appNpub == appNpub else { throw FreshCoreError("native_file_boundary_mismatch") }
+            let receipt = try await services.saveFile(fileId: fileId, baseVersionId: baseVersionId, bytes: bytes, contentType: BoardScene.contentType, title: title, summary: summary)
+            guard let row = receipt["results"]?.values?.first(where: { $0["table"]?.text == "file_versions" })?["row"],
+                  let id = row["id"]?.text, let number = row["saved_row_version"]?.text.flatMap(Int.init), let hash = row["sha256_hex"]?.text else { throw FreshCoreError("file_version_unconfirmed") }
+            return BoardVersion(id: id, number: number, createdAt: row["created_at"]?.text ?? "", authorNpub: services.app.boundary.signerNpub, summary: summary, sha256: hash)
+        }
         let objectId = try await store(workspaceId: workspaceId, appNpub: appNpub, bytes: bytes, contentType: BoardScene.contentType,
                                        fileName: BoardScene.fileName(title), prepared: nil, onPrepared: { _ in })
         var body: [String: Any] = ["base_version_id": try Self.uuid(baseVersionId), "storage_object_id": objectId,

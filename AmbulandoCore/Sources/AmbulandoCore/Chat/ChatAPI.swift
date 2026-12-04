@@ -69,6 +69,11 @@ extension TowerAPI {
 
     /// The actor's own scope order (`GET /me/scope-order`); scopes not listed keep their default order after these.
     public func scopeOrder(workspaceId: String, appNpub: String) async throws -> [String] {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            guard services.app.boundary.workspaceId == workspaceId, services.app.boundary.appNpub == appNpub else { throw FreshCoreError("native_personal_boundary_mismatch") }
+            return try await services.app.queryRows(table: "scope_orders").sorted { ($0.row["order_position"]?.number ?? 0) < ($1.row["order_position"]?.number ?? 0) }.compactMap { $0.row["scope_id"]?.text }
+        }
         let data = try await client.request(path: try Self.base(workspaceId) + "/me/scope-order", appNpub: appNpub)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let order = object["scope_order"] as? [String: Any] else { throw TowerError.malformed("scope order") }

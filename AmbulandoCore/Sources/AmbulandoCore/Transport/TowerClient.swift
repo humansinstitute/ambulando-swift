@@ -64,6 +64,14 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
             && ["health", "agents"].contains(parts[5])
     }
 
+    /// Closed owner-space app consumer review and revisioned configuration routes.
+    private static func autopilotConsumerPath(_ path: String) -> Bool {
+        let p = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard p.count >= 6, p[0].isEmpty, p[1] == "api", p[2] == "owners", NostrKeys.isValidNpub(p[3]), p[4] == "app-consumers" else { return false }
+        if p.count == 6 { return p[5] == "targets" || (try? CoreValidation.uuid(p[5])) != nil }
+        return p.count == 7 && p[5] == "enrollment" && ["plan", "approve"].contains(p[6])
+    }
+
     /// `/api/pipelines/definitions/:id/runs` (resolved in the signer's own space) or the owner-space form
     /// `/api/owners/:npub/pipelines/definitions/:id/runs` (resolved in that owner's space).
     private static func autopilotPipelineRunPath(_ path: String) -> Bool {
@@ -97,7 +105,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
 
     /// Absolute URL for an exact API path plus optional query items.
     public func url(path: String, query: [URLQueryItem] = []) throws -> URL {
-        guard path.hasPrefix("/api/v4/") || Self.appDataPath(path) || path == "/.well-known/nstack.json" || Self.autopilotAdministrationPaths.contains(path) || Self.autopilotSetupReadPath(path) || Self.autopilotPipelineRunPath(path), !path.contains(".."), !path.contains("?"), !path.contains("#") else {
+        guard path.hasPrefix("/api/v4/") || Self.appDataPath(path) || path == "/.well-known/nstack.json" || Self.autopilotAdministrationPaths.contains(path) || Self.autopilotSetupReadPath(path) || Self.autopilotConsumerPath(path) || Self.autopilotPipelineRunPath(path), !path.contains(".."), !path.contains("?"), !path.contains("#") else {
             throw TowerError.unsafePath
         }
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!

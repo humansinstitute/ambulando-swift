@@ -155,6 +155,8 @@ public struct FileCommentRecord: Sendable, Equatable, Identifiable {
     public let canResolve: Bool
     public let canDelete: Bool
 
+    public var statusRowVersion: Int? = nil
+
     public var isResolved: Bool { commentStatus == "resolved" }
     public var isRoot: Bool { parentCommentId == nil }
 
@@ -165,7 +167,7 @@ public struct FileCommentRecord: Sendable, Equatable, Identifiable {
               let fileVersionId = lowerUUID(object["file_version_id"] as? String),
               let body = object["body"] as? String,
               let createdByActorId = lowerUUID(object["created_by_actor_id"] as? String) else { return nil }
-        return FileCommentRecord(
+        var record = FileCommentRecord(
             id: id,
             workspaceId: workspaceId,
             fileId: fileId,
@@ -186,6 +188,8 @@ public struct FileCommentRecord: Sendable, Equatable, Identifiable {
             canResolve: (object["can_resolve"] as? Bool) == true,
             canDelete: (object["can_delete"] as? Bool) == true
         )
+        record.statusRowVersion = flexibleInt(object["status_row_version"])
+        return record
     }
 }
 
@@ -333,6 +337,10 @@ public struct FileCommentDraftStore: Sendable {
 
 extension TowerAPI {
     public func artefactHTMLPayload(workspaceId: String, appNpub: String, fileId: String, versionId: String? = nil) async throws -> HTMLArtefactPayload {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            return try await freshHTMLPayload(services, file: fileId, requested: versionId)
+        }
         var query: [URLQueryItem] = []
         if let versionId { query.append(URLQueryItem(name: "version_id", value: try Self.uuid(versionId))) }
         let o = try object(
@@ -385,6 +393,11 @@ extension TowerAPI {
         cursor: String? = nil,
         limit: Int = 200
     ) async throws -> FileCommentList {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            guard cursor == nil else { throw FreshCoreError("unexpected_file_comment_cursor") }
+            return try await CoreFileComments(services: services).list(file: fileId, version: versionId, status: status)
+        }
         let expectedWorkspace = workspaceId.lowercased()
         let expectedFile = fileId.lowercased()
         var query: [URLQueryItem] = [URLQueryItem(name: "limit", value: String(min(max(limit, 1), 200)))]
@@ -492,6 +505,10 @@ extension TowerAPI {
         anchor: HTMLCommentAnchor? = nil,
         clientRequestId: String = UUID().uuidString.lowercased()
     ) async throws -> FileCommentRecord {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            return try await CoreFileComments(services: services).create(file: fileId, body: body.trimmingCharacters(in: .whitespacesAndNewlines), version: fileVersionId, parent: parentCommentId, anchor: anchor, mutation: clientRequestId)
+        }
         var payload: [String: Any] = [
             "body": body.trimmingCharacters(in: .whitespacesAndNewlines),
             "client_request_id": clientRequestId,
@@ -520,9 +537,14 @@ extension TowerAPI {
         fileId: String,
         commentId: String,
         rowVersion: Int,
+        statusRowVersion: Int? = nil,
         commentStatus: String? = nil,
         body: String? = nil
     ) async throws -> FileCommentRecord {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            return try await CoreFileComments(services: services).update(file: fileId, comment: commentId, bodyVersion: rowVersion, statusVersion: statusRowVersion, status: commentStatus, body: body)
+        }
         var payload: [String: Any] = ["row_version": rowVersion]
         if let commentStatus { payload["comment_status"] = commentStatus }
         if let body { payload["body"] = body.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -548,6 +570,18 @@ extension TowerAPI {
         commentId: String,
         rowVersion: Int
     ) async throws {
+        if let services = client.coreServices {
+            try services.require(workspace: workspaceId, app: appNpub)
+            let operations = CoreNativeOperations(app: services.app, store: services.store)
+            let logical: CoreJSON = .object(["file": .string(fileId), "comment": .string(commentId), "version": .integer(Int64(rowVersion))])
+            _ = try await operations.mutations.transact(intentId: "file-comment-delete:" + SHA256Hex.of(logical.canonicalData()), input: logical) {
+                _ = try await services.app.read(table: "files", key: fileId)
+                let row = try await services.app.read(table: "file_comments", key: commentId)
+                guard row.row["file_id"]?.text == fileId else { throw FreshCoreError("unavailable", status: 404) }
+                return [.object(["kind": .string("row_delete"), "table": .string("file_comments"), "key": .string(commentId), "expected_row_version": .string(String(rowVersion))])]
+            }
+            return
+        }
         _ = try await client.request(
             method: "DELETE",
             path: try Self.base(workspaceId) + "/files/" + Self.uuid(fileId) + "/comments/" + Self.uuid(commentId),
@@ -597,6 +631,7 @@ extension WorkspaceSync {
         fileId: String,
         commentId: String,
         rowVersion: Int,
+        statusRowVersion: Int? = nil,
         commentStatus: String? = nil,
         body: String? = nil
     ) async throws -> FileCommentRecord {
@@ -607,6 +642,7 @@ extension WorkspaceSync {
             fileId: fileId,
             commentId: commentId,
             rowVersion: rowVersion,
+            statusRowVersion: statusRowVersion,
             commentStatus: commentStatus,
             body: body
         )

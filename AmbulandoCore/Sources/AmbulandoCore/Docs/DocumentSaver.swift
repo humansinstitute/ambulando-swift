@@ -24,6 +24,7 @@ public actor DocumentSaver {
     let store: LocalStore
     let identity: IdentityService
     let transport: HTTPTransport
+    let freshDocuments: CoreDocumentService?
     private var leases: [String: EditLease] = [:]
     private var saving: Set<String> = []
     private var acquiring: [String: Task<EditLease, Error>] = [:]
@@ -32,8 +33,8 @@ public actor DocumentSaver {
     private var selectedProtocols: [String: String] = [:]
     private var authorityGeneration: UInt64 = 0
 
-    public init(store: LocalStore, identity: IdentityService, transport: HTTPTransport) {
-        self.store = store; self.identity = identity; self.transport = transport
+    public init(store: LocalStore, identity: IdentityService, transport: HTTPTransport, freshDocuments: CoreDocumentService? = nil) {
+        self.store = store; self.identity = identity; self.transport = transport; self.freshDocuments = freshDocuments
     }
 
     func api(_ connection: ConnectionRecord) async throws -> TowerAPI {
@@ -50,6 +51,16 @@ public actor DocumentSaver {
     /// Acquires (or keeps) the edit lease. Throws `LeaseError.held` when another editor has it.
     @discardableResult
     public func acquire(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, docId: String, editorSessionId: String? = nil) async throws -> EditLease {
+        if let freshDocuments {
+            let key = Self.leaseKey(connection.id, workspace.id, docId, editorSessionId)
+            guard !lostSessions.contains(key) else { throw LeaseError.invalid("editor_superseded_or_expired") }
+            let generation = authorityGeneration
+            let editor = editorSessionId ?? sessionIds[key] ?? UUID().uuidString.lowercased()
+            sessionIds[key] = editor
+            let lease = try await freshDocuments.acquire(docId: docId, editor: editor)
+            guard generation == authorityGeneration, !lostSessions.contains(key) else { throw LeaseError.invalid("editor_closed") }
+            leases[key] = lease; return lease
+        }
         let key = Self.leaseKey(connection.id, workspace.id, docId, editorSessionId)
         if let lease = leases[key] { return lease }
         guard !lostSessions.contains(key) else { throw LeaseError.invalid("editor_superseded_or_expired") }
@@ -91,6 +102,10 @@ public actor DocumentSaver {
     public func renew(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, docId: String, editorSessionId: String? = nil) async throws {
         let key = Self.leaseKey(connection.id, workspace.id, docId, editorSessionId)
         guard let lease = leases[key] else { return }
+        if let freshDocuments, let editor = lease.editorSessionId {
+            do { try await freshDocuments.renew(docId: docId, editor: editor); return }
+            catch let error as FreshCoreError where error.status == 409 { leases[key] = nil; lostSessions.insert(key); throw LeaseError.invalid(error.code) }
+        }
         do {
             let renewed = try await api(connection).renewLease(workspaceId: workspace.id, appNpub: workspace.appNpub, lease: lease)
             if leases[key] == lease, !lostSessions.contains(key) { leases[key] = renewed }
@@ -101,6 +116,7 @@ public actor DocumentSaver {
         let key = Self.leaseKey(connection.id, workspace.id, docId, editorSessionId)
         if editorSessionId != nil { lostSessions.insert(key) }
         guard let lease = leases.removeValue(forKey: key) else { return }
+        if let freshDocuments, let editor = lease.editorSessionId { try? await freshDocuments.release(docId: docId, editor: editor); return }
         try? await api(connection).releaseLease(workspaceId: workspace.id, appNpub: workspace.appNpub, lease: lease)
     }
 
@@ -142,7 +158,8 @@ public actor DocumentSaver {
     }
 
     public func inspect(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, docId: String) async throws -> DocumentEditInspection {
-        try await api(connection).inspectDocumentEdit(workspaceId: workspace.id, appNpub: workspace.appNpub, docId: docId)
+        if let freshDocuments { return try await freshDocuments.inspect(docId: docId) }
+        return try await api(connection).inspectDocumentEdit(workspaceId: workspace.id, appNpub: workspace.appNpub, docId: docId)
     }
 
     /// Explicit user action only. A supporting server revokes prior authority and advances the document version.
@@ -183,6 +200,12 @@ public actor DocumentSaver {
             } else {
                 guard try await store.writer.insertDocDraftIfAbsent(submitted)
                 else { return .notSaved("Your draft changed before this save. Save again to sync the latest edits.") }
+            }
+            if let freshDocuments {
+                let key = Self.leaseKey(connection.id, workspace.id, draft.docId, editorSessionId)
+                let editor = editorSessionId ?? sessionIds[key] ?? UUID().uuidString.lowercased()
+                sessionIds[key] = editor
+                return try await freshDocuments.save(draft, submitted: submitted, editor: editor, asRecovery: asRecovery, allowSession: !lostSessions.contains(key))
             }
             let api = try await api(connection)
             if !asRecovery {

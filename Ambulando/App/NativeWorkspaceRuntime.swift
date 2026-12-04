@@ -49,6 +49,7 @@ final class EnabledWorkspaceEntry: Identifiable {
 @MainActor
 final class NativeWorkspaceRuntime {
     let store: LocalStore
+    let coreRuntime: CoreApplicationRuntime?
     let sync: WorkspaceSync
     let engine: SyncEngine
     let activity: WorkspaceActivity
@@ -60,6 +61,7 @@ final class NativeWorkspaceRuntime {
     let manager: ScopeChannelManager
     let uploads: ComposerUploads
     let fileCache: FileCache
+    var corePollTask: Task<Void, Never>?
     var validated = false
     /// Membership and application access were verified on this activation; enough to open sends, unlike `validated`.
     var accessValidated = false
@@ -71,21 +73,27 @@ final class NativeWorkspaceRuntime {
     var resumeFailures = 0
 
     init(entry: EnabledWorkspaceEntry, store: LocalStore, shared: SyncEngine, identity: IdentityService, outboxGuard: OutboxGuardSlot? = nil,
-         transport: HTTPTransport, events: EventStreamTransport, staging: URL, cacheRoot: URL,
-         afterWikiCreate: @escaping @Sendable (ConnectionRecord, WriteItem, DocRecord, LocalStore, DocumentSaver, WorkspaceRecord) async throws -> Void) {
+         transport: HTTPTransport, freshApplication: ((WorkspaceActivity, WorkspaceActivity) throws -> CoreApplicationClient)? = nil, events: EventStreamTransport, staging: URL, cacheRoot: URL,
+         afterWikiCreate: @escaping @Sendable (ConnectionRecord, WriteItem, DocRecord, LocalStore, DocumentSaver, WorkspaceRecord) async throws -> Void) throws {
         self.store = store
         activity = WorkspaceActivity(enabled: false)
         writeActivity = WorkspaceActivity(enabled: false)
         engine = SyncEngine(parent: shared, namespace: entry.id, connectionNamespace: entry.boundary.connectionNamespace, activity: activity)
-        let guarded = WorkspaceHTTPTransport(base: transport, activity: activity)
+        let fresh = try freshApplication?(activity, writeActivity)
+        let selectedTransport: any HTTPTransport
+        if let fresh { selectedTransport = FreshCoreTransport(app: fresh, store: store) }
+        else { selectedTransport = transport }
+        let readActivity = activity, writeGate = writeActivity
+        coreRuntime = fresh.map { CoreApplicationRuntime(app: $0, store: store, activity: readActivity, writeActivity: writeGate, connectionId: entry.connection.id) }
+        let guarded = WorkspaceHTTPTransport(base: selectedTransport, activity: activity)
         // Per-workspace cancellable transfers use the bounded foreground scheduler. They never enter a shared,
         // workspace-unqualified system transfer registry.
-        sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: guarded, boundary: entry.boundary)
+        sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: guarded, boundary: entry.boundary, coreApplication: coreRuntime)
         stream = LiveStream(sync: sync, transport: WorkspaceEventStreamTransport(base: events, activity: activity))
         let writeTransport = WorkspaceHTTPTransport(base: guarded, activity: writeActivity)
         outbox = OutboxSender(store: store, engine: engine, identity: identity, transport: writeTransport, staging: staging, guardSlot: outboxGuard)
         let sync = sync, workspace = entry.workspace
-        saver = DocumentSaver(store: store, identity: identity, transport: writeTransport)
+        saver = DocumentSaver(store: store, identity: identity, transport: writeTransport, freshDocuments: fresh.map { CoreDocumentService(app: $0, store: store) })
         let saver = saver
         writes = WriteSender(store: store, engine: engine, identity: identity, transport: writeTransport, staging: staging,
                              afterNotificationWrite: { connection, workspaceId in
@@ -101,6 +109,21 @@ final class NativeWorkspaceRuntime {
         fileCache = FileCache(root: cacheRoot.appendingPathComponent(entry.id, isDirectory: true))
     }
 
+    func startCorePolling() {
+        guard corePollTask == nil, coreRuntime != nil else { return }
+        let sync = sync
+        corePollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard let self, self.activity.isEnabled else { return }
+                _ = await sync.refreshCoreApplication(priority: .background, force: true)
+            }
+        }
+    }
+    func stopForeground() async {
+        corePollTask?.cancel(); corePollTask = nil
+        await stream.stop()
+    }
     func pause() async {
         writeActivity.pause()
         activity.pause() // synchronous gate precedes all actor hops
@@ -111,7 +134,7 @@ final class NativeWorkspaceRuntime {
         resumeRetry?.cancel(); resumeRetry = nil
         resumeFailures = 0
         await engine.pause()
-        await stream.stop()
+        await stopForeground()
         await saver.forgetAll()
     }
 }

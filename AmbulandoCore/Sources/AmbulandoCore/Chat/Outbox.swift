@@ -173,11 +173,16 @@ public struct OutboxSender: Sendable {
             guard SHA256Hex.of(bytes) == a.sha256 else { throw FileTransferError.integrity }
             let previous = a.objectId.flatMap { id in a.uploadURL.map { PreparedObject(objectId: id, uploadURL: $0) } }
             let store = store, current = attachments
-            let objectId = try await api.store(workspaceId: item.workspaceId, appNpub: item.appNpub, bytes: bytes, contentType: a.mimeType,
+            let objectId: String
+            if let services = api.client.coreServices {
+                try services.require(workspace: item.workspaceId, app: item.appNpub)
+                objectId = try await CoreMessageAssets(services: services).upload(channel: item.channelId, id: item.id + ":" + a.id, bytes: bytes, type: a.mimeType, name: a.filename)
+            } else { objectId = try await api.store(workspaceId: item.workspaceId, appNpub: item.appNpub, bytes: bytes, contentType: a.mimeType,
                                                fileName: a.filename, prepared: previous) { fresh in
                 var next = current
                 next[index].objectId = fresh.objectId; next[index].uploadURL = fresh.uploadURL
                 try await store.writer.updateOutboxAttachments(id: item.id, next)
+            }
             }
             attachments[index].objectId = objectId
             attachments[index].complete = true
