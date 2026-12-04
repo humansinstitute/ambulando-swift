@@ -199,3 +199,7 @@ workspace/app schema setup. Shared Swift source is present for iPhone; actual iO
 build/device testing is pending the installed SDK. FIPS remains Mac-only. Web and
 Android delivery are tracked independently on the feature task; this change makes
 no claim about their release status. See [connection flow](instance-connection.md).
+
+## Solo Note to Self Deck (Mac source build 200)
+
+Mac Solo → Note to self opens the existing authorized singleton-viewer DM in Deck, by exact participants in the current partition. Cached navigation works offline; missing DM metadata uses read-only scoped discovery. Ambiguous/absent channels show errors, no replacement is created, and delayed results are fenced by workspace/identity epoch. Native sidebar checks exercise cached offline, uncached discovery and reconnect. Source delivery and installed MacBook behavior are separate; web/iPhone prior Chat behavior remains pending approved nightly parity.

@@ -3,6 +3,17 @@ import AppKit
 import SwiftUI
 import AmbulandoCore
 
+enum MacSelfDeckFixture {
+    static let reads = MacSelfDeckRequests()
+}
+final class MacSelfDeckRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [(String, String)] = []
+    func record(_ request: URLRequest) { lock.withLock { requests.append((request.httpMethod ?? "", request.url?.path ?? "")) } }
+    func reset() { lock.withLock { requests.removeAll() } }
+    func snapshot() -> [(String, String)] { lock.withLock { requests } }
+}
+
 extension MacThreadRegression {
     /// Exercise the production sidebar with isolated sample records, without a member account.
     static func sidebarCheck(model: AppModel) async throws {
@@ -108,39 +119,7 @@ extension MacThreadRegression {
         try require(model.activeChiefOfStaffModel?.assignedAgentNpub == nil && model.chatPath == previousPath,
                     "Missing Chief of Staff assignment must not open an arbitrary DM")
         print("SIDEBAR_LIMITATION Chief of Staff assignment unavailable in sample fixture; authorized agent composer requires live/setup review")
-        let initialSelf = model.navigation.value.groups.flatMap(\.channels).filter {
-            SidebarNavigation.isDirectMessageChannel($0) && SidebarNavigation.participants($0) == [model.connection!.signerNpub]
-        }
-        try require(initialSelf.isEmpty, "Fresh fixture must exercise self DM creation")
-        try press(window, "sidebar.self")
-        for _ in 0..<15 {
-            await settle()
-            if let channel = model.navigation.value.channel(model.context.channelId),
-               SidebarNavigation.participants(channel) == [model.connection!.signerNpub] { break }
-        }
-        guard let selfChannel = model.navigation.value.channel(model.context.channelId) else { throw Failure(description: "Self DM route did not resolve") }
-        try require(SidebarNavigation.participants(selfChannel) == [model.connection!.signerNpub], "Note to self opens viewer-only DM")
-        func requireSelfComposer(_ phase: String) async throws {
-            try require(model.mode == .chat && model.chatInboxRoute == nil &&
-                        model.chatPath == [.channel(workspaceId: selfChannel.workspaceId, channelId: selfChannel.id)],
-                        "\(phase): actual channel navigation path, not inbox context")
-            try await waitFor(appWindow, "composer.send", "\(phase) rendered channel composer")
-            try require(find(appWindow, "chat.inbox.search") == nil, "\(phase): channel destination replaces inbox")
-            _ = try textView(appWindow)
-        }
-        try await requireSelfComposer("new self DM")
-        try snapshot(appWindow, model: model, name: "solo-self-new-composer")
-        // Leave the channel before reuse so a stale mounted composer cannot satisfy the regression.
-        model.chatPath = []; model.show(.deck); await settle()
-        try press(window, "sidebar.self"); await settle(); await settle()
-        try require(model.context.channelId == selfChannel.id, "Note to self reuses same record")
-        try await requireSelfComposer("reused self DM")
-        let selfChannels = model.navigation.value.groups.flatMap(\.channels).filter {
-            SidebarNavigation.isDirectMessageChannel($0) && SidebarNavigation.participants($0) == [model.connection!.signerNpub]
-        }
-        try require(selfChannels.map(\.id) == [selfChannel.id], "Reopening self DM creates no duplicate")
-        try snapshot(appWindow, model: model, name: "solo-self-reused-composer")
-        print("SOLO_ROUTE_PASS self creation and reuse: exact channel path and rendered production channel composer; inbox absent")
+        try await selfDeckCheck(window, appWindow: appWindow, model: model)
         // Add only local fixture channels to force real scrolling through a long scope.
         if let store = model.store, let workspace = model.selectedWorkspace {
             let channels = try (0..<80).map { index -> ChannelRecord in
@@ -194,5 +173,55 @@ extension MacThreadRegression {
         } else { print("SIDEBAR_LIMITATION no enabled second workspace available for UI switch check") }
         print("SIDEBAR_PASS production sidebar: fixed rows, default collapsed, accordion open/close, independent DM directory, Routines/Topics routes, 240px width/600px height at 200% text. Synthetic sample records only; live Solo DM/ACL checks remain field review.")
     }
+    /// Focused production-sidebar check; keeps unrelated Home/Topics setup out of navigation request evidence.
+    static func selfDeckCheck(_ window: NSWindow, appWindow: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
+              let fixture = model.fixture, let workspace = model.selectedWorkspace, let connection = model.connection,
+              let manager = model.manager, let sync = model.sync, let store = model.store else { throw Failure(description: "Self Deck fixture unavailable") }
+        print("SELF_DECK_FIXTURE_DIRECTORY \(fixture.directory.path)")
+        // Explicit fixture setup creates the pre-existing record. Navigation itself must never create one.
+        let selfChannel = try await manager.createDirectMessage(connection, workspace, scopeId: FixtureTower.scopeDMs, participantNpub: connection.signerNpub)
+        // Finish the separately owned personal Goals setup read before measuring the navigation tap.
+        await model.goalsModel(for: workspace)?.refresh()
+        await sync.engine.waitUntilIdle()
+        await settle()
+        for cached in [true, false] {
+            // Leave the previous destination on an inert preview; Home has independent goals discovery.
+            model.openLoops(); await settle()
+            await sync.engine.waitUntilIdle(); await settle()
+            if !cached {
+                let otherChannels = try await store.reader.channels(workspaceId: workspace.id).filter { $0.scopeId == selfChannel.scopeId && $0.id != selfChannel.id }
+                try await store.writer.upsertChannels(workspaceId: workspace.id, scopeId: selfChannel.scopeId, otherChannels, complete: true)
+                await settle()
+            }
+            fixture.offline = cached
+            defer { fixture.offline = false }
+            MacSelfDeckFixture.reads.reset()
+            let start = ProcessInfo.processInfo.systemUptime
+            try press(window, "sidebar.self")
+            for _ in 0..<30 {
+                await settle()
+                if model.context.channelId == selfChannel.id && model.mode == .deck { break }
+            }
+            try require(model.context.channelId == selfChannel.id && model.context.scopeId == selfChannel.scopeId &&
+                        model.mode == .deck && model.deckPath.isEmpty && model.focusedThread == nil,
+                        "Note to self opens existing channel Deck, cached=\(cached)")
+            try await waitFor(appWindow, "deck.inbox.search", "Rendered self channel Deck")
+            try require(find(appWindow, "composer.send") == nil, "Self shortcut does not open a channel composer")
+            let requests = MacSelfDeckFixture.reads.snapshot()
+            print("SELF_DECK_METADATA_REQUESTS \(requests.filter { $0.1.hasSuffix("/scopes") || $0.1.hasSuffix("/channels") })")
+            try require(!requests.contains { $0.0 == "POST" }, "Self Deck navigation never creates a replacement")
+            if cached && requests.contains(where: { $0.1.hasSuffix("/scopes") || $0.1.hasSuffix("/channels") }) {
+                print("SELF_DECK_LIMITATION existing Goals card independently refreshes metadata; cached resolver zero-network behavior is covered by SelfDeckNavigationTests")
+            }
+            print("SELF_DECK_PASS cached=\(cached) offline=\(fixture.offline) elapsedMs=\((ProcessInfo.processInfo.systemUptime-start)*1000) requests=\(requests.count)")
+            try snapshot(appWindow, model: model, name: cached ? "solo-self-cached-deck" : "solo-self-discovered-deck")
+            fixture.offline = false
+            model.openTasks(workspace, scopeId: selfChannel.scopeId, channelId: selfChannel.id, reuseRecent: true)
+            await sync.engine.waitUntilIdle()
+        }
+        print("SOLO_ROUTE_PASS existing self channel Deck: cached offline, read-only discovery and reconnect; no replacement")
+    }
+
 }
 #endif

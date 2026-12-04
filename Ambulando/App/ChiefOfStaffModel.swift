@@ -386,8 +386,11 @@ extension AppModel {
         return chiefOfStaffModel(for: workspace)
     }
 
-    /// Reuse the existing self-DM contract; no personal wiki records are moved or created.
+    /// Mac opens the existing self-DM Deck; iPhone retains its previous Chat path pending parity.
     func openNoteToSelf() {
+        #if os(macOS)
+        openNoteToSelfDeck()
+        #else
         guard let workspace = selectedWorkspace, let connection, let manager, let sync, let store,
               isUnlocked, let boundary = selectedWorkspaceBoundary, openingSelfNotes.insert(boundary.id).inserted else { return }
         let epoch = wikiContextEpoch
@@ -434,7 +437,34 @@ extension AppModel {
                 notice = "Could not open Note to self. Refresh and try again; creation was not automatically retried. \(error.localizedDescription)"
             }
         }
+        #endif
     }
+
+    #if os(macOS)
+    private func openNoteToSelfDeck() {
+        guard !isCurrentViewLocked, let workspace = selectedWorkspace, let connection, let sync,
+              isUnlocked, let boundary = selectedWorkspaceBoundary else { return }
+        if fileNappletNavigation?({ self.openNoteToSelfDeck() }) == true { return }
+        guard openingSelfNotes.insert(boundary.id).inserted else { return }
+        let epoch = wikiContextEpoch
+        Task { @MainActor in
+            defer { openingSelfNotes.remove(boundary.id) }
+            @MainActor func current() -> Bool {
+                epoch == wikiContextEpoch && selectedWorkspaceBoundary == boundary && !isCurrentViewLocked && isUnlocked
+                    && self.connection?.signerNpub == connection.signerNpub
+            }
+            do {
+                let channel = try await sync.existingSelfDeck(connection, workspace)
+                guard current() else { return }
+                focusedThread = nil
+                chooseInSidebar(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+            } catch {
+                guard current() else { return }
+                notice = "Could not open Note to self Deck: \(error.localizedDescription)"
+            }
+        }
+    }
+    #endif
 
     func openChiefOfStaffTopics() {
         guard let workspace = selectedWorkspace?.id else { return }

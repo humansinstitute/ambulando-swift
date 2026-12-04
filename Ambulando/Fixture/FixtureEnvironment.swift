@@ -563,6 +563,9 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     private static func note(_ path: String, _ outcome: String) { bytesLock.withLock { bytesLog.append("\(outcome) …\(path.suffix(46))"); if bytesLog.count > 40 { bytesLog.removeFirst() } } }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        #if os(macOS) && DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSidebarCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSelfDeckCheck") { MacSelfDeckFixture.reads.record(request) }
+        #endif
         if let path = request.url?.path, Self.isFileBytes(path) {
             if Self.contentFails { Self.note(path, "FAILED"); throw URLError(.networkConnectionLost) }
             if Self.contentDelayMs > 0 { Self.note(path, "DELAYED \(Self.contentDelayMs)ms"); try await Task.sleep(for: .milliseconds(Self.contentDelayMs)) } else { Self.note(path, "served") }

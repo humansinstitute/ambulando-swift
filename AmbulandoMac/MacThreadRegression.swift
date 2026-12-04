@@ -81,6 +81,10 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSelfDeckCheck") {
+                model.sidebarOpen = true; await settle()
+                try await selfDeckCheck(window, appWindow: window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSidebarCheck") {
                 try await sidebarCheck(model: model); fflush(stdout); exit(0)
             }
