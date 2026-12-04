@@ -186,3 +186,7 @@ held until recovery review rather than copying the unresolved build130 behavior.
 ## Solo assigned-agent Deck (Mac source build 192)
 
 Mac Solo opens the existing viewer–assigned-agent channel in Deck, with cached metadata first, targeted discovery for missing metadata, ambiguity rejection and no replacement creation. Topics retains its explicit Message action. Android delivery is tracked on the approved task. iPhone retains its previous Solo DM destination pending nightly parity; web parity is pending. Pushed source and synthetic checks do not establish an installed MacBook update or live member acceptance.
+
+## Direct FIPS (Mac source build 196)
+
+Mac source supports canonical direct FIPS host entry and workspace QR selection through an installed system mesh interface, independently of Nostr Browser. Exact peer/port consent, scoped sockets, HTTP/SSE and signed storage paths preserve HTTPS and local-first sync. See [direct-fips.md](direct-fips.md) for the boundary, test commands and limitations. iPhone remains HTTPS-only pending an approved native transport integration. Build-host source checks do not establish a member account's live stream/assets or an installed update on Pete's MacBook.

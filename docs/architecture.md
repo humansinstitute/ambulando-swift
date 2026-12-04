@@ -45,6 +45,8 @@ architecture that later packages build on. Implementation status:
   schema change.
 - Device validation and packaging are WP6, as is anything else here without evidence in the parity matrix.
 
+Mac build 196 adds direct, explicitly selected FIPS hosts through the already installed system mesh interface; see [direct-fips.md](direct-fips.md). HTTPS retains its existing transport and iPhone remains HTTPS-only. This supersedes the historical HTTPS-only inventory where noted below.
+
 The feature-by-feature status is in [parity-matrix.md](parity-matrix.md); package order and
 acceptance are in [work-packages.md](work-packages.md).
 

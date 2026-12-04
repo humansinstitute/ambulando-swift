@@ -3,8 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Vision
 
-/// Connect to the user's nStack/Tower over HTTPS: read the public descriptor, then bind the origin
-/// to the unlocked identity and start discovery. FIPS endpoints are refused, never silently swapped for HTTPS.
+/// Read the selected host's descriptor, then bind that exact transport/origin to the unlocked identity.
 struct ConnectView: View {
     @Environment(AppModel.self) private var model
     @State private var origin = ""
@@ -24,7 +23,7 @@ struct ConnectView: View {
                     Text(Product.isGrandparentChat ? "Connect to your NStack" : "Connect your nStack").font(Amb.editorial).foregroundStyle(Amb.itemHeading)
                     Text(Product.isGrandparentChat
                          ? "Enter the web address (https://…) of your family's NStack. \(Product.name) checks it, then shows the spaces your account can open."
-                         : "Paste workspace QR text or enter the HTTPS address of your Tower. \(Product.name) reads its public service descriptor first, then lists the workspaces your identity can access.")
+                         : "Paste workspace QR text or enter your Tower address (HTTPS, or a canonical http://npub….fips:port on Mac). \(Product.name) reads its public service descriptor first, then lists the workspaces your identity can access.")
                         .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                     if let tower = model.pendingTowerWorkspaceChoice {
                         Button("Cancel Tower selection") { model.cancelPendingTowerSelection() }
@@ -54,6 +53,10 @@ struct ConnectView: View {
                         .urlEntry().autocorrectionDisabled()
                         .padding(10).background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
                         .onChange(of: origin) { descriptor = nil; workspaceQr = nil; checkError = nil }
+                    #if os(macOS)
+                    Text("Checking a FIPS host approves this exact peer and port for this unlocked session. An installed, running FIPS daemon is required; Nostr Browser is not. HTTPS and the in-app browser keep their existing connections.")
+                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    #endif
                     Button("Scan workspace QR image") { chooseQrImage = true }.disabled(working)
                     if let checkError { Notice(tone: .error, text: checkError) }
                     if let descriptor { DescriptorSummary(descriptor: descriptor) }
@@ -155,8 +158,8 @@ struct DescriptorSummary: View {
             Text("Protocols: " + (descriptor.tower?.protocols ?? []).joined(separator: ", ")).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             Text("Services: " + descriptor.services.map(\.kind).joined(separator: ", ")).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             Text(descriptor.advertisesFIPS
-                 ? "A FIPS service is advertised, but this \(Device.name) app uses HTTPS only and will not switch transports."
-                 : "Transport: HTTPS with NIP-98 signed requests.")
+                 ? "A FIPS service is advertised. Mac supports explicitly selected FIPS hosts; iPhone remains HTTPS only. This connection never switches transports."
+                 : "Transport: explicitly selected host with NIP-98 signed requests.")
                 .font(.amb(.caption)).foregroundStyle(descriptor.advertisesFIPS ? Amb.warning : Amb.success)
         }
         .padding(10)

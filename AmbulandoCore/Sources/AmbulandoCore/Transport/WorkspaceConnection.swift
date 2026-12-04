@@ -15,7 +15,7 @@ public struct WorkspaceConnection: Decodable, Sendable, Equatable {
     public var modes: [String] { (transports.https == nil ? [] : ["https"]) + (transports.fips == nil ? [] : ["fips"]) }
     public func origin(mode: String) throws -> TowerOrigin {
         guard modes.contains(mode) else { throw TowerError.descriptor("unsupported transport") }
-        if mode == "fips" { throw TowerError.fipsNotSupported }
+        if mode == "fips", let fips = transports.fips { return try TowerOrigin("http://\(fips.host):\(fips.port)") }
         return try TowerOrigin(transports.https!.url)
     }
     public static func parse(_ envelope: String, now: Int = Int(Date().timeIntervalSince1970)) throws -> Self {

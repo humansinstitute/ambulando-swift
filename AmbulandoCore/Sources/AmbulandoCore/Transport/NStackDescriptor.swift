@@ -4,6 +4,11 @@ import Foundation
 /// `org.wingman.nstack.services` v1; tower/docs/nstack-services.md). It is metadata only, never an authority grant.
 public struct NStackDescriptor: Sendable, Equatable, Decodable {
     public struct Service: Sendable, Equatable, Decodable {
+        public struct Transports: Sendable, Equatable, Decodable {
+            public struct FIPS: Sendable, Equatable, Decodable { public let endpoint: String; public let peer_npub: String; public let port: Int }
+            public let fips: FIPS?
+        }
+        public let transports: Transports?
         public struct Availability: Sendable, Equatable, Decodable { public let status: String? }
         public let id: String
         public let kind: String
@@ -24,7 +29,7 @@ public struct NStackDescriptor: Sendable, Equatable, Decodable {
 
     /// True when the descriptor advertises any FIPS service. Native cannot use it (HTTPS only).
     public var advertisesFIPS: Bool {
-        services.contains { $0.kind.lowercased().contains("fips") || ($0.endpoint ?? "").lowercased().contains(".fips") }
+        services.contains { $0.transports?.fips != nil || $0.kind.lowercased().contains("fips") || ($0.endpoint ?? "").lowercased().contains(".fips") }
     }
 
     /// Validates the schema and that the advertised Tower endpoint is the same HTTPS origin the user chose.
@@ -35,8 +40,15 @@ public struct NStackDescriptor: Sendable, Equatable, Decodable {
             throw TowerError.descriptor("unsupported schema \(descriptor.schema) v\(descriptor.schema_version)")
         }
         guard let tower = descriptor.tower, let endpoint = tower.endpoint else { throw TowerError.descriptor("no Tower service") }
+        if expectedOrigin.isFips {
+            guard let fips = tower.transports?.fips, let url = URL(string: fips.endpoint),
+                  let peer = try? FipsEndpoint(url), fips.endpoint == expectedOrigin.description, peer.origin == expectedOrigin.description,
+                  peer.peerNpub == fips.peer_npub, peer.port == fips.port,
+                  tower.protocols?.contains("nip-98") == true else { throw TowerError.descriptor("FIPS transport does not match the selected peer and port") }
+            return descriptor
+        }
         let advertised: TowerOrigin
-        do { advertised = try TowerOrigin(endpoint) } catch { throw TowerError.descriptor("Tower endpoint is not an HTTPS origin") }
+        do { advertised = try TowerOrigin(endpoint) } catch { throw TowerError.descriptor("Tower endpoint is not a supported canonical origin") }
         guard advertised == expectedOrigin else { throw TowerError.descriptor("Tower endpoint \(advertised) differs from \(expectedOrigin)") }
         guard tower.protocols?.contains("nip-98") == true else { throw TowerError.descriptor("Tower does not advertise NIP-98") }
         return descriptor

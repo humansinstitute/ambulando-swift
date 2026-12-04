@@ -100,6 +100,10 @@ final class AppModel {
     private(set) var identity: IdentityState = .none {
         didSet {
             guard identity != oldValue else { return }
+            #if os(macOS)
+            if identity.npub != oldValue.npub { fipsTransport.setUnlocked(false) }
+            fipsTransport.setUnlocked(isUnlocked)
+            #endif
             if !isUnlocked || identity.npub != oldValue.npub {
                 cancelPendingTowerSelection()
                 chiefOfStaffModels.values.forEach { $0.clearDerivedState() }
@@ -267,6 +271,10 @@ final class AppModel {
     @ObservationIgnored private(set) var fileCache: FileCache?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var startTask: Task<Void, Never>?
+    #if os(macOS)
+    let fipsTransport = MacFipsTransport()
+    #endif
+
     /// Foreground event stream for the selected workspace (stopped in the background and while locked).
     @ObservationIgnored private(set) var liveStream: LiveStream?
     /// System background session for presigned object-store transfers (nil in sample-data mode).
@@ -437,7 +445,14 @@ final class AppModel {
             }.value
             let diagnostics = DiagnosticsLog(fileURL: directory.appendingPathComponent("Diagnostics", isDirectory: true).appendingPathComponent("connection-log.json"))
             self.diagnostics = diagnostics
-            let transport: HTTPTransport = ObservedTransport(fixture?.tower ?? URLSessionTransport(), health: health, log: diagnostics)
+            #if os(macOS)
+            let nativeHTTP: any HTTPTransport = fipsTransport
+            let nativeEvents: any EventStreamTransport = fipsTransport
+            #else
+            let nativeHTTP: any HTTPTransport = URLSessionTransport()
+            let nativeEvents: any EventStreamTransport = URLSessionEventStreamTransport()
+            #endif
+            let transport: HTTPTransport = ObservedTransport(fixture?.tower ?? nativeHTTP, health: health, log: diagnostics)
             let engine = SyncEngine(maxConcurrent: 3, reservedForeground: 1)
             await engine.setEventHandler { event in
                 let (outcome, note): (String, String) = switch event.kind {
@@ -458,7 +473,7 @@ final class AppModel {
                 self.transfers = transfers
             }
             let sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: transport, transfers: transfers)
-            liveStream = LiveStream(sync: sync, transport: fixture?.events ?? URLSessionEventStreamTransport())
+            liveStream = LiveStream(sync: sync, transport: fixture?.events ?? nativeEvents)
             self.store = store
             self.sync = sync
             let staging = directory.appendingPathComponent("Staging", isDirectory: true)
@@ -530,6 +545,10 @@ final class AppModel {
             backgroundRefreshEnabled = try await store.reader.state(Self.backgroundPreferenceKey) == "on"
             lastBackgroundReport = WorkspaceSync.decodeReport(try await store.reader.state(BackgroundRefreshReport.stateKey))
             let connections = try await store.reader.connections()
+            #if os(macOS)
+            fipsTransport.setUnlocked(isUnlocked)
+            if isUnlocked { for connection in connections where connection.signerNpub == currentSigner { if let origin = try? TowerOrigin(connection.origin) { fipsTransport.approve(origin) } } }
+            #endif
             // Agents and Context are optional sections, off by default as on the web. An install upgraded from builds
             // 7–8 had both in its sidebar, so they stay visible there unless the user turns them off.
             // (Sample-data mode leaves the web default.)
@@ -539,7 +558,7 @@ final class AppModel {
             let selected = try await store.reader.state("selected.connection")
             connection = connections.first { $0.id == selected } ?? connections.first
             try await bootstrapWorkspaces(catalog: store, shared: engine, identity: identity, transport: transport,
-                                          events: fixture?.events ?? URLSessionEventStreamTransport(), directory: directory)
+                                          events: fixture?.events ?? nativeEvents, directory: directory)
             if !pushOnlyStartup { try await restoreConnectionView() }
             statusTask = Task { [weak self] in
                 // Sync status changes on every job start/finish; screens get at most 4 updates a second, and only
@@ -709,6 +728,12 @@ final class AppModel {
         guard let sync else { return }
         do {
             identity = try await sync.identity.unlock(pin: pin)
+            #if os(macOS)
+            fipsTransport.setUnlocked(true)
+            for connection in try await (catalogStore ?? store)?.reader.connections() ?? [] where connection.signerNpub == currentSigner {
+                if let origin = try? TowerOrigin(connection.origin) { fipsTransport.approve(origin) }
+            }
+            #endif
             notice = nil
             // A manual lock revoked the read-only credential; it is provisioned again only if the user enabled it.
             if backgroundRefreshEnabled { await provisionBackgroundRead() }
@@ -725,6 +750,9 @@ final class AppModel {
     }
 
     func lock() async {
+        #if os(macOS)
+        fipsTransport.setUnlocked(false)
+        #endif
         #if os(iOS)
         pushRefreshWindow.cancel()
         #endif
@@ -742,6 +770,9 @@ final class AppModel {
 
     /// Removes only this app's sealed identity and cancels sync. Cached workspace data stays until disconnect.
     func removeIdentity() async {
+        #if os(macOS)
+        fipsTransport.setUnlocked(false)
+        #endif
         #if os(iOS)
         pushRefreshWindow.cancel()
         #endif
@@ -763,6 +794,9 @@ final class AppModel {
         guard let sync = catalogSync ?? sync, let catalog = catalogStore ?? store, isUnlocked, let signer = currentSigner else { throw IdentityError.locked }
         let qr = try WorkspaceConnection.parse(envelope)
         let origin = try qr.origin(mode: mode)
+        #if os(macOS)
+        fipsTransport.approve(origin)
+        #endif
         let pinned = try await catalog.reader.connections().filter { $0.origin == origin.description }
         guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != qr.service_npub }) else { throw TowerError.descriptor("existing Tower identity differs from this QR") }
         for connection in pinned where connection.signerNpub == signer {
@@ -788,8 +822,12 @@ final class AppModel {
     }
 
     func checkDescriptor(_ origin: String) async throws -> NStackDescriptor {
-        guard let sync else { throw TowerError.unsafeOrigin }
-        return try await sync.checkDescriptor(origin: try TowerOrigin(origin))
+        guard let sync, isUnlocked else { throw IdentityError.locked }
+        let selected = try TowerOrigin(origin)
+        #if os(macOS)
+        fipsTransport.approve(selected)
+        #endif
+        return try await sync.checkDescriptor(origin: selected)
     }
 
     func connectDiscoveredTower(_ origin: String) async {
@@ -797,6 +835,9 @@ final class AppModel {
               let canonical = try? TowerOrigin(origin).description else {
             notice = "Unlock your identity and enter an HTTPS Tower origin without a path."; return
         }
+        #if os(macOS)
+        if let selected = try? TowerOrigin(canonical) { fipsTransport.approve(selected) }
+        #endif
         pendingTowerEpoch += 1
         let epoch = pendingTowerEpoch
         pendingTowerWorkspaceChoice = canonical
@@ -855,6 +896,9 @@ final class AppModel {
     }
 
     func disconnect() async {
+        #if os(macOS)
+        fipsTransport.revoke(connection?.origin)
+        #endif
         guard let connection, let catalogStore else { return }
         let removed = workspaceEntries.filter { $0.connection.id == connection.id }
         for entry in removed {

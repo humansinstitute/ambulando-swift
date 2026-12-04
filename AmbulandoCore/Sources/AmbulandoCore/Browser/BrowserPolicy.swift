@@ -33,7 +33,7 @@ public enum BrowserURLPolicy {
             return "This address has no host."
         }
         if components.user != nil || components.password != nil { return "Addresses with a user name or password are not opened." }
-        if host.lowercased().hasSuffix(".fips") { return "FIPS addresses are not available in the iPhone app." }
+        if FipsEndpoint.isProtected(url) { return "FIPS addresses are not available in the in-app browser." }
         return nil
     }
 

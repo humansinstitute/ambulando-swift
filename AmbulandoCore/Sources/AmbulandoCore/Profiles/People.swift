@@ -101,7 +101,7 @@ public enum AvatarURLPolicy {
         if host.contains(":") || host.hasPrefix("[") { return false }
         let labels = host.split(separator: ".")
         if let last = labels.last, last.allSatisfy(\.isNumber) || last.hasPrefix("0x") { return false }
-        for suffix in ["localhost", "local", "internal", "home.arpa", "lan", "onion"] {
+        for suffix in ["localhost", "local", "internal", "home.arpa", "lan", "onion", "fips"] {
             if host == suffix || host.hasSuffix("." + suffix) { return false }
         }
         return true

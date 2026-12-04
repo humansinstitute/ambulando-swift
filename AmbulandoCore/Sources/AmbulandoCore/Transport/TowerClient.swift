@@ -12,7 +12,7 @@ public enum TowerError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unsafeOrigin: "Use an HTTPS origin without credentials, path, query or fragment."
-        case .fipsNotSupported: "This iPhone app connects over HTTPS only. FIPS (.fips) endpoints need the Wingman app shell; nothing was sent over another transport."
+        case .fipsNotSupported: "FIPS needs a canonical http://npub….fips:port host and an explicitly approved native transport. No other transport was attempted."
         case .unsafePath: "Refused a request outside the Tower API."
         case .http(let status, let code, let stage):
             "Tower returned HTTP \(status)" + (stage.map { " during \($0)" } ?? "") + (code.map { " (\(TowerClient.summary($0)))" } ?? "") + "."
@@ -23,16 +23,26 @@ public enum TowerError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Validated HTTPS Tower origin. FIPS hosts are refused explicitly: the user selected HTTPS,
-/// and this client never falls back across a transport boundary.
+/// Validated HTTPS origin, or a canonical direct FIPS origin on Mac. Never switches transport implicitly.
 public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible {
     public let url: URL
     public var description: String { url.absoluteString }
+    public var isFips: Bool { FipsEndpoint.isProtected(url) }
 
     public init(_ value: String) throws {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: trimmed), let host = components.host, !host.isEmpty else { throw TowerError.unsafeOrigin }
-        if host.lowercased().hasSuffix(".fips") { throw TowerError.fipsNotSupported }
+        if let candidate = components.url, FipsEndpoint.isProtected(candidate) {
+            #if os(macOS)
+            guard components.query == nil, components.fragment == nil, components.path.isEmpty || components.path == "/" else { throw TowerError.unsafeOrigin }
+            let endpoint = try FipsEndpoint(candidate)
+            guard let canonical = URL(string: endpoint.origin) else { throw TowerError.unsafeOrigin }
+            self.url = canonical
+            return
+            #else
+            throw TowerError.fipsNotSupported
+            #endif
+        }
         guard components.scheme?.lowercased() == "https", components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil,
               components.path.isEmpty || components.path == "/" else { throw TowerError.unsafeOrigin }
@@ -93,7 +103,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         components.path = path
         components.queryItems = query.isEmpty ? nil : query
-        guard let result = components.url, result.host == url.host, result.scheme == "https" else { throw TowerError.unsafePath }
+        guard let result = components.url, result.host == url.host, result.scheme == url.scheme else { throw TowerError.unsafePath }
         return result
     }
 }
@@ -124,6 +134,7 @@ public final class URLSessionTransport: HTTPTransport {
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if let url = request.url, FipsEndpoint.isProtected(url) { throw TowerError.fipsNotSupported }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw TowerError.malformed("non-HTTP") }
         return (data, http)

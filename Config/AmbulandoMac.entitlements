@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- App Sandbox: data stays in the app's own container; outgoing HTTPS only; user-selected files and Downloads. -->
+	<!-- App Sandbox: data stays in the app's own container; outgoing connections (HTTPS or scoped native FIPS); user-selected files and Downloads. -->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 	<key>com.apple.security.device.audio-input</key>

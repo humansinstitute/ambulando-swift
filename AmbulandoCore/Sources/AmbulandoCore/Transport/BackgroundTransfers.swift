@@ -79,6 +79,7 @@ public actor BackgroundTransfers {
 
     /// Accepts only presigned HTTPS URLs on a host other than the pinned Tower host.
     static func validate(_ url: URL, towerHost: String?) throws {
+        if FipsEndpoint.isProtected(url) { throw TowerError.fipsNotSupported }
         guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.fragment == nil,
               let host = url.host?.lowercased(), !host.isEmpty, host != towerHost?.lowercased(), !url.path.hasPrefix("/api/v4/") else {
             throw TransferError.unsafeURL

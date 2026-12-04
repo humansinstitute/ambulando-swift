@@ -40,6 +40,7 @@ public final class URLSessionAvatarTransport: AvatarTransport {
     }
 
     public func fetch(_ url: URL, maxBytes: Int) async throws -> (Data, HTTPURLResponse) {
+        guard !FipsEndpoint.isProtected(url) else { throw AvatarError.refusedURL }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false

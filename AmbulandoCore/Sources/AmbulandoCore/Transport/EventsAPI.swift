@@ -185,6 +185,7 @@ public final class URLSessionEventStreamTransport: NSObject, EventStreamTranspor
     }
 
     public func open(_ request: URLRequest) async throws -> (HTTPURLResponse, EventChunks) {
+        if let url = request.url, FipsEndpoint.isProtected(url) { throw TowerError.fipsNotSupported }
         let task = session.dataTask(with: request)
         let id = task.taskIdentifier
         let buffer = BoundedChunkBuffer(limit: bufferLimit)

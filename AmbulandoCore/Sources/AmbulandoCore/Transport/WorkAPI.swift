@@ -294,7 +294,7 @@ extension TowerAPI {
     /// Presigned download URL of a storage object, when Tower offers one on another host (otherwise nil: the signed
     /// Tower routes are used in-process).
     public func presignedDownloadURL(objectId: String) async throws -> (url: URL, sha256: String?, size: Int?)? {
-        guard let meta = try await storageObject(objectId: objectId), let raw = meta["download_url"] as? String, let url = URL(string: raw),
+        guard !client.origin.isFips, let meta = try await storageObject(objectId: objectId), let raw = meta["download_url"] as? String, let url = URL(string: raw),
               (try? BackgroundTransfers.validate(url, towerHost: client.origin.url.host)) != nil else { return nil }
         return (url, (meta["sha256_hex"] as? String)?.lowercased(), flexibleInt(meta["size_bytes"]))
     }
@@ -312,6 +312,11 @@ extension TowerAPI {
     /// - Tower's own object route (`/api/v4/storage/:id` on the pinned origin) gets the signed JSON upload.
     /// - Anything else (another path on the Tower host, plain HTTP elsewhere, credentials in the URL) is refused.
     public func upload(_ prepared: PreparedObject, bytes: Data, contentType: String) async throws {
+        if client.origin.isFips {
+            guard bytes.count <= Self.fallbackUploadLimit else { throw FileTransferError.fallbackTooLarge }
+            _ = try await client.request(method: "PUT", path: "/api/v4/storage/" + Self.uuid(prepared.objectId), jsonBody: try rawJSON(["base64_data": bytes.base64EncodedString()]))
+            return
+        }
         guard let url = URL(string: prepared.uploadURL), url.user == nil, url.password == nil, url.fragment == nil, let host = url.host?.lowercased()
         else { throw FileTransferError.unsafeUploadURL }
         let towerHost = client.origin.url.host?.lowercased()
