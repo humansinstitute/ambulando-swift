@@ -105,6 +105,7 @@ final class AppModel {
             fipsTransport.setUnlocked(isUnlocked)
             #endif
             if !isUnlocked || identity.npub != oldValue.npub {
+                cancelFreshCoreConnection()
                 cancelPendingTowerSelection()
                 chiefOfStaffModels.values.forEach { $0.clearDerivedState() }
                 chiefOfStaffModels = [:]

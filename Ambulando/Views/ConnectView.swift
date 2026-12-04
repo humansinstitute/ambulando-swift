@@ -2,12 +2,18 @@ import AmbulandoCore
 import SwiftUI
 import UniformTypeIdentifiers
 import Vision
+#if os(macOS)
+import AppKit
+#endif
 
 /// Read the selected host's descriptor, then bind that exact transport/origin to the unlocked identity.
 struct ConnectView: View {
     @Environment(AppModel.self) private var model
     @State private var origin = ""
     @State private var chooseQrImage = false
+    @State private var instanceQr: InstanceConnection?
+    @State private var checkEpoch = 0
+    @State private var instanceMode = "https"
     @State private var workspaceQr: WorkspaceConnection?
     @State private var workspaceEnvelope = ""
     @State private var workspaceMode = "https"
@@ -20,10 +26,10 @@ struct ConnectView: View {
             VStack(alignment: .leading, spacing: 20) {
                 BrandHeader(subtitle: Product.isGrandparentChat ? "One family conversation, kept simple." : model.identity.npub.map { "Signed in as \(shortNpub($0))" }).padding(.top, 32)
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(Product.isGrandparentChat ? "Connect to your NStack" : "Connect your nStack").font(Amb.editorial).foregroundStyle(Amb.itemHeading)
+                    Text(Product.isGrandparentChat ? "Connect to your NStack" : "Connect your NStack").font(Amb.editorial).foregroundStyle(Amb.itemHeading)
                     Text(Product.isGrandparentChat
                          ? "Enter the web address (https://…) of your family's NStack. \(Product.name) checks it, then shows the spaces your account can open."
-                         : "Paste workspace QR text or enter your Tower address (HTTPS, or a canonical http://npub….fips:port on Mac). \(Product.name) reads its public service descriptor first, then lists the workspaces your identity can access.")
+                         : "Paste an NStack connection code or workspace QR text, or enter your NStack address (HTTPS, or a canonical http://npub….fips:port on Mac). Verify the backend and chosen route, then choose a workspace and review app setup.")
                         .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                     if let tower = model.pendingTowerWorkspaceChoice {
                         Button("Cancel Tower selection") { model.cancelPendingTowerSelection() }
@@ -49,15 +55,18 @@ struct ConnectView: View {
                         Button("Retry Tower discovery") { Task { await model.discoverTowers() } }
                             .disabled(working || model.towerDiscoveryBusy)
                     }
-                    TextField(Product.isGrandparentChat ? "https://your-nstack.example" : "https://your-tower.example", text: $origin)
+                    TextField(Product.isGrandparentChat ? "https://your-nstack.example" : "NStack code or https://your-nstack.example", text: $origin)
                         .urlEntry().autocorrectionDisabled()
                         .padding(10).background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-                        .onChange(of: origin) { descriptor = nil; workspaceQr = nil; checkError = nil }
+                        .onChange(of: origin) { descriptor = nil; workspaceQr = nil; instanceQr = nil; checkError = nil; checkEpoch += 1; model.cancelFreshCoreConnection() }
                     #if os(macOS)
+                    Button("Paste connection code") {
+                        if let value = NSPasteboard.general.string(forType: .string) { origin = value }
+                    }.disabled(working)
                     Text("Checking a FIPS host approves this exact peer and port for this unlocked session. An installed, running FIPS daemon is required; Nostr Browser is not. HTTPS and the in-app browser keep their existing connections.")
                         .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     #endif
-                    Button("Scan workspace QR image") { chooseQrImage = true }.disabled(working)
+                    Button("Scan connection QR image") { chooseQrImage = true }.disabled(working)
                     if let checkError { Notice(tone: .error, text: checkError) }
                     if let descriptor {
                         DescriptorSummary(descriptor: descriptor)
@@ -69,8 +78,21 @@ struct ConnectView: View {
                         }
                     }
                     if let notice = model.notice { Notice(tone: .error, text: notice) }
-                    if !Product.isGrandparentChat, workspaceQr == nil { OnboardingEntry(origin: (try? TowerOrigin(origin).description) ?? "") }
-                    if let qr = workspaceQr {
+                    if !Product.isGrandparentChat, workspaceQr == nil, instanceQr == nil { OnboardingEntry(origin: (try? TowerOrigin(origin).description) ?? "") }
+                    if let instanceQr {
+                        Text("NStack backend").font(.amb(.headline))
+                        Text(instanceQr.service_npub).textSelection(.enabled)
+                        Text("Choose the route you trust. Verification grants no workspace access or app approval. A failed route never switches automatically.")
+                        Picker("Transport", selection: $instanceMode) {
+                            ForEach(instanceQr.modes, id: \.self) { mode in Text(mode.uppercased()).tag(mode) }
+                        }.onChange(of: instanceMode) { model.cancelFreshCoreConnection() }
+                        if let selected = try? instanceQr.origin(mode: instanceMode) {
+                            Text(selected.description).textSelection(.enabled)
+                            FreshCoreConnectionView(origin: selected.description, instanceEnvelope: origin, instanceMode: instanceMode)
+                                .id(origin + instanceMode)
+                        }
+                        Button("Cancel connection code") { model.cancelFreshCoreConnection(); self.instanceQr = nil; origin = "" }
+                    } else if let qr = workspaceQr {
                         Text(qr.name ?? "NStack workspace").font(.amb(.headline))
                         Text(qr.workspace_id).textSelection(.enabled)
                         Text(qr.service_npub).textSelection(.enabled)
@@ -108,6 +130,7 @@ struct ConnectView: View {
             }
             .padding(20)
         }
+        .onDisappear { checkEpoch += 1; model.cancelFreshCoreConnection() }
         .fileImporter(isPresented: $chooseQrImage, allowedContentTypes: [.image]) { result in
             do {
                 let url = try result.get()
@@ -130,14 +153,21 @@ struct ConnectView: View {
 
     private func check() {
         working = true
+        checkEpoch += 1
+        let epoch = checkEpoch
+        let input = origin
         Task {
+            defer { working = false }
             do {
-                if origin.hasPrefix("nstack:workspace:") {
+                if input.hasPrefix("nstack:instance:") {
+                    let qr = try await Task.detached { try InstanceConnection.parse(input) }.value
+                    guard checkEpoch == epoch, origin == input else { return }
+                    instanceMode = qr.policy.preferred; instanceQr = qr
+                } else if origin.hasPrefix("nstack:workspace:") {
                     let qr = try WorkspaceConnection.parse(origin)
                     workspaceEnvelope = origin; workspaceMode = qr.policy.preferred; workspaceQr = qr
                 } else { descriptor = try await model.checkDescriptor(origin) }
-            } catch { checkError = error.localizedDescription }
-            working = false
+            } catch { if checkEpoch == epoch { checkError = error.localizedDescription } }
         }
     }
 }

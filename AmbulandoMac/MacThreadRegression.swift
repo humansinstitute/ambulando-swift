@@ -229,6 +229,9 @@ enum MacThreadRegression {
                 try await writeResumeCheck(window, model: model)
                 print("PASS: read-validated workspace resumes durable sends after unlock and in-flight startup"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstanceConnectionCheck") {
+                try await instanceConnectionCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacFreshCoreCheck") {
                 try await freshCoreCheck(window, model: model)
                 print("PASS: enabled production fresh discovery, approval, native attachment, reopen and legacy preservation"); fflush(stdout); exit(0)

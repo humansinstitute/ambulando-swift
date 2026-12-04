@@ -5,6 +5,8 @@ import SwiftUI
 struct FreshCoreConnectionView: View {
     @Environment(AppModel.self) private var model
     let origin: String
+    var instanceEnvelope: String? = nil
+    var instanceMode: String = "https"
     @State private var flow: CoreConnectionFlow?
     @State private var workspaces: [CoreWorkspace] = []
     @State private var selected: CoreWorkspace?
@@ -19,8 +21,10 @@ struct FreshCoreConnectionView: View {
             Text("Set up Ambulando").font(.headline)
             Text("Choose a workspace on \(origin). Your signing identity approves the app’s storage changes.").font(.caption)
             if flow == nil {
-                Button("Find workspaces") { run {
-                    let next = try await model.freshCoreConnection(origin: origin)
+                Button(instanceEnvelope == nil ? "Find workspaces" : "Verify backend and find workspaces") { run {
+                    let next: CoreConnectionFlow
+                    if let instanceEnvelope { next = try await model.instanceCoreConnection(instanceEnvelope, mode: instanceMode) }
+                    else { next = try await model.freshCoreConnection(origin: origin) }
                     workspaces = try await next.workspaces(); pendingCreate = try await next.pendingCreate() != nil; flow = next
                 } }
             } else {

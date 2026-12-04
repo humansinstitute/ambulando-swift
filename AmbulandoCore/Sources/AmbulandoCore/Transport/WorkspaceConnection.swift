@@ -82,48 +82,53 @@ public struct WorkspaceConnection: Decodable, Sendable, Equatable {
 /// Strict compact JSON scanner preserves signer key order and rejects duplicates.
 /// Only integers are used by this contract; other number spellings fail closed.
 enum CanonicalConnectionJSON {
-    static func object(_ data: Data) throws -> [String: Any] {
-        var scanner = Scanner(bytes: Array(data))
+    static func object(_ data: Data, canonical: Bool = true) throws -> [String: Any] {
+        var scanner = Scanner(bytes: Array(data), canonical: canonical)
         try scanner.value()
+        scanner.whitespace()
         guard scanner.i == data.count, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw TowerError.descriptor("invalid canonical JSON") }
         return object
     }
     struct Scanner {
         let bytes: [UInt8]; var i = 0
+        var canonical = true
+        mutating func whitespace() { if !canonical { while i < bytes.count, [9, 10, 13, 32].contains(bytes[i]) { i += 1 } } }
         mutating func fail() throws -> Never { throw TowerError.descriptor("noncanonical or duplicate JSON") }
-        mutating func take(_ b: UInt8) throws { guard i < bytes.count, bytes[i] == b else { try fail() }; i += 1 }
+        mutating func take(_ b: UInt8) throws { whitespace(); guard i < bytes.count, bytes[i] == b else { try fail() }; i += 1 }
         mutating func string() throws -> String {
             let start = i; try take(34)
             while i < bytes.count {
                 if bytes[i] == 34 {
                     i += 1
                     let data = Data(bytes[start..<i]); let s = try JSONDecoder().decode(String.self, from: data)
-                    guard Array(NostrSerialization.quote(s).utf8) == Array(data) else { try fail() }; return s
+                    guard !canonical || Array(NostrSerialization.quote(s).utf8) == Array(data) else { try fail() }; return s
                 }
                 if bytes[i] == 92 { i += 1 }; i += 1
             }
             try fail()
         }
         mutating func value(depth: Int = 0) throws {
+            whitespace()
             guard depth <= 32 else { try fail() }
             guard i < bytes.count else { try fail() }
             switch bytes[i] {
             case 34: _ = try string()
             case 123:
-                i += 1; var seen = Set<String>()
+                i += 1; whitespace(); var seen = Set<String>()
                 if i < bytes.count, bytes[i] == 125 { i += 1; return }
                 while true {
-                    let key = try string(); guard seen.insert(key).inserted else { try fail() }; try take(58); try value(depth: depth + 1)
+                    let key = try string(); guard seen.insert(key).inserted else { try fail() }; try take(58); try value(depth: depth + 1); whitespace()
                     guard i < bytes.count else { try fail() }
                     if bytes[i] == 125 { i += 1; return }; try take(44)
                 }
             case 91:
-                i += 1; if i < bytes.count, bytes[i] == 93 { i += 1; return }
-                while true { try value(depth: depth + 1); guard i < bytes.count else { try fail() }; if bytes[i] == 93 { i += 1; return }; try take(44) }
+                i += 1; whitespace(); if i < bytes.count, bytes[i] == 93 { i += 1; return }
+                while true { try value(depth: depth + 1); whitespace(); guard i < bytes.count else { try fail() }; if bytes[i] == 93 { i += 1; return }; try take(44) }
             default:
                 let start = i
                 while i < bytes.count, ![44, 93, 125].contains(bytes[i]) { i += 1 }
-                let s = String(decoding: bytes[start..<i], as: UTF8.self)
+                let raw = String(decoding: bytes[start..<i], as: UTF8.self)
+                let s = canonical ? raw : raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard ["true", "false", "null"].contains(s) || Int64(s).map({ String($0) == s }) == true else { try fail() }
             }
         }

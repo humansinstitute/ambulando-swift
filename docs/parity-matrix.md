@@ -190,3 +190,12 @@ Mac Solo opens the existing viewer–assigned-agent channel in Deck, with cached
 ## Direct FIPS (Mac source build 196)
 
 Mac source supports canonical direct FIPS host entry and workspace QR selection through an installed system mesh interface, independently of Nostr Browser. Exact peer/port consent, scoped sockets, HTTP/SSE and signed storage paths preserve HTTPS and local-first sync. See [direct-fips.md](direct-fips.md) for the boundary, test commands and limitations. iPhone remains HTTPS-only pending an approved native transport integration. Build-host source checks do not establish a member account's live stream/assets or an installed update on Pete's MacBook.
+
+## Backend instance connection codes
+
+Mac build 199 adds pasted `nstack:instance:v1:` locators and QR-image import with
+explicit pinned transport, fresh public service proof and the existing separate
+workspace/app schema setup. Shared Swift source is present for iPhone; actual iOS
+build/device testing is pending the installed SDK. FIPS remains Mac-only. Web and
+Android delivery are tracked independently on the feature task; this change makes
+no claim about their release status. See [connection flow](instance-connection.md).
