@@ -173,3 +173,34 @@ can finish before the new `.task` starts. The harness waits for the visible quer
 then checks final-channel data, accepted versioned live updates and subscription retirement. This tests the shared
 iPhone/iPad core source too; native iPhone build/device delivery and real-account behavior remain unverified.
 Android is unchanged. Build-host fixtures do not establish Pete's MacBook behavior or a live-server fix.
+
+## Channel Deck reader starvation (Mac source build 193)
+
+The build 191 report includes a blank thread, delayed agent tagging and unfinished local Deck reads despite
+subsecond HTTP requests. The retained-history reproduction now exercises Home, a channel and a multi-channel scope.
+The channel predicate made SQLite scan that channel for each card's root/latest body and repeatedly rebuild the
+correlated ID list. Since the store reader is serialized, cached thread pages and mention directories waited too.
+
+Build 193 drives those body reads from their candidate message IDs using `CROSS JOIN`, then looks up each body by
+workspace/message identity. Channel and deletion filters, canonical sources, counts and ordering remain intact.
+No migration or network scheduling change is involved. The same correction applies to shared iPhone source.
+
+On the 1,200-conversation/48,000-message fixture, scoped SQL fell from 10.526 seconds / 519.68 million instructions
+to about 10 ms / 877,000 instructions. The compiled store uses about 891,000 instructions; thread-page and real-agent
+directory reads queued behind it complete in about 22–26 ms. Before the fix that combined regression exceeded its
+one-second deadline and the Deck query hit the two-second safety interrupt. These are build-host fixture results,
+not measurements on Pete's MacBook. They establish a symptom-catching local-reader defect, not that every observed
+stall has the same cause. Resource-view-state paging and rich-text layout remain separate costs.
+
+`DeckLoadingLatencyTests` now bounds scoped and unscoped query work and checks thread history plus an actual agent
+row behind an in-flight scoped Deck read. The native `loading` harness includes `deck-channel` and checks native agent
+picker selection during a scoped read, under normal, delayed and offline fixture transport. Use the retained fixture
+option above. Mac delivery is validated source on GitHub `main`; it does not establish an installed update.
+
+The optimized build 193 native retained-history run completed 36 selections across the three network modes and
+selected the actual fixture agent in the native composer in each mode. Leave `AMBULANDO_PERF_NOAX` unset for this
+picker check: it uses in-process accessibility discovery. The first one-second all-screen gate missed one rich
+thread at 1.10 seconds; the final run passed an explicit 1.5-second all-screen budget. This broader budget does not
+replace the stricter SQL-work and queued-reader regression gates or establish a rich-layout improvement.
+The harness caps Home/channel Deck and plain-thread query budgets at one second even when the supplied all-screen
+budget is higher; native picker readiness also keeps its one-second deadline.

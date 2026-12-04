@@ -264,6 +264,9 @@ extension StoreReader {
         // Group lightweight identities once, then fetch bodies through the existing message indexes.
         // Looking up each card in a materialized workspace-wide conversations CTE makes
         // the 300-card feed quadratic and holds the same reader needed by thread opens.
+        // Candidate IDs must drive each body lookup. CROSS JOIN preserves that order:
+        // otherwise a channel filter can make SQLite scan the channel for every card,
+        // rebuilding its correlated IN list for every scanned message.
         let s = try db.prepare("""
         WITH source_threads AS (
           SELECT source_message_id, MIN(id) AS thread_id, MIN(channel_id) AS channel_id
@@ -281,13 +284,17 @@ extension StoreReader {
           FROM conversations GROUP BY tid ORDER BY at DESC, tid LIMIT ?)
         SELECT latest.tid, latest.channel, latest.at, latest.n, latest.threaded,
           (SELECT t.title FROM threads t WHERE t.workspace_id = ?1 AND t.id = latest.tid AND t.deleted = 0),
-          (SELECT r.body FROM messages r WHERE r.workspace_id = ?1 AND r.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "r.channel_id")) AND r.id IN (
+          (SELECT r.body FROM (
             SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid AND thread_source_id = id AND deleted = 0
-            UNION SELECT latest.source_id) LIMIT 1),
+            UNION SELECT latest.source_id) ids
+            CROSS JOIN messages r ON r.workspace_id = ?1 AND r.id = ids.id
+            WHERE r.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "r.channel_id")) LIMIT 1),
           CASE WHEN latest.threaded THEN
-            (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "l.channel_id")) AND l.id IN (
+            (SELECT l.body FROM (
               SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid
-              UNION SELECT latest.source_id) ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+              UNION SELECT latest.source_id) ids
+              CROSS JOIN messages l ON l.workspace_id = ?1 AND l.id = ids.id
+              WHERE l.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "l.channel_id")) ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
           ELSE (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.id = latest.tid) END
         FROM latest
         WHERE NOT EXISTS (SELECT 1 FROM threads x WHERE x.workspace_id = ?1 AND x.id = latest.tid AND (x.deleted = 1 OR x.archived = 1))

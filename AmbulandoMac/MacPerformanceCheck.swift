@@ -354,7 +354,7 @@ extension MacThreadRegression {
             for t in 0..<1200 {
                 let id = "loading-history-\(t)"
                 threads.append(ThreadRecord(workspaceId: workspace.id, id: id, channelId: FixtureTower.generalChannel,
-                    sourceMessageId: nil, title: "Retained history \(t)", updatedAt: FixtureTower.sampleServerTime))
+                    sourceMessageId: "\(id)-0", title: "Retained history \(t)", updatedAt: FixtureTower.sampleServerTime))
                 for m in 0..<40 {
                     messages.append(MessageRecord(workspaceId: workspace.id, id: "\(id)-\(m)", channelId: FixtureTower.generalChannel,
                         threadId: id, body: "Retained reply \(m)", createdAt: stamp))
@@ -370,27 +370,52 @@ extension MacThreadRegression {
             fixture.offline = network == "offline"
             MacRemindersFixture.slowTransport.save(network == "delayed")
             defer { fixture.offline = false; MacRemindersFixture.slowTransport.save(false) }
-            for screen in ["deck", "plain", "large"] {
+            for screen in ["deck", "deck-channel", "plain", "large"] {
                 for attempt in 0..<3 {
                     model.focusedThread = nil
                     model.mode = .chat
                     await Task.yield()
                     try await Task.sleep(for: .milliseconds(150))
                     let before = counts(), start = ContinuousClock.now, cpu = mainCPU()
-                    if screen == "deck" {
-                        model.selectContext(.home)
+                    let isDeck = screen.hasPrefix("deck")
+                    if isDeck {
+                        model.selectContext(screen == "deck" ? .home : WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel))
                         model.deckSurface = .dashboard
                         model.mode = .deck
                     } else {
                         model.openInChat(channelId: screen == "plain" ? FixtureTower.generalChannel : FixtureTower.designChannel,
                                          threadId: screen == "plain" ? FixtureTower.threadReview : richThread)
                     }
-                    let query = try await waitForMark(screen == "deck" ? "deck.inbox.loaded" : "thread.query.loaded", after: before, since: start)
+                    let screenBudget = isDeck || screen == "plain" ? min(budget, 1000) : budget
+                    let query = try await waitForMark(isDeck ? "deck.inbox.loaded" : "thread.query.loaded", after: before, since: start)
                     await Task.yield()
                     _ = render(window)
                     let drawn = ms(ContinuousClock.now - start), used = mainCPU() - cpu
-                    print(String(format: "LOADING %@ %@ attempt=%d query=%.1f drawn=%.1f cpu=%.1f budget=%.0f", network, screen, attempt, query, drawn, used, budget)); fflush(stdout)
-                    if query > budget { failures.append("\(network)/\(screen)/\(attempt) query=\(Int(query))ms") }
+                    print(String(format: "LOADING %@ %@ attempt=%d query=%.1f drawn=%.1f cpu=%.1f budget=%.0f", network, screen, attempt, query, drawn, used, screenBudget)); fflush(stdout)
+                    if query > screenBudget { failures.append("\(network)/\(screen)/\(attempt) query=\(Int(query))ms") }
+                    if screen == "plain", attempt == 0, let store = model.store, let workspace = model.selectedWorkspace {
+                        guard let agent = try await store.reader.directoryMembers(workspaceId: workspace.id).first(where: { $0.kind == "agent" }) else {
+                            throw Failure(description: "Fixture agent missing")
+                        }
+                        let deck = Task.detached {
+                            try await DeckInboxLoader.load(store: store, workspaceId: workspace.id,
+                                context: WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel),
+                                viewer: FixtureTower.ana, origin: nil, windowed: false)
+                        }
+                        let pickerStart = ContinuousClock.now
+                        try type(window, "@")
+                        while find(window, "mention.\(agent.label)") == nil && ContinuousClock.now < pickerStart + .seconds(1) {
+                            try await Task.sleep(for: .milliseconds(20))
+                        }
+                        try require(find(window, "mention.\(agent.label)") != nil, "agent picker is ready during scoped Deck read (\(network))")
+                        let picker = ms(ContinuousClock.now - pickerStart)
+                        try press(window, "mention.\(agent.label)")
+                        try require(try textView(window).string.contains("@\(agent.label)"), "agent selection reaches native composer")
+                        let field = try textView(window)
+                        field.selectAll(nil); field.insertText("", replacementRange: field.selectedRange())
+                        _ = try await deck.value
+                        print(String(format: "LOADING %@ agentPicker=%.1f selected=true", network, picker)); fflush(stdout)
+                    }
                 }
             }
         }
