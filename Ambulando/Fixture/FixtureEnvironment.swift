@@ -199,6 +199,9 @@ final class FixtureEnvironment {
                 directory = directory.appendingPathComponent("workspace-switch-" + args[at + 1], isDirectory: true)
             } else if args.contains("-AmbulandoMacCachedContentCheck"), let at = args.firstIndex(of: "-AmbulandoCacheRun"), args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
                 directory = directory.appendingPathComponent("cached-content-" + args[at + 1], isDirectory: true)
+            } else if args.contains("-AmbulandoMacAddWorkspaceCheck"), let at = args.firstIndex(of: "-AmbulandoAddWorkspaceRun"), args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
+                // The relaunch half of the Add workspace check reopens the same disposable run.
+                directory = directory.appendingPathComponent("add-workspace-" + args[at + 1], isDirectory: true)
             } else if args.contains("-AmbulandoMacStartupThreadCheck") {
                 // Dedicated Test-only namespace permits a real quit/relaunch without touching ordinary fixtures.
                 directory = directory.appendingPathComponent("startup-thread-regression", isDirectory: true)

@@ -10,6 +10,8 @@ public actor WorkspaceStorePool {
     private var backup: Task<URL, Error>?
     private var stores: [String: Task<LocalStore, Error>] = [:]
     private var connectionIDs: [String: String] = [:]
+    /// Origin-and-account namespace of each store this pool opened, so removal finds them even after their rows are gone.
+    private var namespaces: [String: String] = [:]
     private var cacheRestores: [String: Task<Int, Error>] = [:]
     private var cacheRestoreStores: [String: LocalStore] = [:]
     private var removingConnections: Set<String> = []
@@ -47,9 +49,10 @@ public actor WorkspaceStorePool {
             return store
         }
         connectionIDs[boundary.id] = connection.id
+        namespaces[boundary.id] = boundary.connectionNamespace
         stores[boundary.id] = task
         do { return try await task.value }
-        catch { stores[boundary.id] = nil; connectionIDs[boundary.id] = nil; backup = nil; throw error }
+        catch { stores[boundary.id] = nil; connectionIDs[boundary.id] = nil; namespaces[boundary.id] = nil; backup = nil; throw error }
     }
 
     /// Restores only uniquely attributed, hash-verified downloaded files. Legacy bytes remain available for recovery.
@@ -170,11 +173,16 @@ public actor WorkspaceStorePool {
             cacheRestores[key] = nil; cacheRestoreStores[key] = nil
         }
         for (key, pending) in Array(stores) {
-            guard let store = try? await pending.value,
-                  try await store.reader.connections().contains(where: { $0.origin == origin && $0.signerNpub == connection.signerNpub }) else { continue }
-            stores[key] = nil; connectionIDs[key] = nil
-            await store.writer.retirePartition()
-            await store.reader.retirePartition()
+            let store = try? await pending.value
+            // A caller may already have deleted the connection row from the partition; the namespace still identifies it.
+            if namespaces[key] != namespace {
+                guard let store, try await store.reader.connections().contains(where: { $0.origin == origin && $0.signerNpub == connection.signerNpub }) else { continue }
+            }
+            stores[key] = nil; connectionIDs[key] = nil; namespaces[key] = nil
+            if let store {
+                await store.writer.retirePartition()
+                await store.reader.retirePartition()
+            }
         }
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         let candidates = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])

@@ -213,3 +213,18 @@ strip's duplicate Toolbox control is removed; Solo and records are preserved.
 Android delivery is coordinated first on the approved feature task. Web and
 iPhone navigation catch-up remains pending. Local Mac source/fixture verification
 is separate from installation and authenticated MacBook acceptance.
+
+## Simplified Add workspace (Mac)
+
+First-run Connect and the chooser's "Add a workspace" sheet share one flow: paste or choose a QR image (codes parse
+immediately), one confirmation card showing the NStack, route and short server identity, then Continue. Progress is one
+checklist; workspaces list with Ready / Needs setup / Owner must set up chips. Choosing a ready workspace opens it; an
+owner's setup review is prepared automatically from the read-only installation preview and "Set up and open" approves,
+verifies the installation and opens only that workspace. Identity, epoch, full-boundary and installation checks are
+unchanged; there is no automatic route fallback, and route choice sits under Connection options. Every FIPS failure keeps
+"Copy FIPS report" (installed build, endpoint grant, mesh interface candidates, error; daemon status/logs/peers are stated
+as unavailable) until a later FIPS success. Errors are mapped per operation. Invitation, address and QR image paths stay
+under Other ways to connect. iPhone shares the view HTTPS-only; Grandparent Chat keeps its separate setup. Removing a
+connection now releases its partitions even after their connection rows were deleted, so re-adding the same NStack in one
+session opens normally. `-AmbulandoMacAddWorkspaceCheck` drives the view through accessibility against a real core NStack
+fixture (synthetic parts are listed in its result). Source delivery does not establish an installed MacBook update.

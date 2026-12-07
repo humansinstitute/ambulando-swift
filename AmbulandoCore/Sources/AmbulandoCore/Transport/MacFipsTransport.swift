@@ -34,6 +34,7 @@ public final class MacFipsTransport: HTTPTransport, EventStreamTransport, @unche
     public func approve(_ origin: TowerOrigin) {
         if origin.isFips { lock.withLock { if unlocked { _ = grants.insert(origin.description) } } }
     }
+    public func isApproved(_ origin: TowerOrigin) -> Bool { lock.withLock { unlocked && grants.contains(origin.description) } }
     public func revoke(_ origin: String? = nil) {
         let sockets = lock.withLock { () -> [FipsSocket] in
             if let origin { grants.remove(origin) } else { grants.removeAll() }
@@ -95,7 +96,8 @@ struct FipsInterface: Equatable, Sendable {
     let name: String
     let index: UInt32
     let localAddress: Data
-    static func active() throws -> FipsInterface {
+    /// Every up utun carrying a /128 fd00::/8 address. Exactly one is required to use FIPS.
+    static func candidates() throws -> [FipsInterface] {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { throw MacFipsError.interfaceUnavailable }
         defer { freeifaddrs(list) }
@@ -116,6 +118,10 @@ struct FipsInterface: Equatable, Sendable {
             guard withUnsafeBytes(of: &netmask, { $0.allSatisfy { $0 == 0xff } }) else { continue }
             result.append(FipsInterface(name: name, index: if_nametoindex(value.ifa_name), localAddress: bytes))
         }
+        return result
+    }
+    static func active() throws -> FipsInterface {
+        let result = try candidates()
         guard result.count == 1, result[0].index > 0 else { throw MacFipsError.interfaceUnavailable }
         return result[0]
     }

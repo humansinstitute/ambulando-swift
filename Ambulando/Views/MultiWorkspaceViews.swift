@@ -63,11 +63,11 @@ struct WorkspaceSelectionView: View {
                     }
                 }
                 Section {
-                    Button("Add NStack connection", systemImage: "plus") { connecting = true }
+                    Button("Add a workspace", systemImage: "plus") { connecting = true }
                         .disabled(!model.isUnlocked)
                         .accessibilityIdentifier("workspace.addTower")
                 } footer: {
-                    Text("A second NStack uses the same identity. Its workspaces start paused; check the ones you want.")
+                    Text("Another NStack uses the same account. A workspace you choose while adding it opens at once; others stay paused until you check them.")
                 }
             }
             .navigationTitle("Choose workspaces")
@@ -77,9 +77,9 @@ struct WorkspaceSelectionView: View {
         .accessibilityIdentifier("workspace.selection")
         .sheet(isPresented: $connecting) {
             NavigationStack {
-                ConnectView()
-                    .navigationTitle("Add NStack")
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { model.cancelPendingTowerSelection(); connecting = false } } }
+                ConnectView(onOpened: { connecting = false; dismiss() })
+                    .navigationTitle("Add a workspace")
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.cancelPendingTowerSelection(); connecting = false }.accessibilityIdentifier("addworkspace.sheetCancel") } }
             }
             .frame(idealWidth: 560, idealHeight: 620)
         }

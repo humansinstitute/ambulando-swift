@@ -11,7 +11,7 @@ extension AppModel {
         let locator = try await Task.detached { try InstanceConnection.parse(envelope) }.value
         let selectedOrigin = try locator.origin(mode: mode)
         let pinned = try await catalog.reader.connections().filter { $0.origin == selectedOrigin.description }
-        guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != locator.service_npub }) else { throw TowerError.descriptor("saved backend identity differs from this code") }
+        guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != locator.service_npub }) else { throw AddWorkspaceError.serverIdentityDiffers(AddWorkspaceCopy.serverName(origin: selectedOrigin.description)) }
         guard isUnlocked, identity.npub == account, freshCoreConnectionEpoch == epoch else { throw IdentityError.locked }
         #if os(macOS)
         fipsTransport.approve(selectedOrigin)

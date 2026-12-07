@@ -27,6 +27,16 @@ public actor CoreConnectionFlow {
         selected = boundary
         return try await installationClient(boundary).status()
     }
+    /// Status of any listed workspace without selecting it, so the chooser can show readiness without
+    /// disturbing the current selection or any review in progress.
+    public func installationStatus(_ workspaceId: String) async throws -> CoreInstallationStatus {
+        let workspace = try await backend.workspace(workspaceId)
+        let connection = ConnectionRecord(origin: try TowerOrigin(backend.boundary.origin), signerNpub: backend.boundary.signerNpub, towerNpub: backend.boundary.serviceNpub)
+        let record = WorkspaceRecord(id: workspace.id, appNpub: schema.appNpub, label: workspace.name, slug: nil, towerBaseURL: backend.boundary.origin,
+                                     role: workspace.ownerNpub == backend.boundary.signerNpub ? "owner" : "member", ownerNpub: workspace.ownerNpub, raw: Data())
+        let boundary = try WorkspaceBoundary(connection: connection, workspace: record)
+        return try await CoreInstallationClient(backend: backend, boundary: boundary) { boundary }.status()
+    }
     private func installationClient(_ boundary: WorkspaceBoundary) throws -> CoreInstallationClient {
         try CoreInstallationClient(backend: backend, boundary: boundary) { [weak self] in await self?.selectedBoundary() }
     }

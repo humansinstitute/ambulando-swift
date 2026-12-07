@@ -240,6 +240,9 @@ enum MacThreadRegression {
                 try await writeResumeCheck(window, model: model)
                 print("PASS: read-validated workspace resumes durable sends after unlock and in-flight startup"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAddWorkspaceCheck") {
+                try await addWorkspaceCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstanceConnectionCheck") {
                 try await instanceConnectionCheck(window, model: model); fflush(stdout); exit(0)
             }

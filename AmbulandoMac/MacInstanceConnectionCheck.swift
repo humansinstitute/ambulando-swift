@@ -7,6 +7,13 @@ import Foundation
 enum MacInstanceFixture {
     static let proofDelay = MacRegressionMemory<Bool>()
     static let deny = MacRegressionMemory<Bool>()
+    /// Add workspace check only: workspace id whose listed owner is rewritten to another account (synthetic non-owner).
+    static let foreignOwner = MacRegressionMemory<String>()
+    /// Add workspace check only: the app's real FIPS transport, so `.fips` requests use its grants, interface and errors.
+    static let fips = MacRegressionMemory<MacFipsTransport>()
+    /// Add workspace check only: refuse the signed workspace list with 403 (synthetic account-access denial).
+    static let denyList = MacRegressionMemory<Bool>()
+    static let foreignNpub = NostrKeys.npub(publicKeyHex: SHA256Hex.of("ambulando-add-workspace-foreign-owner"))!
     final class RequestLog: @unchecked Sendable {
         private let lock = NSLock()
         private var values: [URLRequest] = []
@@ -16,11 +23,14 @@ enum MacInstanceFixture {
     static let requests = RequestLog()
     static func response(_ original: URLRequest) async throws -> (Data, HTTPURLResponse)? {
         guard Bundle.main.bundleIdentifier?.hasSuffix(".test") == true,
-              ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstanceConnectionCheck"),
+              (ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstanceConnectionCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAddWorkspaceCheck")),
               let root = ProcessInfo.processInfo.environment["INSTANCE_SWIFT_FIXTURE_ROOT"],
               root.hasPrefix(FileManager.default.currentDirectoryPath + "/tmp/docs/handoffs/instance-qr-backend-"),
               let url = original.url else { return nil }
         let ready = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: root).appendingPathComponent("ready.json"))) as! [String: Any]
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAddWorkspaceCheck"), url.host?.hasSuffix(".fips") == true, let fips = fips.load() {
+            return try await fips.send(original)
+        }
         let origin = ready["signing_origin"] as! String
         guard url.absoluteString.hasPrefix(origin + "/") else { return nil }
         requests.record(original)
@@ -28,12 +38,36 @@ enum MacInstanceFixture {
             if proofDelay.load() == true { try await Task.sleep(for: .milliseconds(350)) }
             if deny.load() == true { return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!) }
         }
+        if denyList.load() == true, original.httpMethod ?? "GET" == "GET", url.path == "/api/v5/workspaces" {
+            return (Data(#"{"code":"forbidden"}"#.utf8), HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+        }
         var redirected = original
         var c = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         c.scheme = "http"; c.host = "127.0.0.1"; c.port = ready["port"] as? Int
         redirected.url = c.url!
-        let (data, response) = try await URLSessionTransport().send(redirected)
+        var (data, response) = try await URLSessionTransport().send(redirected)
+        if let foreign = foreignOwner.load(), original.httpMethod ?? "GET" == "GET", url.path == "/api/v5/workspaces" || url.path == "/api/v5/workspaces/" + foreign {
+            data = try rewriteOwner(data, workspaceId: foreign, service: ready["service_npub"] as! String)
+        }
         return (data, HTTPURLResponse(url: url, statusCode: response.statusCode, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+extension MacInstanceFixture {
+    /// Rewrites one workspace's owner (and its derived namespace, so the row stays well formed) in list/get bodies.
+    static func rewriteOwner(_ data: Data, workspaceId: String, service: String) throws -> Data {
+        guard var body = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return data }
+        func fix(_ row: [String: Any]) throws -> [String: Any] {
+            guard row["workspace_id"] as? String == workspaceId else { return row }
+            var row = row
+            let identity = try CoreJSON.array(["nstack-workspace-v1", service, foreignNpub, workspaceId].map(CoreJSON.string)).canonicalData()
+            row["workspace_owner_npub"] = foreignNpub
+            row["workspace_service_npub"] = NostrKeys.npub(publicKeyHex: SHA256Hex.of(identity))
+            return row
+        }
+        if let rows = body["workspaces"] as? [[String: Any]] { body["workspaces"] = try rows.map(fix) }
+        if let row = body["workspace"] as? [String: Any] { body["workspace"] = try fix(row) }
+        return try JSONSerialization.data(withJSONObject: body)
     }
 }
 

@@ -255,6 +255,28 @@ final class WorkspaceStorePoolTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ambiguousDestination.url(for: good).path))
     }
 
+    /// Disconnect deletes the partition's connection row before removing the connection from the pool; re-adding the
+    /// same NStack in the same session must then open under its new local connection ID instead of failing closed.
+    func testRemovalAfterPartitionRowDeletionStillReleasesTheConnectionForReconnect() async throws {
+        let root = temporaryDirectory(), workspace = try workspace(), owner = try connection("https://one.example")
+        let catalog = try LocalStore(directory: root.appendingPathComponent("Catalog"))
+        let pool = WorkspaceStorePool(catalog: catalog, directory: root.appendingPathComponent("Partitions"))
+        let original = try await pool.store(connection: owner, workspace: workspace)
+        try await original.writer.removeConnection(id: owner.id)
+        try await pool.remove(connection: owner)
+        do { try await original.writer.setState("late-write", "must fail"); XCTFail("stale writer must fail closed") }
+        catch is SQLiteError { }
+        let reconnected = try connection("https://one.example")
+        XCTAssertNotEqual(reconnected.id, owner.id)
+        let fresh = try await pool.store(connection: reconnected, workspace: workspace)
+        let ids = try await fresh.reader.connections().map(\.id)
+        XCTAssertEqual(ids, [reconnected.id])
+        do {
+            _ = try await pool.store(connection: owner, workspace: workspace)
+            XCTFail("the removed connection ID must not alias the reconnected partition")
+        } catch is SQLiteError { }
+    }
+
     func testExplicitRemovalRetiresOnlyMatchingStoresAndReconnectCannotResurrectQueue() async throws {
         let root = temporaryDirectory(), workspace = try workspace(), owner = try connection("https://one.example")
         let other = try connection("https://two.example"), catalog = try LocalStore(directory: root.appendingPathComponent("Catalog"))

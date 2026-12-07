@@ -9,7 +9,7 @@ struct OnboardingEntry: View {
     @State private var error: String?
 
     var body: some View {
-        Button("Start a new workspace with an invitation") {
+        Button("Start a new hosted workspace with an invitation") {
             Task {
                 do { flow = try await model.makeOnboarding(origin: origin); error = nil }
                 catch { self.error = error.localizedDescription }

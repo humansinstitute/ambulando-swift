@@ -94,7 +94,7 @@ final class AppModel {
             discoveredTowers = found
         } catch {
             guard identity.npub == npub else { return }
-            towerDiscoveryError = "Tower discovery failed. Retry or enter an HTTPS address manually."
+            towerDiscoveryError = "Couldn't look for NStacks. Try again or enter an address."
         }
     }
     private(set) var identity: IdentityState = .none {
@@ -332,6 +332,8 @@ final class AppModel {
     @ObservationIgnored private(set) var catalogStore: LocalStore?
     @ObservationIgnored private var catalogSync: WorkspaceSync?
     @ObservationIgnored var freshCoreConnectionEpoch = 0
+    /// Last failed FIPS attempt in Add workspace; kept until a later FIPS attempt succeeds, even after cancelling.
+    var addWorkspaceFipsFailure: AddWorkspaceFipsFailure?
     /// Identity and transport for features that sign their own requests (invited onboarding).
     var signingSync: WorkspaceSync? { catalogSync ?? sync }
     @ObservationIgnored private var connectionDiscoveries: [String: WorkspaceSync] = [:]
@@ -800,18 +802,18 @@ final class AppModel {
         fipsTransport.approve(origin)
         #endif
         let pinned = try await catalog.reader.connections().filter { $0.origin == origin.description }
-        guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != qr.service_npub }) else { throw TowerError.descriptor("existing Tower identity differs from this QR") }
+        guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != qr.service_npub }) else { throw AddWorkspaceError.serverIdentityDiffers(AddWorkspaceCopy.serverName(origin: origin.description)) }
         for connection in pinned where connection.signerNpub == signer {
             for workspace in try await catalog.reader.workspaces(connectionId: connection.id) where workspace.id == qr.workspace_id {
                 let raw = try JSONSerialization.jsonObject(with: workspace.raw) as? [String: Any]
                 let identity = raw?["identity"] as? [String: Any]
-                if let authority = identity?["workspace_service_npub"] as? String, authority != qr.workspace_service_npub { throw TowerError.descriptor("existing workspace authority differs from this QR") }
+                if let authority = identity?["workspace_service_npub"] as? String, authority != qr.workspace_service_npub { throw TowerError.descriptor("this workspace code names a different workspace owner than the one already saved") }
             }
         }
         let api = TowerAPI(client: TowerClient(origin: origin, transport: sync.transport, signer: sync.identity))
         let workspace = try await api.connectionWorkspace(qr)
         let descriptor = try await sync.checkDescriptor(origin: origin)
-        guard descriptor.stack?.tower_npub == qr.service_npub else { throw TowerError.descriptor("Tower identity mismatch") }
+        guard descriptor.stack?.tower_npub == qr.service_npub else { throw TowerError.descriptor("the server identity does not match this connection code") }
         guard currentSigner == signer, isUnlocked else { throw IdentityError.locked }
         if preferences == nil { preferences = WorkspacePreferences() }
         let connection = try await catalog.writer.saveConnection(ConnectionRecord(origin: origin, signerNpub: signer, towerNpub: qr.service_npub))
@@ -835,7 +837,7 @@ final class AppModel {
     func connectDiscoveredTower(_ origin: String) async {
         guard let sync = catalogSync ?? sync, isUnlocked, let account = currentSigner,
               let canonical = try? TowerOrigin(origin).description else {
-            notice = "Unlock your identity and enter an HTTPS Tower origin without a path."; return
+            notice = "Unlock your identity, then enter an NStack address without a path."; return
         }
         #if os(macOS)
         if let selected = try? TowerOrigin(canonical) { fipsTransport.approve(selected) }
@@ -1795,6 +1797,33 @@ extension AppModel {
         try await catalogStore.writer.setState(CoreWorkspaceMode.key(boundary), String(decoding: JSONEncoder().encode(CoreWorkspaceMode(app: app)), as: UTF8.self))
         try await catalogStore.writer.replaceWorkspaces(connectionId: connection.id, current.filter { $0.id != workspace.id || $0.appNpub != boundary.appNpub } + [record])
         if let existing { try await ensureRuntime(existing); if existing.enabled { await resumeWorkspace(existing) } }
+    }
+
+    /// Attach a verified workspace, then do what the user chose: enable only it, select it and leave setup for it.
+    /// Success means this exact boundary is the selected workspace with its runtime started, for this signer, unlocked.
+    func openApprovedFreshWorkspace(flow: CoreConnectionFlow, workspace: CoreWorkspace) async throws {
+        let epoch = freshCoreConnectionEpoch
+        try await attachApprovedFreshWorkspace(flow: flow, workspace: workspace)
+        guard let catalogStore, let boundary = await flow.selectedBoundary(), boundary.workspaceId == workspace.id,
+              identity.npub == boundary.signerNpub, isUnlocked, freshCoreConnectionEpoch == epoch else { throw IdentityError.locked }
+        if preferences == nil { preferences = WorkspacePreferences() }
+        try await applyWorkspaceListings(try await readWorkspaceListings(catalogStore))
+        // Those awaits can span a lock, an account change, a cancellation or another workspace choice: revalidate
+        // the signer, unlock state, context epoch and the flow's current boundary immediately before selecting.
+        guard isUnlocked, identity.npub == boundary.signerNpub, freshCoreConnectionEpoch == epoch,
+              await flow.selectedBoundary() == boundary else { throw IdentityError.locked }
+        guard let entry = workspaceEntries.first(where: { $0.boundary == boundary }) else { throw FreshCoreError("workspace_entry_missing") }
+        selectWorkspaceEntry(entry)
+        // The choice is committed; only a lock or account change can still stop it. Leaving the setup screen
+        // cancels the flow epoch, which must not count as failure here.
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !(selectedWorkspaceBoundary == boundary && entry.runtime != nil), ContinuousClock.now < deadline {
+            guard isUnlocked, identity.npub == boundary.signerNpub else { throw IdentityError.locked }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard isUnlocked, identity.npub == boundary.signerNpub, selectedWorkspaceBoundary == boundary, entry.runtime != nil else {
+            throw FreshCoreError("workspace_open_incomplete")
+        }
     }
 
     private func ensureRuntime(_ entry: EnabledWorkspaceEntry) async throws {
