@@ -98,9 +98,26 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
-        guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil else { return false }
+        guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil || TypedInboxTables.names.contains(rest[1]) else { return false }
         if rest.count == 3 { return rest[2] == "query" }
         return rest.count == 4 && rest[2] == "rows" && AppDataTransport.isSafeToken(rest[3])
+    }
+
+    /// The exact app-data base of one workspace and one application: `/api/v5/workspaces/<uuid>/apps/<npub>`.
+    static func typedManifestBaseIsValid(_ base: String) -> Bool {
+        let p = base.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        return p.count == 7 && p[0].isEmpty && p[1] == "api" && p[2] == "v5" && p[3] == "workspaces"
+            && UUID(uuidString: p[4])?.uuidString.lowercased() == p[4] && p[5] == "apps" && NostrKeys.isValidNpub(p[6])
+    }
+
+    /// Admits exactly `{base}/manifest` and `{base}/manifest/approve` for the one workspace and application named by `base`.
+    /// Anything else (registration, another app or workspace, look-alike suffixes, the bare workspace manifest) is refused.
+    func manifestURL(path: String, base: String) throws -> URL {
+        guard Self.typedManifestBaseIsValid(base), path == base + "/manifest" || path == base + "/manifest/approve" else { throw TowerError.unsafePath }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        components.path = path
+        guard let result = components.url, result.host == url.host, result.scheme == url.scheme else { throw TowerError.unsafePath }
+        return result
     }
 
     /// Absolute URL for an exact API path plus optional query items.
@@ -154,11 +171,22 @@ public struct TowerClient: Sendable {
     public let origin: TowerOrigin
     let transport: HTTPTransport
     let signer: EventSigner?
+    /// Set only by the workspace manager's explicit Inbox approval: the exact app-data base whose `manifest` and `manifest/approve`
+    /// routes this client may sign. Nil on every ordinary client, which refuses those routes.
+    let typedManifestBase: String?
 
     public init(origin: TowerOrigin, transport: HTTPTransport, signer: EventSigner?) {
         self.origin = origin
         self.transport = transport
         self.signer = signer
+        self.typedManifestBase = nil
+    }
+
+    init(origin: TowerOrigin, transport: HTTPTransport, signer: EventSigner?, typedManifestBase: String) {
+        self.origin = origin
+        self.transport = transport
+        self.signer = signer
+        self.typedManifestBase = typedManifestBase
     }
 
     static func summary(_ detail: String) -> String {
@@ -226,7 +254,13 @@ public struct TowerClient: Sendable {
     private func signedRequest(method: String, path: String, query: [URLQueryItem], appNpub: String?, jsonBody: Data?) async throws -> URLRequest {
         guard let signer else { throw IdentityError.locked }
         try Task.checkCancellation()
-        let url = try origin.url(path: path, query: query)
+        let url: URL
+        if let base = typedManifestBase, path.hasPrefix(base + "/manifest") {
+            guard query.isEmpty else { throw TowerError.unsafePath }
+            url = try origin.manifestURL(path: path, base: base)
+        } else {
+            url = try origin.url(path: path, query: query)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = method.uppercased()
         request.httpBody = jsonBody

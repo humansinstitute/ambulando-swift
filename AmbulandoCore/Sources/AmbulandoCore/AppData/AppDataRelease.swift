@@ -107,10 +107,13 @@ public enum AppDataCompatibility {
     /// storage 3 keeps working for this build when (and only when) the server reports exactly this digest behind read profile 2.
     public static let storage3Sha256 = "835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc"
 
-    /// What this build was validated against: release 1 on storage 1 (or none) and 2; release 2 on storage 2 and on storage 3 with the exact digest above. NOTHING ELSE: release 1
+    /// What this build was validated against: release 1 on storage 1 (or none) and 2; release 2 on storage 2 and on storage 3 with the exact digests above and the typed Inbox digest. NOTHING ELSE: release 1
     /// on storage 3, release 2 behind any other storage-3 digest, and every later storage manifest hold this build (queue retained, no typed fallback) until a build adds the pair.
     public static let production: [Pair] = [Pair(.v52, storage: nil), Pair(.v52, storage: "1"), Pair(.v52, storage: "2"), Pair(.v53, storage: "2"),
-                                            Pair(.v53, storage: "3", storageSha: storage3Sha256)]
+                                            Pair(.v53, storage: "3", storageSha: storage3Sha256),
+                                            // The typed Personal Inbox manifest (version 3 over the Deck release 2 manifest). It keeps both release-2 tables byte for byte and only
+                                            // adds Inbox tables, so the Deck's release-2 read profile stays valid behind exactly this reviewed digest once the manager approves it.
+                                            Pair(.v53, storage: "3", storageSha: TypedInboxPackage.reviewedVersion3Sha256)]
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var injected = Set<Pair>()

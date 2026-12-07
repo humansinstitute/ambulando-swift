@@ -17,6 +17,10 @@ struct PersonalInboxTarget {
     let sender: PersonalInboxSender
     var boundary: WorkspaceBoundary { entry.boundary }
     var store: LocalStore { runtime.store }
+    /// Typed workspaces only: the installation gate and the manager's approval. Nil on a generic workspace.
+    var typed: TypedInboxRuntime? { runtime.typedInbox }
+    /// Whether the signed-in account is the workspace owner. This only decides whether the review is offered: Tower decides authority.
+    var viewerIsOwner: Bool { entry.workspace.ownerNpub == entry.boundary.signerNpub }
     /// The runtime is still the one serving this workspace (not paused, disabled or replaced).
     var isCurrent: Bool { entry.enabled && entry.runtime === runtime }
 }
@@ -40,7 +44,7 @@ extension AppModel {
         show(.deck)
     }
 
-    /// The selected workspace's generic Inbox runtime when it serves `workspaceId`; nil for typed workspaces.
+    /// The selected workspace's Inbox runtime (generic or typed) when it serves `workspaceId`.
     func personalInboxTarget(workspaceId: String) -> PersonalInboxTarget? {
         guard let boundary = selectedWorkspaceBoundary, let entry = workspaceEntries.first(where: { $0.boundary == boundary }),
               entry.workspace.id == workspaceId, let runtime = entry.runtime, let sender = runtime.personalInbox else { return nil }
@@ -62,6 +66,42 @@ extension AppModel {
         // background error from the key. It sends nothing when the queue is empty and the Inbox is hydrated.
         await target.sender.kick()
         return report.error
+    }
+
+    /// Reads a typed workspace's installation (read-only `capabilities`); a verified approved profile is remembered, nothing else changes.
+    /// Nil when this is not a typed workspace, the identity is not the workspace's own, or the read was cancelled.
+    func refreshTypedInboxState(_ target: PersonalInboxTarget) async -> TypedInboxState? {
+        guard let typed = target.typed, canSend(target) else { return nil }
+        do { return try await target.runtime.engine.perform("typed-inbox-state", priority: .user) { try await typed.installation.refresh() } }
+        catch is CancellationError { return nil }
+        catch { return .unavailable(Self.typedInboxFailureCode(error)) }
+    }
+
+    /// What the manager may be offered (the exact reviewed update and what it adds, keeps and permits), or why nothing is. Read-only;
+    /// opening or dismissing the review never contacts Tower beyond this read.
+    func typedInboxOffer(_ target: PersonalInboxTarget) async -> TypedInboxOffer {
+        guard let typed = target.typed, canSend(target) else { return .nothing("Unlock your identity in this workspace first.") }
+        do { return try await target.runtime.engine.perform("typed-inbox-offer", priority: .user) { try await typed.offer() } }
+        catch { return .nothing("Could not check this workspace right now (\(Self.typedInboxFailureCode(error))). Try again.") }
+    }
+
+    /// The manager's explicit approval of exactly `profile`, called only from the review dialog's confirming action. Stage, require
+    /// Tower to hold exactly the bundled digest, approve that version and read the installation back; only then are the saved captures
+    /// provisioned and sent. `failure` is set only when the update was NOT approved (nothing changed); `notice` carries what the
+    /// follow-up send had to say, which never undoes the approval.
+    func approveTypedInbox(_ target: PersonalInboxTarget, profile: TypedInboxPackage.Profile) async -> (failure: String?, notice: String?) {
+        guard let typed = target.typed, canSend(target), target.viewerIsOwner else { return ("Only the workspace manager can approve this update.", nil) }
+        do { _ = try await target.runtime.engine.perform("typed-inbox-approve", priority: .user) { try await typed.approve(profile) } }
+        catch is CancellationError { return ("Approval was interrupted. Nothing was approved; review the update again.", nil) }
+        catch let error as TypedInboxApprovalError { return (error.errorDescription, nil) }
+        catch { return ("The Inbox update could not be approved (\(Self.typedInboxFailureCode(error))). Nothing was approved.", nil) }
+        return (nil, (try? await syncPersonalInbox(target, provisionIfMissing: true)) ?? nil)
+    }
+
+    nonisolated static func typedInboxFailureCode(_ error: Error) -> String {
+        if case TowerError.http(let status, let code, _) = error { return code ?? "http_\(status)" }
+        if let error = error as? FreshCoreError { return error.code }
+        return "network"
     }
 
     /// Durably saves a capture to this workspace's partitioned SQLite (capture row and outbox in one transaction) and

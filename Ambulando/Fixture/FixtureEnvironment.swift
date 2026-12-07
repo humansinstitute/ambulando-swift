@@ -404,6 +404,8 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     let labSurfaces: SampleSurfaceTower
     /// The Studio workspace's App Data v5 routes with release 2 of the manifest activated (`-AmbulandoFixtureAppData`): the personal inbox
     /// then travels as generic row CAS writes, which the check reads back here.
+    /// The typed Inbox check runs the sample identity as the workspace owner (the manager) unless `-AmbulandoMacTypedInboxMember` asks for a plain member.
+    static let typedInboxOwner = ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxCheck") && !ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxMember")
     let appData: SampleAppDataTower? = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureAppData")
         ? SampleAppDataTower(workspaceId: FixtureTower.studio, appNpub: FixtureTower.appNpub) : nil
     /// Board File versions (list, read, save with a stale-base check) and their canvas projection.
@@ -1472,7 +1474,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     }
 
     private func workspace(_ id: String, _ label: String) -> [String: Any] {
-        ["identity": WorkspaceReportFixture.enabled && id == Self.studio ? WorkspaceReportFixture.identity : (NappletRuntimeFixture.enabled ? ["workspace_id":id,"app_npub":Self.appNpub,"workspace_owner_npub":Self.ana,"tower_service_npub":Self.appNpub,"workspace_service_npub":Self.appNpub] : ["workspace_id": id, "app_npub": Self.appNpub, "workspace_owner_npub": briefing != nil && id == Self.studio ? actorNpub : Self.ana]), "label": label, "slug": label.lowercased(),
+        ["identity": WorkspaceReportFixture.enabled && id == Self.studio ? WorkspaceReportFixture.identity : (NappletRuntimeFixture.enabled ? ["workspace_id":id,"app_npub":Self.appNpub,"workspace_owner_npub":Self.ana,"tower_service_npub":Self.appNpub,"workspace_service_npub":Self.appNpub] : ["workspace_id": id, "app_npub": Self.appNpub, "workspace_owner_npub": (briefing != nil || Self.typedInboxOwner) && id == Self.studio ? actorNpub : Self.ana]), "label": label, "slug": label.lowercased(),
          "tower_base_url": FixtureEnvironment.origin, "membership": ["role": "member"]]
     }
     private func scope(_ id: String, _ w: String, _ name: String) -> [String: Any] {

@@ -1,0 +1,234 @@
+import Foundation
+
+/// One principal's whole permission set on a channel (typed Tower serialises grants as bundles).
+public struct ChannelGrantBundle: Sendable, Equatable {
+    public let actorId: String?
+    public let npub: String?
+    public let isGroup: Bool
+    public let permissions: Set<String>
+    public init(actorId: String?, npub: String?, isGroup: Bool, permissions: Set<String>) {
+        self.actorId = actorId; self.npub = npub; self.isGroup = isGroup; self.permissions = permissions
+    }
+}
+
+/// The typed Tower operations the Inbox space needs; the production adapter signs them, tests use memory.
+public protocol TypedInboxPort: Sendable {
+    func scopes() async throws -> [ScopeRecord]
+    func channels(scopeId: String) async throws -> [ChannelRecord]
+    func members() async throws -> [MemberRecord]
+    func createScope(name: String, description: String) async throws -> ScopeRecord
+    /// Creates the channel; `grants` are explicit custom permission sets (actor id -> permissions). The creator also receives Tower's default bundle.
+    func createChannel(scopeId: String, name: String, description: String, metadata: CoreJSON, grants: [String: Set<String>]) async throws -> ChannelRecord
+    func grants(channelId: String) async throws -> [ChannelGrantBundle]
+    /// Replaces one actor's whole bundle with exactly `permissions`.
+    func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws
+    func removeGrant(channelId: String, actorId: String) async throws
+}
+
+public enum TypedInboxSpaceState: Sendable, Equatable {
+    /// The private Inbox channel exists and carries exactly the owner's and the assigned Chief of Staff's reviewed grants.
+    case ready(channel: ChannelRecord, cosActorId: String?)
+    /// No Inbox channel of this owner exists yet.
+    case needsProvision(inboxScope: ScopeRecord?)
+    /// A channel claims to be the Inbox but is shared beyond the owner and the assigned agent, or cannot be checked. Never used.
+    case unsafe(String)
+}
+
+extension ChannelRecord {
+    fileprivate var rawObject: [String: Any] { (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:] }
+    var recordStateIsRemoved: Bool { ["deleted", "access_removed", "revoked"].contains(rawObject["record_state"] as? String ?? "") }
+    var createdAtSortKey: String { rawObject["created_at"] as? String ?? "" }
+}
+
+extension ScopeRecord {
+    fileprivate var rawObject: [String: Any] { (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:] }
+    var recordStateIsRemoved: Bool { ["deleted", "access_removed", "revoked"].contains(rawObject["record_state"] as? String ?? "") }
+    var createdAtSortKey: String { rawObject["created_at"] as? String ?? "" }
+    var isArchived: Bool { rawObject["archived_at"] as? String != nil }
+}
+
+/// The owner's private Inbox channel on a typed workspace. Tower authorises a channel only through grants on that exact channel, so
+/// the channel is as private as its grants. The client therefore reads the grants before every use and refuses the channel if
+/// anyone other than the owner and one workspace agent holds access, or if either holds a permission outside the reviewed set; it
+/// repairs only those two principals' bundles, never anyone else's.
+public struct TypedInboxSpace: Sendable {
+    public static let channelKey = "ambulando.inbox"
+    public static let scopeName = "Inbox"
+    public static let channelName = "Inbox"
+
+    let port: TypedInboxPort
+    let viewerNpub: String
+    let owner: Set<String>
+    let chiefOfStaff: Set<String>
+
+    public init(port: TypedInboxPort, viewerNpub: String, owner: Set<String>, chiefOfStaff: Set<String>) {
+        self.port = port; self.viewerNpub = viewerNpub; self.owner = owner; self.chiefOfStaff = chiefOfStaff
+    }
+
+    public static func channelMetadata(owner: String) -> CoreJSON {
+        .object(["system_key": .string(channelKey), "personal_inbox": .object(["schema_version": .integer(1), "owner_npub": .string(owner)])])
+    }
+
+    private static func metadata(_ channel: ChannelRecord) -> [String: Any]? { channel.rawObject["metadata"] as? [String: Any] }
+
+    public static func isChannel(_ channel: ChannelRecord, of viewer: String) -> Bool {
+        guard channel.kind == "channel", !channel.recordStateIsRemoved, channel.rawObject["archived_at"] as? String == nil,
+              let meta = metadata(channel) else { return false }
+        return meta["system_key"] as? String == channelKey && (meta["personal_inbox"] as? [String: Any])?["owner_npub"] as? String == viewer
+    }
+
+    /// Any typed Inbox channel by its marker, whoever owns it (only the owner's is ever visible); used to keep it out of Deck activity.
+    public static func isAnyInboxChannel(_ channel: ChannelRecord) -> Bool {
+        // Navigation calls this for every channel on every recompute: skip the JSON parse unless the marker text is present at all.
+        guard channel.raw.range(of: markerBytes) != nil else { return false }
+        return metadata(channel)?["system_key"] as? String == channelKey
+    }
+    private static let markerBytes = Data(channelKey.utf8)
+
+    /// Tower scopes carry no metadata, so the shared scope is found by name; the channel's privacy never depends on it.
+    public static func isInboxScope(_ scope: ScopeRecord) -> Bool {
+        !scope.recordStateIsRemoved && !scope.isArchived && scope.kind != "dm" && (scope.name == scopeName || scope.name.hasPrefix("\(scopeName) ("))
+    }
+
+    private func findScope() async throws -> ScopeRecord? {
+        try await port.scopes().filter(Self.isInboxScope).min { ($0.createdAtSortKey, $0.id) < ($1.createdAtSortKey, $1.id) }
+    }
+
+    private func findChannel() async throws -> ChannelRecord? {
+        var found: [ChannelRecord] = []
+        for scope in try await port.scopes() where scope.kind != "dm" && !scope.recordStateIsRemoved && !scope.isArchived {
+            found += try await port.channels(scopeId: scope.id).filter { $0.scopeId == scope.id && Self.isChannel($0, of: viewerNpub) }
+        }
+        return found.min { ($0.createdAtSortKey, $0.id) < ($1.createdAtSortKey, $1.id) }
+    }
+
+    /// Reads without writing.
+    public func resolve() async throws -> TypedInboxSpaceState {
+        guard let channel = try await findChannel() else { return .needsProvision(inboxScope: try await findScope()) }
+        return try await verify(channel)
+    }
+
+    private func verify(_ channel: ChannelRecord) async throws -> TypedInboxSpaceState {
+        let members = try await port.members()
+        let me = members.first { $0.npub == viewerNpub }
+        let agents = Dictionary(members.filter { $0.kind == "agent" }.map { ($0.actorId, $0) }, uniquingKeysWith: { a, _ in a })
+        let grants: [ChannelGrantBundle]
+        do { grants = try await port.grants(channelId: channel.id) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return .unsafe("The Inbox could not be checked, so it was not used.") }
+        var owned = false
+        var cos: String?
+        for g in grants {
+            if g.isGroup { return .unsafe("The Inbox is shared with a group, so it was not used.") }
+            else if g.npub == viewerNpub || (g.actorId != nil && g.actorId == me?.actorId) {
+                guard g.permissions == owner else { return .unsafe("Your Inbox grant is not the reviewed one.") }
+                owned = true
+            } else if let id = g.actorId, agents[id] != nil {
+                guard cos == nil else { return .unsafe("More than one agent can reach the Inbox.") }
+                guard g.permissions == chiefOfStaff else { return .unsafe("The agent's Inbox grant is not the reviewed one.") }
+                cos = id
+            } else {
+                return .unsafe("The Inbox is shared with someone other than you and one agent, so it was not used.")
+            }
+        }
+        guard owned else { return .unsafe("You do not hold the Inbox, so it was not used.") }
+        return .ready(channel: channel, cosActorId: cos)
+    }
+
+    /// Idempotently provisions the scope (when none) and channel, then makes both principals' bundles exactly the reviewed ones.
+    public func ensure(cosNpub: String?) async throws -> TypedInboxSpaceState {
+        let members = try await port.members()
+        guard let me = members.first(where: { $0.npub == viewerNpub }) else { return .unsafe("You are not a member of this workspace.") }
+        var cos: MemberRecord?
+        if let cosNpub {
+            guard let agent = members.first(where: { $0.npub == cosNpub && $0.kind == "agent" }) else { return .unsafe("The Chief of Staff is not an agent of this workspace.") }
+            cos = agent
+        }
+        var channel = try await findChannel()
+        if channel == nil {
+            // A scope of this name that another member created may not be visible to this person; take a distinct name rather than fail.
+            let scope: ScopeRecord
+            if let existing = try await findScope() { scope = existing }
+            else {
+                do { scope = try await port.createScope(name: Self.scopeName, description: "Personal capture Inbox") }
+                catch TowerError.http(let status, _, _) where status == 409 {
+                    scope = try await port.createScope(name: "\(Self.scopeName) (\(viewerNpub.suffix(6)))", description: "Personal capture Inbox")
+                }
+            }
+            channel = try await port.createChannel(scopeId: scope.id, name: Self.channelName, description: "Private Inbox: visible only to you and your Chief of Staff.",
+                                                   metadata: Self.channelMetadata(owner: viewerNpub), grants: cos.map { [$0.actorId: chiefOfStaff] } ?? [:])
+        }
+        guard let channel else { throw TowerError.malformed("channel") }
+        // Tower gives a channel's creator its default bundle; the reviewed owner bundle excludes the producer permission.
+        let grants = try await port.grants(channelId: channel.id)
+        let mine = grants.first { !$0.isGroup && ($0.actorId == me.actorId || $0.npub == viewerNpub) }
+        if mine == nil || mine?.permissions != owner { try await port.replaceGrant(channelId: channel.id, actorId: me.actorId, permissions: owner) }
+        let agentIds = Set(members.filter { $0.kind == "agent" }.map(\.actorId))
+        for g in grants {
+            guard let id = g.actorId, !g.isGroup, id != me.actorId, agentIds.contains(id) else { continue }
+            if cos == nil || id != cos?.actorId { try await port.removeGrant(channelId: channel.id, actorId: id) }   // a previously assigned agent
+        }
+        if let cos, grants.first(where: { $0.actorId == cos.actorId })?.permissions != chiefOfStaff {
+            try await port.replaceGrant(channelId: channel.id, actorId: cos.actorId, permissions: chiefOfStaff)
+        }
+        return try await verify(channel)
+    }
+}
+
+/// The typed Tower operations of `TypedInboxPort`, signed with the workspace's existing client.
+public struct TowerTypedInboxPort: TypedInboxPort {
+    let api: TowerAPI
+    let workspaceId: String
+    let appNpub: String
+
+    public init(api: TowerAPI, workspaceId: String, appNpub: String) { self.api = api; self.workspaceId = workspaceId; self.appNpub = appNpub }
+
+    private var base: String { get throws { try TowerAPI.base(workspaceId) } }
+    private func grantsPath(_ channelId: String) throws -> String { try base + "/channels/" + TowerAPI.uuid(channelId) + "/grants" }
+
+    private func send(_ method: String, _ path: String, _ body: CoreJSON? = nil) async throws -> CoreJSON {
+        let data = try await api.client.request(method: method, path: path, appNpub: appNpub, jsonBody: try body?.canonicalData())
+        return data.isEmpty ? .object([:]) : try CoreJSON.parse(data)
+    }
+
+    public func scopes() async throws -> [ScopeRecord] { try await api.scopes(workspaceId: workspaceId, appNpub: appNpub) }
+    public func channels(scopeId: String) async throws -> [ChannelRecord] { try await api.channels(workspaceId: workspaceId, scopeId: scopeId, appNpub: appNpub) }
+    public func members() async throws -> [MemberRecord] { try await api.members(workspaceId: workspaceId, appNpub: appNpub) }
+
+    public func createScope(name: String, description: String) async throws -> ScopeRecord {
+        let o = try await send("POST", try base + "/scopes", .object(["name": .string(name), "description": .string(description), "kind": .string("custom")]))
+        guard let row = o["scope"] else { throw TowerError.malformed("scope") }
+        return try ScopeRecord(raw: row.canonicalData())
+    }
+
+    public func createChannel(scopeId: String, name: String, description: String, metadata: CoreJSON, grants: [String: Set<String>]) async throws -> ChannelRecord {
+        let list = grants.sorted { $0.key < $1.key }.map { actor, permissions -> CoreJSON in
+            .object(["principal_type": .string("person"), "principal_id": .string(actor.lowercased()), "permissions": .array(permissions.sorted().map(CoreJSON.string))])
+        }
+        let o = try await send("POST", try base + "/scopes/" + TowerAPI.uuid(scopeId) + "/channels",
+                               .object(["name": .string(name), "kind": .string("channel"), "description": .string(description), "metadata": metadata, "grants": .array(list)]))
+        guard let row = o["channel"] else { throw TowerError.malformed("channel") }
+        return try ChannelRecord(raw: row.canonicalData())
+    }
+
+    public func grants(channelId: String) async throws -> [ChannelGrantBundle] {
+        let o = try await send("GET", try grantsPath(channelId))
+        guard let rows = o["grants"]?.values else { throw TowerError.malformed("channel grants") }
+        return try rows.map { g in
+            let principal = g["principal"]
+            let isGroup = g["principal_type"]?.text == "group" || principal?["type"]?.text == "group"
+            guard let permissions = g["permissions"]?.values else { throw TowerError.malformed("channel grants") }
+            return ChannelGrantBundle(actorId: (principal?["actor_id"]?.text ?? principal?["id"]?.text ?? g["principal_id"]?.text)?.lowercased(),
+                                      npub: principal?["npub"]?.text, isGroup: isGroup, permissions: Set(permissions.compactMap(\.text)))
+        }
+    }
+
+    public func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws {
+        _ = try await send("PUT", try grantsPath(channelId) + "/person/" + TowerAPI.uuid(actorId.lowercased()),
+                           .object(["permissions": .array(permissions.sorted().map(CoreJSON.string))]))
+    }
+
+    public func removeGrant(channelId: String, actorId: String) async throws {
+        _ = try await send("DELETE", try grantsPath(channelId) + "/person/" + TowerAPI.uuid(actorId.lowercased()))
+    }
+}

@@ -143,17 +143,8 @@ public struct CorePersonalInboxEngine: Sendable {
         return scopeId
     }
 
-    public struct SyncResult: Sendable, Equatable {
-        public let binding: PersonalInboxBinding?
-        public let captureCount: Int
-        public let proposalCount: Int
-    }
-
-    public struct DrainResult: Sendable, Equatable {
-        public let flushedCount: Int
-        public let remainingCount: Int
-        public let lastError: String?
-    }
+    public typealias SyncResult = PersonalInboxSyncResult
+    public typealias DrainResult = PersonalInboxDrainResult
 
     /// Validates an explicitly chosen runtime kind. Never defaults unknown assignments to `"autopilot"`.
     private static func validatedRuntimeKind(_ raw: String?) throws -> String? {

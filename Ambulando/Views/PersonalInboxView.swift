@@ -33,6 +33,11 @@ struct PersonalInboxView: View {
     @State private var statusNotice: String?
     /// The workspace runtime this screen was opened for; every action writes there, never to a later selection.
     @State private var target: PersonalInboxTarget?
+    /// The runtime lookup has run; before it, "unavailable" would flash for a workspace that does have an Inbox.
+    @State private var targetResolved = false
+    /// Typed workspaces only: what the workspace's own App Data installation says about the Inbox (nil until first read).
+    @State private var typedState: TypedInboxState?
+    @State private var reviewOpen = false
 
     enum InboxTab: String, CaseIterable {
         case active, processed
@@ -44,7 +49,14 @@ struct PersonalInboxView: View {
         cos.displayName ?? snap.agents.first { $0.npub == cos.npub }?.displayName ?? "Chief of Staff"
     }
 
-    private var runtimeConnected: Bool { cos.npub.map { snap.enrolledNpubs.contains($0) } ?? false }
+    private var isTyped: Bool { target?.typed != nil }
+
+    /// Generic workspaces: the Chief of Staff is enrolled in the Inbox channel. Typed workspaces have no per-Inbox enrolment: the agent
+    /// already holds its exact channel grant, so it is connected once the Inbox runtime is pinned (from Settings or by Connect).
+    private var runtimeConnected: Bool {
+        if isTyped { return cos.isAssigned && (cos.runtimeKind != nil || snap.binding?.runtimeKind != nil) }
+        return cos.npub.map { snap.enrolledNpubs.contains($0) } ?? false
+    }
 
     /// Re-derives from the cached Settings assignment and the current binding; the sender uses the same derivation.
     private func refreshCos() async {
@@ -74,8 +86,9 @@ struct PersonalInboxView: View {
                 noticeBanner(background)
             }
             if target == nil {
-                unavailableBanner
+                if targetResolved { unavailableBanner }
             } else {
+                typedBanner
                 cosBanner
             }
             if tab == .processed {
@@ -90,6 +103,7 @@ struct PersonalInboxView: View {
         .task(id: workspace.id) {
             let workspaceId = workspace.id
             target = model.personalInboxTarget(workspaceId: workspaceId)
+            targetResolved = true
             let keys = try? target.map { try PersonalInboxKeys(boundary: $0.boundary) }
             query.start(store: store, matches: { key in
                 (key.workspaceId == nil || key.workspaceId == workspaceId) &&
@@ -119,6 +133,7 @@ struct PersonalInboxView: View {
                 return PersonalInboxViewSnapshot(binding: binding, active: active, agents: agents, enrolledNpubs: enrolled)
             }
             consumeCaptureRequest()
+            if let target, target.typed != nil { typedState = await model.refreshTypedInboxState(target) }
             model.openAgents(workspace, channelIds: []) // targeted: the roster that says whether the CoS is enrolled here
             // Cached cards are already showing; this targeted read and any queued work run in the background.
             // An assigned Chief of Staff with no Inbox binding yet is provisioned from that assignment, never asked for again.
@@ -163,6 +178,14 @@ struct PersonalInboxView: View {
         .sheet(isPresented: $agentSetupOpen, onDismiss: { model.openAgents(workspace, channelIds: [], force: true) }) {
             if let target, let keys = try? PersonalInboxKeys(boundary: target.boundary) {
                 NStackAgentSetupView(workspace: workspace, presetChannel: (keys.channelId, "Inbox (private)"), presetAgentNpub: cos.npub)
+            }
+        }
+        .sheet(isPresented: $reviewOpen) {
+            if let target {
+                TypedInboxReviewSheet(target: target) { message in
+                    if let message { statusNotice = message }
+                    Task { @MainActor in typedState = await model.refreshTypedInboxState(target) }
+                }
             }
         }
         .sheet(isPresented: $settingsOpen) {
@@ -295,6 +318,7 @@ struct PersonalInboxView: View {
     /// settled in Settings, so this is only ever a connection state.
     private var runtimeSetupNote: (text: String, connect: Bool)? {
         if runtimeConnected { return nil }
+        if isTyped, !typedReady { return nil }   // the update notice above says what is missing
         if cos.runtimeKind == "cloud" {
             return ("Cloud preparation starts once the Cloud host is enabled for this Inbox by its operator. Captures are kept until then.", false)
         }
@@ -304,6 +328,13 @@ struct PersonalInboxView: View {
     /// The Inbox channel must exist before an agent can be enrolled in it; provisioning needs no agent choice.
     private func connectRuntime() {
         guard let target else { statusNotice = Self.unavailableText; return }
+        if isTyped, let npub = cos.npub {
+            // Typed Connect only pins the Autopilot runtime on the owner's binding for the agent Settings assigned. It never assigns or picks one.
+            Task { @MainActor in
+                if let message = try? await model.bindPersonalInboxRuntime(cosNpub: npub, displayName: cos.displayName, in: target) { statusNotice = message }
+            }
+            return
+        }
         Task { @MainActor in
             if snap.binding == nil {
                 if let message = try? await model.syncPersonalInbox(target, provisionIfMissing: true) { statusNotice = message; return }
@@ -358,6 +389,41 @@ struct PersonalInboxView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
             .accessibilityIdentifier("inbox.unassignedBanner")
+        }
+    }
+
+    private var typedReady: Bool { if case .ready = typedState { return true }; return false }
+
+    /// Why a typed workspace cannot sync the Inbox yet, from its own installation; the owner is offered the one-time review.
+    @ViewBuilder
+    private var typedBanner: some View {
+        if let target, target.typed != nil, let state = typedState, let notice = PersonalInboxAvailability.notice(for: state) {
+            HStack(spacing: 8) {
+                Text(notice)
+                    .font(.amb(.footnote))
+                    .foregroundStyle(Amb.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("inbox.typedNotice")
+                if case .needsApproval = state, target.viewerIsOwner {
+                    Button("Review the Inbox update") { reviewOpen = true }
+                        .font(.amb(.footnote).weight(.semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Amb.primaryText)
+                        .accessibilityIdentifier("inbox.typedReview")
+                } else {
+                    Button("Check again") { Task { @MainActor in typedState = await model.refreshTypedInboxState(target); _ = try? await model.syncPersonalInbox(target) } }
+                        .font(.amb(.footnote).weight(.semibold))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Amb.mutedForeground)
+                        .accessibilityIdentifier("inbox.typedRecheck")
+                }
+            }
+            .padding(10)
+            .background(Amb.warningBackground, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("inbox.typedBanner")
         }
     }
 
@@ -791,3 +857,83 @@ struct QuickCaptureSheet: View {
     }
 }
 
+
+
+/// The workspace manager's review of the Inbox update: exactly what the reviewed manifest adds, keeps and permits, with its full
+/// checksum. Opening or cancelling this sheet changes nothing; one tap on the confirming button runs stage, checksum comparison,
+/// approval and read-back. Tower decides whether this account may approve (`workspace.manage`).
+private struct TypedInboxReviewSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let target: PersonalInboxTarget
+    let finished: (String?) -> Void
+    @State private var offer: TypedInboxOffer?
+    @State private var approving = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Review the Inbox update")
+                .font(.amb(.title3).weight(.bold))
+                .accessibilityIdentifier("inbox.review.title")
+            switch offer {
+            case nil:
+                ProgressView("Checking this workspace…").accessibilityIdentifier("inbox.review.loading")
+            case .nothing(let message)?:
+                Text(message).font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground).accessibilityIdentifier("inbox.review.nothing")
+            case .offer(let profile, let summary)?:
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("This one-time, permanent update lets the workspace keep your private Inbox in Ambulando App Data. It is additive: existing data and other clients keep working, and it cannot be undone.")
+                            .font(.amb(.subheadline))
+                        section("Adds \(summary.addedTables.count) tables", summary.addedTables)
+                        section("Keeps unchanged", summary.preservedTables)
+                        section("Who can do what in your Inbox channel", [
+                            "You: " + summary.ownerPermissions.joined(separator: ", "),
+                            "Your Chief of Staff: " + summary.chiefOfStaffPermissions.joined(separator: ", "),
+                            "Nobody else has any access.",
+                        ])
+                        section("Table permissions", summary.verbs.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" })
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Version \(summary.version) over installed version \(summary.baseVersion)").font(.amb(.footnote).weight(.semibold))
+                            Text("Checksum").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                            Text(summary.sha256).font(.system(.footnote, design: .monospaced)).textSelection(.enabled).accessibilityIdentifier("inbox.review.checksum")
+                            Text("Installed base \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).foregroundStyle(Amb.mutedForeground).textSelection(.enabled)
+                        }
+                    }
+                }
+                if let failure { Text(failure).font(.amb(.footnote)).foregroundStyle(Amb.warning).accessibilityIdentifier("inbox.review.failure") }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss(); finished(nil) }
+                        .keyboardShortcut(.cancelAction)
+                        .disabled(approving)
+                        .accessibilityIdentifier("inbox.review.cancel")
+                    Button(approving ? "Approving…" : "Approve version \(summary.version)") {
+                        approving = true
+                        Task { @MainActor in
+                            let outcome = await model.approveTypedInbox(target, profile: profile)
+                            approving = false
+                            if let message = outcome.failure { failure = message } else { dismiss(); finished(outcome.notice) }
+                        }
+                    }
+                    .disabled(approving)
+                    .accessibilityIdentifier("inbox.review.approve")
+                }
+            }
+            if case .nothing? = offer {
+                HStack { Spacer(); Button("Close") { dismiss(); finished(nil) }.keyboardShortcut(.cancelAction).accessibilityIdentifier("inbox.review.close") }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 460, idealWidth: 520, minHeight: 360)
+        .task { offer = await model.typedInboxOffer(target) }
+    }
+
+    private func section(_ title: String, _ lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.amb(.footnote).weight(.semibold))
+            ForEach(lines, id: \.self) { Text($0).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).textSelection(.enabled) }
+        }
+    }
+}

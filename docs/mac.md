@@ -695,3 +695,17 @@ swift test --package-path AmbulandoCore --filter 'WorkTests/testRapidDeck|WorkTe
 It covers rapid repeats, A–B–A channel changes, explicit refresh, uncached reconciliation
 and baseline expiry. This fixes reproduced refresh amplification; it does not establish
 the exact cause of a restart-required loading failure on another Mac.
+
+## Personal Inbox on typed workspaces (Mac source build 217)
+
+An existing (typed) workspace keeps its Personal Inbox on typed App Data: a private typed channel with exact reviewed grants, the seven
+Inbox tables under manifest version 3 (`45e24eef…900ab` over installed version 2), the typed engine, the workspace manager's
+one-confirmation review and approval, and hidden Inbox navigation and Deck activity. Captures made before approval stay on this device and
+send with their original operation ids afterwards. See [typed Personal Inbox](typed-personal-inbox.md). The change is source only: nothing
+is staged, approved or activated on a workspace, and an installed Mac is a separate fact.
+
+```sh
+swift test --package-path AmbulandoCore --filter 'TypedInbox|TypedPersonalInbox'
+'build/test-mac/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
+  -AmbulandoFixtureReset -AmbulandoFixtureAppData -AmbulandoMacThreadRegression -AmbulandoMacTypedInboxCheck
+```

@@ -1,0 +1,300 @@
+{
+ "_provenance": "Recorded by the Android typed Inbox engine tests (android main 6f716b1a); test-only identities; secrets removed.",
+ "app": "npub1ta047h6lta047h6lta047h6lta047h6lta047h6lta047h6lta0s7dy9fj",
+ "channel": "c0000000-0000-4000-8000-000000000001",
+ "cos_actor": "a0000000-0000-4000-8000-000000000002",
+ "owner_actor": "a0000000-0000-4000-8000-000000000001",
+ "steps": [
+  {
+   "body": {
+    "client_mutation_id": "inbox-bind:c9c3bba0-492d-3025-b5c0-b41da69043fe",
+    "container_id": "c0000000-0000-4000-8000-000000000001",
+    "data": {
+     "assigned_cos_actor_id": "a0000000-0000-4000-8000-000000000002",
+     "assigned_cos_display_name": "Rick",
+     "assigned_cos_npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw",
+     "assignment_revision": "1",
+     "contract_version": 1,
+     "inbox_scope_id": "b0000000-0000-4000-8000-000000000001",
+     "owner_actor_id": "a0000000-0000-4000-8000-000000000001",
+     "owner_npub": "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg",
+     "provisioning_state": "active",
+     "runtime_kind": "autopilot",
+     "skill_version": "processing-inbox.v1"
+    },
+    "expected_row_version": "0"
+   },
+   "method": "POST",
+   "path": "tables/inbox_bindings/rows/c9c3bba0-492d-3025-b5c0-b41da69043fe",
+   "t": "app"
+  },
+  {
+   "body": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Draft Q3 partner comparison",
+   "channel": "c0000000-0000-4000-8000-000000000001",
+   "client_request_id": "op-wire-f",
+   "mentions": [
+    {
+     "label": "Rick",
+     "npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw",
+     "type": "agent"
+    }
+   ],
+   "message_signature": {
+    "body_sha256": "3a9134964f9cc65008f66ff68c1e9fbd99b48e59b5115aa336d1922bf79d631f",
+    "nostr_event": {
+     "content": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Draft Q3 partner comparison",
+     "created_at": 1796647996,
+     "id": "b36310a00b23a57c25f25066ed610d286ee604453f6e4e9d6d5d90ac52fc6c3a",
+     "kind": 33358,
+     "pubkey": "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e",
+     "sig": "1ab4d65119447d06ff4e50531c68a9985c2624c79b86f79f2670b66b6a17d8bb74988a45da89682534706145e52aa49ea0f90fc3a0bd5c52209416ced88cee9c",
+     "tags": [
+      [
+       "protocol",
+       "flightdeck_pg_message_instruction"
+      ],
+      [
+       "body_sha256",
+       "3a9134964f9cc65008f66ff68c1e9fbd99b48e59b5115aa336d1922bf79d631f"
+      ],
+      [
+       "workspace_id",
+       "00000000-0000-4000-8000-000000000001"
+      ],
+      [
+       "channel_id",
+       "c0000000-0000-4000-8000-000000000001"
+      ]
+     ]
+    },
+    "signer_npub": "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg",
+    "version": 1
+   },
+   "t": "message",
+   "thread_id": null
+  },
+  {
+   "body": {
+    "client_mutation_id": "inbox-capture:op-wire-f",
+    "container_id": "c0000000-0000-4000-8000-000000000001",
+    "data": {
+     "captured_at": "2026-12-01T08:00:00Z",
+     "disposition": "active",
+     "processing_generation": "1",
+     "source_message_id": "e0000000-0000-4000-8000-000000000001",
+     "source_row_version": "1",
+     "source_thread_id": "f0000000-0000-4000-8000-000000000001"
+    },
+    "expected_row_version": "0"
+   },
+   "method": "POST",
+   "path": "tables/capture_items/rows/f413f5b8-ae8f-3eeb-806d-0ec6f8be9cdf",
+   "t": "app"
+  },
+  {
+   "container": "c0000000-0000-4000-8000-000000000001",
+   "data": {
+    "assignment_revision": "1",
+    "capture_item_id": "f413f5b8-ae8f-3eeb-806d-0ec6f8be9cdf",
+    "content_sha256": "0bb9a2f94ddb1938827537fbb1df859da3fb8652e466c35138de28909835dfea",
+    "contract_version": 1,
+    "coverage_gaps_json": "[]",
+    "interpretation": "Route.",
+    "preparing_actor_npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw",
+    "processing_generation": "1",
+    "skill_version": "processing-inbox.v1",
+    "source_message_id": "e0000000-0000-4000-8000-000000000001",
+    "source_row_version": "1",
+    "topics_evidence_json": "[]"
+   },
+   "key": "20000000-0000-4000-8000-000000000001",
+   "t": "producer",
+   "table": "capture_proposals"
+  },
+  {
+   "container": "c0000000-0000-4000-8000-000000000001",
+   "data": {
+    "action_kind": "send_channel_message",
+    "action_payload_json": "{}",
+    "destination_channel_id": "d0000000-0000-4000-8000-000000000041",
+    "destination_label": "Strategy",
+    "destination_scope_id": "d0000000-0000-4000-8000-000000000040",
+    "destination_thread_id": null,
+    "is_chat_handoff": false,
+    "is_recommendation": true,
+    "label": "Route to #strategy",
+    "option_key": "opt_1",
+    "payload_version": 1,
+    "preconditions_json": "{}",
+    "prepared_body": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Please draft the brief.",
+    "prepared_mentions_json": "[{\"type\":\"agent\",\"npub\":\"npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw\",\"label\":\"Rick\"}]",
+    "presentation_order": 1,
+    "proposal_id": "20000000-0000-4000-8000-000000000001",
+    "rationale": "r",
+    "referenced_sources_json": "[]"
+   },
+   "key": "10000000-0000-4000-8000-000000000001",
+   "t": "producer",
+   "table": "proposal_options"
+  },
+  {
+   "container": "c0000000-0000-4000-8000-000000000001",
+   "data": {
+    "action_kind": "send_cos_dm_thread",
+    "action_payload_json": "{}",
+    "destination_channel_id": null,
+    "destination_label": "Chief of Staff DM",
+    "destination_scope_id": null,
+    "destination_thread_id": null,
+    "is_chat_handoff": true,
+    "is_recommendation": false,
+    "label": "Talk",
+    "option_key": "chat_cos_dm",
+    "payload_version": 1,
+    "preconditions_json": "{}",
+    "prepared_body": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Let's discuss.",
+    "prepared_mentions_json": "[{\"type\":\"agent\",\"npub\":\"npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw\",\"label\":\"Rick\"}]",
+    "presentation_order": 2,
+    "proposal_id": "20000000-0000-4000-8000-000000000001",
+    "rationale": null,
+    "referenced_sources_json": "[]"
+   },
+   "key": "10000000-0000-4000-8000-000000000002",
+   "t": "producer",
+   "table": "proposal_options"
+  },
+  {
+   "body": {
+    "client_mutation_id": "inbox-claim:op-wire-f-sel",
+    "ops": [
+     {
+      "container_id": "c0000000-0000-4000-8000-000000000001",
+      "data": {
+       "capture_item_id": "f413f5b8-ae8f-3eeb-806d-0ec6f8be9cdf",
+       "destination_channel_id": "d0000000-0000-4000-8000-000000000041",
+       "destination_thread_id": null,
+       "operation_id": "op-wire-f-sel",
+       "option_id": "10000000-0000-4000-8000-000000000001",
+       "option_key": "opt_1",
+       "outgoing_body_sha256": "9d80d0953d8a8f7fee61680dad0f1531a6ae9ca78fef23c28ffc282743f182b4",
+       "processing_generation": "1",
+       "proposal_content_sha256": "0bb9a2f94ddb1938827537fbb1df859da3fb8652e466c35138de28909835dfea",
+       "proposal_id": "20000000-0000-4000-8000-000000000001",
+       "selected_at": "2026-12-07T12:53:16.935415Z",
+       "selected_mentions_json": "[{\"type\":\"agent\",\"npub\":\"npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw\",\"label\":\"Rick\"}]",
+       "selected_outgoing_body": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Please draft the brief.",
+       "selection_kind": "proposal_option",
+       "signed_event_id": "32ee95517bd88fc00640c14cfdb6c0e5a642332c67841fef43978986088f5546",
+       "signed_instruction_event_json": "{\"version\":1,\"signer_npub\":\"npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg\",\"body_sha256\":\"9d80d0953d8a8f7fee61680dad0f1531a6ae9ca78fef23c28ffc282743f182b4\",\"nostr_event\":{\"id\":\"32ee95517bd88fc00640c14cfdb6c0e5a642332c67841fef43978986088f5546\",\"pubkey\":\"7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e\",\"created_at\":1796647996,\"kind\":33358,\"tags\":[[\"protocol\",\"flightdeck_pg_message_instruction\"],[\"body_sha256\",\"9d80d0953d8a8f7fee61680dad0f1531a6ae9ca78fef23c28ffc282743f182b4\"],[\"workspace_id\",\"00000000-0000-4000-8000-000000000001\"],[\"channel_id\",\"d0000000-0000-4000-8000-000000000041\"]],\"content\":\"@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Please draft the brief.\",\"sig\":\"c6d81bd4eb437255199254412807d94cd09a472e5275afd3a67ce895c126b204f5a07ebe9d9e099b9b4e6bdce1748808400f80b43ae56fb185af749245853ebd\"}}"
+      },
+      "expected_row_version": "0",
+      "key": "70ae3a33-f43f-3363-9cc8-9e0265a50178",
+      "kind": "insert",
+      "table": "capture_selections"
+     },
+     {
+      "container_id": "c0000000-0000-4000-8000-000000000001",
+      "data": {
+       "action_kind": "send_channel_message",
+       "capture_item_id": "f413f5b8-ae8f-3eeb-806d-0ec6f8be9cdf",
+       "destination_channel_id": "d0000000-0000-4000-8000-000000000041",
+       "destination_label": "Strategy",
+       "destination_scope_id": "d0000000-0000-4000-8000-000000000040",
+       "destination_thread_id": null,
+       "operation_id": "op-wire-f-sel",
+       "selection_id": "70ae3a33-f43f-3363-9cc8-9e0265a50178",
+       "signed_event_id": "32ee95517bd88fc00640c14cfdb6c0e5a642332c67841fef43978986088f5546",
+       "status": "pending"
+      },
+      "expected_row_version": "0",
+      "key": "dc42e9f9-f723-3503-ad5e-dd43e0c59249",
+      "kind": "insert",
+      "table": "capture_handoffs"
+     }
+    ]
+   },
+   "method": "POST",
+   "path": "batch",
+   "t": "app"
+  },
+  {
+   "body": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Please draft the brief.",
+   "channel": "d0000000-0000-4000-8000-000000000041",
+   "client_request_id": "op-wire-f-sel",
+   "expect": "refused",
+   "mentions": [
+    {
+     "label": "Rick",
+     "npub": "npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw",
+     "type": "agent"
+    }
+   ],
+   "message_signature": {
+    "body_sha256": "9d80d0953d8a8f7fee61680dad0f1531a6ae9ca78fef23c28ffc282743f182b4",
+    "nostr_event": {
+     "content": "@[Rick](mention:agent:npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns47vduw) Please draft the brief.",
+     "created_at": 1796647996,
+     "id": "32ee95517bd88fc00640c14cfdb6c0e5a642332c67841fef43978986088f5546",
+     "kind": 33358,
+     "pubkey": "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e",
+     "sig": "c6d81bd4eb437255199254412807d94cd09a472e5275afd3a67ce895c126b204f5a07ebe9d9e099b9b4e6bdce1748808400f80b43ae56fb185af749245853ebd",
+     "tags": [
+      [
+       "protocol",
+       "flightdeck_pg_message_instruction"
+      ],
+      [
+       "body_sha256",
+       "9d80d0953d8a8f7fee61680dad0f1531a6ae9ca78fef23c28ffc282743f182b4"
+      ],
+      [
+       "workspace_id",
+       "00000000-0000-4000-8000-000000000001"
+      ],
+      [
+       "channel_id",
+       "d0000000-0000-4000-8000-000000000041"
+      ]
+     ]
+    },
+    "signer_npub": "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg",
+    "version": 1
+   },
+   "t": "message",
+   "thread_id": null
+  },
+  {
+   "body": {
+    "client_mutation_id": "inbox-fail:op-wire-f-sel",
+    "ops": [
+     {
+      "data": {
+       "error_code": "validation_error",
+       "error_message": "Destination refused the message (HTTP 400).",
+       "status": "failed"
+      },
+      "expected_row_version": "1",
+      "key": "dc42e9f9-f723-3503-ad5e-dd43e0c59249",
+      "kind": "update",
+      "table": "capture_handoffs"
+     },
+     {
+      "data": {
+       "active_proposal_id": null,
+       "processing_generation": "2"
+      },
+      "expected_row_version": "1",
+      "key": "f413f5b8-ae8f-3eeb-806d-0ec6f8be9cdf",
+      "kind": "update",
+      "table": "capture_items"
+     }
+    ]
+   },
+   "method": "POST",
+   "path": "batch",
+   "t": "app"
+  }
+ ],
+ "strategyChannel": "d0000000-0000-4000-8000-000000000041",
+ "workspace": "00000000-0000-4000-8000-000000000001"
+}

@@ -17,7 +17,9 @@ public enum DeckInboxLoader {
         // The channel filter is read from the store on every load. A filter captured when the query started would be
         // empty for a context restored before its workspace's channels synced, and no later change could correct it.
         let channelRows = try await store.reader.channels(workspaceId: w)
-        let channelIds = scopedChannelIds(context, channels: channelRows)
+        // A typed workspace's private Inbox conversation (its captures) belongs to the Inbox, never to Deck activity.
+        let inboxChannels = SidebarNavigation.typedInboxChannelIds(channelRows)
+        let channelIds = scopedChannelIds(context, channels: channelRows)?.filter { !inboxChannels.contains($0) }
         async let threads = store.reader.deckThreads(workspaceId: w, channelIds: channelIds)
         async let tasks = store.reader.tasks(workspaceId: w, scopeId: context.scopeId, channelId: context.channelId)
         async let docs = store.reader.docs(workspaceId: w, scopeId: context.scopeId)
@@ -28,14 +30,14 @@ public enum DeckInboxLoader {
         async let activities = store.reader.agentActivities(workspaceId: w, channelIds: channelIds)
         let names = try await store.reader.people(workspaceId: w).names
         sources.channelScopes = Dictionary(channelRows.map { ($0.id, $0.scopeId) }, uniquingKeysWith: { a, _ in a })
-        sources.threads = try await threads
-        sources.tasks = try await tasks
-        sources.docs = try await docs
-        sources.files = try await files
+        sources.threads = try await threads.filter { !inboxChannels.contains($0.channelId) }
+        sources.tasks = try await tasks.filter { !inboxChannels.contains($0.channelId ?? "") }
+        sources.docs = try await docs.filter { !inboxChannels.contains($0.channelId ?? "") }
+        sources.files = try await files.filter { !inboxChannels.contains($0.channelId ?? "") }
         sources.viewStates = try await states
         sources.taskComments = try await taskComments
         sources.docComments = try await docComments
-        sources.activities = try await activities
+        sources.activities = try await activities.filter { !inboxChannels.contains($0.channelId) }
         sources.now = ServerClock.shared.now(origin: origin)
         let types = try await store.reader.attentionTypes(workspaceId: w)
         return DeckInboxSnapshot(items: types.deck(DeckActivity.inbox(sources, context: context, windowed: windowed)),

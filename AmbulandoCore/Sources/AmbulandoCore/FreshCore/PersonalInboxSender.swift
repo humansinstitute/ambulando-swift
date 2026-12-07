@@ -11,13 +11,13 @@ public struct PersonalInboxSender: Sendable {
     public static let key = "personal-inbox"
 
     public let engine: SyncEngine
-    public let inbox: CorePersonalInboxEngine
+    public let inbox: any PersonalInboxEngine
     public let writeActivity: WorkspaceActivity
     /// The cached workspace Chief of Staff assignment (Settings). The Inbox derives its Chief of Staff from it; nil when unknown.
     let assignment: @Sendable () async -> ChiefOfStaffAssignment?
     let progress = Progress()
 
-    public init(engine: SyncEngine, inbox: CorePersonalInboxEngine, writeActivity: WorkspaceActivity,
+    public init(engine: SyncEngine, inbox: any PersonalInboxEngine, writeActivity: WorkspaceActivity,
                 assignment: @escaping @Sendable () async -> ChiefOfStaffAssignment? = { nil }) {
         self.engine = engine; self.inbox = inbox; self.writeActivity = writeActivity; self.assignment = assignment
     }
@@ -87,7 +87,7 @@ public struct PersonalInboxSender: Sendable {
     func pass(includeFailed: Bool, onlyCaptureItemId: String?, provisionIfMissing: Bool, hydrate: Bool) async throws -> Report {
         var report = Report()
         // Locked identity, paused workspace or closed writes: the queue stays durable until the lifecycle reopens it.
-        guard writeActivity.isEnabled, (try? await inbox.app.requireBoundary()) != nil else { report.skipped = true; return report }
+        guard writeActivity.isEnabled, (try? await inbox.requireBoundary()) != nil else { report.skipped = true; return report }
         let reader = inbox.store.reader, workspaceId = boundary.workspaceId
         let pending = try await reader.retryablePersonalInboxOutbox(workspaceId: workspaceId, includeFailed: includeFailed,
                                                                     captureItemId: onlyCaptureItemId)
@@ -137,6 +137,10 @@ public struct PersonalInboxSender: Sendable {
         case "inbox_channel_unverified", "inbox_channel_foreign_owner", "inbox_channel_parent_mismatch", "inbox_channel_inherits_permissions",
              "inbox_scope_unexpected", "inbox_binding_foreign", "inbox_channel_unexpected_grants":
             return "This workspace's Inbox channel could not be verified as your private Inbox (\(code ?? "")). Nothing was sent; your captures are kept on this device."
+        case "typed_inbox_not_approved":
+            return PersonalInboxAvailability.typedNeedsApprovalNotice
+        case "identity_changed":
+            return "The signed-in identity is not this workspace's account. Nothing was sent; your captures are kept on this device."
         case "mutation_in_progress":
             return "Inbox is already sending this item."
         default:

@@ -28,6 +28,10 @@ final class AppDataCompatibilityTests: XCTestCase {
         }
         XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "2"), .v53)
         XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "3", storageSha: sha), .v53, "release 2 stays selectable behind the exact storage-3 digest")
+        XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "3", storageSha: TypedInboxPackage.reviewedVersion3Sha256), .v53,
+                       "the Deck's release 2 keeps working after the manager approves the typed Inbox manifest (it keeps both release-2 tables byte for byte)")
+        XCTAssertFalse(AppDataCompatibility.allows(.v52, storage: "3", storageSha: TypedInboxPackage.reviewedVersion3Sha256), "release 1 over the typed Inbox storage is not claimed")
+        XCTAssertNil(AppDataCompatibility.selectableProfile(storage: "3", storageSha: String(TypedInboxPackage.reviewedVersion3Sha256.reversed())), "only the exact reviewed digest")
         XCTAssertNil(AppDataCompatibility.selectableProfile(storage: "1"), "release 2 is not selectable on storage 1")
         XCTAssertNil(AppDataCompatibility.selectableProfile(storage: "3"), "no blind header for a storage 3 whose digest is not the reviewed one")
         XCTAssertNil(AppDataCompatibility.selectableProfile(storage: "3", storageSha: String(repeating: "0", count: 64)))

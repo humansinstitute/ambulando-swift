@@ -66,11 +66,12 @@ public enum SidebarNavigation {
     /// scope not in it. Channels by their persisted position within the scope, then creation time and id.
     public static func groups(scopes: [ScopeRecord], channels: [ChannelRecord], personalOrder: [String]) -> [SidebarGroup] {
         var seenScopes = Set<String>()
-        let visible = scopes.filter { !isPersonalInboxScope($0) && seenScopes.insert($0.id).inserted }
+        let typedInboxScopes = hiddenTypedInboxScopeIds(scopes: scopes, channels: channels)
+        let visible = scopes.filter { !isPersonalInboxScope($0) && !typedInboxScopes.contains($0.id) && seenScopes.insert($0.id).inserted }
         let ordered = ScopeOrdering.apply(visible, order: personalOrder, id: \.id)
         var seenChannels = Set<String>()
         var byScope: [String: [ChannelRecord]] = [:]
-        for channel in channels where !isPersonalInboxChannel(channel) && seenScopes.contains(channel.scopeId) && seenChannels.insert(channel.id).inserted {
+        for channel in channels where !isPersonalInboxChannel(channel) && !TypedInboxSpace.isAnyInboxChannel(channel) && seenScopes.contains(channel.scopeId) && seenChannels.insert(channel.id).inserted {
             byScope[channel.scopeId, default: []].append(channel)
         }
         let groups = ordered.map { scope in
@@ -107,6 +108,19 @@ public enum SidebarNavigation {
     /// Its records stay stored and synced for the Inbox screen; normal navigation shows the Inbox shortcut instead.
     public static func isPersonalInboxScope(_ scope: ScopeRecord) -> Bool {
         scope.id == canonicalInboxScope(workspaceId: scope.workspaceId)
+    }
+
+    /// The shared scope of a typed workspace's private Inbox channels. Tower scopes carry no metadata, so it is found by name, and
+    /// only when it holds nothing but typed Inbox channels: a scope someone named "Inbox" with ordinary channels stays visible.
+    public static func hiddenTypedInboxScopeIds(scopes: [ScopeRecord], channels: [ChannelRecord]) -> Set<String> {
+        Set(scopes.filter { scope in
+            TypedInboxSpace.isInboxScope(scope) && !channels.contains { $0.scopeId == scope.id && !TypedInboxSpace.isAnyInboxChannel($0) }
+        }.map(\.id))
+    }
+
+    /// The channel ids of typed Inbox channels (any owner's marker): their conversations belong to the Inbox, never to Deck activity.
+    public static func typedInboxChannelIds(_ channels: [ChannelRecord]) -> Set<String> {
+        Set(channels.filter(TypedInboxSpace.isAnyInboxChannel).map(\.id))
     }
 
     /// A member's private `Inbox > <npub>` channel: any channel inside the canonical Inbox scope.

@@ -30,7 +30,8 @@ Its unread and dismissal behaviour is unchanged.
   - An assigned CoS without an Inbox enrolment: "not connected to this Inbox", with Connect (a connection problem, never another assignment). Connect opens the
     existing agent setup, preset to the Inbox channel and the CoS.
   - Cloud: activation is managed by the host operator.
-  - Typed (non-generic) workspace: Inbox explains that it needs NStack app data.
+  - Typed (existing) workspace: captures are kept on this device and the Inbox says what its installation lacks; the workspace
+    manager's one-time review makes it live. See [Personal Inbox on a typed workspace](typed-personal-inbox.md).
 
 ## Data and authority
 
@@ -99,8 +100,9 @@ installation, capabilities, manifest, `/sync`, enforced manifest enums and grant
 - foreign-owned, misparented, inheriting or over-granted channels.
 
 `PersonalInboxLoadBudgetTests` measures card reads (200 active and 1,000 processed). `-AmbulandoMacPersonalInboxCheck`
-checks sidebar order, the immediate local open, the typed-workspace state and the Channel activity title in the
-isolated Test fixture.
+checks sidebar order, the immediate local open, that a typed workspace keeps captures and is not refused, and the Channel
+activity title in the isolated Test fixture. `-AmbulandoMacTypedInboxCheck` (with `-AmbulandoFixtureAppData`) drives the
+typed-workspace notice, review and approval; see the typed document.
 
 Not covered here: the full capture-to-proposal flow against a deployed NStack or Autopilot host, and iPhone. The
 iPhone shares this source but has not been built or tested for Inbox.

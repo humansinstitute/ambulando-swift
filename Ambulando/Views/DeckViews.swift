@@ -943,8 +943,9 @@ struct DeckRecentCard: View {
             rows.start(store: store, keepingValue: resuming, matches: { $0.workspaceId == w && [.messages, .threads, .channels].contains($0.table) }) {
                 let channels = try await store.reader.channels(workspaceId: w)
                 let scopes = Dictionary(channels.map { ($0.id, $0.scopeId) }, uniquingKeysWith: { a, _ in a })
+                let inbox = SidebarNavigation.typedInboxChannelIds(channels)   // the private Inbox conversation is not Deck activity
                 let ids = scope.map { s in channels.filter { $0.scopeId == s }.map(\.id) }
-                return DeckActivity.recentChannels(try await store.reader.deckThreads(workspaceId: w, channelIds: ids), scopeId: scope, channelScopes: scopes)
+                return DeckActivity.recentChannels(try await store.reader.deckThreads(workspaceId: w, channelIds: ids).filter { !inbox.contains($0.channelId) }, scopeId: scope, channelScopes: scopes)
             }
         }
     }

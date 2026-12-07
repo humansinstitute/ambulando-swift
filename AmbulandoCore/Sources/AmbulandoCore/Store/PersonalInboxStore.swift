@@ -188,7 +188,10 @@ extension StoreWriter {
                   row_version, is_pending_local, deleted, raw)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
                 ON CONFLICT(workspace_id, id) DO UPDATE SET
-                  channel_id=excluded.channel_id, source_row_version=excluded.source_row_version,
+                  channel_id=excluded.channel_id,
+                  source_message_id=CASE WHEN excluded.source_message_id != '' THEN excluded.source_message_id ELSE personal_inbox_captures.source_message_id END,
+                  source_thread_id=CASE WHEN excluded.source_thread_id != '' THEN excluded.source_thread_id ELSE personal_inbox_captures.source_thread_id END,
+                  source_row_version=excluded.source_row_version,
                   processing_generation=excluded.processing_generation, disposition=excluded.disposition,
                   active_proposal_id=excluded.active_proposal_id, active_selection_id=excluded.active_selection_id,
                   active_handoff_id=excluded.active_handoff_id, processed_at=excluded.processed_at,

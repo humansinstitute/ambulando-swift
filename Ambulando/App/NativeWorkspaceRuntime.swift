@@ -50,8 +50,12 @@ final class EnabledWorkspaceEntry: Identifiable {
 final class NativeWorkspaceRuntime {
     let store: LocalStore
     let coreRuntime: CoreApplicationRuntime?
-    /// Personal Inbox outbox/hydration for this exact boundary; nil on typed (non-generic) workspaces.
+    /// Personal Inbox outbox/hydration for this exact boundary: the core engine on a generic workspace, the typed engine on a typed one.
     let personalInbox: PersonalInboxSender?
+    /// Typed workspaces only: the approved-profile gate and the manager's approval. Nil on a generic workspace.
+    let typedInbox: TypedInboxRuntime?
+    /// Why a typed workspace has no Inbox runtime (error code only); nil when it has one or the workspace is generic.
+    private(set) var typedInboxFailure: String?
     let sync: WorkspaceSync
     let engine: SyncEngine
     let activity: WorkspaceActivity
@@ -93,7 +97,22 @@ final class NativeWorkspaceRuntime {
             let assignment = ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub)
             return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate, assignment: assignment)
         }
-        personalInbox = inbox
+        // A typed workspace has no core application: its Inbox is the typed engine over typed App Data, gated by the manager's approval.
+        var typed: TypedInboxRuntime?
+        if fresh == nil {
+            do {
+                typed = try TypedInboxRuntime.make(
+                    boundary: entry.boundary, store: store, signer: identity,
+                    transport: WorkspaceHTTPTransport(base: WorkspaceHTTPTransport(base: selectedTransport, activity: readActivity), activity: writeGate),
+                    engine: workspaceEngine, writeActivity: writeGate,
+                    assignment: ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub))
+            } catch {
+                // Fail closed: no typed Inbox runtime, captures are not accepted for this workspace. The code is kept for diagnostics only.
+                typedInboxFailure = (error as? FreshCoreError)?.code ?? String(describing: type(of: error))
+            }
+        }
+        typedInbox = typed
+        personalInbox = inbox ?? typed?.sender
         // Each completed catch-up (activation, the core poll, background refresh) resumes queued Inbox captures and choices,
         // including a transient outage while this workspace stays open and the Inbox screen is not visible. A completed
         // catch-up proves the backend is reachable, so it bypasses the Inbox key's backoff; refused items are not retried.

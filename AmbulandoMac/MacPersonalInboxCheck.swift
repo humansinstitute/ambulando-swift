@@ -4,8 +4,8 @@ import AmbulandoCore
 
 extension MacThreadRegression {
     /// Personal Inbox navigation in the production shell with the isolated (typed) fixture: Home > Inbox > Goals, the
-    /// Inbox opens immediately from local state, a typed workspace states that Inbox needs NStack app data instead of
-    /// accepting captures, and the Deck activity card keeps its unread semantics under the Activity name.
+    /// Inbox opens immediately from local state, a typed workspace keeps captures on this device (the manager's one-time update
+    /// is checked in `typedInboxCheck`), and the Deck activity card keeps its unread semantics under the Activity name.
     static func personalInboxCheck(_ window: NSWindow, model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", model.fixture != nil,
               let workspace = model.selectedWorkspace else { throw Failure(description: "Personal Inbox check requires the isolated Mac Test fixture") }
@@ -31,7 +31,8 @@ extension MacThreadRegression {
         }
         let opened = ContinuousClock.now - started
         try require(model.personalInboxSelected, "Inbox route selected for \(workspace.label)")
-        try require(find(appWindow, "inbox.unavailable") != nil, "a typed workspace states Inbox needs NStack app data")
+        // A typed workspace keeps captures locally and says what its installation lacks; it is no longer refused outright.
+        try require(find(appWindow, "inbox.unavailable") == nil, "a typed workspace is not refused: captures are kept on this device")
         try require(find(appWindow, "inbox.capture.modal") == nil, "no capture sheet without a request")
 
         // Back to Home and Goals keeps their routes; Inbox selection clears.

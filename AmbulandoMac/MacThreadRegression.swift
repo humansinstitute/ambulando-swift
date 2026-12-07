@@ -250,6 +250,10 @@ enum MacThreadRegression {
                 try await personalInboxCheck(window, model: model)
                 print("PASS: Mac Personal Inbox sidebar order, immediate local open, typed-workspace state and Channel activity rename"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxCheck") {
+                try await typedInboxCheck(window, model: model)
+                print("PASS: Mac typed-workspace Personal Inbox notice, local capture, review and one-confirmation approval (or member: notice only)"); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacFreshCoreCheck") {
                 try await freshCoreCheck(window, model: model)
                 print("PASS: enabled production fresh discovery, approval, native attachment, reopen and legacy preservation"); fflush(stdout); exit(0)

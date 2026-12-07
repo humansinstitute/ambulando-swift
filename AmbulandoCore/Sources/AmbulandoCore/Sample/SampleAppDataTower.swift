@@ -14,6 +14,10 @@ public final class SampleAppDataTower: @unchecked Sendable {
     private var clock = 0
     /// The approved manifest version in storage: 2 by default; 3 reports the reviewed storage 3 digest behind release 2.
     public var storageManifest = 2
+    /// The typed Personal Inbox manifest (version 3 over this fixture's storage 2): staged by `PUT manifest`, approved by `POST manifest/approve`.
+    private var inboxStaged = false
+    private var inboxApproved = false
+    public var typedInboxApproved: Bool { lock.withLock { inboxApproved } }
 
     public init(workspaceId: String, appNpub: String, actorId: String = "a942733d-a8b4-44d2-b18f-6a1ef8c1f4d9") {
         self.workspaceId = workspaceId; self.appNpub = appNpub; self.actorId = actorId
@@ -48,8 +52,10 @@ public final class SampleAppDataTower: @unchecked Sendable {
         let header = request.value(forHTTPHeaderField: "x-nstack-app-data-manifest-version")
         return lock.withLock {
             log.append((method, url.path, header, body))
-            if let header, !(["1", "2"].contains(header)) { return (400, ["code": "unsupported_read_profile"]) }
-            if let header, let n = Int(header), n > storageManifest { return (409, ["code": "unsupported_read_profile"]) }
+            if suffix == "manifest" || suffix == "manifest/approve" { return manifestRoute(suffix, method: method, body: body) }
+            if let header, !(["1", "2"] + (inboxApproved ? ["3"] : [])).contains(header) { return (400, ["code": "unsupported_read_profile"]) }
+            if let header, let n = Int(header), n > (inboxApproved ? 3 : storageManifest) { return (409, ["code": "unsupported_read_profile"]) }
+            if header == "3" { return suffix == "capabilities" && method == "GET" ? capabilities(readProfile: 3) : (404, ["code": "unavailable"]) }
             let readProfile = header.flatMap(Int.init) ?? 1
             let release2 = readProfile >= 2
             if suffix == "capabilities", method == "GET" { return capabilities(readProfile: readProfile) }
@@ -95,14 +101,31 @@ public final class SampleAppDataTower: @unchecked Sendable {
         }
     }
 
+    /// `PUT manifest` stages exactly the reviewed typed Inbox manifest over installed storage 2; `POST manifest/approve` approves that staged version.
+    private func manifestRoute(_ suffix: String, method: String, body: [String: Any]?) -> (Int, Any) {
+        guard !inboxApproved else { return (409, ["code": "manifest_conflict"]) }
+        if suffix == "manifest", method == "PUT" {
+            guard body?["expected_manifest_version"] as? Int == 2, let manifest = body?["manifest"], let data = try? JSONSerialization.data(withJSONObject: manifest),
+                  let json = try? CoreJSON.parse(data), let digest = (try? json.manifestCanonicalData()).map({ SHA256Hex.of($0) }),
+                  digest == TypedInboxPackage.reviewedVersion3Sha256 else { return (409, ["code": "manifest_conflict"]) }
+            inboxStaged = true
+            return (200, ["checksum": digest, "manifest_version": 3, "approved": false])
+        }
+        guard suffix == "manifest/approve", method == "POST", inboxStaged, body?["manifest_version"] as? Int == 3 else { return (409, ["code": "approval_order_conflict"]) }
+        inboxApproved = true
+        return (200, ["checksum": TypedInboxPackage.reviewedVersion3Sha256, "approved": true])
+    }
+
     private func capabilities(readProfile: Int) -> (Int, Any) {
         func table(_ name: String) -> [String: Any] { ["name": name, "profile": "MR", "key_scope": "actor", "policy_mode": "owner_only", "binding": ["state": "active", "verified": true]] }
         let profile: AppDataProfile = readProfile >= 2 ? .v53 : .v52
         let release2 = readProfile >= 2
+        let inbox = readProfile >= 3 && inboxApproved
         return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": profile.manifestVersion, "manifest_sha256": profile.manifestSha256, "ready": true,
-                      "storage_manifest_version": String(storageManifest), "storage_manifest_sha256": storageManifest >= 3 ? AppDataCompatibility.storage3Sha256 : AppDataProfile.v53.manifestSha256,
+                      "storage_manifest_version": String(inboxApproved ? 3 : storageManifest),
+                      "storage_manifest_sha256": inboxApproved ? TypedInboxPackage.reviewedVersion3Sha256 : storageManifest >= 3 ? AppDataCompatibility.storage3Sha256 : AppDataProfile.v53.manifestSha256,
                       "read_profile": ["version": profile.manifestVersion, "verified": true, "selection": "x-nstack-app-data-manifest-version"],
-                      "tables": release2 ? [table("resource_view_states"), table("file_resource_view_states")] : [table("resource_view_states")],
+                      "tables": (release2 ? [table("resource_view_states"), table("file_resource_view_states")] : [table("resource_view_states")]) + (inbox ? TypedInboxTables.names.map(table) : []),
                       "limits": ["snapshot": ["max_rows": 2000, "max_bytes": 8_000_000], "batch": ["max_ops": 100]],
                       "features": ["manifest_read_profiles_v1", "atomic_batch"]])
     }
