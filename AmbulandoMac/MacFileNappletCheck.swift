@@ -79,7 +79,7 @@ extension MacThreadRegression {
             try await act("napplet.update.confirm"); try await wait("napplet.approve")
             try require(find(window, "napplet.forget") == nil, "changed code awaits new approval")
             let updated = try await sync.fileNappletCode(connection, workspace, fileId: file.id)
-            let bundled = try Data(contentsOf: Bundle.main.url(forResource: "daily-metrics-record", withExtension: "html")!)
+            let bundled = try Data(contentsOf: Bundle.main.url(forResource: "daily-tracker-v1", withExtension: "html")!)
             try require(updated.sha256 == SHA256Hex.of(bundled) && updated.binding == reviewed.binding, "exact replacement code and binding")
             let after = tower.trustNapplet.snapshot
             try require(before.0 == after.0 && before.1 == after.1 && before.2 != after.2, "JSON bytes/data ID unchanged, only code revision advanced")
@@ -273,20 +273,16 @@ extension MacThreadRegression {
 
     /// Actual production host and packaged UI, synthetic memory transport only. Never opens a real workspace File.
     static func fileNappletCheck(model: AppModel) async throws {
-        try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", "isolated Test app required")
-        let template = try String(contentsOf: Bundle.main.url(forResource: "daily-metrics-record", withExtension: "html")!, encoding: .utf8)
-        let boolID = "00000000-0000-4000-8000-000000000001", numberID = "00000000-0000-4000-8000-000000000002"
-        let metrics: [[String: Any]] = [["id": boolID, "label": "Synthetic boolean", "type": "boolean", "unit": "", "archived": false], ["id": numberID, "label": "Synthetic number", "type": "number", "unit": "", "archived": false]]
-        var bytes = try JSONSerialization.data(withJSONObject: ["format": "daily-tracker-v1", "metrics": metrics, "days": ["2024-02-29": [boolID: false, numberID: 0]]], options: [.sortedKeys])
-        var version = UUID().uuidString.lowercased(), saves = 0, attempts = 0, reads = 0, denied = false
+        try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", "File napplet check requires isolated Test app")
+        let template = try String(contentsOf: Bundle.main.url(forResource: "daily-tracker-v1", withExtension: "html")!, encoding: .utf8)
+        var bytes = Data("{\"format\":\"daily-tracker-v1\",\"metrics\":[],\"days\":{}}".utf8)
+        var version = UUID().uuidString.lowercased(), reads = 0, saves = 0, denied = false
+        let start = ContinuousClock.now
         let host = FileNappletHost(read: {
             if denied { throw FileNappletError.unavailable }
             reads += 1; return FileNappletData(bytes: bytes, versionId: version, canWrite: true)
         }, save: { base, value in
-            try require(base == version, "record kept original CAS base")
-            attempts += 1
-            try await Task.sleep(for: .milliseconds(160))
-            if attempts == 3 { throw URLError(.notConnectedToInternet) }
+            try require(base == version, "save kept original base")
             try TrackerDocument.validate(value, previous: bytes)
             bytes = value; version = UUID().uuidString.lowercased(); saves += 1
             return FileNappletData(bytes: bytes, versionId: version, canWrite: true)
@@ -295,57 +291,73 @@ extension MacThreadRegression {
         let script = """
         <script>
         (async()=>{
-          const wait=async f=>{for(let i=0;i<300;i++){if(f())return;await new Promise(r=>setTimeout(r,25));}throw Error('UI timeout: '+document.getElementById('status').textContent);};
+          const wait=async f=>{for(let i=0;i<200;i++){if(f())return;await new Promise(r=>setTimeout(r,25));}throw Error('UI timeout');};
           const click=t=>{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent===t);if(!b)throw Error('missing '+t);b.click();};
-          const status=()=>document.getElementById('status').textContent;
-          const saved=()=>status().includes('Saved in NStack');
-          await wait(saved);
           if(typeof window.nostr!=='undefined')throw Error('unexpected signer');
-          const content=document.getElementById('content'), card=content.firstChild, number=document.querySelector('input[type=number]');
-          number.focus();window.scrollTo(0,120);const scroll=window.scrollY;
-          click('No');click('Yes'); // A newer local answer arrives while first acknowledgement is pending.
-          await wait(saved);await new Promise(r=>setTimeout(r,350));
-          if(!card.isConnected||content.firstChild!==card||!number.isConnected||document.activeElement!==number||window.scrollY!==scroll)throw Error('record replaced DOM/focus/scroll '+JSON.stringify({card:card.isConnected,same:content.firstChild===card,number:number.isConnected,focus:document.activeElement===number,scroll,actual:window.scrollY}));
-          number.value='0';number.dispatchEvent(new Event('input'));
-          await new Promise(r=>setTimeout(r,550));if(!status().includes('Press Record'))throw Error('numeric keystroke recorded');
-          click('Record');await wait(()=>status().includes('could not be confirmed'));
-          if(!number.isConnected||number.value!=='0')throw Error('failure lost draft');
-          click('Retry recording');await wait(saved);
-          if(!number.isConnected||document.activeElement!==number||window.scrollY!==scroll)throw Error('retry lost focus/scroll');
-          document.getElementById('date').value='2024-02-29';document.getElementById('date').dispatchEvent(new Event('change'));
-          click('Unanswered');await wait(saved);
-          const n=document.querySelector('input[type=number]');if(n.value!=='0')throw Error('history zero lost');
+          let blocked=false;try{await fetch('https://napplet-network-check.invalid/')}catch{blocked=true;}if(!blocked)throw Error('network');
+          window.webkit?.messageHandlers?.napplet?.postMessage({type:'wingman-napplet-data',version:1,session:window.nappletSession,requestId:'raw_frame_bypass',operation:'read',binding:'tracker'});
+          parent.postMessage({type:'wingman-napplet-data',version:1,session:'wrong',requestId:'wrong_nonce',operation:'read',binding:'tracker'},'*');
+          await wait(()=>document.getElementById('status').textContent.includes('Saved in NStack'));
           document.getElementById('manage').click();
-          const label=document.querySelector('.metric input');label.focus();label.value='Renamed';label.dispatchEvent(new Event('input'));
-          await wait(saved);if(!label.isConnected||document.activeElement!==label)throw Error('definition acknowledgement replaced input');
-          parent.postMessage({dailyMetricsProbe:'PASS',scroll},'*');
-        })().catch(e=>parent.postMessage({dailyMetricsProbe:String(e)},'*'));
+          const add=(label,type)=>{const input=document.querySelector('input[placeholder]');input.value=label;document.querySelector('select').value=type;click('Add metric');};
+          add('Synthetic boolean','boolean');add('Synthetic number','number');
+          const managed=document.querySelector('.metric input:not([placeholder])');managed.value='Synthetic boolean typed';managed.dispatchEvent(new Event('input'));if(!managed.isConnected||document.querySelector('.metric input:not([placeholder])')!==managed)throw Error('label input replaced');
+          document.getElementById('checkin').click();click('No');
+          const number=document.querySelector('input[type=number]');number.value='0';number.dispatchEvent(new Event('input'));if(!number.isConnected||document.querySelector('input[type=number]')!==number)throw Error('number input replaced');
+          if(document.documentElement.scrollWidth>document.documentElement.clientWidth)throw Error('phone overflow');
+          document.getElementById('save').click();
+          await wait(()=>document.getElementById('status').textContent.includes('Saved in NStack'));
+          document.getElementById('date').value='2024-02-29';document.getElementById('date').dispatchEvent(new Event('change'));
+          click('Yes');document.getElementById('save').click();
+        })().catch(e=>{parent.postMessage({probeError:String(e)},'*');parent.postMessage({type:'wingman-napplet-data',version:1,session:window.nappletSession,requestId:'probe_error',operation:'dirty',dirty:true},'*');});
         </script>
         """
         host.open(html: template + script)
-        guard let page = host.page, let web = page.webView else { throw Failure(description: "WebKit host") }
-        page.webView?.configuration.userContentController.addUserScript(WKUserScript(source: "addEventListener('message',e=>{if(e.data?.dailyMetricsProbe)window.dailyMetricsProbe=e.data.dailyMetricsProbe})", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = web; window.makeKeyAndOrderFront(nil)
+        host.page?.webView?.configuration.userContentController.addUserScript(WKUserScript(source: "addEventListener('message',e=>{if(e.data?.probeError)window.probeError=e.data.probeError})", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 780), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host.page?.webView; window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil) }
-        var result = ""
-        for _ in 0..<500 {
-            result = (try? await web.evaluateJavaScript("window.dailyMetricsProbe || ''")) as? String ?? ""
-            if !result.isEmpty || host.failure != nil { break }
+        for _ in 0..<300 {
+            if saves == 2 || host.failure != nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        try require(result == "PASS" && saves == 5 && attempts == 6, "real opaque WebKit immediate Record/retry/slow ack: result=\(result) saves=\(saves) attempts=\(attempts)")
+        let probeError = (try? await host.page?.webView?.evaluateJavaScript("window.probeError || ''")) as? String ?? ""
+        try require(host.failure == nil && saves == 2, "packaged UI reads and saves through real opaque WebKit frame: \(host.failure ?? "saves=\(saves)") \(probeError)")
+        if let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("tmp/docs/handoffs/tracker-native-mac-form.png"))
+        }
         let root = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
         let days = root["days"] as! [String: [String: Any]]
-        try require(days["2024-02-29"]?[boolID] == nil && (days["2024-02-29"]?[numberID] as? Int) == 0, "unanswered and historical zero preserved")
-        try require(reads == 1 && host.page === page && page.webView === web, "same host, frame, WebView through all recording acknowledgements")
+        try require(days.count == 2 && days["2024-02-29"]?.count == 1, "earlier local-calendar day preserves unanswered field")
+        let today = days.first { $0.key != "2024-02-29" }!.value
+        try require(today.values.contains { ($0 as? NSNumber) == 0 }, "false and numeric zero saved")
+        let seconds = Double(start.duration(to: .now).components.attoseconds) / 1e18 + Double(start.duration(to: .now).components.seconds)
+        try require(reads == 1, "raw subframe/native and wrong-nonce calls rejected")
+        let originalMode = model.mode
+        var next: (() -> Void)?
+        host.dirty = true
+        model.fileNappletNavigation = { action in host.interceptNavigation(action) { next = $0 } }
+        let destination: AppMode = originalMode == .tasks ? .docs : .tasks
+        model.show(destination)
+        try require(model.mode == originalMode && next != nil && host.page != nil, "section switch defers while draft is dirty")
+        next = nil // Cancel keeps editing.
+        model.show(destination)
+        model.fileNappletNavigation = nil; next?()
+        try require(model.mode == destination, "explicit discard permits deferred navigation")
+        model.fileNappletNavigation = { action in host.interceptNavigation(action) { next = $0 } }
+        host.writing = true; next = nil
+        model.show(originalMode)
+        try require(model.mode == destination && next == nil, "pending save blocks voluntary section navigation")
+        host.writing = false; model.fileNappletNavigation = nil
+        let page = host.page
         host.reauthorize()
         for _ in 0..<100 where host.pending { try await Task.sleep(for: .milliseconds(10)) }
-        try require(host.page === page, "background access check preserves frame")
+        try require(host.page === page && !host.pending, "reauthorization preserves document")
         denied = true; host.reauthorize()
         for _ in 0..<100 where host.page != nil { try await Task.sleep(for: .milliseconds(10)) }
-        try require(host.page == nil, "access loss destroys private frame")
-        print("DAILY_METRICS_RECORD_WEBKIT_PASS saves=\(saves) attempts=\(attempts) phoneWidth=390 stableDOM/focus/scroll/frame; zero/unanswered/history/definitions; failure/retry/slow-ack; synthetic-only")
+        try require(host.page == nil && host.failure != nil, "denied reauthorization destroys frame and clears values")
+        print("FILE_NAPPLET_WEBKIT_PASS phoneWidth=390 saves=\(saves) reads=\(reads) flowSeconds=\(seconds) false/zero/unanswered/calendar-history; denied-frame-destroyed; synthetic memory only")
     }
 }
 #endif

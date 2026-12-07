@@ -94,7 +94,6 @@ public struct FileNappletRequest: Sendable {
     public let base: String?
     public let value: Data?
     public let dirty: Bool?
-    public var discardDraft: Bool = false
     public static func parse(_ data: Data, session: String) throws -> Self {
         guard data.count <= TrackerDocument.maxBytes + 1024,
               let o = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -108,15 +107,13 @@ public struct FileNappletRequest: Sendable {
             guard TrackerDocument.exact(o, common.union(["dirty"])), let flag = TrackerDocument.boolean(o["dirty"]) else { throw FileNappletError.invalid }; dirty = flag
         } else {
             guard o["binding"] as? String == "tracker" else { throw FileNappletError.invalid }
-            if operation == "read" { guard TrackerDocument.exact(o, common.union(["binding"])) || (TrackerDocument.exact(o, common.union(["binding", "discardDraft"])) && TrackerDocument.boolean(o["discardDraft"]) != nil) else { throw FileNappletError.invalid } }
+            if operation == "read" { guard TrackerDocument.exact(o, common.union(["binding"])) else { throw FileNappletError.invalid } }
             else if operation == "save" {
                 guard TrackerDocument.exact(o, common.union(["binding", "baseVersionId", "value"])), let version = TrackerDocument.uuid(o["baseVersionId"]), let object = o["value"] as? [String: Any] else { throw FileNappletError.invalid }
                 base = version; value = try rawJSON(object); try TrackerDocument.validate(value!)
             } else { throw FileNappletError.invalid }
         }
-        var request = Self(id: id, operation: operation, base: base, value: value, dirty: dirty)
-        request.discardDraft = TrackerDocument.boolean(o["discardDraft"]) == true
-        return request
+        return Self(id: id, operation: operation, base: base, value: value, dirty: dirty)
     }
 }
 
@@ -136,17 +133,7 @@ public struct FileNappletData: Codable, Sendable {
     public let versionId: String
     public let canWrite: Bool
     public let channelId: String?
-    public var needsRetry: Bool = false
-    public var restoredLocal: Bool = false
     public init(bytes: Data, versionId: String, canWrite: Bool, channelId: String? = nil) { self.bytes = bytes; self.versionId = versionId; self.canWrite = canWrite; self.channelId = channelId }
-    private enum CodingKeys: String, CodingKey { case bytes, versionId, canWrite, channelId, needsRetry, restoredLocal }
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        bytes = try c.decode(Data.self, forKey: .bytes); versionId = try c.decode(String.self, forKey: .versionId)
-        canWrite = try c.decode(Bool.self, forKey: .canWrite); channelId = try c.decodeIfPresent(String.self, forKey: .channelId)
-        needsRetry = try c.decodeIfPresent(Bool.self, forKey: .needsRetry) ?? false
-        restoredLocal = try c.decodeIfPresent(Bool.self, forKey: .restoredLocal) ?? false
-    }
 }
 
 extension TowerAPI {
@@ -255,7 +242,7 @@ extension TowerAPI {
 public enum DailyTrackerUpdate {
     public static let originalSHA256 = "192779e50335a83d90076fb17954059e466ccfecea25c5eb5b14d68e8dfa91cd"
     public static func recognizes(_ code: FileNappletCode) -> Bool {
-        code.binding != nil && ((code.sha256 == originalSHA256 && Data(code.html.utf8).count == 14824) || code.sha256 == "d9e57b3156a3a1bd9c20ac20c223ceec69cb0f4dfe5934876c99947bc6b26054")
+        code.binding != nil && code.sha256 == originalSHA256 && Data(code.html.utf8).count == 14824
     }
 }
 
