@@ -174,20 +174,20 @@ struct TrackerHTMLFileView: View {
             if updating {
                 ProgressView("Updating app code…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let host, let page = host.page {
-                VStack(alignment: .leading, spacing: 8) {
+                HStack {
                     Label("Napplet · personal channel data", systemImage: "lock.shield").font(.amb(.caption))
-                    if updateAvailable {
-                        Button("Update app") { confirm("update") }
-                            .disabled(host.writing || host.pending || !model.isUnlocked)
-                            .accessibilityIdentifier("napplet.update")
-                    }
-                    HStack {
+                    Spacer()
+                    Menu("App") {
+                        if updateAvailable {
+                            Button("Update app") { confirm("update") }
+                                .disabled(host.writing || host.pending || !model.isUnlocked)
+                                .accessibilityIdentifier("napplet.update")
+                        }
+                        Button("Reload") { confirm("reload") }.disabled(host.writing).accessibilityIdentifier("napplet.reload")
                         Button("Forget approval") { confirm("forget") }.disabled(host.writing || host.pending)
                             .accessibilityIdentifier("napplet.forget")
-                        Spacer()
-                        Button("Reload") { confirm("reload") }.disabled(host.writing).accessibilityIdentifier("napplet.reload")
-                        Button("Close") { confirm("close") }.disabled(host.writing).accessibilityIdentifier("napplet.close")
-                    }
+                    }.disabled(updating).accessibilityIdentifier("napplet.menu")
+                    Button("Close") { confirm("close") }.disabled(host.writing || updating).accessibilityIdentifier("napplet.close")
                 }.padding(8).disabled(updating)
                 if let rememberNotice { Text(rememberNotice).font(.amb(.caption)).padding(8).accessibilityIdentifier("napplet.remember-notice") }
                 FileNappletWebView(page: page).id(page.session)

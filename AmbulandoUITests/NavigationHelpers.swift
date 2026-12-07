@@ -77,3 +77,23 @@ extension XCUIApplication {
         row.tap()
     }
 }
+
+extension XCUIApplication {
+    /// Napplet hosts keep one top row; their secondary actions exist only while the row's menu is open.
+    @MainActor func tapMenuItem(_ item: String, in menu: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(buttons[menu].waitForExistence(timeout: 10), "Missing menu " + menu, file: file, line: line)
+        buttons[menu].tap()
+        let entry = buttons[item]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5), "Missing menu item " + item, file: file, line: line)
+        entry.tap()
+    }
+
+    /// Opens the menu, reports whether it offers the item, and closes it again.
+    @MainActor func menuOffers(_ item: String, in menu: String) -> Bool {
+        guard buttons[menu].waitForExistence(timeout: 10) else { return false }
+        buttons[menu].tap()
+        let offered = buttons[item].waitForExistence(timeout: 2)
+        otherElements["PopoverDismissRegion"].firstMatch.tap()
+        return offered
+    }
+}

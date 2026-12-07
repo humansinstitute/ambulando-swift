@@ -16,12 +16,12 @@ final class NappletTrustUITests: XCTestCase {
         launch(app, reset: true)
         let approve = app.buttons["napplet.approve"]
         XCTAssertTrue(approve.waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertFalse(app.buttons["napplet.forget"].exists)
+        XCTAssertFalse(app.buttons["napplet.menu"].exists)
         approve.tap()
-        let forget = app.buttons["napplet.forget"]
+        let forget = app.buttons["napplet.menu"]
         XCTAssertTrue(forget.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue(app.webViews.switches["Metrics"].waitForExistence(timeout: 15), app.debugDescription)
-        app.buttons["napplet.reload"].tap()
+        app.tapMenuItem("napplet.reload", in: "napplet.menu")
         XCTAssertTrue(forget.waitForExistence(timeout: 15)); XCTAssertFalse(approve.exists)
         app.buttons["napplet.close"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS 'Daily Metrics'")).firstMatch.tap()
@@ -46,24 +46,24 @@ final class NappletTrustUITests: XCTestCase {
         let app = XCUIApplication()
         launch(app, reset: true, extra: ["-AmbulandoFixtureTrackerUpdate"])
         XCTAssertTrue(app.buttons["napplet.approve"].waitForExistence(timeout: 15)); app.buttons["napplet.approve"].tap()
-        let update = app.buttons["napplet.update"]
-        XCTAssertTrue(update.waitForExistence(timeout: 15))
+        // The menu is the one top-row control; its secondary actions exist only while it is open.
+        XCTAssertTrue(app.buttons["napplet.menu"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.webViews.switches["Metrics"].waitForExistence(timeout: 15))
         let before = XCTAttachment(screenshot: app.screenshot()); before.name = "native-tracker-before-update"; before.lifetime = .keepAlways; add(before)
         app.webViews.switches["Metrics"].tap()
         let metric = app.webViews.textFields["Metric label"]
         XCTAssertTrue(metric.waitForExistence(timeout: 10)); metric.tap(); metric.typeText("Synthetic update draft")
         app.webViews.buttons["Add metric"].tap()
-        update.tap(); XCTAssertTrue(app.buttons["Discard changes"].waitForExistence(timeout: 5))
+        app.tapMenuItem("napplet.update", in: "napplet.menu"); XCTAssertTrue(app.buttons["Discard changes"].waitForExistence(timeout: 5))
         let keep = app.buttons.matching(NSPredicate(format: "label IN %@", ["Keep editing", "Cancel"])).firstMatch
         if keep.exists { keep.tap() } else { app.otherElements["PopoverDismissRegion"].firstMatch.tap() }
         XCTAssertTrue(app.webViews.textFields.matching(NSPredicate(format: "value == %@", "Synthetic update draft")).firstMatch.exists)
-        update.tap(); app.buttons["Discard changes"].tap()
+        app.tapMenuItem("napplet.update", in: "napplet.menu"); app.buttons["Discard changes"].tap()
         let confirm = app.buttons.matching(identifier: "napplet.update.confirm").firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.tap()
-        XCTAssertTrue(app.buttons["napplet.approve"].waitForExistence(timeout: 15)); XCTAssertFalse(app.buttons["napplet.forget"].exists)
+        XCTAssertTrue(app.buttons["napplet.approve"].waitForExistence(timeout: 15)); XCTAssertFalse(app.buttons["napplet.menu"].exists)
         app.buttons["napplet.approve"].tap()
-        XCTAssertTrue(app.buttons["napplet.forget"].waitForExistence(timeout: 15)); XCTAssertFalse(update.exists)
+        XCTAssertTrue(app.buttons["napplet.menu"].waitForExistence(timeout: 15)); XCTAssertFalse(app.menuOffers("napplet.update", in: "napplet.menu"))
         XCTAssertTrue(app.webViews.switches["History"].waitForExistence(timeout: 15), app.debugDescription)
         app.webViews.switches["History"].tap()
         let history = app.webViews.buttons["2024-02-29 · 2 answered"]
@@ -73,22 +73,22 @@ final class NappletTrustUITests: XCTestCase {
         let loaded = XCTAttachment(screenshot: app.screenshot()); loaded.name = "native-tracker-updated-loaded-history"; loaded.lifetime = .keepAlways; add(loaded)
         app.webViews.firstMatch.swipeUp()
         let values = XCTAttachment(screenshot: app.screenshot()); values.name = "native-tracker-updated-saved-values"; values.lifetime = .keepAlways; add(values)
-        app.buttons["napplet.reload"].tap()
-        XCTAssertTrue(app.buttons["napplet.forget"].waitForExistence(timeout: 15)); XCTAssertFalse(app.buttons["napplet.approve"].exists)
+        app.tapMenuItem("napplet.reload", in: "napplet.menu")
+        XCTAssertTrue(app.buttons["napplet.menu"].waitForExistence(timeout: 15)); XCTAssertFalse(app.buttons["napplet.approve"].exists)
     }
     func testChangedCodeBindingAccessAndDeniedAccessDoNotReuseReceipt() {
         let app = XCUIApplication()
         launch(app, reset: true)
         XCTAssertTrue(app.buttons["napplet.approve"].waitForExistence(timeout: 15))
         app.buttons["napplet.approve"].tap()
-        XCTAssertTrue(app.buttons["napplet.forget"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["napplet.menu"].waitForExistence(timeout: 15))
         for change in ["-AmbulandoFixtureTrustCodeChanged", "-AmbulandoFixtureTrustBindingChanged", "-AmbulandoFixtureTrustReadOnly"] {
             app.terminate(); launch(app, extra: [change])
             XCTAssertTrue(app.buttons["napplet.approve"].waitForExistence(timeout: 15), change + app.debugDescription)
-            XCTAssertFalse(app.buttons["napplet.forget"].exists)
+            XCTAssertFalse(app.buttons["napplet.menu"].exists)
         }
         app.terminate(); launch(app, extra: ["-AmbulandoFixtureTrustDenied"])
         XCTAssertTrue(app.staticTexts["Daily Metrics unavailable"].waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertFalse(app.buttons["napplet.approve"].exists); XCTAssertFalse(app.buttons["napplet.forget"].exists)
+        XCTAssertFalse(app.buttons["napplet.approve"].exists); XCTAssertFalse(app.buttons["napplet.menu"].exists)
     }
 }

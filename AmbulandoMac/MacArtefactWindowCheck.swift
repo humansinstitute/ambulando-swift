@@ -151,17 +151,17 @@ extension MacThreadRegression {
             try await waitFor(main, "artefact.window.open", "private File HTML entry")
             try await openArtefact(main, route: route)
             guard let privateSession = MacArtefactSession.sessions.values.first(where: { $0.route == route }), let privateWindow = privateSession.window else { throw Failure(description: "private File window") }
-            for _ in 0..<50 { if find(privateWindow, "napplet.approve") != nil || find(privateWindow, "napplet.forget") != nil { break }; await settle() }
-            try require(find(privateWindow, "napplet.approve") != nil || find(privateWindow, "napplet.forget") != nil, "private File resolves consent or remembered trust")
+            for _ in 0..<50 { if find(privateWindow, "napplet.approve") != nil || find(privateWindow, "napplet.menu") != nil { break }; await settle() }
+            try require(find(privateWindow, "napplet.approve") != nil || find(privateWindow, "napplet.menu") != nil, "private File resolves consent or remembered trust")
             if find(privateWindow, "napplet.approve") != nil {
                 privateWindow.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
                 try press(privateWindow, "napplet.approve")
             }
-            try await waitFor(privateWindow, "napplet.forget", "authorized private File napplet")
+            try await waitFor(privateWindow, "napplet.menu", "authorized private File napplet")
             try require(privateSession.requestClose != nil, "detached private host owns its native close protection")
             var privateReady = false
             for _ in 0..<100 {
-                if let node = find(privateWindow, "napplet.forget"), let web = artefactWeb(privateWindow.contentView), !web.isLoading {
+                if let node = find(privateWindow, "napplet.menu"), let web = artefactWeb(privateWindow.contentView), !web.isLoading {
                     for name in ["isAccessibilityEnabled", "accessibilityEnabled"] {
                         let selector = NSSelectorFromString(name)
                         if node.responds(to: selector) {

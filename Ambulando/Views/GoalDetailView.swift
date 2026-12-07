@@ -83,6 +83,7 @@ struct GoalDetailView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    if goal.status != .archived { Button("Edit goal", systemImage: "pencil") { editing = true }.accessibilityIdentifier("goal.edit") }
                     switch goal.status {
                     case .active:
                         Button("Mark complete", systemImage: "checkmark.circle") { run(.setStatus(expected: .active, value: .completed)) }
@@ -124,9 +125,6 @@ struct GoalDetailView: View {
                 }
             }
             Spacer()
-            if goal.status != .archived {
-                Button("Edit goal") { editing = true }.accessibilityIdentifier("goal.edit")
-            }
         }
     }
 

@@ -16,10 +16,10 @@ final class WorkspaceReportUITests: XCTestCase {
         let total = app.webViews.staticTexts["123"].firstMatch
         XCTAssertTrue(total.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue(app.webViews.staticTexts["Server snapshot · 23 Nov 2026, 00:00 UTC · Complete for your access"].exists || app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Server snapshot'")).firstMatch.exists)
-        XCTAssertFalse(app.buttons["napplet.update"].exists)
+        XCTAssertFalse(app.menuOffers("napplet.update", in: "report.menu"))
         XCTAssertFalse(app.webViews.buttons["Save"].exists)
         let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "workspace-report-loaded"; capture.lifetime = .keepAlways; add(capture)
-        app.buttons["report.reload"].tap()
+        app.tapMenuItem("report.reload", in: "report.menu")
         XCTAssertTrue(total.waitForExistence(timeout: 15), app.debugDescription); XCTAssertFalse(approve.exists)
         app.terminate()
         app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureWorkspaceReport"]
@@ -27,7 +27,7 @@ final class WorkspaceReportUITests: XCTestCase {
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20)); app.section("Toolbox")
         app.buttons.matching(NSPredicate(format: "label CONTAINS 'Workspace Report'")).firstMatch.tap()
         XCTAssertTrue(total.waitForExistence(timeout: 15), app.debugDescription); XCTAssertFalse(approve.exists)
-        app.buttons["report.forget"].tap()
+        app.tapMenuItem("report.forget", in: "report.menu")
         XCTAssertTrue(approve.waitForExistence(timeout: 15), app.debugDescription)
     }
 }

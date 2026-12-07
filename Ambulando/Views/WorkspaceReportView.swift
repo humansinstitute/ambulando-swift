@@ -89,8 +89,10 @@ struct WorkspaceReportFileView: View {
                 HStack {
                     Label("Read-only workspace report", systemImage: "lock.shield").font(.amb(.caption))
                     Spacer()
-                    Button("Forget approval") { forget() }.accessibilityIdentifier("report.forget")
-                    Button("Reload") { host?.destroy(); reopen += 1 }.accessibilityIdentifier("report.reload")
+                    Menu("App") {
+                        Button("Reload") { host?.destroy(); reopen += 1 }.accessibilityIdentifier("report.reload")
+                        Button("Forget approval") { forget() }.accessibilityIdentifier("report.forget")
+                    }.accessibilityIdentifier("report.menu")
                     Button("Close") { host?.destroy(); dismiss() }
                 }.padding(8)
                 ReportWebView(page: page).id(page.session)
