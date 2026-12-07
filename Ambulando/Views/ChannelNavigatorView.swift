@@ -218,25 +218,14 @@ struct ConversationInbox: View {
     }
 
     private var floatingNewThreadButton: some View {
-        Button {
+        NewConversationButton {
             #if os(macOS)
             model.threadCreationFromChat = true
             model.composingThread = true
             #else
             composing = true
             #endif
-        } label: {
-            Image(systemName: "plus").font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(Amb.primaryForeground)
-                .frame(width: DeckLayout.newThreadButton, height: DeckLayout.newThreadButton)
-                .background(Amb.primaryButton, in: Circle())
-                .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
-                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .help("New thread")
-        .accessibilityLabel("New thread")
-        .accessibilityHint("Starts a new thread in the current scope or channel")
         .accessibilityIdentifier("chat.inbox.new")
     }
 

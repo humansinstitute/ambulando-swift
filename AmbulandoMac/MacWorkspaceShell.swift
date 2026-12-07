@@ -1,4 +1,5 @@
 import AmbulandoCore
+import AppKit
 import SwiftUI
 
 /// The Mac's main window: a sidebar with the sections and the shared Workspace → Scope → Channel navigation (the same
@@ -9,7 +10,6 @@ struct MacWorkspaceShell: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
     @Environment(\.openWindow) private var openWindow
-    @SceneStorage("shell.tab") private var storedMode = AppMode.chat.rawValue
     @AppStorage(AppMode.chatPreference) private var showChat = true
     @AppStorage(AppMode.agentsPreference) private var showAgents = false
     @AppStorage(AppMode.contextPreference) private var showContext = false
@@ -21,13 +21,14 @@ struct MacWorkspaceShell: View {
         // Removing/reinserting a child during a resize churns AppKit's constraint hierarchy and the live naplets.
         HSplitView {
             MacSidebar()
-                .frame(minWidth: ui.sidebarVisible ? 240 : 0,
-                       idealWidth: ui.sidebarVisible ? 280 : 0,
-                       maxWidth: ui.sidebarVisible ? 380 : 0)
+                .frame(minWidth: ui.sidebarVisible ? MacSidebarSizing.minimum : 0,
+                       idealWidth: ui.sidebarVisible ? MacSidebarSizing.initial : 0,
+                       maxWidth: ui.sidebarVisible ? MacSidebarSizing.maximum : 0)
                 .clipped()
                 .opacity(ui.sidebarVisible ? 1 : 0)
                 .allowsHitTesting(ui.sidebarVisible)
                 .accessibilityHidden(!ui.sidebarVisible)
+                .background(MacSidebarSizing(visible: ui.sidebarVisible))
             VStack(spacing: 0) {
                 if !model.macFocusedArtefact {
                 MacSectionBar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext))
@@ -54,11 +55,6 @@ struct MacWorkspaceShell: View {
             ui.sidebarVisible = true
             model.sidebarOpen = false
         }
-        .onAppear {
-            let stored = AppMode(stored: storedMode)
-            if model.mode != stored { model.mode = stored }
-        }
-        .onChange(of: model.mode) { _, mode in storedMode = mode.rawValue }
         .onChange(of: showAgents) { _, on in if !on && model.mode == .agents { model.mode = .deck } }
         .onChange(of: showContext) { _, on in if !on && model.mode == .context { model.mode = .deck } }
         .onChange(of: model.contextSelections) { _, _ in model.resetContextSections() }
@@ -172,5 +168,84 @@ struct MacSectionBar: View {
             }
         }
         return items
+    }
+}
+
+/// HSplitView otherwise allocates near its maximum on first layout, ignoring the ideal width. Apply a saved/default
+/// divider position only on attachment or reveal, then let NSSplitView own dragging and window resizing.
+struct MacSidebarSizing: NSViewRepresentable {
+    static let minimum: CGFloat = 168
+    static let initial: CGFloat = 228
+    static let maximum: CGFloat = 380
+    static let preference = "sidebar.width.v1"
+    var visible: Bool
+
+    func makeNSView(context: Context) -> Anchor { Anchor(visible: visible) }
+    func updateNSView(_ view: Anchor, context: Context) { view.setVisible(visible) }
+
+    final class Anchor: NSView {
+        private var visible: Bool
+        private weak var split: NSSplitView?
+        nonisolated(unsafe) private var observation: NSObjectProtocol?
+        private var applying = false
+        private var remembered: CGFloat
+
+        init(visible: Bool) {
+            self.visible = visible
+            let stored = UserDefaults.standard.double(forKey: MacSidebarSizing.preference)
+            remembered = stored.isFinite && stored >= MacSidebarSizing.minimum
+                ? min(stored, MacSidebarSizing.maximum) : MacSidebarSizing.initial
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        deinit { if let observation { NotificationCenter.default.removeObserver(observation) } }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil else { return }
+            DispatchQueue.main.async { [weak self] in self?.attach() }
+        }
+
+        func setVisible(_ next: Bool) {
+            guard visible != next else { return }
+            visible = next
+            if next {
+                // Ignore the intermediate reveal layout until the retained divider position has been reapplied.
+                applying = true
+                DispatchQueue.main.async { [weak self] in self?.applyPosition() }
+            }
+        }
+
+        private func attach() {
+            var parent = superview
+            while let view = parent {
+                if let candidate = view as? NSSplitView, candidate.isVertical {
+                    guard split !== candidate else { return }
+                    if let observation { NotificationCenter.default.removeObserver(observation) }
+                    split = candidate
+                    applyPosition()
+                    observation = NotificationCenter.default.addObserver(forName: NSSplitView.didResizeSubviewsNotification,
+                                                                         object: candidate, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.rememberPosition() }
+                    }
+                    return
+                }
+                parent = view.superview
+            }
+        }
+
+        private func applyPosition() {
+            guard visible, let split, split.arrangedSubviews.count >= 2 else { return }
+            applying = true
+            split.setPosition(remembered, ofDividerAt: 0)
+            applying = false
+        }
+
+        private func rememberPosition() {
+            guard visible, !applying, let width = split?.arrangedSubviews.first?.frame.width,
+                  width >= MacSidebarSizing.minimum, width <= MacSidebarSizing.maximum else { return }
+            remembered = width
+            UserDefaults.standard.set(Double(width), forKey: MacSidebarSizing.preference)
+        }
     }
 }

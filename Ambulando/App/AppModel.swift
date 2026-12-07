@@ -239,7 +239,7 @@ final class AppModel {
         cancel?()
     }
     /// The current section (bottom bar). Opening a record from Search or a mention may switch it.
-    var mode: AppMode = .chat {
+    var mode: AppMode = .deck {
         didSet { if mode != oldValue, lockedView != mode { lockedView = nil } }
     }
     /// The section kept on sidebar choices (in memory, cleared when another section opens, as on the web).
@@ -352,6 +352,9 @@ final class AppModel {
     @ObservationIgnored private var activeBoundaryId: String?
     @ObservationIgnored private var sectionMemories: [String: [AppMode: [WorkRoute]]] = [:]
     @ObservationIgnored private var modeMemories: [String: AppMode] = [:]
+    /// Catalog observation can activate a workspace before restoreConnectionView. Only that first activation skips
+    /// saved navigation; later workspace switches keep the normal in-session restoration behavior.
+    @ObservationIgnored private var hasActivatedWorkspaceNavigation = false
     @ObservationIgnored private var catalogGeneration: UInt64 = 0
     @ObservationIgnored private let catalogListings = LiveQuery<[NativeWorkspaceListing]>(initial: [])
     private(set) var workspaceEntries: [EnabledWorkspaceEntry] = []
@@ -616,7 +619,7 @@ final class AppModel {
             let savedWorkspace = try await catalogStore.reader.state("selected.workspace:\(savedConnection)")
             target = enabledWorkspaceEntries.first { $0.connection.id == savedConnection && $0.workspace.id == savedWorkspace }
         }
-        if let target = target ?? enabledWorkspaceEntries.first { await activateWorkspace(target) }
+        if let target = target ?? enabledWorkspaceEntries.first { await activateWorkspace(target, restoreSavedNavigation: false) }
         else { clearWorkspaceContent() }
     }
 
@@ -1424,7 +1427,7 @@ final class AppModel {
         Task { try? await store.writer.setState(key, encoded) }
     }
 
-    private func restoreChatPath() async {
+    private func restoreChatPath(restoreSavedNavigation: Bool = true) async {
         guard let store, let key = chatPathKey, let focusKey = threadFocusKey else { return }
         let edits = (contextEdits, pathEdits)
         let stored = (try? await store.reader.state(key)).flatMap { $0 }
@@ -1440,7 +1443,7 @@ final class AppModel {
         // Builds before the shared context pushed the channel itself; it is now the context (the Chat root), so an
         // upgraded path keeps the same open channel and thread.
         var expected = edits
-        if context.channelId == nil, case .channel(_, let channelId)? = mine.first,
+        if restoreSavedNavigation, context.channelId == nil, case .channel(_, let channelId)? = mine.first,
            let channel = try? await store.reader.channel(workspaceId: workspace ?? "", id: channelId),
            key == chatPathKey, edits == (contextEdits, pathEdits) {
             setContext(WorkContext(scopeId: channel.scopeId, channelId: channel.id), resetChat: false)
@@ -1448,6 +1451,12 @@ final class AppModel {
         }
         guard key == chatPathKey, expected == (contextEdits, pathEdits) else { return }
         restoringPath = true
+        if !restoreSavedNavigation {
+            // Cold launch stays on Home. Keep the saved conversation available for deliberate resume, without
+            // adopting its channel or presenting it over an explicit link/notification destination.
+            chatPath = []
+            restoredThread = (focus ?? mine.lazy.compactMap(ThreadFocus.init).last).flatMap { $0.workspaceId == workspace ? $0 : nil }
+        } else {
         #if os(macOS)
         // A saved thread may contain the content that made the previous process unresponsive. Start with the
         // underlying channel usable, and let the reader explicitly resume. Do not rewrite the saved route or drafts.
@@ -1458,6 +1467,7 @@ final class AppModel {
         chatPath = mine.filter { if case .thread(_, let channelId, _) = $0 { channelId == context.channelId } else { false } }
         if let focus, focus.workspaceId == workspace { focusedThread = focus }
         #endif
+        }
         restoringPath = false
     }
 
@@ -1556,14 +1566,14 @@ final class AppModel {
         Task { try? await store.writer.setState(key, encoded) }
     }
 
-    private func restoreContext() async {
+    private func restoreContext(restoreSavedNavigation: Bool = true) async {
         guard let store, let connection, let key = contextKey, let workspace = selectedWorkspaceId ?? selectedWorkspace?.id else { return }
         let edits = contextEdits
         if let fixture, fixture.slowContextRestore { try? await Task.sleep(for: .seconds(1)) }
         let stored = WorkContext.decode((try? await store.reader.state(key)) ?? nil) ?? .home
         guard key == contextKey else { return }   // the workspace changed while reading
         // A context chosen while reading (or by a newer restore's legacy-path upgrade) wins over the stored one.
-        if edits == contextEdits { context = stored }
+        if restoreSavedNavigation, edits == contextEdits { context = stored }
         contextRestores += 1
         navigationWorkspaceId = workspace
         observeNavigation(connection: connection, workspaceId: workspace)
@@ -1578,7 +1588,7 @@ final class AppModel {
         let collapsedKey = WorkspaceSync.collapsedKey(connectionId: connection.id, workspaceId: workspaceId)
         let viewer = connection.signerNpub
         navigation.start(store: store, matches: { key in
-            ([.scopes, .channels, .viewStates, .tasks, .docs, .threads, .messages, .members].contains(key.table) && key.workspaceId == workspaceId) || key.table == .appState
+            ([.scopes, .channels, .viewStates, .tasks, .docs, .threads, .messages, .members, .attentionPreferences].contains(key.table) && key.workspaceId == workspaceId) || key.table == .appState
                 || key.table == .profiles
         }) {
             async let scopes = store.reader.scopes(workspaceId: workspaceId)
@@ -1949,11 +1959,13 @@ extension AppModel {
         }
     }
 
-    func activateWorkspace(_ entry: EnabledWorkspaceEntry) async {
+    func activateWorkspace(_ entry: EnabledWorkspaceEntry, restoreSavedNavigation: Bool = true) async {
         guard entry.enabled else { return }
         do { try await ensureRuntime(entry) } catch { notice = error.localizedDescription; return }
         guard let runtime = entry.runtime, entry.enabled else { return }
         if selectedWorkspaceBoundary == entry.boundary, store === runtime.store { return }
+        let restoreSavedNavigation = restoreSavedNavigation && hasActivatedWorkspaceNavigation
+        hasActivatedWorkspaceNavigation = true
         // Stop UI observers before swapping the selected store; live sync for other entries continues.
         rememberSectionNavigation()
         activeBoundaryId = entry.id
@@ -1969,7 +1981,7 @@ extension AppModel {
         notificationActions = NotificationActions(store: runtime.store, writes: runtime.writes)
         profiles = ProfileSync(store: runtime.store, engine: runtime.engine, source: workspaceProfileSource ?? UnreachableProfiles())
         observeWorkspaces(entry.connection)
-        await restoreContext(); await restoreChatPath()
+        await restoreContext(restoreSavedNavigation: restoreSavedNavigation); await restoreChatPath(restoreSavedNavigation: restoreSavedNavigation)
         if selectedWorkspaceBoundary == entry.boundary, let saved = sectionMemories[entry.id] {
             deckPath = saved[.deck] ?? []; tasksPath = saved[.tasks] ?? []; docsPath = saved[.docs] ?? []
             filesPath = saved[.files] ?? []; agentsPath = saved[.agents] ?? []; contextPath = saved[.context] ?? []; toolboxPath = saved[.toolbox] ?? []

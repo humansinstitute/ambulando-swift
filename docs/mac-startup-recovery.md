@@ -1,9 +1,10 @@
 # Mac startup recovery
 
-The Mac opens the underlying workspace screen before reopening a saved conversation. A banner offers
-**Resume saved thread**. Choosing it opens the normal Thread view with its existing Reply draft. Closing
-the resumed thread returns to the screen underneath. Deliberately opening other threads still works normally.
-The iPhone and iPad keep their existing automatic thread restoration.
+Ordinary cold startup opens workspace Home. A banner offers **Resume saved thread** when a conversation
+was left open. Choosing it opens the normal Thread view with its existing Reply draft. Closing the resumed
+thread returns to the screen underneath. Deliberate notification/reference navigation and normal in-session
+navigation retain their existing dispatchers. See [Home startup and Mac sidebar](home-startup.md).
+The shared Swift startup source applies to iPhone/iPad too; their build/device acceptance remains pending.
 
 Startup reads the saved thread route without deleting or rewriting it. Channel and reply drafts, staged
 attachments, outbox messages, identity, connection and preferences keep their existing storage. Ignoring the
@@ -21,22 +22,29 @@ running Ambulando process with Activity Monitor's **Sample Process** for diagnos
 Build the isolated Test app:
 
 ```sh
-xcodebuild -project Ambulando.xcodeproj -scheme AmbulandoMacTest \
+xcodebuild -project Ambulando.xcodeproj -scheme AmbulandoMac -configuration Test \
   -destination platform=macOS -derivedDataPath build/test-mac \
-  -skipPackagePluginValidation ARCHS=arm64 build
+  -skipPackagePluginValidation ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+  SWIFT_OPTIMIZATION_LEVEL=-Onone build
 ```
 
 Run the executable with `-AmbulandoMacThreadRegression -AmbulandoMacStartupThreadCheck` and these additional
 flags, in order, waiting for each process to exit successfully:
 
 1. `-AmbulandoFixtureReset -AmbulandoMacStartupThreadSeed` seeds a channel draft, an empty thread and a reply draft.
-2. `-AmbulandoMacStartupThreadResume -AmbulandoMacStartupThreadKeepDeferred` checks that launch leaves the channel
-   usable, keeps the stored route and both drafts, and exposes the resume action. Run twice to cover ignoring it.
+2. `-AmbulandoMacStartupThreadResume -AmbulandoMacStartupThreadKeepDeferred` checks Home before deliberate
+   navigation to Chat, keeps the stored route and both drafts, and exposes the resume action. Run twice to cover ignoring it.
 3. `-AmbulandoMacStartupThreadResume` presses the real resume button, verifies the reply draft, closes the thread
    and checks the channel draft. It also switches workspaces and back to check banner ownership. The button's
    accessibility action is exercised; external hardware key delivery is not established by this harness.
-4. `-AmbulandoFixtureReset` exercises deliberate opening, native keyboard focus, editing, close/reopen and durable
+4. `-AmbulandoMacStartupThreadClosed -AmbulandoFixtureOffline -AmbulandoFixtureSlowContextRestore` checks Home
+   after the prior process closed its conversation, cached reference navigation and deliberate notification navigation
+   during a delayed local restore.
+5. `-AmbulandoFixtureReset` exercises deliberate opening, native keyboard focus, editing, close/reopen and durable
    reply edits in fresh sample data.
+
+Each run also checks the native sidebar divider, retained width, hide/reveal and compact controls. The seed leaves
+268 points as a known checkpoint for subsequent process-relaunch checks; reset runs start at the 228-point default.
 
 Only the dedicated Test bundle uses a stable `startup-thread-regression` fixture namespace for this check;
 ordinary regression runs retain disposable databases. The fixture reset applies only to isolated sample data.

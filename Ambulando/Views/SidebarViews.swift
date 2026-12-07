@@ -205,6 +205,7 @@ private struct SidebarShortcut<Icon: View>: View {
     let title: String
     let selected: Bool
     let identifier: String
+    var unread = false
     @ViewBuilder let icon: Icon
     let action: () -> Void
 
@@ -222,9 +223,10 @@ private struct SidebarShortcut<Icon: View>: View {
                 #else
                 icon
                 #endif
-                Text(title).font(.amb(.subheadline).weight(selected ? .bold : .semibold))
+                Text(title).font(.amb(.subheadline).weight(selected || unread ? .bold : .semibold))
                     .foregroundStyle(selected ? Amb.selectedForeground : Amb.foreground)
                 Spacer()
+                if unread { Circle().fill(Amb.primary).frame(width: 7, height: 7).accessibilityHidden(true) }
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
             .frame(minHeight: 36)
@@ -247,7 +249,7 @@ private struct SidebarShortcut<Icon: View>: View {
                 .allowsHitTesting(false)
         }
         #endif
-        .accessibilityLabel(title)
+        .accessibilityLabel(title + (unread ? ", unread" : ""))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
@@ -299,7 +301,12 @@ struct SidebarContent: View {
                 Divider().padding(.vertical, 4)
                 SidebarHeading(text: "Solo")
                 let cos = model.activeChiefOfStaffModel
-                SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false, identifier: "sidebar.chiefOfStaff.dm") {
+                let chiefChannel = try? ChiefOfStaffOntologyLogic.existingDeckChannel(
+                    workspaceId: model.selectedWorkspace?.id ?? "", scopes: groups.map(\.scope),
+                    channels: groups.flatMap(\.channels), viewerNpub: model.connection?.signerNpub ?? "",
+                    agentNpub: cos?.assignedAgentNpub ?? "")
+                SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false,
+                                identifier: "sidebar.chiefOfStaff.dm", unread: chiefChannel.map { nav.unread.contains($0.id) } ?? false) {
                     Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
                 } action: {
                     #if os(macOS)

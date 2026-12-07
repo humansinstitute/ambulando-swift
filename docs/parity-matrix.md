@@ -214,6 +214,23 @@ Android delivery is coordinated first on the approved feature task. Web and
 iPhone navigation catch-up remains pending. Local Mac source/fixture verification
 is separate from installation and authenticated MacBook acceptance.
 
+## Assigned-agent unread and Deck new chat
+
+The Solo assigned-agent shortcut reads the standard local channel attention projection for the viewer's exact
+active two-party DM in the selected workspace. It shows bold text and the usual purple unread dot; existing
+viewed-state acknowledgements clear it. Ambiguous channels fail closed, and changing attention preferences
+refreshes the projection. No network hydration or new read semantics are introduced.
+
+Mac Deck shares Chats' purple floating action and opens the existing composer with the current scope/channel.
+Cancellation preserves Deck context; workspace-wide composition requires choosing a channel. The native
+`-AmbulandoMacDeckComposerCheck` covers the action at narrow/wide widths, channel selection and draft recovery.
+`ChiefOfStaffTests`, `UnreadAttentionTests` and `AttentionTypesTests` cover local read transitions, persisted
+acknowledgements, workspace isolation, ambiguity, muted attention and preference projection.
+
+Android's implementation seam was confirmed before Mac parity was finalized. The shared sidebar correction
+also applies to iPhone source; iPhone build/device delivery and web parity remain pending nightly validation.
+Mac source/build checks do not establish an installed update or live-account verification on Pete's MacBook.
+
 ## Simplified Add workspace (Mac)
 
 First-run Connect and the chooser's "Add a workspace" sheet share one flow: paste or choose a QR image (codes parse

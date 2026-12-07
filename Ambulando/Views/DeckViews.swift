@@ -105,6 +105,26 @@ struct DeckView: View {
     #endif
 }
 
+/// Shared Chats/Deck action: presentation and accessibility stay identical on both surfaces.
+struct NewConversationButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "plus").font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(Amb.primaryForeground)
+                .frame(width: DeckLayout.newThreadButton, height: DeckLayout.newThreadButton)
+                .background(Amb.primaryButton, in: Circle())
+                .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("New thread")
+        .accessibilityLabel("New thread")
+        .accessibilityHint("Starts a new thread in the current scope or channel")
+    }
+}
+
 #if os(iOS)
 /// Deck's floating New thread button (lower right, above the page dots): starts a thread in the context Deck shows.
 private struct DeckNewThreadButton: View {
@@ -1072,6 +1092,14 @@ private struct MacDeckDashboard: View {
             }
         }
         .accessibilityElement(children: .contain)
+        .overlay(alignment: .bottomTrailing) {
+            NewConversationButton {
+                model.threadCreationFromChat = false
+                model.composingThread = true
+            }
+            .accessibilityIdentifier("deck.fab.new")
+            .padding(20)
+        }
         .accessibilityIdentifier("deck.desktop")
     }
 }

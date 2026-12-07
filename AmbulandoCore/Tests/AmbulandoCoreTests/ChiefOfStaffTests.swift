@@ -350,7 +350,7 @@ import Testing
         #expect(ChiefOfStaffOntologyLogic.searchTopics(topics: applied.topics, evidence: applied.evidence, query: "Legacy", includeArchived: true).map(\.id) == ["topic_c"])
     }
 
-    @Test func viewerOwnDirectMessageResolutionNeverLeaksOtherDMs() throws {
+    @Test func viewerOwnDirectMessageResolutionNeverLeaksOtherDMs() async throws {
         let dmScope = ScopeRecord(workspaceId: wsId, id: dmScopeId, name: "Direct Messages", kind: "dm", updatedAt: nowIso,
                                   raw: try rawJSON(["id": dmScopeId, "workspace_id": wsId, "name": "Direct Messages", "kind": "dm"]))
         let workScope = ScopeRecord(workspaceId: wsId, id: scopeId, name: "Work", kind: "scope", updatedAt: nowIso,
@@ -392,6 +392,29 @@ import Testing
         let deck = try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: wsId,
             scopes: [dmScope, workScope], channels: [otherUserDm, viewerOwnDm], viewerNpub: memberNpub, agentNpub: agentNpub)
         #expect(deck?.id == viewerOwnDm.id)
+
+        // The sidebar consumes the same local attention projection as ordinary channels.
+        // Own activity is already acknowledged; incoming activity lights the dot until existing read semantics clear it.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try LocalStore(directory: directory)
+        func state(_ activity: Int, viewed: Int) -> ViewStateRecord {
+            .init(workspaceId: wsId, resourceType: .thread, resourceId: "chief-chat", scopeId: dmScopeId,
+                  channelId: viewerOwnDm.id, activityVersion: activity, viewedActivityVersion: viewed, updatedAt: nowIso)
+        }
+        try await store.writer.upsertViewStates(workspaceId: wsId, [state(1, viewed: 1)])
+        #expect(try await store.reader.unreadChannelIds(workspaceId: wsId).contains(deck!.id) == false)
+        try await store.writer.upsertViewStates(workspaceId: wsId, [state(2, viewed: 1)])
+        #expect(try await store.reader.unreadChannelIds(workspaceId: wsId).contains(deck!.id))
+        #expect(try await store.reader.unreadChannelIds(workspaceId: "different").isEmpty)
+        try await store.writer.markViewedLocally(workspaceId: wsId, [(.thread, "chief-chat", 2)])
+        #expect(try await store.reader.unreadChannelIds(workspaceId: wsId).isEmpty)
+        // Offline reopen and a stale sync retain the local acknowledgement.
+        let reopened = try LocalStore(directory: directory)
+        try await reopened.writer.upsertViewStates(workspaceId: wsId, [state(2, viewed: 1)])
+        #expect(try await reopened.reader.unreadChannelIds(workspaceId: wsId).isEmpty)
+        try await reopened.writer.upsertViewStates(workspaceId: wsId, [state(3, viewed: 2)])
+        #expect(try await reopened.reader.unreadChannelIds(workspaceId: wsId).contains(deck!.id))
         #expect(try ChiefOfStaffOntologyLogic.existingDeckChannel(workspaceId: "different",
             scopes: [dmScope], channels: [viewerOwnDm], viewerNpub: memberNpub, agentNpub: agentNpub) == nil)
         let duplicate = try dmChannel("c0000000-0000-4000-8000-000000000007", scope: dmScopeId, participants: [memberNpub, agentNpub])

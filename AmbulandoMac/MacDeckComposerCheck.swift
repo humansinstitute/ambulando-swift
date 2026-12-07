@@ -10,7 +10,24 @@ extension MacThreadRegression {
         }
         let object = fixture.tower.work.seedObject(png, contentType: "image/png", name: "composer-check.png")
         model.selectContext(.home); await settle()
-        try press(window, "deck.inbox.new"); await settle()
+        let context = model.context
+        for width in [760.0, 1400.0] {
+            window.setContentSize(NSSize(width: width, height: 900)); await settle()
+            guard let action = find(window, "deck.fab.new"), let content = window.contentView else {
+                throw Failure(description: "Deck floating action is missing")
+            }
+            let actionFrame = frame(of: action)
+            let contentFrame = window.convertToScreen(content.convert(content.bounds, to: nil))
+            try require(contentFrame.contains(actionFrame), "floating action stays inside the visible window")
+            try require((content.bounds.width < 850) == (width < 850), "native check crosses the compact/wide Deck layout boundary")
+            try snapshot(window, model: model, name: "deck-new-chat-\(Int(width))")
+            try press(window, "deck.fab.new"); await settle()
+            try require(model.composingThread && !model.threadCreationFromChat, "Deck floating action opens the shared Deck composer")
+            try require(find(window, "composer.field") == nil, "workspace context requires a valid channel")
+            try press(window, "deck.compose.cancel"); await settle()
+            try require(model.context == context && model.mode == .deck, "cancel preserves Deck context at narrow and wide widths")
+        }
+        try press(window, "deck.fab.new"); await settle()
         try require(find(window, "composer.field") == nil, "Home asks for a channel before composing")
         try press(window, "deck.compose.option.\(FixtureTower.generalChannel)"); await settle()
         try require(find(window, "composer.field") != nil, "explicit channel choice opens the composer")

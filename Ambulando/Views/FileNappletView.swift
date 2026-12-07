@@ -2,6 +2,14 @@ import AmbulandoCore
 import SwiftUI
 import WebKit
 
+private var dailyTrackerResource: String {
+    #if os(macOS)
+    "daily-metrics-record"
+    #else
+    "daily-tracker-v1"
+    #endif
+}
+
 /// Verified tracker reads can restore from sealed local content. Unsaved draft DOM stays in memory.
 @MainActor @Observable
 final class FileNappletHost {
@@ -16,8 +24,12 @@ final class FileNappletHost {
     private var writable: Bool?
     private var task: Task<Void, Never>?
     private var closed = false
+    private var showingLocal = false
+    private var editGeneration = 0
     private var queuedRead: FileNappletRequest?
     let read: () async throws -> FileNappletData
+    var authorization: (() async throws -> FileNappletData)?
+    var reload: (() async throws -> FileNappletData)?
     let save: (String, Data) async throws -> FileNappletData
     init(cachedData: FileNappletData? = nil, read: @escaping () async throws -> FileNappletData, save: @escaping (String, Data) async throws -> FileNappletData) {
         self.cachedData = cachedData; self.read = read; self.save = save
@@ -42,10 +54,12 @@ final class FileNappletHost {
         task = Task { [weak self] in
             guard let self else { return }
             do {
-                let access = try await read()
+                let access: FileNappletData
+                if let authorization { access = try await authorization() } else { access = try await read() }
                 guard !Task.isCancelled, !closed else { return }
                 if let writable, writable != access.canWrite { destroy("Permissions changed. Reopen the napplet."); return }
                 pending = false // Successful reauthorization preserves DOM, original base and draft.
+                if showingLocal && !dirty { receiveUpdate(access) }
                 if let next = queuedRead { queuedRead = nil; receive(next) }
             } catch {
                 pending = false
@@ -57,12 +71,20 @@ final class FileNappletHost {
         guard !closed, !dirty, !pending, !writing else { return nil }
         do {
             let data = try await read()
-            guard !closed, !dirty, !pending, !writing, data.versionId != base else { return nil }
+            guard !closed, !dirty, !pending, !writing, (data.versionId != base || showingLocal) else { return nil }
             return data
         } catch {
             if CachedContentFailure.invalidates(error) { destroy("Code or access changed. Reopen the napplet.") }
             return nil
         }
+    }
+    func receiveUpdate(_ data: FileNappletData) {
+        guard !closed, !dirty, !pending, !writing, let page else { return }
+        base = data.versionId; delivered = data.bytes; writable = data.canWrite; showingLocal = data.restoredLocal
+        page.send(["type": "wingman-napplet-result", "version": 1, "session": page.session,
+                   "requestId": "tracker_update", "status": "ready", "baseVersionId": data.versionId,
+                   "value": (try? JSONSerialization.jsonObject(with: data.bytes)) ?? [:],
+                   "canWrite": data.canWrite, "privacy": "self-channel", "needsRetry": data.needsRetry, "restoredLocal": data.restoredLocal])
     }
     func interceptNavigation(_ action: @escaping () -> Void, discard: (@escaping () -> Void) -> Void) -> Bool {
         if writing { return true }
@@ -71,7 +93,7 @@ final class FileNappletHost {
     }
     private func receive(_ request: FileNappletRequest) {
         guard !closed, let page else { return }
-        if request.operation == "dirty" { dirty = request.dirty == true; return }
+        if request.operation == "dirty" { editGeneration += 1; dirty = request.dirty == true; return }
         guard !pending, !writing else {
             if request.operation == "read" { queuedRead = request }
             else { reply(request.id, code: "unavailable") }
@@ -86,20 +108,24 @@ final class FileNappletHost {
         }
         page.ready = true; page.visible = true
         pending = true; writing = request.operation == "save"
+        let generation = editGeneration
         task = Task { [weak self] in
             guard let self else { return }
             do {
                 let data: FileNappletData
                 if let bytes = request.value, let base = request.base { data = try await save(base, bytes) }
+                else if request.discardDraft, let reload { data = try await reload() }
                 else if let cached = cachedData { cachedData = nil; data = cached }
                 else { data = try await read() }
                 guard !Task.isCancelled, !closed, self.page === page else { return }
-                self.base = data.versionId; delivered = data.bytes; writable = data.canWrite; pending = false; writing = false
-                if request.operation == "save" { dirty = false }
+                self.base = data.versionId; delivered = data.bytes; writable = data.canWrite; showingLocal = data.restoredLocal; pending = false; writing = false
+                if request.operation == "save", generation == editGeneration { dirty = false }
+                if data.needsRetry { dirty = true }
                 page.send(["type": "wingman-napplet-result", "version": 1, "session": page.session, "requestId": request.id,
                            "status": "ready", "baseVersionId": data.versionId, "value": try JSONSerialization.jsonObject(with: data.bytes),
-                           "canWrite": data.canWrite, "privacy": "self-channel"])
+                           "canWrite": data.canWrite, "privacy": "self-channel", "needsRetry": data.needsRetry, "restoredLocal": data.restoredLocal])
                 if let next = queuedRead { queuedRead = nil; receive(next) }
+                else if showingLocal && !dirty { reauthorize() }
             } catch FileNappletError.conflict {
                 pending = false; writing = false; reply(request.id, code: "conflict")
             } catch {
@@ -175,7 +201,7 @@ struct TrackerHTMLFileView: View {
                 ProgressView("Updating app code…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let host, let page = host.page {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("Napplet · personal channel data", systemImage: "lock.shield").font(.amb(.caption))
+                    Label(code.map { DailyMetricsRecording.recognizes($0) } == true ? "Napplet · private database" : "Napplet · personal channel data", systemImage: "lock.shield").font(.amb(.caption))
                     if updateAvailable {
                         Button("Update app") { confirm("update") }
                             .disabled(host.writing || host.pending || !model.isUnlocked)
@@ -191,9 +217,9 @@ struct TrackerHTMLFileView: View {
                 }.padding(8).disabled(updating)
                 if let rememberNotice { Text(rememberNotice).font(.amb(.caption)).padding(8).accessibilityIdentifier("napplet.remember-notice") }
                 FileNappletWebView(page: page).id(page.session)
-                    .opacity(!host.pending && scenePhase == .active ? 1 : 0)
-                    .allowsHitTesting(!host.pending && scenePhase == .active)
-                    .overlay { if host.pending { ProgressView("Verifying access…") } }
+                    .opacity(scenePhase == .active ? 1 : 0)
+                    .allowsHitTesting(scenePhase == .active)
+                    .overlay { if host.pending && !page.ready { ProgressView("Verifying access…") } }
             } else if let message = host?.failure ?? failure {
                 EmptyNote(title: "Napplet unavailable", systemImage: "lock", detail: message)
                 Button("Reopen") { reopen += 1 }
@@ -201,7 +227,7 @@ struct TrackerHTMLFileView: View {
                 if code.binding != nil {
                     VStack(spacing: 16) {
                         Label("Allow this napplet to use your tracker data?", systemImage: "lock.shield").font(.amb(.headline))
-                        Text("This code can read and save its bound JSON File in your personal channel. Authorized NStack administrators and storage operators may still access it. Only enable code you trust.")
+                        Text(DailyMetricsRecording.recognizes(code) ? "This code imports its bound tracker File into your actor-private NStack database and records changes there. Original Files and history are preserved. Only enable code you trust." : "This code can read and save its bound JSON File in your personal channel. Authorized NStack administrators and storage operators may still access it. Only enable code you trust.")
                         if receipt?.canWrite == false { Text("Your current data access is read-only.").font(.amb(.caption)) }
                         Text("Approval is remembered on this device for this code and data access. You can forget it in the app controls.").font(.amb(.caption))
                         Button("Trust and open") { Task { await approve(code) } }.disabled(approving).accessibilityIdentifier("napplet.approve")
@@ -302,7 +328,7 @@ struct TrackerHTMLFileView: View {
                 let access = try await sync.readFileNapplet(connection, workspace, fileId: file.id, code: result)
                 guard !Task.isCancelled, model.wikiContextEpoch == epoch, model.canRead, model.selectedWorkspaceId == workspace.id else { return }
                 let candidate = try FileNappletTrustReceipt(connection: connection, workspace: workspace, codeFile: file.id, code: result, canWrite: access.canWrite)
-                if let url = Bundle.main.url(forResource: "daily-tracker-v1", withExtension: "html"),
+                if let url = Bundle.main.url(forResource: dailyTrackerResource, withExtension: "html"),
                    let template = try? Data(contentsOf: url), SHA256Hex.of(template) != result.sha256 {
                     updateAvailable = (try? await sync.canUpdateDailyTracker(connection, workspace, fileId: file.id, code: result)) == true
                 }
@@ -330,7 +356,7 @@ struct TrackerHTMLFileView: View {
                 try await Task.sleep(for: .seconds(30))
                 guard model.wikiContextEpoch == epoch, model.canRead else { break }
                 if scenePhase == .active {
-                    if let data = await host?.updatedRead(), let code { start(code, cached: data, replaceWhenReady: true) }
+                    if let data = await host?.updatedRead() { host?.receiveUpdate(data) }
                     else { host?.reauthorize() }
                 }
             }
@@ -365,15 +391,28 @@ struct TrackerHTMLFileView: View {
         let approvedWrite = receipt?.canWrite
         let epoch = model.wikiContextEpoch
         let current: () -> Bool = { model.isUnlocked && model.wikiContextEpoch == epoch && model.selectedWorkspaceId == workspace.id }
-        let host = FileNappletHost(cachedData: cached, read: {
+        #if os(macOS)
+        let rows: DailyMetricsSession?
+        do { rows = DailyMetricsRecording.recognizes(code) ? try sync.dailyMetricsSession(connection, workspace, fileId: file.id, code: code) : nil }
+        catch { failure = "Private database could not be opened. Original Files are preserved."; return }
+        #else
+        if DailyMetricsRecording.recognizes(code) { failure = "This tracker now uses the Mac private database. Open it in the updated Mac app; original Files are preserved."; return }
+        let rows: DailyMetricsSession? = nil
+        #endif
+        let host = FileNappletHost(cachedData: rows == nil ? cached : nil, read: {
             guard current() else { throw CancellationError() }
-            let value = try await sync.readFileNapplet(connection, workspace, fileId: file.id, code: code)
+            let value: FileNappletData
+            if let rows { value = try await sync.readDailyMetrics(rows, workspace: workspace.id, fileId: file.id) }
+            else { value = try await sync.readFileNapplet(connection, workspace, fileId: file.id, code: code) }
             guard current(), value.canWrite == approvedWrite else { throw FileNappletError.unavailable }; return value
         }, save: { base, bytes in
             guard current(), model.isUnlocked, approvedWrite == true else { throw FileNappletError.unavailable }
-            let value = try await sync.saveFileNapplet(connection, workspace, fileId: file.id, code: code, base: base, bytes: bytes)
+            let value: FileNappletData
+            if let rows { value = try await sync.saveDailyMetrics(rows, workspace: workspace.id, fileId: file.id, base: base, bytes: bytes) }
+            else { value = try await sync.saveFileNapplet(connection, workspace, fileId: file.id, code: code, base: base, bytes: bytes) }
             guard current(), value.canWrite == approvedWrite else { throw FileNappletError.unavailable }; return value
         })
+        if let rows { host.authorization = { try await sync.authorizeDailyMetrics(rows, workspace: workspace.id, fileId: file.id) }; host.reload = { try await sync.readDailyMetrics(rows, workspace: workspace.id, fileId: file.id, discard: true) } }
         if replaceWhenReady, let existing = self.host {
             host.open(html: code.html)
             Task {
@@ -409,7 +448,7 @@ struct TrackerHTMLFileView: View {
         guard !updating, updateAvailable, host?.writing != true, host?.pending != true,
               active, scenePhase == .active, model.isUnlocked, let code, let sync = model.sync,
               let connection = model.connection,
-              let url = Bundle.main.url(forResource: "daily-tracker-v1", withExtension: "html"),
+              let url = Bundle.main.url(forResource: dailyTrackerResource, withExtension: "html"),
               let template = try? Data(contentsOf: url) else { return }
         let boundary = context
         updating = true
@@ -531,7 +570,7 @@ struct DailyMetricsAppView: View {
     }
     private func setup() async {
         guard !working, !uncertain, loaded, instances.isEmpty, model.isUnlocked, let c = model.connection, let sync = model.sync,
-              let url = Bundle.main.url(forResource: "daily-tracker-v1", withExtension: "html"), let template = try? Data(contentsOf: url) else { return }
+              let url = Bundle.main.url(forResource: dailyTrackerResource, withExtension: "html"), let template = try? Data(contentsOf: url) else { return }
         let boundary = context
         working = true
         model.fileNappletNavigationOwner = setupOwner

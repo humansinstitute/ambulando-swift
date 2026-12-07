@@ -433,7 +433,22 @@ enum MacThreadRegression {
 
     /// Exercises the restored Thread/Reply surface without modifying production data.
     static func startupThreadCheck(_ window: NSWindow, model: AppModel) async throws {
+        try require(model.workspaceHomeSelected, "ordinary cold launch opens Home before any test navigation")
+        try await homeSidebarCheck(window, model: model)
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacStartupThreadClosed") {
+            try require(model.focusedThread == nil && model.restoredThread == nil, "closed conversation stays closed after process relaunch")
+            model.openRecord(kind: "channel", id: FixtureTower.generalChannel)
+            await settle()
+            try require(model.mode == .chat && model.context.channelId == FixtureTower.generalChannel, "explicit channel reference opens after cold Home launch")
+            try await homeExplicitRouteCheck(model: model)
+            print("HOME_CLOSED_PASS coldHome explicitChannel offlineNavigation"); fflush(stdout)
+            return
+        }
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacStartupThreadResume") {
+            // Home is the launch destination. Deliberately visit Chat before checking its retained draft.
+            model.selectContext(WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel))
+            model.mode = .chat
+            await settle()
             try require(model.focusedThread == nil, "launch must leave the channel usable before resuming")
             try require(model.restoredThread?.threadId == "f1c7bbbb-0000-4000-8000-000000009999", "launch keeps persisted thread identity")
             try require(try textView(window).string == "Keep channel startup draft", "channel draft remains available before resuming")

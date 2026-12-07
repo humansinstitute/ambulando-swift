@@ -8,7 +8,6 @@ import SwiftUI
 /// screen, scroll position, Canvas board position and composer draft. The sidebar context is shared by all of them.
 struct WorkspaceShell: View {
     @Environment(AppModel.self) private var model
-    @SceneStorage("shell.tab") private var storedMode = AppMode.chat.rawValue
     @AppStorage(AppMode.chatPreference) private var showChat = true
     @AppStorage(AppMode.agentsPreference) private var showAgents = false
     @AppStorage(AppMode.contextPreference) private var showContext = false
@@ -71,13 +70,10 @@ struct WorkspaceShell: View {
         // Record mentions in messages and documents open the record in its section and follow its context.
         .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         .onAppear {
-            let stored = AppMode(stored: storedMode)
-            if model.mode != stored { model.mode = stored }
             opened.insert(model.mode)
         }
         .onChange(of: model.mode) { _, mode in
             opened.insert(mode)
-            storedMode = mode.rawValue
         }
         // An optional section turned off in Settings while open: Deck takes its place, as on the web.
         .onChange(of: showAgents) { _, on in if !on && model.mode == .agents { model.mode = .deck } }
