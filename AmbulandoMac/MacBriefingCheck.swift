@@ -17,6 +17,12 @@ extension MacThreadRegression {
                 try await Task.sleep(for: .milliseconds(100))
             }
         }
+        func above(_ window: NSWindow, _ first: String, _ second: String) throws -> Bool {
+            guard let a = find(window, first), let b = find(window, second) else {
+                throw Failure(description: "Missing Home layout section")
+            }
+            return frame(of: a).minY >= frame(of: b).maxY
+        }
         func enabled(_ id: String) -> Bool {
             guard let node = find(window, id) else { return false }
             let selector = NSSelectorFromString("isAccessibilityEnabled")
@@ -29,14 +35,46 @@ extension MacThreadRegression {
             try press(window, "home.briefing.refresh")
             try await wait("refresh completed") { (fixture.tower.offline ? find(window, "home.briefing.error") != nil : sample.paths.count > previousReads) && enabled("home.briefing.refresh") }
         }
+        // Captures contain synthetic fixture prose and use the runner's task-owned ignored directory.
+        func capture(_ name: String) throws {
+            guard let path = ProcessInfo.processInfo.environment["AMBULANDO_BRIEFING_CAPTURE"],
+                  let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            if let png = bitmap.representation(using: .png, properties: [:]) {
+                try png.write(to: URL(fileURLWithPath: path + "-" + name + ".png"))
+            }
+        }
         print("BRIEFING_FIXTURE_DIRECTORY \(fixture.directory.path)"); fflush(stdout)
+        // Initial fixture hydration invalidates private-content epochs. The original Home also reports
+        // an interrupted read in that race; exercise this layout after setup, without retrying a failed load.
+        model.showDeckDashboard()
+        guard let store = model.store else { throw Failure(description: "Missing fixture store") }
+        var epoch = try await store.reader.state("local-content.epoch")
+        var stableSince = Date()
+        let setupDeadline = Date().addingTimeInterval(20)
+        while Date().timeIntervalSince(stableSince) < 1 {
+            guard Date() < setupDeadline else { throw Failure(description: "Fixture access hydration did not settle") }
+            try await Task.sleep(for: .milliseconds(200))
+            let next = try await store.reader.state("local-content.epoch")
+            if next != epoch { epoch = next; stableSince = Date() }
+        }
         window.setContentSize(NSSize(width: 1320, height: 1000)); model.showWorkspaceHome()
         try await wait("published paragraphs") { find(window, "home.briefing.paragraph") != nil }
-        try await wait("saved goals preserved") { find(window, "home.goal") != nil && find(window, "home.briefing.fact") != nil }
-        try require(text("home.briefing.author").contains("Rick"), "briefing shows verified author")
-        try require(text("home.briefing.source").contains("Australia/Perth"), "briefing uses explicit timezone")
-        try require(text("home.briefing.coverage").contains("Synthetic"), "coverage caveat visible")
-        try require(find(window, "home.briefing.link") != nil, "native source link visible")
+        try await wait("saved goals preserved") { find(window, "home.goal") != nil && find(window, "home.latest") != nil }
+        for id in ["author", "source", "coverage", "link", "fact"] {
+            try require(find(window, "home.briefing.\(id)") == nil, "normal briefing excludes \(id)")
+        }
+        func paragraphs(_ object: Any, depth: Int = 0) -> Int {
+            guard depth < 60 else { return 0 }
+            return (value(object, "AXIdentifier") as? String == "home.briefing.paragraph" ? 1 : 0)
+                + children(object).reduce(0) { $0 + paragraphs($1, depth: depth + 1) }
+        }
+        try require(paragraphs(window) == 2, "saved two-paragraph briefing is complete")
+        try require(try above(window, "home.briefing", "home.goals"), "wide briefing precedes goals")
+        let briefingFrame = frame(of: find(window, "home.briefing")!)
+        let updatesFrame = frame(of: find(window, "home.latest")!)
+        try require(updatesFrame.minX > briefingFrame.minX && abs(updatesFrame.maxY - briefingFrame.maxY) < 3, "wide updates start alongside briefing")
+        try capture("wide")
         let next = find(window, "home.briefing.next")!
         let enabledSelector = NSSelectorFromString("isAccessibilityEnabled")
         typealias Enabled = @convention(c) (AnyObject, Selector) -> Bool
@@ -44,10 +82,10 @@ extension MacThreadRegression {
         try require(!unsafeBitCast(next.method(for: enabledSelector), to: Enabled.self)(next, enabledSelector), "history stops at today")
         try press(window, "home.briefing.previous")
         try await wait("history") { !text("home.briefing.day").contains("Today") && find(window, "home.briefing.paragraph") != nil }
-        let historicalDay = text("home.briefing.day"), historicalAuthor = text("home.briefing.author")
+        let historicalDay = text("home.briefing.day"), historicalParagraph = text("home.briefing.paragraph")
         sample.missingToday = true; try await refresh()
         try await wait("selected history after refresh") { enabled("home.briefing.refresh") && find(window, "home.briefing.paragraph") != nil }
-        try require(text("home.briefing.day") == historicalDay && text("home.briefing.author") == historicalAuthor, "refresh retains historical date and generation time when today is absent")
+        try require(text("home.briefing.day") == historicalDay && text("home.briefing.paragraph") == historicalParagraph, "refresh retains historical date and writing when today is absent")
         try require(find(window, "home.briefing.fact") == nil, "historical writing excludes present-day goal facts")
         try press(window, "home.briefing.next")
         try await wait("today") { text("home.briefing.day").contains("Today") }
@@ -70,15 +108,11 @@ extension MacThreadRegression {
         try await Task.sleep(for: .milliseconds(500))
         try require(find(window, "home.briefing.paragraph") != nil && find(window, "home.briefing.refresh") != nil, "narrow Home keeps writing and refresh accessible")
         try await wait("narrow refresh settled") { enabled("home.briefing.refresh") && find(window, "home.briefing.cached") == nil }
-        // Evidence contains only synthetic fixture prose. The runner supplies an already ignored task-owned path.
-        if let path = ProcessInfo.processInfo.environment["AMBULANDO_BRIEFING_CAPTURE"], let view = window.contentView,
-           let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            if let png = bitmap.representation(using: .png, properties: [:]) { try png.write(to: URL(fileURLWithPath: path)) }
-        }
+        try require(try above(window, "home.briefing", "home.goals") && above(window, "home.goals", "home.latest"), "narrow order is briefing, goals, updates")
+        try capture("narrow")
         model.selectWorkspace(FixtureTower.lab); model.showWorkspaceHome()
         try await wait("other workspace isolation") { model.selectedWorkspace?.id == FixtureTower.lab && find(window, "home.briefing.paragraph") == nil }
-        print("PASS briefing: real SwiftUI private reader, author/timezone/coverage/native links, bounded dated history retained across refresh and new-today arrival, missing-today stale link, offline verified cache, unsafe access clears writing, recovery, saved-goal facts preserved, narrow Home, workspace isolation")
+        print("PASS briefing: real SwiftUI private reader, paragraph-only presentation, wide alignment and narrow order, bounded dated history retained across refresh and new-today arrival, missing-today stale link, offline verified cache, unsafe access clears writing, recovery, goal cards preserved, narrow Home, workspace isolation")
     }
 }
 #endif

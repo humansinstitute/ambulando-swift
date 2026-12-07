@@ -27,9 +27,11 @@ list to read the current journal. The publisher uses absent-date CAS insertion a
 ## Display and recovery
 
 Dates and the daily 05:30 boundary use Australia/Perth independently of the Mac’s timezone. Historical paragraphs
-remain the saved analysis for that selected date; current goal facts are shown separately and cannot reconstruct
-historical briefings. Today is the newest selectable day. Author, generation time and native record links retain
-source context; opening a link grants no additional access.
+remain the saved analysis for that selected date. Today is the newest selectable day. Mac source build 207 shows
+only the saved one or two paragraphs with heading, selected date, history and refresh controls. It omits normal
+schedule/privacy labels, byline, coverage notes, source links and duplicate current-goal facts. The immutable source
+journal retains all metadata and links. On wide Home, briefing sits above Goals and Latest Updates starts at the top
+of the right sidebar; narrow Home stacks briefing, Goals, then updates. Welcome and goal-card behavior are unchanged.
 
 Loading, no entry yet, unavailable, cached and stale states must be explicit. A previous day is never relabelled today.
 A verified encrypted snapshot can support offline reading for its exact account/backend/workspace/application

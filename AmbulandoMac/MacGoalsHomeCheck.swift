@@ -137,8 +137,8 @@ extension MacThreadRegression {
                         "ranked goals first, in focus order")
             try require(order[3].hasPrefix("Read twelve books") && order[3].hasSuffix("Out of focus") && order[4].hasPrefix("Tidy the garden"),
                         "unranked goals after, by target date, marked out of focus")
-            try require(!all(window, "home.briefing.fact").isEmpty, "briefing lists facts from saved goals")
-            try require((find(window, "home.briefing.source").map(label) ?? "").contains("05:30 daily"), "briefing labels its schedule and keeps saved-goal facts separate")
+            try require(all(window, "home.briefing.fact").isEmpty, "briefing does not duplicate goal facts")
+            try require(find(window, "home.briefing.source") == nil, "normal briefing omits schedule metadata")
             try await wait("latest chats") { !all(window, "home.latest.chat").isEmpty }
             try require(all(window, "home.latest.chat").count <= 10, "at most ten latest updates")
             try snapshot(window, model: model, name: "home-all-goals")
@@ -434,7 +434,7 @@ extension MacThreadRegression {
             print("PASS goals form: focus starts in Name, Return Name→description, multiline Return, visible caret, Tab/Shift-Tab through every field with dates unset and set, keyboard-set dates, checkbox clears, invalid dates block Create, ⌘Return saves from the description and a date, Escape cancels from Name, description and a date")
             return
         }
-        print("PASS goals home: Home (not Deck) with goals in focus order, briefing from saved goals, latest chats, narrow layout, one-write reorder, Deck tab separate, goal detail; form focus starts in Name, Return moves Name→description, Return is a newline in the description, visible caret, Tab/Shift-Tab through every field with dates unset and set, keyboard-set dates, invalid dates block Create, ⌘Return saves from the description and a date, Escape cancels from Name, description and a date")
+        print("PASS goals home: Home (not Deck) with goals in focus order, paragraph-only briefing, latest chats, narrow layout, one-write reorder, Deck tab separate, goal detail; form focus starts in Name, Return moves Name→description, Return is a newline in the description, visible caret, Tab/Shift-Tab through every field with dates unset and set, keyboard-set dates, invalid dates block Create, ⌘Return saves from the description and a date, Escape cancels from Name, description and a date")
     }
 
     private static func textFields(in view: NSView) -> [NSTextField] {

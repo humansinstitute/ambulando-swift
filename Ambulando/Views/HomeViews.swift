@@ -2,10 +2,8 @@
 import AmbulandoCore
 import SwiftUI
 
-/// Home on the Mac (Ambulando-Next board v3): the welcome row, then the owner's goals in focus order on the left (the
-/// first three prominent, later ones quieter but readable; drag or use a goal's menu to choose which are in focus), and
-/// the Daily Briefing with the five latest active chats on the right. Narrow windows stack the columns. The Deck
-/// dashboard stays in the Deck section; a goal opens its detail on top of Home, so Back returns here.
+/// Mac Home keeps the dated briefing above focused goals, with Latest updates alongside.
+/// Narrow windows stack briefing, goals and updates below the unchanged welcome row.
 struct HomeView: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
@@ -18,16 +16,17 @@ struct HomeView: View {
                     MacDeckWelcome(workspace: workspace, store: store, compact: !wide).frame(height: wide ? 170 : 260)
                     if wide {
                         HStack(alignment: .top, spacing: 32) {
-                            HomeGoalsSection(workspace: workspace).frame(maxWidth: .infinity, alignment: .topLeading)
-                            VStack(alignment: .leading, spacing: 32) {
+                            VStack(alignment: .leading, spacing: 24) {
                                 HomeBriefing(workspace: workspace)
-                                HomeLatestUpdates(workspace: workspace, store: store)
+                                HomeGoalsSection(workspace: workspace)
                             }
-                            .frame(width: min(440, geometry.size.width * 0.38))
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                            HomeLatestUpdates(workspace: workspace, store: store)
+                                .frame(width: min(440, geometry.size.width * 0.38), alignment: .topLeading)
                         }
                     } else {
-                        HomeGoalsSection(workspace: workspace)
                         HomeBriefing(workspace: workspace)
+                        HomeGoalsSection(workspace: workspace)
                         HomeLatestUpdates(workspace: workspace, store: store)
                     }
                 }
@@ -237,7 +236,7 @@ struct GoalProgressDots: View {
     }
 }
 
-/// Rick's immutable dated writing, with current saved-goal facts clearly distinguished below it.
+/// Rick's saved dated paragraphs; journal metadata remains in the private source record.
 private struct HomeBriefing: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -273,8 +272,6 @@ private struct HomeBriefing: View {
                         .buttonStyle(.borderless).disabled(current?.loading != false)
                         .accessibilityLabel("Refresh briefing").accessibilityIdentifier("home.briefing.refresh")
                 }
-                line("05:30 daily · Australia/Perth · Private to you and Rick")
-                    .accessibilityIdentifier("home.briefing.source")
                 if let current {
                     if current.loading { line(current.snapshot == nil ? "Loading Rick’s briefing…" : "Checking for the latest briefing…") }
                     if let error = current.error { line(error).accessibilityIdentifier("home.briefing.error") }
@@ -284,23 +281,9 @@ private struct HomeBriefing: View {
                                 .accessibilityIdentifier("home.briefing.cached")
                         }
                         if let entry = saved.journal.entries[day] {
-                            Text("By \(saved.authorLabel) · \(DailyBriefing.timestamp(entry.generatedAt).map(stamp) ?? entry.generatedAt)")
-                                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                                .accessibilityIdentifier("home.briefing.author")
                             ForEach(Array(entry.paragraphs.enumerated()), id: \.offset) { _, paragraph in
                                 Text(paragraph).font(.amb(.subheadline)).foregroundStyle(Amb.foreground).textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("home.briefing.paragraph")
-                            }
-                            if let note = entry.coverageNote, !note.isEmpty {
-                                line(note).accessibilityIdentifier("home.briefing.coverage")
-                            }
-                            ForEach(Array(entry.links.enumerated()), id: \.offset) { _, link in
-                                Button(link.label) {
-                                    guard model.selectedWorkspace?.id == workspace.id, current != nil else { return }
-                                    model.openRecord(kind: link.type, id: link.recordId)
-                                }
-                                    .buttonStyle(.link).font(.amb(.subheadline))
-                                    .accessibilityIdentifier("home.briefing.link")
                             }
                         } else {
                             line(day == today ? (due ? "Rick’s briefing has not been published for today." : "Rick’s morning briefing is due at 05:30 Perth.") : "No saved briefing for this day.")
@@ -314,17 +297,6 @@ private struct HomeBriefing: View {
                         line("Rick’s briefing is not available yet.").accessibilityIdentifier("home.briefing.empty")
                     }
                 } else { line(model.isUnlocked ? "Rick’s private briefing is unavailable for this workspace." : "Unlock to read your private briefing.") }
-                // These are present-day saved facts, never a fabricated entry or a reconstruction of past analysis.
-                if day == today, let goals = model.goalsModel(for: workspace), goals.loaded {
-                    let facts = GoalBriefing.facts(goals.goals, day: today, today: today, focus: HomeFocus.count)
-                    if !facts.isEmpty {
-                        Divider()
-                        Text("Current saved-goal facts").font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(facts.enumerated()), id: \.offset) { _, fact in factRow(fact) }
-                        }
-                    }
-                }
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,28 +332,6 @@ private struct HomeBriefing: View {
     private func stamp(_ date: Date) -> String {
         let f = DateFormatter(); f.timeZone = DailyBriefing.calendar.timeZone
         f.dateStyle = .medium; f.timeStyle = .short; return f.string(from: date) + " Perth"
-    }
-
-    @ViewBuilder private func factRow(_ fact: GoalBriefing.Fact) -> some View {
-        switch fact {
-        case .next(let goal, let checkpoint, let date):
-            row("arrow.right.circle", "Next for \(goal): \(checkpoint)" + (GoalFormat.short(date).map { " (\($0))" } ?? ""))
-        case .dated(let goal, let checkpoint, let reached):
-            row(reached ? "checkmark.circle" : "calendar", "\(goal): \(checkpoint)" + (reached ? " (reached now)" : " (not reached yet)"))
-        case .pastDate(let goal, let checkpoint, let date):
-            row("exclamationmark.circle", "\(goal): \(checkpoint) was dated \(GoalFormat.short(date) ?? date) and isn’t reached")
-        case .targetDate(let goal):
-            row("flag", "Target date for \(goal)")
-        case .startDate(let goal):
-            row("play.circle", "\(goal) starts")
-        }
-    }
-
-    private func row(_ symbol: String, _ text: String) -> some View {
-        Label { Text(text).font(.amb(.subheadline)).foregroundStyle(Amb.foreground) } icon: {
-            Image(systemName: symbol).foregroundStyle(Amb.primaryText)
-        }
-        .accessibilityIdentifier("home.briefing.fact")
     }
 
     private func line(_ text: String) -> some View {

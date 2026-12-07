@@ -1,3 +1,7 @@
+# Simpler Mac Home briefing (Mac source build 207)
+
+Home shows the saved one or two briefing paragraphs above Goals, with Latest Updates at the top of the right sidebar. Narrow windows show briefing, Goals, then updates. Briefing history, refresh, missing-day and explicit cached/error states remain available; source metadata stays in the private journal. Goal cards are unchanged. Pete pulls GitHub main and builds locally; source delivery does not establish MacBook installation. Android, web and iPhone are unchanged.
+
 # Solo assigned-agent Deck (Mac source build 192)
 
 Solo opens the existing assigned agent’s channel in Deck using exact participants and cached navigation. No replacement conversation is created. Topics retains its Message action. iPhone/web parity and installed MacBook verification remain pending.

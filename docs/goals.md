@@ -166,8 +166,9 @@ its JSON, through the reader's own access; a deleted goal or one the reader cann
   goal), and the Daily Briefing facts. `bun test scripts/tests`: 23 pass (same fixture). Full AmbulandoCore suite: only
   the three known `duplicate column name: artefact_context` migration failures, unchanged from HEAD.
 - Native check on the isolated Test app with the sample Goals space (`-AmbulandoFixtureGoals`, `SampleGoalsTower`):
-  `-AmbulandoFixtureReset -AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalsHomeCheck`
+  `-AmbulandoFixtureReset -AmbulandoFixtureGoals -AmbulandoFixtureInbox -AmbulandoMacThreadRegression -AmbulandoMacGoalsHomeCheck`
   (add `-AmbulandoMacGoalsFormOnly` for the form alone, `-AmbulandoMacGoalsHomeReadyOnly` for first-launch Home loading).
+  `-AmbulandoFixtureInbox` supplies the sample server clock so October 2026 update cards stay inside their five-day window.
   It drives real AppKit key events and checks: Home shows goals on first launch without leaving it; focus order, three in
   focus plus a peek and "Show all"; narrow layout; a reorder writes one goal; Deck stays the dashboard; a goal opens its
   detail; a file mention of a goal opens the goal, a deleted or unreadable one does not; form focus, Return, Tab order
