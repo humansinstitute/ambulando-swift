@@ -23,8 +23,11 @@ Its unread and dismissal behaviour is unchanged.
 - **Processed.** Processed and archived captures keep their source, selection, exact sent text and destination
   link. They are read only while the Processed tab is open.
 - **Setup states.**
-  - No CoS: captures are kept, with an Assign action.
-  - An Autopilot CoS without an Inbox enrolment: "not connected to this Inbox", with Connect. Connect opens the
+  - There is one Chief of Staff per user per workspace, assigned once in Settings. Inbox derives it from that cached
+    assignment (so it shows offline and after relaunch), provisions or reconciles its binding to it, and never asks to
+    assign again or offers an agent picker. An unknown assignment leaves the binding untouched.
+  - No CoS assigned in the workspace: captures are kept, with a link to Settings.
+  - An assigned CoS without an Inbox enrolment: "not connected to this Inbox", with Connect (a connection problem, never another assignment). Connect opens the
     existing agent setup, preset to the Inbox channel and the CoS.
   - Cloud: activation is managed by the host operator.
   - Typed (non-generic) workspace: Inbox explains that it needs NStack app data.

@@ -13,10 +13,18 @@ public struct PersonalInboxSender: Sendable {
     public let engine: SyncEngine
     public let inbox: CorePersonalInboxEngine
     public let writeActivity: WorkspaceActivity
+    /// The cached workspace Chief of Staff assignment (Settings). The Inbox derives its Chief of Staff from it; nil when unknown.
+    let assignment: @Sendable () async -> ChiefOfStaffAssignment?
     let progress = Progress()
 
-    public init(engine: SyncEngine, inbox: CorePersonalInboxEngine, writeActivity: WorkspaceActivity) {
-        self.engine = engine; self.inbox = inbox; self.writeActivity = writeActivity
+    public init(engine: SyncEngine, inbox: CorePersonalInboxEngine, writeActivity: WorkspaceActivity,
+                assignment: @escaping @Sendable () async -> ChiefOfStaffAssignment? = { nil }) {
+        self.engine = engine; self.inbox = inbox; self.writeActivity = writeActivity; self.assignment = assignment
+    }
+
+    /// The Inbox's Chief of Staff for this boundary: the workspace assignment, with the binding only as a fallback.
+    public func derivedChiefOfStaff(binding: PersonalInboxBinding?) async -> PersonalInboxChiefOfStaff {
+        PersonalInboxChiefOfStaff.derive(workspaceId: boundary.workspaceId, assignment: await assignment(), binding: binding)
     }
 
     public var boundary: WorkspaceBoundary { inbox.boundary }
@@ -83,11 +91,12 @@ public struct PersonalInboxSender: Sendable {
         let reader = inbox.store.reader, workspaceId = boundary.workspaceId
         let pending = try await reader.retryablePersonalInboxOutbox(workspaceId: workspaceId, includeFailed: includeFailed,
                                                                     captureItemId: onlyCaptureItemId)
+        let binding = try await reader.personalInboxBinding(try inbox.keys)
+        let cos = await derivedChiefOfStaff(binding: binding)
         if !pending.isEmpty {
-            let binding = try await reader.personalInboxBinding(try inbox.keys)
             do {
-                let drained = try await inbox.drainOutbox(assignedCosNpub: binding?.assignedCosNpub, assignedCosDisplayName: binding?.assignedCosDisplayName,
-                                                          runtimeKind: binding?.runtimeKind, includeFailed: includeFailed, onlyCaptureItemId: onlyCaptureItemId)
+                let drained = try await inbox.drainOutbox(assignedCosNpub: cos.npub, assignedCosDisplayName: cos.displayName,
+                                                          runtimeKind: cos.runtimeKind, includeFailed: includeFailed, onlyCaptureItemId: onlyCaptureItemId)
                 report.flushed = drained.flushedCount
                 report.remaining = drained.remainingCount
                 report.drainError = drained.lastError
@@ -100,7 +109,8 @@ public struct PersonalInboxSender: Sendable {
         let hydrated = await progress.hydrated
         if hydrate || provisionIfMissing || report.flushed > 0 || !hydrated {
             do {
-                _ = try await inbox.syncInbox(provisionIfMissing: provisionIfMissing)
+                _ = try await inbox.syncInbox(assignedCosNpub: cos.npub, assignedCosDisplayName: cos.displayName, runtimeKind: cos.runtimeKind,
+                                              provisionIfMissing: provisionIfMissing, reconcileUnassigned: cos.reconcile && !cos.isAssigned)
                 await progress.markHydrated()
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }

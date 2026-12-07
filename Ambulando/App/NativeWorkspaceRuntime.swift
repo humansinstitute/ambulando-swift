@@ -89,7 +89,9 @@ final class NativeWorkspaceRuntime {
         let workspaceEngine = engine
         let inbox = fresh.flatMap { app -> PersonalInboxSender? in
             guard app.schema.tables["inbox_bindings"] != nil else { return nil }
-            return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate)
+            // The Inbox's Chief of Staff is the one assigned in Settings, read from its local cache (offline and relaunch safe).
+            let assignment = ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub)
+            return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate, assignment: assignment)
         }
         personalInbox = inbox
         // Each completed catch-up (activation, the core poll, background refresh) resumes queued Inbox captures and choices,

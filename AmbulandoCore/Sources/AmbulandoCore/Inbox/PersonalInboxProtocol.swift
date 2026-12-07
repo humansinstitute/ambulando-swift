@@ -912,12 +912,18 @@ public enum PersonalInboxProtocol {
     /// that agent enrolled in the Inbox channel itself (an enrolment elsewhere is rejected by the host). Same rule as Android.
     public static func isRuntimeConnected(binding: PersonalInboxBinding?, agents: [WorkspaceAgentRecord]) -> Bool {
         guard let binding, let cos = binding.assignedCosNpub, binding.runtimeKind != nil else { return false }
-        return agents.contains { agent in
-            guard !agent.archived, agent.workspaceId == binding.workspaceId,
-                  let raw = (try? JSONSerialization.jsonObject(with: agent.raw)) as? [String: Any] else { return false }
-            return raw["container_id"] as? String == binding.channelId && (raw["runtime_actor_npub"] as? String ?? agent.agentNpub) == cos
-                && raw["producer_resource_id"] as? String != nil && agent.freshRuntimeVerified == true
-        }
+        return enrolledAgentNpubs(workspaceId: binding.workspaceId, channelId: binding.channelId, agents: agents).contains(cos)
+    }
+
+    /// Agents with a verified, unarchived roster enrolled in this Inbox channel itself, independent of any binding.
+    public static func enrolledAgentNpubs(workspaceId: String, channelId: String, agents: [WorkspaceAgentRecord]) -> Set<String> {
+        Set(agents.compactMap { agent -> String? in
+            guard !agent.archived, agent.workspaceId == workspaceId,
+                  let raw = (try? JSONSerialization.jsonObject(with: agent.raw)) as? [String: Any],
+                  raw["container_id"] as? String == channelId, raw["producer_resource_id"] as? String != nil,
+                  agent.freshRuntimeVerified == true else { return nil }
+            return raw["runtime_actor_npub"] as? String ?? agent.agentNpub
+        })
     }
 
     /// Strict FIFO ordering: oldest original capture first, stable ID tie-breaker. Never reorders on prep state.

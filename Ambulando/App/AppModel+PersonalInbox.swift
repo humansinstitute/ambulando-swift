@@ -115,14 +115,14 @@ extension AppModel {
     }
 
     /// Hands the capture to a new contextual thread in the viewer's canonical CoS DM. Processed only after confirmed delivery.
-    func handoffPersonalInboxToCosChat(card: PersonalInboxCard, binding: PersonalInboxBinding?, in target: PersonalInboxTarget) async throws -> String? {
-        guard let binding, let cosNpub = binding.assignedCosNpub else { return "Assign a Chief of Staff first to start a DM handoff." }
+    func handoffPersonalInboxToCosChat(card: PersonalInboxCard, cos: PersonalInboxChiefOfStaff, in target: PersonalInboxTarget) async throws -> String? {
+        guard let cosNpub = cos.npub else { return "No Chief of Staff is assigned in this workspace. Assign one in Settings to start a DM handoff." }
         // A prepared chat option is part of the verified proposal; otherwise the direct handoff is built from the capture.
         if let proposal = card.proposal, let prepared = proposal.options.first(where: { $0.isChatHandoff && $0.actionKind == "send_cos_dm_thread" }) {
             let result = try await selectPersonalInboxOption(card: card, proposal: proposal, option: prepared, in: target)
             return try await openConfirmedPersonalInboxHandoff(card, result: result, in: target)
         }
-        let cosName = binding.assignedCosDisplayName
+        let cosName = cos.displayName
         let (body, mentions) = PersonalInboxProtocol.buildChatHandoffPayload(captureBody: card.sourceBody, cosNpub: cosNpub, cosDisplayName: cosName)
         let direct = PersonalInboxOption(
             id: "chat_cos_dm", proposalId: "", optionKey: "chat_cos_dm", presentationOrder: 1, isRecommendation: false, isChatHandoff: true,
@@ -178,15 +178,14 @@ extension AppModel {
         return try await syncPersonalInbox(target, includeFailed: true, onlyCaptureItemId: card.capture.id, provisionIfMissing: true)
     }
 
-    /// Assigns, changes or removes the Inbox Chief of Staff through the generic directory and `inbox_bindings`.
-    /// Assigning requires an explicit runtime (`autopilot` or `cloud`); an unknown host is never defaulted.
-    func assignPersonalInboxChiefOfStaff(agentNpub: String?, displayName: String?, runtimeKind: String?,
-                                         in target: PersonalInboxTarget) async throws -> String? {
-        guard canSend(target) else { return "Unlock and reopen this workspace to change the Chief of Staff." }
+    /// Records the Autopilot runtime on the Inbox binding once the workspace's own Chief of Staff is verifiably enrolled in this
+    /// Inbox channel. This mirrors the Settings assignment and the existing enrollment; it never chooses an agent.
+    func bindPersonalInboxRuntime(cosNpub: String, displayName: String?, in target: PersonalInboxTarget) async throws -> String? {
+        guard canSend(target) else { return nil }
         let inbox = target.sender.inbox
         do {
             _ = try await target.runtime.engine.perform("personal-inbox-assign", priority: .user) {
-                try await inbox.assignChiefOfStaff(agentNpub: agentNpub, displayName: displayName, runtimeKind: agentNpub != nil ? runtimeKind : nil)
+                try await inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: displayName, runtimeKind: "autopilot")
             }
         } catch is CancellationError {
             throw CancellationError()

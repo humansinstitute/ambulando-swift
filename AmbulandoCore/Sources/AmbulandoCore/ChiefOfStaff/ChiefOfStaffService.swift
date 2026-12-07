@@ -131,7 +131,24 @@ public struct ChiefOfStaffService: Sendable {
     public func cacheRevision() async -> String? { try? await cache?.epoch() }
 
     public func cachedAssignment() async -> CachedChiefOfStaffAssignment? {
-        guard let bytes = try? await cache?.read(assignmentCacheSlot),
+        guard let cache else { return nil }
+        return await Self.readCachedAssignment(cache: cache, workspace: workspace, ownerNpub: ownerNpub, appNpub: appNpub)
+    }
+
+    /// The cached assignment alone (no network, no service): what other surfaces such as the Inbox derive from, so it is
+    /// available offline and after relaunch. Nil when absent, invalid for this boundary, or the identity is locked.
+    public static func cachedAssignmentReader(
+        store: LocalStore, identity: IdentityService, boundary: WorkspaceBoundary, ownerNpub: String?
+    ) -> @Sendable () async -> ChiefOfStaffAssignment? {
+        guard let ownerNpub else { return { nil } }
+        let cache = LocalContentSnapshot(store: store, identity: identity, boundary: boundary)
+        return { await readCachedAssignment(cache: cache, workspace: boundary.workspaceId.lowercased(), ownerNpub: ownerNpub, appNpub: boundary.appNpub)?.assignment }
+    }
+
+    private static func readCachedAssignment(
+        cache: LocalContentSnapshot, workspace: String, ownerNpub: String, appNpub: String
+    ) async -> CachedChiefOfStaffAssignment? {
+        guard let bytes = try? await cache.read("chief-of-staff.assignment.v1"),
               let raw = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               let assignmentObj = raw["assignment"] as? [String: Any]
         else { return nil }

@@ -5,8 +5,8 @@ private struct PersonalInboxViewSnapshot: Sendable, Equatable {
     var binding: PersonalInboxBinding?
     var active: [PersonalInboxCard] = []
     var agents: [PersonalInboxAgentOption] = []
-    /// The assigned CoS has a verified roster enrolled in this Inbox channel (see `PersonalInboxProtocol.isRuntimeConnected`).
-    var runtimeConnected = false
+    /// Agents with a verified roster enrolled in this Inbox channel (see `PersonalInboxProtocol.enrolledAgentNpubs`).
+    var enrolledNpubs: Set<String> = []
 }
 
 /// Local-first Personal Inbox screen. Renders persisted partitioned SQLite captures/proposals immediately:
@@ -26,8 +26,10 @@ struct PersonalInboxView: View {
     @State private var tab: InboxTab = .active
     @State private var searchText = ""
     @State private var captureOpen = false
-    @State private var assignOpen = false
+    @State private var settingsOpen = false
     @State private var agentSetupOpen = false
+    /// The workspace's one Chief of Staff as derived from Settings (see `PersonalInboxChiefOfStaff.derive`).
+    @State private var cos = PersonalInboxChiefOfStaff.none
     @State private var statusNotice: String?
     /// The workspace runtime this screen was opened for; every action writes there, never to a later selection.
     @State private var target: PersonalInboxTarget?
@@ -39,7 +41,16 @@ struct PersonalInboxView: View {
     private var snap: PersonalInboxViewSnapshot { query.value }
 
     private var cosDisplayName: String {
-        snap.binding?.assignedCosDisplayName ?? "Chief of Staff"
+        cos.displayName ?? snap.agents.first { $0.npub == cos.npub }?.displayName ?? "Chief of Staff"
+    }
+
+    private var runtimeConnected: Bool { cos.npub.map { snap.enrolledNpubs.contains($0) } ?? false }
+
+    /// Re-derives from the cached Settings assignment and the current binding; the sender uses the same derivation.
+    private func refreshCos() async {
+        guard let target else { cos = .none; return }
+        let next = await target.sender.derivedChiefOfStaff(binding: snap.binding)
+        if next != cos { cos = next }
     }
 
     private var filteredProcessed: [PersonalInboxCard] {
@@ -103,14 +114,24 @@ struct PersonalInboxView: View {
                 guard let keys else { return PersonalInboxViewSnapshot(agents: agents) }
                 let binding = try await store.reader.personalInboxBinding(keys)
                 let active = try await store.reader.personalInboxActiveCards(keys, memberNpubsByActorId: memberNpubs)
-                let connected = PersonalInboxProtocol.isRuntimeConnected(binding: binding, agents: try await store.reader.workspaceAgents(workspaceId: workspaceId))
-                return PersonalInboxViewSnapshot(binding: binding, active: active, agents: agents, runtimeConnected: connected)
+                let enrolled = PersonalInboxProtocol.enrolledAgentNpubs(workspaceId: workspaceId, channelId: keys.channelId,
+                                                                        agents: try await store.reader.workspaceAgents(workspaceId: workspaceId))
+                return PersonalInboxViewSnapshot(binding: binding, active: active, agents: agents, enrolledNpubs: enrolled)
             }
             consumeCaptureRequest()
             model.openAgents(workspace, channelIds: []) // targeted: the roster that says whether the CoS is enrolled here
             // Cached cards are already showing; this targeted read and any queued work run in the background.
-            if let target, let message = try? await model.syncPersonalInbox(target) { statusNotice = message }
+            // An assigned Chief of Staff with no Inbox binding yet is provisioned from that assignment, never asked for again.
+            await refreshCos()
+            if let target, let message = try? await model.syncPersonalInbox(target, provisionIfMissing: cos.reconcile && cos.isAssigned) { statusNotice = message }
+            // The assignment may have changed in Settings (or on another device): refresh it, then follow it.
+            let before = cos
+            await model.chiefOfStaffModel(for: workspace)?.refresh()
+            await refreshCos()
+            if cos != before, cos.reconcile, let target, let message = try? await model.syncPersonalInbox(target, provisionIfMissing: cos.isAssigned) { statusNotice = message }
         }
+        .task(id: snap.binding) { await refreshCos() }
+        .task(id: "\(cos.npub ?? "")|\(cos.runtimeKind ?? "")|\(snap.enrolledNpubs.sorted())") { await bindEnrolledRuntime() }
         .onChange(of: model.personalInboxCaptureRequest) { _, _ in consumeCaptureRequest() }
         .task(id: tab) {
             guard tab == .processed, let target, let keys = try? PersonalInboxKeys(boundary: target.boundary) else { processedQuery.pause(); return }
@@ -140,23 +161,22 @@ struct PersonalInboxView: View {
             )
         }
         .sheet(isPresented: $agentSetupOpen, onDismiss: { model.openAgents(workspace, channelIds: [], force: true) }) {
-            if let binding = snap.binding {
-                NStackAgentSetupView(workspace: workspace, presetChannel: (binding.channelId, "Inbox (private)"), presetAgentNpub: binding.assignedCosNpub)
+            if let target, let keys = try? PersonalInboxKeys(boundary: target.boundary) {
+                NStackAgentSetupView(workspace: workspace, presetChannel: (keys.channelId, "Inbox (private)"), presetAgentNpub: cos.npub)
             }
         }
-        .sheet(isPresented: $assignOpen) {
-            PersonalInboxAssignCosSheet(
-                binding: snap.binding,
-                agents: snap.agents,
-                onDismiss: { assignOpen = false },
-                onSave: { agentNpub, displayName, runtimeKind in
-                    assignOpen = false
-                    perform { model, target in
-                        try await model.assignPersonalInboxChiefOfStaff(agentNpub: agentNpub, displayName: displayName, runtimeKind: runtimeKind, in: target)
-                    }
-                }
-            )
+        .sheet(isPresented: $settingsOpen) {
+            if let connection = model.connection { WorkspaceManagementView(workspace: workspace, connection: connection) }
         }
+    }
+
+    /// Enrollment is the connection, not an assignment: once the workspace's own Chief of Staff is verifiably enrolled in this
+    /// Inbox channel, the binding records the Autopilot runtime. Nothing is chosen and no authority is created here.
+    private func bindEnrolledRuntime() async {
+        guard let target, cos.reconcile, let npub = cos.npub, cos.runtimeKind == nil, snap.enrolledNpubs.contains(npub),
+              snap.binding?.assignedCosNpub == npub else { return }
+        _ = try? await model.bindPersonalInboxRuntime(cosNpub: npub, displayName: cos.displayName, in: target)
+        await refreshCos()
     }
 
     /// Runs an action against the target captured when this screen opened. The local write happens first inside the
@@ -271,45 +291,43 @@ struct PersonalInboxView: View {
         .accessibilityIdentifier("inbox.notice")
     }
 
-    /// Whether the assigned CoS can actually receive captures, stated truthfully from enrolment records.
-    private func runtimeSetupNote(_ binding: PersonalInboxBinding, cos: String) -> (text: String, connect: Bool)? {
-        switch binding.runtimeKind {
-        case "autopilot":
-            if snap.runtimeConnected { return nil }
-            return ("\(cosDisplayName) is not connected to this Inbox on Autopilot yet. Captures are kept, but preparation will not start until you connect it.", true)
-        case "cloud":
+    /// What is still missing for the assigned Chief of Staff, stated truthfully from enrolment records. Assignment itself is
+    /// settled in Settings, so this is only ever a connection state.
+    private var runtimeSetupNote: (text: String, connect: Bool)? {
+        if runtimeConnected { return nil }
+        if cos.runtimeKind == "cloud" {
             return ("Cloud preparation starts once the Cloud host is enabled for this Inbox by its operator. Captures are kept until then.", false)
-        default:
-            return ("Choose the runtime that prepares your Inbox (Change).", false)
+        }
+        return ("\(cosDisplayName) is not connected to this Inbox yet. Captures are kept, but preparation will not start until you connect it.", true)
+    }
+
+    /// The Inbox channel must exist before an agent can be enrolled in it; provisioning needs no agent choice.
+    private func connectRuntime() {
+        guard let target else { statusNotice = Self.unavailableText; return }
+        Task { @MainActor in
+            if snap.binding == nil {
+                if let message = try? await model.syncPersonalInbox(target, provisionIfMissing: true) { statusNotice = message; return }
+            }
+            agentSetupOpen = true
         }
     }
 
     @ViewBuilder
     private var cosBanner: some View {
-        if let binding = snap.binding, let cos = binding.assignedCosNpub {
+        if cos.isAssigned {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("Chief of Staff: \(cosDisplayName) · \(binding.runtimeKind.map { $0 == "autopilot" ? "Autopilot" : "Cloud" } ?? "runtime not chosen")")
-                        .font(.amb(.caption))
-                        .foregroundStyle(Amb.mutedForeground)
-                        .accessibilityIdentifier("inbox.cosSummary")
-                    Spacer()
-                    if !snap.agents.isEmpty {
-                        Button("Change") { assignOpen = true }
-                            .font(.amb(.caption).weight(.semibold))
-                            .buttonStyle(.plain)
-                            .foregroundStyle(Amb.primaryText)
-                            .accessibilityIdentifier("inbox.changeCos")
-                    }
-                }
-                if let note = runtimeSetupNote(binding, cos: cos) {
+                Text("Chief of Staff: \(cosDisplayName) · \(runtimeConnected ? "\(cos.runtimeKind == "cloud" ? "Cloud" : "Autopilot") connected" : cos.runtimeKind == "cloud" ? "Cloud activation is operator-managed" : "not connected to this Inbox")")
+                    .font(.amb(.caption))
+                    .foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("inbox.cosSummary")
+                if let note = runtimeSetupNote {
                     HStack(spacing: 8) {
                         Text(note.text)
                             .font(.amb(.footnote))
                             .foregroundStyle(Amb.warning)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if note.connect {
-                            Button("Connect") { agentSetupOpen = true }
+                            Button("Connect") { connectRuntime() }
                                 .font(.amb(.footnote).weight(.semibold))
                                 .buttonStyle(.plain)
                                 .foregroundStyle(Amb.primaryText)
@@ -325,19 +343,15 @@ struct PersonalInboxView: View {
             .padding(.bottom, 6)
         } else {
             HStack(spacing: 10) {
-                Text(snap.agents.isEmpty
-                     ? "No Chief of Staff assigned yet. Captures stay here. Add an agent to this workspace, then assign it to prepare proposals."
-                     : "No Chief of Staff assigned yet. Captures stay here; assign a workspace agent to prepare proposals.")
+                Text("No Chief of Staff is assigned in this workspace. Captures stay here; the assignment is made once in Settings.")
                     .font(.amb(.footnote))
                     .foregroundStyle(Amb.mutedForeground)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !snap.agents.isEmpty {
-                    Button("Assign") { assignOpen = true }
-                        .font(.amb(.footnote).weight(.semibold))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Amb.primaryText)
-                        .accessibilityIdentifier("inbox.assignCos")
-                }
+                Button("Settings") { settingsOpen = true }
+                    .font(.amb(.footnote).weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Amb.primaryText)
+                    .accessibilityIdentifier("inbox.openCosSettings")
             }
             .padding(10)
             .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
@@ -397,15 +411,15 @@ struct PersonalInboxView: View {
                             PersonalInboxActiveCardView(
                                 card: card,
                                 cosName: cosDisplayName,
-                                canChatHandoff: snap.binding?.assignedCosNpub != nil,
+                                canChatHandoff: cos.isAssigned,
                                 onSelectOption: { option in
                                     perform { model, target in
                                         try await model.selectPersonalInboxOption(card: card, proposal: card.proposal, option: option, in: target)
                                     }
                                 },
                                 onChatHandoff: {
-                                    let binding = snap.binding
-                                    perform { model, target in try await model.handoffPersonalInboxToCosChat(card: card, binding: binding, in: target) }
+                                    let cos = cos
+                                    perform { model, target in try await model.handoffPersonalInboxToCosChat(card: card, cos: cos, in: target) }
                                 },
                                 onArchive: {
                                     perform { model, target in try await model.archivePersonalInboxCapture(card: card, in: target) }
@@ -777,89 +791,3 @@ struct QuickCaptureSheet: View {
     }
 }
 
-/// Generic Chief of Staff assignment sheet using approved workspace directory agents and explicit runtime pinning.
-private struct PersonalInboxAssignCosSheet: View {
-    let binding: PersonalInboxBinding?
-    let agents: [PersonalInboxAgentOption]
-    let onDismiss: () -> Void
-    let onSave: (String?, String?, String?) -> Void
-
-    @State private var selectedNpub: String?
-    @State private var selectedRuntime: String
-
-    init(
-        binding: PersonalInboxBinding?,
-        agents: [PersonalInboxAgentOption],
-        onDismiss: @escaping () -> Void,
-        onSave: @escaping (String?, String?, String?) -> Void
-    ) {
-        self.binding = binding
-        self.agents = agents
-        self.onDismiss = onDismiss
-        self.onSave = onSave
-        _selectedNpub = State(initialValue: binding?.assignedCosNpub)
-        _selectedRuntime = State(initialValue: binding?.runtimeKind ?? "")
-    }
-
-    private var canSave: Bool {
-        if selectedNpub == nil { return true }
-        return selectedRuntime == "autopilot" || selectedRuntime == "cloud"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Personal Inbox Chief of Staff")
-                .font(.amb(.headline).weight(.semibold))
-                .foregroundStyle(Amb.foreground)
-
-            Text("Choose an approved workspace agent and its exact runtime host. Your private Inbox channel grants contributor-only access (read/write, never manage).")
-                .font(.amb(.footnote))
-                .foregroundStyle(Amb.mutedForeground)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Agent").font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
-                Picker("Agent", selection: $selectedNpub) {
-                    Text("Unassigned (captures preserved)").tag(String?.none)
-                    ForEach(agents) { agent in
-                        Text(agent.displayName).tag(Optional(agent.npub))
-                    }
-                }
-                .labelsHidden()
-                .accessibilityIdentifier("inbox.assign.agentPicker")
-            }
-
-            if selectedNpub != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Runtime host (required — prevents dual dispatch)")
-                        .font(.amb(.caption).weight(.semibold))
-                        .foregroundStyle(Amb.mutedForeground)
-                    Picker("Runtime", selection: $selectedRuntime) {
-                        Text("Select runtime…").tag("")
-                        Text("Autopilot").tag("autopilot")
-                        Text("Cloud").tag("cloud")
-                    }
-                    .labelsHidden()
-                    .accessibilityIdentifier("inbox.assign.runtimePicker")
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("Cancel", action: onDismiss)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    let display = agents.first(where: { $0.npub == selectedNpub })?.displayName
-                    onSave(selectedNpub, display, selectedNpub != nil ? selectedRuntime : nil)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSave)
-                .accessibilityIdentifier("inbox.assign.save")
-            }
-        }
-        .padding(18)
-        .frame(minWidth: 420, idealWidth: 480)
-        .background(Amb.card)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("inbox.assign.modal")
-    }
-}
