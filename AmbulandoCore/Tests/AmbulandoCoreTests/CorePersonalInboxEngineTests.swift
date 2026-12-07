@@ -500,15 +500,9 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         }
         XCTAssertTrue(server.transactions.isEmpty)
 
-        // With capability ready: assigning a CoS requires explicit runtimeKind (never defaults to autopilot)
+        // With capability ready: an unknown runtime is rejected and never defaulted to autopilot
         server.memberPrivateChildReady = true
         let scopeId = try await engine.provisionSharedInboxScope()
-        do {
-            _ = try await engine.provisionPersonalInbox(assignedCosNpub: cosNpub, assignedCosDisplayName: "Rick", runtimeKind: nil)
-            XCTFail("Expected runtime_kind_required")
-        } catch let err as PersonalInboxValidationError {
-            XCTAssertEqual(err.code, "runtime_kind_required")
-        }
         do {
             _ = try await engine.provisionPersonalInbox(assignedCosNpub: cosNpub, assignedCosDisplayName: "Rick", runtimeKind: "kubernetes")
             XCTFail("Expected unsupported_runtime_kind")
@@ -982,7 +976,9 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         let app = try CoreApplicationClient(backend: backend, boundary: boundary, schema: schema) { boundary }
         let store = try LocalStore(directory: directory)
         let engine = SyncEngine(parent: SyncEngine(), namespace: boundary.id, connectionNamespace: boundary.connectionNamespace, activity: activity)
-        let sender = PersonalInboxSender(engine: engine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeActivity)
+        // Same wiring as NativeWorkspaceRuntime: the Inbox's Chief of Staff comes from the cached Settings assignment.
+        let assignment = ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: boundary, ownerNpub: TestKeys.npub)
+        let sender = PersonalInboxSender(engine: engine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeActivity, assignment: assignment)
         let runtime = CoreApplicationRuntime(app: app, store: store, activity: activity, writeActivity: writeActivity, connectionId: connection.id,
                                              caughtUp: { await sender.kickIfNeeded(force: true) })
         let sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: server, boundary: boundary, coreApplication: runtime)
@@ -1306,6 +1302,85 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         ])
         do { _ = try await life.sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot"); XCTFail("expected refusal") }
         catch let error as PersonalInboxValidationError { XCTAssertEqual(error.code, "inbox_channel_unexpected_grants") }
+    }
+
+    /// Pete's report through the real sender and the real Settings assignment cache: Chief of Staff assigned in Settings, no Inbox
+    /// binding, then a legacy conflicting binding. The Inbox derives the one assignment, provisions/reconciles from it, needs no
+    /// Inbox selection, and keeps every capture. Connect is runtime-only and never reselects the agent.
+    func testSettingsAssignmentDrivesTheRealSenderProvisioningReconcileAndRuntimeWithoutAnyInboxSelection() async throws {
+        let server = try makeServer()
+        let identity = try await makeIdentity()
+        let life = try makeLifecycleRuntime(server: server, directory: temporaryDirectory(), identity: identity)
+        let keys = try PersonalInboxKeys(boundary: life.boundary)
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://fresh.example"), transport: server, signer: identity))
+        var settings = ChiefOfStaffService(api: api, workspace: workspaceId, ownerNpub: TestKeys.npub, appNpub: life.boundary.appNpub, viewerNpub: TestKeys.npub)
+        settings.cache = LocalContentSnapshot(store: life.store, identity: identity, boundary: life.boundary)
+        func saveSettings(_ agent: String?, _ name: String?, _ revision: Int) async {
+            let assignment = ChiefOfStaffAssignment(
+                workspaceId: workspaceId, workspaceOwnerNpub: TestKeys.npub, appNpub: life.boundary.appNpub, assignmentRevision: revision,
+                assignedActorId: agent.map { _ in cosActorId }, assignedNpub: agent, assignedDisplayName: name, previousAssignedNpub: nil,
+                updatedByActorId: humanActorId, updatedByNpub: TestKeys.npub, updatedAt: "2026-11-28T00:34:59.188Z")
+            await settings.saveCachedAssignment(agent == nil && name == nil && revision == 0 ? nil : CachedChiefOfStaffAssignment(assignment: assignment))
+        }
+        func binding() async throws -> PersonalInboxBinding? { try await life.store.reader.personalInboxBinding(keys) }
+        func derived() async throws -> PersonalInboxChiefOfStaff { await life.sender.derivedChiefOfStaff(binding: try await binding()) }
+        func activeIds() async throws -> [String] { try await life.store.reader.personalInboxActiveCards(keys, memberNpubsByActorId: [:]).map(\.capture.id) }
+
+        let capture = try await enqueueCapture("Captured before any assignment", at: "2026-12-01T08:00:00Z", in: life)
+
+        // Unknown assignment: the capture is sent unassigned; nothing is asked or invented.
+        var cos = try await derived()
+        XCTAssertFalse(cos.isAssigned)
+        let firstReport = try await life.sender.run(provisionIfMissing: true)
+        let first = try await binding()
+        XCTAssertNotNil(first, "provisioned unassigned: \(String(describing: firstReport.error))")
+        XCTAssertNil(first?.assignedCosNpub)
+
+        // Settings assigns Rick: the Inbox shows Rick without any Inbox action, and the next pass reconciles the binding.
+        await saveSettings(cosNpub, "Rick", 2)
+        cos = try await derived()
+        XCTAssertEqual(cos.npub, cosNpub)
+        XCTAssertEqual(cos.displayName, "Rick")
+        XCTAssertNil(cos.runtimeKind, "no runtime is invented; that is a connection problem")
+        let reconcileReport = try await life.sender.run()
+        let reconciled = try await binding()
+        XCTAssertEqual(reconciled?.assignedCosNpub, cosNpub, "report: \(reconcileReport)")
+        XCTAssertNil(reconciled?.runtimeKind)
+        let ids = try await activeIds()
+        XCTAssertEqual(ids, [capture.captureId])
+
+        // A legacy conflicting binding (another agent, chosen inside the Inbox) loses to the Settings assignment.
+        _ = try await life.sender.inbox.assignChiefOfStaff(agentNpub: cos2Npub, displayName: "Nova", runtimeKind: "cloud")
+        let legacy = try await binding()
+        XCTAssertEqual(legacy?.assignedCosNpub, cos2Npub)
+        _ = try await life.sender.run()
+        let afterLegacy = try await binding()
+        XCTAssertEqual(afterLegacy?.assignedCosNpub, cosNpub)
+        XCTAssertNil(afterLegacy?.runtimeKind, "another agent's runtime must not carry over")
+        XCTAssertGreaterThan(afterLegacy?.assignmentRevision ?? 0, reconciled?.assignmentRevision ?? 0)
+
+        // Connect after enrolment is runtime-only: Autopilot is recorded for the SAME agent; it never reselects.
+        let connected = try await life.sender.inbox.assignChiefOfStaff(agentNpub: cosNpub, displayName: "Rick", runtimeKind: "autopilot")
+        XCTAssertEqual(connected.assignedCosNpub, cosNpub)
+        XCTAssertEqual(connected.runtimeKind, "autopilot")
+        cos = try await derived()
+        XCTAssertEqual(cos.runtimeKind, "autopilot")
+        _ = try await life.sender.run()
+        let stillRick = try await binding()
+        XCTAssertEqual(stillRick?.assignedCosNpub, cosNpub)
+
+        // A cache miss leaves the binding exactly as it is; only an explicit Settings unassignment unassigns the Inbox.
+        await saveSettings(nil, nil, 0)
+        _ = try await life.sender.run()
+        let unknown = try await binding()
+        XCTAssertEqual(unknown?.assignedCosNpub, cosNpub)
+        await saveSettings(nil, nil, 4)
+        _ = try await life.sender.run()
+        let unassigned = try await binding()
+        XCTAssertNil(unassigned?.assignedCosNpub)
+
+        let idsAfter = try await activeIds()
+        XCTAssertEqual(idsAfter, [capture.captureId], "captures are never touched")
     }
 
     func testRetryPreparesAFailedCaptureAgainOnceAndNeverAdvancesStaleConflictingOrPendingCaptures() async throws {

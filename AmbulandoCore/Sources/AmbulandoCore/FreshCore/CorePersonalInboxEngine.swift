@@ -174,12 +174,6 @@ public struct CorePersonalInboxEngine: Sendable {
         runtimeKind: String? = nil
     ) async throws -> PersonalInboxBinding {
         let verifiedRuntime = try Self.validatedRuntimeKind(runtimeKind)
-        if assignedCosNpub != nil && verifiedRuntime == nil {
-            throw PersonalInboxValidationError(
-                "runtime_kind_required",
-                message: "Explicit runtime kind (autopilot or cloud) is required when assigning a Chief of Staff."
-            )
-        }
         let scopeId = try CoreCanonicalIds.personalInboxScope(workspace: boundary.workspaceId, app: boundary.appNpub)
         let channelId = try CoreCanonicalIds.personalInboxChannel(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
         let bindingId = try CoreCanonicalIds.personalInboxBinding(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
@@ -290,12 +284,6 @@ public struct CorePersonalInboxEngine: Sendable {
         runtimeKind: String? = nil
     ) async throws -> PersonalInboxBinding {
         let verifiedRuntime = try Self.validatedRuntimeKind(runtimeKind)
-        if newCosNpub != nil && verifiedRuntime == nil {
-            throw PersonalInboxValidationError(
-                "runtime_kind_required",
-                message: "Explicit runtime kind (autopilot or cloud) is required when assigning a Chief of Staff."
-            )
-        }
         let bindingId = try CoreCanonicalIds.personalInboxBinding(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
         let channelId = try CoreCanonicalIds.personalInboxChannel(workspace: boundary.workspaceId, app: boundary.appNpub, ownerNpub: boundary.signerNpub)
         var newCosActorId: String?
@@ -1009,7 +997,8 @@ public struct CorePersonalInboxEngine: Sendable {
     /// Ensures the viewer's private `Inbox > <npub>` channel and `inbox_bindings` exist and match the current
     /// approved Chief of Staff assignment and explicit runtime selection.
     /// - If the shared Inbox scope does not exist yet and the viewer is workspace owner/admin/manager, provisions it first.
-    /// - Never defaults unknown runtime assignments to `"autopilot"` and never falls back to legacy typed APIs.
+    /// - Never defaults unknown runtime assignments to `"autopilot"` and never falls back to legacy typed APIs. An assigned
+    ///   Chief of Staff with no runtime yet is a valid persisted state (`runtime_kind = null`): the connection is still to be set up.
     public func ensureProvisioned(
         assignedCosNpub: String? = nil,
         assignedCosDisplayName: String? = nil,
@@ -1028,7 +1017,9 @@ public struct CorePersonalInboxEngine: Sendable {
             guard let current = try await store.reader.personalInboxBinding(try keys) else {
                 throw FreshCoreError("personal_inbox_binding_missing")
             }
-            let desiredRuntime = try Self.validatedRuntimeKind(runtimeKind) ?? current.runtimeKind
+            // A runtime pinned for a different agent never carries over to a newly assigned one.
+            let desiredRuntime = try Self.validatedRuntimeKind(runtimeKind)
+                ?? (assignedCosNpub == nil || current.assignedCosNpub == assignedCosNpub ? current.runtimeKind : nil)
             let cosChanged: Bool
             if let assignedCosNpub {
                 cosChanged = current.assignedCosNpub != assignedCosNpub || (runtimeKind != nil && current.runtimeKind != desiredRuntime)
