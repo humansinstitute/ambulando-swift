@@ -1,6 +1,6 @@
 # Installed workspace napplets
 
-Toolbox and Deck Apps show the current workspace's installed static napplets alongside personal WApps. Project
+On Mac, Apps shows the current workspace's installed static napplets alongside personal WApps; setup stays under Manage apps. iPhone retains Toolbox and Deck launchers pending navigation catch-up. Project
 Register opens inside a private native host and can read and save its statuses and notes using Tower's existing
 organisation-data API. It does not open the register's maintenance server or create a second register.
 

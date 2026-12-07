@@ -28,7 +28,7 @@ extension MacThreadRegression {
         model.sidebarOpen = true; await settle()
         for width in [900, 1440] {
             appWindow.setContentSize(NSSize(width: width, height: 800)); await settle()
-            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines")] {
+            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines"), ("sidebar.apps", "apps")] {
                 try press(appWindow, id); await settle()
                 try snapshot(appWindow, model: model, name: "sidebar-shell-\(width)-\(name)")
             }
@@ -44,7 +44,7 @@ extension MacThreadRegression {
         await settle()
         let groups = model.navigation.value.groups.filter { !$0.isDirectMessages }
         try require(groups.count >= 2, "Fixture needs two scopes")
-        let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
+        let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.apps", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
         for id in ids { try require(find(window, id) != nil, "Fixed control \(id)") }
         // Exercise the shared fixed rows in actual narrow and wide production renders.
         for width in [240, 360] {

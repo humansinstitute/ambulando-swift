@@ -30,6 +30,7 @@ final class MacRegressionSessionStore: MacRegressionMemory<SessionKey>, SessionK
 enum MacThreadRegression {
     private static var restoreFixtureClipboard: (() -> Void)?
     static func run(model: AppModel) async {
+        if let fixture = model.fixture { print("REGRESSION_FIXTURE_DIRECTORY \(fixture.directory.path)") }
         DispatchQueue.global().asyncAfter(deadline: .now() + (ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDividerSoak") ? 900 : 180)) {
             fputs("FAIL: Mac interaction regression timed out\n", stderr)
             exit(2)
@@ -97,6 +98,9 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacWriteStartupRetryCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacMissingResourceStartupCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacCatchUpFailureStartupCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAccessLostStartupCheck") {
                 try await writeStartupRetryCheck(model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAppsHubCheck") {
+                try await appsHubCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAppsPresentationCheck") {
                 try await appsPresentationCheck(model: model); fflush(stdout); exit(0)
             }
@@ -152,6 +156,9 @@ enum MacThreadRegression {
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacStorageReportCheck") {
                 try await storageReportCheck(); fflush(stdout); exit(0)
+            }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacGenericCardCacheCheck") {
+                try await genericCardCacheCheck(model: model); fflush(stdout); exit(0)
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacGenericNappletCheck") {
                 try await genericNappletCheck(model:model); fflush(stdout); exit(0)
@@ -1354,13 +1361,16 @@ enum MacThreadRegression {
         window.setContentSize(NSSize(width: 1200, height: 800))
         try await Task.sleep(for: .milliseconds(300))
         try require(abs((find(window, "section.home").map { frame(of: $0).width } ?? 0) - originalWidth) < 2, "wide layout keeps comfortable fixed controls")
-        for section in [AppMode.deck, .chat, .tasks, .docs, .files, .context, .toolbox] {
+        for section in [AppMode.deck, .chat, .tasks, .docs, .files, .context] {
             try click(window, "section.\(section.rawValue)")
             try await Task.sleep(for: .milliseconds(250))
             try require(model.mode == section, "real mouse opens \(section.title)")
             try require(find(window, "section.\(section.rawValue)").flatMap { value($0, "AXValue") as? NSNumber }?.intValue == 1,
                         "selected state follows \(section.title)")
         }
+        try require(find(window, "section.toolbox") == nil, "Apps has no duplicate strip destination")
+        model.show(.toolbox); await settle()
+        try require(find(window, "apps.hub") != nil, "existing Toolbox route opens Apps")
         try snapshot(window, model: model, name: "inline-navigation-wide")
         model.show(.tasks)
         var deferred: (() -> Void)?

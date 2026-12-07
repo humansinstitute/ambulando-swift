@@ -122,7 +122,7 @@ struct MacWorkspaceShell: View {
             }
         case .toolbox:
             SectionStack(section: section, path: $model.toolboxPath, showSettings: $ui.showSettings, contextBar: false, banner: { banners }) {
-                workspaceSurface { ToolboxView(workspace: $0, store: $1) }
+                workspaceSurface { MacAppsView(workspace: $0, store: $1) }
             }
         }
     }
@@ -164,7 +164,7 @@ struct MacSectionBar: View {
                                           label: ui.sidebarVisible ? "Hide Sidebar" : "Show Sidebar", width: 44) { ui.sidebarVisible.toggle() },
                      MacNavigationControl(id: "section.home", title: "Home", image: "globe",
                                           selected: model.workspaceHomeSelected) { model.showWorkspaceHome() }]
-        items += sections.map { section in
+        items += sections.filter { $0 != .toolbox }.map { section in
             MacNavigationControl(id: "section.\(section.rawValue)", title: section.title, image: section.systemImage,
                                  selected: section == .deck ? model.deckDashboardSelected : model.mode == section) {
                 if section == .deck { model.showDeckDashboard() }

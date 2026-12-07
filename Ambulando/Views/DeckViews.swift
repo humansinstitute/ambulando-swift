@@ -1046,7 +1046,7 @@ private struct MacDeckDashboard: View {
         GeometryReader { geometry in
             if geometry.size.width >= 850 {
                 VStack(spacing: 16) {
-                    MacDeckWelcome(workspace: workspace, store: store, compact: false).frame(height: 170)
+                    MacDeckWelcome(workspace: workspace, store: store, compact: false).frame(height: 100)
                     HSplitView {
                         DeckInboxCard(workspace: workspace, store: store, active: model.mode == .deck)
                             .desktopDeckPanel().frame(minWidth: 400, maxWidth: .infinity)
@@ -1060,7 +1060,7 @@ private struct MacDeckDashboard: View {
             } else {
                 ScrollView {
                     VStack(spacing: 16) {
-                        MacDeckWelcome(workspace: workspace, store: store, compact: true).frame(height: 260)
+                        MacDeckWelcome(workspace: workspace, store: store, compact: true).frame(height: 110)
                         DeckInboxCard(workspace: workspace, store: store, active: model.mode == .deck).desktopDeckPanel().frame(height: 440)
                         DeckGoalsCard(workspace: workspace).desktopDeckPanel().frame(height: 200)
                         DeckPinnedCard(workspace: workspace).desktopDeckPanel().frame(height: 250)
@@ -1081,241 +1081,33 @@ private extension View {
     }
 }
 
-private struct MacDeckLaunchers: Equatable, Sendable {
-    var name: String?
-    var apps: [PersonalWappRecord] = []
-    var napplets: [InstalledNapplet] = []
-    var agents: [PersonalAgentLauncher] = []
-    var people = PeopleDirectory()
-}
-
 struct MacDeckWelcome: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let store: LocalStore
     let compact: Bool
-    @State private var snapshot = LiveQuery<MacDeckLaunchers>(initial: MacDeckLaunchers())
-    /// The one launcher stack shown expanded ("apps" or "agents"); opening one closes the other, as on the web.
-    @State private var expanded: String?
+    @State private var name = LiveQuery<String?>(initial: nil)
 
     var body: some View {
-        Group {
-            if compact {
-                VStack(alignment: .leading, spacing: 12) { welcome; HStack(alignment: .top, spacing: 12) { apps; agents } }
-            } else {
-                HStack(alignment: .top, spacing: 20) { welcome.frame(maxWidth: .infinity, alignment: .leading); apps; agents }
-            }
-        }
-        .task(id: workspace.id) { start() }
-    }
-    private var welcome: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Welcome \(snapshot.value.name ?? "back"),\nwhere will we focus today?")
+            Text("Welcome \(name.value ?? "back"),\nwhere will we focus today?")
                 .font(.amb(.title2).weight(.bold)).foregroundStyle(Amb.foreground)
             let nav = model.navigation.value
             Text([workspace.label, nav.scope(model.context.scopeId)?.name, nav.channel(model.context.channelId).map(nav.label)].compactMap { $0 }.joined(separator: " / "))
                 .font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
-        }.accessibilityIdentifier("deck.welcome")
-    }
-    private var apps: some View {
-        var items = snapshot.value.apps.compactMap { app -> MacLauncherItem? in
-            guard let url = app.safeLaunchURL else { return nil }
-            return MacLauncherItem(id: app.id, title: app.title, subtitle: app.description ?? "WApp", url: url,
-                                   logo: .app(app.logoCandidates, initials: PersonInitials.of(app.title)), identifier: "deck.app.\(app.title)")
         }
-        + snapshot.value.napplets.map { n in
-            MacLauncherItem(id: "napplet:" + n.key, title: n.title, subtitle: "Workspace napplet", url: nil,
-                            logo: .app([], initials: PersonInitials.of(n.title)), identifier: "deck.napplet.\(n.key)", nappletKey: n.key)
-        }
-        items.insert(MacLauncherItem(id: "napplet:workspace-report", title: "Workspace Report", subtitle: "Read-only napplet", url: nil, logo: .app([], initials: "WR"), identifier: "deck.napplet.workspace-report", nappletKey: "workspace-report", workspaceReport: true), at: 0)
-        if model.dailyMetricsVisible(workspace) {
-            let daily = MacLauncherItem(id: "napplet:daily-tracker", title: "Daily Metrics", subtitle: "Personal napplet", url: nil, logo: .app([], initials: "DM"), identifier: "deck.napplet.daily-tracker", nappletKey: "daily-tracker", dailyMetrics: true)
-            items.insert(daily, at: model.dailyMetricsLast(workspace) ? items.count : 0)
-        }
-        return launcherPanel("Apps") {
-            RuntimeAppsSection(workspace: workspace, store: store, active: model.mode == .deck && model.deckPath.isEmpty)
-            GenericAppsSection(workspace: workspace, store: store, active: model.mode == .deck && model.deckPath.isEmpty)
-            if !items.isEmpty {
-                MacLauncherStack(kind: "apps", noun: "apps", items: items, workspace: workspace, expanded: $expanded) {
-                    // As on the web: the expanded list ends with the way to choose apps.
-                    Button { model.show(.toolbox) } label: { MacLauncherAddPill(title: "Manage apps in Toolbox") }
-                        .buttonStyle(.plain).accessibilityIdentifier("deck.apps.manage")
-                }
-            } else if snapshot.loaded {
-                Button { model.show(.toolbox) } label: { MacLauncherAddPill(title: "Choose apps in Toolbox") }
-                    .buttonStyle(.plain).accessibilityIdentifier("deck.apps.choose")
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityIdentifier("deck.welcome")
+        .task(id: model.selectedWorkspaceBoundary?.id) {
+            let w = workspace.id, me = model.connection?.signerNpub
+            name.start(store: store, matches: { $0.workspaceId == w && $0.table == .members }) {
+                try await store.reader.members(workspaceId: w).first { $0.npub == me }?.label
             }
         }
-    }
-    private var agents: some View {
-        let people = snapshot.value.people
-        let items = snapshot.value.agents.map { agent in
-            MacLauncherItem(id: agent.npub, title: people.name(agent.npub),
-                            subtitle: agent.safeURL == nil ? "Secure launch URL unavailable" : "Dive deeper in Autopilot",
-                            url: agent.safeURL, logo: .person(people.person(agent.npub)), identifier: "deck.agent.\(agent.npub)")
-        }
-        return launcherPanel("My Agents") {
-            if !items.isEmpty {
-                MacLauncherStack(kind: "agents", noun: "agents", items: items, workspace: workspace, expanded: $expanded) { EmptyView() }
-            } else if snapshot.loaded {
-                let error = model.syncError(forKey: WorkspaceSync.personalAgentsKey(model.connection?.id ?? "", workspace.id))
-                DeckNote(text: error == nil ? "No personal agents configured." : "Could not load personal agents.")
-                if error != nil {
-                    Button("Retry") {
-                        if let sync = model.sync, let connection = model.connection { Task { await sync.refreshPersonalAgentLaunchers(connection, workspace, force: true) } }
-                    }.accessibilityIdentifier("deck.agents.retry")
-                }
-            }
-        }
-    }
-    private func launcherPanel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased()).font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
-            content()
-        }.frame(maxWidth: compact ? .infinity : 260, maxHeight: .infinity, alignment: .topLeading)
-    }
-    private func start() {
-        let w = workspace.id, store = store, connection = model.connection?.id ?? "", me = model.connection?.signerNpub
-        let key = WorkspaceSync.personalAgentsKey(connection, w)
-        snapshot.start(store: store, matches: { $0.table == .appState || ($0.workspaceId == w && [.toolbox, .members, .agents].contains($0.table)) || $0.table == .profiles }) {
-            async let apps = store.reader.personalWapps(connectionId: connection, workspaceId: w)
-            async let members = store.reader.members(workspaceId: w)
-            let saved = try await store.reader.state(key)
-            let agents = saved.flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode([PersonalAgentLauncher].self, from: $0) } ?? []
-            let people = try await store.reader.people(workspaceId: w)
-            return MacDeckLaunchers(name: try await members.first { $0.npub == me }?.label, apps: try await apps, napplets: try await store.reader.installedNapplets(connectionId: connection, workspaceId: w), agents: agents, people: people)
-        }
-        model.openToolbox(workspace)
-        if let sync = model.sync, let connection = model.connection { Task { await sync.refreshPersonalAgentLaunchers(connection, workspace) } }
+        .onDisappear { name.stop() }
     }
 }
 
-private struct MacLauncherItem: Identifiable {
-    enum Logo { case app([LauncherLogoSource], initials: String), person(PersonDisplay) }
-    let id: String
-    let title: String
-    let subtitle: String
-    let url: URL?
-    let logo: Logo
-    let identifier: String
-    var nappletKey: String? = nil
-    var dailyMetrics = false
-    var workspaceReport = false
-}
-
-/// sol `.launcher-stack-panel`: collapsed, only the first launcher is a real card, with up to two card edges behind
-/// it when there are more. Clicking the stack expands every launcher as a list (a popover over the Deck, so the
-/// dashboard layout does not move; click outside or Escape closes it). A single launcher opens directly.
-private struct MacLauncherStack<Footer: View>: View {
-    @Environment(AppModel.self) private var model
-    let kind: String
-    let noun: String
-    let items: [MacLauncherItem]
-    let workspace: WorkspaceRecord
-    @Binding var expanded: String?
-    @ViewBuilder let footer: () -> Footer
-
-    static var layerOffset: CGFloat { 7.5 }  // sol 0.48rem per ghost layer
-
-    var body: some View {
-        let first = items[0]
-        let layers = min(2, items.count - 1)
-        let open = Binding(get: { expanded == kind }, set: { expanded = $0 ? kind : (expanded == kind ? nil : expanded) })
-        Button {
-            if items.count == 1 { launch(first) } else { expanded = kind }
-        } label: {
-            MacLauncherPill(item: first, workspace: workspace)
-                .background(alignment: .top) {
-                    ZStack(alignment: .top) {
-                        ForEach((0..<layers).reversed(), id: \.self) { layer in
-                            RoundedRectangle(cornerRadius: Amb.radiusPanel)
-                                .fill(Amb.card)
-                                .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border, lineWidth: 1))
-                                .shadow(color: .black.opacity(0.06), radius: 9, y: 8)
-                                .opacity(layer == 1 ? 0.9 : 1)
-                                .offset(y: Self.layerOffset * CGFloat(layer + 1))
-                        }
-                    }
-                }
-                .padding(.bottom, Self.layerOffset * CGFloat(layers))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(items.count == 1 && first.url == nil && first.nappletKey == nil)
-        .help(items.count == 1 ? first.title : "Show all \(items.count) \(noun)")
-        .accessibilityLabel(items.count == 1 ? "\(first.title), \(first.subtitle)" : "\(first.title) and \(items.count - 1) more \(noun)")
-        .accessibilityHint(items.count == 1 ? "Opens in the browser" : "Shows every launcher")
-        .accessibilityIdentifier(items.count == 1 ? first.identifier : "deck.\(kind).stack")
-        .popover(isPresented: open, arrowEdge: .bottom) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(items) { item in
-                        Button { launch(item) } label: { MacLauncherPill(item: item, workspace: workspace) }
-                            .buttonStyle(.plain)
-                            .disabled(item.url == nil && item.nappletKey == nil)
-                            .opacity(item.url == nil && item.nappletKey == nil ? 0.58 : 1)
-                            .accessibilityIdentifier(item.identifier)
-                    }
-                    footer()
-                }.padding(12)
-            }
-            .frame(width: 300).frame(maxHeight: 440).fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("deck.\(kind).expanded")
-        }
-    }
-
-    private func launch(_ item: MacLauncherItem) {
-        expanded = nil
-        if item.workspaceReport {
-            model.openWorkspaceReport(in: workspace)
-        } else if item.dailyMetrics {
-            model.openDailyMetrics(in: workspace)
-        } else if let key = item.nappletKey {
-            model.toolboxPath.append(.webContent(workspaceId: workspace.id, source: .installedNapplet(key: key, title: item.title)))
-            model.show(.toolbox)
-        } else if let url = item.url { model.browser.launch(url) }
-    }
-}
-
-/// sol `.launcher-pill`: logo ring, title and one line of detail.
-private struct MacLauncherPill: View {
-    let item: MacLauncherItem
-    let workspace: WorkspaceRecord
-    var body: some View {
-        HStack(spacing: 11) {
-            Group {
-                switch item.logo {
-                case .app(let sources, let initials): LauncherLogoView(sources: sources, initials: initials, workspace: workspace)
-                case .person(let person): PersonAvatar(person: person, size: 38)
-                }
-            }
-            .frame(width: 38, height: 38)
-            .clipShape(Circle())
-            .overlay(Circle().stroke(Amb.border, lineWidth: 2))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).font(.amb(.subheadline).weight(.bold)).foregroundStyle(Amb.itemHeading).lineLimit(1)
-                Text(item.subtitle).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.leading, 8).padding(.trailing, 11).padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
-        .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border, lineWidth: 1))
-        .shadow(color: .black.opacity(0.06), radius: 10, y: 6)
-        .contentShape(RoundedRectangle(cornerRadius: Amb.radiusPanel))
-    }
-}
-
-private struct MacLauncherAddPill: View {
-    let title: String
-    var body: some View {
-        Label(title, systemImage: "plus").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            .contentShape(RoundedRectangle(cornerRadius: Amb.radiusPanel))
-    }
-}
 #endif
 
 /// Deck keeps its context and position underneath; routing happens inside the composer.

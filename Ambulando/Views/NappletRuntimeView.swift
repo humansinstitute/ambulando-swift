@@ -7,6 +7,7 @@ struct RuntimeAppsSection: View {
     let store: LocalStore
     var active = true
     var management = false
+    var cards = false
     private var showsManagement: Bool {
         #if os(macOS)
         management
@@ -24,16 +25,32 @@ struct RuntimeAppsSection: View {
     private var context: [String] { [model.connection?.id ?? "",model.connection?.signerNpub ?? "",workspace.id,String(model.wikiContextEpoch),String(model.canRead), String(active), String(scenePhase == .active), String(refresh)] }
     var body: some View {
         VStack(alignment:.leading,spacing:8) {
-            if showsManagement || !apps.value.isEmpty {
+            if showsManagement || (!cards && !apps.value.isEmpty) {
                 HStack {
                     Text("Workspace apps").font(.amb(.headline))
                     Spacer()
                     Button("Refresh apps", systemImage: "arrow.clockwise") { refresh += 1 }.labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
             }
+            #if os(macOS)
+            if cards {
+                MacAppGrid {
+                    ForEach(apps.value) { app in
+                        Button { selection = app } label: {
+                            MacAppCard(title: app.manifest.title, subtitle: app.pendingManifest == nil ? "Workspace app" : "Update available", textIcon: app.manifest.icon)
+                        }.accessibilityIdentifier("runtime.app.\(app.id)")
+                    }
+                }
+            } else {
             ForEach(apps.value) { app in
                 Button { selection = app } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
             }
+            }
+            #else
+            ForEach(apps.value) { app in
+                Button { selection = app } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
+            }
+            #endif
             if showsManagement {
                 if apps.value.isEmpty { Text("Your bot can publish an app here for you. Shared access to an app does not grant access to its records.").font(.amb(.caption)).foregroundStyle(.secondary) }
                 DisclosureGroup("Reconnect a removed app") {

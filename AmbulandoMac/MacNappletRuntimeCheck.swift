@@ -5,6 +5,89 @@ import SwiftUI
 import WebKit
 
 extension MacThreadRegression {
+    /// Production Mac Apps UI, backed by the isolated SQLite partition and offline fixture transport.
+    static func appsHubCheck(_ main: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
+              let fixture = model.fixture, let workspace = model.selectedWorkspace,
+              let connection = model.connection, let store = model.store else { throw Failure(description: "Apps hub fixture") }
+        fixture.offline = true
+        defer { fixture.offline = false }
+        let app = try PersonalWappRecord(raw: JSONSerialization.data(withJSONObject: [
+            "id": "00000000-0000-4000-8000-000000000201", "workspace_id": workspace.id,
+            "title": "Cached app with a longer useful name", "description": "A real cached personal WApp launcher.",
+            "launch_url": "https://apps.example.invalid/cached", "sort_order": 0, "status": "active", "row_version": 1]))
+        try await store.writer.replacePersonalWapps(connectionId: connection.id, workspaceId: workspace.id, [app])
+        let foreign = try PersonalWappRecord(raw: JSONSerialization.data(withJSONObject: [
+            "id": app.id, "workspace_id": workspace.id, "title": "Other account app", "launch_url": "https://other.invalid", "status": "active", "row_version": 1]))
+        let other = try await store.writer.saveConnection(ConnectionRecord(origin: try TowerOrigin("https://other-account.example.invalid"), signerNpub: connection.signerNpub, towerNpub: nil))
+        try await store.writer.replacePersonalWapps(connectionId: other.id, workspaceId: workspace.id, [foreign])
+        let agentData = try JSONSerialization.data(withJSONObject: [["npub": connection.signerNpub, "address": "https://apps.example.invalid/agent"]])
+        try await store.writer.setState(WorkspaceSync.personalAgentsKey(connection.id, workspace.id), String(decoding: agentData, as: UTF8.self))
+        model.setDailyMetricsVisible(true, in: workspace)
+        model.sidebarOpen = true
+        await settle()
+        try require(find(main, "section.toolbox") == nil, "no duplicate Toolbox strip control")
+        try press(main, "sidebar.apps"); await settle()
+        try require(model.mode == .toolbox && model.toolboxPath.isEmpty, "Apps keeps Toolbox route")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 760), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        func mount(_ width: CGFloat) async {
+            window.setContentSize(NSSize(width: width, height: 760))
+            window.contentView = NSHostingView(rootView: MacAppsView(workspace: workspace, store: store).environment(model).environment(\.scenePhase, .active))
+            window.makeKeyAndOrderFront(nil)
+            await settle()
+        }
+        for width: CGFloat in [390, 1100] {
+            let start = ProcessInfo.processInfo.systemUptime
+            await mount(width)
+            let id = "wapp.\(app.title)"
+            try require(find(window, id) != nil, "cached WApp visible offline")
+            try require(!containsText(window, "Other account app"), "account-scoped WApp projection")
+            guard let report = find(window, "apps.workspace-report"), let goals = find(window, "apps.goals") else { throw Failure(description: "built-in cards") }
+            let reportFrame = frame(of: report), goalsFrame = frame(of: goals)
+            try require(reportFrame.width > 200 && reportFrame.width < width, "bounded adaptive card width")
+            try require(width < 500 ? abs(reportFrame.minX - goalsFrame.minX) < 2 : abs(reportFrame.minY - goalsFrame.minY) < 2, "one narrow column, multiple wide columns")
+            try press(window, id)
+            try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/cached", "existing browser launch")
+            try press(window, "apps.agent.\(connection.signerNpub)")
+            try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/agent", "personal agent existing browser launch")
+            try press(window, "apps.workspace-report")
+            try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .workspaceReport), "direct native report host")
+            model.toolboxPath = []
+            await settle()
+            try press(window, "apps.daily-tracker")
+            try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .dailyMetrics), "direct native metrics host")
+            model.toolboxPath = []
+            await settle()
+            try press(window, "apps.goals")
+            try require(model.deckPath.last == .workspaceGoals(workspaceId: workspace.id), "existing Goals route")
+            model.mode = .toolbox
+            await settle()
+            try snapshot(window, model: model, name: "apps-hub-\(Int(width))")
+            print("APPS_HUB_LAYOUT width=\(width) cachedOfflineMs=\((ProcessInfo.processInfo.systemUptime-start)*1000)")
+        }
+        window.contentView = NSHostingView(rootView: MacDeckWelcome(workspace: workspace, store: store, compact: false).environment(model))
+        await settle()
+        try require(!containsText(window, "My Agents") && find(window, "deck.apps.stack") == nil && find(window, "runtime.app") == nil, "Deck welcome has no launcher stacks")
+        let kept = try await store.reader.personalWapps(connectionId: connection.id, workspaceId: workspace.id)
+        try require(kept.contains { $0.id == app.id }, "moving presentation preserves records")
+        await mount(1100)
+        guard let staleCard = find(window, "wapp.\(app.title)") else { throw Failure(description: "cached card before lock") }
+        let browserCount = model.browser.tabs.count
+        try press(window, "apps.manage"); await settle()
+        guard let management = window.attachedSheet else { throw Failure(description: "Manage apps opens a sheet") }
+        try require(find(management, "generic.add") != nil, "Manage apps exposes existing File installation")
+        await model.lock(); await settle()
+        try require(window.attachedSheet == nil, "lock closes management sheet")
+        try require(find(window, "wapp.\(app.title)") == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        typealias PressAction = @convention(c) (AnyObject, Selector) -> Bool
+        if staleCard.responds(to: selector) { _ = unsafeBitCast(staleCard.method(for: selector), to: PressAction.self)(staleCard, selector) }
+        try require(model.browser.tabs.count == browserCount, "retained stale card cannot launch after lock")
+        print("APPS_HUB_PASS sidebar route stripRemoval cachedOffline accountIsolation adaptive3901100 browser personalAgent nativeBuiltins goals deckRemoval recordsPreserved managementInstall lockedStaleLaunchBlocked")
+    }
+
     /// Everyday Apps is a launcher; installation/recovery belongs in Toolbox.
     static func appsPresentationCheck(model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
@@ -80,7 +163,7 @@ extension MacThreadRegression {
         }
         for (index,app) in apps.enumerated() {
             let id = app["id"] as! String, collection = app["collection"] as! String
-            await mount(RuntimeAppsSection(workspace:w,store:store))
+            await mount(RuntimeAppsSection(workspace:w,store:store,cards:true))
             for _ in 0..<100 { if find(window,"runtime.app." + id) != nil { break }; try await Task.sleep(for:.milliseconds(30)) }
             try require(find(window,"runtime.app." + id) != nil,"arbitrary runtime Apps entry")
             try require(!containsText(window, "Reconnect a removed app"), "installed app launcher has no recovery form")

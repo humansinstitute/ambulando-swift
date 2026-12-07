@@ -78,3 +78,10 @@ bottom navigation control; its phone sizing, safe area and keyboard behavior are
 unchanged. Web desktop already uses inline icon/name controls; mobile web uses
 icon-only controls with accessible names. Those mobile differences are explicit
 parity gaps, not part of the Mac layout change.
+
+## Apps consolidation (Mac source build 202)
+
+Mac Apps lives in the sidebar below Routines and above Solo. The strip omits the
+Toolbox button; the `toolbox` route and native direct links remain supported.
+The strip regression checks the remaining visible buttons and opens the retained
+route programmatically to verify Apps. Phone strip layout is unchanged.

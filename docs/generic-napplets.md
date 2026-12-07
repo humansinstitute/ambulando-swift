@@ -1,7 +1,7 @@
 # Generic File apps (Mac107 / iPhone108)
 
 A generic v2 napplet is an existing NStack HTML File with one declared capability
-and an explicitly bound existing resource. Apps → Add napplet offers locally
+and an explicitly bound existing resource. On Mac, Apps → Manage apps → Add napplet offers locally
 loaded HTML Files or a File link/UUID. The picker is not complete workspace
 discovery. Verified manifest title and local text/emoji icon supply the launcher;
 app IDs never confer authority or select a host implementation.

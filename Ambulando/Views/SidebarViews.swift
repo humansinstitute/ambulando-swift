@@ -701,6 +701,9 @@ struct WorkspacePeerLinks: View {
         SidebarShortcut(title: "Routines", selected: model.loopsSelected, identifier: "sidebar.loops") {
             Image(systemName: "repeat")
         } action: { model.openLoops() }
+        SidebarShortcut(title: "Apps", selected: model.mode == .toolbox, identifier: "sidebar.apps") {
+            Image(systemName: "square.grid.2x2")
+        } action: { model.popToRoot(.toolbox); model.show(.toolbox) }
         #else
         Button { model.showReminders() } label: {
             Label("Reminders", systemImage: "bookmark")

@@ -153,6 +153,74 @@ extension MacThreadRegression {
         print("CACHED_NATIVE_RENDER_PASS firstUsable=\(elapsed) authorityStillPending=true restoredCodeAndData=true offlineRetainsDraft=true synthetic=true")
     }
 
+    static func genericCachedDescriptorCheck(_ cachedFile: FileRecord, code: GenericNappletCode) async throws {
+        let restored = await GenericAppsSection.Entry.restoring(file: cachedFile, code: code)
+        try require(restored != nil && cachedFile.sha256 == nil, "listing without embedded digest restores only verified immutable code")
+        var row = try JSONSerialization.jsonObject(with: cachedFile.raw) as! [String: Any]
+        row["current_version_id"] = UUID().uuidString.lowercased()
+        let movedHead = await GenericAppsSection.Entry.restoring(file: try FileRecord(raw: JSONSerialization.data(withJSONObject: row)), code: code)
+        try require(movedHead == nil, "changed local head cannot restore stale descriptor")
+        row = try JSONSerialization.jsonObject(with: cachedFile.raw) as! [String: Any]
+        row["current_version"] = ["id": code.versionId, "sha256_hex": String(repeating: "0", count: 64)]
+        let wrongDigest = await GenericAppsSection.Entry.restoring(file: try FileRecord(raw: JSONSerialization.data(withJSONObject: row)), code: code)
+        try require(wrongDigest == nil, "supplied digest must agree with verified cached code")
+        row = try JSONSerialization.jsonObject(with: cachedFile.raw) as! [String: Any]
+        var metadata = row["metadata"] as! [String: Any], declaration = metadata["napplet"] as! [String: Any]
+        declaration["app_id"] = "changed-app"; metadata["napplet"] = declaration; row["metadata"] = metadata
+        let wrongBinding = await GenericAppsSection.Entry.restoring(file: try FileRecord(raw: JSONSerialization.data(withJSONObject: row)), code: code)
+        try require(wrongBinding == nil, "changed local declaration cannot restore cached descriptor")
+    }
+
+    /// Small reproduction for sparse local File rows, independent of the longer sandbox scenario.
+    static func genericCardCacheCheck(model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
+              let fixture = model.fixture, let workspace = model.selectedWorkspace,
+              let c = model.connection, let sync = model.sync, let store = model.store else { throw Failure(description: "cached card fixture") }
+        let scenario = try fixture.tower.genericNapplet.scenario(), rows = scenario["files"] as! [[String: Any]]
+        let id = rows.first { $0["content_type"] as? String == "text/html" }!["id"] as! String
+        let descriptor = try await sync.genericAppDescriptor(c, workspace, fileId: id)
+        _ = try await sync.readGenericJSON(c, workspace, fileId: id, code: descriptor.code)
+        try await genericCachedDescriptorCheck(descriptor.file, code: descriptor.code)
+        model.setPinned(true, type: .file, id: id, in: workspace)
+        for _ in 0..<200 {
+            if (try await store.reader.pin(connectionId: c.id, workspaceId: workspace.id, type: .file, resourceId: id))?.pinned == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require((try await store.reader.pin(connectionId: c.id, workspaceId: workspace.id, type: .file, resourceId: id))?.pinned == true, "signed File pin precondition")
+        model.mode = .toolbox; model.toolboxPath = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil); MacRemindersFixture.slowTransport.save(false); fixture.offline = false }
+        func mount() async throws -> Double {
+            let start = ProcessInfo.processInfo.systemUptime
+            window.contentView = NSHostingView(rootView: GenericAppsSection(workspace: workspace, store: store, cards: true)
+                .environment(model).environment(\.scenePhase, .active).frame(width: 800, height: 600).id(UUID()))
+            window.makeKeyAndOrderFront(nil)
+            while find(window, "generic.app." + id) == nil && ProcessInfo.processInfo.systemUptime - start < 1.2 {
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try require(find(window, "generic.app." + id) != nil, "verified cached File card renders before delayed pin refresh")
+            return (ProcessInfo.processInfo.systemUptime - start) * 1000
+        }
+        MacRemindersFixture.slowTransport.save(true)
+        await sync.refreshPins(c, workspace, force: true)
+        for _ in 0..<50 {
+            if model.syncStatus.running.contains(WorkspaceSync.pinsKey(workspace.id)) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let delayedMs = try await mount()
+        try require(model.syncStatus.running.contains(WorkspaceSync.pinsKey(workspace.id)), "pin network refresh remains in flight when card is ready")
+        try press(window, "generic.app." + id)
+        try require(model.toolboxPath.last == .file(workspaceId: workspace.id, fileId: id), "cached card opens existing native File route")
+        model.toolboxPath = []
+        MacRemindersFixture.slowTransport.save(false)
+        await sync.engine.cancel(WorkspaceSync.pinsKey(workspace.id))
+        fixture.offline = true
+        let offlineMs = try await mount()
+        print("GENERIC_CARD_CACHE_PASS delayedMs=\(delayedMs) offlineMs=\(offlineMs) sparseListing exactHead binding digest delayedPinRefreshStillRunning directNativeRoute")
+    }
+
     /// Exercises production native views/bridge with synthetic signed File transport, never a human backend.
     static func genericNappletCheck(model:AppModel) async throws {
         try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test" && GenericNappletFixture.enabled,"isolated synthetic scenario")
@@ -203,7 +271,10 @@ extension MacThreadRegression {
                 if pinned { break }; try await Task.sleep(for:.milliseconds(30))
             }
             try require(pinned,"installation acknowledged through signed personal File pin")
-            await mount(GenericAppsSection(workspace:workspace,store:store)); try await wait("generic.app.\(id)")
+            model.mode = .toolbox
+            await mount(GenericAppsSection(workspace:workspace,store:store,cards:true)); try await wait("generic.app.\(id)")
+            try press(window, "generic.app.\(id)")
+            try require(model.toolboxPath.last == .file(workspaceId: workspace.id, fileId: id), "File card opens existing native File host")
             let before = model.toolboxPath.count
             _ = model.handleAppLink(URL(string:"/flight-deck?workspaceid=\(workspace.id)&nappletFile=\(id)")!)
             try require(model.toolboxPath.count == before + 1 && model.toolboxPath.last == .file(workspaceId:workspace.id,fileId:id),"stable arbitrary File app route")
@@ -327,6 +398,19 @@ extension MacThreadRegression {
         for _ in 0..<200 where deniedHost.page != nil { try await Task.sleep(for:.milliseconds(20)) }
         try require(deniedHost.page == nil,"permission loss destroys opaque frame and private values")
         deniedScenario["denied"] = false; try JSONSerialization.data(withJSONObject:deniedScenario).write(to:GenericNappletFixture.scenarioURL!,options:.atomic)
+        let revokedCache = await sync.cachedGenericNapplet(c, workspace, fileId: codeIDs[1])
+        try require(revokedCache == nil, "denied host discarded its cached authority/data")
+        _ = try await sync.readGenericJSON(c, workspace, fileId: codeIDs[1], code: finalCode)
+        let verifiedCache = await sync.cachedGenericNapplet(c, workspace, fileId: codeIDs[1])
+        try require(verifiedCache != nil, "fresh authorization restored encrypted cache before offline check")
+        guard let cachedFile = try await store.reader.file(workspaceId: workspace.id, id: codeIDs[1]), let verifiedCache else { throw Failure(description: "cached File precondition") }
+        try await genericCachedDescriptorCheck(cachedFile, code: verifiedCache.code)
+        fixture.offline = true
+        await mount(GenericAppsSection(workspace: workspace, store: store, cards: true))
+        try await wait("generic.app." + codeIDs[1])
+        try require(find(window, "generic.app." + codeIDs[0]) == nil, "uninstalled File stays absent from cached cards")
+        fixture.offline = false
+        print("GENERIC_CACHED_CARD_PASS encryptedLocalDescriptor offlinePinned noUninstalledCard")
         print("GENERIC_NATIVE_PASS syntheticSignedTransport twoUnknownApps installPin apps directRoute consent save reopen sameFileUpdate remembered unchangedBinary isolatedData draftDOM replay widths3203904301000 unpinNoDelete")
     }
 }

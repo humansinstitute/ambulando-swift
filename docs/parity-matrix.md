@@ -203,3 +203,13 @@ no claim about their release status. See [connection flow](instance-connection.m
 ## Solo Note to Self Deck (Mac source build 200)
 
 Mac Solo → Note to self opens the existing authorized singleton-viewer DM in Deck, by exact participants in the current partition. Cached navigation works offline; missing DM metadata uses read-only scoped discovery. Ambiguous/absent channels show errors, no replacement is created, and delayed results are fenced by workspace/identity epoch. Native sidebar checks exercise cached offline, uncached discovery and reconnect. Source delivery and installed MacBook behavior are separate; web/iPhone prior Chat behavior remains pending approved nightly parity.
+
+## Unified Apps navigation
+
+Mac source build 202 moves Deck's Apps/My Agents presentation to one Apps sidebar
+shortcut below Routines, using the existing Toolbox route and adaptive cards. See
+[Apps hub](apps-hub.md) for sources, management, boundaries and validation. The Mac
+strip's duplicate Toolbox control is removed; Solo and records are preserved.
+Android delivery is coordinated first on the approved feature task. Web and
+iPhone navigation catch-up remains pending. Local Mac source/fixture verification
+is separate from installation and authenticated MacBook acceptance.
