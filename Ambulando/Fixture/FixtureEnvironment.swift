@@ -264,6 +264,31 @@ final class FixtureEnvironment {
             await sync.discover(connection, priority: .visible, force: true)
             await sync.engine.waitUntilIdle()
         }
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRetainedSchemaCheck"),
+           let connection = try await store.reader.connections().first,
+           let workspace = try await store.reader.workspaces(connectionId: connection.id).first(where: { $0.id == FixtureTower.studio }) {
+            let schema = try CoreApplicationSchema.bundled()
+            guard var raw = try JSONSerialization.jsonObject(with: workspace.raw) as? [String: Any],
+                  var identity = raw["identity"] as? [String: Any] else { throw FreshCoreError("invalid_fixture_workspace") }
+            identity["app_npub"] = schema.appNpub; raw["identity"] = identity
+            let retained = try WorkspaceRecord(raw: JSONSerialization.data(withJSONObject: raw))
+            let workspaces = try await store.reader.workspaces(connectionId: connection.id)
+            try await store.writer.replaceWorkspaces(connectionId: connection.id, workspaces.filter { $0.id != retained.id } + [retained])
+            let boundary = try WorkspaceBoundary(connection: connection, workspace: retained)
+            let encodedBoundary = try JSONSerialization.jsonObject(with: JSONEncoder().encode(boundary))
+            let mode = try JSONSerialization.data(withJSONObject: ["boundary": encodedBoundary,
+                "serviceNpub": connection.towerNpub ?? FixtureTower.appNpub, "manifestVersion": 1,
+                "manifestSha256": ProcessInfo.processInfo.arguments.contains("-AmbulandoMacUnsupportedSchema")
+                    ? String(repeating: "a", count: 64) : "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113"])
+            try await store.writer.setState(CoreWorkspaceMode.key(boundary), String(decoding: mode, as: UTF8.self))
+            try await store.writer.saveDraft(ChatTarget(connectionId: connection.id, workspaceId: retained.id, channelId: FixtureTower.generalChannel),
+                                             Draft(text: "Retained startup draft", mentions: []))
+            let all = workspaces.filter { $0.id != retained.id } + [retained]
+            let ids = try all.map { try WorkspaceBoundary(connection: connection, workspace: $0).id }
+            let prefs = WorkspacePreferences(enabled: ids, order: ids)
+            try await store.writer.setState("native.workspace-preferences.v1:" + WorkspaceBoundary.digest([connection.signerNpub]),
+                                             String(decoding: JSONEncoder().encode(prefs), as: UTF8.self))
+        }
     }
 
     /// Sync storm for the responsiveness check: 20,000 messages materialised into another channel of the visible

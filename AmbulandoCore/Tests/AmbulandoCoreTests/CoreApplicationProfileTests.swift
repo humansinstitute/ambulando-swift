@@ -48,6 +48,21 @@ final class CoreApplicationProfileTests: XCTestCase {
         XCTAssertNil(schema.profile(version: 1, sha256: legacy60))
     }
 
+    func testReopeningPreviouslyAttached60TableWorkspaceRetainsExactSchema() throws {
+        let bundled = try CoreApplicationSchema.bundled()
+        let restored = try XCTUnwrap(bundled.runtimeProfile(version: 1, sha256: legacy60),
+                                    "startup must not throw application_update_required for the previously shipped workspace")
+        XCTAssertEqual(restored.version, 1)
+        XCTAssertEqual(restored.sha256, legacy60)
+        XCTAssertEqual(restored.tables.count, 60)
+        XCTAssertEqual(SHA256Hex.of(try restored.manifest.manifestCanonicalData()), legacy60)
+        XCTAssertNil(restored.tables["inbox_bindings"])
+        XCTAssertNil(bundled.runtimeProfile(version: 2, sha256: legacy60))
+        XCTAssertNil(bundled.runtimeProfile(version: 1, sha256: String(repeating: "a", count: 64)))
+        guard case .install(let upgrade, _) = bundled.resolve(status(1, legacy60)) else { return XCTFail("explicit reviewed upgrade remains available") }
+        XCTAssertEqual(upgrade.version, 2)
+    }
+
     func testDerivedProfileReplacesOnlyTheVersionAndDrivesEveryAppDataHeader() async throws {
         let schema = try CoreApplicationSchema.bundled()
         let v2 = try XCTUnwrap(schema.profile(version: 2, sha256: inboxV2))

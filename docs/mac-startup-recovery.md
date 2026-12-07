@@ -106,3 +106,41 @@ Checks (separate processes, with `-AmbulandoMacThreadRegression`): `-AmbulandoMa
 `-AmbulandoMacAccessLostStartupCheck` (events 403 after discovery: writes fenced again, send stays durable
 with the waiting status). Inbox hydration now remembers records Tower reports gone so they stop consuming the
 30-record budget that readable threads (for example a DM conversation) need.
+
+
+## Retained workspace schemas (Mac source build 212)
+
+An attached workspace records its exact manifest version and digest in the catalog.
+Installation offers and runtime compatibility are separate: the 67-table Inbox
+installation package offers a reviewed upgrade from the previously released
+60-table v1 schema, but that does not invalidate an existing 60-table runtime.
+`runtimeProfile(version:sha256:)` retains the exact released 60-table manifest
+(`ambulando-core-v1-60.json`, unchanged from source commit `6fa0adb`), alongside
+the current declared profiles. It never derives new tables at the old version,
+changes the stored mode, installs an upgrade, or replays a queue under another
+contract. Server installation validation still fences writes. Personal Inbox
+requires its schema tables and remains unavailable until the explicit upgrade.
+
+A workspace runtime failure is contained to that entry; other usable enabled
+workspaces can finish startup. Unknown version/digest pairs receive no runtime
+and no writer, and their partition and private pending work remain on disk.
+The app shows the workspace error and selects a usable sibling where available.
+
+Core regression:
+
+```sh
+swift test --package-path AmbulandoCore --filter CoreApplicationProfileTests
+```
+
+The Test-only cold-start check seeds a previously attached schema marker before
+`AppModel.start` restores workspaces. It uses synthetic credentials and local
+transport, never installed account data:
+
+```sh
+'<test-build>/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
+  -AmbulandoMacThreadRegression -AmbulandoMacRetainedSchemaCheck
+```
+
+Add `-AmbulandoMacUnsupportedSchema` to test an unknown digest alongside a
+healthy enabled workspace. These checks establish local startup and contract
+selection, not real-account installation or server acceptance on another Mac.

@@ -1774,7 +1774,10 @@ extension AppModel {
             entry.enabled = prefs.enabled.contains(entry.id)
             entry.collapsed = prefs.collapsed.contains(entry.id)
             entry.colour = prefs.colours[entry.id] ?? .blue
-            if entry.enabled { try await ensureRuntime(entry) }
+            if entry.enabled {
+                do { try await ensureRuntime(entry) }
+                catch { notice = "Could not open \(entry.workspace.label): \(error.localizedDescription)" }
+            }
         }
         if preferences != nil { await persistWorkspacePreferences() }
         if selectedWorkspaceBoundary == nil, pendingTowerWorkspaceChoice != nil {
@@ -1788,8 +1791,9 @@ extension AppModel {
             let savedConnection = try await catalogStore?.reader.state("selected.connection")
             let savedWorkspace = try await catalogStore?.reader.state("selected.workspace:\(savedConnection ?? "")")
             guard selectedWorkspaceBoundary == nil, edits == contextEdits else { return }
-            let remembered = enabledWorkspaceEntries.first { $0.connection.id == savedConnection && $0.workspace.id == savedWorkspace }
-            if let next = remembered ?? enabledWorkspaceEntries.first { await activateWorkspace(next) }
+            let usable = enabledWorkspaceEntries.filter { $0.runtime != nil }
+            let remembered = usable.first { $0.connection.id == savedConnection && $0.workspace.id == savedWorkspace }
+            if let next = remembered ?? usable.first { await activateWorkspace(next) }
             else { clearWorkspaceContent() }
         }
         if isActive { startLive() }
@@ -1861,7 +1865,7 @@ extension AppModel {
                 throw FreshCoreError("application_runtime_validation_pending")
             }
             // The attached workspace's exact profile drives every request header and installed check.
-            guard let schema = bundled.profile(version: mode.manifestVersion, sha256: mode.manifestSha256) else {
+            guard let schema = bundled.runtimeProfile(version: mode.manifestVersion, sha256: mode.manifestSha256) else {
                 entry.observe(partition)
                 throw FreshCoreError("application_update_required")
             }

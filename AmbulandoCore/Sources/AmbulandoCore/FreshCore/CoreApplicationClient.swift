@@ -90,6 +90,13 @@ public struct CoreApplicationSchema: Sendable, Equatable {
         guard let digest = try? SHA256Hex.of(selected.manifestCanonicalData()), digest == sha256 else { return nil }
         return CoreApplicationSchema(self, manifest: selected, version: version, sha256: sha256)
     }
+    /// Exact schemas retained for reopening already attached workspaces, separate from installation offers.
+    public func runtimeProfile(version: Int64, sha256: String) -> CoreApplicationSchema? {
+        if let current = profile(version: version, sha256: sha256) { return current }
+        guard let retained = try? Self.cachedRetained.get(), retained.appNpub == appNpub,
+              retained.version == version, retained.sha256 == sha256 else { return nil }
+        return retained
+    }
     /// Resolves the exact installation status against the declared profiles. Never downgrades, never installs over an
     /// unknown base and never trusts a server-supplied manifest.
     public func resolve(_ status: CoreInstallationStatus) -> CoreApplicationResolution {
@@ -235,6 +242,18 @@ public struct CoreApplicationClient: Sendable {
 }
 
 extension CoreApplicationSchema {
+    // Build 209's exact released manifest. This is runtime compatibility, never an installation offer
+    // or a derivation of new tables at an old version. Existing queues keep their original contract.
+    private static let cachedRetained: Result<Self, FreshCoreError> = {
+        do {
+            guard let url = Bundle.module.url(forResource: "ambulando-core-v1-60", withExtension: "json") else { throw FreshCoreError("application_bundle_missing") }
+            let schema = try Self(bundle: Data(contentsOf: url))
+            guard schema.version == 1, schema.tables.count == 60,
+                  schema.sha256 == "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113" else { throw FreshCoreError("application_bundle_mismatch") }
+            return .success(schema)
+        } catch let error as FreshCoreError { return .failure(error) }
+        catch { return .failure(FreshCoreError("application_bundle_unreadable")) }
+    }()
     public static let bundledSHA256 = "27e264507703e01a5496ea7b0ffa1c81e911d7a7ceda8b93f6d824ea10c46100"
     private static let cachedBundled: Result<Self, FreshCoreError> = {
         do {
@@ -247,7 +266,12 @@ extension CoreApplicationSchema {
         catch { return .failure(FreshCoreError("application_bundle_unreadable")) }
     }()
     public static func bundled() throws -> Self { try cachedBundled.get() }
-    public static func loadBundled() async throws -> Self { try await Task.detached(priority: .userInitiated) { try bundled() }.value }
+    public static func loadBundled() async throws -> Self {
+        try await Task.detached(priority: .userInitiated) {
+            _ = try? cachedRetained.get() // Warm compatibility parsing off the UI actor as well.
+            return try bundled()
+        }.value
+    }
     /// Controlled native source candidate; host activation and device delivery remain separate.
     public static let clientRoutingEnabled = true
 }

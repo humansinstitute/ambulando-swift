@@ -76,6 +76,36 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
               FixtureEnvironment.requested else { return }
         Task { @MainActor in
             await model.start()
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRetainedSchemaCheck") {
+                if let fixture = model.fixture { print("RETAINED_SCHEMA_FIXTURE \(fixture.directory.path)") }
+                if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacUnsupportedSchema") {
+                    guard case .ready = model.phase,
+                          let rejected = model.workspaceEntries.first(where: { $0.workspace.id == FixtureTower.studio }),
+                          rejected.runtime == nil,
+                          model.workspaceEntries.contains(where: { $0.boundary == model.selectedWorkspaceBoundary && $0.runtime != nil }),
+                          model.selectedWorkspaceId != rejected.workspace.id,
+                          model.notice?.contains("app storage update") == true else {
+                        print("FAIL unsupported schema isolation: \(model.phase)"); fflush(stdout); exit(1)
+                    }
+                    print("PASS unsupported schema: startup ready, healthy sibling selected, unknown schema has no runtime or writer")
+                    fflush(stdout); exit(0)
+                }
+                guard case .ready = model.phase,
+                      let entry = model.workspaceEntries.first(where: { $0.workspace.id == FixtureTower.studio }),
+                      let runtime = entry.runtime, let core = runtime.coreRuntime else {
+                    print("FAIL retained schema startup: \(model.phase)"); fflush(stdout); exit(1)
+                }
+                let app = await core.app
+                guard app.schema.tables.count == 60, app.schema.version == 1,
+                      app.schema.sha256 == "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113",
+                      runtime.personalInbox == nil,
+                      try await runtime.store.reader.draft(ChatTarget(connectionId: entry.connection.id, workspaceId: entry.workspace.id,
+                                                                     channelId: FixtureTower.generalChannel))?.text == "Retained startup draft" else {
+                    print("FAIL retained schema changed"); fflush(stdout); exit(1)
+                }
+                print("PASS retained schema: AppModel cold startup ready; original 60-table v1 runtime restored; draft preserved; Inbox unavailable until upgrade; no installation mutation")
+                fflush(stdout); exit(0)
+            }
             guard model.fixture != nil else { return }
             await MacThreadRegression.run(model: model)
         }

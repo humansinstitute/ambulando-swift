@@ -4,7 +4,15 @@ import XCTest
 
 final class FreshCoreRetryTests: XCTestCase {
     func testMessageUnknownOutcomeReopensExactTransactionDespiteNewSigningTime() async throws {
-        let origin = try TowerOrigin("https://fresh.example"), schema = try CoreApplicationSchema.bundled()
+        try await checkMessageRetry(schema: CoreApplicationSchema.bundled())
+    }
+    func testRetained60TableWorkspaceReadsGraphAndReplaysOriginalMessageTransaction() async throws {
+        let bundled = try CoreApplicationSchema.bundled()
+        let retained = try XCTUnwrap(bundled.runtimeProfile(version: 1, sha256: "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113"))
+        try await checkMessageRetry(schema: retained)
+    }
+    private func checkMessageRetry(schema: CoreApplicationSchema) async throws {
+        let origin = try TowerOrigin("https://fresh.example")
         let connection = ConnectionRecord(origin: origin, signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
         let workspace = WorkspaceRecord(id: Fixtures.workspaceId, appNpub: schema.appNpub, label: "Test", slug: nil, towerBaseURL: nil, role: nil, ownerNpub: nil, raw: Data())
         let boundary = try WorkspaceBoundary(connection: connection, workspace: workspace)
@@ -21,6 +29,7 @@ final class FreshCoreRetryTests: XCTestCase {
         do { _ = try await CoreNativeOperations(app: app, store: store).sendMessage(id: message, threadId: thread, channelId: Fixtures.channel1, body: "exact retry", mutationId: intent, root: true, createdAt: 100); XCTFail("Expected unknown response") }
         catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
         let first = try XCTUnwrap(transport.recorded.first { $0.url!.path.hasSuffix("/resources/transaction") }?.httpBody)
+        XCTAssertTrue(transport.recorded.allSatisfy { $0.value(forHTTPHeaderField: AppDataTransport.profileHeader) == String(schema.version) })
         transport.setHandler { request in
             guard request.url!.path.hasSuffix("/resources/transaction") else { throw FreshCoreError("retry_must_not_reread_authority") }
             return (200, ["status": "committed", "client_mutation_id": intent])

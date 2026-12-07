@@ -87,7 +87,10 @@ final class NativeWorkspaceRuntime {
         else { selectedTransport = transport }
         let readActivity = activity, writeGate = writeActivity
         let workspaceEngine = engine
-        let inbox = fresh.map { PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: $0, store: store), writeActivity: writeGate) }
+        let inbox = fresh.flatMap { app -> PersonalInboxSender? in
+            guard app.schema.tables["inbox_bindings"] != nil else { return nil }
+            return PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: app, store: store), writeActivity: writeGate)
+        }
         personalInbox = inbox
         // Each completed catch-up (activation, the core poll, background refresh) resumes queued Inbox captures and choices,
         // including a transient outage while this workspace stays open and the Inbox screen is not visible. A completed
