@@ -37,7 +37,7 @@ struct WorkspaceSelectionView: View {
                 Section {
                     if let status = model.workspaceIndexMessage { Text(status).font(.amb(.footnote)) }
                     if model.workspaceIndexPending { Button("Retry discovery announcement") { model.retryWorkspaceIndex() } }
-                    Text("Checked workspaces appear together and keep syncing. Uncheck a workspace to pause its network activity; its saved content and drafts stay on this device.")
+                    Text("Checked workspaces stay enabled and keep syncing. Use the workspace button to switch between them. Uncheck a workspace to pause its network activity; its saved content and drafts stay on this device.")
                         .font(.amb(.callout)).foregroundStyle(.secondary)
                 }
                 ForEach(towers, id: \.self) { tower in

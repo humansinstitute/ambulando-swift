@@ -494,16 +494,25 @@ private struct ChannelRow: View {
 }
 
 /// Workspace switcher at the bottom of the sidebar (sol `.sidebar-workspace-footer`).
-private struct WorkspaceFooter: View {
+struct WorkspaceFooter: View {
     @Environment(AppModel.self) private var model
     @State private var showManagement = false
     @State private var showSelection = false
+    @State private var showConnection = false
     #if os(macOS)
     @State private var menuPresenter = NativeMessageActions.Coordinator(items: [])
     #endif
     var body: some View {
         workspaceMenu
         .sheet(isPresented: $showSelection) { WorkspaceSelectionView() }
+        .sheet(isPresented: $showConnection) {
+            NavigationStack {
+                ConnectView().navigationTitle("Add NStack")
+                    .toolbar { ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { model.cancelPendingTowerSelection(); showConnection = false }
+                    } }
+            }.frame(idealWidth: 560, idealHeight: 620)
+        }
         .sheet(isPresented: $showManagement) {
             if let workspace = model.selectedWorkspace, let connection = model.connection {
                 WorkspaceManagementView(workspace: workspace, connection: connection)
@@ -523,6 +532,16 @@ private struct WorkspaceFooter: View {
             .background(NativeMenuAnchor(items: workspaceActions, presenter: menuPresenter, identifier: "sidebar.workspace.anchor"))
         #else
         Menu {
+            ForEach(model.enabledWorkspaceEntries) { entry in
+                Button { model.openWorkspace(entry) } label: {
+                    if model.selectedWorkspaceBoundary == entry.boundary {
+                        Label(entry.workspace.label, systemImage: "checkmark")
+                    } else { Text(entry.workspace.label) }
+                }
+            }
+            Divider()
+            Button("Add NStack connection…", systemImage: "plus") { showConnection = true }
+                .disabled(!model.isUnlocked)
             Button("Choose workspaces…", systemImage: "checklist") { showSelection = true }
             if let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == model.selectedWorkspaceBoundary }) {
                 Button(entry.collapsed ? "Expand workspace" : "Collapse workspace", systemImage: entry.collapsed ? "chevron.down" : "chevron.up") {
@@ -542,14 +561,25 @@ private struct WorkspaceFooter: View {
 
     #if os(macOS)
     private var workspaceActions: [NativeMessageAction] {
-        var actions = [NativeMessageAction("Choose workspaces…", "checklist") { showSelection = true }]
+        Self.actions(model: model, choose: { showSelection = true }, manage: { showManagement = true }, add: { showConnection = true })
+    }
+
+    static func actions(model: AppModel, choose: @escaping () -> Void, manage: @escaping () -> Void, add: @escaping () -> Void = {}) -> [NativeMessageAction] {
+        var actions = model.enabledWorkspaceEntries.map { entry in
+            var action = NativeMessageAction(entry.workspace.label, "square.stack.3d.up") { model.openWorkspace(entry) }
+            action.selected = model.selectedWorkspaceBoundary == entry.boundary
+            return action
+        }
+        actions.append(.separator)
+        actions.append(NativeMessageAction("Choose workspaces…", "checklist", perform: choose))
+        if model.isUnlocked { actions.append(NativeMessageAction("Add NStack connection…", "plus", perform: add)) }
         if let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == model.selectedWorkspaceBoundary }) {
             actions.append(NativeMessageAction(entry.collapsed ? "Expand workspace" : "Collapse workspace", "chevron.up.chevron.down") {
                 model.toggleWorkspaceCollapsed(entry)
             })
         }
         if model.selectedWorkspace != nil {
-            actions.append(NativeMessageAction("Manage Workspace", "gearshape.2") { showManagement = true })
+            actions.append(NativeMessageAction("Manage Workspace", "gearshape.2", perform: manage))
         }
         return actions
     }

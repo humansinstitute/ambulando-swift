@@ -1,15 +1,20 @@
 # Native multi-workspace navigation and sync
 
-The iPhone and Mac clients can enable several workspaces in one navigation column.
+The iPhone and Mac clients can enable several workspaces while focusing one sidebar and
+content pane at a time. The workspace button lists every enabled workspace by name,
+marks the active workspace and switches directly to the captured account/workspace.
+Choose workspaces, Add NStack connection and management controls follow the list.
+Enabling a second workspace keeps the existing focus; it does not switch the sidebar.
+The chooser explains this distinction. Paused workspaces remain available in Choose
+workspaces and retain their cache and drafts.
+
 Selection is opt-in: an existing installation starts with its remembered workspace.
-The workspace chooser groups choices by Tower and can add another Tower using the
-same unlocked identity. Each enabled workspace has its own Home, scopes, channels,
-collapse preference, order and colour. Shared Unread & Active rows retain the source
-workspace in their accessibility labels/help and route through the exact account boundary.
-Channel titles and icons use the saved workspace colour with a brighter dark-appearance
-palette; all entries stay on one line, truncating long channel names. Navigation group
-headings show workspace names without connection URLs. Tower details remain in workspace
-management. Colour supplements the accessible source name and never determines routing.
+The workspace chooser groups choices by NStack and can add another NStack using the
+same unlocked identity. Each enabled workspace retains its own scopes, channels,
+preferences, colour and runtime. The sidebar shows the focused workspace's scopes and
+channels, with explicit loading, empty and error states. An empty or inaccessible
+workspace does not acquire channels by switching. Workspace colour supplements its
+accessible name and never determines routing. Management retains connection details.
 The existing iPhone navigation header and Mac window title/toolbar use a faint 12%
 workspace-colour tint over the light or dark surface, including the Mac window controls.
 There is no separate workspace-colour row. The compact composer/modal indicator reads
@@ -96,3 +101,26 @@ a combined Home dashboard and a second Mac content pane are outside this feature
 A workspace on an opted-in Tower may serve read positions (`resource_view_state`, the only approved generic family) through NStack
 App Data instead of the typed routes, decided per boundary by that workspace's own capabilities route; the original workspace and
 every other family stay typed. See [generic App Data](app-data.md).
+
+## Direct workspace switching (Mac source build 203)
+
+The native Test check exercises the footer's actual action builder and AppKit menu,
+including list order, active checkmark and separator. It enables a second workspace
+without focusing it, follows direct actions A–B–A online and offline, presses the
+selected workspace's scope/channel controls, and checks exact navigation snapshots,
+drafts, independent streams, pause/resume and repeated workspace UUIDs across NStacks.
+A stable Test-only `-AmbulandoWorkspaceRun <UUID>` namespace permits a second process
+with `AMBULANDO_WORKSPACE_PHASE=relaunch` and `-AmbulandoFixtureOffline` to verify
+persisted focus, enabled choices and draft recovery. Never reset that second launch.
+
+Run `-AmbulandoMacThreadRegression -AmbulandoMacMultiWorkspaceCheck` in the separate
+Mac Test bundle, with `AMBULANDO_MAC_MULTI_WORKSPACE_REPORT` pointing under the
+checkout's ignored `tmp/docs/handoffs/`. For command-line evidence, ad-hoc sign the
+disposable Test bundle without sandbox entitlements so its working directory and report
+path remain the checkout; this is a harness override, not production app configuration.
+The first run also uses `-AmbulandoFixtureReset`. Remove only task-owned fixture
+namespaces and build output after retaining the small reports.
+
+The shared iPhone menu source has the same direct list; iPhone build/device validation
+and web parity remain separate delivery work. Fixture success does not prove channel
+existence or live account behaviour on Pete's MacBook.

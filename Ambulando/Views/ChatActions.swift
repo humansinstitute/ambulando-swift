@@ -634,6 +634,9 @@ struct NativeMessageAction {
     let title: String
     let symbol: String
     var children: [Self] = []
+    var selected = false
+    var isSeparator = false
+    static var separator: Self { var action = Self("", ""); action.isSeparator = true; return action }
     var perform: (() -> Void)?
 
     init(_ title: String, _ symbol: String, children: [Self] = [], perform: (() -> Void)? = nil) {
@@ -690,12 +693,14 @@ struct NativeMessageActions: NSViewRepresentable {
             let menu = makeMenu(items)
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
         }
-        private func makeMenu(_ actions: [NativeMessageAction]) -> NSMenu {
+        func makeMenu(_ actions: [NativeMessageAction]) -> NSMenu {
             let menu = NSMenu()
             menu.autoenablesItems = false
             for action in actions {
+                if action.isSeparator { menu.addItem(.separator()); continue }
                 let item = NSMenuItem(title: action.title, action: #selector(invoke(_:)), keyEquivalent: "")
                 item.target = self
+                item.state = action.selected ? .on : .off
                 item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
                 item.representedObject = Action(perform: action.perform)
                 if !action.children.isEmpty { item.submenu = makeMenu(action.children) }

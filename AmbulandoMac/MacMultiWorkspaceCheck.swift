@@ -15,18 +15,51 @@ extension MacThreadRegression {
         let started = ContinuousClock.now
         var checks: [String] = []
         try await multiWait("both available fixture workspaces") { model.workspaceEntries.count >= 2 }
-        guard let studio = model.workspaceEntries.first(where: { $0.workspace.label == "Studio (sample)" }),
-              let lab = model.workspaceEntries.first(where: { $0.workspace.label == "Lab (sample)" }) else {
+        guard let studio = model.workspaceEntries.first(where: { $0.workspace.label == "Studio (sample)" && $0.connection.origin == FixtureEnvironment.origin }),
+              let lab = model.workspaceEntries.first(where: { $0.workspace.label == "Lab (sample)" && $0.connection.origin == FixtureEnvironment.origin }) else {
             throw Failure(description: "Missing Studio and Lab sample entries")
+        }
+        if ProcessInfo.processInfo.environment["AMBULANDO_WORKSPACE_PHASE"] == "relaunch" {
+            let secondOrigin = "https://fixture-second.ambulando.invalid"
+            try await multiWait("restored second-Tower focus") {
+                model.selectedWorkspaceBoundary?.origin == secondOrigin && model.navigation.loaded
+            }
+            try require(lab.enabled && !studio.enabled, "enabled choices survive real process relaunch")
+            guard let runtime = lab.runtime,
+                  let channel = lab.navigation.groups.flatMap(\.channels).first else {
+                throw Failure(description: "Missing relaunched cached Lab")
+            }
+            let target = ChatTarget(connectionId: lab.connection.id, workspaceId: lab.workspace.id, channelId: channel.id)
+            try require(try await runtime.store.reader.draft(target)?.text == "Lab retained sample draft", "draft survives real process relaunch")
+            guard let action = WorkspaceFooter.actions(model: model, choose: {}, manage: {}).first(where: { $0.title == lab.workspace.label }) else {
+                throw Failure(description: "Missing relaunched Lab menu action")
+            }
+            action.perform?()
+            try await multiWait("offline cached focus after relaunch") {
+                model.selectedWorkspaceBoundary == lab.boundary && model.navigation.loaded && !model.navigation.value.groups.isEmpty
+            }
+            let report: [String: Any] = ["result": "passed", "checks": ["real offline process relaunch restores focus, enabled choices and isolated draft; direct switch exposes cached navigation"],
+                "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"]
+            try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: output), options: .atomic)
+            return
         }
         model.sceneDidBecomeActive()
         model.setWorkspaceEnabled(studio, true)
+        await model.activateWorkspace(studio)
         model.setWorkspaceEnabled(lab, true)
         try await multiWait("both workspace navigation snapshots") {
             studio.enabled && lab.enabled && studio.navigation.loaded && lab.navigation.loaded
                 && !studio.navigation.groups.isEmpty && !lab.navigation.groups.isEmpty
                 && studio.runtime?.validated == true && lab.runtime?.validated == true
         }
+        try require(model.selectedWorkspaceBoundary == studio.boundary,
+                    "enabling Lab must keep Studio focused")
+        try require(!model.navigation.value.groups.flatMap(\.channels).contains { channel in
+            lab.navigation.groups.flatMap(\.channels).contains { $0.id == channel.id }
+        }, "focused sidebar does not expose second workspace channels before switching")
+        let switchActions = WorkspaceFooter.actions(model: model, choose: {}, manage: {})
+        try require(switchActions.contains { $0.title == lab.workspace.label },
+                    "enabled second workspace has no direct switch entry; its channels cannot be reached from workspace button")
         guard let studioRuntime = studio.runtime, let labRuntime = lab.runtime,
               let studioChannel = studio.navigation.groups.flatMap(\.channels).first,
               let labChannel = lab.navigation.groups.flatMap(\.channels).first else {
@@ -34,6 +67,50 @@ extension MacThreadRegression {
         }
         try require(studioRuntime.store.path != labRuntime.store.path, "workspace stores use distinct boundaries")
         checks.append("both enabled workspaces materialize independent navigation")
+        let menu = NativeMessageActions.Coordinator(items: switchActions).makeMenu(switchActions)
+        try require(menu.items.prefix(2).map(\.title) == model.enabledWorkspaceEntries.map { $0.workspace.label },
+                    "native menu starts with every enabled workspace")
+        try require(menu.items.filter { $0.state == .on }.map(\.title) == [studio.workspace.label],
+                    "native menu marks only the active workspace")
+        try require(menu.items[2].isSeparatorItem, "management controls follow workspace list")
+        var switchTimings: [Double] = []
+        for offline in [false, true] {
+            fixture.tower.offline = offline
+            for entry in [lab, studio, lab, studio] {
+                let began = ContinuousClock.now
+                let currentActions = WorkspaceFooter.actions(model: model, choose: {}, manage: {})
+                guard let index = model.enabledWorkspaceEntries.firstIndex(where: { $0.boundary == entry.boundary }) else {
+                    throw Failure(description: "Missing direct workspace action")
+                }
+                let coordinator = NativeMessageActions.Coordinator(items: currentActions)
+                let currentMenu = coordinator.makeMenu(currentActions)
+                withExtendedLifetime(coordinator) { currentMenu.performActionForItem(at: index) }
+                try await multiWait("footer selects exact cached workspace navigation") {
+                    model.selectedWorkspaceBoundary == entry.boundary && model.navigation.loaded
+                        && model.navigation.value.workspaceId == entry.workspace.id
+                        && model.navigation.value.groups == entry.navigation.groups
+                }
+                let duration = began.duration(to: .now)
+                let milliseconds = Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+                switchTimings.append(milliseconds)
+                try require(milliseconds < 1500, "cached footer switch waits for network: \(milliseconds)ms")
+                guard let group = entry.navigation.groups.first(where: { !$0.isDirectMessages && !$0.channels.isEmpty }),
+                      let channel = group.channels.first else { throw Failure(description: "Missing fixture scope/channel") }
+                await settle()
+                try press(window, "sidebar.collapse." + group.scope.name)
+                await settle()
+                try require(find(window, "sidebar.channel." + entry.navigation.label(channel)) != nil,
+                            "focused workspace exposes its actual cached channel")
+                try press(window, "sidebar.channel." + entry.navigation.label(channel))
+                try require(model.context.channelId == channel.id && model.selectedWorkspaceBoundary == entry.boundary,
+                            "native channel press routes within selected boundary")
+                try require(WorkspaceFooter.actions(model: model, choose: {}, manage: {}).filter(\.selected).map(\.title) == [entry.workspace.label],
+                            "active indicator follows direct selection")
+            }
+        }
+        fixture.tower.offline = false
+        checks.append("real native menu and footer actions switch A–B–A with correct scopes/channels online and offline; no network wait")
+
         try await multiWait("both foreground streams") {
             let first = await studioRuntime.stream.isRunning
             let second = await labRuntime.stream.isRunning
@@ -81,7 +158,7 @@ extension MacThreadRegression {
         model.toggleWorkspaceCollapsed(lab)
         await settle()
         try require(lab.collapsed && lab.enabled && labRuntime.activity.isEnabled, "collapse is visual")
-        try require(find(window, "workspace.home.Studio (sample)") != nil, "native stacked navigation renders Studio Home")
+        try require(find(window, "sidebar.home") != nil, "native focused navigation renders Home")
         checks.append("native stacked navigation and visual collapse retain enabled lifecycle")
         model.toggleWorkspaceCollapsed(lab)
         model.setWorkspaceEnabled(lab, false)
@@ -159,6 +236,7 @@ extension MacThreadRegression {
         let elapsed = Double(started.duration(to: .now).components.attoseconds) / 1e18 + Double(started.duration(to: .now).components.seconds)
         let report: [String: Any] = ["result": "passed", "scope": "Mac Test app with in-process Tower fixtures; no live multi-Tower or device verification",
                                      "checks": checks, "elapsedSeconds": elapsed,
+                                     "cachedFooterSwitchMs": switchTimings,
                                      "concurrentFixtureUpdateLatencyMs": Double(updateLatency.components.seconds) * 1000 + Double(updateLatency.components.attoseconds) / 1e15,
                                      "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: output), options: .atomic)
