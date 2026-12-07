@@ -7,6 +7,8 @@ public enum StoreTable: String, Sendable, Hashable, CaseIterable {
     /// The durable notification inbox (`notification_items`, `notification_sync`).
     case notifications
     case attentionPreferences
+    /// Personal Inbox tables and durable offline outbox (`personal_inbox_*`).
+    case personalInbox
     /// Public Nostr profiles; connection-scoped, so their change key has no workspace.
     case profiles
     /// Not a table: emitted whenever stored records are removed because they were deleted or are no longer visible
@@ -60,7 +62,7 @@ public struct ConnectionRecord: Sendable, Equatable, Identifiable, Codable {
 }
 
 enum Schema {
-    static let version = 14
+    static let version = 15
 
     static func migrate(_ db: SQLiteConnection) throws {
         let current = try db.userVersion
@@ -170,6 +172,7 @@ enum Schema {
                 }
             }
             if current < 14 { try migrateV14(db) }
+            if current < 15 { try migrateV15(db) }
             try db.execute("PRAGMA user_version = \(version)")
         }
     }
@@ -267,9 +270,10 @@ public actor StoreWriter {
 
     func deleteWorkspaceRows(_ workspaceId: String) throws {
         try invalidateLocalContent(workspace: workspaceId)
-        for table in ["scopes", "channels", "messages", "threads", "members", "channel_sync"] + Schema.v3WorkspaceTables + Schema.v4WorkspaceTables + Schema.v7WorkspaceTables + Schema.v9WorkspaceTables {
+        for table in ["scopes", "channels", "messages", "threads", "members", "channel_sync"] + Schema.v3WorkspaceTables + Schema.v4WorkspaceTables + Schema.v7WorkspaceTables + Schema.v9WorkspaceTables + Schema.v15PersonalInboxServerTables {
             try db.prepare("DELETE FROM \(table) WHERE workspace_id = ?").run([.text(workspaceId)])
         }
+        try db.prepare("DELETE FROM personal_inbox_captures WHERE workspace_id = ? AND is_pending_local = 0").run([.text(workspaceId)])
     }
 
     /// Replaces the complete workspace list for one connection (authoritative discovery result).
@@ -306,7 +310,7 @@ public actor StoreWriter {
             keys.formUnion([ChangeKey(.scopes, id), ChangeKey(.channels, id), ChangeKey(.messages, id), ChangeKey(.threads, id), ChangeKey(.members, id),
                             ChangeKey(.tasks, id), ChangeKey(.comments, id), ChangeKey(.docs, id), ChangeKey(.docBodies, id), ChangeKey(.files, id),
                             ChangeKey(.folders, id), ChangeKey(.viewStates, id), ChangeKey(.reactions, id), ChangeKey(.contextTree, id),
-                            ChangeKey(.canvases, id), ChangeKey(.boards, id), ChangeKey(.agents, id), ChangeKey(.toolbox, id), ChangeKey(.pins, id), ChangeKey(.notifications, id)])
+                            ChangeKey(.canvases, id), ChangeKey(.boards, id), ChangeKey(.agents, id), ChangeKey(.toolbox, id), ChangeKey(.pins, id), ChangeKey(.notifications, id), ChangeKey(.personalInbox, id)])
         }
         await emit(keys)
     }
@@ -753,6 +757,6 @@ extension StoreWriter {
             }
             if let connectionId { try db.prepare("DELETE FROM workspaces WHERE connection_id=? AND workspace_id=?").run([.text(connectionId),.text(boundary.workspaceId)]) }
         }
-        await emit(Self.channelContentKeys(boundary.workspaceId).union([ChangeKey(.workspaces),ChangeKey(.access,boundary.workspaceId)]))
+        await emit(Self.channelContentKeys(boundary.workspaceId).union([ChangeKey(.workspaces), ChangeKey(.personalInbox, boundary.workspaceId), ChangeKey(.access,boundary.workspaceId)]))
     }
 }

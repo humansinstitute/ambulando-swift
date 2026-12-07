@@ -9,6 +9,10 @@ public struct FreshCoreError: LocalizedError, Equatable, Sendable {
         switch code {
         case "agent_comment_execution_unavailable": return "Agent execution from comments is unavailable. Remove the agent mention to save this comment; person mentions are supported."
         case "application_update_required": return "This workspace needs an app storage update. Cached work is still available."
+        case "application_newer_installed": return "This workspace uses a newer Ambulando data model. Update Ambulando to open it."
+        case "application_upgrade_unavailable": return "This version of Ambulando cannot safely update this workspace's data model."
+        case "application_already_installed": return "This workspace is already set up for this version of Ambulando."
+        case "installation_base_changed": return "The workspace changed while the review was prepared. Review the update again."
         case "application_runtime_validation_pending": return "This fresh workspace is awaiting native workflow validation."
         case "private_object_request_invalid": return "This private upload needs a valid target and must be between 1 byte and 8 MiB."
         case "object_integrity_mismatch": return "The content does not match its saved digest and size."

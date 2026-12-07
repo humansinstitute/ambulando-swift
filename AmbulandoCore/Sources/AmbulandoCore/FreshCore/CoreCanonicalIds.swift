@@ -18,7 +18,20 @@ public enum CoreCanonicalIds {
         _ = try CoreValidation.uuid(channel); _ = try CoreValidation.uuid(message); _ = try CoreValidation.uuid(object)
         return nameUUID("ambulando.text-lineage.v1|\(workspace)|\(app)|\(channel):\(message):\(object)")
     }
+    public static func personalInboxScope(workspace: String, app: String) throws -> String {
+        _ = try CoreValidation.uuid(workspace); _ = try CoreValidation.npub(app)
+        return nameUUID("ambulando.personal-inbox-scope.v1|\(workspace)|\(app)")
+    }
+    public static func personalInboxChannel(workspace: String, app: String, ownerNpub: String) throws -> String {
+        _ = try CoreValidation.uuid(workspace); _ = try CoreValidation.npub(app); _ = try CoreValidation.npub(ownerNpub)
+        return nameUUID("ambulando.personal-inbox-channel.v1|\(workspace)|\(app)|\(ownerNpub)")
+    }
+    public static func personalInboxBinding(workspace: String, app: String, ownerNpub: String) throws -> String {
+        _ = try CoreValidation.uuid(workspace); _ = try CoreValidation.npub(app); _ = try CoreValidation.npub(ownerNpub)
+        return nameUUID("ambulando.personal-inbox-binding.v1|\(workspace)|\(app)|\(ownerNpub)")
+    }
     static func notificationName(_ name: String) -> String { nameUUID(name) }
+    public static func deterministicNameUUID(_ name: String) -> String { nameUUID(name) }
     private static func nameUUID(_ name: String) -> String {
         // RFC4122 UUIDv3 over raw UTF-8 name bytes, with no namespace UUID prefix (Java nameUUIDFromBytes).
         var bytes = Array(Insecure.MD5.hash(data: Data(name.utf8)))

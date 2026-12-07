@@ -283,6 +283,12 @@ struct SidebarContent: View {
                         .frame(width: 24).foregroundStyle(Amb.primaryText)
                         #endif
                 } action: { model.showWorkspaceHome() }
+                SidebarShortcut(title: "Inbox", selected: model.personalInboxSelected, identifier: "sidebar.inbox") {
+                    Image(systemName: "tray")
+                        #if os(iOS)
+                        .frame(width: 24).foregroundStyle(Amb.primaryText)
+                        #endif
+                } action: { model.openPersonalInbox() }
                 SidebarShortcut(title: "Goals", selected: model.workspaceGoalsSelected, identifier: "sidebar.goals") {
                     Image(systemName: "target")
                         #if os(iOS)

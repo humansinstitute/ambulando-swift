@@ -16,12 +16,14 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (207) |
+| Version | 0.1.0 (210) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run. |
 | Sandbox | App Sandbox, outgoing network, user-selected files (read/write); hardened runtime |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated) |
 | Keychain | Login keychain, services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1` |
+
+Source build 210 adds [Personal Inbox](personal-inbox.md): Home > Inbox > Goals, focused capture, FIFO proposal cards with immediate human-signed selection, CoS chat handoff, Processed history and truthful Chief of Staff setup states. Queued captures and choices drain through the workspace `SyncEngine` after each core catch-up and on network return; installation profiles let released 60-table workspaces upgrade. The Deck activity card is renamed Activity. Pete pulls GitHub main and builds locally; MacBook installation and live host activation remain separate.
 
 Source build 207 simplifies Home to saved briefing paragraphs above Goals, with Latest Updates aligned at the top of the right sidebar. Narrow windows stack briefing, Goals and updates. Minimal date/history/refresh controls and truthful loading, empty, cached and error indicators remain; audit notes, source links, byline, schedule and duplicate goal facts stay out of the normal card. The private journal and access/cache logic are unchanged. Pete pulls GitHub main and builds locally; MacBook installation and live acceptance remain separate.
 

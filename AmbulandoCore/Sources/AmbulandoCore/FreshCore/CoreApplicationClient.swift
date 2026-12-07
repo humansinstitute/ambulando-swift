@@ -1,6 +1,33 @@
 import Foundation
 
+/// One exact installed state a workspace may be at: `(0, nil)` is "not installed".
+public struct CoreInstallBase: Sendable, Equatable, Hashable {
+    public let version: Int64
+    public let sha256: String?
+    public init(version: Int64, sha256: String?) { self.version = version; self.sha256 = sha256 }
+}
+
+/// A reviewed manifest offered at an exact version (see android docs/app-schema-installation-profiles.md).
+/// `installFrom` nil (a package without declared profiles) accepts only the server's preceding version.
+public struct CoreApplicationProfile: Sendable, Equatable {
+    public let version: Int64
+    public let sha256: String
+    public let installFrom: [CoreInstallBase]?
+    public func accepts(_ base: CoreInstallBase) -> Bool { installFrom?.contains(base) ?? (base.version == version - 1) }
+}
+
+/// How this package relates to a workspace's exact installation status.
+public enum CoreApplicationResolution: Sendable, Equatable {
+    /// Installed at a declared profile: use exactly that schema for reads, writes, headers and evidence.
+    case current(CoreApplicationSchema)
+    /// The owner may review and approve this exact profile over the observed base.
+    case install(CoreApplicationSchema, base: CoreInstallBase)
+    /// No safe action. `newer` when the workspace is at or past this build's highest profile (update the app).
+    case unsupported(newer: Bool)
+}
+
 /// App-owned declarations; fresh schemas are never interpreted as legacy v5.2/v5.3 profiles.
+/// A value is one exact profile: `version`, `sha256` and `manifest` are what NStack sees for this workspace.
 public struct CoreApplicationSchema: Sendable, Equatable {
     public let appNpub: String
     public let manifest: CoreJSON
@@ -8,6 +35,7 @@ public struct CoreApplicationSchema: Sendable, Equatable {
     public let version: Int64
     public let tables: [String: CoreJSON]
     public let requiredFeatures: [String: Int64]
+    public let profiles: [CoreApplicationProfile]
     public init(bundle: Data) throws {
         let value = try CoreJSON.parse(bundle)
         guard value["contract"]?.text == "org.ambulando.schema.v1", value["deployment_mode"]?.text == "fresh_app",
@@ -23,6 +51,54 @@ public struct CoreApplicationSchema: Sendable, Equatable {
             requirements[id] = version
         }
         requiredFeatures = requirements
+        profiles = try value["installation_profiles"].map(Self.parseProfiles) ?? [CoreApplicationProfile(version: version, sha256: hash, installFrom: nil)]
+        guard Set(profiles.map(\.version)).count == profiles.count, profiles.contains(where: { $0.version == version && $0.sha256 == hash }),
+              profiles.allSatisfy({ profile in profile.installFrom?.allSatisfy { $0.version == profile.version - 1 } ?? true }),
+              profiles.flatMap({ $0.installFrom ?? [] }).count == Set(profiles.flatMap { $0.installFrom ?? [] }).count else {
+            throw FreshCoreError("invalid_application_profiles")
+        }
+        // Every declared pair must derive from this package's reviewed content.
+        for declared in profiles where profile(version: declared.version, sha256: declared.sha256) == nil {
+            throw FreshCoreError("application_profile_digest_mismatch")
+        }
+    }
+    private init(_ base: CoreApplicationSchema, manifest: CoreJSON, version: Int64, sha256: String) {
+        appNpub = base.appNpub; tables = base.tables; requiredFeatures = base.requiredFeatures; profiles = base.profiles
+        self.manifest = manifest; self.version = version; self.sha256 = sha256
+    }
+    private static func parseProfiles(_ value: CoreJSON) throws -> [CoreApplicationProfile] {
+        guard let entries = value.values, !entries.isEmpty else { throw FreshCoreError("invalid_application_profiles") }
+        return try entries.map { entry in
+            guard let version = entry["manifest_version"]?.number, version > 0, let sha = entry["manifest_sha256"]?.text, CoreValidation.hash(sha),
+                  let bases = entry["install_from"]?.values else { throw FreshCoreError("invalid_application_profiles") }
+            return CoreApplicationProfile(version: version, sha256: sha, installFrom: try bases.map { base in
+                guard let baseVersion = base["manifest_version"]?.number, baseVersion >= 0 else { throw FreshCoreError("invalid_application_profiles") }
+                let baseSha = base["manifest_sha256"]?.text
+                guard (baseVersion == 0) == (baseSha == nil), baseSha.map(CoreValidation.hash) ?? true else { throw FreshCoreError("invalid_application_profiles") }
+                return CoreInstallBase(version: baseVersion, sha256: baseSha)
+            })
+        }
+    }
+    /// This package's reviewed content at a declared `(version, sha256)`: the manifest with only `version` replaced,
+    /// accepted only when NStack's digest of it equals the declared hash. Undeclared pairs are never derived.
+    public func profile(version: Int64, sha256: String) -> CoreApplicationSchema? {
+        guard profiles.contains(where: { $0.version == version && $0.sha256 == sha256 }) else { return nil }
+        if version == self.version { return sha256 == self.sha256 ? self : nil }
+        guard var fields = manifest.fields else { return nil }
+        fields["version"] = .integer(version)
+        let selected = CoreJSON.object(fields)
+        guard let digest = try? SHA256Hex.of(selected.manifestCanonicalData()), digest == sha256 else { return nil }
+        return CoreApplicationSchema(self, manifest: selected, version: version, sha256: sha256)
+    }
+    /// Resolves the exact installation status against the declared profiles. Never downgrades, never installs over an
+    /// unknown base and never trusts a server-supplied manifest.
+    public func resolve(_ status: CoreInstallationStatus) -> CoreApplicationResolution {
+        if status.installed, let current = profile(version: status.version, sha256: status.sha256 ?? "") { return .current(current) }
+        let base = CoreInstallBase(version: status.installed ? status.version : 0, sha256: status.installed ? status.sha256 : nil)
+        if let target = profiles.first(where: { $0.accepts(base) }), let selected = profile(version: target.version, sha256: target.sha256) {
+            return .install(selected, base: base)
+        }
+        return .unsupported(newer: base.version >= (profiles.map(\.version).max() ?? version))
     }
     func table(_ name: String) throws -> CoreJSON {
         guard let table = tables[name] else { throw FreshCoreError("unsupported_app_table") }; return table
@@ -159,12 +235,13 @@ public struct CoreApplicationClient: Sendable {
 }
 
 extension CoreApplicationSchema {
-    public static let bundledSHA256 = "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113"
+    public static let bundledSHA256 = "27e264507703e01a5496ea7b0ffa1c81e911d7a7ceda8b93f6d824ea10c46100"
     private static let cachedBundled: Result<Self, FreshCoreError> = {
         do {
             guard let url = Bundle.module.url(forResource: "ambulando-core-v1", withExtension: "json") else { throw FreshCoreError("application_bundle_missing") }
             let schema = try Self(bundle: Data(contentsOf: url))
-            guard schema.sha256 == bundledSHA256, schema.version == 1, schema.tables.count == 60 else { throw FreshCoreError("application_bundle_mismatch") }
+            // The fresh-install profile of the shipped artifact; installed workspaces use `profile(version:sha256:)`.
+            guard schema.sha256 == bundledSHA256, schema.tables.count == 67, schema.profiles.count == 2 else { throw FreshCoreError("application_bundle_mismatch") }
             return .success(schema)
         } catch let error as FreshCoreError { return .failure(error) }
         catch { return .failure(FreshCoreError("application_bundle_unreadable")) }

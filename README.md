@@ -1,3 +1,7 @@
+# Personal Inbox (Mac source build 210)
+
+Inbox sits between Home and Goals. Its + captures a thought into your private Inbox channel; the capture is saved locally first and sent through the workspace's existing sync lifecycle, including after an outage. Chief of Staff proposals appear as numbered options; a tap signs and sends the exact prepared instruction as you, and the chat icon starts a new thread in your CoS DM. The Deck activity card is renamed Activity / Channel activity, with unchanged unread behaviour. The schema artifact gains installation profiles so released 60-table workspaces upgrade to v2. See [docs/personal-inbox.md](docs/personal-inbox.md). Pete pulls GitHub main and builds locally; source delivery does not establish MacBook installation or live host activation. Android ships separately; web and iPhone are pending.
+
 # Simpler Mac Home briefing (Mac source build 207)
 
 Home shows the saved one or two briefing paragraphs above Goals, with Latest Updates at the top of the right sidebar. Narrow windows show briefing, Goals, then updates. Briefing history, refresh, missing-day and explicit cached/error states remain available; source metadata stays in the private journal. Goal cards are unchanged. Pete pulls GitHub main and builds locally; source delivery does not establish MacBook installation. Android, web and iPhone are unchanged.

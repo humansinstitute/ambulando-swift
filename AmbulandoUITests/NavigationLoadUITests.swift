@@ -54,7 +54,7 @@ final class NavigationLoadUITests: XCTestCase {
         capture(app, "navload-no-choice-sidebar")
         app.buttons["sidebar.channel.notes"].tap()
         // As on the web, a sidebar choice opens Deck for the channel; Chat then shows it.
-        XCTAssertTrue(app.staticTexts["Inbox: #notes"].waitForExistence(timeout: 10), "Deck opens for the chosen channel")
+        XCTAssertTrue(app.staticTexts["Channel activity: #notes"].waitForExistence(timeout: 10), "Deck opens for the chosen channel")
         app.section("Chat")
         XCTAssertTrue(app.navigationBars["#notes"].waitForExistence(timeout: 10), "Chat shows the chosen channel")
 

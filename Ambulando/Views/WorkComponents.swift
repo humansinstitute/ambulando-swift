@@ -184,6 +184,7 @@ struct WorkDestination: View {
             case .reminders: RemindersView(workspace: workspace, store: store).id(model.selectedWorkspaceBoundary?.id)
             case .goal(_, let fileId): GoalDetailView(fileId: fileId, workspace: workspace, store: store)
             case .chiefOfStaffTopics: ChiefOfStaffTopicsView(workspace: workspace, store: store)
+            case .personalInbox: PersonalInboxView(workspace: workspace, store: store).id(model.selectedWorkspaceBoundary?.id)
             case .webContent(_, let source):
                 #if os(macOS)
                 if source == .dailyMetrics || source == .workspaceReport {

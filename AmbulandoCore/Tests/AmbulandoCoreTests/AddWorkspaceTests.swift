@@ -60,14 +60,21 @@ final class AddWorkspaceTests: XCTestCase {
         let schema = try CoreApplicationSchema.bundled()
         let none = CoreInstallationStatus(version: 0, sha256: nil)
         let ready = CoreInstallationStatus(version: schema.version, sha256: schema.sha256)
-        let old = CoreInstallationStatus(version: max(1, schema.version - 1), sha256: String(repeating: "a", count: 64))
-        let newer = CoreInstallationStatus(version: schema.version + 1, sha256: String(repeating: "b", count: 64))
+        // The released 60-table manifest is a declared base for the next profile; an unknown base is not.
+        let old = CoreInstallationStatus(version: 1, sha256: "3c4629a17273f92b199f5657d9b081dbd5bc59ecfc405093fab2daf2bbd01113")
+        let upgraded = CoreInstallationStatus(version: 2, sha256: "fedf80bf8452b7030cd300a6881eddba56baf7cbe73f23955b7a1dc22ff7238a")
+        let unknown = CoreInstallationStatus(version: 1, sha256: String(repeating: "a", count: 64))
+        let newer = CoreInstallationStatus(version: 3, sha256: String(repeating: "b", count: 64))
         XCTAssertEqual(AddWorkspaceChip.chip(status: none, schema: schema, isOwner: true), .needsSetup)
         XCTAssertEqual(AddWorkspaceChip.chip(status: none, schema: schema, isOwner: false), .ownerMustSetUp)
         XCTAssertEqual(AddWorkspaceChip.chip(status: ready, schema: schema, isOwner: false), .ready)
         XCTAssertEqual(AddWorkspaceChip.chip(status: old, schema: schema, isOwner: true), .updateNeeded)
         XCTAssertEqual(AddWorkspaceChip.chip(status: old, schema: schema, isOwner: false), .ownerMustUpdate)
         XCTAssertEqual(AddWorkspaceChip.chip(status: newer, schema: schema, isOwner: true), .needsNewerApp)
+        XCTAssertEqual(AddWorkspaceChip.chip(status: upgraded, schema: schema, isOwner: false), .ready)
+        XCTAssertEqual(AddWorkspaceChip.chip(status: unknown, schema: schema, isOwner: true), .needsNewerApp, "an unknown base is never offered for approval")
+        XCTAssertTrue(newer.isNewer(than: schema)); XCTAssertFalse(unknown.isNewer(than: schema)); XCTAssertFalse(old.isNewer(than: schema))
+        XCTAssertTrue(upgraded.isCurrent(for: schema)); XCTAssertTrue(ready.isCurrent(for: schema)); XCTAssertFalse(old.isCurrent(for: schema))
         XCTAssertEqual(AddWorkspaceChip.ready.label, "Ready")
     }
 

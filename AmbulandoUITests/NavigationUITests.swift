@@ -37,7 +37,7 @@ final class NavigationUITests: XCTestCase {
         capture(app, "nav-sidebar")
         app.buttons["sidebar.channel.design"].tap()
         // As on the web, a sidebar choice opens Deck for the new context (its Inbox card).
-        XCTAssertTrue(app.staticTexts["Inbox: #design"].waitForExistence(timeout: 10), "Deck opens on the chosen channel's Inbox")
+        XCTAssertTrue(app.staticTexts["Channel activity: #design"].waitForExistence(timeout: 10), "Deck opens on the chosen channel's Inbox")
         XCTAssertTrue(app.buttons["section.deck"].isSelected)
         tab(app, "Chat")
         XCTAssertTrue(app.navigationBars["#design"].waitForExistence(timeout: 10), "Chat shows the chosen channel")
@@ -106,7 +106,7 @@ final class NavigationUITests: XCTestCase {
         let app = launch(reset: true)
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
         app.selectSidebarChannel("deploys")
-        XCTAssertTrue(app.staticTexts["Inbox: #deploys"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Channel activity: #deploys"].waitForExistence(timeout: 10))
         let review = app.buttons.matching(NSPredicate(format: "identifier == 'deck.inbox.item' AND label CONTAINS 'Review the native inbox'")).firstMatch
         XCTAssertFalse(review.waitForExistence(timeout: 3), "a #general task is not in #deploys' Inbox")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier == 'deck.inbox.item' AND label CONTAINS 'Rotate staging certificates'")).firstMatch.waitForExistence(timeout: 10))

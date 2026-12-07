@@ -39,7 +39,7 @@ public final class SQLiteConnection {
         // materialisation carries its original scheduler lease and cannot alter a newly resumed workspace.
         let words = statement.split(whereSeparator: { $0.isWhitespace || $0 == "(" }).map(String.init)
         let target = words.first == "UPDATE" ? words.dropFirst().first : (words.first == "DELETE" && words.dropFirst().first == "FROM" ? words.dropFirst(2).first : nil)
-        if target == "OUTBOX" || target == "WRITES" { return }
+        if target == "OUTBOX" || target == "WRITES" || target == "PERSONAL_INBOX_OUTBOX" { return }
         try workspaceActivity?.checkInheritedLease()
     }
 

@@ -127,11 +127,18 @@ public actor CoreInstallationController {
     public func restore() async throws -> CoreInstallationState? {
         try enter(); defer { busy = false }; try await load(); return state
     }
-    public func prepare(manifest: CoreJSON, sha256: String) async throws -> CoreInstallationReview {
+    /// `expectedBase` is the exact installed state the selected profile was resolved for; a preview over any other base is
+    /// never saved, so the owner can only approve the profile chosen for what is actually installed.
+    public func prepare(manifest: CoreJSON, sha256: String, expectedBase: CoreInstallBase? = nil) async throws -> CoreInstallationReview {
         try enter(); defer { busy = false }; try await load()
         guard state?.phase != .submitted else { throw FreshCoreError("approval_pending") }
         guard state?.phase != .held else { throw FreshCoreError("approval_requires_new_review") }
         let review = try await api.preview(manifest: manifest, sha256: sha256)
+        if let expectedBase {
+            guard review.expected.version == expectedBase.version, review.expected.sha256 == expectedBase.sha256 else {
+                throw FreshCoreError("installation_base_changed", status: 409)
+            }
+        }
         try await persist(.init(phase: .review, review: review)); return review
     }
     public func approve(reviewedApprovalSha256 hash: String) async throws {

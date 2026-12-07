@@ -143,7 +143,7 @@ final class SectionNavigationUITests: XCTestCase {
             let channel = channels[index % 2]
             app.section(section)
             app.selectSidebarChannel(channel)
-            XCTAssertTrue(app.staticTexts["Inbox: #\(channel)"].waitForExistence(timeout: 10), "from \(section): Deck shows #\(channel)")
+            XCTAssertTrue(app.staticTexts["Channel activity: #\(channel)"].waitForExistence(timeout: 10), "from \(section): Deck shows #\(channel)")
             XCTAssertTrue(app.buttons["section.deck"].isSelected, "from \(section)")
             XCTAssertTrue(app.buttons["deck.page.inbox"].isSelected)
         }

@@ -101,7 +101,7 @@ final class ThreadFocusUITests: XCTestCase {
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
         showSidebar(app)
         app.buttons["sidebar.channel.deploys"].firstMatch.tap()
-        XCTAssertTrue(app.staticTexts["Inbox: #deploys"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Channel activity: #deploys"].waitForExistence(timeout: 10))
         app.buttons["search"].firstMatch.tap()
         let field = app.searchFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
@@ -114,7 +114,7 @@ final class ThreadFocusUITests: XCTestCase {
         XCTAssertTrue(focus(app).staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Ship it")).firstMatch.waitForExistence(timeout: 10))
         capture(app, "thread-focus-from-search")
         close(app)
-        XCTAssertTrue(app.staticTexts["Inbox: #deploys"].waitForExistence(timeout: 5), "Deck and its context are unchanged behind the thread")
+        XCTAssertTrue(app.staticTexts["Channel activity: #deploys"].waitForExistence(timeout: 5), "Deck and its context are unchanged behind the thread")
         XCTAssertTrue(app.buttons["section.deck"].isSelected)
     }
 

@@ -61,7 +61,7 @@ enum DeckCard: String, CaseIterable, Identifiable, Codable {
     var title: String {
         switch self {
         case .hello: "Hello and Links"
-        case .inbox: "Inbox"
+        case .inbox: "Activity"
         case .pinned: "Pinned items"
         case .canvas: "Canvas"
         case .feed: "Feed"

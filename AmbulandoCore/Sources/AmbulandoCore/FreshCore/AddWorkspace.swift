@@ -81,7 +81,11 @@ public enum AddWorkspaceErrors {
                 return make(.needsNewerApp, "\(named) needs a newer Ambulando", "Its data model is newer than this version of Ambulando. Update Ambulando, then try again.")
             case "required_core_capability_unavailable":
                 return make(.unsupportedServer, "\(server) isn't ready for Ambulando", "This NStack doesn't support everything Ambulando needs yet. Ask its admin to update it.")
-            case "installation_conflict", "installation_preview_mismatch", "approval_not_confirmed":
+            case "application_newer_installed":
+                return make(.needsNewerApp, "\(named) needs a newer Ambulando", "Its data model is newer than this version of Ambulando. Update Ambulando, then try again.")
+            case "application_upgrade_unavailable":
+                return make(.needsNewerApp, "This Ambulando can't update \(named)", "Its data model isn't one this version of Ambulando can update safely. Update Ambulando, then try again.")
+            case "installation_conflict", "installation_preview_mismatch", "approval_not_confirmed", "installation_base_changed":
                 return make(.pendingOutcome, "Setup didn't finish", "\(named) changed while it was being set up. Nothing was lost; check again to see where it stands.")
             default: break
             }
@@ -125,9 +129,13 @@ public enum AddWorkspaceChip: String, Sendable, Equatable {
     }
     public static func chip(status: CoreInstallationStatus, schema: CoreApplicationSchema, isOwner: Bool) -> AddWorkspaceChip {
         if !status.installed { return isOwner ? .needsSetup : .ownerMustSetUp }
-        if status.sha256 == schema.sha256 { return .ready }
-        if status.version > schema.version { return .needsNewerApp }
-        return isOwner ? .updateNeeded : .ownerMustUpdate
+        // Installation profiles decide: an installed profile is ready; a declared base can be updated by its owner;
+        // anything else (newer, or an unknown base) is not something approval here can fix.
+        switch schema.resolve(status) {
+        case .current: return .ready
+        case .install: return isOwner ? .updateNeeded : .ownerMustUpdate
+        case .unsupported: return .needsNewerApp
+        }
     }
 }
 
@@ -167,7 +175,15 @@ public enum AddWorkspaceCopy {
 
 public extension CoreInstallationStatus {
     /// A newer installed data model than this app can read is not something approval can fix.
-    func isNewer(than schema: CoreApplicationSchema) -> Bool { installed && version > schema.version }
+    func isNewer(than schema: CoreApplicationSchema) -> Bool {
+        if installed, case .unsupported(newer: true) = schema.resolve(self) { return true }
+        return false
+    }
+    /// Installed at one of this build's declared profiles.
+    func isCurrent(for schema: CoreApplicationSchema) -> Bool {
+        if case .current = schema.resolve(self) { return true }
+        return false
+    }
 }
 
 /// Resume record for an interrupted setup. The code is the public signed connection code; no secret is stored.

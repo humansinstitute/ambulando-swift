@@ -50,6 +50,8 @@ final class EnabledWorkspaceEntry: Identifiable {
 final class NativeWorkspaceRuntime {
     let store: LocalStore
     let coreRuntime: CoreApplicationRuntime?
+    /// Personal Inbox outbox/hydration for this exact boundary; nil on typed (non-generic) workspaces.
+    let personalInbox: PersonalInboxSender?
     let sync: WorkspaceSync
     let engine: SyncEngine
     let activity: WorkspaceActivity
@@ -84,7 +86,15 @@ final class NativeWorkspaceRuntime {
         if let fresh { selectedTransport = FreshCoreTransport(app: fresh, store: store) }
         else { selectedTransport = transport }
         let readActivity = activity, writeGate = writeActivity
-        coreRuntime = fresh.map { CoreApplicationRuntime(app: $0, store: store, activity: readActivity, writeActivity: writeGate, connectionId: entry.connection.id) }
+        let workspaceEngine = engine
+        let inbox = fresh.map { PersonalInboxSender(engine: workspaceEngine, inbox: CorePersonalInboxEngine(app: $0, store: store), writeActivity: writeGate) }
+        personalInbox = inbox
+        // Each completed catch-up (activation, the core poll, background refresh) resumes queued Inbox captures and choices,
+        // including a transient outage while this workspace stays open and the Inbox screen is not visible. A completed
+        // catch-up proves the backend is reachable, so it bypasses the Inbox key's backoff; refused items are not retried.
+        let caughtUp: (@Sendable () async -> Void)? = inbox.map { sender in { @Sendable in await sender.kickIfNeeded(force: true) } }
+        coreRuntime = fresh.map { CoreApplicationRuntime(app: $0, store: store, activity: readActivity, writeActivity: writeGate, connectionId: entry.connection.id,
+                                                         caughtUp: caughtUp) }
         let guarded = WorkspaceHTTPTransport(base: selectedTransport, activity: activity)
         // Per-workspace cancellable transfers use the bounded foreground scheduler. They never enter a shared,
         // workspace-unqualified system transfer registry.

@@ -327,7 +327,9 @@ final class AddWorkspaceFlow {
             let chip = AddWorkspaceChip.chip(status: next, schema: await flow.schema, isOwner: workspace.ownerNpub == account)
             switch chip {
             case .ready: try await openSelected(epoch: mine)
-            case .needsNewerApp: fail(FreshCoreError("application_update_required"), .select, workspace: workspace.name)
+            case .needsNewerApp:
+                let newer = next.isNewer(than: await flow.schema)
+                fail(FreshCoreError(newer ? "application_update_required" : "application_upgrade_unavailable"), .select, workspace: workspace.name)
             case .ownerMustSetUp, .ownerMustUpdate: phase = .ownerMustSetUp
             case .needsSetup, .updateNeeded: try await prepareReview(epoch: mine)
             }
@@ -341,7 +343,7 @@ final class AddWorkspaceFlow {
         if state?.phase == .submitted || state?.phase == .installed {
             status = try await flow.reconcile()
             state = try await flow.restoreReview()
-            if await status?.sha256 == flow.schema.sha256 { try await openSelected(epoch: mine); return }
+            if let status, status.isCurrent(for: await flow.schema) { try await openSelected(epoch: mine); return }
         }
         if state?.phase == .held { try await flow.cancelReview(); state = nil }
         if state == nil { do { _ = try await flow.review() } catch { throw ReviewFailure(underlying: error) }; state = try await flow.restoreReview() }
@@ -363,7 +365,8 @@ final class AddWorkspaceFlow {
             do {
                 if review.phase == .submitted {
                     status = try await flow.reconcile()
-                    if await status?.sha256 != flow.schema.sha256 { try await flow.retry(reviewedApprovalSha256: review.review.approvalSha256) }
+                    let schema = await flow.schema
+                    if !(status?.isCurrent(for: schema) ?? false) { try await flow.retry(reviewedApprovalSha256: review.review.approvalSha256) }
                 } else { try await flow.approve(reviewedApprovalSha256: review.review.approvalSha256) }
                 self.review = try await flow.restoreReview(); status = try await flow.reconcile()
                 guard epoch == mine else { return }

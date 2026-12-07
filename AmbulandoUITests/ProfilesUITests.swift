@@ -152,7 +152,7 @@ final class ProfilesUITests: XCTestCase {
             app.openSidebar()
             capture(app, "sidebar-\(mode)")
             app.buttons["sidebar.channel.design"].firstMatch.tap()
-            XCTAssertTrue(app.staticTexts["Inbox: #design"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.staticTexts["Channel activity: #design"].waitForExistence(timeout: 10))
             capture(app, "deck-inbox-design-\(mode)")
             app.section("Chat")
             XCTAssertTrue(text(app, containing: "Bea Ortiz").waitForExistence(timeout: 15))

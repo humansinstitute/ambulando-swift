@@ -162,6 +162,9 @@ struct NStackAgentSetupView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let workspace: WorkspaceRecord
+    /// A channel the sidebar does not list (the viewer's private Inbox) and the agent to connect to it.
+    var presetChannel: (id: String, label: String)? = nil
+    var presetAgentNpub: String? = nil
     @State private var connections: [NStackAutopilotConnection] = []
     @State private var connectionId = ""
     @State private var address = ""
@@ -215,6 +218,7 @@ struct NStackAgentSetupView: View {
                         Section("Channel connection") {
                             Picker("Channel", selection: $freshChannel) {
                                 Text("Choose a channel").tag("")
+                                if let presetChannel { Text(presetChannel.label).tag(presetChannel.id) }
                                 ForEach(model.navigation.value.groups.flatMap(\.channels)) { channel in Text(channel.name).tag(channel.id) }
                             }
                             Picker("Backend connection in Autopilot", selection: $freshTarget) {
@@ -297,7 +301,7 @@ struct NStackAgentSetupView: View {
                 Button(setup == nil ? "Discover available agents" : "Retry discovery") {
                     working = true; error = nil; setup = nil; selected = []
                     Task {
-                        do { connections = try await model.nstackAgentConnections(workspace); setup = try await model.discoverNStackAgents(workspace, connectionId: connectionId, address: address); if let setup { reviews = setup.freshPendingReviews; freshTarget = setup.freshTargets.count == 1 ? setup.freshTargets[0].id : setup.freshTargets.isEmpty ? "__create__" : "" }; if freshChannel.isEmpty { freshChannel = model.context.channelId ?? "" } }
+                        do { connections = try await model.nstackAgentConnections(workspace); setup = try await model.discoverNStackAgents(workspace, connectionId: connectionId, address: address); if let setup { reviews = setup.freshPendingReviews; freshTarget = setup.freshTargets.count == 1 ? setup.freshTargets[0].id : setup.freshTargets.isEmpty ? "__create__" : "" }; if freshChannel.isEmpty { freshChannel = presetChannel?.id ?? model.context.channelId ?? "" }; if let presetAgentNpub, let agent = setup?.agents.first(where: { $0.bot_npub == presetAgentNpub }), selected.isEmpty { selected = [agent.id]; watching = true } }
                         catch { self.error = setupError(error) }
                         working = false
                     }

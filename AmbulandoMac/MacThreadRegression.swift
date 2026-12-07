@@ -246,6 +246,10 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstanceConnectionCheck") {
                 try await instanceConnectionCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacPersonalInboxCheck") {
+                try await personalInboxCheck(window, model: model)
+                print("PASS: Mac Personal Inbox sidebar order, immediate local open, typed-workspace state and Channel activity rename"); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacFreshCoreCheck") {
                 try await freshCoreCheck(window, model: model)
                 print("PASS: enabled production fresh discovery, approval, native attachment, reopen and legacy preservation"); fflush(stdout); exit(0)

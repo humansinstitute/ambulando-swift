@@ -47,10 +47,16 @@ public actor CoreConnectionFlow {
         controllers[boundary.id] = controller; return controller
     }
     public func restoreReview() async throws -> CoreInstallationState? { try await controller().restore() }
+    /// Prepares the declared profile for the selected workspace's exact installed state (fresh install, or the next free
+    /// version over a released base). An installed, newer or unknown state is never offered for approval.
     public func review() async throws -> CoreInstallationReview {
         guard let boundary = selected else { throw FreshCoreError("choose_workspace") }
         _ = try await backend.capabilities(workspaceId: boundary.workspaceId, requiring: schema.requiredFeatures)
-        return try await controller().prepare(manifest: schema.manifest, sha256: schema.sha256)
+        switch schema.resolve(try await installationClient(boundary).status()) {
+        case .install(let target, let base): return try await controller().prepare(manifest: target.manifest, sha256: target.sha256, expectedBase: base)
+        case .current: throw FreshCoreError("application_already_installed")
+        case .unsupported(let newer): throw FreshCoreError(newer ? "application_newer_installed" : "application_upgrade_unavailable")
+        }
     }
     public func approve(reviewedApprovalSha256: String) async throws { try await controller().approve(reviewedApprovalSha256: reviewedApprovalSha256) }
     public func retry(reviewedApprovalSha256: String) async throws { try await controller().retry(reviewedApprovalSha256: reviewedApprovalSha256) }

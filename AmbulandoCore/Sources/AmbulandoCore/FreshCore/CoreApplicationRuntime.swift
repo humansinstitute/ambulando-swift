@@ -8,14 +8,22 @@ public actor CoreApplicationRuntime {
     public let writeActivity: WorkspaceActivity
     let connectionId: String?
     private var catchingUp = false
-    public init(app: CoreApplicationClient, store: LocalStore, activity: WorkspaceActivity, writeActivity: WorkspaceActivity, connectionId: String? = nil) {
+    /// Runs after each completed catch-up (activation, poll, reconnect, background refresh) with writes reopened.
+    /// Lifecycle owners use it to resume their own durable queues; it must only schedule work, never wait on the network.
+    let caughtUp: (@Sendable () async -> Void)?
+    public init(app: CoreApplicationClient, store: LocalStore, activity: WorkspaceActivity, writeActivity: WorkspaceActivity, connectionId: String? = nil,
+                caughtUp: (@Sendable () async -> Void)? = nil) {
         self.app = app; self.store = store; self.activity = activity; self.writeActivity = writeActivity; self.connectionId = connectionId
+        self.caughtUp = caughtUp
     }
     public func catchUp() async throws {
         guard !catchingUp else { return }
         catchingUp = true; defer { catchingUp = false }
         let lease = try activity.lease()
-        do { try await activity.withLease(lease) { [self] in try await run() } }
+        do {
+            try await activity.withLease(lease) { [self] in try await run() }
+            if let caughtUp, activity.isEnabled { await caughtUp() }
+        }
         catch {
             writeActivity.pause()
             if let denied = error as? FreshCoreError, denied.code == "workspace_access_removed" {
@@ -87,9 +95,22 @@ public actor CoreApplicationRuntime {
         var scopes: [ScopeRecord] = [], channels: [ChannelRecord] = []
         let retained = complete ? rows : try await store.reader.coreRows(boundary: boundary)
         let participants = retained.filter { $0.table == "channel_participants" }
+        try await store.writer.savePersonalInboxDirectory(workspaceId: workspace, authority: authority)
+        let inboxChannel = try PersonalInboxKeys(boundary: boundary).channelId
         for entry in rows {
             try await app.requireBoundary()
+            if entry.table == "messages", !entry.deleted, entry.row["container_id"]?.text == inboxChannel, let body = entry.row["body"]?.text {
+                // The Inbox screen observes its own rows only; a capture body that arrives through the journal notifies it here.
+                try await store.writer.upsertPersonalInboxSourceMessage(workspaceId: workspace, messageId: entry.id, body: body)
+            }
             if entry.deleted {
+                if personalInboxCoreTables.contains(entry.table) {
+                    // A journal delete may carry the row without `deleted_at`; keep it as a tombstone, never as live.
+                    var tombstone = entry.row.fields ?? [:]
+                    if tombstone["deleted_at"]?.text == nil { tombstone["deleted_at"] = .string("deleted") }
+                    try await store.writer.upsertPersonalInboxRow(workspaceId: workspace, table: entry.table, row: .object(tombstone))
+                    continue
+                }
                 let tombstone: EventPlan.Tombstone?
                 switch entry.table {
                 case "messages": tombstone = .message(entry.id)
@@ -116,7 +137,11 @@ public actor CoreApplicationRuntime {
             case "files": try await store.writer.upsertFiles(workspaceId: workspace, [FileRecord(raw: bytes)])
             case "task_comments": try await store.writer.upsertComments(workspaceId: workspace, [CommentRecord(raw: bytes, parent: .task)])
             case "doc_comments": break // Project body and independent resolution revisions together below.
-            default: break // Complete generic rows remain durable; this does not pretend an unsupported native producer exists.
+            default:
+                if personalInboxCoreTables.contains(entry.table) {
+                    try await store.writer.upsertPersonalInboxRow(workspaceId: workspace, table: entry.table, row: entry.row)
+                }
+                // Remaining generic rows remain durable; this does not pretend an unsupported native producer exists.
             }
         }
         var changedComments = Set(rows.filter { $0.table == "doc_comments" }.map(\.id))

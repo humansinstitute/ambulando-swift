@@ -66,11 +66,11 @@ public enum SidebarNavigation {
     /// scope not in it. Channels by their persisted position within the scope, then creation time and id.
     public static func groups(scopes: [ScopeRecord], channels: [ChannelRecord], personalOrder: [String]) -> [SidebarGroup] {
         var seenScopes = Set<String>()
-        let visible = scopes.filter { seenScopes.insert($0.id).inserted }
+        let visible = scopes.filter { !isPersonalInboxScope($0) && seenScopes.insert($0.id).inserted }
         let ordered = ScopeOrdering.apply(visible, order: personalOrder, id: \.id)
         var seenChannels = Set<String>()
         var byScope: [String: [ChannelRecord]] = [:]
-        for channel in channels where seenScopes.contains(channel.scopeId) && seenChannels.insert(channel.id).inserted {
+        for channel in channels where !isPersonalInboxChannel(channel) && seenScopes.contains(channel.scopeId) && seenChannels.insert(channel.id).inserted {
             byScope[channel.scopeId, default: []].append(channel)
         }
         let groups = ordered.map { scope in
@@ -101,6 +101,22 @@ public enum SidebarNavigation {
 
     public static func isDirectMessageScope(_ scope: ScopeRecord) -> Bool {
         scope.kind?.lowercased() == "dm" || scope.name.trimmingCharacters(in: .whitespaces).lowercased() == "dms"
+    }
+
+    /// The workspace's shared system Inbox scope, identified only by its canonical ID (never by name or metadata).
+    /// Its records stay stored and synced for the Inbox screen; normal navigation shows the Inbox shortcut instead.
+    public static func isPersonalInboxScope(_ scope: ScopeRecord) -> Bool {
+        scope.id == canonicalInboxScope(workspaceId: scope.workspaceId)
+    }
+
+    /// A member's private `Inbox > <npub>` channel: any channel inside the canonical Inbox scope.
+    public static func isPersonalInboxChannel(_ channel: ChannelRecord) -> Bool {
+        channel.scopeId == canonicalInboxScope(workspaceId: channel.workspaceId)
+    }
+
+    private static func canonicalInboxScope(workspaceId: String) -> String? {
+        guard let app = try? CoreApplicationSchema.bundled().appNpub else { return nil }
+        return try? CoreCanonicalIds.personalInboxScope(workspace: workspaceId, app: app)
     }
 
     public static func isDirectMessageChannel(_ channel: ChannelRecord) -> Bool {

@@ -46,11 +46,13 @@ enum WorkRoute: Hashable {
     case goal(workspaceId: String, fileId: String)
     /// Searchable living topic reference owned by the active workspace's Chief of Staff private cohort.
     case chiefOfStaffTopics(workspaceId: String)
+    /// The viewer's private Personal Inbox (`Inbox > <npub>`) in this workspace.
+    case personalInbox(workspaceId: String)
 
     var workspaceId: String {
         switch self {
         case .task(let w, _), .doc(let w, _), .file(let w, _), .thread(let w, _, _), .channel(let w, _), .threadById(let w, _), .canvas(let w, _),
-             .board(let w, _, _), .contextComponent(let w, _, _), .webContent(let w, _), .goals(let w), .workspaceGoals(let w), .loops(let w), .reminders(let w), .goal(let w, _), .chiefOfStaffTopics(let w): w
+             .board(let w, _, _), .contextComponent(let w, _, _), .webContent(let w, _), .goals(let w), .workspaceGoals(let w), .loops(let w), .reminders(let w), .goal(let w, _), .chiefOfStaffTopics(let w), .personalInbox(let w): w
         }
     }
 }
@@ -188,6 +190,8 @@ final class AppModel {
     /// Navigation inside each section other than Chat (Chat keeps `chatPath`). Kept while the app runs, so switching
     /// sections returns to the same screen; a workspace switch or a new sidebar choice starts the context-bound ones over.
     var deckPath: [WorkRoute] = []
+    /// Boundary id whose Personal Inbox should open its capture sheet once (the sidebar or a shortcut asked for +).
+    var personalInboxCaptureRequest: String?
     /// What Deck's root shows on the Mac: the personal Home (globe, or Home in the sidebar) or the Deck dashboard (the
     /// Deck section). Both share `deckPath`, so Back from a record returns to the surface it was opened from.
     var deckSurface: DeckSurface = .home
@@ -1133,6 +1137,7 @@ final class AppModel {
                 if self.isUnlocked, runtime.accessValidated {
                     await runtime.outbox.kick(entry.connection)
                     await runtime.writes.kick(entry.connection)
+                    await runtime.personalInbox?.kickIfNeeded()
                 }
             }
         }
@@ -1230,6 +1235,7 @@ final class AppModel {
                 guard entry.enabled, let runtime = entry.runtime, runtime.accessValidated else { return }
                 await runtime.outbox.kick(entry.connection, force: force)
                 await runtime.writes.kick(entry.connection, force: force)
+                await runtime.personalInbox?.kickIfNeeded(force: force)
                 }
             }
         }
@@ -1522,7 +1528,7 @@ final class AppModel {
             case .doc(_, let id): channelId = try? await store.reader.doc(workspaceId: workspace, id: id)?.channelId
             case .file(_, let id): channelId = try? await store.reader.file(workspaceId: workspace, id: id)?.channelId
             case .threadById(_, let id): channelId = try? await store.reader.thread(workspaceId: workspace, id: id)?.channelId
-            case .canvas, .board, .contextComponent, .webContent, .goals, .workspaceGoals, .loops, .reminders, .goal, .chiefOfStaffTopics: channelId = nil
+            case .canvas, .board, .contextComponent, .webContent, .goals, .workspaceGoals, .loops, .reminders, .goal, .chiefOfStaffTopics, .personalInbox: channelId = nil
             }
             guard let channelId, channelId != context.channelId,
                   let channel = try? await store.reader.channel(workspaceId: workspace, id: channelId), workspace == selectedWorkspaceId, boundary == selectedWorkspaceBoundary else { return }
@@ -1784,7 +1790,10 @@ extension AppModel {
         guard CoreApplicationSchema.clientRoutingEnabled else { throw FreshCoreError("application_runtime_validation_pending") }
         guard let catalogStore, let boundary = await flow.selectedBoundary(), boundary.workspaceId == workspace.id,
               identity.npub == boundary.signerNpub, isUnlocked else { throw IdentityError.locked }
-        let backend = await flow.backend, schema = await flow.schema
+        let backend = await flow.backend, bundled = await flow.schema
+        // Attach only at a declared profile matching the exact installed state; that profile becomes the mode evidence.
+        let status = try await CoreInstallationClient(backend: backend, boundary: boundary) { await flow.selectedBoundary() }.status()
+        guard case .current(let schema) = bundled.resolve(status) else { throw FreshCoreError("application_update_required") }
         let app = try CoreApplicationClient(backend: backend, boundary: boundary, schema: schema) { await flow.selectedBoundary() }
         try await app.validateInstallation()
         let connection = try await catalogStore.writer.saveConnection(ConnectionRecord(origin: TowerOrigin(boundary.origin), signerNpub: boundary.signerNpub, towerNpub: backend.boundary.serviceNpub))
@@ -1836,12 +1845,13 @@ extension AppModel {
         if let encoded = try await catalogStore?.reader.state(CoreWorkspaceMode.key(entry.boundary)) {
             let mode = try JSONDecoder().decode(CoreWorkspaceMode.self, from: Data(encoded.utf8))
             try mode.validate(boundary: entry.boundary)
-            let schema = try await CoreApplicationSchema.loadBundled()
+            let bundled = try await CoreApplicationSchema.loadBundled()
             guard CoreApplicationSchema.clientRoutingEnabled else {
                 entry.observe(partition)
                 throw FreshCoreError("application_runtime_validation_pending")
             }
-            guard mode.manifestVersion == schema.version, mode.manifestSha256 == schema.sha256 else {
+            // The attached workspace's exact profile drives every request header and installed check.
+            guard let schema = bundled.profile(version: mode.manifestVersion, sha256: mode.manifestSha256) else {
                 entry.observe(partition)
                 throw FreshCoreError("application_update_required")
             }
@@ -2025,6 +2035,7 @@ extension AppModel {
                 // finished. Resume the durable queues now, without waiting for another network event.
                 await runtime.outbox.kick(entry.connection, force: true)
                 await runtime.writes.kick(entry.connection, force: true)
+                await runtime.personalInbox?.kickIfNeeded(force: true)
             }
         }
         var stage = "access"

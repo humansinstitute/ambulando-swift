@@ -1,0 +1,173 @@
+{
+  "contract": "org.ambulando.personal-inbox.v1",
+  "schema_version": 1,
+  "skill_version": "processing-inbox.v1",
+  "canonical_ids": {
+    "workspace_id": "11111111-1111-4111-8111-111111111111",
+    "app_npub": "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5",
+    "owner_npub": "npub1nth2h9qdupy4d7xhzyrhd0m7u8klgww7d5jj976p4s8cey7u0rsse6xp3g",
+    "cos_npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz"
+  },
+  "valid_proposal": {
+    "capture_item_id": "22222222-2222-4222-8222-222222222222",
+    "processing_generation": "1",
+    "source_message_id": "33333333-3333-4333-8333-333333333333",
+    "source_row_version": "1",
+    "assignment_revision": "1",
+    "contract_version": 1,
+    "skill_version": "processing-inbox.v1",
+    "interpretation": "Follow up on the Q3 partner brief and ask Rick to draft the comparison doc in Strategy.",
+    "topics_evidence": [
+      {
+        "topic_id": "topic-partners",
+        "topic_name": "Partners",
+        "source_type": "channel",
+        "record_id": "44444444-4444-4444-8444-444444444444"
+      }
+    ],
+    "coverage_gaps": [],
+    "options": [
+      {
+        "option_key": "opt_1",
+        "presentation_order": 1,
+        "is_recommendation": true,
+        "is_chat_handoff": false,
+        "label": "Ask Rick to draft partner brief in #strategy",
+        "rationale": "Matches existing Strategy channel and Partners topic without drafting speculatively.",
+        "action_kind": "send_channel_message",
+        "payload_version": 1,
+        "destination_scope_id": "55555555-5555-4555-8555-555555555555",
+        "destination_channel_id": "44444444-4444-4444-8444-444444444444",
+        "destination_thread_id": null,
+        "destination_label": "Strategy / #strategy",
+        "prepared_body": "@[Rick](mention:agent:npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz) Please draft a concise Q3 partner comparison document covering pricing, integration effort, and open questions, and link a tracking task if needed.",
+        "prepared_mentions": [
+          {
+            "type": "agent",
+            "npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz",
+            "label": "Rick"
+          }
+        ],
+        "action_payload": {
+          "intent": "create_doc_and_optional_task",
+          "create_thread": true
+        },
+        "referenced_sources": [
+          {
+            "source_type": "channel",
+            "record_id": "44444444-4444-4444-8444-444444444444",
+            "label": "#strategy"
+          }
+        ],
+        "preconditions": {
+          "requires_destination_write": true
+        }
+      },
+      {
+        "option_key": "opt_2",
+        "presentation_order": 2,
+        "is_recommendation": false,
+        "is_chat_handoff": false,
+        "label": "Post quick check-in note in #strategy",
+        "rationale": "Keep it as a short discussion thread before committing to a full document.",
+        "action_kind": "send_channel_message",
+        "payload_version": 1,
+        "destination_scope_id": "55555555-5555-4555-8555-555555555555",
+        "destination_channel_id": "44444444-4444-4444-8444-444444444444",
+        "destination_thread_id": null,
+        "destination_label": "Strategy / #strategy",
+        "prepared_body": "Let's review Q3 partner priorities this week before drafting the full brief.",
+        "prepared_mentions": [],
+        "action_payload": {
+          "create_thread": true
+        },
+        "referenced_sources": [],
+        "preconditions": {
+          "requires_destination_write": true
+        }
+      },
+      {
+        "option_key": "chat_cos_dm",
+        "presentation_order": 3,
+        "is_recommendation": false,
+        "is_chat_handoff": true,
+        "label": "Talk it through with Rick",
+        "rationale": "Start a contextual thread in your Chief of Staff DM to refine direction first.",
+        "action_kind": "send_cos_dm_thread",
+        "payload_version": 1,
+        "destination_scope_id": null,
+        "destination_channel_id": null,
+        "destination_thread_id": null,
+        "destination_label": "Chief of Staff DM",
+        "prepared_body": "@[Rick](mention:agent:npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz) Let's talk through this captured thought from my Inbox: Q3 partner brief.",
+        "prepared_mentions": [
+          {
+            "type": "agent",
+            "npub": "npub1quhgw8rnggavl9r9dj9pedrc037ljtyuh6u0gt7hsq0psp6cckjsh5dcaz",
+            "label": "Rick"
+          }
+        ],
+        "action_payload": {
+          "handoff_mode": "canonical_cos_dm"
+        },
+        "referenced_sources": [],
+        "preconditions": {
+          "requires_cos_binding": true
+        }
+      }
+    ]
+  },
+  "invalid_proposals": [
+    {
+      "case": "unsupported_payload_version",
+      "expected_error": "unsupported_payload_version",
+      "option_patch": {
+        "payload_version": 99
+      }
+    },
+    {
+      "case": "unsupported_action_kind",
+      "expected_error": "unsupported_action_kind",
+      "option_patch": {
+        "action_kind": "execute_shell_command"
+      }
+    },
+    {
+      "case": "mention_body_mismatch",
+      "expected_error": "mention_tag_missing_from_body",
+      "option_patch": {
+        "prepared_body": "Please draft the doc without the canonical mention tag"
+      }
+    },
+    {
+      "case": "missing_chat_handoff_option",
+      "expected_error": "missing_chat_handoff_option"
+    }
+  ],
+  "fifo_ordering_cases": [
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+      "captured_at": "2026-11-01T08:00:00Z",
+      "preparation_status": "ready",
+      "expected_rank": 1
+    },
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+      "captured_at": "2026-12-01T09:00:00Z",
+      "preparation_status": "preparing",
+      "expected_rank": 2
+    },
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3",
+      "captured_at": "2026-12-01T09:00:00Z",
+      "preparation_status": "failed",
+      "expected_rank": 3
+    },
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4",
+      "captured_at": "2026-12-07T03:00:00Z",
+      "preparation_status": "awaiting",
+      "expected_rank": 4
+    }
+  ]
+}

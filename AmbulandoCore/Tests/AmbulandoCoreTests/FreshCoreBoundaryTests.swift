@@ -5,12 +5,22 @@ import XCTest
 final class FreshCoreBoundaryTests: XCTestCase {
     func testBundleMatchesCoordinatedAndroidManifestAndRequiresPrivateContracts() throws {
         let schema = try CoreApplicationSchema.bundled()
-        XCTAssertEqual(schema.tables.count, 60)
+        XCTAssertEqual(schema.tables.count, 67)
         XCTAssertEqual(schema.sha256, CoreApplicationSchema.bundledSHA256)
         XCTAssertEqual(schema.requiredFeatures["app-owner-storage.v1"], 1)
         XCTAssertEqual(schema.requiredFeatures["app-object-publication.v1"], 1)
         XCTAssertEqual(schema.tables["docs"]?["edit_session_required"]?.flag, true)
         XCTAssertEqual(schema.tables["private_document_uploads"]?["key_scope"]?.text, "actor")
+        for name in ["inbox_bindings", "capture_items", "capture_selections", "capture_handoffs"] {
+            XCTAssertEqual(schema.tables[name]?["policy"]?["mode"]?.text, "container")
+            XCTAssertEqual(schema.tables[name]?["policy"]?["insert"]?.text, "ambulando.manage")
+        }
+        XCTAssertEqual(schema.tables["capture_preparations"]?["policy"]?["insert"]?.text, "ambulando.write")
+        XCTAssertEqual(schema.tables["capture_preparations"]?["policy"]?["update_own"]?.text, "ambulando.write")
+        XCTAssertNil(schema.tables["capture_preparations"]?["policy"]?["update_any"]?.text)
+        XCTAssertEqual(schema.tables["capture_proposals"]?["profile"]?.text, "IH")
+        XCTAssertEqual(schema.tables["proposal_options"]?["profile"]?.text, "IH")
+        XCTAssertEqual(schema.tables["proposal_options"]?["foreign_keys"]?.values?.first?["same_creator"]?.flag, true)
         XCTAssertTrue(CoreApplicationSchema.clientRoutingEnabled)
     }
     func testDescriptiveIntentUsesStableBoundaryPartitionedWireUUID() throws {

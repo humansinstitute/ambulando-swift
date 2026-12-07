@@ -217,20 +217,22 @@ private struct WorkspaceNavigationGroup: View {
                 .buttonStyle(.plain).foregroundStyle(Amb.foreground)
                 .accessibilityLabel("Home in \(entry.workspace.label)")
                 .accessibilityIdentifier("workspace.home.\(entry.workspace.label)")
-                ForEach(["Goals", "Reminders", "Routines"], id: \.self) { destination in
-                    let selected = active && (destination == "Goals" ? model.workspaceGoalsSelected : destination == "Reminders" ? model.remindersSelected : model.loopsSelected)
+                ForEach(["Inbox", "Goals", "Reminders", "Routines"], id: \.self) { destination in
+                    let selected = active && (destination == "Inbox" ? model.personalInboxSelected : destination == "Goals" ? model.workspaceGoalsSelected
+                                              : destination == "Reminders" ? model.remindersSelected : model.loopsSelected)
                     Button {
                         Task {
                             await model.activateWorkspace(entry)
                             guard entry.enabled, model.selectedWorkspaceBoundary == entry.boundary else { return }
                             switch destination {
+                            case "Inbox": model.openPersonalInbox()
                             case "Goals": model.openGoals()
                             case "Reminders": model.showReminders()
                             default: model.openLoops()
                             }
                         }
                     } label: {
-                        Label(destination, systemImage: destination == "Goals" ? "target" : destination == "Reminders" ? "bookmark" : "repeat")
+                        Label(destination, systemImage: destination == "Inbox" ? "tray" : destination == "Goals" ? "target" : destination == "Reminders" ? "bookmark" : "repeat")
                             .font(.amb(.subheadline).weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading).padding(.horizontal, 10)
                     }

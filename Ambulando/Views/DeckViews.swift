@@ -285,7 +285,9 @@ struct DeckInboxCard: View {
         let dismissedRows = history ? [] : matching.filter(\.isDismissed)
         let actions = InboxCardActions(workspace: workspace, viewStates: snapshot.value.viewStates, model: model, offersInbox: !history, onDismissed: { undo = $0 })
         let channel = nav.channel(context.channelId)
-        DeckCardFrame(title: channel.map { "Inbox: #\(nav.label($0))" } ?? "Inbox", identifier: "inbox") {
+        // Unread/activity semantics are unchanged; "Inbox" now names the personal capture Inbox in the sidebar.
+        let cardName = history ? "All activity" : channel != nil ? "Channel activity" : "Activity"
+        DeckCardFrame(title: channel.map { "\(cardName): #\(nav.label($0))" } ?? cardName, identifier: "inbox") {
             if let channel { PinButton(type: .channel, id: channel.id, title: nav.label(channel), workspace: workspace) }
             newThreadButton
             readMenu()

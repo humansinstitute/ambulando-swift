@@ -7,7 +7,8 @@ final class FreshCoreAgentProofTests: XCTestCase {
     func testProducerGoldenHistoryContiguousRecoveryAndLiveWithdrawal() async throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/FreshCore/runtime-golden.json")
         let golden = try CoreJSON.parse(Data(contentsOf: url)), config = golden["binding"]!
-        let original = try CoreApplicationSchema.bundled()
+        // The golden records were produced against the released 60-table manifest (3c4629a1); its shipped artifact is frozen beside them.
+        let original = try CoreApplicationSchema(bundle: Data(contentsOf: url.deletingLastPathComponent().appendingPathComponent("ambulando-core-v1-60-tables.json")))
         let schema = try CoreApplicationSchema(bundle: CoreJSON.object(["contract": .string("org.ambulando.schema.v1"), "deployment_mode": .string("fresh_app"), "app_npub": config["appNpub"]!, "manifest": original.manifest, "manifest_sha256": .string(original.sha256), "required_contracts": .array(original.requiredFeatures.map { .object(["id": .string($0.key), "version": .integer($0.value)]) })]).canonicalData())
         XCTAssertEqual(config["manifestSha256"]?.text, schema.sha256)
         let origin = try TowerOrigin("https://fresh.example"), service = config["serviceNpub"]!.text!, workspaceId = config["workspaceId"]!.text!, channel = config["channelId"]!.text!
