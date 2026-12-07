@@ -164,7 +164,7 @@ private struct ThreadActivityCard: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("thread.activity.header")
             if open(phase) || (phase.isLive && !item.commentary.isEmpty) {
-                let lines = open(phase) ? item.commentary : Array(item.commentary.suffix(Self.collapsedLines))
+                let lines = open(phase) ? Array(item.commentary.reversed()) : Array(item.commentary.suffix(Self.collapsedLines))
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(lines) { entry in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
