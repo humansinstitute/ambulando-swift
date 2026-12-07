@@ -315,6 +315,25 @@ extension WorkspaceAdministrationTests {
         XCTAssertEqual(rows.first { $0.id == Fixtures.workspaceId2 }?.label, "Other")
     }
 
+    func testCanvasFeatureFlagDefaultsOffAndPersistsThroughWorkspaceMetadata() async throws {
+        let h = try await ChatHarness.make()
+        XCTAssertFalse(h.workspace.isFeatureEnabled(WorkspaceFeature.canvas))
+        let metadata = try XCTUnwrap(h.workspace.metadata(setting: WorkspaceFeature.canvas, enabled: true))
+        let transport = StubTransport { request in
+            if request.httpMethod == "GET" { return (200, ["membership": ["role": "admin"]]) }
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            XCTAssertEqual((body["metadata"] as? [String: Any])?["feature_flags"] as? [String: Bool], ["canvas": true])
+            return (200, ["name": "Requested", "metadata": body["metadata"]!])
+        }
+        let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
+        try await manager.administer(h.connection, h.workspace, command: .profile(name: "Requested", description: "", avatarURL: "", metadata: metadata))
+        let saved = try await h.store.reader.workspaces(connectionId: h.connection.id).first { $0.id == h.workspace.id }
+        XCTAssertEqual(saved?.isFeatureEnabled(WorkspaceFeature.canvas), true)
+        let off = try XCTUnwrap(saved?.metadata(setting: WorkspaceFeature.canvas, enabled: false))
+        let record = try WorkspaceRecord(raw: JSONSerialization.data(withJSONObject: ["identity": ["workspace_id": h.workspace.id, "app_npub": h.workspace.appNpub], "metadata": try JSONSerialization.jsonObject(with: off)]))
+        XCTAssertFalse(record.isFeatureEnabled(WorkspaceFeature.canvas))
+    }
+
     func testExactGrantAuthorityDoesNotTreatChannelManageAsGrantManage() {
         let membership = WorkspaceMembership(role: "member", permissions: ["channel.manage"], actorId: Fixtures.scopeA)
         let row = AdministrationRow(["principal_type": "actor", "principal_id": Fixtures.scopeA, "permissions": ["channel.grants.manage"]])

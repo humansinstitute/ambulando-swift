@@ -1064,6 +1064,8 @@ private struct MacDeckDashboard: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let store: LocalStore
+    /// Canvas is hidden unless the workspace's `canvas` feature flag is on (workspace setup); Goals is not shown on Deck.
+    private var showsCanvas: Bool { workspace.isFeatureEnabled(WorkspaceFeature.canvas) }
     var body: some View {
         GeometryReader { geometry in
             if geometry.size.width >= 850 {
@@ -1073,9 +1075,8 @@ private struct MacDeckDashboard: View {
                         DeckInboxCard(workspace: workspace, store: store, active: model.mode == .deck)
                             .desktopDeckPanel().frame(minWidth: 400, maxWidth: .infinity)
                         VStack(spacing: 16) {
-                            DeckGoalsCard(workspace: workspace).desktopDeckPanel()
                             DeckPinnedCard(workspace: workspace).desktopDeckPanel()
-                            DeckCanvasCard(workspace: workspace, store: store).desktopDeckPanel()
+                            if showsCanvas { DeckCanvasCard(workspace: workspace, store: store).desktopDeckPanel() }
                         }.frame(minWidth: 280, idealWidth: 360, maxWidth: 500)
                     }
                 }.padding(16)
@@ -1084,9 +1085,8 @@ private struct MacDeckDashboard: View {
                     VStack(spacing: 16) {
                         MacDeckWelcome(workspace: workspace, store: store, compact: true).frame(height: 110)
                         DeckInboxCard(workspace: workspace, store: store, active: model.mode == .deck).desktopDeckPanel().frame(height: 440)
-                        DeckGoalsCard(workspace: workspace).desktopDeckPanel().frame(height: 200)
                         DeckPinnedCard(workspace: workspace).desktopDeckPanel().frame(height: 250)
-                        DeckCanvasCard(workspace: workspace, store: store).desktopDeckPanel().frame(height: 280)
+                        if showsCanvas { DeckCanvasCard(workspace: workspace, store: store).desktopDeckPanel().frame(height: 280) }
                     }.padding(12)
                 }
             }

@@ -61,7 +61,7 @@ public struct AdministrationDestination: Codable, Equatable, Sendable {
 }
 
 public enum AdministrationCommand: Sendable {
-    case profile(name: String, description: String, avatarURL: String, slug: String? = nil)
+    case profile(name: String, description: String, avatarURL: String, slug: String? = nil, metadata: Data? = nil)
     case addMember(npub: String, kind: String)
     case memberProfile(actor: String, name: String)
     case deleteWorkspace(confirmation: String)
@@ -91,7 +91,7 @@ public enum AdministrationCommand: Sendable {
         }
         let method: String, path: String, body: [String: Any]?
         switch self {
-        case let .profile(name, description, avatar, slug):
+        case let .profile(name, description, avatar, slug, metadata):
             guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ManagementError.invalid("Workspace name is required.") }
             if avatar.hasPrefix("storage://") {
                 _ = try uuid(String(avatar.dropFirst(10)))
@@ -104,6 +104,7 @@ public enum AdministrationCommand: Sendable {
                 guard !slug.isEmpty, slug.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" }) else { throw ManagementError.invalid("Use a lowercase slug containing letters, numbers and hyphens.") }
                 fields["slug"] = slug
             }
+            if let metadata, let object = try? JSONSerialization.jsonObject(with: metadata) as? [String: Any] { fields["metadata"] = object }
             body = fields
         case let .addMember(member, kind):
             guard ["human", "agent"].contains(kind) else { throw ManagementError.invalid("Choose a person or agent.") }
@@ -378,7 +379,7 @@ extension StoreWriter {
         guard var object = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
               let sent = try JSONSerialization.jsonObject(with: submitted) as? [String: Any], let reply = try JSONSerialization.jsonObject(with: returned) as? [String: Any] else { return }
         let confirmed = reply["workspace"] as? [String: Any] ?? reply
-        for key in ["name", "description", "avatar_url", "slug"] { if let value = confirmed[key] ?? sent[key] { object[key] = value } }
+        for key in ["name", "description", "avatar_url", "slug", "metadata"] { if let value = confirmed[key] ?? sent[key] { object[key] = value } }
         if let name = object["name"] as? String { object["label"] = name }
         let record = try WorkspaceRecord(raw: JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
         try db.prepare("UPDATE workspaces SET label = ?, slug = ?, raw = ? WHERE connection_id = ? AND workspace_id = ?")

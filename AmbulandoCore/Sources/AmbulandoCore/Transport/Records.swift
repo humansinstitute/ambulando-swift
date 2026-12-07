@@ -41,6 +41,31 @@ public struct WorkspaceRecord: Sendable, Equatable, Identifiable {
         self.id = id; self.appNpub = appNpub; self.label = label; self.slug = slug
         self.towerBaseURL = towerBaseURL; self.role = role; self.ownerNpub = ownerNpub; self.raw = raw
     }
+
+    /// Workspace metadata, as the web reads it: the top-level `metadata`, else the descriptor's.
+    public var metadata: [String: Any] {
+        guard let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return [:] }
+        return (object["metadata"] as? [String: Any]) ?? ((object["descriptor"] as? [String: Any])?["metadata"] as? [String: Any]) ?? [:]
+    }
+
+    /// `metadata.feature_flags[feature] === true` (sol `isWorkspaceFeatureEnabled`); absent means off.
+    public func isFeatureEnabled(_ feature: String) -> Bool {
+        ((metadata["feature_flags"] as? [String: Any])?[feature] as? Bool) == true
+    }
+
+    /// The full metadata with one flag set, other keys and flags preserved (sol `withWorkspaceFeatureFlag`), as JSON.
+    public func metadata(setting feature: String, enabled: Bool) -> Data? {
+        var meta = metadata
+        var flags = meta["feature_flags"] as? [String: Any] ?? [:]
+        flags[feature] = enabled
+        meta["feature_flags"] = flags
+        return try? JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys])
+    }
+}
+
+public enum WorkspaceFeature {
+    /// Shows the Canvas card on Deck. Default off.
+    public static let canvas = "canvas"
 }
 
 public struct ScopeRecord: Sendable, Equatable, Identifiable {

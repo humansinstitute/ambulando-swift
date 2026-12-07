@@ -558,6 +558,9 @@ struct AdministrationEditor: View {
                     Text("Changing the slug changes workspace links. Confirm the new address before saving.").font(.amb(.caption))
                     field("Description", "description", axis: .vertical); field("Avatar HTTPS or storage URL", "avatar")
                     WorkspaceAvatarUpload(workspace: workspace, connection: connection, avatar: binding("avatar"))
+                    Toggle("Show Canvas on Deck", isOn: Binding(get: { values["canvas"] == "true" }, set: { values["canvas"] = $0 ? "true" : "false" }))
+                        .accessibilityIdentifier("admin.field.canvas")
+                    Text("Off by default. Existing canvases are kept either way.").font(.amb(.caption))
                 case .member:
                     field("Full public key (npub)", "npub")
                     Picker("Member type", selection: binding("kind", fallback: "human")) { Text("Person").tag("human"); Text("Agent").tag("agent") }
@@ -633,6 +636,7 @@ struct AdministrationEditor: View {
             if case .profile = kind {
                 let object = (try? JSONSerialization.jsonObject(with: workspace.raw)) as? [String: Any] ?? [:]
                 initial["name"] = workspace.label; initial["slug"] = workspace.slug ?? ""; initial["description"] = object["description"] as? String ?? ""; initial["avatar"] = object["avatar_url"] as? String ?? ""
+                initial["canvas"] = workspace.isFeatureEnabled(WorkspaceFeature.canvas) ? "true" : "false"
             }
             if case .publishing(let row) = kind {
                 initial["installation"] = row?.id ?? UUID().uuidString.lowercased()
@@ -676,7 +680,7 @@ struct AdministrationEditor: View {
             guard !channels.isEmpty, channels.count == selectedPublishingChannels.count else { throw ManagementError.invalid("Choose available publishing destinations. A previous destination may no longer be visible; refresh and review before saving.") }
             return .publishing(id: row?.id ?? v["installation"] ?? "", app: v["app"] ?? "", publisher: v["publisher"] ?? "", owner: v["owner"] ?? "", name: v["name"] ?? "", destinations: channels.map { AdministrationDestination(scope: $0.scopeId, channel: $0.id) }, origins: (v["origins"] ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         case .memberProfile(let row): return .memberProfile(actor: row.id, name: v["name"] ?? "")
-        case .profile: return .profile(name: v["name"] ?? "", description: v["description"] ?? "", avatarURL: v["avatar"] ?? "", slug: v["slug"].flatMap { $0.isEmpty ? nil : $0 })
+        case .profile: return .profile(name: v["name"] ?? "", description: v["description"] ?? "", avatarURL: v["avatar"] ?? "", slug: v["slug"].flatMap { $0.isEmpty ? nil : $0 }, metadata: workspace.metadata(setting: WorkspaceFeature.canvas, enabled: v["canvas"] == "true"))
         case .member: return .addMember(npub: v["npub"] ?? "", kind: v["kind"] ?? "human")
         case .group: return .createGroup(name: v["name"] ?? "")
         case .groupMember(let id): return .groupMember(group: id, npub: v["npub"] ?? "")
