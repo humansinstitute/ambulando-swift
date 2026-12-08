@@ -104,6 +104,16 @@ final class MemoryTypedPort: TypedInboxPort, @unchecked Sendable {
     func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws {
         lock.withLock { writes.append("replace:\(actorId)"); grantMap[channelId]?[actorId] = permissions }
     }
+    func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
+        try lock.withLock {
+            writes.append("prompt")
+            var object = (try JSONSerialization.jsonObject(with: channel.raw) as? [String: Any]) ?? [:]
+            object["metadata"] = AgentChatConfig.write(channel.metadata, contextPrompt: prompt)
+            let saved = try ChannelRecord(raw: raw(object))
+            if let index = channelList.firstIndex(where: { $0.id == channel.id }) { channelList[index] = saved }
+            return saved
+        }
+    }
     func removeGrant(channelId: String, actorId: String) async throws {
         lock.withLock { writes.append("remove:\(actorId)"); grantMap[channelId]?[actorId] = nil }
     }

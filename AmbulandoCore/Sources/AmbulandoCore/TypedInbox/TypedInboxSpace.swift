@@ -23,6 +23,22 @@ public protocol TypedInboxPort: Sendable {
     /// Replaces one actor's whole bundle with exactly `permissions`.
     func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws
     func removeGrant(channelId: String, actorId: String) async throws
+    /// Saves `prompt` as the channel's `agent_chat.context_prompt`; Tower merges the key into the channel's other metadata.
+    func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord
+}
+
+/// The Inbox channel's default instructions, saved as `metadata.agent_chat.context_prompt` so ordinary agent dispatch carries the app
+/// contract. The text is the Autopilot document `docs/ambulando-inbox-channel-defaults.md` verbatim; Tower accepts at most 8000 characters.
+public enum TypedInboxChannelDefaults {
+    public static let maxCharacters = 8_000
+
+    public static func bundled() throws -> String {
+        guard let url = Bundle.module.url(forResource: "inbox-channel-defaults", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { throw FreshCoreError("inbox_channel_defaults_missing") }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= maxCharacters else { throw FreshCoreError("inbox_channel_defaults_too_long") }
+        return trimmed
+    }
 }
 
 public enum TypedInboxSpaceState: Sendable, Equatable {
@@ -60,13 +76,28 @@ public struct TypedInboxSpace: Sendable {
     let viewerNpub: String
     let owner: Set<String>
     let chiefOfStaff: Set<String>
+    let defaultInstructions: String?
 
-    public init(port: TypedInboxPort, viewerNpub: String, owner: Set<String>, chiefOfStaff: Set<String>) {
-        self.port = port; self.viewerNpub = viewerNpub; self.owner = owner; self.chiefOfStaff = chiefOfStaff
+    /// `defaultInstructions` is the channel's default context prompt; nil loads the bundled text.
+    public init(port: TypedInboxPort, viewerNpub: String, owner: Set<String>, chiefOfStaff: Set<String>, defaultInstructions: String? = nil) {
+        self.port = port; self.viewerNpub = viewerNpub; self.owner = owner; self.chiefOfStaff = chiefOfStaff; self.defaultInstructions = defaultInstructions
     }
 
-    public static func channelMetadata(owner: String) -> CoreJSON {
-        .object(["system_key": .string(channelKey), "personal_inbox": .object(["schema_version": .integer(1), "owner_npub": .string(owner)])])
+    public static func channelMetadata(owner: String, instructions: String = "") -> CoreJSON {
+        .object(["system_key": .string(channelKey), "personal_inbox": .object(["schema_version": .integer(1), "owner_npub": .string(owner)]),
+                 "agent_chat": .object(["enabled": .bool(true), "context_prompt": .string(instructions), "activation": .string(AgentChatConfig.activation)])])
+    }
+
+    private func instructions() throws -> String { try defaultInstructions ?? TypedInboxChannelDefaults.bundled() }
+
+    /// Fills an empty channel default so an owner mention reaches the agent with the app contract. A saved prompt, including one the
+    /// owner edited, is never replaced. Tower merges channel metadata but has no row-version check, so the channel is read again
+    /// immediately before the single write rather than relying on the earlier read.
+    private func withDefaultInstructions(_ channel: ChannelRecord) async throws -> ChannelRecord {
+        guard AgentChatConfig.contextPrompt(channel.metadata).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return channel }
+        guard let fresh = try await port.channels(scopeId: channel.scopeId).first(where: { $0.id == channel.id }) else { return channel }
+        guard AgentChatConfig.contextPrompt(fresh.metadata).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fresh }
+        return try await port.saveContextPrompt(channel: fresh, prompt: try instructions())
     }
 
     private static func metadata(_ channel: ChannelRecord) -> [String: Any]? { channel.rawObject["metadata"] as? [String: Any] }
@@ -156,9 +187,10 @@ public struct TypedInboxSpace: Sendable {
                 }
             }
             channel = try await port.createChannel(scopeId: scope.id, name: Self.channelName, description: "Private Inbox: visible only to you and your Chief of Staff.",
-                                                   metadata: Self.channelMetadata(owner: viewerNpub), grants: cos.map { [$0.actorId: chiefOfStaff] } ?? [:])
+                                                   metadata: Self.channelMetadata(owner: viewerNpub, instructions: try instructions()), grants: cos.map { [$0.actorId: chiefOfStaff] } ?? [:])
         }
-        guard let channel else { throw TowerError.malformed("channel") }
+        guard var channel else { throw TowerError.malformed("channel") }
+        channel = try await withDefaultInstructions(channel)
         // Tower gives a channel's creator its default bundle; the reviewed owner bundle excludes the producer permission.
         let grants = try await port.grants(channelId: channel.id)
         let mine = grants.first { !$0.isGroup && ($0.actorId == me.actorId || $0.npub == viewerNpub) }
@@ -226,6 +258,15 @@ public struct TowerTypedInboxPort: TypedInboxPort {
     public func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws {
         _ = try await send("PUT", try grantsPath(channelId) + "/person/" + TowerAPI.uuid(actorId.lowercased()),
                            .object(["permissions": .array(permissions.sorted().map(CoreJSON.string))]))
+    }
+
+    public func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
+        let metadata = try CoreJSON.parse(JSONSerialization.data(withJSONObject: AgentChatConfig.write(channel.metadata, contextPrompt: prompt)))
+        let o = try await send("PATCH", try base + "/channels/" + TowerAPI.uuid(channel.id), .object(["metadata": metadata]))
+        guard let row = o["channel"] else { throw TowerError.malformed("channel") }
+        let saved = try ChannelRecord(raw: row.canonicalData())
+        guard saved.workspaceId == workspaceId, saved.id == channel.id else { throw TowerError.malformed("channel") }
+        return saved
     }
 
     public func removeGrant(channelId: String, actorId: String) async throws {

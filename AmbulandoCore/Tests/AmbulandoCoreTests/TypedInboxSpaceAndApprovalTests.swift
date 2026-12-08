@@ -88,6 +88,51 @@ final class TypedInboxSpaceTests: XCTestCase {
     private var pkg: TypedInboxPackage { try! TypedInboxPackage.bundled() }
     private func space(_ port: MemoryTypedPort) -> TypedInboxSpace { TypedInboxSpace(port: port, viewerNpub: me.npub, owner: pkg.ownerPermissions, chiefOfStaff: pkg.chiefOfStaffPermissions) }
 
+    private func prompt(_ channel: ChannelRecord) -> String { AgentChatConfig.contextPrompt(channel.metadata) }
+    private func legacyInbox(_ port: MemoryTypedPort, metadata: CoreJSON) async throws -> ChannelRecord {
+        let scope = try await port.createScope(name: "Inbox", description: "Personal capture Inbox")
+        let channel = try await port.createChannel(scopeId: scope.id, name: "Inbox", description: "", metadata: metadata, grants: [rick.actorId: pkg.chiefOfStaffPermissions])
+        port.setGrant(channel.id, me.actorId, pkg.ownerPermissions)
+        return channel
+    }
+    private func marker(_ extra: [String: CoreJSON] = [:]) -> CoreJSON {
+        .object(["system_key": .string(TypedInboxSpace.channelKey), "personal_inbox": .object(["schema_version": .integer(1), "owner_npub": .string(me.npub)])].merging(extra) { a, _ in a })
+    }
+
+    func testANewInboxChannelIsProvisionedWithTheBundledDefaultInstructions() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        guard case .ready(let channel, _) = try await space(port).ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(prompt(channel), try TypedInboxChannelDefaults.bundled())
+        XCTAssertEqual((channel.metadata["agent_chat"] as? [String: Any])?["activation"] as? String, "mention_then_continue")
+        XCTAssertFalse(port.writes.contains("prompt"))
+    }
+
+    func testAnExistingInboxWithAnEmptyDefaultIsRepairedOnceAndKeepsItsOtherMetadata() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        let old = try await legacyInbox(port, metadata: marker(["agent_chat": .object(["enabled": .bool(true), "context_prompt": .string(""), "activation": .string("mention_then_continue")])]))
+        let s = space(port)
+        guard case .ready(let channel, _) = try await s.ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(channel.id, old.id); XCTAssertEqual(prompt(channel), try TypedInboxChannelDefaults.bundled())
+        XCTAssertTrue(TypedInboxSpace.isChannel(channel, of: me.npub))
+        _ = try await s.ensure(cosNpub: rick.npub)
+        XCTAssertEqual(port.writes.filter { $0 == "prompt" }.count, 1)
+    }
+
+    func testASavedPromptIsNeverReplacedIncludingAnOwnerEdit() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        _ = try await legacyInbox(port, metadata: TypedInboxSpace.channelMetadata(owner: me.npub, instructions: "Owner wrote this"))
+        guard case .ready(let channel, _) = try await space(port).ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(prompt(channel), "Owner wrote this"); XCTAssertFalse(port.writes.contains("prompt"))
+    }
+
+    func testTheBundledDefaultsFitTowersLimitAndMatchTheReviewedAutopilotDocument() throws {
+        let text = try TypedInboxChannelDefaults.bundled()
+        XCTAssertLessThanOrEqual(text.count, TypedInboxChannelDefaults.maxCharacters)
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "inbox-channel-defaults", withExtension: "md"))
+        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "d6ff02fe691532207409cdb98ee6527e98012a7610e91cb14bd0751f85cbb975")
+        XCTAssertTrue(text.contains("45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab"))
+    }
+
     func testProvisioningCreatesAPrivateChannelWhoseGrantsAreExactlyTheReviewedOnes() async throws {
         let port = MemoryTypedPort(members: [me, rick], creator: me)
         guard case .ready(let channel, let cos) = try await space(port).ensure(cosNpub: rick.npub) else { return XCTFail() }
