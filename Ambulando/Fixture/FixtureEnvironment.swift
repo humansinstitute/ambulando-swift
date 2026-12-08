@@ -405,7 +405,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     /// The Studio workspace's App Data v5 routes with release 2 of the manifest activated (`-AmbulandoFixtureAppData`): the personal inbox
     /// then travels as generic row CAS writes, which the check reads back here.
     /// The typed Inbox check runs the sample identity as the workspace owner (the manager) unless `-AmbulandoMacTypedInboxMember` asks for a plain member.
-    static let typedInboxOwner = ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxCheck") && !ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxMember")
+    static let typedInboxOwner = (ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxCheck") || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacCosTablesRowCheck")) && !ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxMember")
     let appData: SampleAppDataTower? = ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureAppData")
         ? SampleAppDataTower(workspaceId: FixtureTower.studio, appNpub: FixtureTower.appNpub) : nil
     /// Board File versions (list, read, save with a stale-base check) and their canvas projection.

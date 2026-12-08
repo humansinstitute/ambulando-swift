@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import SwiftUI
 import AmbulandoCore
 
 extension MacThreadRegression {
@@ -92,6 +93,33 @@ extension MacThreadRegression {
         let kept = try await target.store.reader.retryablePersonalInboxOutbox(workspaceId: workspace.id, includeFailed: true, captureItemId: captureId)
         try require(kept.count == 1 && kept[0].operationId == queued[0].operationId, "the capture keeps its original operation id and bytes")
         print("PASS typed Inbox: banner, local capture kept, review shows \(shown.prefix(12))…, cancel silent, one-tap stage→approve→read-back: \(calls)"); fflush(stdout)
+    }
+    /// The Chief of Staff settings row for the topic index update, on a typed workspace whose Inbox is approved (installed = Inbox version 3,
+    /// exactly Pete's workspace). The owner must see the one-time review offered; the row must never be silently absent.
+    static func cosTablesRowCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let appData = model.fixture?.tower.appData,
+              let workspace = model.selectedWorkspace, let connection = model.connection,
+              let entry = model.workspaceEntries.first(where: { $0.workspace.id == workspace.id }), let typed = entry.runtime?.typedInbox else {
+            throw Failure(description: "CoS tables row check requires the isolated Test app with -AmbulandoFixtureAppData on a typed workspace")
+        }
+        print("COS_TABLES target=\(model.chiefOfStaffTablesTarget() != nil) owner=\(entry.workspace.ownerNpub ?? "nil") signer=\(entry.boundary.signerNpub) package=\(typed.chiefOfStaffPackage != nil)"); fflush(stdout)
+        guard let v3 = typed.package.profiles.first(where: { $0.version == 3 }) else { throw Failure(description: "bundled Inbox v3") }
+        _ = try await typed.approve(v3)
+        try require(appData.typedInboxApproved, "the fixture Inbox is approved (installed = Inbox v3)")
+        let requestsBeforeOpen = appData.requestLog.count
+        let host = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1100, height: 780), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        host.isReleasedWhenClosed = false
+        defer { host.close() }
+        host.contentView = NSHostingView(rootView: WorkspaceManagementView(workspace: workspace, connection: connection, initialSection: .chiefOfStaff).environment(model))
+        host.makeKeyAndOrderFront(nil)
+        let end = Date().addingTimeInterval(20)
+        while Date() < end, find(host, "cos.tables.review") == nil { try? await Task.sleep(for: .milliseconds(200)) }
+        if find(host, "cos.tables.review") == nil { dump(host) }
+        print("COS_TABLES requests after opening Settings: \(appData.requestLog.dropFirst(requestsBeforeOpen).filter { $0.contains("capabilities") }.count) capabilities, \(appData.requestLog.count - requestsBeforeOpen) total"); fflush(stdout)
+        try require(find(host, "cos.tables.status") != nil || find(host, "cos.tables.review") != nil, "the tables row always renders a state")
+        try require(find(host, "cos.tables.review") != nil, "the owner is offered the topic index review")
+        try require(!appData.requestLog.dropFirst(requestsBeforeOpen).contains { $0.contains("/manifest") }, "opening Settings contacts no manifest route")
+        print("PASS CoS tables row: owner sees the review; no manifest request"); fflush(stdout)
     }
 }
 #endif

@@ -2,62 +2,99 @@ import AmbulandoCore
 import SwiftUI
 
 /// Where a typed workspace stands for the Chief of Staff topic index tables, and the owner's one-time review of the update that adds them.
+/// The settings row ALWAYS shows a state (checking, needs approval, approved, or why it cannot be checked with a Retry); it is never
+/// absent. The loading task hangs on a view that always renders: a task on a view that is empty until the state loads never starts.
 /// The owner sees "Review the topic index update"; everyone else is told the owner must review it. Nothing here changes any data:
 /// opening or cancelling the review contacts Tower only for a read-only check.
 struct ChiefOfStaffTablesStatusRow: View {
     @Environment(AppModel.self) private var model
     @State private var state: TypedChiefOfStaffState?
     @State private var reviewOpen = false
+    @State private var attempt = 0
     /// Shown in the Inbox when the Inbox is already working, to keep it out of the way until the owner can act on it.
     var onlyWhenActionable = false
 
-    var body: some View {
+    private var row: TypedChiefOfStaffRow {
         let target = model.chiefOfStaffTablesTarget()
-        Group {
-            if let target, case .needsApproval? = state {
-                let isOwner = target.viewerIsOwner
-                if !onlyWhenActionable || isOwner {
-                    HStack(spacing: 8) {
-                        Text(isOwner
-                             ? "The Chief of Staff topic index can move to NStack tables, which scale beyond one file. This one-time update is approved by the workspace owner. Until then everything keeps working as it does now."
-                             : "The Chief of Staff topic index has an update that the workspace owner must review. Until then everything keeps working as it does now.")
-                            .font(.amb(.footnote))
-                            .foregroundStyle(onlyWhenActionable ? Amb.warning : Amb.mutedForeground)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityIdentifier("cos.tables.notice")
-                        if isOwner {
-                            Button("Review the topic index update") { reviewOpen = true }
-                                .font(.amb(.footnote).weight(.semibold))
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Amb.primaryText)
-                                .accessibilityIdentifier("cos.tables.review")
-                        }
-                    }
-                    // In the Inbox it is a banner like the Inbox update's; in the Chief of Staff settings it is a plain row.
-                    .padding(onlyWhenActionable ? 10 : 0)
-                    .background(onlyWhenActionable ? Amb.warningBackground : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-                    .padding(.horizontal, onlyWhenActionable ? 16 : 0)
-                    .padding(.bottom, onlyWhenActionable ? 8 : 0)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("cos.tables.banner")
-                }
-            } else if !onlyWhenActionable, let state, case .ready = state {
-                Text("The topic index update is approved. The index moves to tables only when an operator switches it over.")
-                    .font(.amb(.caption)).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("cos.tables.approved")
+        let failure = model.selectedWorkspaceBoundary.flatMap { boundary in model.workspaceEntries.first { $0.boundary == boundary }?.runtime?.typedInboxFailure }
+        return TypedChiefOfStaffRow.make(typed: target != nil, typedFailure: failure, state: state, viewerIsOwner: target?.viewerIsOwner ?? false)
+    }
+
+    var body: some View {
+        let row = row
+        VStack(alignment: .leading, spacing: 4) {
+            if !onlyWhenActionable {
+                settingsRow(row)
+            } else if row.offersReview {
+                banner(row)
+            } else {
+                Color.clear.frame(height: 0)   // keeps the loading task alive in the Inbox, where the banner is hidden until there is something to act on
             }
         }
-        .task(id: "\(model.selectedWorkspaceBoundary?.id ?? "")|\(model.isUnlocked)") {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Always-present content: the check must run whatever the result, and again after unlock, a workspace change or Retry.
+        .task(id: "\(model.selectedWorkspaceBoundary?.id ?? "")|\(model.isUnlocked)|\(model.chiefOfStaffTablesTarget() != nil)|\(attempt)") {
             guard let target = model.chiefOfStaffTablesTarget() else { state = nil; return }
-            state = await model.refreshChiefOfStaffTablesState(target)
+            state = nil
+            let result = await model.refreshChiefOfStaffTablesState(target)
+            guard !Task.isCancelled else { return }
+            state = result ?? .unavailable("check_interrupted")
         }
         .sheet(isPresented: $reviewOpen) {
             if let target = model.chiefOfStaffTablesTarget() {
-                ChiefOfStaffTablesReviewSheet(target: target) {
-                    Task { @MainActor in if let fresh = model.chiefOfStaffTablesTarget() { state = await model.refreshChiefOfStaffTablesState(fresh) } }
-                }
+                ChiefOfStaffTablesReviewSheet(target: target) { attempt += 1 }
             }
         }
+    }
+
+    @ViewBuilder private func settingsRow(_ row: TypedChiefOfStaffRow) -> some View {
+        HStack(spacing: 8) {
+            if row.kind == .checking { ProgressView().controlSize(.small) }
+            Text(row.message)
+                .font(.amb(row.kind == .approved ? .caption : .footnote))
+                .foregroundStyle(row.kind == .unavailable || row.kind == .unsupported ? Amb.warning : Amb.mutedForeground)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("cos.tables.status")
+            if row.offersReview {
+                Button("Review the topic index update") { reviewOpen = true }
+                    .font(.amb(.footnote).weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Amb.primaryText)
+                    .accessibilityIdentifier("cos.tables.review")
+            } else if row.canRetry {
+                Button("Retry") { attempt += 1 }
+                    .font(.amb(.footnote).weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Amb.primaryText)
+                    .accessibilityIdentifier("cos.tables.retry")
+            }
+        }
+        if let code = row.reasonCode {
+            Text("Reason: \(code)").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).textSelection(.enabled)
+                .accessibilityIdentifier("cos.tables.reason")
+        }
+    }
+
+    /// The Personal Inbox shows only an owner-actionable banner, like the Inbox update's.
+    private func banner(_ row: TypedChiefOfStaffRow) -> some View {
+        HStack(spacing: 8) {
+            Text(row.message)
+                .font(.amb(.footnote))
+                .foregroundStyle(Amb.warning)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("cos.tables.notice")
+            Button("Review the topic index update") { reviewOpen = true }
+                .font(.amb(.footnote).weight(.semibold))
+                .buttonStyle(.plain)
+                .foregroundStyle(Amb.primaryText)
+                .accessibilityIdentifier("cos.tables.review")
+        }
+        .padding(10)
+        .background(Amb.warningBackground, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("cos.tables.banner")
     }
 }
 

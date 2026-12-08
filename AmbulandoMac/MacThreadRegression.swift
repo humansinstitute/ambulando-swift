@@ -253,6 +253,9 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInboxCaptureMentionCheck") {
                 try await inboxCaptureMentionCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacCosTablesRowCheck") {
+                try await cosTablesRowCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacTypedInboxCheck") {
                 try await typedInboxCheck(window, model: model)
                 print("PASS: Mac typed-workspace Personal Inbox notice, local capture, review and one-confirmation approval (or member: notice only)"); fflush(stdout); exit(0)

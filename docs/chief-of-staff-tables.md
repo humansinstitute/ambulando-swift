@@ -37,3 +37,7 @@ The topic index card says "Private: you and your Chief of Staff": access control
 ## Not claimed
 
 Approving v4 does not move any index. `import-tables` / `cutover-tables` are operator commands (Android's `scripts/chief-of-staff`). Nothing here was exercised against a live NStack: tests use an in-process Tower and the cross-language fixture.
+
+## The settings row always shows a state (Mac 224)
+
+Build 222's row was wrapped in a `Group` that rendered nothing until its state loaded, and the loading `.task` was attached to that empty `Group`, so SwiftUI never started it: Settings made no `capabilities` request and the row stayed absent (verified: 0 requests before the fix, 1 after, with the review offered). `ChiefOfStaffTablesStatusRow` now always renders (`TypedChiefOfStaffRow`: checking, needs approval, approved, not installed, not supported with the installed version and digest, unavailable with a reason code, or no typed runtime), shows Retry on failures, and the task hangs on that always-present view. The Personal Inbox banner stays owner-actionable only. Check: `-AmbulandoMacCosTablesRowCheck` with `-AmbulandoFixtureAppData` on the `AmbulandoMacTest` scheme.
