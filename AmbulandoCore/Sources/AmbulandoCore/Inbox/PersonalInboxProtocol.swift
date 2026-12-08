@@ -937,6 +937,11 @@ public enum PersonalInboxProtocol {
     }
 
     /// Attaches canonical structured mention for the bound CoS without requiring the user to type @Rick.
+    ///
+    /// Authority contract: the structured `mentions` list is the only routing input, and it is ONLY the bound Chief of
+    /// Staff (the default capture dispatch). Anything the user tagged while writing (people, agents, documents, tasks,
+    /// threads, channels, scopes, files) stays in the signed body as a canonical `@[Label](mention:type:id)` token: it is
+    /// context for the thought, never a request to run that agent. A Chief of Staff the user tagged by hand is not tagged twice.
     public static func buildCaptureMessagePayload(
         rawText: String,
         cosNpub: String?,
@@ -948,8 +953,36 @@ public enum PersonalInboxProtocol {
         }
         let label = sanitizeLabel(cosDisplayName) ?? "Chief of Staff"
         let tag = "@[\(label)](mention:agent:\(cosNpub))"
-        let body = trimmed.contains(tag) ? trimmed : "\(tag) \(trimmed)"
+        let alreadyTagged = trimmed.contains("(mention:agent:\(cosNpub))")
+        let body = alreadyTagged ? trimmed : "\(tag) \(trimmed)"
         return (body, [PersonalInboxMention(type: "agent", npub: cosNpub, label: label)])
+    }
+
+    /// A capture's references as the user's picks left them in the body: every canonical token, any supported kind, once each.
+    /// The body (which the human signs) is the source of truth; this list is derived from it and never widens what is sent.
+    public static func captureReferences(inBody body: String) -> [PersonalInboxMention] {
+        var seen = Set<String>()
+        return MentionRanking.mentions(inBody: body).compactMap { mention in
+            seen.insert("\(mention.type.rawValue):\(mention.npub)").inserted
+                ? PersonalInboxMention(type: mention.type.rawValue, npub: mention.npub, label: mention.label) : nil
+        }
+    }
+
+    /// Agents the user tagged inside the thought other than the bound Chief of Staff: carried as context only, never dispatched.
+    public static func contextAgents(inBody body: String, cosNpub: String?) -> [PersonalInboxMention] {
+        captureReferences(inBody: body).filter { $0.type == MentionType.agent.rawValue && $0.npub != cosNpub }
+    }
+
+    /// The durable outbox payload for one capture: the canonical wire text (picked references as tokens) plus the derived
+    /// reference list, so a restored or retried capture is sent exactly as saved.
+    public static func captureOutboxPayload(canonicalText: String, operationId: String, capturedAt: String) throws -> String {
+        let references = captureReferences(inBody: canonicalText).map {
+            CoreJSON.object(["type": .string($0.type), "id": .string($0.npub), "label": .string($0.label)])
+        }
+        return String(decoding: try CoreJSON.object([
+            "raw_text": .string(canonicalText), "operation_id": .string(operationId), "captured_at": .string(capturedAt),
+            "references": .array(references),
+        ]).canonicalData(), as: UTF8.self)
     }
 
     /// Strips leading CoS routing tag for clean capture card presentation while preserving the human thought.

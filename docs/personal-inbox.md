@@ -106,3 +106,25 @@ typed-workspace notice, review and approval; see the typed document.
 
 Not covered here: the full capture-to-proposal flow against a deployed NStack or Autopilot host, and iPhone. The
 iPhone shares this source but has not been built or tested for Inbox.
+
+## Quick Capture `@` tagging (Mac 218)
+
+The Capture sheet tags workspace content exactly as the chat composer does: `@` opens the same list (`MentionPicker`), fed by the
+same search (`MentionSearchState`, extracted from the chat composer and used by both) over this workspace's authorized local store,
+for every kind chat offers (people, agents, docs, tasks, threads, channels, scopes, files). Picks insert as chat inserts them,
+show as pills, and Backspace removes a whole name. A typed canonical token (`@[Label](mention:type:id)`) works as in chat; a bare
+`@Name` is plain text and never a reference.
+
+- **Saved form.** The local capture body and the durable outbox payload (`raw_text`) hold the canonical tokens; the payload also
+  carries a `references` list (`type`, `id`, `label`) derived from them. The human-signed message body is that same text, so the
+  signature covers the references. The cards show readable `@Name` text.
+- **Authority contract.** Visible Markdown is never routing authority. The structured `mentions` list sent with a capture is only
+  the bound Chief of Staff (the default dispatch). Anything the user tagged, including other agents, is context in the signed
+  body: tagging an agent does not run it, and the sheet says so by name. Letting a tagged agent act would be a separate, explicit
+  decision (an authority review), not a side effect of tagging. A Chief of Staff tagged by hand is not tagged twice.
+- **Local first.** Suggestions read local rows first; the file and goal refresh is the chat's targeted refresh and never blocks
+  typing or saving. A failed save keeps the text and tags in the open sheet; offline saves queue exactly as before. Suggestions
+  and Capture are disabled once the selected workspace boundary is no longer this Inbox's, so no tag crosses workspaces.
+- **Checks.** `AmbulandoCoreTests/InboxCaptureMentionTests` (token, routing, payload contract) and
+  `-AmbulandoMacInboxCaptureMentionCheck` (real window: `@` opens the picker, person and record picks, saved tokens and references,
+  readable card, Cancel saves nothing). Android and iPhone/web parity are tracked on the originating task.

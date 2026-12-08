@@ -161,19 +161,22 @@ struct PersonalInboxView: View {
         }
         .onDisappear { query.pause(); processedQuery.pause() }
         .sheet(isPresented: $captureOpen) {
+            if let target, let keys = try? PersonalInboxKeys(boundary: target.boundary) {
             QuickCaptureSheet(
+                workspace: workspace, store: store, boundary: target.boundary, channelId: keys.channelId,
+                cosNpub: cos.npub, cosName: cosDisplayName,
                 onCancel: { captureOpen = false },
-                onCapture: { text in
+                onCapture: { text, mentions in
                     // The sheet closes only after the local commit; sending continues in the background.
-                    guard let target else { return Self.unavailableText }
                     let captureId: String
-                    do { captureId = try await model.savePersonalInboxCapture(text: text, in: target) }
+                    do { captureId = try await model.savePersonalInboxCapture(text: text, mentions: mentions, in: target) }
                     catch { return PersonalInboxSender.describe(error) }
                     captureOpen = false
                     perform { model, target in try await model.sendPersonalInboxCapture(captureId, in: target) }
                     return nil
                 }
             )
+            }
         }
         .sheet(isPresented: $agentSetupOpen, onDismiss: { model.openAgents(workspace, channelIds: [], force: true) }) {
             if let target, let keys = try? PersonalInboxKeys(boundary: target.boundary) {
@@ -547,7 +550,7 @@ private struct PersonalInboxActiveCardView: View {
             // Primary: original human capture dominates + quick Chat handoff icon
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(card.sourceBody)
+                    Text(MentionCodec.plain(card.sourceBody))
                         .font(.amb(.body).weight(.medium))
                         .foregroundStyle(Amb.foreground)
                         .textSelection(.enabled)
@@ -757,7 +760,7 @@ private struct PersonalInboxProcessedCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(card.sourceBody)
+            Text(MentionCodec.plain(card.sourceBody))
                 .font(.amb(.subheadline).weight(.medium))
                 .foregroundStyle(Amb.foreground)
                 .textSelection(.enabled)
@@ -791,16 +794,89 @@ private struct PersonalInboxProcessedCardView: View {
     }
 }
 
-/// Focused Quick Capture modal: text editor with Cancel/Capture only — no title, topic, destination, or agent selection.
+/// Focused Quick Capture modal: the chat composer's `@` tagging over a text editor with Cancel/Capture only — no title, topic,
+/// destination, or agent selection. The picker, search, insertion and canonical tokens are the chat's (`MentionSearchState`,
+/// `MentionRanking`, `MentionPicker`, `MentionCodec`) and read only this workspace's authorized local store.
+/// Tagging is context: the capture is still sent to the bound Chief of Staff alone, and a tagged agent is never run.
 struct QuickCaptureSheet: View {
+    @Environment(AppModel.self) private var model
+    let workspace: WorkspaceRecord
+    let store: LocalStore
+    let boundary: WorkspaceBoundary
+    /// The private Inbox channel (the file refresh the `@` search runs is scoped to it).
+    let channelId: String
+    let cosNpub: String?
+    let cosName: String
     let onCancel: () -> Void
     /// Saves locally; returns an error message to keep the sheet and its text, or nil once the capture is committed.
-    let onCapture: @MainActor (String) async -> String?
+    let onCapture: @MainActor (String, [Mention]) async -> String?
 
     @State private var text = ""
+    @State private var mentions: [Mention] = []
     @State private var saving = false
     @State private var error: String?
-    @FocusState private var focused: Bool
+    @State private var focused = false
+    @State private var members = LiveQuery<[MentionCandidate]>(initial: [])
+    @State private var mentionRevision = LiveQuery<String>(initial: "")
+    @State private var search = MentionSearchState()
+    @State private var highlighted = 0
+    @State private var dismissedAt: String?
+
+    /// Still this workspace, unlocked: otherwise nothing from the lookahead is offered or accepted.
+    private var inBoundary: Bool { model.isUnlocked && model.selectedWorkspaceBoundary == boundary && model.selectedWorkspace?.id == boundary.workspaceId }
+    private var activeQuery: String? { MentionCodec.activeQuery(in: text, excluding: mentions) }
+    private var presentMentions: [Mention] { MentionCodec.present(mentions, in: text) }
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var suggestions: [MentionSuggestion] {
+        guard inBoundary, text != dismissedAt, let typed = activeQuery else { return [] }
+        return search.suggestions(typed: typed, members: members.value, boundary: model.selectedWorkspaceBoundary, revision: mentionRevision.value)
+    }
+
+    /// Agents tagged in the thought besides the Chief of Staff, named so the context-only contract is visible before saving.
+    private var contextAgents: [PersonalInboxMention] {
+        PersonalInboxProtocol.contextAgents(inBody: MentionCodec.encode(text: text, selected: presentMentions).body, cosNpub: cosNpub)
+    }
+
+    private func pick(_ mention: Mention) {
+        guard inBoundary else { return }
+        if !mentions.contains(mention) { mentions.append(mention) }
+        text = MentionCodec.complete(text, with: mention)
+        highlighted = 0
+    }
+
+    private func mentionKey(_ key: ComposerKey) -> Bool {
+        let list = suggestions
+        guard !list.isEmpty else { return false }
+        let index = min(highlighted, list.count - 1)
+        switch key {
+        case .up: highlighted = (index - 1 + list.count) % list.count
+        case .down: highlighted = (index + 1) % list.count
+        case .enter, .tab: pick(list[index].mention)
+        case .escape: dismissedAt = text
+        }
+        return true
+    }
+
+    private func lookUp() async {
+        let workspaceId = boundary.workspaceId, boundary = boundary
+        await search.lookUp(typed: activeQuery, model: model, workspace: workspace, workspaceId: workspaceId, channelId: channelId,
+                            revision: mentionRevision.value) { [model] in
+            model.isUnlocked && model.selectedWorkspaceBoundary == boundary && model.selectedWorkspace?.id == workspaceId
+        }
+    }
+
+    private func submit() {
+        guard !trimmed.isEmpty, !saving else { return }
+        saving = true
+        error = nil
+        let picked = presentMentions
+        let sent = text
+        Task { @MainActor in
+            error = await onCapture(sent, picked)
+            saving = false
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -808,15 +884,39 @@ struct QuickCaptureSheet: View {
                 .font(.amb(.headline).weight(.semibold))
                 .foregroundStyle(Amb.foreground)
 
-            TextEditor(text: $text)
-                .font(.amb(.body))
-                .focused($focused)
-                .frame(minHeight: 110, maxHeight: 220)
+            editor
                 .padding(8)
                 .background(Amb.background, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
                 .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl).stroke(Amb.border, lineWidth: 1))
-                .accessibilityLabel("Capture text")
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("inbox.capture.input")
+
+            if let status = search.goalStatus, activeQuery != nil, search.boundary == model.selectedWorkspaceBoundary {
+                Text(status).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("mention.goals.status")
+            }
+            if !suggestions.isEmpty {
+                MentionPicker(suggestions: suggestions, people: members.value, highlighted: min(highlighted, suggestions.count - 1)) { pick($0.mention) }
+                    .clipShape(RoundedRectangle(cornerRadius: Amb.radiusControl))
+                    .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl).stroke(Amb.border, lineWidth: 1))
+            }
+            if !presentMentions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ComposerMentionPills(mentions: presentMentions, people: members.value) { mention in
+                            text = MentionCodec.removing(mention, from: text)
+                            mentions.removeAll { $0 == mention }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("inbox.capture.tags")
+            }
+            if !contextAgents.isEmpty {
+                Text("\(contextAgents.map(\.label).joined(separator: ", ")) is tagged as context only. \(cosName) receives this capture; no other agent is run.")
+                    .font(.amb(.footnote))
+                    .foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("inbox.capture.contextAgents")
+            }
 
             if let error {
                 Text(error)
@@ -831,20 +931,11 @@ struct QuickCaptureSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .disabled(saving)
                     .accessibilityIdentifier("inbox.capture.cancel")
-                Button(saving ? "Saving…" : "Capture") {
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, !saving else { return }
-                    saving = true
-                    error = nil
-                    Task { @MainActor in
-                        error = await onCapture(trimmed)
-                        saving = false
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("inbox.capture.submit")
+                Button(saving ? "Saving…" : "Capture") { submit() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: [.command])
+                    .disabled(saving || trimmed.isEmpty || !inBoundary)
+                    .accessibilityIdentifier("inbox.capture.submit")
             }
         }
         .padding(18)
@@ -854,10 +945,49 @@ struct QuickCaptureSheet: View {
         .interactiveDismissDisabled(saving)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("inbox.capture.modal")
+        .task(id: boundary) {
+            let workspaceId = boundary.workspaceId
+            mentionRevision.start(store: store, matches: {
+                $0.table == .access || ($0.workspaceId == workspaceId && [.files, .docs, .tasks, .threads, .channels, .scopes].contains($0.table))
+            }) {
+                String(store.changes.revisions.value(of: [.access, .files, .docs, .tasks, .threads, .channels, .scopes]))
+            }
+            members.start(store: store, matches: { ([.members, .agents].contains($0.table) && $0.workspaceId == workspaceId) || $0.table == .profiles }) {
+                async let people = store.reader.people(workspaceId: workspaceId)
+                let members = try await store.reader.directoryMembers(workspaceId: workspaceId)
+                let directory = try await people
+                return members.map { MentionCandidate(member: $0, person: directory.person($0.npub)) }
+            }
+        }
+        .onDisappear { members.pause(); mentionRevision.pause() }
+        .onChange(of: activeQuery) { _, _ in highlighted = 0 }
+        .task(id: "\(model.selectedWorkspaceBoundary?.id ?? "")|\(model.isUnlocked)|\(activeQuery ?? "")|\(mentionRevision.value)") { await lookUp() }
+    }
+
+    private var textBinding: Binding<String> {
+        Binding(get: { text }, set: { new in
+            // Backspace inside a picked name removes the whole name, as in chat.
+            let typed = MentionCodec.wholeMentionDeletion(old: text, new: new, mentions: mentions) ?? new
+            if typed != text { text = typed }
+        })
+    }
+
+    @ViewBuilder private var editor: some View {
+        #if os(macOS)
+        let height = 110 * TextScale.shared.factor
+        ComposerTextView(text: textBinding, focused: $focused, placeholder: "What’s on your mind? Type @ to tag", plainKeyboard: model.fixture?.plainKeyboard == true,
+                         onPasteItems: { _ in [] }, onSubmit: submit, onPickerKey: mentionKey, pickerOpen: !suggestions.isEmpty,
+                         mentionTokens: presentMentions.map(\.visible), fixedHeight: height, formField: true, onCancel: onCancel,
+                         identifier: "inbox.capture.field")
+            .frame(height: height)
+        #else
+        ComposerTextView(text: textBinding, focused: $focused, placeholder: "What’s on your mind? Type @ to tag", plainKeyboard: model.fixture?.plainKeyboard == true,
+                         onPasteItems: { _ in [] }, onPickerKey: mentionKey, pickerOpen: !suggestions.isEmpty,
+                         mentionTokens: presentMentions.map(\.visible))
+            .frame(minHeight: 110)
+        #endif
     }
 }
-
-
 
 /// The workspace manager's review of the Inbox update: exactly what the reviewed manifest adds, keeps and permits, with its full
 /// checksum. Opening or cancelling this sheet changes nothing; one tap on the confirming button runs stage, checksum comparison,

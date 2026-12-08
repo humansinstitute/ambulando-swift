@@ -106,17 +106,17 @@ extension AppModel {
 
     /// Durably saves a capture to this workspace's partitioned SQLite (capture row and outbox in one transaction) and
     /// returns its item ID only after the commit. A failure throws so the capture sheet keeps the user's text.
-    func savePersonalInboxCapture(text: String, in target: PersonalInboxTarget) async throws -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    func savePersonalInboxCapture(text: String, mentions: [Mention] = [], in target: PersonalInboxTarget) async throws -> String {
+        // Picked workspace references become their canonical tokens in the saved text, exactly as a chat send writes them.
+        // They are context for the thought: the send still routes only to the bound Chief of Staff.
+        let trimmed = MentionCodec.encode(text: text.trimmingCharacters(in: .whitespacesAndNewlines), selected: mentions).body
         guard !trimmed.isEmpty else { throw PersonalInboxValidationError("empty_capture_body", message: "Write something to capture.") }
         guard target.isCurrent else { throw PersonalInboxValidationError("workspace_closed", message: "This workspace is no longer open. Your capture was not saved.") }
         let boundary = target.boundary
         let operationId = UUID().uuidString.lowercased()
         let keys = try PersonalInboxKeys(boundary: boundary)
         let capturedAt = Self.personalInboxTimestamp()
-        let payload = String(decoding: try CoreJSON.object([
-            "raw_text": .string(trimmed), "operation_id": .string(operationId), "captured_at": .string(capturedAt),
-        ]).canonicalData(), as: UTF8.self)
+        let payload = try PersonalInboxProtocol.captureOutboxPayload(canonicalText: trimmed, operationId: operationId, capturedAt: capturedAt)
         let captureId = PersonalInboxProtocol.stableId(boundaryId: boundary.id, kind: "capture-item", key: operationId)
         try await target.store.writer.enqueuePersonalInboxCapture(
             workspaceId: boundary.workspaceId, channelId: keys.channelId, captureId: captureId,

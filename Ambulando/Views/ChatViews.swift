@@ -1222,14 +1222,8 @@ struct Composer: View {
     @State private var openAttachment: TextAttachmentSubject?
     @State private var pasteNotice: String?
     @State private var focused = false
-    @State private var recordSuggestions: (query: MentionQuery, rows: [MentionSuggestion]) = (MentionQuery(""), [])
-    /// What this person tagged most recently, for the bare `@` list.
-    @State private var recentTags: [Mention] = []
+    @State private var search = MentionSearchState()
     @State private var mentionRevision = LiveQuery<String>(initial: "")
-    @State private var recordRevision = ""
-    @State private var recentRevision = ""
-    @State private var goalMentionStatus: String?
-    @State private var mentionBoundary: WorkspaceBoundary?
     /// The row of the mention list that Return or Tab picks (Up and Down move it).
     @State private var highlighted = 0
     /// Escape closes the list for the text as it stands; typing more opens it again.
@@ -1271,11 +1265,8 @@ struct Composer: View {
         guard model.isUnlocked, model.connection?.id == target.connectionId,
               model.selectedWorkspace?.id == target.workspaceId,
               let composer, composer.visibleText != dismissedAt, let typed = activeQuery else { return [] }
-        let query = MentionQuery(typed)
-        let records = editing == nil && recordSuggestions.query == query && mentionBoundary == model.selectedWorkspaceBoundary && recordRevision == mentionRevision.value ? recordSuggestions.rows : []
-        let actors = editing == nil ? members.value : members.value.filter { NostrKeys.isValidNpub($0.member.npub) }
-        return MentionRanking.merge(actors: actors.map { (Mention(member: $0.member), $0.member.npub) }, records: records, query: query,
-                                    recent: recentRevision == mentionRevision.value && mentionBoundary == model.selectedWorkspaceBoundary ? recentTags : [])
+        return search.suggestions(typed: typed, members: members.value, boundary: model.selectedWorkspaceBoundary, revision: mentionRevision.value,
+                                  includeRecords: editing == nil, requireValidActors: editing != nil)
     }
 
     /// The `@` being typed, none once a name from the list has been picked (the list closes and stays closed as typing goes on).
@@ -1287,67 +1278,13 @@ struct Composer: View {
 
     /// Records matching the active `@` query, read off the main actor as it changes.
     private func lookUpRecords(_ typed: String?) async {
-        recordSuggestions = (MentionQuery(""), [])
-        goalMentionStatus = nil
-        recentTags = []
-        guard editing == nil, let typed, let store = model.store, model.isUnlocked,
-              model.connection?.id == target.connectionId, model.selectedWorkspace?.id == target.workspaceId else { return }
-        let query = MentionQuery(typed), workspaceId = target.workspaceId
-        let boundary = model.selectedWorkspaceBoundary
-        let epoch = (try? await store.reader.state("local-content.epoch")) ?? ""
-        func current() -> Bool {
-            !Task.isCancelled && model.isUnlocked && boundary == model.selectedWorkspaceBoundary
-                && model.connection?.id == target.connectionId && model.selectedWorkspace?.id == workspaceId
+        search.reset()
+        guard editing == nil, let typed else { return }
+        let connectionId = target.connectionId, workspaceId = target.workspaceId
+        await search.lookUp(typed: typed, model: model, workspace: workspace, workspaceId: workspaceId, channelId: target.channelId,
+                            revision: mentionRevision.value) { [model] in
+            model.isUnlocked && model.connection?.id == connectionId && model.selectedWorkspace?.id == workspaceId
         }
-        guard current() else { return }
-        mentionBoundary = boundary
-        recordRevision = mentionRevision.value
-        recentRevision = mentionRevision.value
-        recordSuggestions = (query, [])
-        goalMentionStatus = query.isGoalOnly ? "Loading goals…" : nil
-        if typed.isEmpty, let me = model.identity.npub, let rows = try? await store.reader.recentMentions(workspaceId: workspaceId, senderNpub: me) {
-            guard current() else { return }
-            recentTags = rows
-        }
-        func localRows() async -> [MentionSuggestion]? {
-            guard let rows = try? await store.reader.mentionSuggestions(workspaceId: workspaceId, query: query, limit: query.limit),
-                  current(), ((try? await store.reader.state("local-content.epoch")) ?? "") == epoch else { return nil }
-            let navigation = model.navigation.value
-            return rows.map { row in
-                guard row.mention.type == .channel, let channel = navigation.channel(row.mention.id) else { return row }
-                return MentionSuggestion(mention: Mention(type: .channel, npub: row.mention.id, label: navigation.label(channel)), detail: row.detail, updatedAt: row.updatedAt)
-            }
-        }
-        // Publish the authorized local snapshot before any debounce or unrelated network work.
-        guard let cached = await localRows() else { return }
-        recordSuggestions = (query, cached)
-        do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
-        guard current() else { return }
-        var fileWarning: String?
-        if query.allows(.file), !query.isGoalOnly, let sync = model.sync, let connection = model.connection {
-            do { try await sync.refreshMentionFiles(connection, workspace, channelId: target.channelId) }
-            catch is CancellationError { return }
-            catch { fileWarning = "Couldn’t refresh channel files. Saved matches are shown; type again to retry." }
-        }
-        guard current(), var labelled = await localRows() else { return }
-        // Cold and paginated File/whiteboard discoveries become visible without waiting for personal Goals.
-        recordSuggestions = (query, labelled)
-        goalMentionStatus = fileWarning
-        if query.allows(.file) {
-            do {
-                guard let sync = model.sync, let connection = model.connection else { return }
-                let goals = try await sync.goals(connection, workspace).mentionSuggestions(query: query)
-                guard current(), ((try? await store.reader.state("local-content.epoch")) ?? "") == epoch else { return }
-                labelled += goals
-                goalMentionStatus = query.isGoalOnly && goals.isEmpty ? "No matching personal goals." : fileWarning
-            } catch is CancellationError { return }
-            catch {
-                guard current() else { return }
-                goalMentionStatus = "Couldn’t load personal goals. Type again to retry."
-            }
-        }
-        guard current(), ((try? await store.reader.state("local-content.epoch")) ?? "") == epoch else { return }
-        recordSuggestions = (query, labelled)
     }
 
     /// Keys from the text field while the mention list is open. Returns whether the key was used.
@@ -1381,7 +1318,7 @@ struct Composer: View {
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 14)
                     .accessibilityIdentifier("editmessage.notice.\(editing.message.id)")
             }
-            if let goalMentionStatus, activeQuery != nil, mentionBoundary == model.selectedWorkspaceBoundary {
+            if let goalMentionStatus = search.goalStatus, activeQuery != nil, search.boundary == model.selectedWorkspaceBoundary {
                 Text(goalMentionStatus).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     .padding(.horizontal, 14).padding(.vertical, 6)
                     .accessibilityIdentifier("mention.goals.status")
