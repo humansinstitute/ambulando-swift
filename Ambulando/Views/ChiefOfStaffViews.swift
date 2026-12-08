@@ -180,6 +180,12 @@ struct ChiefOfStaffManagementView: View {
         Section("Topic Index & Schedule Status") {
             LabeledContent("Status", value: cos.statusLabel)
                 .accessibilityIdentifier("cos.admin.status")
+            if cos.viewerCanAccessCohort {
+                Text("Private: you and your Chief of Staff")
+                    .font(.amb(.caption).weight(.medium))
+                    .accessibilityIdentifier("cos.admin.private")
+            }
+            ChiefOfStaffTablesStatusRow()
 
             switch cos.cohortState {
             case .ready(let cohort):
@@ -354,7 +360,7 @@ struct ChiefOfStaffTopicsView: View {
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Amb.muted, in: Capsule())
                 Spacer()
-                Text("Plaintext v1 · Owner + Agent private")
+                Text(cohort.storage == .tables ? "Private: you and your Chief of Staff · NStack tables" : "Private: you and your Chief of Staff")
                     .font(.amb(.caption2))
                     .foregroundStyle(Amb.mutedForeground)
             }

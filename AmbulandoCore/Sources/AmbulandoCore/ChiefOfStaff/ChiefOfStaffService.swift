@@ -22,11 +22,14 @@ public enum CohortLoadResult: Sendable, Equatable {
         ontologyVersionId: String,
         corrections: ChiefOfStaffCorrections,
         correctionsFileId: String,
-        correctionsVersionId: String
+        correctionsVersionId: String,
+        /// Where the index was read from. Tables only after the owner approved the exact manifest and the cohort was cut over.
+        storage: CohortStorage = .files,
+        tableProfileVersion: Int64? = nil
     )
 
     public var applied: ChiefOfStaffAppliedOntology? {
-        guard case .ready(_, _, _, _, let ontology, _, let corrections, _, _) = self else { return nil }
+        guard case .ready(_, _, _, _, let ontology, _, let corrections, _, _, _, _) = self else { return nil }
         return ontology.applyingCorrections(corrections.corrections)
     }
 }
@@ -105,6 +108,8 @@ public struct ChiefOfStaffService: Sendable {
     public var engine: SyncEngine?
     var cache: LocalContentSnapshot?
     public var adapter: any ChiefOfStaffEnvelopeAdapter
+    /// The reviewed table profile. Nil reads the Files only (typed workspaces pass it; nothing changes until the owner approves and the cohort is cut over).
+    public var tablesPackage: TypedChiefOfStaffPackage?
 
     private let assignmentCacheSlot = "chief-of-staff.assignment.v1"
 
@@ -667,6 +672,22 @@ public struct ChiefOfStaffService: Sendable {
 
         try await verifyPrivateGrants()
 
+        let expected = ExpectedWorkspaceContext(workspaceId: workspace, ownerNpub: ownerNpub, appNpub: appNpub)
+        if let tablesPackage, case .active(let read) = try await ChiefOfStaffTables.read(
+            client: api.client, workspaceId: workspace, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch,
+            channelId: channel.id, package: tablesPackage
+        ) {
+            let jobStatus = try ChiefOfStaffJobStatus.parse(read.jobStatus, expected: expected)
+            let ontology = try ChiefOfStaffOntology.parse(read.ontology, expected: expected)
+            let corrections = try ChiefOfStaffCorrections.parse(read.corrections, expected: expected)
+            try await verifyPrivateGrants()
+            return .ready(
+                channel: channel, assignmentEpoch: epoch, jobStatus: jobStatus, jobStatusVersionId: read.jobStatusVersion,
+                ontology: ontology, ontologyVersionId: read.ontologyVersion, corrections: corrections, correctionsFileId: "",
+                correctionsVersionId: read.correctionsVersion, storage: .tables, tableProfileVersion: read.profileVersion
+            )
+        }
+
         let fileRows = try await api.client.list(
             path: try TowerAPI.base(workspace) + "/channels/" + TowerAPI.uuid(channel.id) + "/files",
             appNpub: appNpub,
@@ -691,10 +712,13 @@ public struct ChiefOfStaffService: Sendable {
               let correctionsFile = try pick(kind: "corrections", mime: ChiefOfStaffContract.mimeCorrections)
         else { return .pendingSetup(assignmentEpoch: epoch) }
 
-        let expected = ExpectedWorkspaceContext(workspaceId: workspace, ownerNpub: ownerNpub, appNpub: appNpub)
+        var cutOverToTables = false
         let (_, jobStatusVer, jobStatus) = try await readVerifiedFile(fileId: jobStatusFile.id, expectedChannelId: channel.id) {
-            try ChiefOfStaffJobStatus.parse($0, expected: expected)
+            cutOverToTables = ($0["storage"] as? [String: Any])?["mode"] as? String == "tables"
+            return try ChiefOfStaffJobStatus.parse($0, expected: expected)
         }
+        // The Files froze at cutover. When the tables cannot be confirmed, say so (retryable) rather than show a stale snapshot as current.
+        if cutOverToTables { throw ChiefOfStaffError.offline("The topic index moved to NStack tables and cannot be reached or verified right now. Try again shortly.") }
         let (_, ontologyVer, ontology) = try await readVerifiedFile(fileId: ontologyFile.id, expectedChannelId: channel.id) {
             try ChiefOfStaffOntology.parse($0, expected: expected)
         }
@@ -730,10 +754,20 @@ public struct ChiefOfStaffService: Sendable {
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
             let state = try await performReadCohort(agentNpub: agentNpub, assignmentEpoch: assignmentEpoch)
-            guard case .ready(_, _, _, _, _, _, let cur, let correctionsFileId, let correctionsVersionId) = state else {
+            guard case .ready(let channel, _, _, _, _, _, let cur, let correctionsFileId, let correctionsVersionId, let storage, let tableProfile) = state else {
                 throw ChiefOfStaffError.notInitialized("Chief of Staff topic index is not ready for corrections yet.")
             }
             if cur.corrections.contains(where: { $0.id == correction.id }) { return cur }
+            if storage == .tables {
+                // Append-only rows in the cohort channel: one insert per correction id, idempotent on replay. The frozen Files are never written.
+                guard let tableProfile else { throw ChiefOfStaffError.integrity("Missing table profile.") }
+                try await appendCorrectionRow(agentNpub: agentNpub, assignmentEpoch: assignmentEpoch, channelId: channel.id, profileVersion: tableProfile, correction: correction)
+                return ChiefOfStaffCorrections(
+                    workspaceId: cur.workspaceId, workspaceOwnerNpub: cur.workspaceOwnerNpub, appNpub: cur.appNpub, cohortId: cur.cohortId,
+                    assignmentEpoch: cur.assignmentEpoch, corrections: cur.corrections + [correction], updatedAt: ChiefOfStaffContract.formatTimestamp(now),
+                    preserved: cur.preserved
+                )
+            }
             let next = ChiefOfStaffCorrections(
                 workspaceId: cur.workspaceId,
                 workspaceOwnerNpub: cur.workspaceOwnerNpub,
@@ -762,6 +796,26 @@ public struct ChiefOfStaffService: Sendable {
             }
         }
         throw ChiefOfStaffError.conflict("Could not save correction after conflict retries.")
+    }
+
+    private func appendCorrectionRow(agentNpub: String, assignmentEpoch: Int, channelId: String, profileVersion: Int64, correction: ChiefOfStaffCorrection) async throws {
+        let cohortId = ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: max(1, assignmentEpoch))
+        let tables = TypedInboxTables(client: api.client, workspaceId: workspace, appNpub: appNpub, profileVersion: profileVersion, allowed: ChiefOfStaffTables.names)
+        let op = try ChiefOfStaffTables.correctionOp(cohortId: cohortId, epoch: max(1, assignmentEpoch), correction: correction, channelId: channelId)
+        let outcome: TypedWrite
+        do { outcome = try await tables.write(op, mutationId: "cos-correction-\(correction.id)") }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw ChiefOfStaffError.offline("The correction could not be saved right now. Try again.") }
+        switch outcome {
+        case .committed: return
+        case .conflict(let code, _):
+            // The same id already stored (a retry after a lost answer) is a success; anything else changed under us.
+            if (try? await tables.read(op.table, op.key)) ?? nil == nil { throw ChiefOfStaffError.conflict("This record changed elsewhere (\(code ?? "conflict")). Refresh and try again.") }
+        case .failed(let status, let code):
+            if status == 404 || status == 403 { throw ChiefOfStaffError.forbidden("You can no longer save to this private topic index.") }
+            if outcome.isTransientFailure { throw ChiefOfStaffError.offline("The correction could not be saved right now (HTTP \(status)). Try again.") }
+            throw ChiefOfStaffError.invalid("The correction was rejected (\(code ?? "HTTP \(status)")).")
+        }
     }
 
     // MARK: Internal Tower helpers

@@ -1,0 +1,365 @@
+{
+ "logical_ids": {
+  "cos": "topic_chief-of-staff_be3a500781e1",
+  "platform": "topic_platform-suite-architecture_fe26c0d88bc4",
+  "canopy": "topic_canopy-relay-sync_c36958716a45"
+ },
+ "topics": [
+  {
+   "logical": "topic_chief-of-staff_be3a500781e1",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "topic_key": "topic_chief-of-staff_be3a500781e1",
+    "name": "Chief of Staff",
+    "kind": "feature",
+    "aliases_json": "[\"CoS\"]",
+    "description": "Workspace index",
+    "archived": false,
+    "source_origin": "corrected",
+    "topic_updated_at": "2026-12-01T01:02:03.000Z",
+    "body_json": "{\"role\":\"product\",\"purpose\":\"Keep a living index\",\"outcome\":\"\",\"boundaries\":\"\",\"broader_topic_id\":null,\"relationships\":[{\"type\":\"related\",\"target_topic_id\":\"topic_platform-suite-architecture_fe26c0d88bc4\",\"authority\":\"agent_proposed\",\"source_refs\":[],\"rationale\":\"r\"}],\"facets\":{\"platforms\":[\"android\"],\"lifecycle\":\"active\",\"priority\":\"unknown\"},\"classification\":{\"authority\":\"agent_proposed\",\"source_refs\":[],\"rationale\":\"x\"},\"meaningful_activity_at\":null,\"organisation_rules_version\":3,\"future_field\":{\"keep\":\"me\"},\"_orig\":{\"updated_at\":\"2026-12-01T01:02:03.000Z\"}}",
+    "visible": true,
+    "merged_into": null,
+    "raw_json": null,
+    "content_sha256": "e5010ac762c6addc0aa2d45351812d7ce164cf23015c99d0e379fe2db4b3eab1"
+   }
+  },
+  {
+   "logical": "topic_platform-suite-architecture_fe26c0d88bc4",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "topic_key": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "name": "Platform Suite Architecture",
+    "kind": "architecture",
+    "aliases_json": "[\"Canopy Relay Sync\"]",
+    "description": "",
+    "archived": true,
+    "source_origin": "discovered",
+    "topic_updated_at": null,
+    "body_json": "{\"_absent\":[\"description\",\"updated_at\"]}",
+    "visible": true,
+    "merged_into": null,
+    "raw_json": null,
+    "content_sha256": "39026d072d73956f916d7aa98e862adbcd31510ad74c5c3f71f7a954b4078285"
+   }
+  },
+  {
+   "logical": "topic_canopy-relay-sync_c36958716a45",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "topic_key": "topic_canopy-relay-sync_c36958716a45",
+    "name": "Canopy Relay Sync",
+    "kind": "project",
+    "aliases_json": "[]",
+    "description": "",
+    "archived": false,
+    "source_origin": "discovered",
+    "topic_updated_at": null,
+    "body_json": "{}",
+    "visible": false,
+    "merged_into": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "raw_json": "{\"id\":\"topic_canopy-relay-sync_c36958716a45\",\"name\":\"Canopy Relay Sync\",\"kind\":\"project\",\"aliases\":[],\"description\":\"Relay work\",\"archived\":false,\"source_origin\":\"discovered\",\"updated_at\":\"2026-11-29T00:00:00.000Z\"}",
+    "content_sha256": "776b1d885c86fc359dc1738690c2f11f4791ca374069951775d65b31383bc786"
+   }
+  }
+ ],
+ "evidence": [
+  {
+   "logical": "ev_aaaaaaaaaaaaaaaa",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "evidence_key": "ev_aaaaaaaaaaaaaaaa",
+    "topic_key": "topic_chief-of-staff_be3a500781e1",
+    "source_type": "message",
+    "record_id": "aaaa1111-1111-4111-8111-111111111111",
+    "channel_id": "30000000-0000-4000-8000-000000000001",
+    "channel_name": null,
+    "thread_id": null,
+    "source_title": "A title",
+    "explanation": "Because",
+    "score_bp": 9399,
+    "status": "active",
+    "pinned": true,
+    "visible": true,
+    "evidence_updated_at": "2026-12-01T01:02:03.000Z",
+    "body_json": "{\"source_revision\":\"2\",\"source_current_revision\":\"2\",\"ingested_at\":\"2026-12-02T00:00:00.000Z\",\"history\":[{\"source_revision\":\"1\",\"explanation\":\"older\",\"score\":0.5,\"updated_at\":\"2026-11-01T00:00:00.000Z\"}],\"_absent\":[\"channel_name\"],\"_orig\":{\"updated_at\":\"2026-12-01T01:02:03.000Z\"}}",
+    "raw_json": null,
+    "content_sha256": "dabb3104012407ff9b7752615c7370ba6841bd3f664effa44f882b150343006b"
+   }
+  },
+  {
+   "logical": "ev_bbbbbbbbbbbbbbbb",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "evidence_key": "ev_bbbbbbbbbbbbbbbb",
+    "topic_key": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "source_type": "doc",
+    "record_id": "eeee1111-1111-4111-8111-111111111111",
+    "channel_id": null,
+    "channel_name": null,
+    "thread_id": null,
+    "source_title": "",
+    "explanation": "",
+    "score_bp": 5000,
+    "status": "stale",
+    "pinned": false,
+    "visible": true,
+    "evidence_updated_at": null,
+    "body_json": "{\"_absent\":[\"channel_name\",\"updated_at\"]}",
+    "raw_json": null,
+    "content_sha256": "2d3f02f0a4ffc84e83565415a9cc0ee3d10266b60f396a8e911edaca54e0d9b0"
+   }
+  },
+  {
+   "logical": "ev_cccccccccccccccc",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "evidence_key": "ev_cccccccccccccccc",
+    "topic_key": "topic_chief-of-staff_be3a500781e1",
+    "source_type": "task",
+    "record_id": "dddd1111-1111-4111-8111-111111111111",
+    "channel_id": "30000000-0000-4000-8000-000000000001",
+    "channel_name": null,
+    "thread_id": null,
+    "source_title": "T",
+    "explanation": "rejected later",
+    "score_bp": 8000,
+    "status": "active",
+    "pinned": false,
+    "visible": false,
+    "evidence_updated_at": "2026-11-30T00:00:00.000Z",
+    "body_json": "{}",
+    "raw_json": "{\"id\":\"ev_cccccccccccccccc\",\"topic_id\":\"topic_chief-of-staff_be3a500781e1\",\"source_type\":\"task\",\"record_id\":\"dddd1111-1111-4111-8111-111111111111\",\"channel_id\":\"30000000-0000-4000-8000-000000000001\",\"thread_id\":null,\"source_title\":\"T\",\"explanation\":\"rejected later\",\"score\":0.8,\"status\":\"active\",\"pinned\":false,\"updated_at\":\"2026-11-30T00:00:00.000Z\"}",
+    "content_sha256": "59ac5c6620ff256b69992908ccecab7ad9bc964dc9e1da03091a77c620ab0e54"
+   }
+  }
+ ],
+ "corrections": [
+  {
+   "logical": "10000000-0000-4000-8000-0000000000a1",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "correction_key": "10000000-0000-4000-8000-0000000000a1",
+    "kind": "rename",
+    "topic_key": "topic_chief-of-staff_be3a500781e1",
+    "payload_json": "{\"name\":\"Chief of Staff\",\"_orig\":{\"created_at\":\"2026-12-03T00:00:00.000Z\"}}",
+    "author_npub": "OWNER",
+    "authored_at": "2026-12-03T00:00:00.000Z"
+   }
+  },
+  {
+   "logical": "10000000-0000-4000-8000-0000000000a2",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "correction_key": "10000000-0000-4000-8000-0000000000a2",
+    "kind": "merge_topics",
+    "topic_key": null,
+    "payload_json": "{\"source_topic_id\":\"topic_canopy-relay-sync_c36958716a45\",\"target_topic_id\":\"topic_platform-suite-architecture_fe26c0d88bc4\",\"_orig\":{\"created_at\":\"2026-12-03T01:00:00.000Z\"}}",
+    "author_npub": "OWNER",
+    "authored_at": "2026-12-03T01:00:00.000Z"
+   }
+  }
+ ],
+ "coverage": [
+  {
+   "logical": "summary.0",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "section": "summary",
+    "seq": 0,
+    "payload_json": "{\"supported_types\":[\"message\",\"thread\"],\"scanned_counts\":{\"message\":3}}",
+    "content_sha256": "6f84f72135bd3b8ad313cd6227d4499df72f227054993da13e41490509bdf722"
+   }
+  },
+  {
+   "logical": "unsupported.0",
+   "data": {
+    "cohort_id": "COHORT",
+    "epoch": 1,
+    "section": "unsupported",
+    "seq": 0,
+    "payload_json": "[\"binary a\",\"oversized b\",{\"reason\":\"unreadable c\"}]",
+    "content_sha256": "3437c832021d043dbf406fc79519dbb6dc744442cfa438820ec38631898b3e97"
+   }
+  }
+ ],
+ "status": {
+  "cohort_id": "COHORT",
+  "epoch": 1,
+  "bound_agent_npub": "AGENT",
+  "schedule_state": "healthy",
+  "assignment_revision_seen": 1,
+  "autopilot_job_id": null,
+  "pipeline_definition_id": null,
+  "cron_expression": null,
+  "timezone": null,
+  "last_run_at": null,
+  "last_success_at": "2026-12-04T00:00:00.000Z",
+  "last_error": null,
+  "topic_count": 2,
+  "evidence_count": 2,
+  "cursor_summary": "delta",
+  "snapshot_revision": "7",
+  "storage_phase": "active",
+  "import_summary_json": "{}",
+  "body_json": "{\"updated_at\":\"2026-12-04T00:00:00.000Z\",\"assignment_epoch\":1}"
+ },
+ "expected": {
+  "topics": [
+   {
+    "role": "product",
+    "purpose": "Keep a living index",
+    "outcome": "",
+    "boundaries": "",
+    "broader_topic_id": null,
+    "relationships": [
+     {
+      "type": "related",
+      "target_topic_id": "topic_platform-suite-architecture_fe26c0d88bc4",
+      "authority": "agent_proposed",
+      "source_refs": [],
+      "rationale": "r"
+     }
+    ],
+    "facets": {
+     "platforms": [
+      "android"
+     ],
+     "lifecycle": "active",
+     "priority": "unknown"
+    },
+    "classification": {
+     "authority": "agent_proposed",
+     "source_refs": [],
+     "rationale": "x"
+    },
+    "meaningful_activity_at": null,
+    "organisation_rules_version": 3,
+    "future_field": {
+     "keep": "me"
+    },
+    "id": "topic_chief-of-staff_be3a500781e1",
+    "name": "Chief of Staff",
+    "kind": "feature",
+    "aliases": [
+     "CoS"
+    ],
+    "description": "Workspace index",
+    "archived": false,
+    "source_origin": "corrected",
+    "updated_at": "2026-12-01T01:02:03.000Z"
+   },
+   {
+    "id": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "name": "Platform Suite Architecture",
+    "kind": "architecture",
+    "aliases": [
+     "Canopy Relay Sync"
+    ],
+    "archived": true,
+    "source_origin": "discovered"
+   }
+  ],
+  "evidence": [
+   {
+    "source_revision": "2",
+    "source_current_revision": "2",
+    "ingested_at": "2026-12-02T00:00:00.000Z",
+    "history": [
+     {
+      "source_revision": "1",
+      "explanation": "older",
+      "score": 0.5,
+      "updated_at": "2026-11-01T00:00:00.000Z"
+     }
+    ],
+    "id": "ev_aaaaaaaaaaaaaaaa",
+    "topic_id": "topic_chief-of-staff_be3a500781e1",
+    "source_type": "message",
+    "record_id": "aaaa1111-1111-4111-8111-111111111111",
+    "channel_id": "30000000-0000-4000-8000-000000000001",
+    "thread_id": null,
+    "source_title": "A title",
+    "explanation": "Because",
+    "score": 0.9399,
+    "status": "active",
+    "pinned": true,
+    "updated_at": "2026-12-01T01:02:03.000Z"
+   },
+   {
+    "id": "ev_bbbbbbbbbbbbbbbb",
+    "topic_id": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "source_type": "doc",
+    "record_id": "eeee1111-1111-4111-8111-111111111111",
+    "channel_id": null,
+    "thread_id": null,
+    "source_title": "",
+    "explanation": "",
+    "score": 0.5,
+    "status": "stale",
+    "pinned": false
+   }
+  ],
+  "topic_redirects": {
+   "topic_canopy-relay-sync_c36958716a45": "topic_platform-suite-architecture_fe26c0d88bc4"
+  },
+  "correction_replay": {
+   "schema_version": 1,
+   "topics": [
+    {
+     "id": "topic_canopy-relay-sync_c36958716a45",
+     "name": "Canopy Relay Sync",
+     "kind": "project",
+     "aliases": [],
+     "description": "Relay work",
+     "archived": false,
+     "source_origin": "discovered",
+     "updated_at": "2026-11-29T00:00:00.000Z"
+    }
+   ],
+   "evidence": [
+    {
+     "id": "ev_cccccccccccccccc",
+     "topic_id": "topic_chief-of-staff_be3a500781e1",
+     "source_type": "task",
+     "record_id": "dddd1111-1111-4111-8111-111111111111",
+     "channel_id": "30000000-0000-4000-8000-000000000001",
+     "thread_id": null,
+     "source_title": "T",
+     "explanation": "rejected later",
+     "score": 0.8,
+     "status": "active",
+     "pinned": false,
+     "updated_at": "2026-11-30T00:00:00.000Z"
+    }
+   ]
+  },
+  "corrections": [
+   {
+    "id": "10000000-0000-4000-8000-0000000000a1",
+    "kind": "rename",
+    "topic_id": "topic_chief-of-staff_be3a500781e1",
+    "name": "Chief of Staff",
+    "created_by_npub": "OWNER",
+    "created_at": "2026-12-03T00:00:00.000Z"
+   },
+   {
+    "id": "10000000-0000-4000-8000-0000000000a2",
+    "kind": "merge_topics",
+    "source_topic_id": "topic_canopy-relay-sync_c36958716a45",
+    "target_topic_id": "topic_platform-suite-architecture_fe26c0d88bc4",
+    "created_by_npub": "OWNER",
+    "created_at": "2026-12-03T01:00:00.000Z"
+   }
+  ]
+ }
+}

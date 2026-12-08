@@ -89,6 +89,9 @@ struct PersonalInboxView: View {
                 if targetResolved { unavailableBanner }
             } else {
                 typedBanner
+                if typedReady, target?.viewerIsOwner == true {
+                    ChiefOfStaffTablesStatusRow(onlyWhenActionable: true)
+                }
                 cosBanner
             }
             if tab == .processed {

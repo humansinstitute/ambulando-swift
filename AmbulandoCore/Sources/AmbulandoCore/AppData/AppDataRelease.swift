@@ -113,7 +113,10 @@ public enum AppDataCompatibility {
                                             Pair(.v53, storage: "3", storageSha: storage3Sha256),
                                             // The typed Personal Inbox manifest (version 3 over the Deck release 2 manifest). It keeps both release-2 tables byte for byte and only
                                             // adds Inbox tables, so the Deck's release-2 read profile stays valid behind exactly this reviewed digest once the manager approves it.
-                                            Pair(.v53, storage: "3", storageSha: TypedInboxPackage.reviewedVersion3Sha256)]
+                                            Pair(.v53, storage: "3", storageSha: TypedInboxPackage.reviewedVersion3Sha256),
+                                            // The typed Chief of Staff tables manifest (version 4 over the Inbox version 3 manifest). It keeps every earlier table byte for byte and only adds
+                                            // the five topic index tables, so the Deck's release-2 read profile stays valid behind exactly this reviewed digest once the owner approves it.
+                                            Pair(.v53, storage: "4", storageSha: TypedChiefOfStaffPackage.reviewedVersion4Sha256)]
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var injected = Set<Pair>()

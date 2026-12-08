@@ -43,8 +43,11 @@ public struct TypedInboxTables: Sendable {
     let client: TowerClient
     let base: String
     let profileVersion: Int64
+    /// The tables this client may touch; the Inbox's own by default, the Chief of Staff's for the topic index.
+    let allowed: [String]
 
-    public init(client: TowerClient, workspaceId: String, appNpub: String, profileVersion: Int64) {
+    public init(client: TowerClient, workspaceId: String, appNpub: String, profileVersion: Int64, allowed: [String] = TypedInboxTables.names) {
+        self.allowed = allowed
         self.client = client
         self.base = "/api/v5/workspaces/\(workspaceId.lowercased())/apps/\(appNpub)"
         self.profileVersion = profileVersion
@@ -80,7 +83,7 @@ public struct TypedInboxTables: Sendable {
 
     public func write(_ op: TypedRowOp, mutationId: String) async throws -> TypedWrite {
         try safe(op.key); try safe(mutationId)
-        guard TypedInboxTables.names.contains(op.table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
+        guard allowed.contains(op.table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
         let method: String
         switch op.kind { case "insert": method = "POST"; case "update": method = "PATCH"; case "delete": method = "DELETE"; default: throw TypedInboxTablesError(status: 0, code: "bad_kind") }
         let r = try await client.exchange(method: method, path: "\(base)/tables/\(op.table)/rows/\(op.key)", appNpub: nil,
@@ -96,7 +99,7 @@ public struct TypedInboxTables: Sendable {
     /// Atomic: every operation or none. Used for the claim and the finish of a selection.
     public func batch(mutationId: String, _ ops: [TypedRowOp]) async throws -> TypedWrite {
         try safe(mutationId)
-        guard (1...100).contains(ops.count), ops.allSatisfy({ TypedInboxTables.names.contains($0.table) }) else { throw TypedInboxTablesError(status: 0, code: "bad_batch") }
+        guard (1...100).contains(ops.count), ops.allSatisfy({ allowed.contains($0.table) }) else { throw TypedInboxTablesError(status: 0, code: "bad_batch") }
         for op in ops { try safe(op.key) }
         let r = try await client.exchange(method: "POST", path: "\(base)/batch", appNpub: nil,
                                           jsonBody: try Self.batchBody(mutationId: mutationId, ops: ops).canonicalData(), appDataManifestVersion: header)
@@ -118,7 +121,7 @@ public struct TypedInboxTables: Sendable {
     /// One visible row, or nil for the neutral 404.
     public func read(_ table: String, _ key: String) async throws -> CoreJSON? {
         try safe(key)
-        guard TypedInboxTables.names.contains(table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
+        guard allowed.contains(table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
         let r = try await client.exchange(method: "GET", path: "\(base)/tables/\(table)/rows/\(key)", appNpub: nil, jsonBody: nil, appDataManifestVersion: header)
         if r.status == 404 { return nil }
         guard (200...299).contains(r.status) else { throw TypedInboxTablesError(status: r.status, code: Self.object(r.body)?["code"]?.text) }
@@ -127,7 +130,7 @@ public struct TypedInboxTables: Sendable {
 
     /// Every visible live row of `table`, paged to its end. A runaway list throws instead of truncating.
     public func rows(_ table: String, maxPages: Int = 50) async throws -> [CoreJSON] {
-        guard TypedInboxTables.names.contains(table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
+        guard allowed.contains(table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
         var out: [CoreJSON] = [], after: String?, pages = 0
         while true {
             pages += 1

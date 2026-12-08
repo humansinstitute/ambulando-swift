@@ -61,10 +61,13 @@ public struct TypedInboxPackage: Sendable {
     }
 
     /// Verifies every profile's digest over its own canonical manifest; a mismatch rejects the whole package.
-    public static func parse(_ data: Data) throws -> TypedInboxPackage {
+    public static func parse(_ data: Data) throws -> TypedInboxPackage { try parse(data, contract: contract) }
+
+    /// The same verification for any reviewed typed package (the Chief of Staff tables share this shape), keyed by its own contract.
+    static func parse(_ data: Data, contract expected: String) throws -> TypedInboxPackage {
         guard data.count <= 1_000_000 else { throw FreshCoreError("typed_inbox_package_too_large") }
         let root = try CoreJSON.parse(data)
-        guard root["contract"]?.text == contract, let grants = root["channel_grants"],
+        guard root["contract"]?.text == expected, let grants = root["channel_grants"],
               let owner = grants["owner"]?.values?.compactMap(\.text), let agent = grants["chief_of_staff"]?.values?.compactMap(\.text),
               let tables = root["tables"]?.values?.compactMap(\.text), !tables.isEmpty,
               let rows = root["profiles"]?.values, !rows.isEmpty else { throw FreshCoreError("typed_inbox_package_invalid") }

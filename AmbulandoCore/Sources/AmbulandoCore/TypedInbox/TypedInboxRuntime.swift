@@ -24,6 +24,8 @@ public struct TypedInboxRuntime: Sendable {
     public let sender: PersonalInboxSender
     public let installation: TypedInboxInstallation
     public let package: TypedInboxPackage
+    /// The reviewed Chief of Staff tables extension (version 4 over Inbox version 3); nil only if the bundled file could not be verified.
+    public let chiefOfStaffPackage: TypedChiefOfStaffPackage?
     let boundary: WorkspaceBoundary
     let transport: HTTPTransport
     let signer: EventSigner
@@ -31,20 +33,22 @@ public struct TypedInboxRuntime: Sendable {
     /// `transport` must already be gated by the workspace's read and write activity (a paused or closed workspace sends nothing).
     public static func make(boundary: WorkspaceBoundary, store: LocalStore, signer: EventSigner, transport: HTTPTransport, engine: SyncEngine,
                             writeActivity: WorkspaceActivity, assignment: @escaping @Sendable () async -> ChiefOfStaffAssignment?,
-                            package: TypedInboxPackage? = nil) throws -> TypedInboxRuntime {
+                            package: TypedInboxPackage? = nil, chiefOfStaffPackage: TypedChiefOfStaffPackage? = nil) throws -> TypedInboxRuntime {
         let package = try package ?? TypedInboxPackage.bundled()
+        // An unverifiable Chief of Staff bundle only turns that extension off: the Inbox and the Files keep working.
+        let cos = chiefOfStaffPackage ?? (try? TypedChiefOfStaffPackage.bundled())
         let origin = try TowerOrigin(boundary.origin)
         let pinned = BoundarySigner(inner: signer, signerNpub: boundary.signerNpub)
         let client = TowerClient(origin: origin, transport: transport, signer: pinned)
         let api = TowerAPI(client: client)
         let port = TowerTypedInboxPort(api: api, workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
-        let installation = TypedInboxInstallation(boundary: boundary, store: store, package: package, client: client)
+        let installation = TypedInboxInstallation(boundary: boundary, store: store, package: package, client: client, successors: cos?.inboxSuccessors ?? [:])
         let space = TypedInboxSpace(port: port, viewerNpub: boundary.signerNpub, owner: package.ownerPermissions, chiefOfStaff: package.chiefOfStaffPermissions)
         let messages = TowerTypedInboxMessages(api: api, workspaceId: boundary.workspaceId, appNpub: boundary.appNpub, viewerNpub: boundary.signerNpub)
         let typed = try TypedPersonalInboxEngine(boundary: boundary, space: space, installation: installation, messages: messages, members: { try await port.members() },
                                                  signer: pinned, store: store, boundaryCheck: { try await pinned.requireOwner() })
         let sender = PersonalInboxSender(engine: engine, inbox: typed, writeActivity: writeActivity, assignment: assignment)
-        return TypedInboxRuntime(sender: sender, installation: installation, package: package, boundary: boundary, transport: transport, signer: pinned)
+        return TypedInboxRuntime(sender: sender, installation: installation, package: package, chiefOfStaffPackage: cos, boundary: boundary, transport: transport, signer: pinned)
     }
 
     /// The manager's approval, built only for the confirming tap. It reaches nothing but this workspace's and application's manifest routes.
@@ -73,6 +77,59 @@ public struct TypedInboxRuntime: Sendable {
         let state = try await approval.approve(try await approval.stage(profile))
         try await installation.record(state)
         return state
+    }
+}
+
+extension TypedInboxRuntime {
+    /// The owner's Chief of Staff approval, built only for the confirming tap. It reaches nothing but this workspace's and application's manifest routes.
+    public func chiefOfStaffApproval() throws -> TypedChiefOfStaffApproval {
+        guard let chiefOfStaffPackage else { throw FreshCoreError("typed_chief_of_staff_unavailable") }
+        return TypedChiefOfStaffApproval(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, workspaceId: boundary.workspaceId,
+                                         appNpub: boundary.appNpub, package: chiefOfStaffPackage)
+    }
+
+    /// Reads the live Chief of Staff installation (read-only `capabilities`), or nil when this build has no verified Chief of Staff package.
+    public func chiefOfStaffState() async throws -> TypedChiefOfStaffState? {
+        guard let chiefOfStaffPackage else { return nil }
+        let origin = try TowerOrigin(boundary.origin)
+        let client = TowerClient(origin: origin, transport: transport, signer: signer)
+        return try await TypedChiefOfStaffInstaller(client: client, workspaceId: boundary.workspaceId, appNpub: boundary.appNpub, package: chiefOfStaffPackage).state()
+    }
+
+    /// What the owner may be offered for the Chief of Staff tables: the exact reviewed update, or why there is nothing to approve. Read-only.
+    public func chiefOfStaffOffer() async throws -> TypedChiefOfStaffOffer {
+        TypedChiefOfStaffOffer.make(state: try await chiefOfStaffState(), package: chiefOfStaffPackage)
+    }
+
+    /// The owner's explicit approval of exactly `profile`: stage over Inbox version 3, require Tower to hold exactly the bundled digest, approve
+    /// that version and read the installation back. Tower refuses anyone without `workspace.manage`.
+    @discardableResult
+    public func approveChiefOfStaff(_ profile: TypedChiefOfStaffPackage.Profile) async throws -> TypedChiefOfStaffState {
+        let approval = try chiefOfStaffApproval()
+        let state = try await approval.approve(try await approval.stage(profile))
+        // The Inbox must keep resolving as current over v4; remember that readback too.
+        _ = try? await installation.refresh()
+        return state
+    }
+}
+
+public enum TypedChiefOfStaffOffer: Sendable, Equatable {
+    case offer(TypedChiefOfStaffPackage.Profile, TypedInboxReviewSummary)
+    case nothing(String)
+
+    /// The reviewed update is offered only over exactly Inbox version 3; every other state says why there is nothing to approve.
+    public static func make(state: TypedChiefOfStaffState?, package: TypedChiefOfStaffPackage?) -> TypedChiefOfStaffOffer {
+        guard let package else { return .nothing("This version of Ambulando cannot verify the topic index update.") }
+        switch state {
+        case .needsApproval(let profile)?: return .offer(profile, package.summary(for: profile))
+        case .ready?: return .nothing("The topic index update is already approved.")
+        case .notInstalled?: return .nothing("This workspace has no Ambulando app data, so there is nothing to approve.")
+        case .unsupported(let version, _)?:
+            return .nothing(version < 3 ? "Approve the Inbox update first; the topic index update builds on it."
+                                         : "This workspace's app data (v\(version)) is not one this app version can extend. Update the app first.")
+        case .unavailable(let code)?: return .nothing("Could not check this workspace right now (\(code)). Try again.")
+        case nil: return .nothing("This version of Ambulando cannot verify the topic index update.")
+        }
     }
 }
 

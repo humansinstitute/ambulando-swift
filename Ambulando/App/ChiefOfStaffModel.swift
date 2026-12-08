@@ -24,6 +24,8 @@ final class ChiefOfStaffModel {
         let ontology: ChiefOfStaffOntology
         let corrections: ChiefOfStaffCorrections
         let applied: ChiefOfStaffAppliedOntology
+        /// Where the index was read from: the Files, or the approved and cut-over NStack tables.
+        var storage: CohortStorage = .files
     }
 
     enum CohortState: Equatable {
@@ -241,7 +243,7 @@ final class ChiefOfStaffModel {
                 cohortState = .restricted
             case .pendingSetup(let epoch):
                 cohortState = .pendingSetup(assignmentEpoch: epoch)
-            case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _):
+            case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _, let storage, _):
                 let applied = ontology.applyingCorrections(corrections.corrections)
                 cohortState = .ready(ReadyCohort(
                     channelId: channel.id,
@@ -249,7 +251,8 @@ final class ChiefOfStaffModel {
                     jobStatus: jobStatus,
                     ontology: ontology,
                     corrections: corrections,
-                    applied: applied
+                    applied: applied,
+                    storage: storage
                 ))
             }
         } catch is CancellationError {
@@ -339,7 +342,8 @@ final class ChiefOfStaffModel {
                     jobStatus: existing.jobStatus,
                     ontology: existing.ontology,
                     corrections: updated,
-                    applied: applied
+                    applied: applied,
+                    storage: existing.storage
                 ))
             }
             actionNotice = "Correction saved."
@@ -373,7 +377,9 @@ extension AppModel {
               workspace.appNpub == selectedWorkspace?.appNpub
         else { return nil }
         if let existing = chiefOfStaffModels[boundary.id] { return existing }
-        guard let service = try? sync.chiefOfStaff(connection, workspace) else { return nil }
+        guard var service = try? sync.chiefOfStaff(connection, workspace) else { return nil }
+        // Only a typed workspace can have the topic index tables; every other workspace never makes an App Data request for them.
+        service.tablesPackage = workspaceEntries.first { $0.boundary == boundary }?.runtime?.typedInbox?.chiefOfStaffPackage
         let model = ChiefOfStaffModel(boundary: boundary, service: service) { [weak self] b in
             self?.isUnlocked == true && self?.selectedWorkspaceBoundary == b
         }
