@@ -48,6 +48,7 @@ struct RootView: View {
         // Keep the shell (and its selection-sheet presenter) mounted when the last workspace pauses.
         // Removing a presenter during its checkbox action can tear down UIKit's sheet hierarchy mid-transition.
         Shell().threadFocusPresenter()
+            .nstackSchemaNotice()
             .overlay {
                 if !model.workspaceEntries.isEmpty && model.enabledWorkspaceEntries.isEmpty {
                     WorkspaceSelectionEmptyState()

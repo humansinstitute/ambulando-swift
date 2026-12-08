@@ -61,6 +61,9 @@ struct WorkspaceManagementView: View {
         } else if section == .chiefOfStaff {
             ChiefOfStaffManagementView(workspace: workspace, connection: connection)
                 .id("\(connection.id):\(workspace.id):chiefOfStaff")
+        } else if section == .nstackSchema {
+            NStackSchemaView()
+                .id("\(connection.id):\(workspace.id):nstackSchema")
         } else {
             WorkspaceAdministrationPage(section: section, workspace: workspace, connection: connection, showScopes: $showScopes)
                 .id("\(connection.id):\(workspace.id):\(section.rawValue)")
@@ -69,7 +72,7 @@ struct WorkspaceManagementView: View {
 }
 
 enum WorkspaceManagementSection: String, CaseIterable, Identifiable {
-    case workspace, scopes, members, groups, permissions, chiefOfStaff, apps
+    case workspace, scopes, members, groups, permissions, chiefOfStaff, nstackSchema, apps
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -79,6 +82,7 @@ enum WorkspaceManagementSection: String, CaseIterable, Identifiable {
         case .groups: "Groups"
         case .permissions: "Permissions"
         case .chiefOfStaff: "Chief of Staff"
+        case .nstackSchema: "NStack Schema"
         case .apps: "Apps & Integrations"
         }
     }
@@ -90,6 +94,7 @@ enum WorkspaceManagementSection: String, CaseIterable, Identifiable {
         case .groups: "person.3"
         case .permissions: "lock.shield"
         case .chiefOfStaff: "person.badge.shield.checkmark"
+        case .nstackSchema: "externaldrive.badge.checkmark"
         case .apps: "app.connected.to.app.below.fill"
         }
     }
@@ -154,7 +159,7 @@ private struct WorkspaceAdministrationPage: View {
         case .members: membersContent
         case .groups: groupsContent
         case .permissions: permissionsContent
-        case .chiefOfStaff: EmptyView()
+        case .chiefOfStaff, .nstackSchema: EmptyView()
         case .apps: appsContent
         }
     }
