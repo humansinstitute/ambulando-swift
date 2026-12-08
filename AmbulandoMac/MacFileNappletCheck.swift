@@ -69,13 +69,14 @@ extension MacThreadRegression {
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureTrackerUpdate") {
             let before = tower.trustNapplet.snapshot
             try require(DailyTrackerUpdate.recognizes(reviewed), "historical immutable template recognized")
-            try await wait("napplet.update")
+            try await wait("napplet.menu")
+            try require(try await menuTitles(window, button: "napplet.menu").contains("Update app"), "update offered in the menu")
             try await Task.sleep(for: .milliseconds(500))
             if let view = window.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
                 view.cacheDisplay(in: view.bounds, to: bitmap)
                 try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("tmp/docs/handoffs/tracker-native-mac-before.png"))
             }
-            try await act("napplet.update"); try await wait("napplet.update.confirm")
+            try await menuActionWhenEnabled(window, title: "Update app", button: "napplet.menu"); try await wait("napplet.update.confirm")
             try await act("napplet.update.confirm"); try await wait("napplet.approve")
             try require(find(window, "napplet.menu") == nil, "changed code awaits new approval")
             let updated = try await sync.fileNappletCode(connection, workspace, fileId: file.id)
@@ -84,8 +85,8 @@ extension MacThreadRegression {
             let after = tower.trustNapplet.snapshot
             try require(before.0 == after.0 && before.1 == after.1 && before.2 != after.2, "JSON bytes/data ID unchanged, only code revision advanced")
             try await act("napplet.approve"); try await wait("napplet.menu")
-            try require(find(window, "napplet.update") == nil, "replacement is not eligible for repeated update")
-            try await act("napplet.reload"); await settle(); try await wait("napplet.menu")
+            try require(try await !menuTitles(window, button: "napplet.menu").contains("Update app"), "replacement is not eligible for repeated update")
+            try await menuActionWhenEnabled(window, title: "Reload", button: "napplet.menu"); await settle(); try await wait("napplet.menu")
             try require(find(window, "napplet.approve") == nil, "replacement consent remembered")
             await mount(); try await wait("napplet.menu")
             try require(find(window, "napplet.approve") == nil, "replacement reopen remembers consent")
@@ -98,15 +99,15 @@ extension MacThreadRegression {
             try await fileNappletCheck(model: model)
             return
         }
-        try await act("napplet.reload"); await settle(); try await wait("napplet.menu")
+        try await menuActionWhenEnabled(window, title: "Reload", button: "napplet.menu"); await settle(); try await wait("napplet.menu")
         try require(find(window, "napplet.approve") == nil, "reload remembered approval")
         await mount(); try await wait("napplet.menu")
         try require(find(window, "napplet.approve") == nil, "close/reopen remembered approval")
         tower.trustNapplet.change("data")
-        try await act("napplet.reload"); await settle(); try await wait("napplet.menu")
+        try await menuActionWhenEnabled(window, title: "Reload", button: "napplet.menu"); await settle(); try await wait("napplet.menu")
         try require(find(window, "napplet.approve") == nil, "ordinary data edits retain trust")
         try require(FileNappletTrustStore.local.contains(expectedReceipt), "native approval receipt persisted before revoke")
-        try await act("napplet.forget")
+        try await menuActionWhenEnabled(window, title: "Forget approval", button: "napplet.menu")
         await settle()
         print("TRUST_REVOKE_STILL_REMEMBERED \(FileNappletTrustStore.local.contains(expectedReceipt))")
         try await wait("napplet.approve")

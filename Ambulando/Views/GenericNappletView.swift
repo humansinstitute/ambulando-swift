@@ -153,17 +153,11 @@ struct GenericNappletFileView: View {
     var body: some View {
         VStack(spacing: 8) {
             if let host, let page = host.page {
-                HStack {
-                    Text(code?.binding.title ?? "Napplet").font(.amb(.headline))
-                    Spacer()
-                    if host.busy || host.authorizing { ProgressView().controlSize(.small) }
-                    Menu("App") {
-                        Button("Check for update") { confirm("update") }.accessibilityIdentifier("generic.update")
-                        Button("Forget approval") { confirm("forget") }.accessibilityIdentifier("generic.forget")
-                        Button("Uninstall from Apps", role: .destructive) { confirm("uninstall") }
-                        Button("Close") { confirm("close") }
-                    }.disabled(host.writing).accessibilityIdentifier("generic.menu")
-                }.padding(8)
+                NappletTopRow(label: code?.binding.title ?? "Napplet", systemImage: "app.badge", busy: host.busy || host.authorizing, menuDisabled: host.writing, menuId: "generic.menu", closeId: "generic.close", closeDisabled: host.writing, close: { confirm("close") }) {
+                    Button("Check for update") { confirm("update") }.accessibilityIdentifier("generic.update")
+                    Button("Forget approval") { confirm("forget") }.accessibilityIdentifier("generic.forget")
+                    Button("Uninstall from Apps", role: .destructive) { confirm("uninstall") }
+                }
                 if let notice { Text(notice).font(.amb(.caption)) }
                 GenericNappletWebView(page:page).id(page.session)
                     .opacity(scenePhase == .active ? 1 : 0).allowsHitTesting(scenePhase == .active && model.isUnlocked && !host.busy)

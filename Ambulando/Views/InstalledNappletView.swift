@@ -145,13 +145,9 @@ struct InstalledNappletView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label("Workspace napplet · private", systemImage: "app.badge").font(.amb(.caption))
-                Spacer()
-                if host?.writing == true || host?.authorizing == true { ProgressView().controlSize(.mini) }
-                Button("Refresh", systemImage: "arrow.clockwise") { confirm("refresh") }.labelStyle(.iconOnly).disabled(host?.writing == true)
-                Button("Close", systemImage: "xmark") { confirm("close") }.labelStyle(.iconOnly).disabled(host?.writing == true)
-            }.padding(10).background(Amb.card)
+            NappletTopRow(label: "Workspace napplet · private", systemImage: "app.badge", busy: host?.writing == true || host?.authorizing == true, menuId: "installed.menu", closeId: "installed.close", closeDisabled: host?.writing == true, close: { confirm("close") }) {
+                Button("Reload") { confirm("refresh") }.disabled(host?.writing == true).accessibilityIdentifier("installed.reload")
+            }.background(Amb.card)
             if let host, let page = host.page {
                 InstalledNappletWebView(page: page).id(page.session)
                     .opacity(page.visible && scenePhase == .active ? 1 : 0)

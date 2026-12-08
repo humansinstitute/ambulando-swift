@@ -174,21 +174,16 @@ struct TrackerHTMLFileView: View {
             if updating {
                 ProgressView("Updating app code…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let host, let page = host.page {
-                HStack {
-                    Label("Napplet · personal channel data", systemImage: "lock.shield").font(.amb(.caption))
-                    Spacer()
-                    Menu("App") {
-                        if updateAvailable {
-                            Button("Update app") { confirm("update") }
-                                .disabled(host.writing || host.pending || !model.isUnlocked)
-                                .accessibilityIdentifier("napplet.update")
-                        }
-                        Button("Reload") { confirm("reload") }.disabled(host.writing).accessibilityIdentifier("napplet.reload")
-                        Button("Forget approval") { confirm("forget") }.disabled(host.writing || host.pending)
-                            .accessibilityIdentifier("napplet.forget")
-                    }.disabled(updating).accessibilityIdentifier("napplet.menu")
-                    Button("Close") { confirm("close") }.disabled(host.writing || updating).accessibilityIdentifier("napplet.close")
-                }.padding(8).disabled(updating)
+                NappletTopRow(label: "Napplet · personal channel data", menuDisabled: updating, closeDisabled: host.writing || updating, close: { confirm("close") }) {
+                    if updateAvailable {
+                        Button("Update app") { confirm("update") }
+                            .disabled(host.writing || host.pending || !model.isUnlocked)
+                            .accessibilityIdentifier("napplet.update")
+                    }
+                    Button("Reload") { confirm("reload") }.disabled(host.writing).accessibilityIdentifier("napplet.reload")
+                    Button("Forget approval") { confirm("forget") }.disabled(host.writing || host.pending)
+                        .accessibilityIdentifier("napplet.forget")
+                }.disabled(updating)
                 if let rememberNotice { Text(rememberNotice).font(.amb(.caption)).padding(8).accessibilityIdentifier("napplet.remember-notice") }
                 FileNappletWebView(page: page).id(page.session)
                     .opacity(!host.pending && scenePhase == .active ? 1 : 0)

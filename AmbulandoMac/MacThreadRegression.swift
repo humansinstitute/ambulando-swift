@@ -879,7 +879,7 @@ enum MacThreadRegression {
                 let timer = Timer(timeInterval: 0.15, repeats: false) { _ in
                     MainActor.assumeIsolated {
                         guard let menu = tracked.load() else { return }
-                        if let index = menu.items.firstIndex(where: { $0.title == title }) {
+                        if let index = menu.items.firstIndex(where: { $0.title == title && $0.isEnabled }) {
                             menu.performActionForItem(at: index)
                             selected.save(true)
                         }
@@ -911,6 +911,39 @@ enum MacThreadRegression {
         await settle()
         try require(selected.load() == true, "native menu must open and perform " + title)
         print("MENU_PASS " + title)
+    }
+
+    /// Choose a menu item once it is enabled, as a person would after a "Verifying access" state ends.
+    static func menuActionWhenEnabled(_ window: NSWindow, title: String, button id: String) async throws {
+        for attempt in 0..<20 {
+            do { try await menuAction(window, title: title, button: id); return }
+            catch { if attempt == 19 { throw error }; try await Task.sleep(for: .milliseconds(300)) }
+        }
+    }
+
+    /// Open a real native menu and report its item titles without choosing any of them.
+    static func menuTitles(_ window: NSWindow, button id: String) async throws -> [String] {
+        let titles = MacRegressionMemory<[String]>()
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { notification in
+            let tracked = MacRegressionMemory<NSMenu>()
+            tracked.save(notification.object as? NSMenu)
+            MainActor.assumeIsolated {
+                let timer = Timer(timeInterval: 0.15, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        guard let menu = tracked.load() else { return }
+                        titles.save(menu.items.map(\.title))
+                        menu.cancelTracking()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .eventTracking)
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try click(window, id)
+        await settle()
+        guard let result = titles.load() else { throw Failure(description: "menu did not open: " + id) }
+        return result
     }
 
     /// At the full thread query bound, test actual native scrolling and the saved first-message anchor.

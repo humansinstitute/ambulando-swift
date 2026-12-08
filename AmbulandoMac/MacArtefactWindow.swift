@@ -121,7 +121,8 @@ struct MacArtefactSurface<Content: View>: View {
                     .onAppear { session?.editors.insert(surfaceId) }
                     .onDisappear { session?.editors.remove(surfaceId) }
                     .toolbar { ToolbarItem(placement: .primaryAction) {
-                        if let session { MacArtefactWindowButton(session: session) }
+                        // Napplet hosts own a single top row whose menu carries "Pop out".
+                        if let session, !route.isNappletHost { MacArtefactWindowButton(session: session) }
                     } }
             }
         }
@@ -137,6 +138,8 @@ struct MacArtefactSurface<Content: View>: View {
                 }
             case .webContent(_, .installedNapplet(let key, _)):
                 recordRoute = .webContent(workspaceId: workspace.id, source: .installedNapplet(key: key, title: ""))
+            case .webContent(_, .runtimeApp(let id, _)):
+                recordRoute = .webContent(workspaceId: workspace.id, source: .runtimeApp(id: id, title: ""))
             case .webContent(_, .htmlNaplet(let canvas, let naplet, _)):
                 recordRoute = .webContent(workspaceId: workspace.id, source: .htmlNaplet(canvasId: canvas, napletId: naplet, title: ""))
                 if let snapshot = try? await store.reader.canvasSnapshot(workspaceId: workspace.id, canvasId: canvas),
@@ -229,6 +232,17 @@ extension AppModel {
         switch path.last {
         case .doc, .board, .webContent: return true
         case .file: return true
+        default: return false
+        }
+    }
+}
+
+extension WorkRoute {
+    /// Napplet hosts render their own top row and offer pop-out from its menu.
+    var isNappletHost: Bool {
+        guard case .webContent(_, let source) = self else { return false }
+        switch source {
+        case .installedNapplet, .runtimeApp: return true
         default: return false
         }
     }

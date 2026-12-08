@@ -35,7 +35,7 @@ import XCTest
             XCTAssertFalse(app.buttons["runtime.approve"].exists)
         }
         func close() {
-            app.navigationBars.buttons["Close"].tap()
+            app.buttons["runtime.close"].tap()
             XCTAssertTrue(app.buttons["runtime.app." + (cartridges[0]["id"] as! String)].waitForExistence(timeout:10),app.debugDescription)
         }
         try launch(reset:true)

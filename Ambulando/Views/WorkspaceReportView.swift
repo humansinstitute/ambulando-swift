@@ -86,15 +86,10 @@ struct WorkspaceReportFileView: View {
     var body: some View {
         VStack(spacing: 8) {
             if let page = host?.page {
-                HStack {
-                    Label("Read-only workspace report", systemImage: "lock.shield").font(.amb(.caption))
-                    Spacer()
-                    Menu("App") {
-                        Button("Reload") { host?.destroy(); reopen += 1 }.accessibilityIdentifier("report.reload")
-                        Button("Forget approval") { forget() }.accessibilityIdentifier("report.forget")
-                    }.accessibilityIdentifier("report.menu")
-                    Button("Close") { host?.destroy(); dismiss() }
-                }.padding(8)
+                NappletTopRow(label: "Read-only workspace report", menuId: "report.menu", closeId: "report.close", close: { host?.destroy(); dismiss() }) {
+                    Button("Reload") { host?.destroy(); reopen += 1 }.accessibilityIdentifier("report.reload")
+                    Button("Forget approval") { forget() }.accessibilityIdentifier("report.forget")
+                }
                 ReportWebView(page: page).id(page.session)
                     .opacity(scenePhase == .active && host?.pending != true ? 1 : 0)
                     .allowsHitTesting(scenePhase == .active && host?.pending != true)

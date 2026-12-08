@@ -18,7 +18,6 @@ struct RuntimeAppsSection: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var refresh = 0
     @State private var apps = LiveQuery<[RuntimeInstallation]>(initial:[])
-    @State private var selection: RuntimeInstallation?
     @State private var reconnectID = ""
     @State private var reconnecting = false
     @State private var failure: String?
@@ -36,19 +35,19 @@ struct RuntimeAppsSection: View {
             if cards {
                 MacAppGrid {
                     ForEach(apps.value) { app in
-                        Button { selection = app } label: {
+                        Button { open(app) } label: {
                             MacAppCard(title: app.manifest.title, subtitle: app.pendingManifest == nil ? "Workspace app" : "Update available", textIcon: app.manifest.icon)
                         }.accessibilityIdentifier("runtime.app.\(app.id)")
                     }
                 }
             } else {
             ForEach(apps.value) { app in
-                Button { selection = app } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
+                Button { open(app) } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
             }
             }
             #else
             ForEach(apps.value) { app in
-                Button { selection = app } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
+                Button { open(app) } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
             }
             #endif
             if showsManagement {
@@ -71,7 +70,6 @@ struct RuntimeAppsSection: View {
             if let error = model.syncError(forKey: WorkspaceSync.runtimeAppsKey(workspace.id)) { Text(error).font(.amb(.caption)).foregroundStyle(.secondary) }
             #endif
         }
-        .sheet(item:$selection) { item in NavigationStack { NappletRuntimeView(workspace:workspace,id:item.id) }.frame(minWidth:320,minHeight:460) }
         .task(id:context) {
             apps.stop()
             guard active, scenePhase == .active, model.canRead, let c = model.connection, let sync = model.sync, let runtime = try? sync.runtimeContext(c,workspace) else { return }
@@ -80,8 +78,10 @@ struct RuntimeAppsSection: View {
             }
             await sync.scheduleRuntimeApps(c, workspace, force: refresh > 0)
         }
-        .onChange(of: Array(context.prefix(5))) { _, _ in selection = nil }
         .onDisappear { apps.stop() }
+    }
+    private func open(_ app: RuntimeInstallation) {
+        model.push(.webContent(workspaceId: workspace.id, source: .runtimeApp(id: app.id, title: app.manifest.title)), in: model.mode)
     }
     private var loadFailure: some View {
         HStack {
@@ -104,6 +104,9 @@ struct RuntimeAppsSection: View {
 }
 
 struct NappletRuntimeView: View {
+    #if os(macOS)
+    @Environment(\.macArtefactSession) private var macSession
+    #endif
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -129,6 +132,16 @@ struct NappletRuntimeView: View {
     private var context: [String] { [model.connection?.id ?? "",model.connection?.origin ?? "",model.connection?.signerNpub ?? "",model.selectedWorkspaceId ?? "",workspace.id,String(model.wikiContextEpoch),String(model.isUnlocked),String(reopen)] }
     var body: some View {
         VStack(spacing:8) {
+            NappletTopRow(label: code?.installation.manifest.title ?? "Workspace app", systemImage: "app.badge", busy: loading || host?.busy == true, menuDisabled: loading || host?.busy == true, menuId: "runtime.menu", closeId: "runtime.close", closeDisabled: host?.busy == true, close: { closeApp() }) {
+                Button("Update app") { requestReload() }.accessibilityIdentifier("runtime.update")
+                Button("Reload") { requestReload() }.accessibilityIdentifier("runtime.reload")
+                Button("Access and data") { management = true }.disabled(code == nil || host?.busy == true || host?.dirty == true).accessibilityIdentifier("runtime.access")
+                if code?.installation.pendingManifest != nil { Button("Review expanded access") { confirmExpansion = true } }
+                Button("Forget approval") { forget() }.accessibilityIdentifier("runtime.forget")
+                Divider()
+                Button("Remove and keep data") { removal = false }.disabled(host?.busy == true)
+                Button("Remove and delete data",role:.destructive) { removal = true }.disabled(host?.busy == true)
+            }
             if let host, let page = host.page {
                 GenericNappletWebView(page:page).id(page.session).opacity(scenePhase == .active ? 1 : 0)
                     .allowsHitTesting(scenePhase == .active && !host.busy)
@@ -149,18 +162,8 @@ struct NappletRuntimeView: View {
             if let message = host?.failure ?? failure { Text(message).foregroundStyle(.red).padding(8); Button("Reopen") { reopen += 1 } }
             if let notice { Text(notice).font(.amb(.caption)).padding(8) }
         }
-        .navigationTitle(code?.installation.manifest.title ?? "Workspace app")
-        .toolbar {
-            ToolbarItem { Menu("App") {
-                Button("Check for update") { requestReload() }
-                Button("Audience and data") { management = true }.disabled(code == nil || host?.busy == true || host?.dirty == true)
-                if code?.installation.pendingManifest != nil { Button("Review expanded access") { confirmExpansion = true } }
-                Button("Remove and keep data") { removal = false }.disabled(host?.busy == true)
-                Button("Remove and delete data",role:.destructive) { removal = true }.disabled(host?.busy == true)
-                Button("Forget approval") { forget() }
-            }.disabled(loading || host?.busy == true) }
-            ToolbarItem(placement:.cancellationAction) { Button("Close") { if host?.busy != true { if host?.dirty == true { deferred = { dismiss() }; discard = true } else { dismiss() } } }.disabled(host?.busy == true) }
-        }
+        .navigationTitle(code?.installation.manifest.title ?? "Workspace app").inlineTitle()
+        .navigationBarBackButtonHidden(host?.dirty == true || host?.busy == true)
         .interactiveDismissDisabled(host?.dirty == true || host?.busy == true)
         .confirmationDialog("Discard unsaved changes?",isPresented:$discard,titleVisibility:.visible) {
             Button("Discard changes",role:.destructive) { let action = deferred; deferred = nil; host?.destroy(); action?() }
@@ -202,7 +205,32 @@ struct NappletRuntimeView: View {
         .onChange(of:model.connection?.id) { _, _ in collectionBindings = [:]; dataAuthority = nil }
         .onChange(of:model.selectedWorkspaceId) { _, _ in collectionBindings = [:]; dataAuthority = nil }
         .onDisappear { cleanup() }
+        #if os(macOS)
+        .onChange(of: host?.dirty, initial: true) { _, _ in updateWindowGuard() }
+        .onChange(of: host?.busy) { _, _ in updateWindowGuard() }
+        #endif
     }
+    private func closeApp() {
+        guard host?.busy != true else { return }
+        let action: () -> Void = {
+            #if os(macOS)
+            if let macSession, macSession.detached { macSession.window?.performClose(nil); return }
+            #endif
+            dismiss()
+        }
+        if host?.dirty == true { deferred = action; discard = true } else { action() }
+    }
+    #if os(macOS)
+    private func updateWindowGuard() {
+        macSession?.canDetach = host?.dirty != true && host?.busy != true
+        macSession?.checkpoint = { host?.busy != true }
+        macSession?.requestClose = { action in
+            if host?.busy == true { return true }
+            if host?.dirty == true { deferred = { host?.destroy(); action() }; discard = true; return true }
+            return false
+        }
+    }
+    #endif
     @ViewBuilder private func access(_ manifest: NappletRuntimeManifest) -> some View {
         ForEach(manifest.collections.keys.sorted(),id:\.self) { name in
             if let c = manifest.collections[name] { Text("\(name) · \(c.scope) · schema \(c.schema)\n\(c.operations.sorted().joined(separator:", "))").font(.amb(.callout)) }

@@ -118,6 +118,8 @@ struct WebContentView: View {
                 WorkspaceReportAppView(workspace: workspace)
             } else if case .dailyMetrics = source {
                 DailyMetricsAppView(workspace: workspace)
+            } else if case .runtimeApp(let id, _) = source {
+                NappletRuntimeView(workspace: workspace, id: id)
             } else if case .installedNapplet(let key, let title) = source {
                 InstalledNappletView(key: key, title: title, workspace: workspace)
             } else if let resolved {
@@ -137,7 +139,7 @@ struct WebContentView: View {
 
     private func resolve() async {
         switch source {
-        case .installedNapplet, .dailyMetrics, .workspaceReport: return
+        case .installedNapplet, .dailyMetrics, .workspaceReport, .runtimeApp: return
         case .htmlNaplet(let canvas, let naplet, let title):
             guard let sync = model.sync, let connection = model.connection, model.canRead else { failure = "Unlock to open this HTML artefact."; return }
             do {

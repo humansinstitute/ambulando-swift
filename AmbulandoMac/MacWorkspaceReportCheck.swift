@@ -34,7 +34,7 @@ extension MacThreadRegression {
         do { try press(window, "report.approve") } catch { await settle(); if find(window, "report.approve") != nil { try click(window, "report.approve") } }
         try await wait("report.menu"); await settle()
         try require(FileNappletTrustStore.local.contains(receipt), "device-only approval persisted")
-        try press(window, "report.reload"); try await wait("report.menu")
+        try await menuActionWhenEnabled(window, title: "Reload", button: "report.menu"); try await wait("report.menu")
         try require(find(window, "report.approve") == nil, "reload retains approval")
         await mount(); try await wait("report.menu")
         try require(find(window, "report.approve") == nil, "recreated view retains approval")

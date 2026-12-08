@@ -9,6 +9,7 @@ enum WebContentSource: Hashable, Codable {
     case installedNapplet(key: String, title: String)
     case dailyMetrics
     case workspaceReport
+    case runtimeApp(id: String, title: String)
 }
 
 /// The viewer's pins with the state of any pin or unpin still waiting in the write queue.
