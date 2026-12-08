@@ -951,11 +951,15 @@ public enum PersonalInboxProtocol {
         guard let cosNpub, NostrKeys.isValidNpub(cosNpub) else {
             return (trimmed, [])
         }
+        // A hand-tagged Chief of Staff keeps the label the user's token carries, so the visible tag and the structured
+        // mention stay one canonical representation (the host rejects a label mismatch). Otherwise we add our own tag.
+        if let manual = MentionRanking.mentions(inBody: trimmed).first(where: {
+            $0.type == .agent && $0.npub == cosNpub
+        }) {
+            return (trimmed, [PersonalInboxMention(type: "agent", npub: cosNpub, label: manual.label)])
+        }
         let label = sanitizeLabel(cosDisplayName) ?? "Chief of Staff"
-        let tag = "@[\(label)](mention:agent:\(cosNpub))"
-        let alreadyTagged = trimmed.contains("(mention:agent:\(cosNpub))")
-        let body = alreadyTagged ? trimmed : "\(tag) \(trimmed)"
-        return (body, [PersonalInboxMention(type: "agent", npub: cosNpub, label: label)])
+        return ("@[\(label)](mention:agent:\(cosNpub)) \(trimmed)", [PersonalInboxMention(type: "agent", npub: cosNpub, label: label)])
     }
 
     /// A capture's references as the user's picks left them in the body: every canonical token, any supported kind, once each.

@@ -37,7 +37,22 @@ final class InboxCaptureMentionTests: XCTestCase {
         let body = "@[Boss](mention:agent:\(cos)) plan my week"
         let built = PersonalInboxProtocol.buildCaptureMessagePayload(rawText: body, cosNpub: cos, cosDisplayName: "Rick")
         XCTAssertEqual(built.body, body)
-        XCTAssertEqual(built.mentions.map(\.npub), [cos])
+        XCTAssertEqual(built.mentions, [PersonalInboxMention(type: "agent", npub: cos, label: "Boss")])
+    }
+
+    func testManualAlternateLabelMatchesStructuredMentionAndLeavesBodyUnchanged() {
+        let body = "Hey @[Boss](mention:agent:\(cos)) and @[Scout](mention:agent:\(other)) plan my week"
+        let built = PersonalInboxProtocol.buildCaptureMessagePayload(rawText: "  \(body)\n", cosNpub: cos, cosDisplayName: "Rick")
+        XCTAssertEqual(built.body, body)
+        XCTAssertEqual(built.mentions, [PersonalInboxMention(type: "agent", npub: cos, label: "Boss")])
+        // Every structured mention's label equals a visible canonical token, the host's source-check rule; Scout is context only.
+        let visible = Set(MentionRanking.mentions(inBody: built.body).map { "\($0.npub)|\($0.label)" })
+        XCTAssertTrue(built.mentions.allSatisfy { visible.contains("\($0.npub)|\($0.label)") })
+        XCTAssertEqual(PersonalInboxProtocol.contextAgents(inBody: built.body, cosNpub: cos).map(\.npub), [other])
+        // Untagged text still gets the assigned label, also consistent.
+        let auto = PersonalInboxProtocol.buildCaptureMessagePayload(rawText: "hi", cosNpub: cos, cosDisplayName: "Rick")
+        XCTAssertEqual(auto.body, "@[Rick](mention:agent:\(cos)) hi")
+        XCTAssertEqual(auto.mentions.map(\.label), ["Rick"])
     }
 
     func testOutboxPayloadCarriesCanonicalTextAndDerivedReferences() throws {
