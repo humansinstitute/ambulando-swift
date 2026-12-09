@@ -41,3 +41,26 @@ Approving v4 does not move any index. `import-tables` / `cutover-tables` are ope
 ## The settings row always shows a state (Mac 224)
 
 Build 222's row was wrapped in a `Group` that rendered nothing until its state loaded, and the loading `.task` was attached to that empty `Group`, so SwiftUI never started it: Settings made no `capabilities` request and the row stayed absent (verified: 0 requests before the fix, 1 after, with the review offered). `ChiefOfStaffTablesStatusRow` now always renders (`TypedChiefOfStaffRow`: checking, needs approval, approved, not installed, not supported with the installed version and digest, unavailable with a reason code, or no typed runtime), shows Retry on failures, and the task hangs on that always-present view. The Personal Inbox banner stays owner-actionable only. Check: `-AmbulandoMacCosTablesRowCheck` with `-AmbulandoFixtureAppData` on the `AmbulandoMacTest` scheme.
+
+## Opening Topics from the local copy, updating by delta (Mac 226)
+
+Pete's report (Mac 225): the Topics spinner took 18 s, and going to Note to self and back showed content for a moment, then blanked and spun for another 18 s. Causes found, then fixed:
+
+- **Round trips, not CPU.** A live 200-row `cos_topics` page is 0.37 s (74 KB gzip, 560 KB raw). The load was about 21 serial table pages (961 topics + 3,184 evidence) plus about 30 discovery, grant and member requests, and every open repeated all of it. Decoding, document building and parsing of the same rows take 0.3 s (stub transport).
+- **Opening always blanked.** `refreshCohort` set `.loading` on every open, replacing a ready index with the spinner.
+- **Main-thread scans.** The tree answered "children of" and "review reason" by scanning every topic per row (2.33 s for 961 topics in a debug core test, 0.005 s now), the view body rebuilt the hierarchy twice and searched all evidence on every redraw, and `applyingCorrections` ran on the main actor.
+
+What changed:
+
+- `ChiefOfStaffRowSet`: a persisted copy of the cohort's `cos_*` rows exactly as NStack returned them (never Files), LZFSE-compressed and sealed in the boundary's `LocalContentSnapshot` (account, backend, workspace, app and cohort slot). `ChiefOfStaffService.cachedCohort` assembles the index from it with no request; the model applies it before anything else. The assignment File was already cached and is applied first too.
+- Delta reads: `container_id = channel AND changed_at >= cursor`, ordered by `changed_at` (the manifest index `[container_id, changed_at]` serves it; checked live: HTTP 200 and the cursor row first). The cursor is the newest `changed_at` seen less 120 s, so a row committed late is not missed; rows merge by id. Topics, evidence, corrections and coverage are read concurrently.
+- A delta cannot show deleted rows, so a copy older than 24 h (or for another channel or profile) is read in full and swapped in only when complete; it never blanks. A partial first load persists as it goes and the next read resumes from its cursor.
+- First load shows the topics (and corrections and coverage) as soon as they arrive, with evidence still arriving ("Updating…", and "Evidence is still loading…" on a topic with none yet).
+- A cohort channel verified (discovery and owner/agent-only grants) within 10 minutes is read by its cached id. Channel listings per scope run concurrently. The assignment is re-verified when the screen is re-opened only if it was not checked in the last 5 minutes (the Refresh button always does).
+- `ChiefOfStaffCohortLoader` (core, tested): the stored index is the starting state; an update adds to it and never blanks, replaces or restarts it; an unchanged revision assigns nothing; a transient failure keeps it with "Showing saved topics. Could not update" and Retry; only a definite answer (restricted, setup pending, not installed or active) replaces it. A spinner exists only when nothing is stored. Search, filters and selection live on the model, so returning to the screen finds it as left.
+- `ChiefOfStaffTopicIndex` and a precomputed `ChiefOfStaffHierarchy` are built once off the main thread per revision; the browser memoises what depends on search and filters.
+- The Topics header shows `Build N`; Settings → About → Build has it too.
+
+Not a cold-start gate: Mac has no equivalent of Android's `WritesNotReady` that Topics waits on. Cached rendering reads only local state. Network calls go through the workspace's `WorkspaceActivity`, which cancels (does not queue) requests while the workspace is not active; a cancelled refresh leaves the stored index on screen.
+
+Tombstones: until the 24 h full read, a row deleted on the server stays in the local copy. The agent hides topics with `visible`/`merged_into` rather than deleting them, which a delta does see.

@@ -92,6 +92,19 @@ public struct CachedChiefOfStaffAssignment: Sendable, Equatable {
     }
 }
 
+/// Runs operations one after another, in the order they were queued.
+final class SerialChain: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tail: Task<Void, Never>?
+    func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            let previous = tail
+            tail = Task { await previous?.value; await operation() }
+        }
+    }
+    func drain() async { await lock.withLock { tail }?.value }
+}
+
 // MARK: - Service
 
 /// One unlocked workspace boundary's Chief of Staff read/write/correction service.
@@ -205,6 +218,24 @@ public struct ChiefOfStaffService: Sendable {
         }
     }
 
+    /// The channels of every given scope, listed concurrently (a few at a time) and returned in scope order. A workspace has one list request
+    /// per scope; reading them one after another made opening the index wait for the sum of their round trips.
+    private func channels(in scopes: [ScopeRecord]) async throws -> [ChannelRecord] {
+        let width = 6
+        var perScope = [[ChannelRecord]](repeating: [], count: scopes.count)
+        try await withThrowingTaskGroup(of: (Int, [ChannelRecord]).self) { group in
+            var next = 0
+            func launch() {
+                guard next < scopes.count else { return }
+                let i = next, scope = scopes[i]; next += 1
+                group.addTask { (i, try await self.api.channels(workspaceId: self.workspace, scopeId: scope.id, appNpub: self.appNpub)) }
+            }
+            for _ in 0..<min(width, scopes.count) { launch() }
+            while let (i, channels) = try await group.next() { perScope[i] = channels; launch() }
+        }
+        return perScope.flatMap { $0 }
+    }
+
     public func readAssignment(
         verifyAcl: Bool = false,
         expectedCanonicalChannelId: String? = nil,
@@ -235,11 +266,8 @@ public struct ChiefOfStaffService: Sendable {
         let startingCache = await cachedAssignment()
         let memberRoles = try await rawMembersWithRoles()
         let scopes = try await api.scopes(workspaceId: workspace, appNpub: appNpub)
-        var found: [ChannelRecord] = []
-        for scope in scopes where scope.kind != "dm" && ChiefOfStaffContract.isActiveRecord(scope.raw) {
-            let channels = try await api.channels(workspaceId: workspace, scopeId: scope.id, appNpub: appNpub)
-            found += channels.filter { ChiefOfStaffContract.isAssignmentChannel($0, workspaceId: workspace, appNpub: appNpub) }
-        }
+        let found = try await channels(in: scopes.filter { $0.kind != "dm" && ChiefOfStaffContract.isActiveRecord($0.raw) })
+            .filter { ChiefOfStaffContract.isAssignmentChannel($0, workspaceId: workspace, appNpub: appNpub) }
         guard found.count <= 1 else {
             throw ChiefOfStaffError.integrity("Multiple Chief of Staff assignment channels need reconciliation.")
         }
@@ -631,7 +659,7 @@ public struct ChiefOfStaffService: Sendable {
 
     /// Reads the private owner+assigned-agent ontology cohort for the exact `assignmentEpoch`.
     /// Unauthorized viewers receive `.restricted` immediately with zero network calls.
-    public func readCohort(agentNpub: String, assignmentEpoch: Int) async throws -> CohortLoadResult {
+    public func readCohort(agentNpub: String, assignmentEpoch: Int, progress: (@Sendable (CohortLoadResult) -> Void)? = nil) async throws -> CohortLoadResult {
         guard viewerNpub == ownerNpub || viewerNpub == agentNpub else {
             return .restricted
         }
@@ -639,30 +667,74 @@ public struct ChiefOfStaffService: Sendable {
         let key = "chief-of-staff:cohort:\(workspace):\(viewerNpub):\(agentNpub):\(epoch)"
         if let engine {
             return try await engine.perform(key, priority: .visible) {
-                try await self.performReadCohort(agentNpub: agentNpub, assignmentEpoch: epoch)
+                try await self.performReadCohort(agentNpub: agentNpub, assignmentEpoch: epoch, progress: progress)
             }
         }
-        return try await performReadCohort(agentNpub: agentNpub, assignmentEpoch: epoch)
+        return try await performReadCohort(agentNpub: agentNpub, assignmentEpoch: epoch, progress: progress)
     }
 
-    private func performReadCohort(agentNpub: String, assignmentEpoch: Int) async throws -> CohortLoadResult {
+    // MARK: Local copy of the index rows
+
+    private func rowSlot(agentNpub: String, epoch: Int) -> String {
+        ChiefOfStaffRowSet.slot(cohortId: ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch))
+    }
+
+    func loadRowSet(agentNpub: String, epoch: Int) async -> ChiefOfStaffRowSet? {
+        guard let cache, let bytes = try? await cache.read(rowSlot(agentNpub: agentNpub, epoch: epoch)) else { return nil }
+        return ChiefOfStaffRowSet.decode(bytes)
+    }
+
+    func saveRowSet(_ rows: ChiefOfStaffRowSet, agentNpub: String, epoch: Int) async {
+        guard let cache, let bytes = try? rows.encoded() else { return }
+        try? await cache.save(rowSlot(agentNpub: agentNpub, epoch: epoch), bytes, dependencies: [rows.channelId])
+    }
+
+    /// The index as last read from the tables, from this device only: no request, so it is what is shown at once. Nil when this boundary
+    /// has no usable local copy (never read, other profile, or the identity is locked). A copy is a copy of table rows, never of Files.
+    public func cachedCohort(agentNpub: String, assignmentEpoch: Int) async -> CohortLoadResult? {
+        guard viewerNpub == ownerNpub || viewerNpub == agentNpub, tablesPackage != nil else { return nil }
+        let epoch = max(1, assignmentEpoch)
+        guard let rows = await loadRowSet(agentNpub: agentNpub, epoch: epoch), rows.status != nil,
+              rows.status?.text("storage_phase") == "active", let channel = try? ChannelRecord(raw: rows.channelRaw) else { return nil }
+        let active = ChiefOfStaffTables.assemble(rows, workspaceId: workspace, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch, changed: true)
+        return try? ready(from: active, channel: channel, epoch: epoch)
+    }
+
+    private func ready(from read: ChiefOfStaffTables.Active, channel: ChannelRecord, epoch: Int) throws -> CohortLoadResult {
+        let expected = ExpectedWorkspaceContext(workspaceId: workspace, ownerNpub: ownerNpub, appNpub: appNpub)
+        return .ready(
+            channel: channel, assignmentEpoch: epoch, jobStatus: try ChiefOfStaffJobStatus.parse(read.jobStatus, expected: expected), jobStatusVersionId: read.jobStatusVersion,
+            ontology: try ChiefOfStaffOntology.parse(read.ontology, expected: expected), ontologyVersionId: read.ontologyVersion,
+            corrections: try ChiefOfStaffCorrections.parse(read.corrections, expected: expected), correctionsVersionId: read.correctionsVersion, tableProfileVersion: read.profileVersion
+        )
+    }
+
+    private func performReadCohort(agentNpub: String, assignmentEpoch: Int, progress: (@Sendable (CohortLoadResult) -> Void)? = nil) async throws -> CohortLoadResult {
         guard viewerNpub == ownerNpub || viewerNpub == agentNpub else { return .restricted }
         // The index lives only in the App Data tables: a workspace without the reviewed package has nothing to read and no request is made.
         guard let tablesPackage else { return .indexUnavailable(.notInstalled) }
         let epoch = max(1, assignmentEpoch)
-        let scopes = try await api.scopes(workspaceId: workspace, appNpub: appNpub)
-        var found: [ChannelRecord] = []
-        for scope in scopes where scope.kind != "dm" && ChiefOfStaffContract.isActiveRecord(scope.raw) {
-            let channels = try await api.channels(workspaceId: workspace, scopeId: scope.id, appNpub: appNpub)
-            found += channels.filter {
+        let previous = await loadRowSet(agentNpub: agentNpub, epoch: epoch)
+        let now = Date()
+        let channel: ChannelRecord
+        var verifiedAt = now
+        var verifiedNow = true
+        // A cohort channel verified recently (discovery and the owner/agent-only grants) is read by its cached id: opening the index does not repeat them.
+        if let previous, now.timeIntervalSince(previous.verifiedAt) < ChiefOfStaffRowSet.verificationInterval, now >= previous.verifiedAt,
+           let cached = try? ChannelRecord(raw: previous.channelRaw) {
+            channel = cached; verifiedAt = previous.verifiedAt; verifiedNow = false
+        } else {
+            let scopes = try await api.scopes(workspaceId: workspace, appNpub: appNpub)
+            let found = try await channels(in: scopes.filter { $0.kind != "dm" && ChiefOfStaffContract.isActiveRecord($0.raw) }).filter {
                 ChiefOfStaffContract.isCohortChannel($0, workspaceId: workspace, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch)
             }
-        }
-        guard found.count <= 1 else {
-            throw ChiefOfStaffError.integrity("Multiple Chief of Staff ontology cohort channels for epoch \(epoch) need reconciliation.")
-        }
-        guard let channel = found.first else {
-            return .pendingSetup(assignmentEpoch: epoch)
+            guard found.count <= 1 else {
+                throw ChiefOfStaffError.integrity("Multiple Chief of Staff ontology cohort channels for epoch \(epoch) need reconciliation.")
+            }
+            guard let found = found.first else {
+                return .pendingSetup(assignmentEpoch: epoch)
+            }
+            channel = found
         }
 
         func verifyPrivateGrants() async throws {
@@ -672,26 +744,33 @@ public struct ChiefOfStaffService: Sendable {
             _ = try ChiefOfStaffAcl.verifyCohortChannelGrants(grants: grants, members: members, ownerNpub: ownerNpub, agentNpub: agentNpub)
         }
 
-        try await verifyPrivateGrants()
+        if verifiedNow { try await verifyPrivateGrants() }
 
-        let expected = ExpectedWorkspaceContext(workspaceId: workspace, ownerNpub: ownerNpub, appNpub: appNpub)
+        let channelId = channel.id
+        // Progress is assembled, published and saved in order, off the caller's thread; the final answer waits for it, so a late partial never replaces it.
+        let chain = SerialChain()
+        let publish: (@Sendable (ChiefOfStaffRowSet, Bool) -> Void)? = { rows, show in
+            chain.enqueue {
+                if show, let progress {
+                    let active = ChiefOfStaffTables.assemble(rows, workspaceId: self.workspace, appNpub: self.appNpub, ownerNpub: self.ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch, changed: true)
+                    if let result = try? self.ready(from: active, channel: channel, epoch: epoch) { progress(result) }
+                }
+                await self.saveRowSet(rows, agentNpub: agentNpub, epoch: epoch)
+            }
+        }
         let read = try await ChiefOfStaffTables.read(
             client: api.client, workspaceId: workspace, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch,
-            channelId: channel.id, package: tablesPackage
+            channelId: channelId, channelRaw: channel.raw, verifiedAt: verifiedAt, package: tablesPackage, previous: previous, now: now, progress: publish
         )
+        await chain.drain()
         switch read {
         case .unavailable(let why): return .indexUnavailable(why)
         case .notPublished: return .pendingSetup(assignmentEpoch: epoch)
         case .active(let read):
-            let jobStatus = try ChiefOfStaffJobStatus.parse(read.jobStatus, expected: expected)
-            let ontology = try ChiefOfStaffOntology.parse(read.ontology, expected: expected)
-            let corrections = try ChiefOfStaffCorrections.parse(read.corrections, expected: expected)
-            try await verifyPrivateGrants()
-            return .ready(
-                channel: channel, assignmentEpoch: epoch, jobStatus: jobStatus, jobStatusVersionId: read.jobStatusVersion,
-                ontology: ontology, ontologyVersionId: read.ontologyVersion, corrections: corrections,
-                correctionsVersionId: read.correctionsVersion, tableProfileVersion: read.profileVersion
-            )
+            let result = try ready(from: read, channel: channel, epoch: epoch)
+            if verifiedNow { try await verifyPrivateGrants() }
+            if read.changed || verifiedNow { await saveRowSet(read.rows, agentNpub: agentNpub, epoch: epoch) }
+            return result
         }
     }
 

@@ -72,6 +72,9 @@ enum ChiefOfStaffTables {
         let ontologyVersion: String
         let corrections: [String: Any]
         let correctionsVersion: String
+        /// The rows these documents were built from (persisted as the local copy) and whether this read changed any of them.
+        let rows: ChiefOfStaffRowSet
+        let changed: Bool
     }
 
     /// `<first 10 hex of sha256(cohort id)>.<logical id>`: row ids are global per table, so they carry the cohort.
@@ -81,8 +84,13 @@ enum ChiefOfStaffTables {
 
     private static func object(_ data: Data) -> [String: Any]? { (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
 
+    /// Reads the index. With `previous` (the persisted copy for this cohort channel and profile) only rows changed since its cursors are fetched
+    /// and merged; without it, or when it is older than `fullSyncInterval`, every row is read. The four tables are read concurrently.
+    /// `progress` receives the rows so far: with `publish` true once topics, corrections and coverage are complete (a first load shows topics
+    /// while evidence continues); with `publish` false every few pages, to persist a partial read that the next read resumes from.
     static func read(client: TowerClient, workspaceId: String, appNpub: String, ownerNpub: String, agentNpub: String, assignmentEpoch: Int,
-                     channelId: String, package: TypedChiefOfStaffPackage) async throws -> Read {
+                     channelId: String, channelRaw: Data, verifiedAt: Date, package: TypedChiefOfStaffPackage, previous: ChiefOfStaffRowSet?, now: Date = Date(),
+                     progress: (@Sendable (ChiefOfStaffRowSet, _ publish: Bool) -> Void)? = nil) async throws -> Read {
         let state: TypedChiefOfStaffState
         do { state = try await TypedChiefOfStaffInstaller(client: client, workspaceId: workspaceId, appNpub: appNpub, package: package).state() }
         catch is CancellationError { throw CancellationError() }
@@ -105,38 +113,91 @@ enum ChiefOfStaffTables {
         if status.text("container_id") != channelId || status.text("deleted_at") != nil { return .notPublished }
         if status.text("storage_phase") != "active" { return .unavailable(.notActive(phase: status.text("storage_phase") ?? "")) }
 
-        let topics = try await queryAll(client, workspaceId, appNpub, header, "cos_topics", channelId, order: "changed_at")
-        let evidence = try await queryAll(client, workspaceId, appNpub, header, "cos_evidence", channelId, order: "changed_at")
-        let corrections = try await queryAll(client, workspaceId, appNpub, header, "cos_corrections", channelId, order: "authored_at")
-        let coverage = try await queryAll(client, workspaceId, appNpub, header, "cos_coverage", channelId, order: "section")
+        // A copy for another profile, or one that cannot be trusted to show deletions any longer, is read again in full; it stays on screen until then.
+        let usable = previous.flatMap { $0.channelId == channelId && $0.profileVersion == profileVersion ? $0 : nil }
+        let full = usable == nil || now.timeIntervalSince(usable!.fullSyncAt) > ChiefOfStaffRowSet.fullSyncInterval
+        let progressive = usable == nil
+        var seed = ChiefOfStaffRowSet(channelId: channelId, channelRaw: channelRaw, profileVersion: profileVersion, verifiedAt: verifiedAt, fullSyncAt: usable?.fullSyncAt ?? now)
+        if let usable, !full { seed = usable; seed.verifiedAt = verifiedAt }
+        let topicsSince = full ? nil : seed.cursors["cos_topics"], evidenceSince = full ? nil : seed.cursors["cos_evidence"]
+        let acc = ChiefOfStaffRowAccumulator(seed)
+        acc.setStatus(status)
+        let published = PublishedOnce()
+        func settled() {
+            // Topics, corrections and coverage are complete: a first load can show them while evidence is still arriving.
+            let snap = acc.snapshot()
+            if progressive, snap.complete.isSuperset(of: ["cos_topics", "cos_corrections", "cos_coverage"]), published.claim() { progress?(snap, true) }
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await fetchTable(client, workspaceId, appNpub, header, "cos_topics", channelId, order: "changed_at", since: topicsSince, acc: acc) { _ in }
+                settled()
+            }
+            group.addTask {
+                try await fetchTable(client, workspaceId, appNpub, header, "cos_evidence", channelId, order: "changed_at", since: evidenceSince, acc: acc) { pages in
+                    if !full || progressive, pages % 4 == 0 { progress?(acc.snapshot(), false) }
+                }
+            }
+            group.addTask {
+                try await fetchTable(client, workspaceId, appNpub, header, "cos_corrections", channelId, order: "authored_at", since: nil, acc: acc, replace: true) { _ in }
+                settled()
+            }
+            group.addTask {
+                try await fetchTable(client, workspaceId, appNpub, header, "cos_coverage", channelId, order: "section", since: nil, acc: acc, replace: true) { _ in }
+                settled()
+            }
+            try await group.waitForAll()
+        }
         // The status row is read first and again last: a cutover rolled back mid-read must not mix storages.
         let after = try await client.exchange(method: "GET", path: statusPath, appNpub: nil, jsonBody: nil, appDataManifestVersion: header)
         guard (200...299).contains(after.status), (object(after.body)?["row"] as? [String: Any])?.text("storage_phase") == "active" else {
             return .unavailable(.unavailable("storage_changed_during_read"))
         }
+        acc.setStatus(object(after.body)?["row"] as? [String: Any] ?? status)
+        let rows = acc.finish(profileVersion: profileVersion, fullSyncAt: full ? now : nil)
+        return .active(assemble(rows, workspaceId: workspaceId, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: assignmentEpoch,
+                                changed: acc.changed || previous == nil))
+    }
 
+    /// Assembles the documents the parser, correction replay and UI use from a row set (no request: this is also how the local copy is shown).
+    static func assemble(_ rows: ChiefOfStaffRowSet, workspaceId: String, appNpub: String, ownerNpub: String, agentNpub: String, assignmentEpoch: Int, changed: Bool) -> Active {
+        let cohortId = ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: assignmentEpoch)
+        let status = rows.status ?? [:]
+        let topics = rows.list("cos_topics"), evidence = rows.list("cos_evidence"), corrections = rows.list("cos_corrections"), coverage = rows.list("cos_coverage")
         let coverageDoc = coverageDocument(coverage)
         let jobStatus = jobStatusDocument(status, coverage: coverageDoc, workspaceId: workspaceId, ownerNpub: ownerNpub, appNpub: appNpub, cohortId: cohortId)
         let ontology = ontologyDocument(topics, evidence, status: status, coverage: coverageDoc, workspaceId: workspaceId, ownerNpub: ownerNpub, appNpub: appNpub,
                                         agentNpub: agentNpub, cohortId: cohortId, assignmentEpoch: assignmentEpoch, jobStatus: jobStatus)
         let correctionDoc = correctionsDocument(corrections, workspaceId: workspaceId, ownerNpub: ownerNpub, appNpub: appNpub, cohortId: cohortId, assignmentEpoch: assignmentEpoch)
-        return .active(Active(profileVersion: profileVersion, jobStatus: jobStatus, jobStatusVersion: "row:\(status.text("row_version") ?? "")",
-                              ontology: ontology, ontologyVersion: token(topics + evidence), corrections: correctionDoc, correctionsVersion: token(corrections)))
+        return Active(profileVersion: rows.profileVersion, jobStatus: jobStatus, jobStatusVersion: "row:\(status.text("row_version") ?? "")",
+                      ontology: ontology, ontologyVersion: token(topics + evidence), corrections: correctionDoc, correctionsVersion: token(corrections),
+                      rows: rows, changed: changed)
+    }
+
+    /// Hands out one claim, so the first load publishes its topics once however the concurrent reads finish.
+    final class PublishedOnce: @unchecked Sendable {
+        private let lock = NSLock(); private var done = false
+        func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
     }
 
     private static func token(_ rows: [[String: Any]]) -> String {
         String(SHA256Hex.of(rows.map { "\($0.text("id") ?? "")@\($0.text("row_version") ?? "")" }.sorted().joined(separator: "\n")).prefix(32))
     }
 
-    /// Every visible row of `table` in this cohort channel, by keyset pages of 200 (not snapshot sync, which caps at 10,000 rows).
-    static func queryAll(_ client: TowerClient, _ workspaceId: String, _ appNpub: String, _ header: String, _ table: String, _ channelId: String,
-                         order: String) async throws -> [[String: Any]] {
-        var out: [[String: Any]] = []
+    /// The rows of `table` in this cohort channel, by keyset pages of 200 (not snapshot sync, which caps at 10,000 rows), merged into `acc`. With `since`
+    /// only rows whose `changed_at` is at or after it are read (the `container_id, changed_at` index serves the filter and the order). Tables whose
+    /// read is complete replace the accumulated rows when `replace` is set. `pageDone` receives the number of pages read so far.
+    static func fetchTable(_ client: TowerClient, _ workspaceId: String, _ appNpub: String, _ header: String, _ table: String, _ channelId: String,
+                           order: String, since: String?, acc: ChiefOfStaffRowAccumulator, replace: Bool = false, pageDone: (Int) -> Void) async throws {
         var after: String?
         var seen = Set<String>()
-        for _ in 0..<maxPages {
+        var collected: [[String: Any]] = []
+        var newest: String?
+        for page in 1...maxPages {
+            var filters: [CoreJSON] = [.object(["column": .string("container_id"), "op": .string("eq"), "value": .string(channelId)])]
+            if let since { filters.append(.object(["column": .string("changed_at"), "op": .string("gte"), "value": .string(since)])) }
             var body: [String: CoreJSON] = [
-                "where": .array([.object(["column": .string("container_id"), "op": .string("eq"), "value": .string(channelId)])]),
+                "where": .array(filters),
                 "order": .array([.object(["column": .string(order), "direction": .string("asc")])]),
                 "limit": .integer(Int64(pageSize)),
             ]
@@ -145,8 +206,17 @@ enum ChiefOfStaffTables {
                                               jsonBody: try CoreJSON.object(body).canonicalData(), appDataManifestVersion: header)
             guard (200...299).contains(r.status), let o = object(r.body) else { throw ChiefOfStaffError.offline("Topic index table \(table) could not be read (HTTP \(r.status)).") }
             guard let rows = o["rows"] as? [[String: Any]] else { throw ChiefOfStaffError.integrity("Topic index table \(table) returned no rows list.") }
-            out += rows.filter { $0.text("deleted_at") == nil && $0.text("container_id") == channelId }
-            if o["has_more"] as? Bool != true { return out }
+            let visible = rows.filter { $0.text("deleted_at") == nil && $0.text("container_id") == channelId }
+            if let last = rows.last?.text("changed_at") { newest = last }
+            let more = o["has_more"] as? Bool == true
+            if replace { collected += visible } else {
+                acc.merge(table: table, rows: visible, cursor: newest.map(ChiefOfStaffRowSet.cursor(after:)) ?? since, complete: !more)
+            }
+            pageDone(page)
+            if !more {
+                if replace { acc.merge(table: table, rows: collected, cursor: nil, complete: true, replace: true) }
+                return
+            }
             guard let next = o["after"] as? String, !next.isEmpty, seen.insert(next).inserted, !rows.isEmpty else {
                 throw ChiefOfStaffError.integrity("Topic index table \(table) has an invalid or repeating cursor.")
             }

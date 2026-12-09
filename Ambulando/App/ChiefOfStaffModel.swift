@@ -2,6 +2,19 @@ import AmbulandoCore
 import Foundation
 import Observation
 
+/// What the Topics screen was showing (search, filters, the selected topic). The model holds it, so leaving the screen and coming back
+/// finds it as it was left instead of starting over.
+@MainActor @Observable
+final class ChiefOfStaffBrowseState {
+    var query = ""
+    var section = "products"
+    var kindFilter = ""
+    var platformFilter = ""
+    var recentFirst = false
+    var includeArchived = false
+    var selectedTopicId: String?
+}
+
 /// Per-workspace-boundary Chief of Staff state on the main actor.
 ///
 /// Discovery and reads go through `ChiefOfStaffService` (which coalesces through `SyncEngine`);
@@ -17,36 +30,24 @@ final class ChiefOfStaffModel {
         case error(String)
     }
 
-    struct ReadyCohort: Equatable {
-        let channelId: String
-        let assignmentEpoch: Int
-        let jobStatus: ChiefOfStaffJobStatus
-        let ontology: ChiefOfStaffOntology
-        let corrections: ChiefOfStaffCorrections
-        let applied: ChiefOfStaffAppliedOntology
-    }
-
-    enum CohortState: Equatable {
-        case idle
-        case loading
-        case restricted
-        case pendingSetup(assignmentEpoch: Int)
-        /// The topic index tables cannot be shown (not installed, needs approval, not active, unconfirmable). Never a Files fallback.
-        case indexUnavailable(CohortIndexUnavailable)
-        case ready(ReadyCohort)
-        case error(String)
-    }
+    typealias ReadyCohort = ChiefOfStaffReadyCohort
+    typealias CohortState = ChiefOfStaffCohortState
+    typealias Freshness = ChiefOfStaffFreshness
 
     let boundary: WorkspaceBoundary
     @ObservationIgnored private let service: ChiefOfStaffService
     @ObservationIgnored private let isCurrent: @MainActor (WorkspaceBoundary) -> Bool
     @ObservationIgnored private var inflight: Task<Void, Never>?
+    @ObservationIgnored private var lastAssignmentCheck: Date?
     @ObservationIgnored private var cacheRevision: String?
     @ObservationIgnored private var canonicalChannelId: String?
     @ObservationIgnored private var canonicalFileId: String?
 
     private(set) var assignmentState: AssignmentState = .idle
-    private(set) var cohortState: CohortState = .idle
+    @ObservationIgnored let loader = ChiefOfStaffCohortLoader()
+    var cohortState: CohortState { loader.state }
+    var freshness: Freshness { loader.freshness }
+    let browse = ChiefOfStaffBrowseState()
     private(set) var lastReconciliation: ChiefOfStaffScheduleReconciliationResult?
     private(set) var saving = false
     private(set) var actionError: String?
@@ -140,13 +141,15 @@ final class ChiefOfStaffModel {
         return channel
     }
 
-    func refresh(verifyAcl: Bool = false) async {
+    /// `force: false` is opening the screen: what is stored is shown first, the assignment is re-verified only when not checked recently,
+    /// and the index is updated by delta in the background. A user-requested refresh (`force`) always re-verifies.
+    func refresh(verifyAcl: Bool = false, force: Bool = true) async {
         guard isCurrent(boundary) else { return }
         if let inflight {
             await inflight.value
             return
         }
-        let work = Task { await self.performRefresh(verifyAcl: verifyAcl) }
+        let work = Task { await self.performRefresh(verifyAcl: verifyAcl, force: force) }
         inflight = work
         await work.value
         inflight = nil
@@ -163,7 +166,8 @@ final class ChiefOfStaffModel {
 
     func clearDerivedState() {
         assignmentState = .idle
-        cohortState = .idle
+        loader.reset()
+        lastAssignmentCheck = nil
         lastReconciliation = nil
         actionError = nil
         actionNotice = nil
@@ -171,7 +175,8 @@ final class ChiefOfStaffModel {
         canonicalFileId = nil
     }
 
-    private func performRefresh(verifyAcl: Bool) async {
+    private func performRefresh(verifyAcl: Bool, force: Bool) async {
+        // Local first: the stored assignment and the stored index are shown before any request is made.
         if case .idle = assignmentState {
             assignmentState = .loading
             if let cached = await service.cachedAssignment(), isCurrent(boundary) {
@@ -187,90 +192,93 @@ final class ChiefOfStaffModel {
         }
         guard isCurrent(boundary) else { clearDerivedState(); return }
 
+        // The cached assignment names the agent and epoch, so the index updates at once while the assignment is verified alongside.
+        var early: (agent: String, epoch: Int, task: Task<Void, Never>)?
+        if let assignment = currentAssignment, let agent = assignment.assignedNpub {
+            let epoch = assignment.assignmentEpoch
+            early = (agent, epoch, Task { await self.refreshCohort(for: assignment) })
+        }
+        let recentlyVerified = lastAssignmentCheck.map { Date().timeIntervalSince($0) < Self.assignmentRecheck } ?? false
+        if !force, !verifyAcl, recentlyVerified, let early {
+            await early.task.value
+            return
+        }
+
         do {
             let result = try await service.readAssignment(
                 verifyAcl: verifyAcl,
                 expectedCanonicalChannelId: canonicalChannelId,
                 expectedCanonicalFileId: canonicalFileId
             )
-            guard isCurrent(boundary) else { clearDerivedState(); return }
+            guard isCurrent(boundary) else { early?.task.cancel(); clearDerivedState(); return }
             cacheRevision = await service.cacheRevision()
+            lastAssignmentCheck = Date()
             switch result {
             case .needsSetup, .needsFile:
+                early?.task.cancel()
                 canonicalChannelId = nil
                 canonicalFileId = nil
                 assignmentState = .needsSetup
-                cohortState = .idle
+                loader.state = .idle
+                loader.freshness = .idle
             case .ready(let channel, let file, let versionId, let assignment):
-                let previousAgent = currentAssignment?.assignedNpub
-                let previousEpoch = currentAssignment?.assignmentEpoch
                 canonicalChannelId = channel.id
                 canonicalFileId = file.id
                 assignmentState = .ready(assignment, channelId: channel.id, fileId: file.id, versionId: versionId)
-                if previousAgent != assignment.assignedNpub || previousEpoch != assignment.assignmentEpoch {
-                    cohortState = .idle
+                if let early, early.agent == assignment.assignedNpub, early.epoch == assignment.assignmentEpoch {
+                    await early.task.value
+                } else {
+                    early?.task.cancel()
+                    loader.state = .idle
+                    loader.freshness = .idle
+                    await refreshCohort(for: assignment)
                 }
-                await refreshCohort(for: assignment)
             }
         } catch is CancellationError {
+            early?.task.cancel()
             if !isCurrent(boundary) { clearDerivedState() }
         } catch {
-            guard isCurrent(boundary) else { clearDerivedState(); return }
+            guard isCurrent(boundary) else { early?.task.cancel(); clearDerivedState(); return }
             if error is ChiefOfStaffError || CachedContentFailure.invalidates(error) {
+                early?.task.cancel()
                 await service.forgetCache()
                 canonicalChannelId = nil
                 canonicalFileId = nil
-                cohortState = .idle
+                loader.state = .idle
+                loader.freshness = .idle
+                assignmentState = .error(Self.message(error))
+            } else if case .ready = assignmentState {
+                // A cached assignment stays in use when the network cannot confirm it right now; the update indicator says so.
+                if let early { await early.task.value }
+                if case .ready = cohortState { loader.freshness = .failed(Self.message(error)) }
+            } else {
+                assignmentState = .error(Self.message(error))
             }
-            assignmentState = .error(Self.message(error))
         }
     }
+
+    /// Seconds a verified assignment is trusted when the screen is merely re-opened.
+    private static let assignmentRecheck: TimeInterval = 300
 
     private func refreshCohort(for assignment: ChiefOfStaffAssignment) async {
         guard isCurrent(boundary) else { clearDerivedState(); return }
         guard let agentNpub = assignment.assignedNpub else {
-            cohortState = .idle
+            loader.state = .idle
             return
         }
         if !viewerCanAccessCohort {
-            cohortState = .restricted
+            loader.state = .restricted
             return
         }
-        cohortState = .loading
-        do {
-            let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: assignment.assignmentEpoch)
-            guard isCurrent(boundary) else { clearDerivedState(); return }
-            switch result {
-            case .restricted:
-                cohortState = .restricted
-            case .pendingSetup(let epoch):
-                cohortState = .pendingSetup(assignmentEpoch: epoch)
-            case .indexUnavailable(let why):
-                cohortState = .indexUnavailable(why)
-            case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _):
-                let applied = ontology.applyingCorrections(corrections.corrections)
-                cohortState = .ready(ReadyCohort(
-                    channelId: channel.id,
-                    assignmentEpoch: epoch,
-                    jobStatus: jobStatus,
-                    ontology: ontology,
-                    corrections: corrections,
-                    applied: applied
-                ))
-            }
-        } catch is CancellationError {
-            if !isCurrent(boundary) { clearDerivedState() }
-        } catch let err as ChiefOfStaffError where err == .restricted(err.localizedDescription) {
-            guard isCurrent(boundary) else { clearDerivedState(); return }
-            cohortState = .restricted
-        } catch {
-            guard isCurrent(boundary) else { clearDerivedState(); return }
-            if case .restricted = error as? ChiefOfStaffError {
-                cohortState = .restricted
-            } else {
-                cohortState = .error(Self.message(error))
-            }
-        }
+        let epoch = assignment.assignmentEpoch
+        let service = self.service
+        let source = ChiefOfStaffCohortSource(
+            cached: { await service.cachedCohort(agentNpub: agentNpub, assignmentEpoch: epoch) },
+            read: { progress in try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: epoch, progress: progress) }
+        )
+        let boundary = self.boundary
+        await loader.load(source: source, epoch: epoch, isCurrent: { [weak self] in self?.isCurrent(boundary) == true }, describe: Self.message)
+        if !isCurrent(boundary) { clearDerivedState() }
     }
 
     func saveAssignment(
@@ -295,7 +303,7 @@ final class ChiefOfStaffModel {
             canonicalChannelId = saved.channel.id
             canonicalFileId = saved.file.id
             assignmentState = .ready(saved.assignment, channelId: saved.channel.id, fileId: saved.file.id, versionId: saved.versionId)
-            cohortState = .idle
+            loader.state = .idle
             lastReconciliation = saved.reconciliation
             switch saved.reconciliation {
             case .reconciled(_, let state):
@@ -337,17 +345,9 @@ final class ChiefOfStaffModel {
                 correction: correction
             )
             guard isCurrent(boundary) else { clearDerivedState(); return false }
-            if case .ready(let existing) = cohortState {
-                let applied = existing.ontology.applyingCorrections(updated.corrections)
-                cohortState = .ready(ReadyCohort(
-                    channelId: existing.channelId,
-                    assignmentEpoch: existing.assignmentEpoch,
-                    jobStatus: existing.jobStatus,
-                    ontology: existing.ontology,
-                    corrections: updated,
-                    applied: applied
-                ))
-            }
+            let boundary = self.boundary
+            _ = await loader.replaceCorrections(updated, isCurrent: { [weak self] in self?.isCurrent(boundary) == true })
+            guard isCurrent(boundary) else { clearDerivedState(); return false }
             actionNotice = "Correction saved."
             return true
         } catch is CancellationError {

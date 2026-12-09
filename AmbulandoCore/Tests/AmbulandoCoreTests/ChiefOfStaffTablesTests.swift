@@ -15,6 +15,16 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
     let appNpub = NostrKeys.npub(publicKeyHex: String(repeating: "aa", count: 32))!
     let memberNpub = NostrKeys.npub(publicKeyHex: String(repeating: "22", count: 32))!
     var cohortId: String { ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: 1) }
+    /// A local store shared by every service of a test (a "relaunch" is a new service over the same store); nil leaves the service without a copy.
+    var localCopy: (store: LocalStore, identity: IdentityService, boundary: WorkspaceBoundary)?
+
+    func enableLocalCopy() async throws {
+        let store = try LocalStore(directory: temporaryDirectory())
+        let identity = try await makeIdentity()
+        let connection = ConnectionRecord(origin: try TowerOrigin("https://tower.example"), signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
+        let workspace = try WorkspaceRecord(raw: rawJSON(Fixtures.workspace(ws, label: "Cache")))
+        localCopy = (store, identity, try WorkspaceBoundary(connection: connection, workspace: workspace))
+    }
     let package = try! TypedChiefOfStaffPackage.bundled()
     var profile: TypedChiefOfStaffPackage.Profile { package.profiles[0] }
 
@@ -67,6 +77,7 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         var rows: [String: [[String: Any]]] = [:]
         var inserts: [[String: Any]] = []
         var requests: [String] = []
+        var queries: [(table: String, body: [String: Any])] = []
         var evidenceRequestHeaders: [String] = []
         var statusReads = 0
         /// The status row answers `imported` from this read on (a rollback mid-read).
@@ -83,7 +94,8 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
     }
 
     private func service(_ tower: Tower, viewer: String? = nil, tables: TypedChiefOfStaffPackage?? = nil) async throws -> (ChiefOfStaffService, StubTransport) {
-        let dir = temporaryDirectory(); let identity = try await makeIdentity(directory: dir)
+        let dir = temporaryDirectory(); let identity: IdentityService
+        if let shared = localCopy?.identity { identity = shared } else { identity = try await makeIdentity(directory: dir) }
         let package = self.package, profile = self.profile
         let transport = StubTransport { [self] request in
             let path = request.url!.path
@@ -122,7 +134,12 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
                 let clause = (b["where"] as? [[String: Any]])?.first
                 XCTAssertEqual(clause?["column"] as? String, "container_id"); XCTAssertEqual(clause?["value"] as? String, channelId)
                 XCTAssertEqual(b["limit"] as? Int, 200)
-                let all = (tower.rows[table] ?? []) + (table == "cos_evidence" ? tower.evidenceExtra : [])
+                tower.lock.withLock { tower.queries.append((table, b)) }
+                var all = (tower.rows[table] ?? []) + (table == "cos_evidence" ? tower.evidenceExtra : [])
+                if let since = (b["where"] as? [[String: Any]])?.first(where: { $0["column"] as? String == "changed_at" }) {
+                    XCTAssertEqual(since["op"] as? String, "gte")
+                    all = all.filter { ($0["changed_at"] as? String ?? "") >= (since["value"] as? String ?? "") }
+                }
                 let start = (b["after"] as? String).flatMap(Int.init) ?? 0
                 let page = Array(all.dropFirst(start).prefix(200)), more = start + 200 < all.count
                 var out: [String: Any] = ["rows": page, "has_more": more]
@@ -148,6 +165,7 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: transport, signer: identity))
         var service = ChiefOfStaffService(api: api, workspace: ws, ownerNpub: ownerNpub, appNpub: appNpub, viewerNpub: viewer ?? ownerNpub)
         service.tablesPackage = tables ?? package
+        if let localCopy { service.cache = LocalContentSnapshot(store: localCopy.store, identity: localCopy.identity, boundary: localCopy.boundary) }
         return (service, transport)
     }
 
@@ -270,5 +288,281 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
 
     func testRowIdsCarryTheCohortLikeAndroid() {
         XCTAssertEqual(ChiefOfStaffTables.rowId(cohortId: "c", logicalId: "x"), String(SHA256Hex.of("c").prefix(10)) + ".x")
+    }
+
+    // MARK: Scale (Pete's live index: 961 topics, 3,184 evidence rows)
+
+    /// Rows shaped like the live import: long organisation bodies, a sparse raw record on half the topics, evidence with history.
+    func scaleRows(topics topicCount: Int, evidence evidenceCount: Int, changedAtOffset: Int = 0) -> (topics: [[String: Any]], evidence: [[String: Any]]) {
+        let topicTemplate = fixtureRows("topics")[0], evidenceTemplate = fixtureRows("evidence")[0]
+        let prose = String(repeating: "Living index of the work, its aims and the evidence behind it. ", count: 12)
+        func stamp(_ i: Int) -> String { String(format: "2026-12-04T%02d:%02d:%02d.%06d+00:00", (i / 3600) % 24, (i / 60) % 60, i % 60, 0) }
+        let topics: [[String: Any]] = (0..<topicCount).map { i in
+            var row = topicTemplate
+            let key = String(format: "topic_scale-%04d_%012x", i, i * 7919)
+            row["id"] = ChiefOfStaffTables.rowId(cohortId: cohortId, logicalId: key); row["topic_key"] = key
+            row["name"] = "Topic \(i) " + (i % 3 == 0 ? "platform" : "product")
+            row["description"] = prose
+            var body = (try! JSONSerialization.jsonObject(with: Data((topicTemplate["body_json"] as! String).utf8))) as! [String: Any]
+            body["purpose"] = prose; body["outcome"] = prose
+            row["body_json"] = String(decoding: try! JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+            if i % 2 == 0 { row["raw_json"] = String(decoding: try! JSONSerialization.data(withJSONObject: ["id": key, "name": row["name"]!, "kind": "feature", "description": prose, "aliases": [], "archived": false]), as: UTF8.self) }
+            row["changed_at"] = stamp(i + changedAtOffset); row["row_version"] = "1"
+            return row
+        }
+        let evidence: [[String: Any]] = (0..<evidenceCount).map { i in
+            var row = evidenceTemplate
+            let key = String(format: "ev_%016x", i)
+            row["id"] = ChiefOfStaffTables.rowId(cohortId: cohortId, logicalId: key); row["evidence_key"] = key
+            row["topic_key"] = topics[i % topicCount]["topic_key"] as! String
+            row["record_id"] = String(format: "aaaaaaaa-0000-4000-8000-%012d", i)
+            row["source_title"] = "Source \(i)"; row["explanation"] = prose
+            row["raw_json"] = String(decoding: try! JSONSerialization.data(withJSONObject: ["id": key, "topic_id": row["topic_key"]!, "source_type": "message", "record_id": row["record_id"]!, "status": "active", "explanation": prose, "score": 0.5, "source_title": "t"]), as: UTF8.self)
+            row["changed_at"] = stamp(i + changedAtOffset); row["row_version"] = "1"
+            return row
+        }
+        return (topics, evidence)
+    }
+
+    func testScaleBaseline() async throws {
+        let tower = makeTower()
+        let rows = scaleRows(topics: 961, evidence: 3184)
+        tower.rows["cos_topics"] = rows.topics; tower.rows["cos_evidence"] = rows.evidence
+        let (service, _) = try await service(tower)
+        let clock = ContinuousClock()
+        var result: CohortLoadResult?
+        let read = try await clock.measure { result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1) }
+        var appliedOpt: ChiefOfStaffAppliedOntology?
+        let applyTime = clock.measure { appliedOpt = result?.applied }
+        let applied = try XCTUnwrap(appliedOpt)
+        let ui = clock.measure {
+            let browse = ChiefOfStaffOntologyLogic.filterTopics(applied.topics.filter { !$0.archived }, recentFirst: false)
+            _ = ChiefOfStaffHierarchy(topics: browse)
+            _ = ChiefOfStaffOntologyLogic.searchTopics(topics: applied.topics, evidence: applied.evidence, query: "platform", includeArchived: false)
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: rows.topics + rows.evidence).count
+        print("SCALE-BASELINE readCohort(stub transport)=\(read) applyCorrections=\(applyTime) uiDerivation=\(ui) requests=\(tower.log.count) rowBytes=\(bytes) topics=\(applied.topics.count) evidence=\(applied.evidence.count)")
+        XCTAssertEqual(applied.topics.count, 961)
+    }
+
+    // MARK: Local copy and delta reads
+
+    private func queries(_ tower: Tower, _ table: String) -> [[String: Any]] { tower.lock.withLock { tower.queries.filter { $0.table == table }.map(\.body) } }
+    private func sinceFilter(_ body: [String: Any]) -> String? { (body["where"] as? [[String: Any]])?.first { $0["column"] as? String == "changed_at" }?["value"] as? String }
+
+    func testAnUnchangedIndexIsShownFromTheLocalCopyWithoutAnyRequest() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let first = try await service(tower).0
+        _ = try await first.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let before = tower.log.count
+        // A relaunch: a new service over the same device store answers from it before anything else happens.
+        let relaunched = try await service(tower).0
+        let cachedResult = await relaunched.cachedCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let cached = try XCTUnwrap(cachedResult)
+        let (ontology, corrections, jobStatus) = try ready(cached)
+        XCTAssertEqual(Set(ontology.topics.map(\.name)), ["Chief of Staff", "Platform Suite Architecture"])
+        XCTAssertEqual(ontology.evidence.count, 2); XCTAssertEqual(corrections.corrections.count, 2); XCTAssertEqual(jobStatus.scheduleState, "healthy")
+        XCTAssertEqual(tower.log.count, before, "showing the local copy made a request")
+        // A boundary that holds no copy has nothing to show.
+        let stranger = try await service(makeTower()).0
+        localCopy = nil
+        let other = try await service(tower).0
+        let none = await other.cachedCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertNil(none); _ = stranger
+    }
+
+    func testARefreshReadsOnlyRowsChangedSinceTheCopyAndMergesThem() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let scale = scaleRows(topics: 400, evidence: 450)
+        tower.rows["cos_topics"] = scale.topics; tower.rows["cos_evidence"] = scale.evidence
+        let (service, _) = try await service(tower)
+        let cold = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertEqual(try ready(cold).0.topics.count, 400)
+        XCTAssertEqual(queries(tower, "cos_topics").count, 2); XCTAssertEqual(queries(tower, "cos_evidence").count, 3)
+        XCTAssertTrue(queries(tower, "cos_topics").allSatisfy { sinceFilter($0) == nil })
+        // Later the agent renames one topic and adds one evidence row.
+        var topics = scale.topics
+        topics[7]["name"] = "Renamed in the background"; topics[7]["row_version"] = "2"; topics[7]["changed_at"] = "2026-12-05T01:00:00.000000+00:00"
+        var evidence = scale.evidence
+        var added = evidence[0]; added["id"] = ChiefOfStaffTables.rowId(cohortId: cohortId, logicalId: "ev_new"); added["evidence_key"] = "ev_new"
+        added["record_id"] = "bbbbbbbb-0000-4000-8000-000000000001"; added["raw_json"] = NSNull(); added["changed_at"] = "2026-12-05T01:00:01.000000+00:00"; added["row_version"] = "1"
+        evidence.append(added)
+        tower.rows["cos_topics"] = topics; tower.rows["cos_evidence"] = evidence
+        let beforeTopics = queries(tower, "cos_topics").count, beforeEvidence = queries(tower, "cos_evidence").count
+        let warm = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let (ontology, _, _) = try ready(warm)
+        XCTAssertEqual(ontology.topics.count, 400); XCTAssertEqual(ontology.evidence.count, 451)
+        XCTAssertTrue(ontology.topics.contains { $0.name == "Renamed in the background" })
+        // One page per table, filtered from shortly before the newest row the copy held.
+        XCTAssertEqual(queries(tower, "cos_topics").count - beforeTopics, 1); XCTAssertEqual(queries(tower, "cos_evidence").count - beforeEvidence, 1)
+        let since = try XCTUnwrap(sinceFilter(try XCTUnwrap(queries(tower, "cos_topics").last)))
+        XCTAssertTrue(since > "2026-12-04T00:00:00" && since < "2026-12-05", since)
+        // The discovery and grant checks of the first read are not repeated inside the verification window.
+        func discovery(_ log: [String]) -> Int { log.filter { $0.hasSuffix("/scopes") || $0.hasSuffix("/members") || $0.hasSuffix("/grants") }.count }
+        XCTAssertEqual(discovery(tower.log), 5, "scopes once, grants and members before and after the first read, and nothing for the second")
+    }
+
+    func testAFirstLoadPublishesTopicsWhileEvidenceIsStillArrivingAndResumesAfterAnInterruption() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let scale = scaleRows(topics: 961, evidence: 3184)
+        tower.rows["cos_topics"] = scale.topics; tower.rows["cos_evidence"] = scale.evidence
+        let (service, _) = try await service(tower)
+        let published = PublishedResults()
+        let final = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1) { published.add($0) }
+        XCTAssertEqual(try ready(final).0.evidence.count, 3184)
+        let early = try XCTUnwrap(published.all.first)
+        XCTAssertEqual(try ready(early).0.topics.count, 961, "topics are shown before the evidence finishes")
+        XCTAssertLessThanOrEqual(try ready(early).0.evidence.count, 3184)
+        // A read that stopped half way through evidence leaves a partial copy that the next read continues from, not from the start.
+        let stored = await service.loadRowSet(agentNpub: agentNpub, epoch: 1)
+        var partial = try XCTUnwrap(stored)
+        let keep = partial.list("cos_evidence").prefix(1000)
+        partial.rows["cos_evidence"] = Dictionary(uniqueKeysWithValues: keep.map { ($0["id"] as! String, $0) })
+        partial.cursors["cos_evidence"] = ChiefOfStaffRowSet.cursor(after: keep.last!["changed_at"] as! String)
+        partial.complete.remove("cos_evidence")
+        await service.saveRowSet(partial, agentNpub: agentNpub, epoch: 1)
+        let pagesBefore = queries(tower, "cos_evidence").count
+        let resumed = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertEqual(try ready(resumed).0.evidence.count, 3184)
+        XCTAssertLessThan(queries(tower, "cos_evidence").count - pagesBefore, 14, "resumed from the cursor instead of re-reading all 16 pages")
+    }
+
+    func testACopyOlderThanADayIsReadInFullAndShowsDeletions() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let (service, _) = try await service(tower)
+        _ = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let stored = await service.loadRowSet(agentNpub: agentNpub, epoch: 1)
+        var copy = try XCTUnwrap(stored)
+        copy.fullSyncAt = Date().addingTimeInterval(-25 * 3600)
+        await service.saveRowSet(copy, agentNpub: agentNpub, epoch: 1)
+        let gone = tower.rows["cos_topics"]!.first { $0["name"] as? String == "Chief of Staff" }?["topic_key"] as? String
+        // Deleted on the server with its evidence: a delta cannot show that.
+        tower.rows["cos_topics"] = tower.rows["cos_topics"]!.filter { $0["topic_key"] as? String != gone }
+        tower.rows["cos_evidence"] = tower.rows["cos_evidence"]!.filter { $0["topic_key"] as? String != gone }
+        let before = queries(tower, "cos_topics").count
+        let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertEqual(try ready(result).0.topics.map(\.name), ["Platform Suite Architecture"])
+        XCTAssertNil(sinceFilter(try XCTUnwrap(queries(tower, "cos_topics")[before])))
+    }
+
+    func testTheLocalCopyIsBoundToItsProfileAndRowCodecRoundTrips() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let (service, _) = try await service(tower)
+        _ = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let stored = await service.loadRowSet(agentNpub: agentNpub, epoch: 1)
+        let copy = try XCTUnwrap(stored)
+        let again = try XCTUnwrap(ChiefOfStaffRowSet.decode(try copy.encoded()))
+        XCTAssertEqual(again.list("cos_topics").count, copy.list("cos_topics").count)
+        XCTAssertEqual(again.cursors, copy.cursors); XCTAssertEqual(again.channelId, channelId); XCTAssertTrue(again.isComplete)
+        XCTAssertNil(ChiefOfStaffRowSet.decode(Data("not a copy".utf8)))
+        // A copy written under another profile is not merged into a read of this one: the read starts over.
+        var other = copy; other.profileVersion = 99
+        await service.saveRowSet(other, agentNpub: agentNpub, epoch: 1)
+        let before = queries(tower, "cos_topics").count
+        _ = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertNil(sinceFilter(try XCTUnwrap(queries(tower, "cos_topics")[before])))
+    }
+
+    final class PublishedResults: @unchecked Sendable {
+        private let lock = NSLock(); private var items: [CohortLoadResult] = []
+        func add(_ r: CohortLoadResult) { lock.withLock { items.append(r) } }
+        var all: [CohortLoadResult] { lock.withLock { items } }
+    }
+
+    // MARK: Opening and updating the index (ChiefOfStaffCohortLoader)
+
+    /// A real ready result from the fixture tower, and a copy of it as a later revision (the agent changed the index).
+    private func readyPair() async throws -> (CohortLoadResult, CohortLoadResult) {
+        let (service, _) = try await service(makeTower())
+        let base = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        guard case .ready(let channel, let epoch, let job, let jobV, let ontology, _, let corrections, let corrV, let profile) = base else { XCTFail("not ready"); throw CancellationError() }
+        return (base, .ready(channel: channel, assignmentEpoch: epoch, jobStatus: job, jobStatusVersionId: jobV, ontology: ontology, ontologyVersionId: "newer",
+                             corrections: corrections, correctionsVersionId: corrV, tableProfileVersion: profile))
+    }
+
+    @MainActor private func revision(_ loader: ChiefOfStaffCohortLoader) -> String? { if case .ready(let c) = loader.state { return c.revision }; return nil }
+
+    @MainActor func testAnOpenedIndexStaysOnScreenWhileItIsUpdatedAndNothingBlanksIt() async throws {
+        let (old, newer) = try await readyPair()
+        let loader = ChiefOfStaffCohortLoader()
+        let seen = StateLog()
+        let source = ChiefOfStaffCohortSource(cached: { old }, read: { _ in
+            await MainActor.run { seen.add(loader) }       // the moment the request is in flight
+            try await Task.sleep(for: .milliseconds(50))
+            return newer
+        })
+        await loader.load(source: source, epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(seen.ready, [true], "the stored index was on screen before the request, with the update indicated")
+        XCTAssertEqual(seen.freshness, [.updating])
+        XCTAssertNotEqual(revision(loader), ChiefOfStaffReadyCohort.revisionOf(old), "the update replaced it")
+        XCTAssertEqual(loader.freshness, .idle)
+        let afterUpdate = revision(loader)
+        // Coming back to the screen: it is ready at once, never idle or loading, however long the update takes.
+        let again = StateLog()
+        let slow = ChiefOfStaffCohortSource(cached: { old }, read: { _ in await MainActor.run { again.add(loader) }; return newer })
+        await loader.load(source: slow, epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(again.ready, [true])
+        XCTAssertEqual(revision(loader), afterUpdate, "an unchanged update left the index exactly as it was")
+    }
+
+    @MainActor func testAFailedOrSlowUpdateKeepsTheIndexAndOnlyADefiniteAnswerReplacesIt() async throws {
+        let (old, _) = try await readyPair()
+        let loader = ChiefOfStaffCohortLoader()
+        await loader.load(source: ChiefOfStaffCohortSource(cached: { old }, read: { _ in old }), epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        let shown = revision(loader)
+        XCTAssertNotNil(shown)
+        // The network is gone: the index stays, the update is marked failed.
+        await loader.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { _ in throw URLError(.notConnectedToInternet) }), epoch: 1, isCurrent: { true }, describe: { _ in "offline" })
+        XCTAssertEqual(revision(loader), shown); XCTAssertEqual(loader.freshness, .failed("offline"))
+        // The server could not be confirmed (a transient code): same.
+        await loader.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { _ in .indexUnavailable(.unavailable("http_503")) }), epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(revision(loader), shown); XCTAssertEqual(loader.freshness, .failed("Topic index is unavailable"))
+        // A later successful update clears the failure.
+        await loader.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { _ in old }), epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(loader.freshness, .idle)
+        // A definite answer is shown: the tables are no longer the active storage.
+        await loader.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { _ in .indexUnavailable(.notActive(phase: "imported")) }), epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(loader.state, .indexUnavailable(.notActive(phase: "imported")))
+        // With nothing stored the first load shows a spinner state, and a failure is an error with no index to keep.
+        let fresh = ChiefOfStaffCohortLoader()
+        await fresh.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { _ in throw URLError(.timedOut) }), epoch: 1, isCurrent: { true }, describe: { _ in "timed out" })
+        XCTAssertEqual(fresh.state, .error("timed out"))
+    }
+
+    @MainActor func testAFirstLoadShowsTopicsFromAPartialAnswerAndALatePartialNeverReplacesTheFinal() async throws {
+        let (partial, final) = try await readyPair()
+        let loader = ChiefOfStaffCohortLoader()
+        let states = StateLog()
+        let source = ChiefOfStaffCohortSource(cached: { nil }, read: { progress in
+            await MainActor.run { states.add(loader) }
+            progress(partial)
+            try await Task.sleep(for: .milliseconds(100))
+            await MainActor.run { states.add(loader) }
+            return final
+        })
+        await loader.load(source: source, epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        XCTAssertEqual(states.ready, [false, true], "loading before the partial arrived, the partial's topics on screen before the final")
+        XCTAssertEqual(revision(loader), ChiefOfStaffReadyCohort.revisionOf(final))
+        // A partial that arrives after the final is dropped.
+        let late = ChiefOfStaffCohortLoader()
+        await late.load(source: ChiefOfStaffCohortSource(cached: { nil }, read: { progress in
+            Task { try? await Task.sleep(for: .milliseconds(150)); progress(partial) }
+            return final
+        }), epoch: 1, isCurrent: { true }, describe: { $0.localizedDescription })
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(revision(late), ChiefOfStaffReadyCohort.revisionOf(final))
+    }
+
+    @MainActor final class StateLog {
+        var ready: [Bool] = [], freshness: [ChiefOfStaffFreshness] = [], revisions: [String?] = []
+        func add(_ loader: ChiefOfStaffCohortLoader) {
+            if case .ready(let c) = loader.state { ready.append(true); revisions.append(c.revision) } else { ready.append(false); revisions.append(nil) }
+            freshness.append(loader.freshness)
+        }
     }
 }

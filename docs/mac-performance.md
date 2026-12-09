@@ -204,3 +204,16 @@ thread at 1.10 seconds; the final run passed an explicit 1.5-second all-screen b
 replace the stricter SQL-work and queued-reader regression gates or establish a rich-layout improvement.
 The harness caps Home/channel Deck and plain-thread query budgets at one second even when the supplied all-screen
 budget is higher; native picker readiness also keeps its one-second deadline.
+
+## Chief of Staff Topics (Mac source build 226)
+
+Opening Topics renders the index stored on this device, then updates it by `changed_at` delta in the background; see "Opening Topics from the local copy" in `chief-of-staff-tables.md`. Measured (debug builds, synthetic 961 topics / 3,184 evidence rows, `-AmbulandoMacThreadRegression -AmbulandoMacOntologyCheck`):
+
+| | Build 225 | Build 226 |
+| --- | --- | --- |
+| Tree: data handed to view until opened (two runs) | 223-241 ms, 0.65-0.76 s main-thread stall | 37-39 ms, no stall |
+| Open one branch | 354-445 ms | 218-239 ms |
+| Tree lookups for all topics (core test) | 2.33 s | 0.005 s |
+| Search "reason 42" (core test) | 43 ms | 14 ms |
+
+Network (live NStack, one agent identity): a 200-row page is 0.37 s; build 225 made about 60 serial requests per open. Build 226: warm open 0 requests before anything is shown; update is capabilities, status, one query per table in parallel, status (about 6 requests, 4 of them concurrent); a cold first load is the 21 pages read 4 tables wide with topics shown first. Not measured: a cold first load against the live index from the Mac app (no Pete identity here).

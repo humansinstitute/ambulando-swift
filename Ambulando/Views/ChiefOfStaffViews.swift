@@ -245,15 +245,6 @@ struct ChiefOfStaffTopicsView: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
 
-    @State private var query = ""
-    @State private var section = "products"
-    @State private var kindFilter = ""
-    @State private var platformFilter = ""
-    @State private var recentFirst = false
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var includeArchived = false
-    @State private var selectedTopicId: String?
-
     private var cos: ChiefOfStaffModel? { model.chiefOfStaffModel(for: workspace) }
 
     var body: some View {
@@ -275,8 +266,9 @@ struct ChiefOfStaffTopicsView: View {
                 .accessibilityIdentifier("cos.topics.refresh")
             }
         }
+        // Opening the screen shows what is stored, then updates in the background; it never restarts a load that is already running.
         .task(id: "\(model.connection?.id ?? ""):\(workspace.id)") {
-            await cos?.refresh(verifyAcl: false)
+            await cos?.refresh(verifyAcl: false, force: false)
         }
     }
 
@@ -345,117 +337,176 @@ struct ChiefOfStaffTopicsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let cohort):
-            readySplit(cos, assignment: assignment, cohort: cohort)
+            ChiefOfStaffTopicBrowser(cos: cos, assignmentName: assignment.assignedDisplayName ?? "Chief of Staff", cohort: cohort,
+                                     viewerNpub: model.connection?.signerNpub ?? "")
+        }
+    }
+}
+
+// MARK: - Topic browser
+
+/// The ready Topics screen. Everything it needs from the index is prepared (`cohort.index`) before it appears, and what depends on the search
+/// and filters is computed once per change (`BrowseMemo`), so a redraw for any other reason costs nothing.
+struct ChiefOfStaffTopicBrowser: View {
+    let cos: ChiefOfStaffModel
+    let assignmentName: String
+    let cohort: ChiefOfStaffModel.ReadyCohort
+    let viewerNpub: String
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var memo = BrowseMemo()
+
+    struct Derived {
+        let hierarchy: ChiefOfStaffHierarchy
+        let filtered: [ChiefOfStaffTopic]
+        let searching: Bool
+        let allReview: Bool
+    }
+
+    /// Holds the last result for the inputs it was computed from. A reference type so that filling it during `body` does not invalidate the view.
+    final class BrowseMemo {
+        private var key = ""
+        private var value: Derived?
+        func derived(_ key: String, _ compute: () -> Derived) -> Derived {
+            if key == self.key, let value { return value }
+            let next = compute()
+            self.key = key; value = next
+            return next
         }
     }
 
-    @ViewBuilder private func readySplit(
-        _ cos: ChiefOfStaffModel,
-        assignment: ChiefOfStaffAssignment,
-        cohort: ChiefOfStaffModel.ReadyCohort
-    ) -> some View {
-        let browseTopics = ChiefOfStaffOntologyLogic.filterTopics(
-            includeArchived ? cohort.applied.topics : cohort.applied.topics.filter { !$0.archived }, recentFirst: recentFirst)
-        let hierarchy = ChiefOfStaffHierarchy(topics: browseTopics)
-        let matches = ChiefOfStaffOntologyLogic.searchTopics(
-            topics: cohort.applied.topics,
-            evidence: cohort.applied.evidence,
-            query: query,
-            includeArchived: includeArchived
-        )
-        let filtered = ChiefOfStaffOntologyLogic.filterTopics(matches, role: kindFilter, platform: platformFilter, recentFirst: recentFirst)
-        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !kindFilter.isEmpty || !platformFilter.isEmpty
+    private func derive(_ state: ChiefOfStaffBrowseState) -> Derived {
+        let key = [cohort.revision, state.includeArchived ? "1" : "0", state.recentFirst ? "1" : "0", state.query, state.kindFilter, state.platformFilter].joined(separator: "\u{1f}")
+        return memo.derived(key) {
+            let index = cohort.index
+            let browse = ChiefOfStaffOntologyLogic.filterTopics(state.includeArchived ? index.topics : index.topics.filter { !$0.archived }, recentFirst: state.recentFirst)
+            let searching = !state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.kindFilter.isEmpty || !state.platformFilter.isEmpty
+            let matches = index.search(query: state.query, includeArchived: state.includeArchived)
+            let filtered = searching ? ChiefOfStaffOntologyLogic.filterTopics(matches, role: state.kindFilter, platform: state.platformFilter, recentFirst: state.recentFirst) : browse
+            return Derived(hierarchy: ChiefOfStaffHierarchy(topics: browse), filtered: filtered, searching: searching,
+                           allReview: !browse.isEmpty && browse.allSatisfy { $0.role == "review" })
+        }
+    }
 
-        let activeTopic = cohort.applied.topics.first(where: { $0.id == selectedTopicId })
-
+    var body: some View {
+        @Bindable var state = cos.browse
+        let derived = derive(state)
+        let index = cohort.index
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Label(assignment.assignedDisplayName ?? "Chief of Staff", systemImage: "person.badge.shield.checkmark")
+                Label(assignmentName, systemImage: "person.badge.shield.checkmark")
                     .font(.amb(.subheadline).weight(.semibold))
                 Text(cos.statusLabel)
                     .font(.amb(.caption).weight(.medium))
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Amb.muted, in: Capsule())
+                freshnessIndicator
                 Spacer()
-                Text("Private: you and your Chief of Staff · NStack tables")
+                Text("Private: you and your Chief of Staff · NStack tables · Build \(Self.build)")
                     .font(.amb(.caption2))
                     .foregroundStyle(Amb.mutedForeground)
+                    .accessibilityIdentifier("cos.topics.build")
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             .background(Amb.card)
             Divider()
-
-            topicPanes(cos, cohort: cohort, hierarchy: hierarchy, filtered: filtered, searching: searching, activeTopic: activeTopic)
+            panes(state: state, derived: derived, index: index)
         }
-        .onChange(of: browseTopics.map(\.role), initial: true) { _, roles in
-            if !roles.isEmpty, roles.allSatisfy({ $0 == "review" }), section == "products" { section = "review" }
+        .onChange(of: derived.allReview, initial: true) { _, allReview in
+            if allReview, state.section == "products" { state.section = "review" }
         }
     }
 
-    private func topicPanes(_ cos: ChiefOfStaffModel, cohort: ChiefOfStaffModel.ReadyCohort, hierarchy: ChiefOfStaffHierarchy, filtered: [ChiefOfStaffTopic], searching: Bool, activeTopic: ChiefOfStaffTopic?) -> some View {
+    private static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?" }
+
+    /// Unobtrusive: the index on screen is never replaced by a spinner, only annotated.
+    @ViewBuilder private var freshnessIndicator: some View {
+        switch cos.freshness {
+        case .idle:
+            EmptyView()
+        case .updating:
+            HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("Updating…").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("cos.topics.updating")
+        case .failed(let reason):
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.circle").foregroundStyle(Amb.warning)
+                Text("Showing saved topics. Could not update: \(reason)").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
+                Button("Retry") { Task { await cos.refresh(verifyAcl: false) } }.buttonStyle(.borderless).font(.amb(.caption2))
+                    .accessibilityIdentifier("cos.topics.updateRetry")
+            }
+            .accessibilityIdentifier("cos.topics.updateFailed")
+        }
+    }
+
+    private func panes(state: ChiefOfStaffBrowseState, derived: Derived, index: ChiefOfStaffTopicIndex) -> some View {
+        @Bindable var state = state
         let layout = sizeClass == .compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        TextField("Search topics, aliases, or evidence…", text: $query)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityIdentifier("cos.topics.search")
-                        #if os(macOS)
-                        Toggle("Archived", isOn: $includeArchived)
-                            .toggleStyle(.checkbox)
-                            .font(.amb(.caption))
-                        #else
-                        Toggle("Archived", isOn: $includeArchived)
-                            .font(.amb(.caption))
-                        #endif
-                    }
-                    .padding(10)
-                    Divider()
-                    VStack(spacing: 8) {
-                        Picker("Browse", selection: $section) {
-                            Text("Products").tag("products")
-                            Text("Lasting aims").tag("aims")
-                            Text("Unplaced / review").tag("review")
-                        }.pickerStyle(.menu)
-                        HStack {
-                            Picker("Kind", selection: $kindFilter) {
-                                Text("All kinds").tag("")
-                                ForEach(ChiefOfStaffTopic.organisationRoles, id: \.self) { Text($0.replacingOccurrences(of: "_", with: " ").capitalized).tag($0) }
-                            }
-                            Picker("Platform", selection: $platformFilter) {
-                                Text("All platforms").tag("")
-                                ForEach(Array(Set(cohort.applied.topics.flatMap(\.platforms))).sorted(), id: \.self) { Text($0).tag($0) }
-                            }
-                        }
-                        Toggle("Recent meaningful activity first", isOn: $recentFirst).font(.amb(.caption))
-                        if cohort.applied.topics.allSatisfy({ $0.role == "review" }) {
-                            Text("Organisation is awaiting review or a rebuilt index. Existing topics and evidence remain searchable in Unplaced / review.").font(.amb(.caption)).foregroundStyle(.secondary)
-                        }
-                    }.padding(10)
-                    ChiefOfStaffTopicTreeList(hierarchy: hierarchy, filtered: filtered, searching: searching,
-                                              section: section, selectedTopicId: $selectedTopicId,
-                                              contextHierarchy: ChiefOfStaffHierarchy(topics: cohort.applied.topics))
-
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    TextField("Search topics, aliases, or evidence…", text: $state.query)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("cos.topics.search")
+                    #if os(macOS)
+                    Toggle("Archived", isOn: $state.includeArchived)
+                        .toggleStyle(.checkbox)
+                        .font(.amb(.caption))
+                    #else
+                    Toggle("Archived", isOn: $state.includeArchived)
+                        .font(.amb(.caption))
+                    #endif
                 }
-                .frame(minWidth: sizeClass == .compact ? 0 : 260, idealWidth: 320, maxWidth: sizeClass == .compact ? .infinity : 400)
-
+                .padding(10)
                 Divider()
-
-                if let topic = activeTopic {
-                    ChiefOfStaffTopicDetailView(
-                        cos: cos,
-                        topic: topic,
-                        allTopics: cohort.applied.topics,
-                        evidence: cohort.applied.evidence.filter { $0.topicId == topic.id },
-                        viewerNpub: model.connection?.signerNpub ?? "",
-                        onSelectTopic: { selectedTopicId = $0 }
-                    )
-                    .id(topic.id)
-                } else {
-                    ContentUnavailableView("Select a topic", systemImage: "books.vertical")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                VStack(spacing: 8) {
+                    Picker("Browse", selection: $state.section) {
+                        Text("Products").tag("products")
+                        Text("Lasting aims").tag("aims")
+                        Text("Unplaced / review").tag("review")
+                    }.pickerStyle(.menu)
+                    HStack {
+                        Picker("Kind", selection: $state.kindFilter) {
+                            Text("All kinds").tag("")
+                            ForEach(ChiefOfStaffTopic.organisationRoles, id: \.self) { Text($0.replacingOccurrences(of: "_", with: " ").capitalized).tag($0) }
+                        }
+                        Picker("Platform", selection: $state.platformFilter) {
+                            Text("All platforms").tag("")
+                            ForEach(index.platforms, id: \.self) { Text($0).tag($0) }
+                        }
+                    }
+                    Toggle("Recent meaningful activity first", isOn: $state.recentFirst).font(.amb(.caption))
+                    if index.allReview {
+                        Text("Organisation is awaiting review or a rebuilt index. Existing topics and evidence remain searchable in Unplaced / review.").font(.amb(.caption)).foregroundStyle(.secondary)
+                    }
+                }.padding(10)
+                ChiefOfStaffTopicTreeList(hierarchy: derived.hierarchy, filtered: derived.filtered, searching: derived.searching,
+                                          section: state.section, selectedTopicId: $state.selectedTopicId,
+                                          contextHierarchy: index.hierarchy)
             }
+            .frame(minWidth: sizeClass == .compact ? 0 : 260, idealWidth: 320, maxWidth: sizeClass == .compact ? .infinity : 400)
+
+            Divider()
+
+            if let topic = state.selectedTopicId.flatMap({ index.topicById[$0] }) {
+                ChiefOfStaffTopicDetailView(
+                    cos: cos,
+                    topic: topic,
+                    allTopics: index.topics,
+                    hierarchy: index.hierarchy,
+                    evidence: index.evidenceByTopic[topic.id] ?? [],
+                    evidenceLoading: cos.freshness == .updating,
+                    viewerNpub: viewerNpub,
+                    onSelectTopic: { state.selectedTopicId = $0 }
+                )
+                .id(topic.id)
+            } else {
+                ContentUnavailableView("Select a topic", systemImage: "books.vertical")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
     }
 }
 
@@ -474,7 +525,8 @@ struct ChiefOfStaffTopicTreeList: View {
             if searching {
                 ForEach(filtered) { topic in topicRow(topic, hierarchy: hierarchy, showPath: true) }
             } else {
-                let roots = hierarchy.roots(in: section).filter { topic in filtered.contains { $0.id == topic.id } }
+                let shown = Set(filtered.map(\.id))
+                let roots = hierarchy.roots(in: section).filter { shown.contains($0.id) }
                 if roots.isEmpty { Text("No topics in this view").foregroundStyle(.secondary) }
                 ForEach(roots) { topic in topicBranch(topic, hierarchy: hierarchy, depth: 0) }
             }
@@ -531,7 +583,9 @@ private struct ChiefOfStaffTopicDetailView: View {
     let cos: ChiefOfStaffModel
     let topic: ChiefOfStaffTopic
     let allTopics: [ChiefOfStaffTopic]
+    let hierarchy: ChiefOfStaffHierarchy
     let evidence: [ChiefOfStaffEvidence]
+    let evidenceLoading: Bool
     let viewerNpub: String
     let onSelectTopic: (String) -> Void
 
@@ -573,7 +627,7 @@ private struct ChiefOfStaffTopicDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(ChiefOfStaffHierarchy(topics: allTopics).path(topic)).font(.amb(.caption)).foregroundStyle(.secondary)
+                    Text(hierarchy.path(topic)).font(.amb(.caption)).foregroundStyle(.secondary)
                     Text(topic.roleLabel + " · " + topic.classificationLabel).font(.amb(.subheadline))
                     if let rationale = topic.classification["rationale"] as? String, !rationale.isEmpty { Text(rationale).font(.amb(.caption)) }
                     provenanceView(topic.classification, title: "Classification evidence")
@@ -608,7 +662,7 @@ private struct ChiefOfStaffTopicDetailView: View {
                         Text("A continuing aim. Contribution links describe purpose; they do not establish success.").font(.amb(.caption)).foregroundStyle(.secondary)
                         ForEach(allTopics.filter { candidate in candidate.relationships.contains { ($0["type"] as? String) == "contributes_to" && ($0["target_topic_id"] as? String) == topic.id } }) { contributor in
                             Button(contributor.name) { onSelectTopic(contributor.id) }.buttonStyle(.borderless).font(.amb(.caption))
-                            Text(ChiefOfStaffHierarchy(topics: allTopics).path(contributor)).font(.amb(.caption)).foregroundStyle(.secondary)
+                            Text(hierarchy.path(contributor)).font(.amb(.caption)).foregroundStyle(.secondary)
                             if let link = contributor.relationships.first(where: { ($0["type"] as? String) == "contributes_to" && ($0["target_topic_id"] as? String) == topic.id }) {
                                 provenanceView(link, title: "Contribution evidence")
                             }
@@ -658,7 +712,10 @@ private struct ChiefOfStaffTopicDetailView: View {
                 Text("Supporting Evidence (\(evidence.count))")
                     .font(.amb(.headline))
 
-                if evidence.isEmpty {
+                if evidence.isEmpty && evidenceLoading {
+                    Text("Evidence is still loading…").accessibilityIdentifier("cos.topic.evidenceLoading")
+                        .font(.amb(.caption)).foregroundStyle(.secondary)
+                } else if evidence.isEmpty {
                     Text("No active supporting evidence for this topic.")
                         .font(.amb(.subheadline))
                         .foregroundStyle(.secondary)

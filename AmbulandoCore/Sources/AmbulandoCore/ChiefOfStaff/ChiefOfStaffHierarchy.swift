@@ -40,14 +40,28 @@ public extension ChiefOfStaffTopic {
 }
 
 /// A derived browsing projection, never a mutation of record identity or classification.
+///
+/// Review reasons and children are computed once when the projection is built, so drawing a row or expanding a branch is a lookup
+/// instead of a scan of every topic (a 1,000-topic index was walked once per row before).
 public struct ChiefOfStaffHierarchy: Sendable {
     public let topics: [ChiefOfStaffTopic]
     private let byId: [String: ChiefOfStaffTopic]
+    private let reasons: [String: String]
+    private let childrenByParent: [String: [ChiefOfStaffTopic]]
     public init(topics: [ChiefOfStaffTopic]) {
         self.topics = topics
-        byId = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byId = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        self.byId = byId
+        var reasons: [String: String] = [:]
+        for topic in topics { if let reason = Self.reason(topic, byId) { reasons[topic.id] = reason } }
+        self.reasons = reasons
+        var children: [String: [ChiefOfStaffTopic]] = [:]
+        for topic in topics where reasons[topic.id] == nil && topic.role != "lasting_aim" {
+            if let parent = topic.broaderTopicId { children[parent, default: []].append(topic) }
+        }
+        childrenByParent = children
     }
-    public func reviewReason(_ topic: ChiefOfStaffTopic) -> String? {
+    private static func reason(_ topic: ChiefOfStaffTopic, _ byId: [String: ChiefOfStaffTopic]) -> String? {
         if topic.role == "review" || !ChiefOfStaffTopic.organisationRoles.contains(topic.role) { return "Classification needs review" }
         if topic.role == "lasting_aim", topic.broaderTopicId != nil { return "Aim home needs review" }
         var visited: Set<String> = [topic.id]
@@ -62,6 +76,10 @@ public struct ChiefOfStaffHierarchy: Sendable {
         if topic.role == "activity" && topic.broaderTopicId == nil { return "Subject home needs review" }
         return nil
     }
+    public func reviewReason(_ topic: ChiefOfStaffTopic) -> String? {
+        if byId[topic.id] != nil { return reasons[topic.id] }
+        return Self.reason(topic, byId)
+    }
     public func path(_ topic: ChiefOfStaffTopic) -> String {
         var names = [topic.name], visited: Set<String> = [topic.id], current = topic
         while let id = current.broaderTopicId, visited.insert(id).inserted, let parent = byId[id] {
@@ -69,14 +87,49 @@ public struct ChiefOfStaffHierarchy: Sendable {
         }
         return names.joined(separator: " › ")
     }
-    public func children(of id: String) -> [ChiefOfStaffTopic] {
-        topics.filter { $0.broaderTopicId == id && reviewReason($0) == nil && $0.role != "lasting_aim" }
-    }
+    public func children(of id: String) -> [ChiefOfStaffTopic] { childrenByParent[id] ?? [] }
     public func roots(in section: String) -> [ChiefOfStaffTopic] {
         topics.filter {
             if section == "aims" { return $0.role == "lasting_aim" }
-            if section == "review" { return reviewReason($0) != nil }
-            return $0.role != "lasting_aim" && $0.broaderTopicId == nil && reviewReason($0) == nil
+            if section == "review" { return reasons[$0.id] != nil }
+            return $0.role != "lasting_aim" && $0.broaderTopicId == nil && reasons[$0.id] == nil
+        }
+    }
+}
+
+/// Everything the Topics screen derives from one applied index, built once off the main thread when the index changes
+/// (not in view bodies): lookups by topic, evidence grouped by topic, the platform list, the hierarchy over all topics and search text.
+public struct ChiefOfStaffTopicIndex: Sendable {
+    public let topics: [ChiefOfStaffTopic]
+    public let evidence: [ChiefOfStaffEvidence]
+    public let topicById: [String: ChiefOfStaffTopic]
+    public let evidenceByTopic: [String: [ChiefOfStaffEvidence]]
+    public let platforms: [String]
+    public let allReview: Bool
+    public let hierarchy: ChiefOfStaffHierarchy
+    private let evidenceText: [String: [String]]
+
+    public init(applied: ChiefOfStaffAppliedOntology) {
+        topics = applied.topics
+        evidence = applied.evidence
+        topicById = Dictionary(applied.topics.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let grouped = Dictionary(grouping: applied.evidence, by: \.topicId)
+        evidenceByTopic = grouped
+        evidenceText = grouped.mapValues { $0.flatMap { [$0.sourceTitle.lowercased(), $0.explanation.lowercased()] } }
+        platforms = Array(Set(applied.topics.flatMap(\.platforms))).sorted()
+        allReview = applied.topics.allSatisfy { $0.role == "review" }
+        hierarchy = ChiefOfStaffHierarchy(topics: applied.topics)
+    }
+
+    /// Same matching as `ChiefOfStaffOntologyLogic.searchTopics`, over the prepared lookups.
+    public func search(query: String, includeArchived: Bool) -> [ChiefOfStaffTopic] {
+        let visible = includeArchived ? topics : topics.filter { !$0.archived }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return visible }
+        return visible.filter { t in
+            hierarchy.path(t).lowercased().contains(q) || t.role.lowercased().contains(q) || t.kind.lowercased().contains(q)
+                || t.description.lowercased().contains(q) || t.aliases.contains { $0.lowercased().contains(q) }
+                || (evidenceText[t.id] ?? []).contains { $0.contains(q) }
         }
     }
 }
