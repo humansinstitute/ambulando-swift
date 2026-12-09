@@ -68,7 +68,7 @@ public enum TypedChiefOfStaffState: Sendable, Equatable {
 }
 
 /// Reads a typed workspace's App Data installation (read-only `capabilities`). It never stages, registers or approves a manifest.
-/// Until the profile is ready the Chief of Staff screens keep reading the Files, so nothing changes for a workspace that has not approved.
+/// Until the profile is ready the Chief of Staff screens show a visible "not installed / needs approval" state; they never read the Files.
 public struct TypedChiefOfStaffInstaller: Sendable {
     let client: TowerClient
     let base: String

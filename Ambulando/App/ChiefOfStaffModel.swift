@@ -24,8 +24,6 @@ final class ChiefOfStaffModel {
         let ontology: ChiefOfStaffOntology
         let corrections: ChiefOfStaffCorrections
         let applied: ChiefOfStaffAppliedOntology
-        /// Where the index was read from: the Files, or the approved and cut-over NStack tables.
-        var storage: CohortStorage = .files
     }
 
     enum CohortState: Equatable {
@@ -33,6 +31,8 @@ final class ChiefOfStaffModel {
         case loading
         case restricted
         case pendingSetup(assignmentEpoch: Int)
+        /// The topic index tables cannot be shown (not installed, needs approval, not active, unconfirmable). Never a Files fallback.
+        case indexUnavailable(CohortIndexUnavailable)
         case ready(ReadyCohort)
         case error(String)
     }
@@ -97,6 +97,8 @@ final class ChiefOfStaffModel {
             return "Assigned · Checking index…"
         case .error:
             return "Assigned · Index error"
+        case .indexUnavailable(let why):
+            return "Assigned · \(why.title)"
         case .ready(let cohort):
             switch cohort.jobStatus.scheduleState {
             case "healthy": return "Healthy"
@@ -243,7 +245,9 @@ final class ChiefOfStaffModel {
                 cohortState = .restricted
             case .pendingSetup(let epoch):
                 cohortState = .pendingSetup(assignmentEpoch: epoch)
-            case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _, let storage, _):
+            case .indexUnavailable(let why):
+                cohortState = .indexUnavailable(why)
+            case .ready(let channel, let epoch, let jobStatus, _, let ontology, _, let corrections, _, _):
                 let applied = ontology.applyingCorrections(corrections.corrections)
                 cohortState = .ready(ReadyCohort(
                     channelId: channel.id,
@@ -251,8 +255,7 @@ final class ChiefOfStaffModel {
                     jobStatus: jobStatus,
                     ontology: ontology,
                     corrections: corrections,
-                    applied: applied,
-                    storage: storage
+                    applied: applied
                 ))
             }
         } catch is CancellationError {
@@ -342,8 +345,7 @@ final class ChiefOfStaffModel {
                     jobStatus: existing.jobStatus,
                     ontology: existing.ontology,
                     corrections: updated,
-                    applied: applied,
-                    storage: existing.storage
+                    applied: applied
                 ))
             }
             actionNotice = "Correction saved."

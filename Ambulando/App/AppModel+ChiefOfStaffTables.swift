@@ -44,7 +44,7 @@ extension AppModel {
 
     /// The owner's explicit approval of exactly `profile`, called only from the review dialog's confirming action. Stage over Inbox
     /// version 3, require Tower to hold exactly the bundled digest, approve that version and read the installation back. Returns a
-    /// message only when the update was NOT approved (nothing changed). Reading stays on the Files until a cohort is cut over.
+    /// message only when the update was NOT approved (nothing changed). The index shows only from the tables once the cohort status row is active.
     func approveChiefOfStaffTables(_ target: ChiefOfStaffTablesTarget, profile: TypedChiefOfStaffPackage.Profile) async -> String? {
         guard target.viewerIsOwner, stillCurrent(target) else { return "Only the workspace owner can approve this update." }
         do { _ = try await target.runtime.engine.perform("typed-cos-approve", priority: .user) { try await target.typed.approveChiefOfStaff(profile) } }

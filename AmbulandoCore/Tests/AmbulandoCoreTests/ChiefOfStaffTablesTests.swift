@@ -3,7 +3,7 @@ import XCTest
 @testable import AmbulandoCore
 
 /// The Swift reader of the Chief of Staff topic index tables, against rows written by Android's `scripts/chief-of-staff` (the fixture is
-/// produced by that code's own tests and is byte-identical here): keyset reads, the two cutover gates, correction rows, the frozen-Files guard.
+/// produced by that code's own tests and is byte-identical here): keyset reads, the visible not-ready states, correction rows, and that the Files are never read.
 final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
     let ws = "11111111-1111-4111-8111-111111111111"
     let scopeId = "33333333-3333-4333-8333-333333333333"
@@ -56,7 +56,7 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
     }
 
-    /// An in-process Tower: the cohort channel, grants and members, the App Data installation, the five tables and the frozen Files.
+    /// An in-process Tower: the cohort channel, grants and members, the App Data installation, and the five tables. Any Files request would 404 and is asserted absent.
     final class Tower: @unchecked Sendable {
         let lock = NSLock()
         var phase: String? = "active"
@@ -64,7 +64,6 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         var installedSha: String
         var capabilitiesStatus = 200
         var evidenceExtra: [[String: Any]] = []
-        var filesMarkerTables = false
         var rows: [String: [[String: Any]]] = [:]
         var inserts: [[String: Any]] = []
         var requests: [String] = []
@@ -77,34 +76,6 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         var log: [String] { lock.withLock { requests } }
     }
 
-    private func fileObject(_ id: String, kind: String, mime: String, bytes: Data) -> [String: Any] {
-        ["id": id, "workspace_id": ws, "channel_id": channelId, "display_name": "x", "content_type": mime,
-         "current_version_id": "88888888-8888-4888-8888-888888888881", "created_by_actor_id": ownerActor, "created_by_actor_npub": ownerNpub,
-         "current_version": ["id": "88888888-8888-4888-8888-888888888881", "created_by_actor_id": ownerActor, "created_by_actor_npub": ownerNpub],
-         "metadata": ChiefOfStaffContract.cohortFileMetadata(kind: kind, workspaceId: ws, appNpub: appNpub, ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: 1),
-         "object": ["storage_object": ["sha256_hex": SHA256Hex.of(bytes), "size_bytes": bytes.count, "is_public": false]]]
-    }
-
-    private func fileBytes(_ kind: String, tables: Bool) throws -> Data {
-        let doc: [String: Any]
-        switch kind {
-        case "job_status":
-            var d: [String: Any] = ["schema": ChiefOfStaffContract.schemaJobStatus, "schema_version": 1, "workspace_id": ws, "workspace_owner_npub": ownerNpub, "app_npub": appNpub,
-                                    "cohort_id": cohortId, "assignment_epoch": 1, "bound_agent_npub": agentNpub, "assignment_revision_seen": 1, "schedule_state": "healthy",
-                                    "updated_at": "2026-12-04T00:00:00Z", "topic_count": 0, "evidence_count": 0, "coverage": [String: Any]()]
-            if tables { d["storage"] = ["mode": "tables"] }
-            doc = d
-        case "ontology":
-            doc = ["schema": ChiefOfStaffContract.schemaOntology, "schema_version": 1, "workspace_id": ws, "workspace_owner_npub": ownerNpub, "app_npub": appNpub,
-                   "cohort_id": cohortId, "agent_npub": agentNpub, "snapshot_revision": 1, "assignment_revision_seen": 1, "generated_at": "2026-12-04T00:00:00Z",
-                   "coverage": [String: Any](), "topics": [Any](), "evidence": [Any]()]
-        default:
-            doc = ["schema": ChiefOfStaffContract.schemaCorrections, "schema_version": 1, "workspace_id": ws, "workspace_owner_npub": ownerNpub, "app_npub": appNpub,
-                   "cohort_id": cohortId, "assignment_epoch": 1, "corrections": [Any](), "updated_at": "2026-12-04T00:00:00Z"]
-        }
-        return try ChiefOfStaffEnvelope.encode(doc)
-    }
-
     private func makeTower(version: Int64? = nil, sha: String? = nil) -> Tower {
         let tower = Tower(version: version ?? profile.version, sha: sha ?? profile.sha256)
         tower.rows = ["cos_topics": fixtureRows("topics"), "cos_evidence": fixtureRows("evidence"), "cos_corrections": fixtureRows("corrections"), "cos_coverage": fixtureRows("coverage")]
@@ -113,8 +84,6 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
 
     private func service(_ tower: Tower, viewer: String? = nil, tables: TypedChiefOfStaffPackage?? = nil) async throws -> (ChiefOfStaffService, StubTransport) {
         let dir = temporaryDirectory(); let identity = try await makeIdentity(directory: dir)
-        let fileIds = ["job_status": "77777777-7777-4777-8777-777777777770", "ontology": "77777777-7777-4777-8777-777777777771", "corrections": "77777777-7777-4777-8777-777777777772"]
-        let mimes = ["job_status": ChiefOfStaffContract.mimeJobStatus, "ontology": ChiefOfStaffContract.mimeOntology, "corrections": ChiefOfStaffContract.mimeCorrections]
         let package = self.package, profile = self.profile
         let transport = StubTransport { [self] request in
             let path = request.url!.path
@@ -174,16 +143,6 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
                 if let row = (tower.rows["cos_corrections"] ?? []).first(where: { $0["id"] as? String == key }) { return (200, ["row": row]) }
                 return (404, ["code": "unavailable"])
             }
-            if path.hasSuffix("/channels/\(channelId)/files") {
-                return (200, ["files": try ["job_status", "ontology", "corrections"].map { kind in
-                    var f = fileObject(fileIds[kind]!, kind: kind, mime: mimes[kind]!, bytes: try fileBytes(kind, tables: tower.filesMarkerTables))
-                    f.removeValue(forKey: "object"); return f
-                }])
-            }
-            for (kind, id) in fileIds {
-                if path.hasSuffix("/files/\(id)") { return (200, ["file": fileObject(id, kind: kind, mime: mimes[kind]!, bytes: try fileBytes(kind, tables: tower.filesMarkerTables))]) }
-                if path.hasSuffix("/files/\(id)/versions/88888888-8888-4888-8888-888888888881/object") { return (200, try fileBytes(kind, tables: tower.filesMarkerTables)) }
-            }
             return (404, [:])
         }
         let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: transport, signer: identity))
@@ -192,18 +151,17 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         return (service, transport)
     }
 
-    private func ready(_ result: CohortLoadResult, file: StaticString = #filePath, line: UInt = #line) throws -> (ChiefOfStaffOntology, ChiefOfStaffCorrections, ChiefOfStaffJobStatus, CohortStorage) {
-        guard case .ready(_, _, let jobStatus, _, let ontology, _, let corrections, _, _, let storage, _) = result else { XCTFail("not ready: \(result)", file: file, line: line); throw CancellationError() }
-        return (ontology, corrections, jobStatus, storage)
+    private func ready(_ result: CohortLoadResult, file: StaticString = #filePath, line: UInt = #line) throws -> (ChiefOfStaffOntology, ChiefOfStaffCorrections, ChiefOfStaffJobStatus) {
+        guard case .ready(_, _, let jobStatus, _, let ontology, _, let corrections, _, _) = result else { XCTFail("not ready: \(result)", file: file, line: line); throw CancellationError() }
+        return (ontology, corrections, jobStatus)
     }
 
     func testAnActiveCohortReadsFromTablesAndAssemblesTheDocumentsTheFilesHold() async throws {
         let tower = makeTower()
         let (service, _) = try await service(tower)
         let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
-        let (ontology, corrections, jobStatus, storage) = try ready(result)
-        XCTAssertEqual(storage, .tables)
-        if case .ready(_, _, _, _, _, _, _, _, _, _, let version) = result { XCTAssertEqual(version, profile.version) }
+        let (ontology, corrections, jobStatus) = try ready(result)
+        if case .ready(_, _, _, _, _, _, _, _, let version) = result { XCTAssertEqual(version, profile.version) }
         let expected = fixture["expected"] as! [String: Any]
         XCTAssertEqual(Set(ontology.topics.map(\.name)), ["Chief of Staff", "Platform Suite Architecture"])
         // The cross-language contract: every field of every record survives, including the unknown ones and the exact timestamps.
@@ -239,53 +197,43 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
             return row
         }
         let (service, _) = try await service(tower)
-        let (ontology, _, _, storage) = try ready(try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1))
-        XCTAssertEqual(storage, .tables)
+        let (ontology, _, _) = try ready(try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1))
         XCTAssertEqual(ontology.evidence.count, 452)
         XCTAssertEqual(tower.log.filter { $0.contains("tables/cos_evidence/query") }.count, 3)
     }
 
-    func testTablesAreNotUsedUntilTheOwnerApprovedAndTheCohortWasSwitched() async throws {
+    func testWhenTablesAreNotReadyAVisibleStateIsReturnedAndTheFilesAreNeverRead() async throws {
         func tower(_ configure: (Tower) -> Void) -> Tower { let t = makeTower(); configure(t); return t }
-        let notV4Sha = String(repeating: "a", count: 64)
-        let gates: [(String, Tower)] = [
-            ("not cut over", tower { $0.phase = "imported" }), ("never imported", tower { $0.phase = nil }),
-            ("manifest is Inbox v3", { let t = makeTower(version: 3, sha: TypedInboxPackage.reviewedVersion3Sha256); return t }()),
-            ("wrong digest", makeTower(sha: String(repeating: "b", count: 64))), ("unknown v4 digest", makeTower(version: 4, sha: notV4Sha)),
+        let gates: [(String, Tower, CohortLoadResult)] = [
+            ("not cut over", tower { $0.phase = "imported" }, .indexUnavailable(.notActive(phase: "imported"))),
+            ("never imported", tower { $0.phase = nil }, .pendingSetup(assignmentEpoch: 1)),
+            ("manifest is Inbox v3 awaiting approval", makeTower(version: 3, sha: TypedInboxPackage.reviewedVersion3Sha256), .indexUnavailable(.needsApproval)),
+            ("wrong digest", makeTower(sha: String(repeating: "b", count: 64)), .indexUnavailable(.unsupported)),
+            ("unreviewed v5", makeTower(version: 5, sha: String(repeating: "a", count: 64)), .indexUnavailable(.unsupported)),
+            ("server refuses", tower { $0.capabilitiesStatus = 503 }, .indexUnavailable(.unavailable("http_503"))),
         ]
-        for (name, tower) in gates {
+        for (name, tower, expected) in gates {
             let (service, _) = try await service(tower)
-            let (_, _, _, storage) = try ready(try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1))
-            XCTAssertEqual(storage, .files, name)
-            XCTAssertTrue(tower.log.allSatisfy { !$0.contains("tables/cos_topics/query") && !$0.contains("tables/cos_evidence/query") }, name)
+            let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+            if case .indexUnavailable(.unavailable) = expected, case .indexUnavailable(.unavailable) = result {} else { XCTAssertEqual(result, expected, name) }
+            XCTAssertTrue(tower.log.allSatisfy { !$0.contains("tables/cos_topics/query") && !$0.contains("tables/cos_evidence/query") && !$0.contains("/files") }, name)
         }
-        // A caller that does not pass the reviewed package (a generic workspace) makes no App Data request at all.
+        // A caller that does not pass the reviewed package (a generic workspace) is told the tables are not installed and makes no request at all.
         let plain = makeTower()
         let (service, _) = try await service(plain, tables: .some(nil))
-        let (_, _, _, storage) = try ready(try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1))
-        XCTAssertEqual(storage, .files)
-        XCTAssertTrue(plain.log.allSatisfy { !$0.contains("/api/v5/") })
+        let generic = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertEqual(generic, .indexUnavailable(.notInstalled))
+        XCTAssertTrue(plain.log.isEmpty)
+        XCTAssertEqual(CohortIndexUnavailable.notActive(phase: "imported").reasonCode, "storage_phase_imported")
+        XCTAssertFalse(CohortIndexUnavailable.needsApproval.message.isEmpty)
     }
 
-    func testAfterCutoverAFilesFallbackNeverPassesAsCurrent() async throws {
-        // The marker in the last job-status File says the index moved; unconfirmable tables must not show the frozen snapshot.
-        for tower in [makeTower(), makeTower(version: 3, sha: TypedInboxPackage.reviewedVersion3Sha256)] {
-            tower.filesMarkerTables = true
-            if tower.installedVersion == 4 { tower.capabilitiesStatus = 503 }
-            let (service, _) = try await service(tower)
-            do { _ = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1); XCTFail("read the frozen Files") }
-            catch ChiefOfStaffError.offline { /* retryable */ }
-        }
-        // A cutover rolled back between the two status reads fails retryably too (never a mix of storages) once the Files carry the marker.
-        let flip = makeTower(); flip.flipAfterStatusReads = 2; flip.filesMarkerTables = true
-        let (flipService, _) = try await service(flip)
-        do { _ = try await flipService.readCohort(agentNpub: agentNpub, assignmentEpoch: 1); XCTFail("mixed storages") }
-        catch ChiefOfStaffError.offline { }
-        // Before cutover the same transient failure simply reads the Files.
-        let before = makeTower(); before.capabilitiesStatus = 503
-        let (beforeService, _) = try await service(before)
-        let beforeRead = try await beforeService.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
-        XCTAssertEqual(try ready(beforeRead).3, .files)
+    func testACutoverRolledBackMidReadIsUnavailableNeverAMixOfStorages() async throws {
+        let flip = makeTower(); flip.flipAfterStatusReads = 2
+        let (service, _) = try await service(flip)
+        let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        XCTAssertEqual(result, .indexUnavailable(.unavailable("storage_changed_during_read")))
+        XCTAssertTrue(flip.log.allSatisfy { !$0.contains("/files") })
     }
 
     func testAnOutsiderIsRestrictedBeforeAnyTableIsRequested() async throws {

@@ -2,7 +2,7 @@
 
 Swift port of Android's table reader and the owner's in-app approval. The schema, tables, cutover gates and operator runbook are Android's and are described in its `docs/chief-of-staff-tables.md`; this note records what the Swift clients do. Ambulando owns the format; NStack supplies generic App Data v5, and no NStack endpoint, table or type was added.
 
-**Status: source only until the owner approves v4 and an operator cuts a cohort over.** Until both, every screen reads the Files exactly as before.
+**Status: tables only.** The topic index (Topics, Topic Reference, index status, corrections) is read ONLY from the `cos_*` tables. There is no Files fallback: when the tables are not installed, need the owner's approval, are not `storage_phase = active`, or cannot be confirmed, the screens show a visible state with a reason code and Retry (`CohortIndexUnavailable`). The assignment record (who the Chief of Staff is, runtime binding) is configuration, not index data, and stays a File.
 
 ## What ships
 
@@ -20,7 +20,7 @@ Swift port of Android's table reader and the owner's in-app approval. The schema
 2. The installed manifest is exactly the reviewed v4 (version and digest) and every table is active and verified under that profile header.
 3. This cohort's `cos_job_status` row exists in the cohort channel with `storage_phase = active`, and still does after the pages are read (a rollback mid-read yields a retryable failure, never a mix).
 
-Otherwise the Files are read. If the last Files job-status version carries `storage.mode = "tables"` (the cutover marker) and the tables cannot be confirmed, the read **fails retryably** ("moved to NStack tables … Try again shortly") instead of showing the frozen snapshot. Corrections append as insert-only `cos_corrections` rows (`cos-correction-<id>` mutation id, `expected_row_version: "0"`, idempotent on replay) and never touch the frozen Files.
+Otherwise `readCohort` returns `.indexUnavailable(reason)` (not installed, needs approval, unsupported manifest, `storage_phase` not active, or unconfirmable: `unavailable(code)`) and a missing status row is "index setup pending". A cutover rolled back mid-read is `unavailable(storage_changed_during_read)`. The Files are never read or shown. Corrections append as insert-only `cos_corrections` rows (`cos-correction-<id>` mutation id, `expected_row_version: "0"`, idempotent on replay) and never touch the frozen Files.
 
 ## Owner approval
 
@@ -36,7 +36,7 @@ The topic index card says "Private: you and your Chief of Staff": access control
 
 ## Not claimed
 
-Approving v4 does not move any index. `import-tables` / `cutover-tables` are operator commands (Android's `scripts/chief-of-staff`). Nothing here was exercised against a live NStack: tests use an in-process Tower and the cross-language fixture.
+Approving v4 does not move any index. `import-tables` / `cutover-tables` are operator commands (Android's `scripts/chief-of-staff`). Tests use an in-process Tower and the cross-language fixture; the parse of the live imported rows (952 topics, 3137 evidence, 1 correction) was also checked from a read-only database dump.
 
 ## The settings row always shows a state (Mac 224)
 

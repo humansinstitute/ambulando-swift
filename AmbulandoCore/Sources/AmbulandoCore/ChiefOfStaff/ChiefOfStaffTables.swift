@@ -1,24 +1,66 @@
 import Foundation
 
-/// Where a cohort's topic index is read from for this load.
-public enum CohortStorage: Sendable, Equatable { case files, tables }
+/// Why the topic index tables cannot be shown right now. The topic index is read ONLY from the tables: these are the visible states
+/// that replace it (never a Files fallback). Every state offers a Retry.
+public enum CohortIndexUnavailable: Sendable, Equatable {
+    /// Ambulando App Data (or this build's reviewed Chief of Staff tables) is not installed on this workspace.
+    case notInstalled
+    /// The owner has not approved the topic index update yet (Manage Workspace → NStack Schema).
+    case needsApproval
+    /// An installed manifest this build has no reviewed extension for.
+    case unsupported
+    /// The tables are installed but this cohort's `cos_job_status` row says `storage_phase` is not `active` (the cutover has not run).
+    case notActive(phase: String)
+    /// The server, network or approval could not be confirmed; retry. Carries a short machine code.
+    case unavailable(String)
+
+    public var title: String {
+        switch self {
+        case .notInstalled: "Topic index tables are not installed"
+        case .needsApproval: "Topic index update needs approval"
+        case .unsupported: "Topic index tables are not supported by this app version"
+        case .notActive: "Topic index is not on NStack tables yet"
+        case .unavailable: "Topic index is unavailable"
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .notInstalled: "This workspace has not installed the Chief of Staff topic index tables. The workspace owner can add them in Manage Workspace → NStack Schema."
+        case .needsApproval: "The workspace owner must approve the topic index update in Manage Workspace → NStack Schema before topics can be shown."
+        case .unsupported: "This workspace has a newer or unreviewed topic index schema. Update Ambulando, then try again."
+        case .notActive(let phase): "The topic index has not been switched to NStack tables for this Chief of Staff yet (state: \(phase.isEmpty ? "unknown" : phase))."
+        case .unavailable: "The topic index tables could not be reached or verified right now. Nothing is shown from older copies."
+        }
+    }
+
+    /// The short code shown beside the message so a failure can be diagnosed.
+    public var reasonCode: String {
+        switch self {
+        case .notInstalled: "not_installed"
+        case .needsApproval: "needs_approval"
+        case .unsupported: "unsupported_manifest"
+        case .notActive(let phase): "storage_phase_\(phase.isEmpty ? "missing" : phase)"
+        case .unavailable(let code): code
+        }
+    }
+}
 
 /// The Chief of Staff topic index as NStack App Data tables, read by keyset query (docs/chief-of-staff-tables.md).
 ///
-/// Tables are used only when the owner approved the exact reviewed manifest AND the cohort's `cos_job_status` row says
-/// `storage_phase = active` (the deliberate cutover). Otherwise the Files are read exactly as before. The rows are assembled into the
-/// same documents the Files hold, so the one parser, correction replay and UI serve both storages. This mirrors Android's
-/// `ChiefOfStaffTables` and reads the same cross-language fixture.
+/// The tables are the ONLY source of the index. When they are not installed, not approved, not active or cannot be confirmed, the read
+/// says so (`CohortIndexUnavailable`); it never falls back to the frozen Files. The rows are assembled into the same documents the
+/// parser, correction replay and UI already use. This mirrors Android's `ChiefOfStaffTables` and reads the same cross-language fixture.
 enum ChiefOfStaffTables {
     static let pageSize = 200
     static let maxPages = 400
     static let names = ["cos_topics", "cos_evidence", "cos_corrections", "cos_job_status", "cos_coverage"]
 
     enum Read {
-        /// Tables are not (yet) this cohort's storage: read the Files.
-        case notActive
-        /// Whether the tables are in use could not be confirmed (offline, server hiccup, or approval no longer verifiable).
-        case unconfirmed(String)
+        /// The tables cannot be shown (not installed, not approved, not active, or unconfirmable): a visible state, never the Files.
+        case unavailable(CohortIndexUnavailable)
+        /// The tables are installed and approved but this cohort has no status row yet: the index has not published.
+        case notPublished
         case active(Active)
     }
 
@@ -44,22 +86,24 @@ enum ChiefOfStaffTables {
         let state: TypedChiefOfStaffState
         do { state = try await TypedChiefOfStaffInstaller(client: client, workspaceId: workspaceId, appNpub: appNpub, package: package).state() }
         catch is CancellationError { throw CancellationError() }
-        catch { return .unconfirmed("network") }
+        catch { return .unavailable(.unavailable("network")) }
         let profileVersion: Int64
         switch state {
         case .ready(let version): profileVersion = version
-        case .unavailable(let code): return .unconfirmed(code)
-        default: return .notActive
+        case .unavailable(let code): return .unavailable(.unavailable(code))
+        case .notInstalled: return .unavailable(.notInstalled)
+        case .needsApproval: return .unavailable(.needsApproval)
+        case .unsupported: return .unavailable(.unsupported)
         }
         let header = String(profileVersion)
         let cohortId = ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: assignmentEpoch)
         let statusPath = "\(base(workspaceId, appNpub))/tables/cos_job_status/rows/\(rowId(cohortId: cohortId, logicalId: "current"))"
         let first = try await client.exchange(method: "GET", path: statusPath, appNpub: nil, jsonBody: nil, appDataManifestVersion: header)
-        if first.status == 404 { return .notActive }
-        guard (200...299).contains(first.status) else { return .unconfirmed("http_\(first.status)") }
-        guard let status = object(first.body)?["row"] as? [String: Any] else { return .unconfirmed("malformed_status_row") }
-        if status.text("container_id") != channelId || status.text("deleted_at") != nil { return .notActive }
-        if status.text("storage_phase") != "active" { return .notActive }
+        if first.status == 404 { return .notPublished }
+        guard (200...299).contains(first.status) else { return .unavailable(.unavailable("http_\(first.status)")) }
+        guard let status = object(first.body)?["row"] as? [String: Any] else { return .unavailable(.unavailable("malformed_status_row")) }
+        if status.text("container_id") != channelId || status.text("deleted_at") != nil { return .notPublished }
+        if status.text("storage_phase") != "active" { return .unavailable(.notActive(phase: status.text("storage_phase") ?? "")) }
 
         let topics = try await queryAll(client, workspaceId, appNpub, header, "cos_topics", channelId, order: "changed_at")
         let evidence = try await queryAll(client, workspaceId, appNpub, header, "cos_evidence", channelId, order: "changed_at")
@@ -68,7 +112,7 @@ enum ChiefOfStaffTables {
         // The status row is read first and again last: a cutover rolled back mid-read must not mix storages.
         let after = try await client.exchange(method: "GET", path: statusPath, appNpub: nil, jsonBody: nil, appDataManifestVersion: header)
         guard (200...299).contains(after.status), (object(after.body)?["row"] as? [String: Any])?.text("storage_phase") == "active" else {
-            return .unconfirmed("storage_changed_during_read")
+            return .unavailable(.unavailable("storage_changed_during_read"))
         }
 
         let coverageDoc = coverageDocument(coverage)

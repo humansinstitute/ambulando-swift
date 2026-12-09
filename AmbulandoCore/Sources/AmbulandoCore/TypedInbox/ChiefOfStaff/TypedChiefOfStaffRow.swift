@@ -21,7 +21,7 @@ public struct TypedChiefOfStaffRow: Equatable, Sendable {
             if let typedFailure {
                 return TypedChiefOfStaffRow(kind: .unavailable, message: "The topic index update cannot be checked on this workspace right now.", reasonCode: typedFailure, canRetry: true, offersReview: false)
             }
-            return TypedChiefOfStaffRow(kind: .notTyped, message: "This workspace is not ready for the topic index update yet, or keeps its topic index in Files.", reasonCode: "no_typed_runtime", canRetry: true, offersReview: false)
+            return TypedChiefOfStaffRow(kind: .notTyped, message: "This workspace is not ready for the topic index update yet, so its topic index is unavailable here.", reasonCode: "no_typed_runtime", canRetry: true, offersReview: false)
         }
         switch state {
         case nil:

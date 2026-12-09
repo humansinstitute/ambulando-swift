@@ -208,6 +208,12 @@ struct ChiefOfStaffManagementView: View {
                 Text("The assignment is saved, and background topic indexing has not published a snapshot for this assignment epoch yet.")
                     .font(.amb(.caption))
                     .foregroundStyle(.secondary)
+            case .indexUnavailable(let why):
+                Text(why.message).font(.amb(.caption)).foregroundStyle(Amb.warning)
+                    .accessibilityIdentifier("cos.admin.indexUnavailable")
+                Text("Reason: \(why.reasonCode)").font(.amb(.caption)).foregroundStyle(.secondary).textSelection(.enabled)
+                Button("Retry") { Task { await cos.refresh(verifyAcl: false) } }
+                    .accessibilityIdentifier("cos.admin.indexRetry")
             case .restricted:
                 Text("The living topic ontology is private to the workspace owner and the assigned Chief of Staff agent.")
                     .font(.amb(.caption))
@@ -321,12 +327,23 @@ struct ChiefOfStaffTopicsView: View {
                 systemImage: "clock.badge.checkmark",
                 description: Text("\(assignment.assignedDisplayName ?? "Chief of Staff") is assigned (revision \(assignment.assignmentRevision)), but the background index has not published a snapshot for this assignment yet.")
             )
+        case .indexUnavailable(let why):
+            VStack(spacing: 12) {
+                ContentUnavailableView(why.title, systemImage: "externaldrive.badge.exclamationmark", description: Text(why.message))
+                Text("Reason: \(why.reasonCode)").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).textSelection(.enabled)
+                    .accessibilityIdentifier("cos.topics.reason")
+                Button("Retry") { Task { await cos.refresh(verifyAcl: false) } }
+                    .accessibilityIdentifier("cos.topics.retry")
+                ChiefOfStaffTablesStatusRow().padding(.horizontal, 24)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .error(let msg):
-            ContentUnavailableView(
-                "Topic index error",
-                systemImage: "exclamationmark.triangle",
-                description: Text(msg)
-            )
+            VStack(spacing: 12) {
+                ContentUnavailableView("Topic index error", systemImage: "exclamationmark.triangle", description: Text(msg))
+                Button("Retry") { Task { await cos.refresh(verifyAcl: false) } }
+                    .accessibilityIdentifier("cos.topics.retry")
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let cohort):
             readySplit(cos, assignment: assignment, cohort: cohort)
         }
@@ -360,7 +377,7 @@ struct ChiefOfStaffTopicsView: View {
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Amb.muted, in: Capsule())
                 Spacer()
-                Text(cohort.storage == .tables ? "Private: you and your Chief of Staff · NStack tables" : "Private: you and your Chief of Staff")
+                Text("Private: you and your Chief of Staff · NStack tables")
                     .font(.amb(.caption2))
                     .foregroundStyle(Amb.mutedForeground)
             }

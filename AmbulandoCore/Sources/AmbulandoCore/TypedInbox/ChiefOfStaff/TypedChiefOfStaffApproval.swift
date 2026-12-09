@@ -8,7 +8,7 @@ public struct TypedChiefOfStaffApprovalError: Error, Equatable, Sendable, Locali
         case "http_404", "http_403", "unavailable": return "Tower did not allow this account to approve the update. Nothing was changed."
         case "staged_manifest_mismatch", "approved_manifest_mismatch": return "The checksum Tower returned is not the one shown here. Nothing was approved."
         case "manifest_conflict", "approval_order_conflict", "http_409": return "The workspace changed while you were reviewing. Review the update again; nothing was approved."
-        case "approved_readback_mismatch": return "The update was not confirmed on the workspace, so the topic index stays in Files. Nothing else changed."
+        case "approved_readback_mismatch": return "The update was not confirmed on the workspace, so the topic index stays unavailable until it is approved. Nothing else changed."
         default: return "The Chief of Staff update could not be approved (\(code)). Nothing was changed."
         }
     }
