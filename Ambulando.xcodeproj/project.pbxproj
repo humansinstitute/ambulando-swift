@@ -10,7 +10,23 @@
 		D10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = D10000000000000000000002 /* AmbulandoCore */; };
 		C10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = C10000000000000000000002 /* AmbulandoCore */; };
 	F10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000002 /* AmbulandoCore */; };
+		F15000000000000000000001 /* Embed FIPS */ = {isa = PBXBuildFile; fileRef = F15000000000000000000002; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F1500000000000000000001E /* FipsPacketLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F15000000000000000000014; };
+		F1500000000000000000001F /* FipsTunnelSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F15000000000000000000015; };
+		F15000000000000000000020 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = F15000000000000000000016; };
 /* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F15000000000000000000003 /* Embed FIPS */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (F15000000000000000000001, );
+			name = "Embed FIPS";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		D1000000000000000000000A /* Ambulando.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Ambulando.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -18,6 +34,10 @@
 		B1000000000000000000000A /* AmbulandoUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AmbulandoUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 	F1000000000000000000000A /* Grandparent Chat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Grandparent Chat.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 	F2000000000000000000000A /* GrandparentChatUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GrandparentChatUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F15000000000000000000002 /* AmbulandoFipsPacketTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = AmbulandoFipsPacketTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F15000000000000000000014 /* FipsPacketLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FipsPacketTunnel/FipsPacketLifecycle.swift; sourceTree = "<group>"; };
+		F15000000000000000000015 /* FipsTunnelSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FipsPacketTunnel/FipsTunnelSettings.swift; sourceTree = "<group>"; };
+		F15000000000000000000016 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FipsPacketTunnel/PacketTunnelProvider.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -104,6 +124,7 @@
 			remoteGlobalIDString = F10000000000000000000005;
 			remoteInfo = GrandparentChat;
 		};
+		F15000000000000000000004 = {isa = PBXContainerItemProxy; containerPortal = A10000000000000000000001; proxyType = 1; remoteGlobalIDString = F15000000000000000000005; remoteInfo = AmbulandoFipsPacketTunnel; };
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXTargetDependency section */
@@ -117,6 +138,7 @@
 			target = F10000000000000000000005 /* GrandparentChat */;
 			targetProxy = F2000000000000000000020 /* PBXContainerItemProxy */;
 		};
+		F15000000000000000000006 = {isa = PBXTargetDependency; target = F15000000000000000000005; targetProxy = F15000000000000000000004; };
 /* End PBXTargetDependency section */
 
 /* Begin PBXGroup section */
@@ -129,6 +151,9 @@
 				F10000000000000000000007 /* GrandparentChat */,
 				F2000000000000000000007 /* GrandparentChatUITests */,
 				A10000000000000000000004 /* Products */,
+				F15000000000000000000014 /* FipsPacketLifecycle.swift */,
+				F15000000000000000000015 /* FipsTunnelSettings.swift */,
+				F15000000000000000000016 /* PacketTunnelProvider.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -136,6 +161,7 @@
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000000A /* Ambulando.app */,
+				F15000000000000000000002 /* AmbulandoFipsPacketTunnel.appex */,
 				B1000000000000000000000A /* AmbulandoUITests.xctest */,
 				D1000000000000000000000A /* Ambulando.app */,
 				F1000000000000000000000A /* Grandparent Chat.app */,
@@ -180,10 +206,12 @@
 				A1000000000000000000000F /* Frameworks */,
 				A10000000000000000000010 /* Resources */,
 				E10000000000000000000BE1 /* Board editor */,
+				F15000000000000000000003 /* Embed FIPS */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F15000000000000000000006,
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000007 /* Ambulando */,
@@ -262,6 +290,17 @@
 			productReference = F2000000000000000000000A /* GrandparentChatUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		F15000000000000000000005 /* AmbulandoFipsPacketTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F15000000000000000000008;
+			buildPhases = (F15000000000000000000007, );
+			buildRules = ();
+			dependencies = ();
+			name = AmbulandoFipsPacketTunnel;
+			productName = AmbulandoFipsPacketTunnel;
+			productReference = F15000000000000000000002;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -272,6 +311,8 @@
 				LastSwiftUpdateCheck = 2630;
 				LastUpgradeCheck = 2630;
 				TargetAttributes = {
+					F15000000000000000000005 = { SystemCapabilities = { com.apple.NetworkExtensions = { enabled = 1; }; }; };
+					A10000000000000000000005 = { SystemCapabilities = { com.apple.NetworkExtensions = { enabled = 1; }; }; };
 					B10000000000000000000005 = {
 						TestTargetID = A10000000000000000000005;
 					};
@@ -297,6 +338,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				F15000000000000000000005 /* AmbulandoFipsPacketTunnel */,
 				A10000000000000000000005 /* Ambulando */,
 				B10000000000000000000005 /* AmbulandoUITests */,
 				D10000000000000000000005 /* AmbulandoMac */,
@@ -423,6 +465,12 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F15000000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (F1500000000000000000001E, F1500000000000000000001F, F15000000000000000000020, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
@@ -436,7 +484,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 229;
+				CURRENT_PROJECT_VERSION = 230;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -465,7 +513,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 229;
+				CURRENT_PROJECT_VERSION = 230;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -525,7 +573,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Config/Ambulando.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Ambulando-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Ambulando;
@@ -550,7 +598,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Config/Ambulando.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Ambulando-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Ambulando;
@@ -571,7 +619,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = studio.otherstuff.ambulando.native.uitests;
@@ -586,7 +634,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = studio.otherstuff.ambulando.native.uitests;
@@ -607,7 +655,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 229;
+				CURRENT_PROJECT_VERSION = 230;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -651,7 +699,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/Ambulando-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Ambulando Test";
@@ -673,7 +721,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 120;
+				CURRENT_PROJECT_VERSION = 121;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = studio.otherstuff.ambulando.native.test.uitests;
@@ -808,6 +856,75 @@
 			};
 			name = Test;
 		};
+		F1500000000000000000000A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/AmbulandoFipsPacketTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				INFOPLIST_FILE = Config/AmbulandoFipsPacketTunnel-Info.plist;
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=arm64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios-sim";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=x86_64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/x86_64-apple-ios";
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = ("$(inherited)", "-lwmapp_fips_ios", "-lc++", "-lresolv", "-framework", SystemConfiguration, );
+				PRODUCT_BUNDLE_IDENTIFIER = "studio.otherstuff.ambulando.native.FipsPacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_OBJC_BRIDGING_HEADER = FipsPacketTunnel/FipsCore.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F1500000000000000000000B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/AmbulandoFipsPacketTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				INFOPLIST_FILE = Config/AmbulandoFipsPacketTunnel-Info.plist;
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=arm64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios-sim";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=x86_64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/x86_64-apple-ios";
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = ("$(inherited)", "-lwmapp_fips_ios", "-lc++", "-lresolv", "-framework", SystemConfiguration, );
+				PRODUCT_BUNDLE_IDENTIFIER = "studio.otherstuff.ambulando.native.FipsPacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_OBJC_BRIDGING_HEADER = FipsPacketTunnel/FipsCore.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F1500000000000000000000C /* Test */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Config/AmbulandoFipsPacketTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 121;
+				INFOPLIST_FILE = Config/AmbulandoFipsPacketTunnel-Info.plist;
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=arm64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/aarch64-apple-ios-sim";
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*][arch=x86_64]" = "$(PROJECT_DIR)/tmp/ios-fips/lib/x86_64-apple-ios";
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = ("$(inherited)", "-lwmapp_fips_ios", "-lc++", "-lresolv", "-framework", SystemConfiguration, );
+				PRODUCT_BUNDLE_IDENTIFIER = "studio.otherstuff.ambulando.native.test.FipsPacketTunnel";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_OBJC_BRIDGING_HEADER = FipsPacketTunnel/FipsCore.h;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Test;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -868,6 +985,12 @@
 				F2000000000000000000019 /* Test */,
 				F2000000000000000000018 /* Release */,
 			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F15000000000000000000008 /* AmbulandoFipsPacketTunnel configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (F1500000000000000000000A, F1500000000000000000000B, F1500000000000000000000C, );
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};

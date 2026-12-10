@@ -22,5 +22,11 @@
 		<string>fetch</string>
 		<string>remote-notification</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_fips._udp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Find nearby FIPS peers on your local network.</string>
 </dict>
 </plist>

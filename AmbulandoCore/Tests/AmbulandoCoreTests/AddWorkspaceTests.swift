@@ -123,7 +123,7 @@ final class AddWorkspaceTests: XCTestCase {
     }
 
     func testRouteSupportIsHTTPSOnlyOffMac() {
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         XCTAssertEqual(AddWorkspaceRoutes.supported(["fips", "https"]), ["fips", "https"])
         #else
         XCTAssertEqual(AddWorkspaceRoutes.supported(["fips", "https"]), ["https"])

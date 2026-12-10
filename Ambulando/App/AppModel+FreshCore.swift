@@ -13,7 +13,7 @@ extension AppModel {
         let pinned = try await catalog.reader.connections().filter { $0.origin == selectedOrigin.description }
         guard !pinned.contains(where: { $0.towerNpub != nil && $0.towerNpub != locator.service_npub }) else { throw AddWorkspaceError.serverIdentityDiffers(AddWorkspaceCopy.serverName(origin: selectedOrigin.description)) }
         guard isUnlocked, identity.npub == account, freshCoreConnectionEpoch == epoch else { throw IdentityError.locked }
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.approve(selectedOrigin)
         #endif
         _ = try await locator.prove(mode: mode, transport: sync.transport)

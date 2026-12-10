@@ -23,7 +23,7 @@ final class FipsEndpointTests: XCTestCase {
             catch { XCTAssertEqual(error as? TowerError, .fipsNotSupported) }
         }
     }
-    #if os(macOS)
+    #if os(macOS) || os(iOS)
     func testCanonicalOriginAndDescriptorTransportBinding() throws {
         let value = "http://\(peer).fips:43100"
         let origin = try TowerOrigin(value)
@@ -68,7 +68,7 @@ final class FipsEndpointTests: XCTestCase {
         XCTAssertEqual(transport.recorded.count, 1)
     }
     func testConsentRequiredAndRevoked() async throws {
-        let transport = MacFipsTransport()
+        let transport = NativeFipsTransport()
         let request = URLRequest(url: URL(string: "http://\(peer).fips:43100/.well-known/nstack.json")!)
         let origin = try TowerOrigin(request.url!.absoluteString.replacingOccurrences(of: "/.well-known/nstack.json", with: ""))
         transport.setUnlocked(true)
@@ -81,6 +81,31 @@ final class FipsEndpointTests: XCTestCase {
             transport.revoke()
         }
     }
+    #if os(iOS)
+    func testIOSRequiresOwnTunnelAndExactPort() async throws {
+        let transport = NativeFipsTransport()
+        let approved = try TowerOrigin("http://\(peer).fips:43100")
+        let otherPort = try TowerOrigin("http://\(peer).fips:43101")
+        transport.setUnlocked(true)
+        transport.approve(approved)
+        XCTAssertFalse(transport.setTunnelAddress("not an IPv6 address"))
+        XCTAssertFalse(transport.setTunnelAddress("2001:db8::1"))
+
+        do {
+            _ = try await transport.send(URLRequest(url: approved.url))
+            XCTFail("An approved endpoint still requires the app-owned tunnel")
+        } catch {
+            XCTAssertEqual(error as? MacFipsError, .interfaceUnavailable)
+        }
+        do {
+            _ = try await transport.open(URLRequest(url: otherPort.url))
+            XCTFail("Consent does not extend to another port")
+        } catch {
+            XCTAssertEqual(error as? MacFipsError, .consent)
+        }
+    }
+    #endif
+
     func testHTTPFramingRejectsAmbiguityAndRedirectRemainsResponse() throws {
         let url = URL(string: "http://\(peer).fips:43100")!
         let head = try FipsHTTPHead.parse(Data("HTTP/1.1 302 Found\r\nLocation: https://other.example\r\nContent-Length: 0".utf8), url: url)
@@ -121,6 +146,9 @@ final class FipsEndpointTests: XCTestCase {
         fragments.revoked = true
         XCTAssertThrowsError(try revoked.next(), "buffered data cannot survive grant revocation")
     }
+    #endif
+
+    #if os(macOS)
     func testLivePinnedDescriptorAndSignedDiscoveryWhenConfigured() async throws {
         guard let text = ProcessInfo.processInfo.environment["AMBULANDO_LIVE_FIPS_ORIGIN"] else { throw XCTSkip("explicit FIPS test host not configured") }
         let origin = try TowerOrigin(text), transport = MacFipsTransport()

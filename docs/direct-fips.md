@@ -8,7 +8,7 @@ Saved connections approved by this account regain transport permission when its 
 
 ## Routing and identity boundary
 
-`FipsEndpoint` accepts only the canonical HTTP authority. Its checksum-verified NIP-19 x-only peer public key determines `fd || SHA256(key)[0..<15]`, matching FIPS 0.5 source revision `80f8f965aa872296edbce84ade9949ece2596602`. Host aliases, credentials, invalid peers and unsupported schemes fail before transport delegation. iPhone still refuses FIPS origins.
+`FipsEndpoint` accepts only the canonical HTTP authority. Its checksum-verified NIP-19 x-only peer public key determines `fd || SHA256(key)[0..<15]`, matching FIPS 0.5 source revision `80f8f965aa872296edbce84ade9949ece2596602`. Host aliases, credentials, invalid peers and unsupported schemes fail before transport delegation. iPhone uses its own [packet tunnel](iphone-fips.md) with the same endpoint policy.
 
 `MacFipsTransport` requires exactly one active `utun` interface carrying a /128 `fd00::/8` local address. It captures that interface's name, index and complete local address. Each IPv6 TCP socket uses Darwin `IPV6_BOUND_IF` and connects only to the derived numeric peer address and selected port. It never resolves a host, consults a proxy, changes process-global routing, follows a redirect or retries another endpoint. Repeated interface checks and 250 ms bounded polls fence cancellation and interface replacement while the peer is silent. Socket operations and HTTP parsing run away from the main actor. The app's sandbox needs only its existing outgoing-network entitlement; no privileged daemon control socket is used.
 
@@ -26,4 +26,4 @@ The isolated Mac Test app accepts `-AmbulandoMacFipsCheck` with the same environ
 
 Keep local navigation performance checks in `mac-performance.md`: this transport changes no local store observations, query scheduling or data partitions. The installed app on Pete's MacBook requires his normal pull/build workflow; pushed source and build-host checks are separate evidence.
 
-Pending parity: iPhone needs an approved native mesh integration and still rejects FIPS; browser feasibility is not established by this native implementation. Android's bundled engine and shared-provider support are delivered and verified separately on the originating feature task. No NStack endpoint, shared schema or server enum was added.
+For iPhone setup and validation, see [Standalone FIPS on iPhone and iPad](iphone-fips.md). Android's bundled engine and shared-provider support are delivered and verified separately on the originating feature task. No NStack endpoint, shared schema or server enum was added.

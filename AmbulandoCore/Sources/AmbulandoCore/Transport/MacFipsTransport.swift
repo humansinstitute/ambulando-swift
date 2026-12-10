@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) || os(iOS)
 import Foundation
 import Darwin
 
@@ -7,7 +7,12 @@ public enum MacFipsError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .consent: "Confirm this FIPS host in Connect before using it. No other transport was attempted."
-        case .interfaceUnavailable: "Start the installed FIPS daemon with its active mesh interface. Ambulando needs exactly one fd00::/8 utun interface; Nostr Browser is not required."
+        case .interfaceUnavailable:
+            #if os(iOS)
+            "Start Ambulando FIPS and wait for it to connect."
+            #else
+            "Start the installed FIPS daemon with its active mesh interface. Ambulando needs exactly one fd00::/8 utun interface; Nostr Browser is not required."
+            #endif
         case .revoked: "The FIPS connection was revoked or its mesh interface changed. Confirm the host again."
         case .io: "The pinned FIPS peer could not be reached. No HTTPS, DNS or proxy fallback was attempted."
         case .malformed: "The FIPS peer returned an invalid HTTP response."
@@ -15,15 +20,38 @@ public enum MacFipsError: LocalizedError {
     }
 }
 
-/// Native transport over the already installed system FIPS TUN. It never starts/stops the shared daemon.
+/// Native transport over a verified local FIPS tunnel interface.
 /// Each socket is bound to the captured interface and numeric peer address, without DNS or proxies.
-public final class MacFipsTransport: HTTPTransport, EventStreamTransport, @unchecked Sendable {
+public final class NativeFipsTransport: HTTPTransport, EventStreamTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var grants = Set<String>()
     private var unlocked = false
     private var connections: [UUID: FipsSocket] = [:]
     private let http = URLSessionTransport()
     private let events = URLSessionEventStreamTransport()
+    #if os(iOS)
+    private var tunnelAddress: Data?
+
+    /// Only the app's own connected provider can supply its interface address.
+    @discardableResult
+    public func setTunnelAddress(_ ipv6: String?) -> Bool {
+        let address = ipv6.flatMap { text -> Data? in
+            var bytes = in6_addr()
+            guard inet_pton(AF_INET6, text, &bytes) == 1 else { return nil }
+            return withUnsafeBytes(of: &bytes) { $0.first == 0xfd ? Data($0) : nil }
+        }
+        let sockets = lock.withLock { () -> [FipsSocket] in
+            guard tunnelAddress != address else { return [] }
+            tunnelAddress = address
+            let sockets = Array(connections.values)
+            connections.removeAll()
+            return sockets
+        }
+        sockets.forEach { $0.cancel() }
+        return address != nil
+    }
+    #endif
+
     public init() {}
 
     /// The owner fences permission synchronously before its asynchronous identity-lock work begins.
@@ -49,7 +77,13 @@ public final class MacFipsTransport: HTTPTransport, EventStreamTransport, @unche
         let endpoint = try FipsEndpoint(url)
         return try lock.withLock {
             guard unlocked, grants.contains(endpoint.origin) else { throw MacFipsError.consent }
-            let value = try FipsSocket(endpoint: endpoint)
+            #if os(iOS)
+            guard let tunnelAddress else { throw MacFipsError.interfaceUnavailable }
+            let mesh = try FipsInterface.active(address: tunnelAddress)
+            #else
+            let mesh = try FipsInterface.active()
+            #endif
+            let value = FipsSocket(endpoint: endpoint, mesh: mesh)
             connections[value.id] = value
             return value
         }
@@ -91,6 +125,10 @@ public final class MacFipsTransport: HTTPTransport, EventStreamTransport, @unche
     }
 }
 
+#if os(macOS)
+public typealias MacFipsTransport = NativeFipsTransport
+#endif
+
 /// Capture the complete local address as well as the interface index: reusing an utun name is not renewal.
 struct FipsInterface: Equatable, Sendable {
     let name: String
@@ -120,8 +158,8 @@ struct FipsInterface: Equatable, Sendable {
         }
         return result
     }
-    static func active() throws -> FipsInterface {
-        let result = try candidates()
+    static func active(address: Data? = nil) throws -> FipsInterface {
+        let result = try candidates().filter { address == nil || $0.localAddress == address }
         guard result.count == 1, result[0].index > 0 else { throw MacFipsError.interfaceUnavailable }
         return result[0]
     }
@@ -131,10 +169,20 @@ fileprivate final class FipsSocket: @unchecked Sendable {
     let id = UUID()
     let endpoint: FipsEndpoint
     private let mesh: FipsInterface
+    private var requiredAddress: Data? {
+        #if os(iOS)
+        mesh.localAddress
+        #else
+        nil
+        #endif
+    }
     private let lock = NSLock()
     private var descriptor: Int32 = -1
     private var cancelled = false
-    init(endpoint: FipsEndpoint) throws { self.endpoint = endpoint; self.mesh = try FipsInterface.active() }
+    init(endpoint: FipsEndpoint, mesh: FipsInterface) {
+        self.endpoint = endpoint
+        self.mesh = mesh
+    }
     deinit { close() }
     func cancel() {
         lock.withLock {
@@ -143,7 +191,7 @@ fileprivate final class FipsSocket: @unchecked Sendable {
         }
     }
     func check() throws {
-        guard !lock.withLock({ cancelled }), try FipsInterface.active() == mesh else { throw MacFipsError.revoked }
+        guard !lock.withLock({ cancelled }), try FipsInterface.active(address: requiredAddress) == mesh else { throw MacFipsError.revoked }
     }
     func open(_ request: URLRequest) throws -> (HTTPURLResponse, FipsBodyReader) {
         try check()

@@ -45,7 +45,7 @@ architecture that later packages build on. Implementation status:
   schema change.
 - Device validation and packaging are WP6, as is anything else here without evidence in the parity matrix.
 
-Mac build 196 adds direct, explicitly selected FIPS hosts through the already installed system mesh interface; see [direct-fips.md](direct-fips.md). HTTPS retains its existing transport and iPhone remains HTTPS-only. This supersedes the historical HTTPS-only inventory where noted below.
+Mac build 196 adds direct, explicitly selected FIPS hosts through the already installed system mesh interface; see [direct-fips.md](direct-fips.md). iPhone build 121 adds an [Ambulando-owned packet tunnel](iphone-fips.md) with the same exact endpoint policy. HTTPS retains its existing transport. This supersedes the historical HTTPS-only inventory where noted below.
 
 The feature-by-feature status is in [parity-matrix.md](parity-matrix.md); package order and
 acceptance are in [work-packages.md](work-packages.md).
@@ -62,8 +62,7 @@ The newest board version, v7, sets the responsibilities this client follows:
   cursor recovery, fallback polling, initial hydration, targeted
   `ensureLoaded` requests, request coalescing/dedupe and materialisation
   transactions. The UI observes the store (Dexie `liveQuery`).
-- **FIPS** is a WMapp native-shell capability (`window.fipsTransport` v2) and
-  fails closed. There is no HTTPS/DNS/proxy fallback for a selected FIPS
+- **FIPS** is a native-client capability. In WMapp it is exposed through `window.fipsTransport` v2. The selected FIPS transport fails closed. There is no HTTPS/DNS/proxy fallback for a selected FIPS
   service, and the transport never signs.
 
 The native mapping keeps the same rule: `SyncEngine` → SQLite → observation →
@@ -734,9 +733,9 @@ SQLite WAL checkpoints are shared, so these targets are measured, not assumed.
   `flightdeck-pg-notifications.ts`. APNs needs a separate, evidenced server
   capability and is not in scope.
 - **Transport**: HTTPS only. The live `sb4` descriptor advertises Tower
-  `https`/`nip-98` and no FIPS service. FIPS is a WMapp-shell capability, so
-  native-ip does not offer it. If a FIPS-only endpoint is selected, the app
-  refuses it rather than falling back to HTTPS.
+  `https`/`nip-98` and no FIPS service. Current native FIPS paths are described
+  above. A selected FIPS endpoint requires an exact verified transport and
+  never falls back to HTTPS.
 - **Web content**: only records that are themselves HTML documents are web
   content, and they are not counted as native parity. HTML artefacts open in an
   explicitly labelled, sandboxed web view; WApps' own UIs and Context Tree

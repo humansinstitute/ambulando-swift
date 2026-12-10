@@ -102,7 +102,7 @@ final class AppModel {
     private(set) var identity: IdentityState = .none {
         didSet {
             guard identity != oldValue else { return }
-            #if os(macOS)
+            #if os(macOS) || os(iOS)
             if identity.npub != oldValue.npub { fipsTransport.setUnlocked(false) }
             fipsTransport.setUnlocked(isUnlocked)
             #endif
@@ -276,8 +276,16 @@ final class AppModel {
     @ObservationIgnored private(set) var fileCache: FileCache?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var startTask: Task<Void, Never>?
-    #if os(macOS)
-    let fipsTransport = MacFipsTransport()
+    #if os(macOS) || os(iOS)
+    let fipsTransport = NativeFipsTransport()
+    #endif
+
+    #if os(iOS)
+    @ObservationIgnored lazy var fipsVPN: IPhoneFipsVPN = {
+        let vpn = IPhoneFipsVPN(transport: fipsTransport)
+        vpn.onConnect = { [weak self] in self?.startLive() }
+        return vpn
+    }()
     #endif
 
     /// Foreground event stream for the selected workspace (stopped in the background and while locked).
@@ -456,9 +464,9 @@ final class AppModel {
             }.value
             let diagnostics = DiagnosticsLog(fileURL: directory.appendingPathComponent("Diagnostics", isDirectory: true).appendingPathComponent("connection-log.json"))
             self.diagnostics = diagnostics
-            #if os(macOS)
-            let nativeHTTP: any HTTPTransport = fipsTransport
-            let nativeEvents: any EventStreamTransport = fipsTransport
+            #if os(macOS) || os(iOS)
+            let nativeHTTP: any HTTPTransport = Product.isGrandparentChat ? URLSessionTransport() : fipsTransport
+            let nativeEvents: any EventStreamTransport = Product.isGrandparentChat ? URLSessionEventStreamTransport() : fipsTransport
             #else
             let nativeHTTP: any HTTPTransport = URLSessionTransport()
             let nativeEvents: any EventStreamTransport = URLSessionEventStreamTransport()
@@ -556,7 +564,7 @@ final class AppModel {
             backgroundRefreshEnabled = try await store.reader.state(Self.backgroundPreferenceKey) == "on"
             lastBackgroundReport = WorkspaceSync.decodeReport(try await store.reader.state(BackgroundRefreshReport.stateKey))
             let connections = try await store.reader.connections()
-            #if os(macOS)
+            #if os(macOS) || os(iOS)
             fipsTransport.setUnlocked(isUnlocked)
             if isUnlocked { for connection in connections where connection.signerNpub == currentSigner { if let origin = try? TowerOrigin(connection.origin) { fipsTransport.approve(origin) } } }
             #endif
@@ -739,7 +747,7 @@ final class AppModel {
         guard let sync else { return }
         do {
             identity = try await sync.identity.unlock(pin: pin)
-            #if os(macOS)
+            #if os(macOS) || os(iOS)
             fipsTransport.setUnlocked(true)
             for connection in try await (catalogStore ?? store)?.reader.connections() ?? [] where connection.signerNpub == currentSigner {
                 if let origin = try? TowerOrigin(connection.origin) { fipsTransport.approve(origin) }
@@ -761,7 +769,7 @@ final class AppModel {
     }
 
     func lock() async {
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.setUnlocked(false)
         #endif
         #if os(iOS)
@@ -781,7 +789,7 @@ final class AppModel {
 
     /// Removes only this app's sealed identity and cancels sync. Cached workspace data stays until disconnect.
     func removeIdentity() async {
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.setUnlocked(false)
         #endif
         #if os(iOS)
@@ -805,7 +813,7 @@ final class AppModel {
         guard let sync = catalogSync ?? sync, let catalog = catalogStore ?? store, isUnlocked, let signer = currentSigner else { throw IdentityError.locked }
         let qr = try WorkspaceConnection.parse(envelope)
         let origin = try qr.origin(mode: mode)
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.approve(origin)
         #endif
         let pinned = try await catalog.reader.connections().filter { $0.origin == origin.description }
@@ -835,7 +843,7 @@ final class AppModel {
     func checkDescriptor(_ origin: String) async throws -> NStackDescriptor {
         guard let sync, isUnlocked else { throw IdentityError.locked }
         let selected = try TowerOrigin(origin)
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.approve(selected)
         #endif
         return try await sync.checkDescriptor(origin: selected)
@@ -846,7 +854,7 @@ final class AppModel {
               let canonical = try? TowerOrigin(origin).description else {
             notice = "Unlock your identity, then enter an NStack address without a path."; return
         }
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         if let selected = try? TowerOrigin(canonical) { fipsTransport.approve(selected) }
         #endif
         pendingTowerEpoch += 1
@@ -907,7 +915,7 @@ final class AppModel {
     }
 
     func disconnect() async {
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         fipsTransport.revoke(connection?.origin)
         #endif
         guard let connection, let catalogStore else { return }
@@ -1044,6 +1052,9 @@ final class AppModel {
 
     /// Scene became active: resume live updates and retry anything unsent.
     func sceneDidBecomeActive() {
+        #if os(iOS)
+        if !Product.isGrandparentChat { Task { await fipsVPN.refresh() } }
+        #endif
         isActive = true
         Task {
             await retryStartIfFailed()

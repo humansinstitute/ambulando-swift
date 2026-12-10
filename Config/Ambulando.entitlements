@@ -7,5 +7,9 @@
 	     (PushEnvironment) so a token is always registered for the host that issued it. -->
 	<key>aps-environment</key>
 	<string>development</string>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider</string>
+	</array>
 </dict>
 </plist>

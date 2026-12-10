@@ -16,6 +16,14 @@ struct AddWorkspaceView: View {
                 BrandHeader(subtitle: model.identity.npub.map { "Signed in as \(shortNpub($0))" }).padding(.top, 32)
                 if let flow {
                     AddWorkspaceCard(flow: flow, chooseQrImage: $chooseQrImage, qrError: qrError)
+                    #if os(iOS)
+                    if flow.onFips {
+                        VStack(alignment: .leading, spacing: 12) {
+                            FipsVPNControls(vpn: model.fipsVPN)
+                        }
+                        .ambCard()
+                    }
+                    #endif
                 }
             }
             .padding(20)

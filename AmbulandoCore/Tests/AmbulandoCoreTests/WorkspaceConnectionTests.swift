@@ -12,7 +12,7 @@ final class WorkspaceConnectionTests: XCTestCase {
         XCTAssertEqual(qr.workspace_id, "11111111-2222-3333-4444-555555555555")
         XCTAssertEqual(qr.policy.preferred, "fips")
         XCTAssertEqual(try qr.origin(mode: "https").description, "https://tower.example")
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         XCTAssertEqual(try qr.origin(mode: "fips").description, "http://" + qr.transports.fips!.host + ":" + String(qr.transports.fips!.port))
         #else
         XCTAssertThrowsError(try qr.origin(mode: "fips"))

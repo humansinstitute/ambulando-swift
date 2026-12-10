@@ -48,7 +48,7 @@ struct SettingsView: View {
                 if let connection = model.connection {
                     Section("Connection") {
                         LabeledContent("Tower", value: connection.origin)
-                        LabeledContent("Transport", value: "HTTPS + NIP-98")
+                        LabeledContent("Transport", value: (try? TowerOrigin(connection.origin).isFips) == true ? "FIPS + NIP-98" : "HTTPS + NIP-98")
                         LabeledContent("Workspaces", value: "\(model.workspaces.value.count)")
                         ConnectionStatusRow()
                         Button("Refresh now") { model.refresh(force: true) }.disabled(model.identity.npub == nil)
@@ -59,6 +59,11 @@ struct SettingsView: View {
                         }
                     }
                 }
+                #if os(iOS)
+                if !Product.isGrandparentChat {
+                    Section("FIPS") { FipsVPNControls(vpn: model.fipsVPN) }
+                }
+                #endif
                 AppDataSettingsSection()
                 Section {
                     TextField("Autopilot HTTPS origin", text: $autopilotAdministrationOrigin)

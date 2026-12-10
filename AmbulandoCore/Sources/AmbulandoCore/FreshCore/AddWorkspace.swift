@@ -95,7 +95,7 @@ public enum AddWorkspaceErrors {
         if error is URLError {
             return make(.unreachable, "Couldn't reach \(server)", "Check your connection and that \(server) is running. Ambulando didn't switch to another route.")
         }
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         if error is MacFipsError {
             return make(.unreachable, "Couldn't reach \(server) over FIPS", "Ambulando didn't switch to another route.")
         }
@@ -205,9 +205,9 @@ public struct AddWorkspaceDraft: Codable, Sendable, Equatable {
 }
 
 public enum AddWorkspaceRoutes {
-    /// Mac can use FIPS and HTTPS. iPhone shares this code and is HTTPS-only.
+    /// Native clients with a local FIPS transport can offer both routes.
     public static func supported(_ modes: [String]) -> [String] {
-        #if os(macOS)
+        #if os(macOS) || os(iOS)
         return modes
         #else
         return modes.filter { $0 == "https" }

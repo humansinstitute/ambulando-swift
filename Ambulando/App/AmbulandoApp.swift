@@ -16,6 +16,7 @@ struct AmbulandoApp: App {
                 .preferredColorScheme(AppearancePreference(rawValue: appearance)?.colorScheme)
                 .onAppear { delegate.model.markFirstFrame() }
                 .task { await delegate.model.start() }
+                .task { await delegate.model.fipsVPN.refresh() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {

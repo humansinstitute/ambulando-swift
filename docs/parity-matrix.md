@@ -64,7 +64,7 @@ Status values (this file is updated only after validation evidence exists):
 | Daily scope, audio notes | — | Later package | Proposed deferral | Awaiting Pete's prioritisation |
 | Hosted workspace signup, billing, legal | — | Later package | Proposed deferral | Web onboarding stays authoritative until decided otherwise |
 | Push notifications | iPhone/iPad: permission, APNs registration, tap routing | build 28 | Built and tested on fakes; not live until Tower has an APNs key | See docs/notifications.md. Mac: no push entitlement |
-| FIPS transport | — | — | Unsupported natively | WMapp-shell capability; native-ip is HTTPS-only and never silently falls back |
+| FIPS transport | Direct native transport | Mac 196 / iPhone 121 source | [Mac system tunnel](direct-fips.md) and [iPhone app-owned tunnel](iphone-fips.md) | Exact peer/port confirmation and signed NStack routes |
 
 
 ### Native Deck composition and document selection
@@ -189,7 +189,7 @@ Mac Solo opens the existing viewer–assigned-agent channel in Deck, with cached
 
 ## Direct FIPS (Mac source build 196)
 
-Mac source supports canonical direct FIPS host entry and workspace QR selection through an installed system mesh interface, independently of Nostr Browser. Exact peer/port consent, scoped sockets, HTTP/SSE and signed storage paths preserve HTTPS and local-first sync. See [direct-fips.md](direct-fips.md) for the boundary, test commands and limitations. iPhone remains HTTPS-only pending an approved native transport integration. Build-host source checks do not establish a member account's live stream/assets or an installed update on Pete's MacBook.
+Mac source supports canonical direct FIPS host entry and workspace QR selection through an installed system mesh interface, independently of Nostr Browser. Exact peer/port consent, scoped sockets, HTTP/SSE and signed storage paths preserve HTTPS and local-first sync. See [direct-fips.md](direct-fips.md) for the boundary, test commands and limitations. iPhone build 121 source adds an [independent packet tunnel](iphone-fips.md). Build-host source checks do not establish a member account's live stream/assets or an installed update on Pete's MacBook.
 
 ## Backend instance connection codes
 
@@ -259,3 +259,7 @@ Reference points are Android 0.9.132 and the Swift release sources for iPhone 12
 | Saved sends | A signed storage denial leaves the attachment and queued item available for explicit retry. Later messages can proceed. Unsigned items can be discarded or restored to an empty draft. Frozen requests retain their exact bytes for idempotent retry. |
 | Workspace switching and ordering | The shared workspace selector lists enabled workspaces and restores their own navigation and data. Phone task comments and expanded agent progress are newest first. |
 | Connection and device differences | iPhone uses the existing HTTPS connection and workspace setup. Cached views open independently of server validation. A cold workspace can use a recent, exact-boundary write-readiness receipt while it revalidates. Android's bundled FIPS and Garmin controls still require iOS integrations. |
+
+## Standalone FIPS (iPhone build 121 source)
+
+[Start or stop Ambulando FIPS](iphone-fips.md) from Settings or select it while adding an exact FIPS NStack address. The VPN and node key are owned by Ambulando. iOS consent and live peer checks require a physical device.

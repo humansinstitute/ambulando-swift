@@ -23,7 +23,7 @@ public enum TowerError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Validated HTTPS origin, or a canonical direct FIPS origin on Mac. Never switches transport implicitly.
+/// Validated HTTPS origin, or a canonical direct FIPS origin on supported native clients. Never switches transport implicitly.
 public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible {
     public let url: URL
     public var description: String { url.absoluteString }
@@ -33,7 +33,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: trimmed), let host = components.host, !host.isEmpty else { throw TowerError.unsafeOrigin }
         if let candidate = components.url, FipsEndpoint.isProtected(candidate) {
-            #if os(macOS)
+            #if os(macOS) || os(iOS)
             guard components.query == nil, components.fragment == nil, components.path.isEmpty || components.path == "/" else { throw TowerError.unsafeOrigin }
             let endpoint = try FipsEndpoint(candidate)
             guard let canonical = URL(string: endpoint.origin) else { throw TowerError.unsafeOrigin }
