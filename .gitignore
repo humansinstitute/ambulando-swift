@@ -16,3 +16,6 @@ dist/
 
 # Board editor dependencies (BoardEditor/package.json, bun.lock)
 BoardEditor/node_modules/
+
+# Local Pi Durable agent runtime dependencies (LocalAgentRuntime/package.json, package-lock.json)
+LocalAgentRuntime/node_modules/

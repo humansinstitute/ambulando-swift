@@ -16,12 +16,14 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (210) |
+| Version | 0.1.0 (232) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run. |
-| Sandbox | App Sandbox, outgoing network, user-selected files (read/write); hardened runtime |
-| Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated) |
-| Keychain | Login keychain, services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1` |
+| Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed companion `AmbulandoAgentHost` (`Contents/Helpers/AmbulandoAgentHost`, LaunchAgent via `SMAppService.agent`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution |
+| Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated); local agent host state under `~/Library/Application Support/AmbulandoLocalAgent/` |
+| Keychain | Login keychain, human services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1`; separate companion host services `studio.otherstuff.ambulando.mac.agent-host.identity.v1`, `….providers.v1` |
+
+Source build 232 adds the WP1–WP2 integrated local-agent foundation ([Local Agent Contracts v1](local-agent-contracts-v1.md)): reusable `AmbulandoLocalAgent` Swift package + separately signed companion host `AmbulandoAgentHost` bundling actual `@earendil-works/pi-durable@1.5.0` (`LocalAgentRuntime/`), automatic start/reconnect on launch, wake, and network return, durable explicit Stop, kernel-enforced internet-off (`off` / `always` / `24h` / `7d` with revocation) and read-only folder boundaries, account-free BYO OpenRouter and CLI SDK (Claude Code / Codex) adapters, frozen `ai-service-v1` managed Tinfoil relay seam, and strict NIP-98 `agent_notifications.v1` intake, kind-33358 verification, persist-before-ack dedupe, and durable outbox/reconciliation. Pete pulls GitHub `main` and builds locally; source delivery does not establish MacBook installation or live acceptance.
 
 Source build 210 adds [Personal Inbox](personal-inbox.md): Home > Inbox > Goals, focused capture, FIFO proposal cards with immediate human-signed selection, CoS chat handoff, Processed history and truthful Chief of Staff setup states. Queued captures and choices drain through the workspace `SyncEngine` after each core catch-up and on network return; installation profiles let released 60-table workspaces upgrade. The Deck activity card is renamed Activity. Pete pulls GitHub main and builds locally; MacBook installation and live host activation remain separate.
 

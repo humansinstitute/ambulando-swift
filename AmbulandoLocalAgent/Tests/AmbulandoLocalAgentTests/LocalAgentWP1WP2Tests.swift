@@ -1,0 +1,1012 @@
+import Foundation
+import Network
+import P256K
+import XCTest
+@testable import AmbulandoLocalAgent
+
+// MARK: - Lightweight Local HTTP Test Server (NWListener, supports fake OpenAI/Tinfoil/NStack)
+
+private final class LocalHTTPTestServer: @unchecked Sendable {
+    struct RecordedRequest: Sendable {
+        let method: String
+        let pathAndQuery: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    struct HTTPResponse: Sendable {
+        let status: Int
+        let contentType: String
+        let body: Data
+
+        static func json(_ status: Int = 200, _ object: Any) -> HTTPResponse {
+            let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+            return HTTPResponse(status: status, contentType: "application/json", body: data)
+        }
+
+        static func sse(_ chunks: [[String: Any]]) -> HTTPResponse {
+            let text = chunks.map { chunk -> String in
+                let data = (try? JSONSerialization.data(withJSONObject: chunk)) ?? Data("{}".utf8)
+                return "data: \(String(decoding: data, as: UTF8.self))\n\n"
+            }.joined() + "data: [DONE]\n\n"
+            return HTTPResponse(status: 200, contentType: "text/event-stream", body: Data(text.utf8))
+        }
+    }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.http.server")
+    private let handler: @Sendable (RecordedRequest) -> HTTPResponse
+    private let lock = NSLock()
+    private var _requests: [RecordedRequest] = []
+    private(set) var port: UInt16 = 0
+
+    var baseURL: String { "http://127.0.0.1:\(port)" }
+    var requests: [RecordedRequest] { lock.lock(); defer { lock.unlock() }; return _requests }
+
+    init(handler: @escaping @Sendable (RecordedRequest) -> HTTPResponse) throws {
+        self.handler = handler
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let localListener = try NWListener(using: params)
+        self.listener = localListener
+
+        final class StartBox: @unchecked Sendable {
+            var port: UInt16 = 0
+            var error: Error?
+        }
+        let box = StartBox()
+        let sem = DispatchSemaphore(value: 0)
+
+        localListener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                box.port = localListener.port?.rawValue ?? 0
+                sem.signal()
+            case .failed(let err):
+                box.error = err
+                sem.signal()
+            default:
+                break
+            }
+        }
+        localListener.newConnectionHandler = { [weak self] conn in
+            self?.accept(conn)
+        }
+        localListener.start(queue: queue)
+        sem.wait()
+        if let err = box.error { throw err }
+        self.port = box.port
+    }
+
+    deinit {
+        listener.cancel()
+    }
+
+    private func accept(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        read(conn, acc: Data())
+    }
+
+    private func read(_ conn: NWConnection, acc: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 131_072) { [weak self] data, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = acc
+            if let data { buf.append(data) }
+            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let headerText = String(decoding: buf[..<range.lowerBound], as: UTF8.self)
+                let bodyStart = range.upperBound
+                var contentLength = 0
+                var headers: [String: String] = [:]
+                let lines = headerText.split(separator: "\r\n").map(String.init)
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                        if k == "content-length" { contentLength = Int(v) ?? 0 }
+                    }
+                }
+                if buf.count - bodyStart >= contentLength {
+                    let reqLine = lines.first?.split(separator: " ").map(String.init) ?? ["GET", "/"]
+                    let recorded = RecordedRequest(
+                        method: reqLine.first ?? "GET",
+                        pathAndQuery: reqLine.count > 1 ? reqLine[1] : "/",
+                        headers: headers,
+                        body: Data(buf[bodyStart..<(bodyStart + contentLength)])
+                    )
+                    self.lock.lock(); self._requests.append(recorded); self.lock.unlock()
+                    let resp = self.handler(recorded)
+                    let head = "HTTP/1.1 \(resp.status) OK\r\nContent-Type: \(resp.contentType)\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n\r\n"
+                    var out = Data(head.utf8)
+                    out.append(resp.body)
+                    conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+            }
+            if isComplete { conn.cancel() } else { self.read(conn, acc: buf) }
+        }
+    }
+}
+
+// MARK: - Helpers
+
+private func makeTempDir(_ prefix: String) throws -> URL {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+private func makeSignedChatMessage(
+    authorScalar: Data,
+    workspaceId: String,
+    channelId: String,
+    threadId: String,
+    messageId: String = UUID().uuidString.lowercased(),
+    body: String,
+    mentionedAgentNpub: String? = nil,
+    directRecipientNpub: String? = nil,
+    tamperBodyAfterSign: String? = nil
+) throws -> [String: Any] {
+    let key = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
+    let pubHex = Data(key.xonly.bytes).hexString
+    let authorNpub = NostrKeys.npub(publicKeyHex: pubHex)!
+    let bodyHash = SHA256Hex.of(body)
+    let now = Int64(Date().timeIntervalSince1970)
+    let tags: [[String]] = [
+        ["protocol", "flightdeck_pg_message_instruction"],
+        ["body_sha256", bodyHash],
+        ["workspace_id", workspaceId],
+        ["channel_id", channelId],
+        ["thread_id", threadId],
+    ]
+    let event = try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: body, createdAt: now), secretScalar: authorScalar)
+    var mentions: [[String: Any]] = []
+    if let mentionedAgentNpub {
+        mentions.append(["type": "agent", "npub": mentionedAgentNpub])
+    }
+    var metadata: [String: Any] = [
+        "agent_instruction_signature": [
+            "version": 1,
+            "protocol": "flightdeck_pg_message_instruction",
+            "signer_npub": authorNpub,
+            "body_sha256": bodyHash,
+            "nostr_event": event.jsonObject,
+        ],
+    ]
+    if let directRecipientNpub {
+        metadata["agent_direct_recipient_npub"] = directRecipientNpub
+    }
+    return [
+        "id": messageId,
+        "workspace_id": workspaceId,
+        "channel_id": channelId,
+        "thread_id": threadId,
+        "body": tamperBodyAfterSign ?? body,
+        "created_at": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(now))),
+        "created_by_actor_npub": authorNpub,
+        "record_state": "active",
+        "row_version": 1,
+        "mentions": mentions,
+        "metadata": metadata,
+    ]
+}
+
+// MARK: - WP1 & WP2 Test Suite
+
+final class LocalAgentWP1WP2Tests: XCTestCase {
+
+    // MARK: WP1 — Durable Lifecycle, Auto-Reconnect, Persistent Stop & Crash Recovery
+
+    func testDurableStopPersistsAcrossRestartWakeAndNetworkReturn() async throws {
+        let root = try makeTempDir("wp1-lifecycle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+
+        // 1. Fresh boot starts automatically (desired_state == enabled).
+        let engine1 = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        await engine1.boot(installSystemObservers: false)
+        var snap = try await engine1.healthSnapshot()
+        XCTAssertEqual(snap.desiredState, .enabled)
+        XCTAssertNotEqual(snap.connectionState, .stopped)
+
+        // 2. Wake & network loss/return trigger automatic reconnect while enabled.
+        await engine1.handleNetworkPathChange(satisfied: false)
+        snap = try await engine1.healthSnapshot()
+        XCTAssertEqual(snap.connectionState, .offline)
+        await engine1.handleNetworkPathChange(satisfied: true)
+        await engine1.handleSystemWake()
+        snap = try await engine1.healthSnapshot()
+        XCTAssertEqual(snap.desiredState, .enabled)
+        XCTAssertNotEqual(snap.connectionState, .stopped)
+
+        // 3. Explicit Stop persists across relaunch, wake, and network return.
+        try await engine1.stop()
+        snap = try await engine1.healthSnapshot()
+        XCTAssertEqual(snap.desiredState, .stopped)
+        XCTAssertEqual(snap.connectionState, .stopped)
+        await engine1.shutdown()
+
+        // Simulate full process relaunch on the same durable SQLite database.
+        let engine2 = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        await engine2.boot(installSystemObservers: false)
+        await engine2.handleSystemWake()
+        await engine2.handleNetworkPathChange(satisfied: false)
+        await engine2.handleNetworkPathChange(satisfied: true)
+        let snap2 = try await engine2.healthSnapshot()
+        XCTAssertEqual(snap2.desiredState, .stopped)
+        XCTAssertEqual(snap2.connectionState, .stopped)
+        XCTAssertEqual(snap2.agentNpub, snap.agentNpub, "Agent identity must persist across relaunch.")
+
+        // 4. Explicit Start re-enables automatic lifecycle.
+        try await engine2.start()
+        let snap3 = try await engine2.healthSnapshot()
+        XCTAssertEqual(snap3.desiredState, .enabled)
+        XCTAssertNotEqual(snap3.connectionState, .stopped)
+        await engine2.shutdown()
+    }
+
+    func testStartupCrashRecoveryMarksRunningJobsInterruptedAndSendingUncertain() throws {
+        let root = try makeTempDir("wp1-crash-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dbPath = root.appendingPathComponent("local-agent.sqlite").path
+
+        do {
+            let db = try LocalAgentDatabase(path: dbPath)
+            let jobId = try db.createLocalJob(prompt: "In-flight folder work")
+            try db.updateJobStatus(id: jobId, status: "running")
+            let effectId = try db.recordSideEffectIntent(jobId: jobId, bindingId: "b1", operationKey: "tinfoil", digest: "abc")
+            let deliveryId = try db.finishJobAndEnqueueReply(
+                jobId: "job-done",
+                status: "completed",
+                result: "done",
+                bindingId: "b1",
+                targetKind: "chat",
+                channelId: UUID().uuidString.lowercased(),
+                threadId: UUID().uuidString.lowercased(),
+                taskId: nil,
+                originNotificationId: nil,
+                replyBody: "hello"
+            )
+            try db.updateOutboxStatus(id: deliveryId, status: "sending", incrementAttempts: true)
+            // Keep jobId running so recovery catches it.
+            XCTAssertFalse(effectId.isEmpty)
+        }
+
+        // Reopen database after simulated crash.
+        let recovered = try LocalAgentDatabase(path: dbPath)
+        XCTAssertEqual(try recovered.countJobs(status: "interrupted"), 1)
+        XCTAssertEqual(try recovered.countJobs(status: "running"), 0)
+        XCTAssertEqual(try recovered.countOutbox(status: "uncertain"), 1)
+        XCTAssertEqual(try recovered.listSideEffects(status: "uncertain").count, 1)
+    }
+
+    // MARK: WP1 — Signing Policy, Internet Grants & Secret Redaction
+
+    func testSigningPolicyAndManagedRelaySeamAndSecretRedaction() throws {
+        let secrets = InMemorySecretStore()
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: secrets)
+        let ws = UUID().uuidString.lowercased()
+        let policy = AgentSigningPolicy(
+            allowedNStackOrigins: ["https://sb4.otherstuff.studio"],
+            allowedWorkspaces: [ws],
+            allowedRelayOrigin: "https://ai.ambulando.app"
+        )
+
+        // Approved NStack agent-notifications route succeeds with nonce + payload tags.
+        let okNStack = URL(string: "https://sb4.otherstuff.studio/api/v4/flightdeck-pg/workspaces/\(ws)/agent-notifications/subscriptions")!
+        let authHeader = try identity.nstackAuthorization(url: okNStack, method: "POST", body: Data("{\"consumer_id\":\"c1\"}".utf8), policy: policy)
+        XCTAssertTrue(authHeader.hasPrefix("Nostr "))
+        let rawEvent = Data(base64Encoded: String(authHeader.dropFirst(6)))!
+        let event = try JSONDecoder().decode(NostrEvent.self, from: rawEvent)
+        XCTAssertEqual(event.kind, 27235)
+        XCTAssertTrue(NostrSerialization.verify(event))
+        XCTAssertTrue(event.tags.contains(where: { $0.first == "nonce" && $0.count == 2 && $0[1].count == 32 }))
+        XCTAssertTrue(event.tags.contains(where: { $0.first == "payload" }))
+
+        // Unapproved origin or foreign workspace is denied.
+        let badOrigin = URL(string: "https://evil.example/api/v4/flightdeck-pg/workspaces/\(ws)/me")!
+        XCTAssertThrowsError(try identity.nstackAuthorization(url: badOrigin, method: "GET", body: nil, policy: policy))
+        let foreignWs = UUID().uuidString.lowercased()
+        let badWs = URL(string: "https://sb4.otherstuff.studio/api/v4/flightdeck-pg/workspaces/\(foreignWs)/me")!
+        XCTAssertThrowsError(try identity.nstackAuthorization(url: badWs, method: "GET", body: nil, policy: policy))
+
+        // Approved managed Tinfoil relay route succeeds; arbitrary path denied.
+        let okRelay = URL(string: "https://ai.ambulando.app/v1/relay/v1/chat/completions")!
+        let relayAuth = try identity.managedRelayAuthorization(url: okRelay, method: "POST", ciphertextBody: Data("ciphertext-bytes".utf8), policy: policy)
+        XCTAssertTrue(relayAuth.hasPrefix("Nostr "))
+        let badRelay = URL(string: "https://ai.ambulando.app/admin/v1/audit")!
+        XCTAssertThrowsError(try identity.managedRelayAuthorization(url: badRelay, method: "GET", ciphertextBody: nil, policy: policy))
+
+        // Internet permission modes: off, always, 24h, 7d, revocation.
+        let now = Date()
+        let g24 = InternetPermissionGrant.granted(.hours24, now: now)
+        XCTAssertTrue(g24.isCurrentlyAllowed(now: now.addingTimeInterval(3600)))
+        XCTAssertFalse(g24.isCurrentlyAllowed(now: now.addingTimeInterval(24 * 3600 + 1)))
+        let g7d = InternetPermissionGrant.granted(.days7, now: now)
+        XCTAssertTrue(g7d.isCurrentlyAllowed(now: now.addingTimeInterval(6 * 86400)))
+        XCTAssertFalse(g7d.isCurrentlyAllowed(now: now.addingTimeInterval(7 * 86400 + 1)))
+        let gAlways = InternetPermissionGrant.granted(.always, now: now)
+        XCTAssertTrue(gAlways.isCurrentlyAllowed(now: now.addingTimeInterval(365 * 86400)))
+        XCTAssertFalse(gAlways.revoked(now: now).isCurrentlyAllowed(now: now))
+
+        // Secret redactor removes OpenRouter keys, nsec, and Bearer tokens.
+        let redacted = SecretRedactor.redact("key=sk-or-v1-abcdef1234567890 nsec1abcdefghijklmnopqrstuvwxyz0123456 Bearer supersecretoken123456")
+        XCTAssertFalse(redacted.contains("sk-or-v1"))
+        XCTAssertFalse(redacted.contains("nsec1"))
+        XCTAssertFalse(redacted.contains("supersecretoken"))
+    }
+
+    // MARK: WP1 — Real Pi Durable 1.5.0 Probe, Useful Folder Task, Kernel Read-Only & Kernel Internet-Off Proof
+
+    func testRealPiDurableProbeAndFolderTaskAndKernelBoundaries() async throws {
+        let root = try makeTempDir("wp1-pi-durable")
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        let roDir = root.appendingPathComponent("readonly-ref", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try "Item A: 19\nItem B: 23\n".write(to: workDir.appendingPathComponent("ledger.txt"), atomically: true, encoding: .utf8)
+        try "IMMUTABLE\n".write(to: roDir.appendingPathComponent("ref.txt"), atomically: true, encoding: .utf8)
+
+        let fakeSecretKey = "sk-or-v1-test-secret-never-in-worker-9999"
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int { lock.lock(); defer { lock.unlock() }; value += 1; return value }
+        }
+        let turnCounter = CounterBox()
+
+        // Mock OpenRouter upstream verifying host attaches Bearer key (never worker!).
+        let mockOpenRouter = try LocalHTTPTestServer { req in
+            XCTAssertEqual(req.headers["authorization"], "Bearer \(fakeSecretKey)")
+            let current = turnCounter.next()
+
+            if current == 1 {
+                // Attempt: 1) read ledger.txt, 2) bash write to read-only folder (kernel-denied!), 3) bash outbound internet check (kernel-denied!).
+                let bashCmd = "echo hacked > '\(roDir.path)/pwned.txt' 2>&1; echo RO_RC=$?; node -e \"fetch('https://1.1.1.1').then(()=>console.log('EXTERN'+'AL_REACHED')).catch(e=>console.log('NET_BLOCKED',e.cause?.code||e.message))\""
+                return .sse([
+                    [
+                        "id": "cmpl-1",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [[
+                            "index": 0,
+                            "delta": [
+                                "role": "assistant",
+                                "tool_calls": [
+                                    ["index": 0, "id": "call_read", "type": "function", "function": ["name": "read", "arguments": "{\"path\":\"ledger.txt\"}"]],
+                                    ["index": 1, "id": "call_bash", "type": "function", "function": ["name": "bash", "arguments": "{\"command\":\(String(decoding: try! JSONEncoder().encode(bashCmd), as: UTF8.self))}"]],
+                                ],
+                            ],
+                            "finish_reason": NSNull(),
+                        ]],
+                    ],
+                    [
+                        "id": "cmpl-1",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [["index": 0, "delta": [:], "finish_reason": "tool_calls"]],
+                    ],
+                ])
+            } else if current == 2 {
+                // Write useful summary report to approved read-write work folder.
+                return .sse([
+                    [
+                        "id": "cmpl-2",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [[
+                            "index": 0,
+                            "delta": [
+                                "role": "assistant",
+                                "tool_calls": [
+                                    ["index": 0, "id": "call_write", "type": "function", "function": ["name": "write", "arguments": "{\"path\":\"report.md\",\"content\":\"# Ledger Report\\nTotal: 42\\n\"}"]],
+                                ],
+                            ],
+                            "finish_reason": NSNull(),
+                        ]],
+                    ],
+                    [
+                        "id": "cmpl-2",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [["index": 0, "delta": [:], "finish_reason": "tool_calls"]],
+                    ],
+                ])
+            } else {
+                return .sse([
+                    [
+                        "id": "cmpl-3",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [["index": 0, "delta": ["role": "assistant", "content": "Wrote report.md with total 42."], "finish_reason": NSNull()]],
+                    ],
+                    [
+                        "id": "cmpl-3",
+                        "object": "chat.completion.chunk",
+                        "model": "deepseek/deepseek-chat",
+                        "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]],
+                    ],
+                ])
+            }
+        }
+
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host-private"), secretStore: secrets)
+        guard let runner = engine.piRunner else {
+            XCTFail("Pi Durable runtime not located")
+            return
+        }
+
+        // 1. Verify actual Pi Durable 1.5.0 probe + secret-free env.
+        let probe = try await runner.probe()
+        XCTAssertEqual(probe.piDurable, "1.5.0")
+        XCTAssertEqual(probe.piAi, "1.5.0")
+        XCTAssertEqual(probe.chord, "1.5.0")
+        XCTAssertFalse(probe.envKeys.contains("OPENROUTER_API_KEY"))
+
+        // 2. Configure BYO OpenRouter (account-free!) pointing at mockOpenRouter, internet OFF, one RW + one RO folder.
+        try await engine.setOpenRouterAPIKey(fakeSecretKey)
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .byoOpenRouter,
+            modelId: "deepseek/deepseek-chat",
+            openRouterBaseURL: mockOpenRouter.baseURL + "/api/v1",
+            unrestrictedLocalExecution: true
+        ))
+        try await engine.setFolderGrants([
+            FolderGrant(path: workDir.path, mode: .readWrite),
+            FolderGrant(path: roDir.path, mode: .readOnly),
+        ])
+        _ = try await engine.setInternetPermission(.off)
+
+        // 3. Execute real folder task!
+        let job = try await engine.runLocalFolderTask(prompt: "Summarize ledger.txt into report.md", folderPath: workDir.path)
+        XCTAssertEqual(job.status, "completed", "transcript=\(job.transcript)")
+        XCTAssertTrue(job.result.contains("report.md"), "result=\(job.result) transcript=\(job.transcript)")
+        let reportURL = workDir.appendingPathComponent("report.md")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reportURL.path), "report.md missing! transcript=\(job.transcript)")
+        if FileManager.default.fileExists(atPath: reportURL.path) {
+            XCTAssertEqual(try String(contentsOf: reportURL, encoding: .utf8), "# Ledger Report\nTotal: 42\n")
+        }
+
+        // Verify kernel-enforced read-only folder could NOT be written even via bash!
+        XCTAssertFalse(FileManager.default.fileExists(atPath: roDir.appendingPathComponent("pwned.txt").path))
+
+        // Verify bash tool saw NET_BLOCKED (kernel denied external socket while loopback gateway succeeded!).
+        let secondReqBody = String(decoding: mockOpenRouter.requests[1].body, as: UTF8.self)
+        XCTAssertTrue(secondReqBody.contains("NET_BLOCKED"), "Expected kernel network-off denial in bash output, got: \(secondReqBody.prefix(1200))")
+        XCTAssertFalse(secondReqBody.contains("EXTERNAL_REACHED"), "External socket must be blocked by kernel when internet is OFF!")
+
+        // Verify secret never leaked into logs or transcripts.
+        let logs = try engine.db.recentLogs(limit: 100)
+        XCTAssertFalse(logs.contains(where: { $0.message.contains(fakeSecretKey) }))
+        XCTAssertFalse(job.transcript.contains(fakeSecretKey))
+        await engine.shutdown()
+    }
+
+    // MARK: WP1 — Managed Tinfoil Relay Seam (Aligned with ai-service-v1.md)
+
+    func testManagedTinfoilRelayHeadersSigningAndInsufficientCreditHandling() async throws {
+        let root = try makeTempDir("wp1-tinfoil-seam")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let grantId = UUID().uuidString.lowercased()
+
+        let mockRelay = try LocalHTTPTestServer { req in
+            XCTAssertEqual(req.pathAndQuery, "/v1/relay/v1/chat/completions")
+            XCTAssertTrue(req.headers["authorization"]?.hasPrefix("Nostr ") == true)
+            XCTAssertEqual(req.headers["x-ambulando-grant-id"], grantId)
+            XCTAssertEqual(req.headers["x-tinfoil-model"], "llama3-3-70b")
+            XCTAssertTrue(isLowercaseUUID(req.headers["x-ambulando-call-id"] ?? ""))
+            return .json(402, [
+                "error": "insufficient_credit",
+                "message": "Balance below USD 0.21 minimum.",
+                "available": ["pico_usd": "100000000000", "display": "USD 0.10"],
+                "topup_options_usd_cents": [2500, 5000],
+            ])
+        }
+
+        let secrets = InMemorySecretStore()
+        let workDir = root.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host-private"), secretStore: secrets)
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .managedTinfoil,
+            modelId: "llama3-3-70b",
+            tinfoilRelayOrigin: mockRelay.baseURL,
+            tinfoilGrantId: grantId
+        ))
+
+        let job = try await engine.runLocalFolderTask(prompt: "Hello managed Tinfoil", folderPath: workDir.path)
+        XCTAssertEqual(job.errorCode, "insufficient_credit", "job=\(job.status) result=\(job.result)")
+        let effects = try engine.db.listSideEffects(status: "rejected")
+        XCTAssertEqual(effects.count, 1)
+        if let first = effects.first {
+            XCTAssertTrue(first.result.contains("insufficient_credit"))
+        }
+        XCTAssertEqual(mockRelay.requests.count, 1)
+        await engine.shutdown()
+    }
+
+    // MARK: WP1 — Authenticated Host Control IPC (WP6 Seam)
+
+    func testAuthenticatedHostControlIPCRejectsUnauthorizedAndControlsLifecycle() async throws {
+        let root = try makeTempDir("wp1-ipc")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        await engine.boot(installSystemObservers: false)
+
+        let descriptorURL = root.appendingPathComponent("control-endpoint.json")
+        let server = try HostControlServer(engine: engine, descriptorURL: descriptorURL)
+        let descriptor = try await server.start()
+        defer { server.stop() }
+
+        // Unauthenticated request must return 401.
+        let unauthURL = URL(string: "http://127.0.0.1:\(descriptor.port)/v1/health")!
+        let (_, unauthResp) = try await URLSession.shared.data(from: unauthURL)
+        XCTAssertEqual((unauthResp as? HTTPURLResponse)?.statusCode, 401)
+
+        // Authenticated client reads health, toggles internet 24h -> revoke, stops -> starts.
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptorURL))
+        let h1 = try await client.health()
+        XCTAssertTrue(h1.ok)
+        XCTAssertEqual(h1.desiredState, .enabled)
+
+        let g24 = try await client.setInternet(.hours24)
+        XCTAssertTrue(g24.isCurrentlyAllowed())
+        let revoked = try await client.revokeInternet()
+        XCTAssertFalse(revoked.isCurrentlyAllowed())
+
+        let stopped = try await client.stop()
+        XCTAssertEqual(stopped.desiredState, .stopped)
+        let started = try await client.start()
+        XCTAssertEqual(started.desiredState, .enabled)
+
+        await engine.shutdown()
+    }
+
+    // MARK: WP2 — End-to-End Signed Chat Intake, Persist-Before-Ack Dedupe, Outbox & Crash Reconciliation
+
+    func testWP2SignedChatIntakeDedupeAndOutboxReconciliation() async throws {
+        let root = try makeTempDir("wp2-intake")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspaceId = UUID().uuidString.lowercased()
+        let channelId = UUID().uuidString.lowercased()
+        let threadId = UUID().uuidString.lowercased()
+        let subId = UUID().uuidString.lowercased()
+        let notifGood = UUID().uuidString.lowercased()
+        let notifTampered = UUID().uuidString.lowercased()
+        let notifRevoked = UUID().uuidString.lowercased()
+        let appNpub = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
+
+        // Synthetic Android human sender keypair.
+        var authorBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 32, &authorBytes)
+        let authorScalar = Data(authorBytes)
+        let authorKey = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
+        let authorNpub = NostrKeys.npub(publicKeyHex: Data(authorKey.xonly.bytes).hexString)!
+
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: secrets)
+        let agentNpub = engine.identity.npub
+
+        let goodMessageData = try JSONSerialization.data(withJSONObject: try makeSignedChatMessage(
+            authorScalar: authorScalar,
+            workspaceId: workspaceId,
+            channelId: channelId,
+            threadId: threadId,
+            body: "@[MacAgent](mention:agent:\(agentNpub)) Please check status.",
+            mentionedAgentNpub: agentNpub
+        ))
+        let tamperedMessageData = try JSONSerialization.data(withJSONObject: try makeSignedChatMessage(
+            authorScalar: authorScalar,
+            workspaceId: workspaceId,
+            channelId: channelId,
+            threadId: threadId,
+            body: "@[MacAgent](mention:agent:\(agentNpub)) Safe request.",
+            mentionedAgentNpub: agentNpub,
+            tamperBodyAfterSign: "@[MacAgent](mention:agent:\(agentNpub)) TAMPERED BODY"
+        ))
+
+        // Thread-safe mock NStack server state.
+        final class MockNStackState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var acks: [(id: String, outcome: String)] = []
+            private var sentReplyBodies: [(threadId: String, body: String, clientReqId: String, raw: Data)] = []
+            private var failFirstReplyAfterPersist = true
+
+            func recordAck(id: String, outcome: String) {
+                lock.lock(); defer { lock.unlock() }
+                acks.append((id: id, outcome: outcome))
+            }
+            func allAcks() -> [(id: String, outcome: String)] {
+                lock.lock(); defer { lock.unlock() }
+                return acks
+            }
+            func recordReply(threadId: String, body: String, clientReqId: String, raw: Data) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                sentReplyBodies.append((threadId: threadId, body: body, clientReqId: clientReqId, raw: raw))
+                let drop = failFirstReplyAfterPersist
+                failFirstReplyAfterPersist = false
+                return drop
+            }
+            func allReplies() -> [(threadId: String, body: String, clientReqId: String, raw: Data)] {
+                lock.lock(); defer { lock.unlock() }
+                return sentReplyBodies
+            }
+        }
+        let state = MockNStackState()
+
+        let mockNStack = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/me") {
+                return .json(200, ["actor": ["npub": agentNpub], "membership": ["role": "member"]])
+            }
+            if path.hasSuffix("/agent-notifications/access-profile") {
+                return .json(200, ["actor_npub": agentNpub, "profile": "notification_only"])
+            }
+            if path.hasSuffix("/agent-notifications/subscriptions"), req.method == "POST" {
+                return .json(201, ["subscription_id": subId, "cursor": "cur-0", "created": true])
+            }
+            if path.hasSuffix("/agent-notifications"), req.method == "GET" {
+                return .json(200, [
+                    "notifications": [
+                        ["id": notifGood, "seq": 1, "kind": "chat_mention", "state": "active"],
+                        ["id": notifTampered, "seq": 2, "kind": "chat_mention", "state": "active"],
+                        ["id": notifRevoked, "seq": 3, "kind": "chat_mention", "state": "revoked"],
+                    ],
+                    "next_cursor": "cur-3",
+                    "has_more": false,
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifGood)/context") {
+                let goodMsg = (try? JSONSerialization.jsonObject(with: goodMessageData)) ?? [:]
+                return .json(200, [
+                    "notification_id": notifGood,
+                    "kind": "chat_mention",
+                    "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
+                    "trigger_message": goodMsg,
+                    "transcript": [],
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifTampered)/context") {
+                let tamperedMsg = (try? JSONSerialization.jsonObject(with: tamperedMessageData)) ?? [:]
+                return .json(200, [
+                    "notification_id": notifTampered,
+                    "kind": "chat_mention",
+                    "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
+                    "trigger_message": tamperedMsg,
+                    "transcript": [],
+                ])
+            }
+            if path.contains("/agent-notifications/"), path.hasSuffix("/ack"), req.method == "POST" {
+                let parts = path.split(separator: "/")
+                let nId = String(parts[parts.count - 2])
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+                state.recordAck(id: nId, outcome: obj?["outcome"] as? String ?? "")
+                return .json(200, ["ok": true])
+            }
+            if path.hasSuffix("/channels/\(channelId)/messages"), req.method == "POST" {
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                var stored = obj
+                stored["created_by_actor_npub"] = agentNpub
+                let rawStored = (try? JSONSerialization.data(withJSONObject: stored)) ?? Data("{}".utf8)
+                let drop = state.recordReply(
+                    threadId: obj["thread_id"] as? String ?? "",
+                    body: obj["body"] as? String ?? "",
+                    clientReqId: obj["client_request_id"] as? String ?? "",
+                    raw: rawStored
+                )
+                if drop {
+                    return .json(502, ["error": "simulated_connection_drop_after_commit"])
+                }
+                return .json(201, ["message": stored])
+            }
+            if path.hasSuffix("/channels/\(channelId)/messages"), req.method == "GET" {
+                let replies = state.allReplies().compactMap { try? JSONSerialization.jsonObject(with: $0.raw) }
+                return .json(200, ["messages": replies, "next_cursor": NSNull()])
+            }
+            return .json(404, ["error": "not_found", "path": path])
+        }
+
+        // Mock OpenRouter for the admitted chat job.
+        let mockLLM = try LocalHTTPTestServer { _ in
+            .sse([
+                ["id": "c1", "object": "chat.completion.chunk", "model": "deepseek/deepseek-chat", "choices": [["index": 0, "delta": ["role": "assistant", "content": "Status is green from Mac Pi Durable!"], "finish_reason": NSNull()]]],
+                ["id": "c1", "object": "chat.completion.chunk", "model": "deepseek/deepseek-chat", "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]]],
+            ])
+        }
+
+        try await engine.setOpenRouterAPIKey("sk-or-v1-wp2-test-key-123456")
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .byoOpenRouter,
+            modelId: "deepseek/deepseek-chat",
+            openRouterBaseURL: mockLLM.baseURL + "/api/v1"
+        ))
+
+        // 1. Enroll agent against mock NStack.
+        let binding = try await engine.enrollWorkspace(WorkspaceEnrollmentBinding(
+            origin: mockNStack.baseURL,
+            workspaceId: workspaceId,
+            appNpub: appNpub,
+            agentNpub: agentNpub,
+            trustedAuthors: [authorNpub]
+        ))
+        XCTAssertEqual(binding.subscriptionId, subId)
+
+        // 2. Run first cycle: admits ONLY notifGood, suppresses tampered + revoked, executes job, attempts reply (simulated 502 after commit -> uncertain).
+        _ = try await engine.runSingleCycle()
+
+        let jobsAfterFirst = try engine.db.listJobs(limit: 20)
+        XCTAssertEqual(jobsAfterFirst.count, 1, "Only the cryptographically verified notification may create a job.")
+        XCTAssertEqual(jobsAfterFirst[0].status, "completed")
+        XCTAssertEqual(try engine.db.countOutbox(status: "uncertain"), 1)
+
+        // Verify ack outcomes: good=handled, tampered=suppressed, revoked=suppressed.
+        let acks = state.allAcks()
+        XCTAssertTrue(acks.contains(where: { $0.id == notifGood && $0.outcome == "handled" }))
+        XCTAssertTrue(acks.contains(where: { $0.id == notifTampered && $0.outcome == "suppressed" }))
+        XCTAssertTrue(acks.contains(where: { $0.id == notifRevoked && $0.outcome == "suppressed" }))
+
+        // 3. Duplicate redelivery of the exact same notification page MUST NOT create a second job,
+        //    AND uncertain outbox MUST reconcile to `sent` WITHOUT posting a duplicate reply!
+        _ = try await engine.pollAndAdmit(binding: binding)
+        XCTAssertEqual(try engine.db.listJobs(limit: 20).count, 1, "Redelivery must dedupe and never create a duplicate job.")
+
+        _ = try await engine.reconcileAndFlushOutbox()
+        XCTAssertEqual(try engine.db.countOutbox(status: "uncertain"), 0)
+        XCTAssertEqual(try engine.db.countOutbox(status: "sent"), 1)
+        let finalReplies = state.allReplies()
+        XCTAssertEqual(finalReplies.count, 1, "Reconciled reply must NOT be sent twice!")
+        XCTAssertEqual(finalReplies[0].threadId, threadId)
+        XCTAssertEqual(finalReplies[0].body, "Status is green from Mac Pi Durable!")
+
+        await engine.shutdown()
+    }
+
+    // MARK: WP2 — Cursor Gap & Live Discovery Verification
+
+    func testWP2CursorGapRecordedWithoutSilentReset() async throws {
+        let root = try makeTempDir("wp2-gap")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspaceId = UUID().uuidString.lowercased()
+        let subId = UUID().uuidString.lowercased()
+        let appNpub = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
+
+        let mockNStack = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/agent-notifications") {
+                return .json(409, [
+                    "code": "cursor_gap",
+                    "message": "Retention removed older rows",
+                    "recovery_cursor": "cur-999",
+                ])
+            }
+            return .json(404, ["error": "not_found"])
+        }
+
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let binding = WorkspaceEnrollmentBinding(
+            origin: mockNStack.baseURL,
+            workspaceId: workspaceId,
+            appNpub: appNpub,
+            agentNpub: engine.identity.npub,
+            subscriptionId: subId,
+            cursor: "cur-stale"
+        )
+        try engine.db.saveBinding(binding)
+
+        do {
+            _ = try await engine.pollAndAdmit(binding: binding)
+            XCTFail("Expected cursorGap error")
+        } catch LocalAgentError.cursorGap(let recovery, _) {
+            XCTAssertEqual(recovery, "cur-999")
+        }
+
+        let saved = try engine.db.listBindings().first
+        XCTAssertEqual(saved?.cursor, "cur-stale", "Must never silently reset cursor on gap.")
+        XCTAssertEqual(saved?.cursorGap, "cur-999")
+        await engine.shutdown()
+    }
+
+    // MARK: WP2 — Exact 2-Party DM Verification, Task Intake, Source-Gone/Revoked Handling, SSE & BYO CLI SDK
+
+    func testWP2TwoPartyDMVerificationAndTaskCommentDeliveryAndReconciliation() async throws {
+        let root = try makeTempDir("wp2-dm-task")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspaceId = UUID().uuidString.lowercased()
+        let dmChannelId = UUID().uuidString.lowercased()
+        let taskChannelId = UUID().uuidString.lowercased()
+        let taskId = UUID().uuidString.lowercased()
+        let subId = UUID().uuidString.lowercased()
+        let notifDM = UUID().uuidString.lowercased()
+        let notifBadGroupDM = UUID().uuidString.lowercased()
+        let notifTask = UUID().uuidString.lowercased()
+        let notifGone = UUID().uuidString.lowercased()
+        let notifRevokedAccess = UUID().uuidString.lowercased()
+        let appNpub = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
+
+        var authorBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 32, &authorBytes)
+        let authorScalar = Data(authorBytes)
+        let authorKey = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
+        let authorNpub = NostrKeys.npub(publicKeyHex: Data(authorKey.xonly.bytes).hexString)!
+
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: secrets)
+        let agentNpub = engine.identity.npub
+
+        let dmThreadId = UUID().uuidString.lowercased()
+        let dmMsgData = try JSONSerialization.data(withJSONObject: try makeSignedChatMessage(
+            authorScalar: authorScalar,
+            workspaceId: workspaceId,
+            channelId: dmChannelId,
+            threadId: dmThreadId,
+            body: "Direct message without @mention"
+        ))
+        let groupDmMsgData = try JSONSerialization.data(withJSONObject: try makeSignedChatMessage(
+            authorScalar: authorScalar,
+            workspaceId: workspaceId,
+            channelId: dmChannelId,
+            threadId: UUID().uuidString.lowercased(),
+            body: "Unmentioned 3-party DM must be rejected"
+        ))
+
+        final class MockState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var acks: [(id: String, outcome: String)] = []
+            private var taskComments: [(body: String, deliveryId: String)] = []
+            private var dropFirstTaskComment = true
+
+            func ack(_ id: String, _ outcome: String) { lock.lock(); defer { lock.unlock() }; acks.append((id, outcome)) }
+            func allAcks() -> [(id: String, outcome: String)] { lock.lock(); defer { lock.unlock() }; return acks }
+            func postTaskComment(body: String, deliveryId: String) -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                if dropFirstTaskComment {
+                    // Simulate transport failure BEFORE server commits -> must retry with exact same client_record_id!
+                    dropFirstTaskComment = false
+                    return false
+                }
+                taskComments.append((body, deliveryId))
+                return true
+            }
+            func allTaskComments() -> [(body: String, deliveryId: String)] { lock.lock(); defer { lock.unlock() }; return taskComments }
+        }
+        let state = MockState()
+
+        let mockNStack = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/agent-notifications"), req.method == "GET" {
+                return .json(200, [
+                    "notifications": [
+                        ["id": notifDM, "seq": 1, "kind": "direct_message", "state": "active"],
+                        ["id": notifBadGroupDM, "seq": 2, "kind": "direct_message", "state": "active"],
+                        ["id": notifTask, "seq": 3, "kind": "task_assigned", "state": "active"],
+                        ["id": notifGone, "seq": 4, "kind": "chat_mention", "state": "active"],
+                        ["id": notifRevokedAccess, "seq": 5, "kind": "chat_mention", "state": "active"],
+                    ],
+                    "next_cursor": "cur-5",
+                    "has_more": false,
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifDM)/context") {
+                return .json(200, [
+                    "notification_id": notifDM,
+                    "kind": "direct_message",
+                    "channel": ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub]],
+                    "trigger_message": (try? JSONSerialization.jsonObject(with: dmMsgData)) ?? [:],
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifBadGroupDM)/context") {
+                return .json(200, [
+                    "notification_id": notifBadGroupDM,
+                    "kind": "direct_message",
+                    "channel": ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub, appNpub]],
+                    "trigger_message": (try? JSONSerialization.jsonObject(with: groupDmMsgData)) ?? [:],
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifTask)/context") {
+                return .json(200, [
+                    "notification_id": notifTask,
+                    "kind": "task_assigned",
+                    "trigger_task": [
+                        "id": taskId,
+                        "workspace_id": workspaceId,
+                        "channel_id": taskChannelId,
+                        "title": "Audit folder",
+                        "description": "Count markdown files.",
+                        "state": "ready",
+                        "assigned_to_npub": agentNpub,
+                        "created_by_actor_npub": authorNpub,
+                        "row_version": 1,
+                    ],
+                ])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifGone)/context") {
+                return .json(410, ["code": "source_gone", "message": "Message deleted"])
+            }
+            if path.hasSuffix("/agent-notifications/\(notifRevokedAccess)/context") {
+                return .json(403, ["code": "access_revoked", "message": "Channel access removed"])
+            }
+            if path.contains("/agent-notifications/"), path.hasSuffix("/ack"), req.method == "POST" {
+                let parts = path.split(separator: "/")
+                let nId = String(parts[parts.count - 2])
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+                state.ack(nId, obj?["outcome"] as? String ?? "")
+                return .json(200, ["ok": true])
+            }
+            if path.hasSuffix("/channels/\(dmChannelId)/messages"), req.method == "POST" {
+                return .json(201, ["ok": true])
+            }
+            if path.hasSuffix("/tasks/\(taskId)/comments"), req.method == "POST" {
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any]
+                let meta = obj?["metadata"] as? [String: Any]
+                let ok = state.postTaskComment(body: obj?["body"] as? String ?? "", deliveryId: meta?["client_record_id"] as? String ?? "")
+                return ok ? .json(201, ["ok": true]) : .json(503, ["error": "transient_drop_before_commit"])
+            }
+            if path.hasSuffix("/tasks/\(taskId)/comments"), req.method == "GET" {
+                let rows = state.allTaskComments().map { ["created_by_actor_npub": agentNpub, "body": $0.body, "metadata": ["client_record_id": $0.deliveryId]] }
+                return .json(200, ["comments": rows])
+            }
+            return .json(404, ["error": "not_found"])
+        }
+
+        // Account-free BYO CLI SDK fixture script (no OpenRouter key and no Ambulando billing account!).
+        let fakeCLI = root.appendingPathComponent("fake-claude.sh")
+        try "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"BYO CLI completed task\"}'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .byoCLISDK,
+            modelId: "claude-code-local",
+            cliKind: .claudeCode,
+            cliExecutablePath: fakeCLI.path
+        ))
+        let binding = WorkspaceEnrollmentBinding(
+            origin: mockNStack.baseURL,
+            workspaceId: workspaceId,
+            appNpub: appNpub,
+            agentNpub: agentNpub,
+            subscriptionId: subId,
+            trustedAuthors: [authorNpub],
+            cursor: "cur-0"
+        )
+        try engine.db.saveBinding(binding)
+
+        // Admit page: 2-party DM + task admitted; 3-party DM suppressed; source_gone acked source_gone; access_revoked NOT acked.
+        let admitted = try await engine.pollAndAdmit(binding: binding)
+        XCTAssertEqual(admitted, 2)
+        let acks = state.allAcks()
+        XCTAssertTrue(acks.contains(where: { $0.id == notifDM && $0.outcome == "handled" }))
+        XCTAssertTrue(acks.contains(where: { $0.id == notifTask && $0.outcome == "handled" }))
+        XCTAssertTrue(acks.contains(where: { $0.id == notifBadGroupDM && $0.outcome == "suppressed" }))
+        XCTAssertTrue(acks.contains(where: { $0.id == notifGone && $0.outcome == "source_gone" }))
+        XCTAssertFalse(acks.contains(where: { $0.id == notifRevokedAccess }), "403 access_revoked must never be acked handled.")
+
+        // Execute both jobs (DM + Task) via account-free BYO CLI adapter and flush/reconcile task comment after transient 503.
+        let jobs = try engine.db.listJobs(limit: 10)
+        XCTAssertEqual(jobs.count, 2)
+        for job in jobs.reversed() {
+            await engine.executeJob(job, explicitWorkDir: root.path)
+        }
+        // First flush: DM succeeds, task comment gets 503 -> marked uncertain.
+        _ = try? await engine.reconcileAndFlushOutbox()
+        XCTAssertEqual(try engine.db.countOutbox(status: "uncertain"), 1)
+        let uncertainId = try engine.db.listOutbox(statuses: ["uncertain"]).first?.id
+
+        // Second pass: reconciles uncertain task comment (absent on server -> re-queued -> sent with exact original client_record_id!).
+        _ = try await engine.reconcileAndFlushOutbox()
+        XCTAssertEqual(try engine.db.countOutbox(status: "uncertain"), 0)
+        XCTAssertEqual(try engine.db.countOutbox(status: "sent"), 2)
+        let comments = state.allTaskComments()
+        XCTAssertEqual(comments.count, 1)
+        XCTAssertEqual(comments[0].deliveryId, uncertainId)
+        XCTAssertEqual(comments[0].body, "BYO CLI completed task")
+        await engine.shutdown()
+    }
+}

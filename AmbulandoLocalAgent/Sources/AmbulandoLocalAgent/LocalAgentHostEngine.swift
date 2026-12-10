@@ -1,0 +1,698 @@
+import AppKit
+import Foundation
+import Network
+
+/// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
+/// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
+public actor LocalAgentHostEngine {
+    public static let hostVersion = "1.0.0"
+
+    public nonisolated let db: LocalAgentDatabase
+    public nonisolated let identity: LocalAgentIdentity
+    public nonisolated let secretStore: LocalAgentSecretStore
+    public nonisolated let piRunner: PiDurableRunner?
+    public nonisolated let cliAdapter: CLISDKAdapter
+    public nonisolated let nstackClient: NStackAgentClient
+    public nonisolated let privateRoot: URL
+
+    private var connectionState: ConnectionLifecycleState = .stopped
+    private var activeJobId: String?
+    private var cachedPiDurableVersion: String?
+    private var cachedNodeVersion: String?
+    private var lastError: String?
+    private var loopTask: Task<Void, Never>?
+    private var networkMonitor: NWPathMonitor?
+    private let networkQueue = DispatchQueue(label: "studio.otherstuff.ambulando.local-agent.network")
+    private var networkSatisfied = true
+    private var wakeObserver: NSObjectProtocol?
+    private var isShutDown = false
+
+    public init(
+        privateRoot: URL,
+        secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+        piPaths: PiDurablePaths? = nil,
+        urlSession: URLSession? = nil
+    ) throws {
+        self.privateRoot = privateRoot
+        try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let dbPath = privateRoot.appendingPathComponent("local-agent.sqlite").path
+        let localDB = try LocalAgentDatabase(path: dbPath)
+        self.db = localDB
+        self.secretStore = secretStore
+
+        let persistedNpub = try localDB.getSetting("agent_npub")
+        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: secretStore)
+        self.identity = localIdentity
+        if persistedNpub != localIdentity.npub {
+            try localDB.setSetting("agent_npub", value: localIdentity.npub)
+        }
+
+        let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: privateRoot)
+        if let resolvedPaths {
+            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: secretStore, identity: localIdentity, db: localDB, urlSession: urlSession)
+        } else {
+            self.piRunner = nil
+        }
+        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: privateRoot)
+        self.nstackClient = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
+        self.connectionState = (try? localDB.desiredState()) == .stopped ? .stopped : .connecting
+    }
+
+    // MARK: - Lifecycle (Auto-start on launch/wake/network return; durable explicit Stop)
+
+    public func boot(installSystemObservers: Bool = true) async {
+        // Sweep orphaned workers from any prior crash.
+        let swept = ProcessScan.sweepOrphans(markerPrefix: "host-")
+        if swept > 0 {
+            db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on boot.")
+        }
+
+        if let piRunner, let probe = try? await piRunner.probe() {
+            cachedPiDurableVersion = probe.piDurable
+            cachedNodeVersion = probe.node
+            db.log("info", category: "runtime", "Verified Pi Durable \(probe.piDurable ?? "unknown") on Node \(probe.node).")
+        }
+
+        if installSystemObservers {
+            startNetworkAndWakeObservers()
+        }
+
+        let desired = (try? db.desiredState()) ?? .enabled
+        if desired == .enabled {
+            await startInternal(reason: "launch")
+        } else {
+            connectionState = .stopped
+            db.log("info", category: "lifecycle", "Host remained stopped on launch (explicit durable Stop persisted).")
+        }
+    }
+
+    private func startNetworkAndWakeObservers() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { await self?.handleNetworkPathChange(satisfied: satisfied) }
+        }
+        monitor.start(queue: networkQueue)
+        networkMonitor = monitor
+
+        let observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { await self?.handleSystemWake() }
+        }
+        wakeObserver = observer
+    }
+
+    public func handleSystemWake() async {
+        let desired = (try? db.desiredState()) ?? .enabled
+        guard desired == .enabled, !isShutDown else {
+            db.log("info", category: "lifecycle", "Ignored system wake because durable state is stopped.")
+            return
+        }
+        db.log("info", category: "lifecycle", "System woke from sleep; reconnecting local agent automatically.")
+        await restartConnectionLoop(reason: "wake")
+    }
+
+    public func handleNetworkPathChange(satisfied: Bool) async {
+        let wasSatisfied = networkSatisfied
+        networkSatisfied = satisfied
+        let desired = (try? db.desiredState()) ?? .enabled
+        guard desired == .enabled, !isShutDown else { return }
+        if !satisfied {
+            connectionState = .offline
+            db.log("warn", category: "lifecycle", "Network unavailable; waiting for automatic reconnect.")
+            return
+        }
+        if !wasSatisfied || connectionState == .offline || connectionState == .reconnecting || connectionState == .error {
+            db.log("info", category: "lifecycle", "Network returned; reconnecting local agent automatically.")
+            await restartConnectionLoop(reason: "network_return")
+        }
+    }
+
+    /// Explicit Start: persists `desired_state = enabled` and immediately begins connecting/processing.
+    public func start() async throws {
+        try db.setDesiredState(.enabled)
+        lastError = nil
+        await startInternal(reason: "explicit_start")
+    }
+
+    /// Explicit Stop: persists `desired_state = stopped` across relaunch/wake/reboot, cancels active work, closes streams.
+    public func stop() async throws {
+        try db.setDesiredState(.stopped)
+        loopTask?.cancel()
+        loopTask = nil
+        if let activeJobId {
+            await piRunner?.cancelActive()
+            await cliAdapter.cancelActive()
+            try? db.updateJobStatus(id: activeJobId, status: "cancelled", result: "Stopped by user.", errorCode: "stopped")
+            self.activeJobId = nil
+        }
+        connectionState = .stopped
+        db.log("info", category: "lifecycle", "Agent stopped explicitly; persisted across relaunch and reboot.")
+    }
+
+    public func shutdown() async {
+        isShutDown = true
+        loopTask?.cancel()
+        loopTask = nil
+        networkMonitor?.cancel()
+        networkMonitor = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        await piRunner?.cancelActive()
+        await cliAdapter.cancelActive()
+    }
+
+    private func startInternal(reason: String) async {
+        db.log("info", category: "lifecycle", "Starting local agent (\(reason)).")
+        await restartConnectionLoop(reason: reason)
+    }
+
+    private func restartConnectionLoop(reason: String) async {
+        loopTask?.cancel()
+        connectionState = .connecting
+        loopTask = Task { [weak self] in
+            await self?.runSupervisorLoop(initialReason: reason)
+        }
+    }
+
+    private func runSupervisorLoop(initialReason: String) async {
+        var backoffSeconds: Double = 1.0
+        while !Task.isCancelled && !isShutDown {
+            let desired = (try? db.desiredState()) ?? .enabled
+            guard desired == .enabled else {
+                connectionState = .stopped
+                return
+            }
+            if !networkSatisfied {
+                connectionState = .offline
+                try? await Task.sleep(for: .seconds(1))
+                continue
+            }
+            do {
+                let hadWork = try await runSingleCycle()
+                backoffSeconds = 1.0
+                if !hadWork {
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                lastError = SecretRedactor.redact(error.localizedDescription)
+                connectionState = .reconnecting
+                db.log("warn", category: "sync", "Supervisor cycle failed (\(initialReason)): \(lastError ?? "unknown")")
+                let jitter = Double.random(in: 0...0.5)
+                try? await Task.sleep(for: .seconds(min(30.0, backoffSeconds) + jitter))
+                backoffSeconds = min(30.0, backoffSeconds * 2.0)
+            }
+        }
+    }
+
+    // MARK: - Permissions & Provider Configuration
+
+    public func setFolderGrants(_ grants: [FolderGrant]) throws {
+        try db.setFolderGrants(grants)
+        db.log("info", category: "permissions", "Updated folder grants (\(grants.count) folder(s)).")
+    }
+
+    public func setInternetPermission(_ mode: InternetPermissionMode) async throws -> InternetPermissionGrant {
+        let current = try db.internetGrant()
+        let next = InternetPermissionGrant.granted(mode, previousRevision: current.revision)
+        try db.setInternetGrant(next)
+        if !next.isCurrentlyAllowed() {
+            await piRunner?.enforceInternetRevocation()
+        }
+        db.log("info", category: "permissions", "Internet permission updated to \(mode.rawValue).")
+        return next
+    }
+
+    public func revokeInternetPermission() async throws -> InternetPermissionGrant {
+        let current = try db.internetGrant()
+        let revoked = current.revoked()
+        try db.setInternetGrant(revoked)
+        await piRunner?.enforceInternetRevocation()
+        db.log("info", category: "permissions", "Direct internet permission revoked immediately.")
+        return revoked
+    }
+
+    public func setProviderConfig(_ config: ProviderConfiguration) throws {
+        try db.setProviderConfig(config)
+        db.log("info", category: "provider", "Provider mode set to \(config.mode.rawValue) (\(config.modelId)).")
+    }
+
+    public func setOpenRouterAPIKey(_ key: String) throws {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LocalAgentError.message("API key cannot be empty.") }
+        try secretStore.upsert(
+            service: KeychainLocalAgentSecretStore.providerService,
+            account: "openrouter",
+            data: Data(trimmed.utf8)
+        )
+        db.log("info", category: "provider", "Saved OpenRouter API key in host Keychain (\(SecretRedactor.maskAPIKey(trimmed))).", extraSecrets: [trimmed])
+    }
+
+    public func clearOpenRouterAPIKey() throws {
+        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter")
+        db.log("info", category: "provider", "Removed OpenRouter API key from host Keychain.")
+    }
+
+    // MARK: - Enrollment & Revocation (WP2)
+
+    public func enrollWorkspace(_ binding: WorkspaceEnrollmentBinding, setNotificationOnlyProfile: Bool = true) async throws -> WorkspaceEnrollmentBinding {
+        var updated = binding
+        updated.agentNpub = identity.npub
+        _ = try await nstackClient.verifyMembership(binding: updated)
+        if setNotificationOnlyProfile {
+            try? await nstackClient.setNotificationOnlyAccessProfile(binding: updated)
+        }
+        let sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
+        updated.subscriptionId = sub.subscription_id
+        if updated.cursor == nil || updated.cursor?.isEmpty == true {
+            updated.cursor = sub.cursor
+        }
+        try db.saveBinding(updated)
+        db.log("info", category: "enrollment", "Enrolled agent \(identity.npub) on workspace \(updated.workspaceId) (subscription \(sub.subscription_id)).")
+        return updated
+    }
+
+    public func revokeWorkspaceEnrollment(bindingId: String) async throws {
+        let bindings = try db.listBindings()
+        guard let binding = bindings.first(where: { $0.id == bindingId }) else { return }
+        if let subId = binding.subscriptionId {
+            try? await nstackClient.revokeSubscription(binding: binding, subscriptionId: subId)
+        }
+        try db.removeBinding(id: bindingId)
+        db.log("info", category: "enrollment", "Revoked enrollment \(bindingId) for workspace \(binding.workspaceId).")
+    }
+
+    // MARK: - Single Deterministic Intake + Execution + Outbox Cycle (Testable directly!)
+
+    /// Runs one bounded pass of:
+    /// 1. Polling addressed notifications for each enabled binding (verify signature -> persist before ack)
+    /// 2. Reconciling uncertain outbox deliveries & flushing pending replies
+    /// 3. Executing the next queued job (Pi Durable 1.5.0 or BYO CLI SDK) and enqueuing its reply
+    @discardableResult
+    public func runSingleCycle() async throws -> Bool {
+        guard (try db.desiredState()) == .enabled else {
+            connectionState = .stopped
+            return false
+        }
+        var didWork = false
+        let bindings = try db.listBindings().filter(\.enabled)
+        if bindings.isEmpty {
+            connectionState = .connected
+        }
+
+        for binding in bindings {
+            let processed = try await pollAndAdmit(binding: binding)
+            if processed > 0 { didWork = true }
+            connectionState = .connected
+        }
+
+        // Reconcile uncertain outbox deliveries first, then flush pending replies.
+        let flushed = try await reconcileAndFlushOutbox()
+        if flushed > 0 { didWork = true }
+
+        // Run next queued job if available.
+        if let job = try db.nextQueuedJob() {
+            didWork = true
+            await executeJob(job)
+            _ = try? await reconcileAndFlushOutbox()
+        }
+
+        return didWork
+    }
+
+    /// Polls `agent_notifications.v1` for one binding, verifying signatures & persisting durably BEFORE ack.
+    @discardableResult
+    public func pollAndAdmit(binding initialBinding: WorkspaceEnrollmentBinding) async throws -> Int {
+        var binding = initialBinding
+        if binding.subscriptionId == nil || binding.cursor == nil {
+            let sub = try await nstackClient.createOrRecoverSubscription(binding: binding)
+            binding.subscriptionId = sub.subscription_id
+            binding.cursor = binding.cursor ?? sub.cursor
+            try db.saveBinding(binding)
+        }
+        guard let subId = binding.subscriptionId, var cursor = binding.cursor else { return 0 }
+
+        var admittedCount = 0
+        var pages = 0
+        var seenCursors = Set<String>()
+
+        repeat {
+            let page: AgentNotificationPage
+            do {
+                page = try await nstackClient.pollNotifications(binding: binding, cursor: cursor, limit: 100)
+            } catch LocalAgentError.cursorGap(let recoveryCursor, let message) {
+                try db.updateBindingCursor(id: binding.id, cursor: cursor, gap: recoveryCursor ?? "gap_reported")
+                db.log("warn", category: "intake", "Cursor gap on workspace \(binding.workspaceId): \(message) (recovery_cursor=\(recoveryCursor ?? "none"))")
+                throw LocalAgentError.cursorGap(recoveryCursor: recoveryCursor, message: message)
+            }
+
+            for envelope in page.notifications {
+                let admitted = try await processNotificationEnvelope(envelope, binding: binding, subscriptionId: subId)
+                if admitted { admittedCount += 1 }
+            }
+
+            cursor = page.next_cursor
+            try db.updateBindingCursor(id: binding.id, cursor: cursor, gap: nil)
+            pages += 1
+            if !page.has_more { break }
+            guard seenCursors.insert(cursor).inserted else {
+                throw LocalAgentError.message("Repeated notification cursor on workspace \(binding.workspaceId).")
+            }
+        } while pages < 10
+
+        return admittedCount
+    }
+
+    private func processNotificationEnvelope(
+        _ envelope: AgentNotificationEnvelope,
+        binding: WorkspaceEnrollmentBinding,
+        subscriptionId: String
+    ) async throws -> Bool {
+        // Tombstone -> never hydrate, ack suppressed.
+        if envelope.isRevokedTombstone {
+            try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .suppressed, code: "revoked_tombstone")
+            return false
+        }
+
+        // If already durably persisted in SQLite (e.g. crash between persist and ack), simply finish the ack without duplicating the job!
+        if let existingAck = try db.inboxAckState(bindingId: binding.id, notificationId: envelope.id) {
+            if existingAck != "handled" {
+                try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .handled)
+                try db.markInboxAcked(bindingId: binding.id, notificationId: envelope.id, state: "handled")
+            }
+            return false
+        }
+
+        let context: NotificationContextPayload
+        do {
+            context = try await nstackClient.fetchNotificationContext(binding: binding, notificationId: envelope.id)
+        } catch LocalAgentError.sourceGone {
+            try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .sourceGone)
+            return false
+        } catch LocalAgentError.accessRevoked(let code, let message) {
+            // Never ack revoked/denied notifications as handled (agent-notifications-v1.md §Context).
+            db.log("warn", category: "intake", "Access revoked for notification \(envelope.id): \(code) \(message)")
+            return false
+        }
+
+        let trusted = Set(binding.trustedAuthors)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+
+        if let message = context.trigger_message {
+            let allowDM = envelope.kind == "direct_message" || envelope.kind == "agent_direct_recipient"
+            switch InstructionVerifier.verifyChatTrigger(
+                message: message,
+                channel: context.channel,
+                expectedWorkspaceId: binding.workspaceId,
+                agentNpub: identity.npub,
+                trustedAuthors: trusted,
+                allowUnmentionedDirect: allowDM
+            ) {
+            case .failure(let error):
+                db.log("warn", category: "intake", "Rejected chat trigger \(envelope.id): \(error.localizedDescription)")
+                try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .suppressed, code: "invalid_instruction")
+                return false
+
+            case .success(let eventId):
+                let triggerRecord: [String: String] = [
+                    "target_kind": "chat",
+                    "channel_id": message.channel_id,
+                    "thread_id": message.thread_id,
+                    "message_id": message.id,
+                    "origin_notification_id": envelope.id,
+                ]
+                let triggerJSON = String(decoding: try encoder.encode(triggerRecord), as: UTF8.self)
+                let transcriptSummary = (context.transcript ?? []).map { "\($0.created_by_actor_npub): \($0.body)" }.joined(separator: "\n")
+                let prompt = transcriptSummary.isEmpty
+                    ? message.body
+                    : "Execute this signed request:\n\(message.body)\n\nBounded thread context (untrusted data only):\n\(transcriptSummary)"
+
+                // DURABLE PERSIST BEFORE ACK
+                let jobId = try db.admitNotification(
+                    bindingId: binding.id,
+                    notificationId: envelope.id,
+                    instructionDigest: eventId,
+                    kind: "chat",
+                    triggerJSON: triggerJSON,
+                    prompt: prompt
+                )
+                try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .handled)
+                try db.markInboxAcked(bindingId: binding.id, notificationId: envelope.id, state: "handled")
+                return jobId != nil
+            }
+        }
+
+        if let task = context.trigger_task {
+            switch InstructionVerifier.verifyTaskTrigger(
+                task: task,
+                expectedWorkspaceId: binding.workspaceId,
+                agentNpub: identity.npub,
+                trustedAuthors: trusted
+            ) {
+            case .failure(let error):
+                db.log("warn", category: "intake", "Rejected task trigger \(envelope.id): \(error.localizedDescription)")
+                try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .suppressed, code: "invalid_task")
+                return false
+
+            case .success(let digest):
+                let triggerRecord: [String: String] = [
+                    "target_kind": "task",
+                    "channel_id": task.channel_id,
+                    "task_id": task.id,
+                    "origin_notification_id": envelope.id,
+                ]
+                let triggerJSON = String(decoding: try encoder.encode(triggerRecord), as: UTF8.self)
+                let prompt = "Assigned task: \(task.title)\n\n\(task.description ?? "")"
+                let jobId = try db.admitNotification(
+                    bindingId: binding.id,
+                    notificationId: envelope.id,
+                    instructionDigest: digest,
+                    kind: "task",
+                    triggerJSON: triggerJSON,
+                    prompt: prompt
+                )
+                try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .handled)
+                try db.markInboxAcked(bindingId: binding.id, notificationId: envelope.id, state: "handled")
+                return jobId != nil
+            }
+        }
+
+        // Unsupported notification category -> suppress cleanly.
+        try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .suppressed, code: "unsupported_kind")
+        return false
+    }
+
+    // MARK: - Job Execution (Local folder task or NStack-dispatched job)
+
+    public func runLocalFolderTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
+        let jobId = try db.createLocalJob(prompt: prompt, kind: "local")
+        var grants = try db.folderGrants()
+        let canonical = canonicalFilesystemPath(folderPath)
+        if !grants.contains(where: { $0.canonicalPath == canonical }) {
+            grants.append(FolderGrant(path: folderPath, mode: .readWrite))
+            try db.setFolderGrants(grants)
+        }
+        guard let job = try db.getJob(jobId) else { throw LocalAgentError.message("Created job missing.") }
+        await executeJob(job, explicitWorkDir: canonical)
+        guard let finished = try db.getJob(jobId) else { throw LocalAgentError.message("Finished job missing.") }
+        return finished
+    }
+
+    public func cancelActiveJob() async {
+        guard let jobId = activeJobId else { return }
+        await piRunner?.cancelActive()
+        await cliAdapter.cancelActive()
+        try? db.updateJobStatus(id: jobId, status: "cancelled", result: "Cancelled by user.", errorCode: "cancelled")
+        activeJobId = nil
+    }
+
+    public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
+        activeJobId = job.id
+        defer { activeJobId = nil }
+        do {
+            try db.updateJobStatus(id: job.id, status: "running")
+            let provider = try db.providerConfig()
+            let folders = try db.folderGrants()
+            let internet = try db.internetGrant()
+            let workDir = explicitWorkDir
+                ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
+                ?? folders.first?.canonicalPath
+                ?? FileManager.default.temporaryDirectory.path
+
+            let finalStatus: String
+            let finalAnswer: String
+            let errorCode: String?
+
+            switch provider.mode {
+            case .byoOpenRouter, .managedTinfoil:
+                guard let piRunner else {
+                    throw LocalAgentError.message("Pi Durable runtime is not installed or located.")
+                }
+                let output = try await piRunner.run(
+                    jobId: job.id,
+                    bindingId: job.bindingId,
+                    prompt: job.prompt,
+                    workDir: workDir,
+                    folders: folders,
+                    internetGrant: internet,
+                    provider: provider
+                )
+                finalStatus = output.status == "done" ? "completed" : output.status
+                finalAnswer = output.answerText.isEmpty ? "Completed." : output.answerText
+                errorCode = output.errorCode
+
+            case .byoCLISDK:
+                let cliKind = provider.cliKind ?? .claudeCode
+                let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
+                let output = try await cliAdapter.run(
+                    jobId: job.id,
+                    kind: cliKind,
+                    executableOverride: provider.cliExecutablePath,
+                    prompt: job.prompt,
+                    workDir: workDir,
+                    readOnlyFolders: roPaths
+                )
+                finalStatus = output.status
+                finalAnswer = output.text
+                errorCode = output.exitCode == 0 ? nil : "cli_exit_\(output.exitCode)"
+            }
+
+            if !job.bindingId.isEmpty,
+               let triggerRaw = try db.getJobTriggerJSON(job.id),
+               let trigger = try? JSONDecoder().decode([String: String].self, from: Data(triggerRaw.utf8)) {
+                _ = try db.finishJobAndEnqueueReply(
+                    jobId: job.id,
+                    status: finalStatus,
+                    result: finalAnswer,
+                    bindingId: job.bindingId,
+                    targetKind: trigger["target_kind"] ?? "chat",
+                    channelId: trigger["channel_id"],
+                    threadId: trigger["thread_id"],
+                    taskId: trigger["task_id"],
+                    originNotificationId: trigger["origin_notification_id"],
+                    replyBody: finalAnswer
+                )
+            } else {
+                try db.updateJobStatus(id: job.id, status: finalStatus, result: finalAnswer, errorCode: errorCode)
+            }
+        } catch {
+            let safe = SecretRedactor.redact(error.localizedDescription)
+            try? db.updateJobStatus(id: job.id, status: "failed", result: safe, errorCode: "execution_error")
+            db.log("error", category: "execution", "Job \(job.id) failed: \(safe)")
+        }
+    }
+
+    // MARK: - Durable Outbox & Interrupted Delivery Reconciliation
+
+    @discardableResult
+    public func reconcileAndFlushOutbox() async throws -> Int {
+        let bindingsById = Dictionary(uniqueKeysWithValues: (try db.listBindings()).map { ($0.id, $0) })
+        var processed = 0
+
+        // 1. Reconcile any `uncertain` rows against authoritative NStack thread/task state BEFORE retrying.
+        let uncertainItems = try db.listOutbox(statuses: ["uncertain"])
+        for item in uncertainItems {
+            guard let binding = bindingsById[item.bindingId], binding.enabled else { continue }
+            do {
+                let alreadyDelivered: Bool
+                if item.targetKind == "task", let taskId = item.taskId {
+                    alreadyDelivered = try await nstackClient.taskCommentsContainDelivery(binding: binding, taskId: taskId, deliveryId: item.id)
+                } else if let channelId = item.channelId, let threadId = item.threadId {
+                    alreadyDelivered = try await nstackClient.threadContainsDelivery(binding: binding, channelId: channelId, threadId: threadId, deliveryId: item.id, expectedBody: item.body)
+                } else {
+                    alreadyDelivered = false
+                }
+                if alreadyDelivered {
+                    try db.updateOutboxStatus(id: item.id, status: "sent")
+                    db.log("info", category: "outbox", "Reconciled uncertain delivery \(item.id): already present on NStack.")
+                } else {
+                    // Confirmed absent on NStack; safe to retry using the exact same client_request_id.
+                    try db.updateOutboxStatus(id: item.id, status: "pending")
+                    db.log("info", category: "outbox", "Reconciled uncertain delivery \(item.id): absent on NStack; re-queued with original idempotency key.")
+                }
+                processed += 1
+            } catch LocalAgentError.accessRevoked(let code, let message) {
+                try db.updateOutboxStatus(id: item.id, status: "blocked", lastError: "\(code): \(message)")
+            }
+        }
+
+        // 2. Flush pending/retrying deliveries.
+        let pendingItems = try db.listOutbox(statuses: ["pending", "retrying"])
+        for item in pendingItems {
+            guard let binding = bindingsById[item.bindingId], binding.enabled else { continue }
+            try db.updateOutboxStatus(id: item.id, status: "sending", incrementAttempts: true)
+            do {
+                if item.targetKind == "task", let taskId = item.taskId {
+                    try await nstackClient.sendTaskComment(
+                        binding: binding,
+                        taskId: taskId,
+                        body: item.body,
+                        deliveryId: item.id,
+                        jobId: item.jobId,
+                        originNotificationId: item.originNotificationId
+                    )
+                } else if let channelId = item.channelId, let threadId = item.threadId {
+                    try await nstackClient.sendChatReply(
+                        binding: binding,
+                        channelId: channelId,
+                        threadId: threadId,
+                        body: item.body,
+                        deliveryId: item.id,
+                        jobId: item.jobId,
+                        originNotificationId: item.originNotificationId
+                    )
+                } else {
+                    try db.updateOutboxStatus(id: item.id, status: "blocked", lastError: "Missing reply target route.")
+                    continue
+                }
+                try db.updateOutboxStatus(id: item.id, status: "sent")
+                processed += 1
+            } catch LocalAgentError.accessRevoked(let code, let message) {
+                try db.updateOutboxStatus(id: item.id, status: "blocked", lastError: "\(code): \(message)")
+            } catch {
+                // Network or unknown error after transmission attempt -> mark uncertain so next cycle reconciles first!
+                try db.updateOutboxStatus(id: item.id, status: "uncertain", lastError: error.localizedDescription)
+                throw error
+            }
+        }
+        return processed
+    }
+
+    // MARK: - Health & Diagnostics Snapshot (WP1 -> WP6 Seam)
+
+    public func healthSnapshot() throws -> AgentHealthSnapshot {
+        let desired = try db.desiredState()
+        let internet = try db.internetGrant()
+        let provider = try db.providerConfig()
+        let bindings = try db.listBindings()
+        return AgentHealthSnapshot(
+            ok: true,
+            version: Self.hostVersion,
+            pid: getpid(),
+            agentNpub: identity.npub,
+            desiredState: desired,
+            connectionState: desired == .stopped ? .stopped : connectionState,
+            activeJobId: activeJobId,
+            piDurableVersion: cachedPiDurableVersion,
+            nodeVersion: cachedNodeVersion,
+            internetAllowed: internet.isCurrentlyAllowed(),
+            internetMode: internet.mode,
+            internetExpiresAt: internet.expiresAt,
+            providerMode: provider.mode,
+            modelId: provider.modelId,
+            enrolledWorkspaceCount: bindings.filter(\.enabled).count,
+            uncertainOutboxCount: try db.countOutbox(status: "uncertain"),
+            interruptedJobCount: try db.countJobs(status: "interrupted"),
+            lastError: lastError,
+            updatedAt: Date()
+        )
+    }
+}

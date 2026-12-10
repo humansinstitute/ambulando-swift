@@ -1,0 +1,702 @@
+import Foundation
+
+// MARK: - NStack Discovery (`/.well-known/nstack.json`)
+
+public struct NStackDiscoveryDocument: Codable, Sendable, Equatable {
+    public struct Stack: Codable, Sendable, Equatable {
+        public let tower_npub: String
+        public let name: String?
+    }
+    public struct Service: Codable, Sendable, Equatable {
+        public let id: String
+        public let kind: String
+        public let endpoint: String
+        public let version: String?
+        public let capabilities: [String]?
+    }
+    public let schema: String
+    public let schema_version: Int
+    public let stack: Stack
+    public let services: [Service]
+
+    public var towerService: Service? {
+        services.first(where: { $0.kind == "tower" })
+    }
+
+    public func supports(_ capability: String) -> Bool {
+        towerService?.capabilities?.contains(capability) == true
+    }
+}
+
+public struct NStackDiscoveryReport: Sendable, Equatable {
+    public let requestedOrigin: String
+    public let advertisedEndpoint: String
+    public let originMatchesRequested: Bool
+    public let towerNpub: String
+    public let supportsAgentNotificationsV1: Bool
+    public let supportsFlightDeckPG: Bool
+    public let supportsWorkspacesCoreV1: Bool
+    public let capabilities: [String]
+}
+
+// MARK: - Strict `agent_notifications.v1` Wire Types
+
+public struct AgentNotificationSubscriptionResponse: Codable, Sendable, Equatable {
+    public let recipient_npub: String?
+    public let subscription_id: String
+    public let consumer_id: String?
+    public let cursor: String
+    public let floor_at: String?
+    public let created: Bool?
+    public let gap: Bool?
+}
+
+public struct AgentNotificationEnvelope: Codable, Sendable, Equatable {
+    public struct Source: Codable, Sendable, Equatable {
+        public let type: String
+        public let id: String
+        public let version: Int?
+        public let channel_id: String?
+        public let thread_id: String?
+        public let task_id: String?
+        public let doc_id: String?
+    }
+    public let id: String
+    public let seq: Int64
+    public let kind: String?
+    public let reason: String?
+    public let state: String
+    public let source: Source?
+    public let author_npub: String?
+    public let occurred_at: String?
+    public let origin_notification_id: String?
+
+    public var isRevokedTombstone: Bool { state == "revoked" }
+}
+
+public struct AgentNotificationPage: Codable, Sendable, Equatable {
+    public let notifications: [AgentNotificationEnvelope]
+    public let next_cursor: String
+    public let has_more: Bool
+}
+
+public enum AgentNotificationStreamEvent: Sendable, Equatable {
+    case ready(sessionExpiresAt: String?)
+    case page(AgentNotificationPage)
+    case sessionExpired
+    case terminalError(code: String)
+}
+
+public struct InstructionSignatureEnvelope: Codable, Sendable, Equatable {
+    public let version: Int
+    public let protocolName: String?
+    public let signer_npub: String
+    public let body_sha256: String
+    public let nostr_event: NostrEvent
+    public let revision: Int?
+    public let message_id: String?
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case protocolName = "protocol"
+        case signer_npub
+        case body_sha256
+        case nostr_event
+        case revision
+        case message_id
+    }
+}
+
+public struct SignedTriggerMessage: Codable, Sendable, Equatable {
+    public struct Mention: Codable, Sendable, Equatable {
+        public let type: String
+        public let npub: String?
+    }
+    public struct Metadata: Codable, Sendable, Equatable {
+        public let agent_instruction_signature: InstructionSignatureEnvelope?
+        public let agent_direct_recipient_npub: String?
+    }
+    public let id: String
+    public let workspace_id: String
+    public let channel_id: String
+    public let thread_id: String
+    public let thread_source_message_id: String?
+    public let body: String
+    public let created_at: String
+    public let created_by_actor_npub: String
+    public let record_state: String?
+    public let deleted_at: String?
+    public let row_version: Int?
+    public let mentions: [Mention]?
+    public let metadata: Metadata?
+
+    public var instructionEventId: String? {
+        metadata?.agent_instruction_signature?.nostr_event.id
+    }
+}
+
+public struct TriggerChannelDescriptor: Codable, Sendable, Equatable {
+    public let id: String
+    public let workspace_id: String?
+    public let kind: String?
+    public let participant_npubs: [String]?
+
+    public func isVerifiedTwoPartyDM(agentNpub: String, authorNpub: String) -> Bool {
+        guard kind == "dm",
+              let participants = participant_npubs,
+              participants.count == 2,
+              Set(participants).count == 2,
+              agentNpub != authorNpub else {
+            return false
+        }
+        return Set(participants) == Set([agentNpub, authorNpub])
+    }
+}
+
+public struct TriggerTaskDescriptor: Codable, Sendable, Equatable {
+    public let id: String
+    public let workspace_id: String
+    public let channel_id: String
+    public let title: String
+    public let description: String?
+    public let state: String
+    public let assigned_to_npub: String?
+    public let created_by_actor_npub: String?
+    public let row_version: Int?
+
+    public var instructionDigest: String {
+        SHA256Hex.of([workspace_id, channel_id, id, title, description ?? "", String(row_version ?? 0)])
+    }
+}
+
+public struct NotificationContextPayload: Codable, Sendable, Equatable {
+    public let notification_id: String?
+    public let kind: String?
+    public let channel: TriggerChannelDescriptor?
+    public let trigger_message: SignedTriggerMessage?
+    public let trigger_task: TriggerTaskDescriptor?
+    public let transcript: [SignedTriggerMessage]?
+    public let truncated: Bool?
+}
+
+public enum NotificationAckOutcome: String, Codable, Sendable {
+    case handled
+    case suppressed
+    case sourceGone = "source_gone"
+    case failedPermanent = "failed_permanent"
+}
+
+// MARK: - Canonical Instruction Verifier
+
+public enum InstructionVerifier {
+    public static func parseISO8601(_ string: String) -> Date? {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = frac.date(from: string) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: string)
+    }
+
+    public static func verifyChatTrigger(
+        message: SignedTriggerMessage,
+        channel: TriggerChannelDescriptor?,
+        expectedWorkspaceId: String,
+        agentNpub: String,
+        trustedAuthors: Set<String>,
+        allowUnmentionedDirect: Bool
+    ) -> Result<String, LocalAgentError> {
+        guard isLowercaseUUID(message.id),
+              isLowercaseUUID(message.thread_id),
+              message.workspace_id == expectedWorkspaceId,
+              isLowercaseUUID(message.channel_id),
+              (message.record_state ?? "active") == "active",
+              message.deleted_at == nil,
+              message.created_by_actor_npub != agentNpub else {
+            return .failure(.message("Chat trigger failed basic route/state checks."))
+        }
+        if !trustedAuthors.isEmpty, !trustedAuthors.contains(message.created_by_actor_npub) {
+            return .failure(.message("Author \(message.created_by_actor_npub) is not in trusted authors allowlist."))
+        }
+        let body = message.body
+        guard !body.isEmpty, body.utf8.count <= 100_000 else {
+            return .failure(.message("Chat trigger body is empty or exceeds size limit."))
+        }
+        let isTwoPartyDM = allowUnmentionedDirect && (channel?.isVerifiedTwoPartyDM(agentNpub: agentNpub, authorNpub: message.created_by_actor_npub) == true)
+        let isAgentDirectRecipient = message.metadata?.agent_direct_recipient_npub == agentNpub
+        let isStructuredMention = (message.mentions ?? []).contains(where: { $0.npub == agentNpub && ["agent", "person", "actor"].contains($0.type) })
+        guard isTwoPartyDM || isAgentDirectRecipient || isStructuredMention else {
+            return .failure(.message("Chat trigger neither mentions this agent nor is a verified 2-party DM."))
+        }
+
+        guard let sig = message.metadata?.agent_instruction_signature,
+              sig.version == 1,
+              sig.signer_npub == message.created_by_actor_npub,
+              sig.body_sha256 == SHA256Hex.of(body),
+              NostrKeys.npub(publicKeyHex: sig.nostr_event.pubkey) == message.created_by_actor_npub else {
+            return .failure(.message("Missing or mismatched agent_instruction_signature."))
+        }
+
+        let event = sig.nostr_event
+        func singleTag(_ name: String) -> String? {
+            let matching = event.tags.filter { $0.first == name }
+            return matching.count == 1 && matching[0].count >= 2 ? matching[0][1] : nil
+        }
+
+        guard event.kind == 33358,
+              event.content == body,
+              singleTag("protocol") == "flightdeck_pg_message_instruction",
+              singleTag("body_sha256") == sig.body_sha256,
+              singleTag("workspace_id") == expectedWorkspaceId,
+              singleTag("channel_id") == message.channel_id else {
+            return .failure(.message("Instruction event tags do not match trigger route or body."))
+        }
+
+        let rootWithoutThreadTag = (message.id == message.thread_id || message.thread_source_message_id == message.id) &&
+            !event.tags.contains(where: { $0.first == "thread_id" })
+        guard singleTag("thread_id") == message.thread_id || rootWithoutThreadTag else {
+            return .failure(.message("Instruction event thread_id tag does not match trigger thread."))
+        }
+        if let sigMsgId = sig.message_id, sigMsgId != message.id {
+            return .failure(.message("Instruction signature message_id mismatch."))
+        }
+        if let tagMsgId = singleTag("message_id"), tagMsgId != message.id {
+            return .failure(.message("Instruction event message_id mismatch."))
+        }
+        if let rowVersion = message.row_version {
+            if let sigRev = sig.revision, sigRev != rowVersion {
+                return .failure(.message("Instruction signature revision mismatch."))
+            }
+            if let tagRev = singleTag("revision"), tagRev != String(rowVersion) {
+                return .failure(.message("Instruction event revision mismatch."))
+            }
+        }
+        if let createdDate = parseISO8601(message.created_at) {
+            guard abs(Double(event.created_at) - createdDate.timeIntervalSince1970) < 300 else {
+                return .failure(.message("Instruction signature timestamp skew exceeds 300s."))
+            }
+        }
+        guard NostrSerialization.verify(event) else {
+            return .failure(.message("Instruction Schnorr signature failed cryptographic verification."))
+        }
+        return .success(event.id)
+    }
+
+    public static func verifyTaskTrigger(
+        task: TriggerTaskDescriptor,
+        expectedWorkspaceId: String,
+        agentNpub: String,
+        trustedAuthors: Set<String>
+    ) -> Result<String, LocalAgentError> {
+        guard isLowercaseUUID(task.id),
+              task.workspace_id == expectedWorkspaceId,
+              isLowercaseUUID(task.channel_id),
+              task.assigned_to_npub == agentNpub else {
+            return .failure(.message("Task trigger failed workspace/assignment verification."))
+        }
+        if !trustedAuthors.isEmpty {
+            guard let author = task.created_by_actor_npub, trustedAuthors.contains(author) else {
+                return .failure(.message("Task author is not in trusted authors allowlist."))
+            }
+        }
+        return .success(task.instructionDigest)
+    }
+}
+
+// MARK: - NStack Agent Client (Strict Exact-Request NIP-98)
+
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+public actor NStackAgentClient {
+    private let identity: LocalAgentIdentity
+    private let session: URLSession
+
+    public init(identity: LocalAgentIdentity, urlSession: URLSession? = nil) {
+        self.identity = identity
+        if let urlSession {
+            self.session = urlSession
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 660
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            self.session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        }
+    }
+
+    public func discover(origin: String) async throws -> NStackDiscoveryReport {
+        let trimmed = origin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: trimmed + "/.well-known/nstack.json") else {
+            throw LocalAgentError.message("Invalid NStack origin URL.")
+        }
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw LocalAgentError.httpError(status: status, code: "discovery_failed", body: String(decoding: data.prefix(240), as: UTF8.self))
+        }
+        let doc = try JSONDecoder().decode(NStackDiscoveryDocument.self, from: data)
+        guard let tower = doc.towerService else {
+            throw LocalAgentError.message("Discovery document missing tower service.")
+        }
+        let advertised = tower.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return NStackDiscoveryReport(
+            requestedOrigin: trimmed,
+            advertisedEndpoint: advertised,
+            originMatchesRequested: advertised.caseInsensitiveCompare(trimmed) == .orderedSame,
+            towerNpub: doc.stack.tower_npub,
+            supportsAgentNotificationsV1: doc.supports("agent_notifications.v1"),
+            supportsFlightDeckPG: doc.supports("flightdeck.pg"),
+            supportsWorkspacesCoreV1: doc.supports("workspaces.core.v1"),
+            capabilities: tower.capabilities ?? []
+        )
+    }
+
+    private func policy(for binding: WorkspaceEnrollmentBinding) throws -> AgentSigningPolicy {
+        guard let url = URL(string: binding.origin) else { throw LocalAgentError.message("Invalid binding origin.") }
+        return AgentSigningPolicy(
+            allowedNStackOrigins: [try AgentSigningPolicy.normalizedOrigin(url)],
+            allowedWorkspaces: [binding.workspaceId]
+        )
+    }
+
+    private func signedRequest(
+        binding: WorkspaceEnrollmentBinding,
+        method: String,
+        pathAndQuery: String,
+        bodyObject: [String: Any]? = nil
+    ) throws -> URLRequest {
+        let full = binding.origin.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + pathAndQuery
+        guard let url = URL(string: full) else { throw LocalAgentError.message("Malformed NStack URL: \(pathAndQuery)") }
+        let bodyData = try bodyObject.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys, .withoutEscapingSlashes]) }
+        var req = URLRequest(url: url)
+        req.httpMethod = method.uppercased()
+        req.httpBody = bodyData
+        req.setValue(try identity.nstackAuthorization(url: url, method: method, body: bodyData, policy: try policy(for: binding), includeNonce: true), forHTTPHeaderField: "Authorization")
+        req.setValue(binding.appNpub, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+        if bodyData != nil {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func executeJSON(
+        binding: WorkspaceEnrollmentBinding,
+        method: String,
+        pathAndQuery: String,
+        bodyObject: [String: Any]? = nil
+    ) async throws -> Data {
+        let req = try signedRequest(binding: binding, method: method, pathAndQuery: pathAndQuery, bodyObject: bodyObject)
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw LocalAgentError.message("Invalid HTTP response from NStack.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let code = (obj?["code"] as? String) ?? (obj?["error"] as? String)
+            let msg = (obj?["message"] as? String) ?? String(decoding: data.prefix(300), as: UTF8.self)
+            if http.statusCode == 409, code == "cursor_gap" {
+                throw LocalAgentError.cursorGap(recoveryCursor: obj?["recovery_cursor"] as? String, message: msg)
+            }
+            if http.statusCode == 410, code == "source_gone" {
+                throw LocalAgentError.sourceGone(message: msg)
+            }
+            if http.statusCode == 403, ["access_revoked", "relationship_removed", "workspace_membership_required"].contains(code ?? "") {
+                throw LocalAgentError.accessRevoked(code: code ?? "forbidden", message: msg)
+            }
+            throw LocalAgentError.httpError(status: http.statusCode, code: code, body: msg)
+        }
+        return data
+    }
+
+    public func verifyMembership(binding: WorkspaceEnrollmentBinding) async throws -> String {
+        let data = try await executeJSON(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/me"
+        )
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let npub = (json["actor"] as? [String: Any])?["npub"] as? String,
+              npub == identity.npub else {
+            throw LocalAgentError.message("NStack /me identity mismatch for agent \(identity.npub).")
+        }
+        return npub
+    }
+
+    public func createOrRecoverSubscription(binding: WorkspaceEnrollmentBinding) async throws -> AgentNotificationSubscriptionResponse {
+        let data = try await executeJSON(
+            binding: binding,
+            method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/subscriptions",
+            bodyObject: ["consumer_id": binding.consumerId]
+        )
+        return try JSONDecoder().decode(AgentNotificationSubscriptionResponse.self, from: data)
+    }
+
+    public func revokeSubscription(binding: WorkspaceEnrollmentBinding, subscriptionId: String) async throws {
+        guard isLowercaseUUID(subscriptionId) else { throw LocalAgentError.message("Invalid subscription ID.") }
+        _ = try await executeJSON(
+            binding: binding,
+            method: "DELETE",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/subscriptions/\(subscriptionId)"
+        )
+    }
+
+    public func setNotificationOnlyAccessProfile(binding: WorkspaceEnrollmentBinding) async throws {
+        _ = try await executeJSON(
+            binding: binding,
+            method: "PUT",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/access-profile",
+            bodyObject: ["profile": "notification_only", "scope": "workspace"]
+        )
+    }
+
+    public func pollNotifications(binding: WorkspaceEnrollmentBinding, cursor: String, limit: Int = 100) async throws -> AgentNotificationPage {
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "cursor", value: cursor),
+            URLQueryItem(name: "limit", value: String(min(100, max(1, limit)))),
+        ]
+        let query = comps.percentEncodedQuery ?? ""
+        let data = try await executeJSON(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications?\(query)"
+        )
+        return try JSONDecoder().decode(AgentNotificationPage.self, from: data)
+    }
+
+    public func streamNotifications(binding: WorkspaceEnrollmentBinding, cursor: String) async throws -> AsyncThrowingStream<AgentNotificationStreamEvent, Error> {
+        var comps = URLComponents()
+        comps.queryItems = [URLQueryItem(name: "cursor", value: cursor)]
+        let query = comps.percentEncodedQuery ?? ""
+        let req = try signedRequest(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/stream?\(query)"
+        )
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw LocalAgentError.message("Invalid SSE response.")
+        }
+        guard http.statusCode == 200 else {
+            var errData = Data()
+            for try await b in bytes { errData.append(b); if errData.count > 4096 { break } }
+            let obj = (try? JSONSerialization.jsonObject(with: errData)) as? [String: Any]
+            let code = (obj?["code"] as? String) ?? (obj?["error"] as? String)
+            let msg = (obj?["message"] as? String) ?? String(decoding: errData, as: UTF8.self)
+            if http.statusCode == 409, code == "cursor_gap" {
+                throw LocalAgentError.cursorGap(recoveryCursor: obj?["recovery_cursor"] as? String, message: msg)
+            }
+            throw LocalAgentError.httpError(status: http.statusCode, code: code, body: msg)
+        }
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var eventName = ""
+                var dataLines: [String] = []
+                do {
+                    for try await line in bytes.lines {
+                        if line.hasPrefix(":") { continue }
+                        if line.isEmpty {
+                            let payload = dataLines.joined(separator: "\n")
+                            if !eventName.isEmpty, let payloadData = payload.data(using: .utf8) {
+                                switch eventName {
+                                case "ready":
+                                    let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
+                                    continuation.yield(.ready(sessionExpiresAt: obj?["session_expires_at"] as? String))
+                                case "page":
+                                    if let page = try? JSONDecoder().decode(AgentNotificationPage.self, from: payloadData) {
+                                        continuation.yield(.page(page))
+                                    }
+                                case "session_expired":
+                                    continuation.yield(.sessionExpired)
+                                    continuation.finish()
+                                    return
+                                case "error":
+                                    let obj = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
+                                    let code = obj?["code"] as? String ?? "stream_error"
+                                    continuation.yield(.terminalError(code: code))
+                                    continuation.finish()
+                                    return
+                                default:
+                                    break
+                                }
+                            }
+                            eventName = ""
+                            dataLines = []
+                            continue
+                        }
+                        if line.hasPrefix("event:") {
+                            eventName = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                        } else if line.hasPrefix("data:") {
+                            dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    public func fetchNotificationContext(binding: WorkspaceEnrollmentBinding, notificationId: String) async throws -> NotificationContextPayload {
+        guard isLowercaseUUID(notificationId) else { throw LocalAgentError.message("Invalid notification ID.") }
+        let data = try await executeJSON(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/\(notificationId)/context"
+        )
+        return try JSONDecoder().decode(NotificationContextPayload.self, from: data)
+    }
+
+    public func acknowledgeNotification(
+        binding: WorkspaceEnrollmentBinding,
+        notificationId: String,
+        subscriptionId: String,
+        outcome: NotificationAckOutcome,
+        code: String? = nil
+    ) async throws {
+        guard isLowercaseUUID(notificationId), isLowercaseUUID(subscriptionId) else {
+            throw LocalAgentError.message("Invalid notification or subscription ID.")
+        }
+        var body: [String: Any] = ["subscription_id": subscriptionId, "outcome": outcome.rawValue]
+        if let code { body["code"] = code }
+        _ = try await executeJSON(
+            binding: binding,
+            method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/\(notificationId)/ack",
+            bodyObject: body
+        )
+    }
+
+    /// Sends a signed same-thread chat reply using `client_request_id` idempotency + kind 33358 instruction signature.
+    public func sendChatReply(
+        binding: WorkspaceEnrollmentBinding,
+        channelId: String,
+        threadId: String,
+        body: String,
+        deliveryId: String,
+        jobId: String,
+        originNotificationId: String?
+    ) async throws {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let signature = try identity.chatInstructionSignature(
+            body: trimmed,
+            workspaceId: binding.workspaceId,
+            channelId: channelId,
+            threadId: threadId
+        )
+        var metadata: [String: Any] = [
+            "ambulando_local_agent_delivery_id": deliveryId,
+            "ambulando_local_agent_job_id": jobId,
+        ]
+        if let originNotificationId, isLowercaseUUID(originNotificationId) {
+            metadata["origin_notification_id"] = originNotificationId
+        }
+        let payload: [String: Any] = [
+            "body": trimmed,
+            "thread_id": threadId,
+            "client_request_id": deliveryId,
+            "message_signature": signature,
+            "metadata": metadata,
+        ]
+        _ = try await executeJSON(
+            binding: binding,
+            method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channelId)/messages",
+            bodyObject: payload
+        )
+    }
+
+    /// Reads thread messages to reconcile an uncertain chat reply before retrying.
+    public func threadContainsDelivery(
+        binding: WorkspaceEnrollmentBinding,
+        channelId: String,
+        threadId: String,
+        deliveryId: String,
+        expectedBody: String
+    ) async throws -> Bool {
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "thread_id", value: threadId),
+            URLQueryItem(name: "effective_transcript", value: "true"),
+            URLQueryItem(name: "limit", value: "100"),
+        ]
+        let query = comps.percentEncodedQuery ?? ""
+        let data = try await executeJSON(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channelId)/messages?\(query)"
+        )
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let messages = obj["messages"] as? [[String: Any]] else {
+            return false
+        }
+        return messages.contains { row in
+            guard row["created_by_actor_npub"] as? String == identity.npub,
+                  row["thread_id"] as? String == threadId else { return false }
+            if row["client_request_id"] as? String == deliveryId { return true }
+            if (row["metadata"] as? [String: Any])?["ambulando_local_agent_delivery_id"] as? String == deliveryId { return true }
+            return (row["body"] as? String) == expectedBody
+        }
+    }
+
+    public func sendTaskComment(
+        binding: WorkspaceEnrollmentBinding,
+        taskId: String,
+        body: String,
+        deliveryId: String,
+        jobId: String,
+        originNotificationId: String?
+    ) async throws {
+        var metadata: [String: Any] = [
+            "client_record_id": deliveryId,
+            "ambulando_local_agent_delivery_id": deliveryId,
+            "ambulando_local_agent_job_id": jobId,
+        ]
+        if let originNotificationId, isLowercaseUUID(originNotificationId) {
+            metadata["origin_notification_id"] = originNotificationId
+        }
+        _ = try await executeJSON(
+            binding: binding,
+            method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/tasks/\(taskId)/comments",
+            bodyObject: ["body": body.trimmingCharacters(in: .whitespacesAndNewlines), "metadata": metadata]
+        )
+    }
+
+    public func taskCommentsContainDelivery(
+        binding: WorkspaceEnrollmentBinding,
+        taskId: String,
+        deliveryId: String
+    ) async throws -> Bool {
+        let data = try await executeJSON(
+            binding: binding,
+            method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/tasks/\(taskId)/comments?limit=100"
+        )
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let comments = obj["comments"] as? [[String: Any]] else {
+            return false
+        }
+        return comments.contains { row in
+            guard row["created_by_actor_npub"] as? String == identity.npub else { return false }
+            let meta = row["metadata"] as? [String: Any]
+            return meta?["client_record_id"] as? String == deliveryId ||
+                   meta?["ambulando_local_agent_delivery_id"] as? String == deliveryId
+        }
+    }
+}

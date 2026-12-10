@@ -1,0 +1,255 @@
+import Darwin
+import Foundation
+
+public func canonicalFilesystemPath(_ path: String) -> String {
+    guard let ptr = Darwin.realpath(path, nil) else {
+        return URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+    defer { free(ptr) }
+    return String(cString: ptr)
+}
+
+public enum DesiredAgentState: String, Codable, Sendable, Equatable {
+    case enabled
+    case stopped
+}
+
+public enum ConnectionLifecycleState: String, Codable, Sendable, Equatable {
+    case stopped
+    case connecting
+    case connected
+    case reconnecting
+    case offline
+    case error
+}
+
+public enum FolderAccessMode: String, Codable, Sendable, Equatable {
+    case readWrite = "read_write"
+    case readOnly = "read_only"
+}
+
+public struct FolderGrant: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var path: String
+    public var canonicalPath: String
+    public var mode: FolderAccessMode
+    public var grantedAt: Date
+
+    public init(id: String = UUID().uuidString.lowercased(), path: String, mode: FolderAccessMode = .readWrite, grantedAt: Date = Date()) {
+        self.id = id
+        self.path = path
+        self.canonicalPath = canonicalFilesystemPath(path)
+        self.mode = mode
+        self.grantedAt = grantedAt
+    }
+}
+
+public enum InternetPermissionMode: String, Codable, Sendable, Equatable {
+    case off
+    case always
+    case hours24 = "24h"
+    case days7 = "7d"
+}
+
+public struct InternetPermissionGrant: Codable, Sendable, Equatable {
+    public var mode: InternetPermissionMode
+    public var grantedAt: Date?
+    public var expiresAt: Date?
+    public var revokedAt: Date?
+    public var revision: Int
+
+    public init(mode: InternetPermissionMode = .off, grantedAt: Date? = nil, expiresAt: Date? = nil, revokedAt: Date? = nil, revision: Int = 1) {
+        self.mode = mode
+        self.grantedAt = grantedAt
+        self.expiresAt = expiresAt
+        self.revokedAt = revokedAt
+        self.revision = revision
+    }
+
+    public static func granted(_ mode: InternetPermissionMode, now: Date = Date(), previousRevision: Int = 0) -> InternetPermissionGrant {
+        switch mode {
+        case .off:
+            return InternetPermissionGrant(mode: .off, grantedAt: nil, expiresAt: nil, revokedAt: now, revision: previousRevision + 1)
+        case .always:
+            return InternetPermissionGrant(mode: .always, grantedAt: now, expiresAt: nil, revokedAt: nil, revision: previousRevision + 1)
+        case .hours24:
+            return InternetPermissionGrant(mode: .hours24, grantedAt: now, expiresAt: now.addingTimeInterval(24 * 3600), revokedAt: nil, revision: previousRevision + 1)
+        case .days7:
+            return InternetPermissionGrant(mode: .days7, grantedAt: now, expiresAt: now.addingTimeInterval(7 * 24 * 3600), revokedAt: nil, revision: previousRevision + 1)
+        }
+    }
+
+    public func revoked(now: Date = Date()) -> InternetPermissionGrant {
+        InternetPermissionGrant(mode: .off, grantedAt: grantedAt, expiresAt: now, revokedAt: now, revision: revision + 1)
+    }
+
+    public func isCurrentlyAllowed(now: Date = Date()) -> Bool {
+        if revokedAt != nil { return false }
+        switch mode {
+        case .off:
+            return false
+        case .always:
+            return true
+        case .hours24, .days7:
+            guard let expiresAt else { return false }
+            return now < expiresAt
+        }
+    }
+}
+
+public enum ProviderMode: String, Codable, Sendable, Equatable {
+    case byoOpenRouter = "byo_openrouter"
+    case byoCLISDK = "byo_cli_sdk"
+    case managedTinfoil = "managed_tinfoil"
+
+    public var requiresAmbulandoBillingAccount: Bool {
+        self == .managedTinfoil
+    }
+}
+
+public enum BYOCLIKind: String, Codable, Sendable, Equatable {
+    case claudeCode = "claude_code"
+    case codex = "codex"
+}
+
+public struct ProviderConfiguration: Codable, Sendable, Equatable {
+    public var mode: ProviderMode
+    public var modelId: String
+    public var openRouterBaseURL: String
+    public var cliKind: BYOCLIKind?
+    public var cliExecutablePath: String?
+    public var tinfoilRelayOrigin: String?
+    public var tinfoilGrantId: String?
+    public var tinfoilPayerAccountId: String?
+    public var unrestrictedLocalExecution: Bool
+
+    public init(
+        mode: ProviderMode = .byoOpenRouter,
+        modelId: String = "deepseek/deepseek-chat",
+        openRouterBaseURL: String = "https://openrouter.ai/api/v1",
+        cliKind: BYOCLIKind? = nil,
+        cliExecutablePath: String? = nil,
+        tinfoilRelayOrigin: String? = nil,
+        tinfoilGrantId: String? = nil,
+        tinfoilPayerAccountId: String? = nil,
+        unrestrictedLocalExecution: Bool = true
+    ) {
+        self.mode = mode
+        self.modelId = modelId
+        self.openRouterBaseURL = openRouterBaseURL
+        self.cliKind = cliKind
+        self.cliExecutablePath = cliExecutablePath
+        self.tinfoilRelayOrigin = tinfoilRelayOrigin
+        self.tinfoilGrantId = tinfoilGrantId
+        self.tinfoilPayerAccountId = tinfoilPayerAccountId
+        self.unrestrictedLocalExecution = unrestrictedLocalExecution
+    }
+}
+
+public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var origin: String
+    public var workspaceId: String
+    public var appNpub: String
+    public var agentNpub: String
+    public var consumerId: String
+    public var subscriptionId: String?
+    public var trustedAuthors: [String]
+    public var cursor: String?
+    public var cursorGap: String?
+    public var enabled: Bool
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        origin: String,
+        workspaceId: String,
+        appNpub: String,
+        agentNpub: String,
+        consumerId: String = "ambulando-mac-\(UUID().uuidString.lowercased())",
+        subscriptionId: String? = nil,
+        trustedAuthors: [String] = [],
+        cursor: String? = nil,
+        cursorGap: String? = nil,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.origin = origin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.workspaceId = workspaceId
+        self.appNpub = appNpub
+        self.agentNpub = agentNpub
+        self.consumerId = consumerId
+        self.subscriptionId = subscriptionId
+        self.trustedAuthors = trustedAuthors
+        self.cursor = cursor
+        self.cursorGap = cursorGap
+        self.enabled = enabled
+    }
+}
+
+public struct LocalAgentJob: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var bindingId: String
+    public var kind: String
+    public var prompt: String
+    public var status: String
+    public var result: String
+    public var transcript: String
+    public var errorCode: String?
+    public var createdAt: Double
+    public var updatedAt: Double
+}
+
+public struct LocalAgentOutboxItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var bindingId: String
+    public var jobId: String
+    public var targetKind: String
+    public var channelId: String?
+    public var threadId: String?
+    public var taskId: String?
+    public var originNotificationId: String?
+    public var body: String
+    public var status: String
+    public var attempts: Int
+    public var lastError: String?
+}
+
+public struct SideEffectJournalEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var jobId: String
+    public var bindingId: String
+    public var operationKey: String
+    public var digest: String
+    public var status: String
+    public var result: String
+}
+
+public struct LocalAgentLogEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: Int64
+    public var level: String
+    public var category: String
+    public var message: String
+    public var createdAt: Double
+}
+
+public struct AgentHealthSnapshot: Codable, Sendable, Equatable {
+    public var ok: Bool
+    public var version: String
+    public var pid: Int32
+    public var agentNpub: String
+    public var desiredState: DesiredAgentState
+    public var connectionState: ConnectionLifecycleState
+    public var activeJobId: String?
+    public var piDurableVersion: String?
+    public var nodeVersion: String?
+    public var internetAllowed: Bool
+    public var internetMode: InternetPermissionMode
+    public var internetExpiresAt: Date?
+    public var providerMode: ProviderMode
+    public var modelId: String
+    public var enrolledWorkspaceCount: Int
+    public var uncertainOutboxCount: Int
+    public var interruptedJobCount: Int
+    public var lastError: String?
+    public var updatedAt: Date
+}

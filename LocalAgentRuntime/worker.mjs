@@ -1,0 +1,718 @@
+// Ambulando Mac Integrated Local Agent — Pi Durable 1.5.0 Worker
+//
+// Runs real @earendil-works/pi-durable (Harness + SQLite storage + coding tools + extensions).
+// Never holds human keys, agent signing keys, backup passwords, or provider API credentials.
+// All model inference routes through a loopback HTTP port -> stdio gw_req/gw_* frames -> Swift host.
+//
+// Frames:
+//   host -> worker: probe | start | gw_head | gw_chunk | gw_end | gw_error | tool_res | internet_revoked | cancel
+//   worker -> host: hello | probe_result | gw_req | gw_abort | tool_req | tool_event | progress | result | cancelled | fatal
+
+import { createInterface } from 'node:readline';
+import { createServer } from 'node:http';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+
+import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
+import { createModels, createProvider } from '@earendil-works/pi-ai/models';
+import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import {
+  AssistantEntry,
+  Harness,
+  ToolTask,
+  createRegistry,
+  defineExtension,
+  defineTool,
+  hook,
+  section,
+  wrapTool,
+} from '@earendil-works/pi-durable';
+import { createBashTool, createCodingTools } from '@earendil-works/pi-durable/tools';
+import { NodeExecutionEnv } from '@earendil-works/pi-durable/env/node';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { obj, opt, str } from '@earendil-works/pi-schema';
+
+const MAX_GATEWAY_BODY = 16 * 1024 * 1024;
+const PLACEHOLDER_KEY = 'ambulando-host-gateway-placeholder-not-a-credential';
+const MAX_ENTRIES = 200;
+
+const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+const clip = (value, max) => (typeof value === 'string' && value.length > max ? `${value.slice(0, max)}…[truncated]` : value);
+
+function packageVersion(specifier) {
+  try {
+    let dir = dirname(fileURLToPath(import.meta.resolve(specifier)));
+    for (let i = 0; i < 8; i++) {
+      const candidate = join(dir, 'package.json');
+      if (existsSync(candidate)) {
+        const pkg = JSON.parse(readFileSync(candidate, 'utf8'));
+        if (pkg.name === specifier) return pkg.version;
+      }
+      dir = dirname(dir);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function probeInfo(gatewayPort) {
+  return {
+    pid: process.pid,
+    node: process.versions.node,
+    platform: `${process.platform}/${process.arch}`,
+    piDurable: packageVersion('@earendil-works/pi-durable'),
+    piAi: packageVersion('@earendil-works/pi-ai'),
+    chord: packageVersion('@earendil-works/chord'),
+    piSchema: packageVersion('@earendil-works/pi-schema'),
+    envKeys: Object.keys(process.env).sort(),
+    gatewayPort,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Loopback inference gateway (pi-ai -> 127.0.0.1 -> stdio -> Swift host)
+const pendingGateway = new Map(); // id -> { res }
+let nextGatewayId = 1;
+let gatewayRequests = 0;
+
+function startGateway() {
+  const server = createServer((req, res) => {
+    if (req.method !== 'POST' || !req.url?.endsWith('/chat/completions')) {
+      res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not_found"}');
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let rejected = false;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_GATEWAY_BODY) {
+        if (!rejected) {
+          rejected = true;
+          res.writeHead(413, { 'content-type': 'application/json' }).end('{"error":"request_too_large"}');
+        }
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (rejected) return;
+      const id = nextGatewayId++;
+      gatewayRequests += 1;
+      pendingGateway.set(id, { res });
+      res.on('close', () => {
+        if (pendingGateway.delete(id)) send({ t: 'gw_abort', id });
+      });
+      send({
+        t: 'gw_req',
+        id,
+        path: '/chat/completions',
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+    });
+  });
+  return new Promise((resolvePromise, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolvePromise(server));
+  });
+}
+
+function handleGatewayFrame(frame) {
+  const entry = pendingGateway.get(frame.id);
+  if (!entry) return;
+  const { res } = entry;
+  switch (frame.t) {
+    case 'gw_head':
+      res.writeHead(frame.status || 200, { 'content-type': frame.contentType || 'application/octet-stream' });
+      break;
+    case 'gw_chunk':
+      res.write(Buffer.from(frame.b64 || '', 'base64'));
+      break;
+    case 'gw_end':
+      pendingGateway.delete(frame.id);
+      res.end();
+      break;
+    case 'gw_error':
+      pendingGateway.delete(frame.id);
+      if (!res.headersSent) res.writeHead(frame.status || 502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        error: {
+          message: frame.message || 'gateway error',
+          code: frame.code || frame.status || 502,
+        },
+      }));
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Deny-all loopback proxy used in child shell env when direct internet is OFF
+function startDenyProxy() {
+  const server = createServer((_req, res) => {
+    res.writeHead(403, { 'content-type': 'text/plain' }).end('Direct internet access is not approved for this agent.');
+  });
+  server.on('connect', (_req, socket) => {
+    socket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nDirect internet access is not approved for this agent.\r\n');
+  });
+  return new Promise((resolvePromise, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolvePromise(server));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Canonical folder-permission checks (enforces read_only grants below model prompt)
+function safeRealpath(targetPath) {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function canonicalizeExistingOrParent(targetPath) {
+  let probe = targetPath;
+  const tail = [];
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    tail.unshift(probe.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+    probe = parent;
+  }
+  const base = existsSync(probe) ? safeRealpath(probe) : resolve(probe);
+  return tail.length ? join(base, ...tail) : base;
+}
+
+function isWithin(root, candidate) {
+  return candidate === root || candidate.startsWith(root + sep);
+}
+
+function makeFolderPolicy(workDir, folderGrants, unrestrictedLocal) {
+  const normalized = (folderGrants || []).map((g) => ({
+    root: existsSync(g.path) ? safeRealpath(g.path) : resolve(g.path),
+    mode: g.mode === 'read_only' ? 'read_only' : 'read_write',
+  }));
+  // Most-specific root wins if nested grants exist.
+  normalized.sort((a, b) => b.root.length - a.root.length);
+
+  function resolvePath(rawPath) {
+    if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0')) {
+      throw new Error('Path is required');
+    }
+    const absolute = isAbsolute(rawPath) ? rawPath : resolve(workDir, rawPath);
+    return canonicalizeExistingOrParent(absolute);
+  }
+
+  function checkWrite(rawPath) {
+    const canonical = resolvePath(rawPath);
+    // Always protect Keychain and Ambulando human vault directories.
+    const home = os.homedir();
+    for (const forbidden of [
+      join(home, 'Library', 'Keychains'),
+      '/Library/Keychains',
+      join(home, 'Library', 'Containers', 'studio.otherstuff.ambulando.mac', 'Data', 'Library', 'Application Support', 'AmbulandoNative', 'Identity'),
+    ]) {
+      const canonForbidden = safeRealpath(forbidden);
+      if (isWithin(canonForbidden, canonical)) {
+        return `Write denied: ${rawPath} is inside protected credential storage.`;
+      }
+    }
+    // Check explicit symlink target if the leaf exists as a symlink.
+    const absolute = isAbsolute(rawPath) ? rawPath : resolve(workDir, rawPath);
+    try {
+      if (lstatSync(absolute).isSymbolicLink()) {
+        const real = safeRealpath(absolute);
+        const match = normalized.find((g) => isWithin(g.root, real));
+        if (match && match.mode === 'read_only') {
+          return `Write denied: symlink target ${real} is inside a read-only folder grant.`;
+        }
+        if (!unrestrictedLocal && !match) {
+          return `Write denied: symlink target ${real} is outside approved folders.`;
+        }
+      }
+    } catch {
+      // File may not exist yet; canonicalizeExistingOrParent already resolved existing ancestors.
+    }
+    const grant = normalized.find((g) => isWithin(g.root, canonical));
+    if (grant) {
+      if (grant.mode === 'read_only') {
+        return `Write denied: ${rawPath} is inside a read-only folder grant (${grant.root}).`;
+      }
+      return null;
+    }
+    if (!unrestrictedLocal && normalized.length > 0) {
+      return `Write denied: ${rawPath} is outside approved folders.`;
+    }
+    return null;
+  }
+
+  function checkRead(rawPath) {
+    const canonical = resolvePath(rawPath);
+    const home = os.homedir();
+    for (const forbidden of [
+      join(home, 'Library', 'Keychains'),
+      '/Library/Keychains',
+      join(home, 'Library', 'Containers', 'studio.otherstuff.ambulando.mac', 'Data', 'Library', 'Application Support', 'AmbulandoNative', 'Identity'),
+    ]) {
+      const canonForbidden = safeRealpath(forbidden);
+      if (isWithin(canonForbidden, canonical)) {
+        return `Read denied: ${rawPath} is inside protected credential storage.`;
+      }
+    }
+    if (unrestrictedLocal || normalized.length === 0) return null;
+    const grant = normalized.find((g) => isWithin(g.root, canonical));
+    if (!grant) return `Read denied: ${rawPath} is outside approved folders.`;
+    return null;
+  }
+
+  return { checkRead, checkWrite, normalized };
+}
+
+// ---------------------------------------------------------------------------
+// Host-bridged tools (thread context / attachments without exposing signing keys)
+const pendingTools = new Map(); // id -> { resolve, reject }
+
+function callHostTool(name, input, signal) {
+  return new Promise((resolvePromise, reject) => {
+    const id = randomUUID();
+    const onAbort = () => {
+      pendingTools.delete(id);
+      reject(new Error('Host tool request cancelled.'));
+    };
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    pendingTools.set(id, {
+      resolve: (res) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolvePromise(res);
+      },
+      reject: (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    });
+    send({ t: 'tool_req', id, name, input });
+  });
+}
+
+function handleToolResponse(frame) {
+  const entry = pendingTools.get(frame.id);
+  if (!entry) return;
+  pendingTools.delete(frame.id);
+  if (frame.ok) entry.resolve(frame);
+  else entry.reject(new Error(frame.error || 'Host tool failed'));
+}
+
+// ---------------------------------------------------------------------------
+function textOf(message) {
+  if (!message) return '';
+  if (typeof message.content === 'string') return message.content;
+  return (message.content || [])
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+}
+
+function assistantMessage(model, text) {
+  return {
+    role: 'assistant',
+    content: [{ type: 'text', text }],
+    api: 'openai-completions',
+    provider: 'openrouter',
+    model: model.id,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: 'stop',
+    timestamp: Date.now(),
+  };
+}
+
+let activeAbortController = null;
+let activeRoot = null;
+let cancelRequested = false;
+let internetAllowed = false;
+let internetExpiresAtMs = null;
+let activeInternetAbortControllers = new Set();
+
+function isInternetCurrentlyAllowed() {
+  if (!internetAllowed) return false;
+  if (internetExpiresAtMs !== null && Date.now() >= internetExpiresAtMs) {
+    internetAllowed = false;
+    return false;
+  }
+  return true;
+}
+
+function revokeInternetNow() {
+  internetAllowed = false;
+  internetExpiresAtMs = 0;
+  for (const controller of activeInternetAbortControllers) {
+    try { controller.abort(new Error('Direct internet permission revoked.')); } catch {}
+  }
+  activeInternetAbortControllers.clear();
+}
+
+async function executeRun(spec, gatewayPort) {
+  const t0 = Date.now();
+  const workDir = spec.workDir ? resolve(spec.workDir) : join(os.tmpdir(), `ambulando-agent-${randomUUID()}`);
+  mkdirSync(workDir, { recursive: true });
+  const sessionDb = spec.sessionDb || join(os.tmpdir(), `ambulando-pi-durable-${randomUUID()}.sqlite`);
+
+  const modelSpec = spec.model || {};
+  const modelId = modelSpec.id || 'deepseek/deepseek-chat';
+  const base = `http://127.0.0.1:${gatewayPort}/api/v1`;
+
+  // Placeholder key only — real credentials live exclusively in the Swift host.
+  process.env.OPENROUTER_API_KEY = PLACEHOLDER_KEY;
+  const realOpenRouter = openrouterProvider();
+  const catalogue = realOpenRouter.getModels().find((m) => m.id === modelId);
+  const model = {
+    ...(catalogue ?? {
+      type: 'chat',
+      id: modelId,
+      name: modelSpec.name || modelId,
+      api: 'openai-completions',
+      provider: 'openrouter',
+      reasoning: false,
+      input: ['text'],
+      contextWindow: modelSpec.contextWindow || 128_000,
+    }),
+    baseUrl: base,
+    contextWindow: modelSpec.contextWindow || catalogue?.contextWindow || 128_000,
+    maxTokens: modelSpec.maxTokens || catalogue?.maxTokens || 4096,
+    cost: modelSpec.cost || catalogue?.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+
+  const models = createModels();
+  models.setProvider(createProvider({
+    id: 'openrouter',
+    name: 'Ambulando Host Inference Gateway',
+    baseUrl: base,
+    auth: realOpenRouter.auth,
+    models: [model],
+    api: openAICompletionsApi(),
+  }));
+
+  internetAllowed = Boolean(spec.internet?.allowed);
+  internetExpiresAtMs = spec.internet?.expiresAt ? Date.parse(spec.internet.expiresAt) : null;
+  if (Number.isNaN(internetExpiresAtMs)) internetExpiresAtMs = null;
+
+  let denyProxy = null;
+  if (!isInternetCurrentlyAllowed()) {
+    denyProxy = await startDenyProxy();
+  }
+  const denyProxyUrl = denyProxy ? `http://127.0.0.1:${denyProxy.address().port}` : null;
+
+  const folderPolicy = makeFolderPolicy(workDir, spec.folders || [], spec.unrestrictedLocal !== false);
+  const toolStats = { read: 0, write: 0, edit: 0, bash: 0, web_fetch: 0, host_tool: 0, blocked: 0, errors: 0 };
+
+  const customTools = [];
+  customTools.push(defineTool({
+    name: 'web_fetch',
+    description: 'Fetch a public HTTPS/HTTP URL directly when the user has approved direct internet access for this agent.',
+    parameters: obj({
+      url: str({ description: 'Public http(s) URL to fetch' }),
+    }),
+    replay: 'safe',
+    async execute(args, _api, toolCtx) {
+      if (!isInternetCurrentlyAllowed()) {
+        toolStats.blocked += 1;
+        throw new Error('Direct internet access is off, expired, or revoked. Ask the user to approve Always, 24 hours, or 7 days in Settings.');
+      }
+      let parsed;
+      try { parsed = new URL(args.url); } catch { throw new Error('Invalid URL'); }
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Only http and https URLs are permitted.');
+      const controller = new AbortController();
+      activeInternetAbortControllers.add(controller);
+      const onParentAbort = () => controller.abort(new Error('Cancelled'));
+      toolCtx.abortSignal?.addEventListener('abort', onParentAbort, { once: true });
+      try {
+        const res = await fetch(parsed.toString(), { signal: controller.signal, redirect: 'follow' });
+        if (!isInternetCurrentlyAllowed()) throw new Error('Direct internet access was revoked during fetch.');
+        const text = await res.text();
+        return { output: [{ type: 'text', text: `HTTP ${res.status}\n${clip(text, 32_000)}` }] };
+      } finally {
+        activeInternetAbortControllers.delete(controller);
+        toolCtx.abortSignal?.removeEventListener('abort', onParentAbort);
+      }
+    },
+  }));
+
+  if (Array.isArray(spec.hostTools) && spec.hostTools.length > 0) {
+    customTools.push(defineTool({
+      name: 'ambulando_host',
+      description: `Call an authorized Ambulando host workspace operation (${spec.hostTools.join(', ')}). Never exposes signing keys.`,
+      parameters: obj({
+        operation: str({ description: 'Operation name' }),
+        argument: opt(str({ description: 'Optional JSON-encoded argument object' })),
+      }),
+      replay: 'unsafe',
+      executionMode: 'sequential',
+      async execute(args, _api, toolCtx) {
+        let parsed = {};
+        if (args.argument) {
+          try { parsed = JSON.parse(args.argument); } catch { throw new Error('argument must be valid JSON'); }
+        }
+        const res = await callHostTool(args.operation, parsed, toolCtx.abortSignal);
+        toolStats.host_tool += 1;
+        return { output: [{ type: 'text', text: clip(String(res.text ?? ''), 32_000) }] };
+      },
+    }));
+  }
+
+  const bashDefaultSec = spec.bashTimeoutSec || 60;
+  const localExtension = defineExtension({
+    name: 'ambulando-local-agent',
+    tools: customTools,
+    sections: [section('ambulando-local-context', () => {
+      const folderLines = folderPolicy.normalized.map((g) => `- ${g.root} (${g.mode})`).join('\n');
+      return [
+        `Working directory: ${workDir}`,
+        folderLines ? `Approved folder grants:\n${folderLines}` : '',
+        `Direct internet access: ${isInternetCurrentlyAllowed() ? 'approved' : 'off (cannot browse or fetch external URLs)'}`,
+      ].filter(Boolean).join('\n');
+    })],
+    wraps: [wrapTool(createBashTool(), (bash) => ({
+      ...bash,
+      execute: (args, api, toolCtx) => bash.execute(args.timeout === undefined ? { ...args, timeout: bashDefaultSec } : args, api, toolCtx),
+    }))],
+    hooks: [hook(ToolTask, {
+      beforeTool: (call) => {
+        if (call.name === 'write' || call.name === 'edit') {
+          const denied = folderPolicy.checkWrite(call.arguments?.path);
+          if (denied) {
+            toolStats.blocked += 1;
+            send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
+            return { block: denied };
+          }
+        } else if (call.name === 'read') {
+          const denied = folderPolicy.checkRead(call.arguments?.path);
+          if (denied) {
+            toolStats.blocked += 1;
+            send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
+            return { block: denied };
+          }
+        } else if (call.name === 'web_fetch') {
+          if (!isInternetCurrentlyAllowed()) {
+            const denied = 'Direct internet access is off, expired, or revoked. Ask the user to approve Always, 24 hours, or 7 days in Settings.';
+            toolStats.blocked += 1;
+            send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
+            return { block: denied };
+          }
+        }
+        send({ t: 'progress', text: `Running tool ${call.name}` });
+        return undefined;
+      },
+      afterTool: (call, result) => {
+        const ok = !result.isError;
+        if (ok && call.name in toolStats) toolStats[call.name] += 1;
+        if (!ok) toolStats.errors += 1;
+        send({
+          t: 'tool_event',
+          tool: call.name,
+          ok,
+          summary: clip(String(call.arguments?.path || call.arguments?.command || call.arguments?.url || call.name), 200),
+        });
+        return undefined;
+      },
+    })],
+  });
+
+  const registry = createRegistry();
+  registry.install(createCodingTools());
+  registry.install(localExtension);
+
+  const shellEnv = {
+    OPENROUTER_API_KEY: undefined,
+    ANTHROPIC_API_KEY: undefined,
+    OPENAI_API_KEY: undefined,
+    WINGMAN_NSEC: undefined,
+    ...(denyProxyUrl ? {
+      http_proxy: denyProxyUrl,
+      https_proxy: denyProxyUrl,
+      HTTP_PROXY: denyProxyUrl,
+      HTTPS_PROXY: denyProxyUrl,
+      ALL_PROXY: denyProxyUrl,
+      NO_PROXY: '127.0.0.1,localhost',
+    } : {}),
+  };
+
+  const harness = await Harness.open(
+    await openNodeSqliteStorage(sessionDb),
+    {
+      models,
+      registry,
+      env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workDir, shellEnv }),
+      settings: {
+        retry: { enabled: true, maxRetries: spec.maxRetries ?? 1, baseDelayMs: 500, maxAgentDelayMs: 4000 },
+        compaction: { enabled: true, reserveTokens: Math.min(model.maxTokens + 2048, Math.floor(model.contextWindow / 3)), keepRecentTokens: Math.min(16384, Math.floor(model.contextWindow / 4)), backgroundTokens: 0 },
+        stream: { timeoutMs: spec.timeoutMs || 180_000, maxRetries: 0 },
+      },
+    },
+    context,
+  );
+  const openedAt = Date.now();
+  try {
+    const instructions = spec.instructions || 'You are Ambulando\'s local Mac agent running on Pi Durable. Complete the user\'s request accurately using the available local tools and report concise, verified results.';
+    const root = await harness.root(context, {
+      agent: {
+        model: { provider: 'openrouter', modelId },
+        instructions,
+        cwd: workDir,
+        ...(Number.isInteger(spec.maxTurns) && spec.maxTurns > 0 ? { maxTurns: spec.maxTurns } : {}),
+      },
+    });
+    activeRoot = root;
+
+    for (const item of spec.history || []) {
+      const msg = item.role === 'user'
+        ? { role: 'user', content: item.content, timestamp: Date.now() }
+        : assistantMessage(model, item.content);
+      const written = await (await root.submit({
+        type: 'write',
+        entry: { kind: 'ambulando.hydrated', data: { role: item.role }, model: [msg] },
+      }, context)).wait(context);
+      if (written.status !== 'done') throw new Error(`History hydration failed: ${written.status}`);
+    }
+
+    if (cancelRequested) {
+      return { status: 'cancelled', reason: 'cancelled_before_submit', answer: null, entries: [], toolStats, gatewayRequests };
+    }
+
+    const submission = await root.submit({
+      type: 'input',
+      content: spec.prompt,
+      requestId: spec.requestId || randomUUID(),
+    }, context);
+
+    const timeoutMs = spec.timeoutMs || 300_000;
+    let timer;
+    const timedOut = new Promise((resolvePromise) => {
+      timer = setTimeout(() => resolvePromise('timeout'), timeoutMs);
+    });
+    let settled = await Promise.race([submission.wait(context), timedOut]);
+    clearTimeout(timer);
+
+    if (settled === 'timeout') {
+      await root.abort(context).catch(() => {});
+      settled = { status: 'unanswered', reason: 'worker_timeout' };
+    }
+
+    const page = await root.entries({ order: 'ascending' }, MAX_ENTRIES, undefined, context);
+    const entries = page.items.slice(0, MAX_ENTRIES).map((entry) => {
+      const m = entry.model?.[0];
+      const toolCalls = Array.isArray(m?.content) ? m.content.filter((b) => b.type === 'toolCall').map((b) => b.name) : [];
+      return {
+        id: entry.id,
+        kind: entry.kind,
+        role: m?.role ?? null,
+        text: clip(textOf(m), m?.role === 'toolResult' ? 500 : 4000),
+        ...(toolCalls.length ? { toolCalls } : {}),
+        stopReason: m?.stopReason ?? null,
+      };
+    });
+
+    let answer = null;
+    if (settled.status === 'done' && settled.answer !== undefined) {
+      const record = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context).catch(() => undefined);
+      const m = record?.model?.[0];
+      if (m) {
+        answer = {
+          text: textOf(m),
+          stopReason: m.stopReason ?? null,
+          responseId: m.responseId ?? null,
+          responseModel: m.responseModel ?? null,
+          usage: m.usage ?? null,
+        };
+      }
+    }
+
+    const usage = await harness.usage(context).catch(() => null);
+    return {
+      status: cancelRequested ? 'cancelled' : settled.status,
+      reason: settled.reason ?? null,
+      detail: settled.detail ?? null,
+      answer,
+      entries,
+      usage,
+      toolStats,
+      gatewayRequests,
+      piDurable: packageVersion('@earendil-works/pi-durable'),
+      node: process.versions.node,
+      sessionDb,
+      timings: { harnessOpenMs: openedAt - t0, totalMs: Date.now() - t0 },
+    };
+  } finally {
+    activeRoot = null;
+    await harness.close(context).catch(() => {});
+    if (denyProxy) denyProxy.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+const gateway = await startGateway();
+const port = gateway.address().port;
+send({ t: 'hello', probe: probeInfo(port) });
+
+let started = false;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+async function handleCancel() {
+  cancelRequested = true;
+  revokeInternetNow();
+  if (activeRoot) {
+    try { await activeRoot.abort(context); } catch {}
+  }
+  for (const [, entry] of pendingTools) {
+    entry.reject(new Error('Cancelled'));
+  }
+  pendingTools.clear();
+}
+
+process.on('SIGTERM', () => {
+  handleCancel().finally(() => {
+    send({ t: 'cancelled', reason: 'sigterm' });
+    setTimeout(() => process.exit(0), 50);
+  });
+});
+
+rl.on('line', (line) => {
+  let frame;
+  try { frame = JSON.parse(line); } catch { return; }
+  if (frame.t === 'probe') {
+    send({ t: 'probe_result', probe: probeInfo(port) });
+    gateway.close();
+    setTimeout(() => process.exit(0), 20);
+  } else if (frame.t === 'start' && !started) {
+    started = true;
+    executeRun(frame.run || {}, port).then(
+      (result) => {
+        if (result.status === 'cancelled') send({ t: 'cancelled', result });
+        else send({ t: 'result', result });
+      },
+      (error) => {
+        send({ t: 'fatal', message: clip(String(error?.message ?? error), 500) });
+      },
+    ).finally(() => {
+      gateway.close();
+      setTimeout(() => process.exit(0), 50);
+    });
+  } else if (frame.t?.startsWith('gw_')) {
+    handleGatewayFrame(frame);
+  } else if (frame.t === 'tool_res') {
+    handleToolResponse(frame);
+  } else if (frame.t === 'internet_revoked') {
+    revokeInternetNow();
+  } else if (frame.t === 'cancel') {
+    handleCancel();
+  }
+});
+
+rl.on('close', () => {
+  if (!started) process.exit(0);
+});

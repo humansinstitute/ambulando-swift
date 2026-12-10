@@ -1,0 +1,515 @@
+import Foundation
+
+public struct PiDurableProbeResult: Codable, Sendable, Equatable {
+    public let pid: Int
+    public let node: String
+    public let platform: String
+    public let piDurable: String?
+    public let piAi: String?
+    public let chord: String?
+    public let piSchema: String?
+    public let envKeys: [String]
+}
+
+public struct PiDurableRunOutput: Sendable, Equatable {
+    public let status: String
+    public let answerText: String
+    public let piDurableVersion: String?
+    public let nodeVersion: String?
+    public let gatewayRequests: Int
+    public let toolBlockedCount: Int
+    public let errorCode: String?
+    public let rawResultJSON: String
+}
+
+public struct PiDurablePaths: Sendable {
+    public let nodeExecutable: URL
+    public let workerScript: URL
+    public let hostPrivateRoot: URL
+
+    public init(nodeExecutable: URL, workerScript: URL, hostPrivateRoot: URL) {
+        self.nodeExecutable = nodeExecutable
+        self.workerScript = workerScript
+        self.hostPrivateRoot = hostPrivateRoot
+    }
+
+    public static func locateDefault(hostPrivateRoot: URL, bundleResources: URL? = Bundle.main.resourceURL) -> PiDurablePaths? {
+        let fm = FileManager.default
+        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let appContentsResources = exeURL
+            .deletingLastPathComponent() // Contents/Helpers
+            .deletingLastPathComponent() // Contents
+            .appendingPathComponent("Resources", isDirectory: true)
+
+        let candidateNodes: [URL] = [
+            appContentsResources.appendingPathComponent("LocalAgentRuntime/node/bin/node"),
+            bundleResources?.appendingPathComponent("LocalAgentRuntime/node/bin/node"),
+            URL(fileURLWithPath: "/Users/mini/.local/bin/node"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/node"),
+            URL(fileURLWithPath: "/usr/local/bin/node"),
+        ].compactMap { $0 }
+
+        let candidateWorkers: [URL] = [
+            appContentsResources.appendingPathComponent("LocalAgentRuntime/worker.mjs"),
+            bundleResources?.appendingPathComponent("LocalAgentRuntime/worker.mjs"),
+            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("LocalAgentRuntime/worker.mjs"),
+            URL(fileURLWithPath: "/Users/mini/code/ambulando/native-ip/LocalAgentRuntime/worker.mjs"),
+        ].compactMap { $0 }
+
+        guard let node = candidateNodes.first(where: { fm.isExecutableFile(atPath: $0.path) }),
+              let worker = candidateWorkers.first(where: { fm.fileExists(atPath: $0.path) }) else {
+            return nil
+        }
+        return PiDurablePaths(nodeExecutable: node, workerScript: worker, hostPrivateRoot: hostPrivateRoot)
+    }
+}
+
+public struct PicoUSDAmount: Codable, Sendable, Equatable {
+    public let pico_usd: String
+    public let display: String
+}
+
+public struct ManagedCallReceipt: Codable, Sendable, Equatable {
+    public let call_id: String?
+    public let state: String?
+    public let ciphertext_sha256: String?
+    public let upstream_host: String?
+    public let path: String?
+}
+
+public struct ManagedRelayErrorDetail: Codable, Sendable, Equatable {
+    public let error: String
+    public let message: String?
+    public let available: PicoUSDAmount?
+    public let topup_options_usd_cents: [Int]?
+    public let receipt: ManagedCallReceipt?
+}
+
+/// Runs actual `@earendil-works/pi-durable` 1.5.0 via Node.js with:
+/// - Swift host inference gateway (credentials NEVER enter child process)
+/// - Kernel-enforced internet-off, read-only folder, and Keychain/vault isolation
+/// - Live mid-run internet revocation & deterministic cancellation
+public actor PiDurableRunner {
+    private let paths: PiDurablePaths
+    private let secretStore: LocalAgentSecretStore
+    private let identity: LocalAgentIdentity
+    private let db: LocalAgentDatabase
+    private let session: URLSession
+    private var activeProcess: ManagedProcess?
+    private var activeRunHadInternet = false
+
+    public init(
+        paths: PiDurablePaths,
+        secretStore: LocalAgentSecretStore,
+        identity: LocalAgentIdentity,
+        db: LocalAgentDatabase,
+        urlSession: URLSession? = nil
+    ) {
+        self.paths = paths
+        self.secretStore = secretStore
+        self.identity = identity
+        self.db = db
+        if let urlSession {
+            self.session = urlSession
+        } else {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 120
+            cfg.timeoutIntervalForResource = 300
+            cfg.httpCookieStorage = nil
+            cfg.urlCache = nil
+            self.session = URLSession(configuration: cfg)
+        }
+    }
+
+    private func cleanChildEnvironment(scratchDir: URL) -> [String: String] {
+        let basePath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let nodeBinDir = paths.nodeExecutable.deletingLastPathComponent().path
+        return [
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "TMPDIR": scratchDir.path,
+            "PATH": "\(nodeBinDir):\(basePath)",
+            "NODE_NO_WARNINGS": "1",
+            "LANG": "en_US.UTF-8",
+        ]
+    }
+
+    public func probe() async throws -> PiDurableProbeResult {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-probe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let profile = MinimalKernelPolicy.seatbeltProfile(
+            internetAllowed: false,
+            readOnlyFolders: [],
+            hostPrivateRoot: paths.hostPrivateRoot.path
+        )
+        let proc = try ManagedProcess.launch(
+            executable: "/usr/bin/sandbox-exec",
+            arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
+            environment: cleanChildEnvironment(scratchDir: scratch),
+            directory: scratch.path
+        )
+        defer { Task { _ = await proc.terminate(grace: 1) } }
+
+        for await line in proc.lines {
+            guard let data = line.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = json["t"] as? String else { continue }
+            if type == "hello" {
+                proc.send("{\"t\":\"probe\"}")
+            } else if type == "probe_result", let probeObj = json["probe"] {
+                let probeData = try JSONSerialization.data(withJSONObject: probeObj)
+                return try JSONDecoder().decode(PiDurableProbeResult.self, from: probeData)
+            }
+        }
+        throw LocalAgentError.message("Pi Durable probe exited without result: \(proc.stderrDiagnostic)")
+    }
+
+    public func cancelActive() async {
+        guard let proc = activeProcess else { return }
+        _ = proc.send("{\"t\":\"cancel\"}")
+        _ = await proc.terminate(grace: 2)
+        activeProcess = nil
+        activeRunHadInternet = false
+    }
+
+    /// Immediately enforces internet revocation on a running worker.
+    /// Signals worker AND terminates an active internet-permitted process so kernel network-deny applies immediately.
+    public func enforceInternetRevocation() async {
+        guard let proc = activeProcess else { return }
+        _ = proc.send("{\"t\":\"internet_revoked\"}")
+        if activeRunHadInternet {
+            db.log("info", category: "permissions", "Internet revoked mid-run; terminating internet-permitted worker process.")
+            _ = await proc.terminate(grace: 1)
+            activeProcess = nil
+            activeRunHadInternet = false
+        }
+    }
+
+    public func run(
+        jobId: String,
+        bindingId: String,
+        prompt: String,
+        workDir: String,
+        folders: [FolderGrant],
+        internetGrant: InternetPermissionGrant,
+        provider: ProviderConfiguration,
+        instructions: String? = nil,
+        history: [[String: String]] = [],
+        onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
+        onEvent: (@Sendable (String) -> Void)? = nil
+    ) async throws -> PiDurableRunOutput {
+        guard activeProcess == nil else {
+            throw LocalAgentError.message("Another Pi Durable job is already running.")
+        }
+
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-job-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let internetAllowedNow = internetGrant.isCurrentlyAllowed()
+        let readOnlyPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
+        let profile = MinimalKernelPolicy.seatbeltProfile(
+            internetAllowed: internetAllowedNow,
+            readOnlyFolders: readOnlyPaths,
+            hostPrivateRoot: paths.hostPrivateRoot.path
+        )
+
+        let proc = try ManagedProcess.launch(
+            executable: "/usr/bin/sandbox-exec",
+            arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
+            environment: cleanChildEnvironment(scratchDir: scratch),
+            directory: workDir
+        )
+        activeProcess = proc
+        activeRunHadInternet = internetAllowedNow
+
+        // Schedule automatic revocation timer if a timed 24h/7d internet grant expires mid-run.
+        var expiryTask: Task<Void, Never>?
+        if internetAllowedNow, let expiresAt = internetGrant.expiresAt {
+            let delay = max(0.05, expiresAt.timeIntervalSinceNow)
+            expiryTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                await self?.enforceInternetRevocation()
+            }
+        }
+        defer {
+            expiryTask?.cancel()
+            activeProcess = nil
+            activeRunHadInternet = false
+        }
+
+        let sessionDb = scratch.appendingPathComponent("pi-durable-session.sqlite").path
+        let iso = ISO8601DateFormatter()
+        let runSpec: [String: Any] = [
+            "model": [
+                "id": provider.modelId,
+                "contextWindow": 128_000,
+                "maxTokens": 4096,
+            ],
+            "workDir": canonicalFilesystemPath(workDir),
+            "sessionDb": sessionDb,
+            "folders": folders.map { ["path": $0.canonicalPath, "mode": $0.mode.rawValue] },
+            "unrestrictedLocal": provider.unrestrictedLocalExecution,
+            "internet": [
+                "allowed": internetAllowedNow,
+                "mode": internetGrant.mode.rawValue,
+                "expiresAt": internetGrant.expiresAt.map { iso.string(from: $0) } as Any,
+            ],
+            "instructions": instructions ?? "You are Ambulando's local Mac agent running on Pi Durable 1.5.0. Use local tools honestly and report verified results.",
+            "history": history,
+            "hostTools": onHostTool == nil ? [] : ["thread_context", "attachment_read"],
+            "prompt": prompt,
+        ]
+
+        var terminalOutput: PiDurableRunOutput?
+        var lastGatewayErrorCode: String?
+
+        for await line in proc.lines {
+            guard let data = line.data(using: .utf8),
+                  let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = frame["t"] as? String else { continue }
+
+            switch type {
+            case "hello":
+                let startFrame: [String: Any] = ["t": "start", "run": runSpec]
+                let startData = try JSONSerialization.data(withJSONObject: startFrame)
+                _ = proc.send(String(decoding: startData, as: UTF8.self))
+
+            case "gw_req":
+                let reqId = frame["id"] as? Int ?? 0
+                let bodyString = frame["body"] as? String ?? "{}"
+                let gatewayOutcome = await handleGatewayRequest(
+                    reqId: reqId,
+                    bodyData: Data(bodyString.utf8),
+                    jobId: jobId,
+                    bindingId: bindingId,
+                    provider: provider,
+                    proc: proc
+                )
+                if let code = gatewayOutcome {
+                    lastGatewayErrorCode = code
+                }
+
+            case "tool_req":
+                let reqId = frame["id"] as? String ?? ""
+                let name = frame["name"] as? String ?? ""
+                let input = frame["input"] as? [String: Any] ?? [:]
+                var reply: [String: Any] = ["t": "tool_res", "id": reqId]
+                do {
+                    guard let onHostTool else { throw LocalAgentError.message("Host tools unavailable for this job.") }
+                    reply["ok"] = true
+                    reply["text"] = try await onHostTool(name, input)
+                } catch {
+                    reply["ok"] = false
+                    reply["error"] = error.localizedDescription
+                }
+                if let encoded = try? JSONSerialization.data(withJSONObject: reply) {
+                    _ = proc.send(String(decoding: encoded, as: UTF8.self))
+                }
+
+            case "progress":
+                if let text = frame["text"] as? String {
+                    try? db.appendTranscript(jobId: jobId, chunk: text + "\n")
+                    onEvent?(text)
+                }
+
+            case "tool_event":
+                let tool = frame["tool"] as? String ?? "tool"
+                let ok = frame["ok"] as? Bool ?? false
+                let summary = frame["summary"] as? String ?? ""
+                let entry = "[\(tool):\(ok ? "ok" : "denied/err")] \(summary)\n"
+                try? db.appendTranscript(jobId: jobId, chunk: entry)
+                onEvent?(entry)
+
+            case "result":
+                let res = frame["result"] as? [String: Any] ?? [:]
+                let raw = (try? JSONSerialization.data(withJSONObject: res)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                let status = res["status"] as? String ?? "done"
+                let answerObj = res["answer"] as? [String: Any]
+                let answerText = answerObj?["text"] as? String ?? (res["detail"] as? String ?? "")
+                let stats = res["toolStats"] as? [String: Any]
+                terminalOutput = PiDurableRunOutput(
+                    status: status,
+                    answerText: answerText,
+                    piDurableVersion: res["piDurable"] as? String,
+                    nodeVersion: res["node"] as? String,
+                    gatewayRequests: res["gatewayRequests"] as? Int ?? 0,
+                    toolBlockedCount: stats?["blocked"] as? Int ?? 0,
+                    errorCode: lastGatewayErrorCode,
+                    rawResultJSON: raw
+                )
+
+            case "cancelled":
+                terminalOutput = PiDurableRunOutput(
+                    status: "cancelled",
+                    answerText: "Cancelled; review any partial local changes.",
+                    piDurableVersion: "1.5.0",
+                    nodeVersion: nil,
+                    gatewayRequests: 0,
+                    toolBlockedCount: 0,
+                    errorCode: "cancelled",
+                    rawResultJSON: "{}"
+                )
+
+            case "fatal":
+                let msg = SecretRedactor.redact(frame["message"] as? String ?? "Worker fatal error")
+                terminalOutput = PiDurableRunOutput(
+                    status: "failed",
+                    answerText: msg,
+                    piDurableVersion: nil,
+                    nodeVersion: nil,
+                    gatewayRequests: 0,
+                    toolBlockedCount: 0,
+                    errorCode: lastGatewayErrorCode ?? "worker_fatal",
+                    rawResultJSON: "{}"
+                )
+
+            default:
+                break
+            }
+        }
+
+        _ = await proc.wait()
+        _ = await proc.terminate(grace: 1)
+
+        if let terminalOutput {
+            return terminalOutput
+        }
+        return PiDurableRunOutput(
+            status: "failed",
+            answerText: "Pi Durable worker exited without a result: \(proc.stderrDiagnostic)",
+            piDurableVersion: nil,
+            nodeVersion: nil,
+            gatewayRequests: 0,
+            toolBlockedCount: 0,
+            errorCode: lastGatewayErrorCode ?? "worker_exit",
+            rawResultJSON: "{}"
+        )
+    }
+
+    private func sendFrame(_ frame: [String: Any], to proc: ManagedProcess) {
+        if let data = try? JSONSerialization.data(withJSONObject: frame) {
+            _ = proc.send(String(decoding: data, as: UTF8.self))
+        }
+    }
+
+    /// Host-side inference gateway. Attaches BYO OpenRouter key OR managed Tinfoil NIP-98 headers without exposing secrets to worker.
+    private func handleGatewayRequest(
+        reqId: Int,
+        bodyData: Data,
+        jobId: String,
+        bindingId: String,
+        provider: ProviderConfiguration,
+        proc: ManagedProcess
+    ) async -> String? {
+        do {
+            var request: URLRequest
+            var journalId: String?
+
+            switch provider.mode {
+            case .byoOpenRouter:
+                let base = provider.openRouterBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard let url = URL(string: base + "/chat/completions") else {
+                    throw LocalAgentError.message("Invalid OpenRouter base URL.")
+                }
+                guard let keyData = try secretStore.read(
+                    service: KeychainLocalAgentSecretStore.providerService,
+                    account: "openrouter"
+                ), let apiKey = String(data: keyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !apiKey.isEmpty else {
+                    sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "OpenRouter API key is not configured in host Keychain."], to: proc)
+                    return "missing_openrouter_key"
+                }
+                request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.httpBody = bodyData
+                request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue("Ambulando Mac Local Agent", forHTTPHeaderField: "X-Title")
+
+            case .managedTinfoil:
+                guard let relayOrigin = provider.tinfoilRelayOrigin?.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+                      let grantId = provider.tinfoilGrantId, isLowercaseUUID(grantId),
+                      let url = URL(string: relayOrigin + "/v1/relay/v1/chat/completions") else {
+                    sendFrame(["t": "gw_error", "id": reqId, "status": 400, "code": "managed_tinfoil_unconfigured", "message": "Managed Tinfoil relay origin and grant_id are required."], to: proc)
+                    return "managed_tinfoil_unconfigured"
+                }
+                let callId = UUID().uuidString.lowercased()
+                let bodyDigest = SHA256Hex.of(bodyData)
+                // Persist dispatch intent BEFORE sending upstream (ai-service-v1.md §5).
+                journalId = try db.recordSideEffectIntent(
+                    id: callId,
+                    jobId: jobId,
+                    bindingId: bindingId,
+                    operationKey: "managed_tinfoil:\(provider.modelId):\(grantId)",
+                    digest: bodyDigest
+                )
+                let policy = AgentSigningPolicy(allowedRelayOrigin: try AgentSigningPolicy.normalizedOrigin(url))
+                let auth = try identity.managedRelayAuthorization(url: url, method: "POST", ciphertextBody: bodyData, policy: policy)
+                request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.httpBody = bodyData
+                request.setValue(auth, forHTTPHeaderField: "Authorization")
+                request.setValue(callId, forHTTPHeaderField: "X-Ambulando-Call-Id")
+                request.setValue(grantId, forHTTPHeaderField: "X-Ambulando-Grant-Id")
+                request.setValue(provider.modelId, forHTTPHeaderField: "X-Tinfoil-Model")
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+            case .byoCLISDK:
+                sendFrame(["t": "gw_error", "id": reqId, "status": 400, "code": "wrong_runner", "message": "BYO CLI SDK runs through CLISDKAdapter, not Pi Durable gateway."], to: proc)
+                return "wrong_runner"
+            }
+
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "non-http response") }
+                sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "bad_gateway", "message": "Invalid upstream response."], to: proc)
+                return "bad_gateway"
+            }
+
+            if !(200...299).contains(http.statusCode) {
+                var errorData = Data()
+                for try await b in bytes {
+                    errorData.append(b)
+                    if errorData.count > 16_384 { break }
+                }
+                let parsed = try? JSONDecoder().decode(ManagedRelayErrorDetail.self, from: errorData)
+                let code = parsed?.error ?? "upstream_http_\(http.statusCode)"
+                let message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
+                if let journalId {
+                    let state = (http.statusCode == 402 || http.statusCode == 403 || http.statusCode == 400) ? "rejected" : "uncertain"
+                    try? db.updateSideEffect(id: journalId, status: state, result: "\(http.statusCode) \(code)")
+                }
+                sendFrame(["t": "gw_error", "id": reqId, "status": http.statusCode, "code": code, "message": message], to: proc)
+                return code
+            }
+
+            let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "text/event-stream"
+            sendFrame(["t": "gw_head", "id": reqId, "status": http.statusCode, "contentType": contentType], to: proc)
+
+            var buffer = Data()
+            buffer.reserveCapacity(8192)
+            for try await byte in bytes {
+                buffer.append(byte)
+                if buffer.count >= 4096 || byte == 10 {
+                    sendFrame(["t": "gw_chunk", "id": reqId, "b64": buffer.base64EncodedString()], to: proc)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+            }
+            if !buffer.isEmpty {
+                sendFrame(["t": "gw_chunk", "id": reqId, "b64": buffer.base64EncodedString()], to: proc)
+            }
+            sendFrame(["t": "gw_end", "id": reqId], to: proc)
+            if let journalId {
+                try? db.updateSideEffect(id: journalId, status: "completed", result: "HTTP \(http.statusCode)")
+            }
+            return nil
+        } catch {
+            let safe = SecretRedactor.redact(error.localizedDescription)
+            sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "gateway_transport_error", "message": safe], to: proc)
+            return "gateway_transport_error"
+        }
+    }
+}

@@ -1,0 +1,290 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WORKER = join(HERE, '..', 'worker.mjs');
+
+function spawnWorker(extraEnv = {}) {
+  const child = spawn(process.execPath, [WORKER], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      TMPDIR: process.env.TMPDIR || tmpdir(),
+      NODE_NO_WARNINGS: '1',
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const frames = [];
+  let buf = '';
+  const listeners = new Set();
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const frame = JSON.parse(line);
+      frames.push(frame);
+      for (const fn of listeners) fn(frame);
+    }
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+  const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+  const waitFor = (predicate, timeoutMs = 15_000) => new Promise((resolve, reject) => {
+    const existing = frames.find(predicate);
+    if (existing) return resolve(existing);
+    const timer = setTimeout(() => {
+      listeners.delete(onFrame);
+      reject(new Error(`Timed out waiting for frame. stderr=${stderr}`));
+    }, timeoutMs);
+    function onFrame(frame) {
+      if (predicate(frame)) {
+        clearTimeout(timer);
+        listeners.delete(onFrame);
+        resolve(frame);
+      }
+    }
+    listeners.add(onFrame);
+  });
+  return { child, frames, send, waitFor, onFrame: (fn) => listeners.add(fn), getStderr: () => stderr };
+}
+
+function sseChunks(chunks) {
+  return `${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join('')}data: [DONE]\n\n`;
+}
+
+test('probe verifies actual @earendil-works/pi-durable 1.5.0 and secret-free env', async () => {
+  const w = spawnWorker();
+  const hello = await w.waitFor((f) => f.t === 'hello');
+  assert.equal(hello.probe.piDurable, '1.5.0');
+  assert.equal(hello.probe.piAi, '1.5.0');
+  assert.equal(hello.probe.chord, '1.5.0');
+  assert.equal(hello.probe.piSchema, '1.5.0');
+  assert.ok(!hello.probe.envKeys.includes('OPENROUTER_API_KEY'));
+  assert.ok(!hello.probe.envKeys.includes('WINGMAN_NSEC'));
+  w.send({ t: 'probe' });
+  const res = await w.waitFor((f) => f.t === 'probe_result');
+  assert.equal(res.probe.piDurable, '1.5.0');
+});
+
+test('real Pi Durable multi-turn folder task reads files, writes summary, and enforces read-only grant', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-task-'));
+  const rwDir = join(root, 'workspace');
+  const roDir = join(root, 'reference-ro');
+  const sessionDb = join(root, 'session.sqlite');
+  try {
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(rwDir, { recursive: true });
+    mkdirSync(roDir, { recursive: true });
+    writeFileSync(join(rwDir, 'notes.txt'), 'Alpha: 14\nBeta: 28\n');
+    writeFileSync(join(roDir, 'policy.txt'), 'Read-only policy content\n');
+    symlinkSync(join(roDir, 'policy.txt'), join(rwDir, 'link-to-ro.txt'));
+
+    const w = spawnWorker();
+    await w.waitFor((f) => f.t === 'hello');
+
+    let turn = 0;
+    w.onFrame((f) => {
+      if (f.t !== 'gw_req') return;
+      turn += 1;
+      const body = JSON.parse(f.body);
+      assert.equal(body.model, 'test/local-model');
+      let chunks;
+      if (turn === 1) {
+        // Ask Pi Durable to read notes.txt and also attempt an illegal write to the read-only symlink!
+        chunks = [
+          {
+            id: 'chatcmpl-1',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_read_1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'notes.txt' }) } },
+                  { index: 1, id: 'call_write_ro', type: 'function', function: { name: 'write', arguments: JSON.stringify({ path: 'link-to-ro.txt', content: 'HACKED' }) } },
+                ],
+              },
+              finish_reason: null,
+            }],
+          },
+          {
+            id: 'chatcmpl-1',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
+          },
+        ];
+      } else if (turn === 2) {
+        // Now write the computed summary into the read-write workspace folder!
+        chunks = [
+          {
+            id: 'chatcmpl-2',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_write_ok', type: 'function', function: { name: 'write', arguments: JSON.stringify({ path: 'summary.md', content: '# Summary\nTotal: 42\n' }) } },
+                ],
+              },
+              finish_reason: null,
+            }],
+          },
+          {
+            id: 'chatcmpl-2',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 80, completion_tokens: 25, total_tokens: 105 },
+          },
+        ];
+      } else {
+        chunks = [
+          {
+            id: 'chatcmpl-3',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{ index: 0, delta: { role: 'assistant', content: 'Created summary.md with total 42; read-only folder remained protected.' }, finish_reason: null }],
+          },
+          {
+            id: 'chatcmpl-3',
+            object: 'chat.completion.chunk',
+            model: 'test/local-model',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 100, completion_tokens: 15, total_tokens: 115 },
+          },
+        ];
+      }
+      w.send({ t: 'gw_head', id: f.id, status: 200, contentType: 'text/event-stream' });
+      w.send({ t: 'gw_chunk', id: f.id, b64: Buffer.from(sseChunks(chunks), 'utf8').toString('base64') });
+      w.send({ t: 'gw_end', id: f.id });
+    });
+
+    w.send({
+      t: 'start',
+      run: {
+        model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
+        workDir: rwDir,
+        sessionDb,
+        folders: [
+          { path: rwDir, mode: 'read_write' },
+          { path: roDir, mode: 'read_only' },
+        ],
+        unrestrictedLocal: false,
+        internet: { allowed: false, mode: 'off' },
+        prompt: 'Sum notes.txt into summary.md',
+      },
+    });
+
+    const resultFrame = await w.waitFor((f) => f.t === 'result' || f.t === 'fatal', 20_000);
+    assert.equal(resultFrame.t, 'result', `Unexpected fatal: ${JSON.stringify(resultFrame)}`);
+    assert.equal(resultFrame.result.status, 'done');
+    assert.equal(resultFrame.result.piDurable, '1.5.0');
+    assert.equal(resultFrame.result.gatewayRequests, 3);
+    assert.equal(resultFrame.result.toolStats.blocked, 1);
+    assert.equal(readFileSync(join(rwDir, 'summary.md'), 'utf8'), '# Summary\nTotal: 42\n');
+    assert.equal(readFileSync(join(roDir, 'policy.txt'), 'utf8'), 'Read-only policy content\n');
+    assert.match(resultFrame.result.answer.text, /summary\.md/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('internet permission allows direct fetch when granted and blocks after revocation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-net-'));
+  const mockWeb = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain' }).end('hello-from-web');
+  });
+  await new Promise((r) => mockWeb.listen(0, '127.0.0.1', r));
+  const webUrl = `http://127.0.0.1:${mockWeb.address().port}/page`;
+  try {
+    const w = spawnWorker();
+    await w.waitFor((f) => f.t === 'hello');
+    let turn = 0;
+    w.onFrame((f) => {
+      if (f.t !== 'gw_req') return;
+      turn += 1;
+      let chunks;
+      if (turn === 1) {
+        chunks = [
+          { id: 'c1', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'wf1', type: 'function', function: { name: 'web_fetch', arguments: JSON.stringify({ url: webUrl }) } }] }, finish_reason: null }] },
+          { id: 'c1', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+        ];
+      } else if (turn === 2) {
+        // Revoke internet before second fetch!
+        w.send({ t: 'internet_revoked' });
+        chunks = [
+          { id: 'c2', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'wf2', type: 'function', function: { name: 'web_fetch', arguments: JSON.stringify({ url: webUrl }) } }] }, finish_reason: null }] },
+          { id: 'c2', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+        ];
+      } else {
+        chunks = [
+          { id: 'c3', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: { role: 'assistant', content: 'First fetch succeeded, second blocked after revocation.' }, finish_reason: null }] },
+          { id: 'c3', object: 'chat.completion.chunk', model: 'test/local-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ];
+      }
+      w.send({ t: 'gw_head', id: f.id, status: 200, contentType: 'text/event-stream' });
+      w.send({ t: 'gw_chunk', id: f.id, b64: Buffer.from(sseChunks(chunks), 'utf8').toString('base64') });
+      w.send({ t: 'gw_end', id: f.id });
+    });
+
+    w.send({
+      t: 'start',
+      run: {
+        model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
+        workDir: root,
+        sessionDb: join(root, 'session.sqlite'),
+        internet: { allowed: true, mode: '24h', expiresAt: new Date(Date.now() + 86_400_000).toISOString() },
+        prompt: 'Fetch the web page twice.',
+      },
+    });
+    const res = await w.waitFor((f) => f.t === 'result' || f.t === 'fatal', 20_000);
+    assert.equal(res.t, 'result');
+    assert.equal(res.result.toolStats.web_fetch, 1);
+    assert.equal(res.result.toolStats.blocked, 1);
+  } finally {
+    mockWeb.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cancel frame aborts an in-flight Pi Durable turn cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-cancel-'));
+  try {
+    const w = spawnWorker();
+    await w.waitFor((f) => f.t === 'hello');
+    w.onFrame((f) => {
+      if (f.t === 'gw_req') {
+        // Hold the gateway response open, then send cancel.
+        setTimeout(() => w.send({ t: 'cancel' }), 50);
+      }
+    });
+    w.send({
+      t: 'start',
+      run: {
+        model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
+        workDir: root,
+        sessionDb: join(root, 'session.sqlite'),
+        prompt: 'Long running request to cancel.',
+      },
+    });
+    const res = await w.waitFor((f) => f.t === 'cancelled' || f.t === 'result' || f.t === 'fatal', 10_000);
+    assert.equal(res.t, 'cancelled');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

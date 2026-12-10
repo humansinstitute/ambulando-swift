@@ -1,0 +1,19 @@
+{
+  "name": "ambulando-local-agent-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bundled Pi Durable 1.5.0 worker for Ambulando Mac integrated local agent",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.5.0",
+    "@earendil-works/pi-ai": "1.5.0",
+    "@earendil-works/pi-durable": "1.5.0",
+    "@earendil-works/pi-schema": "1.5.0"
+  }
+}

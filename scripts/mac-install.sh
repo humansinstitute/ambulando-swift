@@ -164,6 +164,10 @@ else
     print "==> Signing with: $identity"
 fi
 
+stage="staging and signing local Pi Durable agent host"
+print "==> Staging companion AmbulandoAgentHost and Pi Durable 1.5.0 runtime"
+"$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity"
+
 stage="signing the app"
 # Developer ID signatures carry Apple's secure timestamp (needed for notarization); others do not need one.
 timestamp=--timestamp=none
