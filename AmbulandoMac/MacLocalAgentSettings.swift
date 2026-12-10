@@ -184,7 +184,7 @@ struct MacLocalAgentSettingsSection: View {
             })) {
                 Text("My OpenRouter key").tag(ProviderMode.byoOpenRouter)
                 Text("Installed CLI").tag(ProviderMode.byoCLISDK)
-                Text("Ambulando managed (not available yet)").tag(ProviderMode.managedTinfoil)
+                Text("Ambulando managed (development preview)").tag(ProviderMode.managedTinfoil)
             }
             switch provider.mode {
             case .byoOpenRouter:
@@ -211,11 +211,34 @@ struct MacLocalAgentSettingsSection: View {
                     }
                 }
             case .managedTinfoil:
-                Text("Ambulando's managed private models need the relay's service key and your account's signed spending grant, neither of which is set up on this Mac yet. Nothing will run in this mode, and no request is sent, until both exist.")
-                    .font(.amb(.caption)).foregroundStyle(Amb.destructive)
+                managedPreview(state)
             }
         } header: { Text("Model access") } footer: {
             Text("Your own OpenRouter key or an installed CLI needs no Ambulando account. The key is stored only in the helper's Keychain and never reaches the model or its tools.")
+        }
+    }
+
+    @ViewBuilder private func managedPreview(_ state: LocalAgentStateSnapshot) -> some View {
+        Text("DEVELOPMENT PREVIEW. No checkout or subscription. Uses your own Ambulando identity as payer, a real signed spending grant for this agent key, and the relay's real metered inference and accounting. It needs test credit on your account and never buys anything automatically.")
+            .font(.amb(.caption)).foregroundStyle(.secondary)
+        LabeledContent("Relay", value: agent.relayOrigin)
+        if let status = agent.relayStatus { Text(status).font(.amb(.caption)) }
+        if let account = agent.relayAccount {
+            LabeledContent("Available credit", value: account.availableDisplay ?? "Not reported")
+            if let pico = account.availablePicoUSD, (Int64(pico) ?? 0) < 210_000_000_000 {
+                errorRow("Below USD 0.21, so the relay will refuse requests (insufficient_credit). Test credit has to be allocated to your account; this build does not purchase credit.")
+            }
+        }
+        if let error = agent.relayError { errorRow(error) }
+        if state.provider.mode == .managedTinfoil, let grant = state.provider.tinfoilGrantId {
+            LabeledContent("Spending grant", value: shortNpub(grant))
+        } else {
+            errorRow("Managed model access is not configured: no spending grant exists for this agent yet.")
+        }
+        HStack {
+            Button("Check relay and balance") { Task { await agent.checkRelay(model: model) } }
+            Button("Create 7-day spending grant") { Task { await agent.setUpManagedPreview(model: model, days: 7) } }
+                .disabled(agent.busy || !model.isUnlocked).accessibilityIdentifier("localAgent.managedGrant")
         }
     }
 

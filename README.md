@@ -1,6 +1,6 @@
-# Mac local agent setup (Mac source build 234)
+# Mac local agent setup (Mac source build 235)
 
-Settings > Local agent registers the bundled Pi Durable helper, shows its connection and errors, enrols the selected workspace (owner adds the agent key as a member), grants folders and direct internet (Off/24h/7d/Always, revocable), takes your own OpenRouter key or an installed Claude Code/Codex CLI, and runs a first folder task for real; with nothing configured it reports exactly what is missing. Ambulando-managed models are shown as unavailable until the relay key and signed spending grant exist. See [docs/mac-local-agent.md](docs/mac-local-agent.md). Pete pulls GitHub main and builds locally with `scripts/mac-install.sh`; source delivery does not establish MacBook installation, Login Items approval or live inference.
+Settings > Local agent registers the bundled Pi Durable helper, shows its connection and errors, enrols the selected workspace (owner adds the agent key as a member), grants folders and direct internet (Off/24h/7d/Always, revocable), takes your own OpenRouter key or an installed Claude Code/Codex CLI, and runs a first folder task for real; with nothing configured it reports exactly what is missing. Ambulando managed access is a labelled development preview: real signed payer grant and relay accounting against test credit, no checkout or automatic funding. See [docs/mac-local-agent.md](docs/mac-local-agent.md). Pete pulls GitHub main and builds locally with `scripts/mac-install.sh`; source delivery does not establish MacBook installation, Login Items approval or live inference.
 
 # Modal forms (Mac source build 231)
 

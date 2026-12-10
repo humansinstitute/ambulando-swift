@@ -35,6 +35,15 @@ final class MacLocalAgentBridge {
     private(set) var taskRunning = false
     private(set) var lastTask: LocalAgentJob?
 
+    /// Development preview relay (no checkout, no hosted subscription): the live managed relay in test billing mode.
+    static let previewRelayDefault = "https://ambulando-ai.a.otherstuff.ai"
+    static let relayOriginKey = "localAgent.relayOrigin"
+    private(set) var relayStatus: String?
+    private(set) var relayAccount: ManagedRelayAccount?
+    private(set) var relayError: String?
+
+    var relayOrigin: String { UserDefaults.standard.string(forKey: Self.relayOriginKey) ?? Self.previewRelayDefault }
+
     private var client: LocalAgentHostClient?
     private var clientPort: UInt16 = 0
     private var pollTask: Task<Void, Never>?
@@ -264,6 +273,48 @@ final class MacLocalAgentBridge {
         guard let client else { return }
         _ = try? await client.cancelActiveJob()
     }
+
+    // MARK: Managed preview (real signed grant and metered inference; no checkout, no automatic funding)
+
+    /// Reads the relay's public health and, with the human's signature, the human's own balance. Reports exact failures.
+    func checkRelay(model: AppModel) async {
+        relayError = nil
+        do {
+            var request = URLRequest(url: URL(string: relayOrigin + "/health")!)
+            request.timeoutInterval = 15
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let health = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let enabled = health["relay_enabled"] as? Bool == true
+            let mode = health["payment_mode"] as? String ?? "unknown"
+            relayStatus = (enabled ? "Relay enabled" : "Relay not enabled (no service key)") + ", payment mode \(mode)"
+        } catch { relayStatus = nil; relayError = "Relay unreachable: \(Self.describe(error))"; return }
+        do { relayAccount = try await model.managedRelayAccount(relayOrigin: relayOrigin) }
+        catch { relayAccount = nil; relayError = "Account check failed: \(Self.describe(error))" }
+    }
+
+    /// Signs a bounded spending grant for this agent key, then points the host at the relay and that grant.
+    func setUpManagedPreview(model: AppModel, days: Int) async {
+        guard let client, let npub = agentNpub, let provider = state?.provider else { lastError = "Start the local agent first."; return }
+        guard !busy else { return }
+        busy = true; defer { busy = false }
+        relayError = nil
+        do {
+            let account = try await model.managedRelayAccount(relayOrigin: relayOrigin)
+            relayAccount = account
+            let grant = try await model.createManagedRelayGrant(relayOrigin: relayOrigin, agentNpub: npub, accountId: account.accountId, days: days)
+            var next = provider
+            next.mode = .managedTinfoil
+            next.modelId = Self.managedModel
+            next.tinfoilRelayOrigin = relayOrigin
+            next.tinfoilGrantId = grant.grantId
+            next.tinfoilPayerAccountId = grant.accountId
+            try await client.setProvider(next)
+            notice = "Managed preview grant created for \(days) days."
+        } catch { relayError = "Managed setup failed: \(Self.describe(error))" }
+        await refresh()
+    }
+
+    static let managedModel = "gpt-oss-120b"
 
     // MARK: Errors
 
