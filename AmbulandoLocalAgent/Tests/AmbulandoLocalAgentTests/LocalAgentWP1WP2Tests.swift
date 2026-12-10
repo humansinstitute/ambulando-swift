@@ -567,6 +567,50 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testHostControlStateSnapshotCarriesGrantsProviderAndKeyStatusWithoutSecrets() async throws {
+        let root = try makeTempDir("wp6-state")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let descriptorURL = root.appendingPathComponent("control-endpoint.json")
+        let server = try HostControlServer(engine: engine, descriptorURL: descriptorURL)
+        _ = try await server.start()
+        defer { server.stop() }
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptorURL))
+
+        let folder = root.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try await client.setFolders([FolderGrant(path: folder.path, mode: .readWrite)])
+        _ = try await client.setInternet(.days7)
+        try await client.setProvider(ProviderConfiguration(mode: .byoOpenRouter, modelId: "example/model"))
+        try await client.setOpenRouterKey("sk-or-v1-secret-value-1234567890")
+
+        var state = try await client.state()
+        XCTAssertEqual(state.folders.count, 1)
+        XCTAssertEqual(state.folders.first?.canonicalPath, canonicalFilesystemPath(folder.path))
+        XCTAssertEqual(state.internet.mode, .days7)
+        XCTAssertTrue(state.health.internetAllowed)
+        XCTAssertEqual(state.provider.modelId, "example/model")
+        XCTAssertTrue(state.openRouterKeyStored)
+        XCTAssertTrue(state.bindings.isEmpty)
+        let encoded = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("secret-value"), "state must never carry the provider key")
+
+        try await client.clearOpenRouterKey()
+        state = try await client.state()
+        XCTAssertFalse(state.openRouterKeyStored)
+
+        // Enrolling against an unreachable origin reports the real failure instead of recording a binding.
+        do {
+            _ = try await client.enroll(origin: "http://127.0.0.1:1", workspaceId: UUID().uuidString.lowercased(),
+                                        appNpub: engine.identity.npub, trustedAuthors: [])
+            XCTFail("enrolment against an unreachable origin must fail")
+        } catch {}
+        state = try await client.state()
+        XCTAssertTrue(state.bindings.isEmpty)
+        await engine.shutdown()
+    }
+
     // MARK: WP2 — End-to-End Signed Chat Intake, Persist-Before-Ack Dedupe, Outbox & Crash Reconciliation
 
     func testWP2SignedChatIntakeDedupeAndOutboxReconciliation() async throws {

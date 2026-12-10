@@ -718,6 +718,20 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Health & Diagnostics Snapshot (WP1 -> WP6 Seam)
 
+    public func stateSnapshot() throws -> LocalAgentStateSnapshot {
+        LocalAgentStateSnapshot(
+            health: try healthSnapshot(),
+            folders: try db.folderGrants(),
+            internet: try db.internetGrant(),
+            provider: try db.providerConfig(),
+            openRouterKeyStored: ((try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter")) ?? nil) != nil,
+            bindings: try db.listBindings(),
+            recentJobs: try db.listJobs(limit: 10),
+            piRuntimeAvailable: piRunner != nil,
+            installedCLIs: [BYOCLIKind.claudeCode, .codex].filter { CLISDKAdapter.discoverExecutable(for: $0) != nil }
+        )
+    }
+
     public func healthSnapshot() throws -> AgentHealthSnapshot {
         let desired = try db.desiredState()
         let internet = try db.internetGrant()

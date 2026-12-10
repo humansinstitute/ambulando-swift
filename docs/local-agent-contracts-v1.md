@@ -29,6 +29,7 @@ Core operations:
 - `permissions.get` / `permissions.set_folders` / `permissions.set_internet { mode: "off"|"always"|"24h"|"7d" }` / `permissions.revoke_internet`
 - `provider.get` / `provider.set { mode: "managed_tinfoil"|"byo_openrouter"|"byo_cli_sdk", model_id, relay_origin?, cli_tool?, payer_account_id?, spend_grant_id? }` (secrets set via dedicated `provider.set_secret` and never returned raw; only masked status returned).
 - `connections.list` / `connections.enroll` / `connections.revoke`
+- Mac WP6 seam as built (source build 234, `docs/mac-local-agent.md`): `GET /v1/state` (health + folders + internet + provider + `openRouterKeyStored` + bindings + recent jobs + installed CLIs; never secrets), `POST /v1/enroll { origin, workspaceId, appNpub, trustedAuthors }`, `POST /v1/enroll/revoke`, `POST /v1/provider/openrouter-key[/clear]`, `POST /v1/jobs/run-local`.
 - `jobs.list` / `jobs.logs { job_id }` / `jobs.reconcile { job_id, action }` / `jobs.run_local { prompt, folder_path }` (supports WP6 first useful folder task).
 
 ## 3. Pi Durable Worker Bridge Protocol (`pi_durable_bridge.v1`)

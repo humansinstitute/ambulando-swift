@@ -13,5 +13,10 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<!-- Read-only: lets the sandboxed app find the local agent helper's loopback control endpoint (its 0600 descriptor). The helper itself writes nothing else here for the app and the app writes nothing. -->
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+	<array>
+		<string>/Library/Application Support/AmbulandoLocalAgent/</string>
+	</array>
 </dict>
 </plist>

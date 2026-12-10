@@ -8,6 +8,7 @@
 	<string>Contents/Helpers/AmbulandoAgentHost</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>AmbulandoAgentHost</string>
 		<string>--daemon</string>
 	</array>
 	<key>AssociatedBundleIdentifiers</key>

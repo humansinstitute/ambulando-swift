@@ -64,6 +64,9 @@ struct SettingsView: View {
                     Section("FIPS") { FipsVPNControls(vpn: model.fipsVPN) }
                 }
                 #endif
+                #if os(macOS)
+                MacLocalAgentSettingsSection()
+                #endif
                 AppDataSettingsSection()
                 Section {
                     TextField("Autopilot HTTPS origin", text: $autopilotAdministrationOrigin)

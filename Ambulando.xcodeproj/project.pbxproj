@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D10000000000000000000A03 /* AmbulandoLocalAgent in Frameworks */ = {isa = PBXBuildFile; productRef = D10000000000000000000A02 /* AmbulandoLocalAgent */; };
 		D10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = D10000000000000000000002 /* AmbulandoCore */; };
 		C10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = C10000000000000000000002 /* AmbulandoCore */; };
 	F10000000000000000000003 /* AmbulandoCore in Frameworks */ = {isa = PBXBuildFile; productRef = F10000000000000000000002 /* AmbulandoCore */; };
@@ -74,6 +75,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D10000000000000000000003 /* AmbulandoCore in Frameworks */,
+				D10000000000000000000A03 /* AmbulandoLocalAgent in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -193,6 +195,7 @@
 			name = AmbulandoMac;
 			packageProductDependencies = (
 				D10000000000000000000002 /* AmbulandoCore */,
+				D10000000000000000000A02 /* AmbulandoLocalAgent */,
 			);
 			productName = Ambulando;
 			productReference = D1000000000000000000000A /* Ambulando.app */;
@@ -332,6 +335,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				C10000000000000000000001 /* XCLocalSwiftPackageReference "AmbulandoCore" */,
+				C10000000000000000000A01 /* XCLocalSwiftPackageReference "AmbulandoLocalAgent" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A10000000000000000000004 /* Products */;
@@ -484,7 +488,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 233;
+				CURRENT_PROJECT_VERSION = 234;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -513,7 +517,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 233;
+				CURRENT_PROJECT_VERSION = 234;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -655,7 +659,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 233;
+				CURRENT_PROJECT_VERSION = 234;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -1001,6 +1005,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = AmbulandoCore;
 		};
+		C10000000000000000000A01 /* XCLocalSwiftPackageReference "AmbulandoLocalAgent" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = AmbulandoLocalAgent;
+		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -1015,6 +1023,10 @@
 		F10000000000000000000002 /* AmbulandoCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = AmbulandoCore;
+		};
+		D10000000000000000000A02 /* AmbulandoLocalAgent */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AmbulandoLocalAgent;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

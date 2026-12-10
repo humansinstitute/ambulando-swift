@@ -253,3 +253,18 @@ public struct AgentHealthSnapshot: Codable, Sendable, Equatable {
     public var lastError: String?
     public var updatedAt: Date
 }
+
+/// Everything the Mac app's Local agent settings show, in one read (`GET /v1/state`). Secrets are never included: the
+/// provider key is reported only as whether one is stored, with a masked hint.
+public struct LocalAgentStateSnapshot: Codable, Sendable, Equatable {
+    public var health: AgentHealthSnapshot
+    public var folders: [FolderGrant]
+    public var internet: InternetPermissionGrant
+    public var provider: ProviderConfiguration
+    public var openRouterKeyStored: Bool
+    public var bindings: [WorkspaceEnrollmentBinding]
+    public var recentJobs: [LocalAgentJob]
+    public var piRuntimeAvailable: Bool
+    /// Installed agent CLIs the host found (Claude Code, Codex) that Installed CLI mode can use without any Ambulando account.
+    public var installedCLIs: [BYOCLIKind]
+}

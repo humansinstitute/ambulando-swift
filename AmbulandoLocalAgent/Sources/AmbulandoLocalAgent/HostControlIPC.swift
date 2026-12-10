@@ -176,6 +176,26 @@ public final class HostControlServer: @unchecked Sendable {
                 await engine.cancelActiveJob()
                 return (200, encodeJSON(try await engine.healthSnapshot()))
 
+            case ("GET", "/v1/state"):
+                return (200, encodeJSON(try await engine.stateSnapshot()))
+
+            case ("POST", "/v1/enroll"):
+                struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
+                let req = try decoder.decode(Req.self, from: body)
+                let binding = WorkspaceEnrollmentBinding(origin: req.origin, workspaceId: req.workspaceId, appNpub: req.appNpub,
+                                                         agentNpub: engine.identity.npub, trustedAuthors: req.trustedAuthors)
+                return (200, encodeJSON(try await engine.enrollWorkspace(binding)))
+
+            case ("POST", "/v1/enroll/revoke"):
+                struct Req: Decodable { let bindingId: String }
+                let req = try decoder.decode(Req.self, from: body)
+                try await engine.revokeWorkspaceEnrollment(bindingId: req.bindingId)
+                return (200, Data("{\"ok\":true}".utf8))
+
+            case ("POST", "/v1/provider/openrouter-key/clear"):
+                try await engine.clearOpenRouterAPIKey()
+                return (200, Data("{\"ok\":true}".utf8))
+
             case ("GET", "/v1/jobs"):
                 return (200, encodeJSON(try engine.db.listJobs(limit: 50)))
 
@@ -224,6 +244,8 @@ public final class HostControlServer: @unchecked Sendable {
     }
 }
 
+private struct HostErrorBody: Decodable { let error: String }
+
 /// Typed client used by `AmbulandoMac` (WP6 UI) to control `AmbulandoAgentHost`.
 public actor LocalAgentHostClient {
     private let descriptor: HostControlEndpointDescriptor
@@ -241,18 +263,20 @@ public actor LocalAgentHostClient {
         return try JSONDecoder().decode(HostControlEndpointDescriptor.self, from: data)
     }
 
-    private func send<T: Decodable>(_ method: String, path: String, body: Data? = nil, as type: T.Type) async throws -> T {
+    private func send<T: Decodable>(_ method: String, path: String, body: Data? = nil, timeout: TimeInterval? = nil, as type: T.Type) async throws -> T {
         guard let url = URL(string: "http://127.0.0.1:\(descriptor.port)\(path)") else {
             throw LocalAgentError.message("Invalid host IPC URL.")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
+        if let timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(descriptor.token)", forHTTPHeaderField: "Authorization")
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if let message = try? JSONDecoder().decode(HostErrorBody.self, from: data).error { throw LocalAgentError.message(message) }
             throw LocalAgentError.httpError(status: status, code: "ipc_error", body: String(decoding: data, as: UTF8.self))
         }
         let decoder = JSONDecoder()
@@ -283,5 +307,50 @@ public actor LocalAgentHostClient {
 
     public func recentLogs() async throws -> [LocalAgentLogEntry] {
         try await send("GET", path: "/v1/logs", as: [LocalAgentLogEntry].self)
+    }
+
+    public func state() async throws -> LocalAgentStateSnapshot {
+        try await send("GET", path: "/v1/state", as: LocalAgentStateSnapshot.self)
+    }
+
+    public func setFolders(_ grants: [FolderGrant]) async throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        _ = try await send("POST", path: "/v1/permissions/folders", body: try encoder.encode(grants), as: [FolderGrant].self)
+    }
+
+    public func setProvider(_ config: ProviderConfiguration) async throws {
+        _ = try await send("POST", path: "/v1/provider", body: try JSONEncoder().encode(config), as: ProviderConfiguration.self)
+    }
+
+    public func setOpenRouterKey(_ apiKey: String) async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/provider/openrouter-key", body: try JSONEncoder().encode(["apiKey": apiKey]), as: Ack.self)
+    }
+
+    public func clearOpenRouterKey() async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/provider/openrouter-key/clear", as: Ack.self)
+    }
+
+    public func enroll(origin: String, workspaceId: String, appNpub: String, trustedAuthors: [String]) async throws -> WorkspaceEnrollmentBinding {
+        struct Req: Encodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
+        let body = try JSONEncoder().encode(Req(origin: origin, workspaceId: workspaceId, appNpub: appNpub, trustedAuthors: trustedAuthors))
+        return try await send("POST", path: "/v1/enroll", body: body, timeout: 60, as: WorkspaceEnrollmentBinding.self)
+    }
+
+    public func revokeEnrollment(bindingId: String) async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/enroll/revoke", body: try JSONEncoder().encode(["bindingId": bindingId]), as: Ack.self)
+    }
+
+    public func cancelActiveJob() async throws -> AgentHealthSnapshot {
+        try await send("POST", path: "/v1/cancel", as: AgentHealthSnapshot.self)
+    }
+
+    /// Runs the first useful task inside a granted folder. Blocks until the host finishes the job, which can take minutes.
+    public func runLocalTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
+        let body = try JSONEncoder().encode(["prompt": prompt, "folderPath": folderPath])
+        return try await send("POST", path: "/v1/jobs/run-local", body: body, timeout: 1800, as: LocalAgentJob.self)
     }
 }

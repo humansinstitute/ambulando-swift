@@ -27,6 +27,7 @@ struct AmbulandoMacApp: App {
                     delegate.model.markFirstFrame()
                     delegate.model.sceneDidBecomeActive()
                 }
+                .task { delegate.ui.localAgent.activate() }
                 .task { await delegate.model.start() }
         }
         .defaultSize(width: 1280, height: 820)
@@ -151,6 +152,8 @@ final class MacUI {
     var showSearch = false
     var showNotifications = false
     var showUnlock = false
+    /// The Local agent helper bridge (Settings > Local agent); reconnects to a running helper at launch.
+    let localAgent = MacLocalAgentBridge()
 }
 
 /// The browser window: the shared `BrowserView`. Its **Ambulando** button and closing the window both end the browsing

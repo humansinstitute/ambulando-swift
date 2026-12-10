@@ -35,7 +35,8 @@ public struct PiDurablePaths: Sendable {
 
     public static func locateDefault(hostPrivateRoot: URL, bundleResources: URL? = Bundle.main.resourceURL) -> PiDurablePaths? {
         let fm = FileManager.default
-        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        // The real executable, not argv[0]: launchd passes ProgramArguments[0] verbatim, which need not be a path.
+        let exeURL = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
         let appContentsResources = exeURL
             .deletingLastPathComponent() // Contents/Helpers
             .deletingLastPathComponent() // Contents
