@@ -16,13 +16,24 @@ public struct WorkspaceSync: Sendable {
     let inboxSnapshots = InboxSnapshots()
     public let discoveryOnly: Bool
     public let coreApplication: CoreApplicationRuntime?
+    private let writeActivity: WorkspaceActivity?
 
     public init(store: LocalStore, engine: SyncEngine, identity: IdentityService, transport: HTTPTransport,
                 live: LiveRegistry = LiveRegistry(), transfers: BackgroundTransfers? = nil,
-                boundary: WorkspaceBoundary? = nil, discoveryOnly: Bool = false, coreApplication: CoreApplicationRuntime? = nil) {
+                boundary: WorkspaceBoundary? = nil, discoveryOnly: Bool = false, coreApplication: CoreApplicationRuntime? = nil,
+                writeActivity: WorkspaceActivity? = nil) {
         self.store = store; self.engine = engine; self.identity = identity; self.transport = transport
         self.live = live; self.transfers = transfers
         self.boundary = boundary; self.discoveryOnly = discoveryOnly; self.coreApplication = coreApplication
+        self.writeActivity = writeActivity
+    }
+
+    /// A workspace-level access refusal fences further writes while discovery reconciles cached data.
+    func revokeWriteReadiness(_ workspace: WorkspaceRecord) async {
+        guard boundary?.workspaceId == workspace.id, boundary?.appNpub == workspace.appNpub,
+              let writeActivity, let lease = try? engine.activity.lease() else { return }
+        writeActivity.pause()
+        try? await store.writer.forgetWorkspaceWrites(workspaceId: workspace.id, activity: engine.activity, lease: lease)
     }
 
     func api(origin: TowerOrigin, signed: Bool = true) -> TowerAPI {

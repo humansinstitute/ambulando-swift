@@ -76,6 +76,8 @@ public actor LiveStream {
                 let (outcome, didConnect) = try await connectOnce(connection, workspace, feed: feed)
                 if didConnect { failures = 0 }
                 if outcome == .accessLost {
+                    guard gen == generation, !Task.isCancelled else { return }
+                    await sync.revokeWriteReadiness(workspace)
                     await feed.update { $0.stream = .accessLost }
                     await sync.discover(connection, priority: .background, force: true)
                     return
@@ -116,7 +118,7 @@ public actor LiveStream {
             if let date = ServerClock.httpDate(response.value(forHTTPHeaderField: "Date")) {
                 ServerClock.shared.observe(origin: api.client.origin.description, serverTime: date, roundTrip: 0, resolution: 1)
             }
-        case 403, 404: return (.accessLost, false)
+        case 401, 403, 404: return (.accessLost, false)
         case 400:
             // Cursor refused: drop it so the next catch-up restarts at the head.
             try await sync.store.writer.saveEventCursor(connectionId: connection.id, workspaceId: workspace.id, nil)

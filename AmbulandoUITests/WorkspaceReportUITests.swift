@@ -7,8 +7,8 @@ final class WorkspaceReportUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureWorkspaceReport", "-AmbulandoFixtureReset"]
         app.launch()
-        XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20), app.debugDescription)
-        app.section("Toolbox")
+        XCTAssertTrue(app.buttons["section.home"].waitForExistence(timeout: 20), app.debugDescription)
+        app.section("Apps")
         let report = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Workspace Report'")).firstMatch
         XCTAssertTrue(report.waitForExistence(timeout: 10), app.debugDescription); report.tap()
         let approve = app.buttons["report.approve"]
@@ -24,7 +24,7 @@ final class WorkspaceReportUITests: XCTestCase {
         app.terminate()
         app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureWorkspaceReport"]
         app.launch()
-        XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20)); app.section("Toolbox")
+        XCTAssertTrue(app.buttons["section.home"].waitForExistence(timeout: 20)); app.section("Apps")
         app.buttons.matching(NSPredicate(format: "label CONTAINS 'Workspace Report'")).firstMatch.tap()
         XCTAssertTrue(total.waitForExistence(timeout: 15), app.debugDescription); XCTAssertFalse(approve.exists)
         app.tapMenuItem("report.forget", in: "report.menu")

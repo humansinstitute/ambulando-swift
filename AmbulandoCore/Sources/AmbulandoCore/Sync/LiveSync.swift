@@ -244,7 +244,8 @@ extension WorkspaceSync {
                 result.gapRecovered = true
                 result.complete = true
                 return result
-            } catch TowerError.http(let status, _, _) where status == 403 || status == 404 {
+            } catch TowerError.http(let status, _, _) where [401, 403, 404].contains(status) {
+                await revokeWriteReadiness(workspace)
                 result.accessLost = true
                 if !incrementalOnly { await discover(connection, priority: .background, force: true) }
                 return result

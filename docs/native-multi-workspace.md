@@ -55,8 +55,9 @@ Local draft and preference writes remain possible without a network lease. Durab
 send-state reconciliation can retain an unknown outcome while content materialisation
 is fenced. Other workspaces, including those on the same Tower, continue.
 
-Resume shows cached navigation and revalidates workspace/application access, catches
-up the saved event cursor, and opens the write gate only afterwards. Frozen request
+Resume shows cached navigation, revalidates workspace/application access and catches
+up the saved event cursor. Cold activation can reopen writes from recent validation
+as described below. Frozen request
 bytes and request identifiers survive cancellation; replay/reconciliation uses the
 existing Tower idempotency contracts. No paused workspace can submit through another
 connection. Access loss closes its write gate and removes only that partition's
@@ -124,3 +125,18 @@ namespaces and build output after retaining the small reports.
 The shared iPhone menu source has the same direct list; iPhone build/device validation
 and web parity remain separate delivery work. Fixture success does not prove channel
 existence or live account behaviour on Pete's MacBook.
+
+## Remembered write readiness on cold launch
+
+iPhone source build 120 and Mac source build 228 can reopen a cold workspace's write scheduler from a successful
+check recorded within the last seven days. The receipt is stored in that workspace's SQLite partition and includes
+the full backend, signer, app and workspace boundary. Typed workspaces record live membership confirmation for the
+exact app. Fresh workspaces record completed, validated catch-up for the exact manifest version and digest. One
+kind of receipt cannot stand in for the other.
+
+Cold launch still rechecks in the background. A brief network outage can leave remembered readiness in place until
+its deadline. An authoritative refusal, membership loss, or incompatible fresh installation closes the gate and
+removes the receipt. Pausing or locking closes the active lease, and re-enabling the same runtime still revalidates.
+The receipt only changes when the scheduler may try a request. Every request still uses the current signer and
+NStack's normal authorization. Typed GET, HEAD and exact app-scoped table queries may use the existing read gate
+while writes are waiting for validation.

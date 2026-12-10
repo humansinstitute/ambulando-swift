@@ -28,21 +28,30 @@ import XCTest
         let app = XCUIApplication()
         func launch(reset:Bool = false,update:Bool = false) throws {
             app.launchArguments = ["-AmbulandoUITestFixture","-AmbulandoGenericSeed",try seed()] + (reset ? ["-AmbulandoFixtureReset"] : []) + (update ? ["-AmbulandoGenericApplyCode"] : [])
-            app.launch(); XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout:20),app.debugDescription); app.section("Toolbox")
+            app.launch(); XCTAssertTrue(app.buttons["section.home"].waitForExistence(timeout:20),app.debugDescription); app.section("Apps")
         }
         try launch(reset:true)
         // Fixture workspace identity comes from the live native sample connection, not a network account.
         // Use UUID fallback in the picker so the test does not assume a workspace identifier.
+        let hub = app.scrollViews["apps.hub"].firstMatch
         for id in codeIDs {
-            app.buttons["apps.manage"].tap()
+            let manage = app.buttons["apps.manage"]
+            for _ in 0..<6 where !manage.isHittable { hub.swipeDown() }
+            XCTAssertTrue(manage.isHittable)
+            manage.tap()
             XCTAssertTrue(app.buttons["generic.add"].waitForExistence(timeout:15)); app.buttons["generic.add"].tap()
             let input = app.textFields["generic.file-link"]; XCTAssertTrue(input.waitForExistence(timeout:10)); input.tap(); input.typeText(id)
             app.buttons["generic.verify"].tap(); XCTAssertTrue(app.buttons["generic.install"].waitForExistence(timeout:15)); app.buttons["generic.install"].tap()
             app.navigationBars["Manage apps"].buttons["Done"].tap()
-            XCTAssertTrue(app.buttons["generic.app.\(id)"].waitForExistence(timeout:15),app.debugDescription)
+            let launcher = app.buttons["generic.app.\(id)"]
+            for _ in 0..<6 where !launcher.isHittable { hub.swipeUp() }
+            XCTAssertTrue(launcher.isHittable,app.debugDescription)
         }
         func open(_ id:String,approve:Bool) {
-            app.buttons["generic.app.\(id)"].tap()
+            let launcher = app.buttons["generic.app.\(id)"]
+            for _ in 0..<6 where !launcher.isHittable { hub.swipeUp() }
+            XCTAssertTrue(launcher.isHittable,app.debugDescription)
+            launcher.tap()
             XCTAssertFalse(app.textFields["generic.file-link"].exists,"Opening an app must not present the Add sheet")
             let selected = codeIDs.firstIndex(of:id)! + 1
             XCTAssertTrue(app.navigationBars["Synthetic app \(selected)"].waitForExistence(timeout:15),"Only the selected app route should open")
@@ -50,7 +59,13 @@ import XCTest
             XCTAssertTrue(app.buttons["generic.menu"].waitForExistence(timeout:15)); XCTAssertTrue(app.webViews.buttons["Save"].waitForExistence(timeout:15),app.debugDescription)
             XCTAssertTrue(app.webViews.staticTexts["ready"].waitForExistence(timeout:15),app.debugDescription)
         }
-        func close() { app.buttons["generic.menu"].tap(); app.buttons["Close"].tap(); XCTAssertTrue(app.buttons["apps.manage"].waitForExistence(timeout:10),"Close must pop the single selected app to Apps, without exposing another app route") }
+        func close() {
+            let close = app.buttons["generic.close"].firstMatch
+            XCTAssertTrue(close.waitForExistence(timeout: 10))
+            XCTAssertTrue(close.isHittable)
+            close.tap()
+            XCTAssertTrue(hub.waitForExistence(timeout: 10), "Closing the host returns to Apps")
+        }
         for (index,id) in codeIDs.enumerated() {
             open(id,approve:true)
             app.webViews.buttons["Save"].tap()

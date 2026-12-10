@@ -100,7 +100,9 @@ extension XCUIApplication {
         guard buttons[menu].waitForExistence(timeout: 10) else { return false }
         buttons[menu].tap()
         let offered = buttons[item].waitForExistence(timeout: 2)
-        otherElements["PopoverDismissRegion"].firstMatch.tap()
+        let dismiss = descendants(matching: .any)["PopoverDismissRegion"].firstMatch
+        if dismiss.isHittable { dismiss.tap() }
+        else { coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.75)).tap() }
         return offered
     }
 }

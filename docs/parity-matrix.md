@@ -248,7 +248,7 @@ fixture (synthetic parts are listed in its result). Source delivery does not est
 
 ## Recent Android updates on iPhone
 
-Reference points are Android 0.9.132 and the Swift release sources for iPhone 119 and Mac 227.
+Reference points are Android 0.9.132 and the Swift release sources for iPhone 120 and Mac 228.
 
 | Behavior | Swift implementation and remaining checks |
 | --- | --- |
@@ -258,4 +258,4 @@ Reference points are Android 0.9.132 and the Swift release sources for iPhone 11
 | Personal Inbox, schema and Topics | The iPhone enters the shared Inbox and NStack Schema views. Cold typed Inbox discovery checks the existing private channel and its grants before reading its rows. The Chief of Staff Topics view reads from the shared tables-only cache and refreshes changed rows. Live capture, agent preparation, approval and handoff each need an authorized account check. |
 | Saved sends | A signed storage denial leaves the attachment and queued item available for explicit retry. Later messages can proceed. Unsigned items can be discarded or restored to an empty draft. Frozen requests retain their exact bytes for idempotent retry. |
 | Workspace switching and ordering | The shared workspace selector lists enabled workspaces and restores their own navigation and data. Phone task comments and expanded agent progress are newest first. |
-| Connection and device differences | iPhone uses the existing HTTPS connection and workspace setup. Swift already renders cached views independently of membership validation, but native writes still wait for revalidation on startup. Android's week-long remembered write readiness, bundled FIPS and Garmin controls are separate implementation gaps. |
+| Connection and device differences | iPhone uses the existing HTTPS connection and workspace setup. Cached views open independently of server validation. A cold workspace can use a recent, exact-boundary write-readiness receipt while it revalidates. Android's bundled FIPS and Garmin controls still require iOS integrations. |

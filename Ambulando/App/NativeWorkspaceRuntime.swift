@@ -71,6 +71,8 @@ final class NativeWorkspaceRuntime {
     var validated = false
     /// Membership and application access were verified on this activation; enough to open sends, unlike `validated`.
     var accessValidated = false
+    var attemptedColdValidation = false
+    var writeAuthority: WorkspaceWriteConfirmation.Authority { coreRuntime?.writeAuthority ?? .typedMembership }
     /// Last startup failure as stage, status and server code only (no ids, text or URLs); nil after a clean start.
     var lastStartupFailure: String?
     var starting: Task<Void, Never>?
@@ -103,7 +105,8 @@ final class NativeWorkspaceRuntime {
             do {
                 typed = try TypedInboxRuntime.make(
                     boundary: entry.boundary, store: store, signer: identity,
-                    transport: WorkspaceHTTPTransport(base: WorkspaceHTTPTransport(base: selectedTransport, activity: readActivity), activity: writeGate),
+                    transport: NativeDirectTransport(base: WorkspaceHTTPTransport(base: selectedTransport, activity: readActivity),
+                                                     writeActivity: writeGate, boundary: entry.boundary),
                     engine: workspaceEngine, writeActivity: writeGate,
                     assignment: ChiefOfStaffService.cachedAssignmentReader(store: store, identity: identity, boundary: entry.boundary, ownerNpub: entry.workspace.ownerNpub))
             } catch {
@@ -122,7 +125,8 @@ final class NativeWorkspaceRuntime {
         let guarded = WorkspaceHTTPTransport(base: selectedTransport, activity: activity)
         // Per-workspace cancellable transfers use the bounded foreground scheduler. They never enter a shared,
         // workspace-unqualified system transfer registry.
-        sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: guarded, boundary: entry.boundary, coreApplication: coreRuntime)
+        sync = WorkspaceSync(store: store, engine: engine, identity: identity, transport: guarded, boundary: entry.boundary,
+                             coreApplication: coreRuntime, writeActivity: writeGate)
         stream = LiveStream(sync: sync, transport: WorkspaceEventStreamTransport(base: events, activity: activity))
         let writeTransport = WorkspaceHTTPTransport(base: guarded, activity: writeActivity)
         outbox = OutboxSender(store: store, engine: engine, identity: identity, transport: writeTransport, staging: staging, guardSlot: outboxGuard)
@@ -176,4 +180,22 @@ final class NativeWorkspaceRuntime {
 struct NativeWorkspaceListing: Equatable, Sendable {
     var connection: ConnectionRecord
     var workspace: WorkspaceRecord
+}
+
+/// Typed App Data queries use POST but are read-only. All mutations still require the write gate.
+private struct NativeDirectTransport: HTTPTransport {
+    let base: WorkspaceHTTPTransport
+    let writeActivity: WorkspaceActivity
+    let boundary: WorkspaceBoundary
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if request.httpMethod == "GET" || request.httpMethod == "HEAD" { return try await base.send(request) }
+        let prefix = "/api/v5/workspaces/\(boundary.workspaceId)/apps/\(boundary.appNpub)/tables/"
+        if request.httpMethod == "POST", let url = request.url,
+           let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath, path.hasPrefix(prefix) {
+            let parts = path.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+            if parts.count == 2, parts[1] == "query", !parts[0].isEmpty, parts[0].utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }) { return try await base.send(request) }
+        }
+        return try await WorkspaceHTTPTransport(base: base, activity: writeActivity).send(request)
+    }
 }

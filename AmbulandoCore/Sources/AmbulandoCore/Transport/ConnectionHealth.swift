@@ -10,7 +10,8 @@ public enum ConnectionFailure {
 
     public static func isTransient(_ error: Error) -> Bool {
         if let url = error as? URLError { return urlCodes.contains(url.code) }
-        if case .http(let status, _, _)? = error as? TowerError { return gatewayStatuses.contains(status) }
+        if case .http(let status, _, _)? = error as? TowerError { return isTransient(status: status) }
+        if let status = (error as? FreshCoreError)?.status { return isTransient(status: status) }
         let ns = error as NSError
         return ns.domain == NSURLErrorDomain && urlCodes.contains(URLError.Code(rawValue: ns.code))
     }

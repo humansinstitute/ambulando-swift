@@ -1901,8 +1901,11 @@ extension AppModel {
         entry.query.onLoad = { [weak self, weak entry] snapshot in
             guard snapshot.accessLost, let entry else { return }
             runtime.writeActivity.pause()
+            runtime.activity.pause()
             runtime.validated = false
+            runtime.accessValidated = false
             Task {
+                try? await runtime.store.writer.forgetWorkspaceWrites(workspaceId: entry.workspace.id)
                 await runtime.pause()
                 if let catalogSync = self?.catalogSync { await catalogSync.discover(entry.connection, priority: .visible, force: true) }
             }
@@ -2030,14 +2033,22 @@ extension AppModel {
         // Reads can be validated while locked using the read-only credential. Unlocking must
         // reopen the separately fenced write services even when those reads are already healthy.
         if runtime.validated, runtime.activity.isEnabled, (!isUnlocked || runtime.writeActivity.isEnabled) { return }
-        let needsValidation = !runtime.validated || !runtime.activity.isEnabled
+        let needsValidation = !runtime.validated || !runtime.activity.isEnabled || (isUnlocked && !runtime.writeActivity.isEnabled)
+        let useRememberedConfirmation = !runtime.attemptedColdValidation && isUnlocked
+        runtime.attemptedColdValidation = true
         runtime.activity.resume()
         guard entry.enabled, let lease = try? runtime.activity.lease() else { await runtime.pause(); return }
         let revision = UUID()
         runtime.startRevision = revision
         // Sending needs only verified membership and an unlocked matching signer. It must not wait for event catch-up,
         // inbox hydration or list refreshes, whose slow or failing records would otherwise strand every send and upload.
-        @MainActor func openWrites(lease: UInt64) async throws {
+        @MainActor func openWrites(lease: UInt64, rememberedUntil deadline: Date? = nil) async throws {
+            if isUnlocked, runtime.writeActivity.usesRememberedDeadline, deadline == nil {
+                try runtime.activity.check(lease)
+                guard entry.enabled, entry.runtime === runtime, runtime.accessValidated,
+                      identity.npub == entry.connection.signerNpub else { return }
+                runtime.writeActivity.resume()
+            }
             if isUnlocked, !runtime.writeActivity.isEnabled {
                 try await runtime.sync.identity.requireSigner(npub: entry.connection.signerNpub)
                 try await runtime.store.writer.resetInterruptedSends()
@@ -2046,7 +2057,7 @@ extension AppModel {
                 try runtime.activity.check(lease)
                 guard entry.enabled, entry.runtime === runtime, runtime.accessValidated,
                       isUnlocked, identity.npub == entry.connection.signerNpub else { return }
-                runtime.writeActivity.resume()
+                runtime.writeActivity.resume(until: deadline)
                 // An earlier send may have reached the closed write gate before validation/unlock
                 // finished. Resume the durable queues now, without waiting for another network event.
                 await runtime.outbox.kick(entry.connection, force: true)
@@ -2062,9 +2073,19 @@ extension AppModel {
                 try Task.checkCancellation()
                 try runtime.activity.check(lease)
                 guard entry.enabled, entry.runtime === runtime else { return }
+                if useRememberedConfirmation,
+                   let deadline = try? await runtime.store.reader.rememberedWorkspaceWriteDeadline(boundary: entry.boundary,
+                                                                                                  authority: runtime.writeAuthority),
+                   let listed = try? await runtime.store.reader.workspaces(connectionId: entry.connection.id),
+                   listed.contains(where: { $0.id == entry.workspace.id && $0.appNpub == entry.workspace.appNpub }) {
+                    try runtime.activity.check(lease)
+                    guard entry.enabled, entry.runtime === runtime else { return }
+                    runtime.accessValidated = true
+                    try await openWrites(lease: lease, rememberedUntil: deadline)
+                }
                 if let fresh = runtime.coreRuntime {
                     stage = "app-catch-up"
-                    try await runtime.engine.perform("app-catch-up:\(entry.workspace.id)", priority: .visible) { try await fresh.catchUp() }
+                    try await runtime.engine.perform("core-journal", priority: .visible) { try await fresh.catchUp() }
                     try runtime.activity.check(lease)
                     guard entry.enabled, entry.runtime === runtime else { return }
                     runtime.accessValidated = true; runtime.validated = true
@@ -2073,7 +2094,7 @@ extension AppModel {
                     return
                 }
                 if needsValidation {
-                    // Revalidate membership/application before any durable sender is resumed. A cached membership is insufficient.
+                    // Revalidate even when this cold activation could use its remembered confirmation.
                     let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(entry.connection.origin), transport: runtime.sync.transport,
                                                           signer: runtime.sync.identity))
                     let accessible = try await runtime.engine.perform("resume-access:\(entry.workspace.id)", priority: .visible) { try await api.workspaces() }
@@ -2081,6 +2102,8 @@ extension AppModel {
                     try runtime.activity.check(lease)
                     guard entry.enabled, runtime.activity.isEnabled else { return }
                     guard accessible.contains(where: { $0.id == entry.workspace.id && $0.appNpub == entry.workspace.appNpub }) else {
+                        runtime.writeActivity.pause()
+                        try await runtime.store.writer.forgetWorkspaceWrites(workspaceId: entry.workspace.id, activity: runtime.activity, lease: lease)
                         await runtime.pause()
                         try await runtime.store.writer.replaceWorkspaces(connectionId: entry.connection.id, [])
                         runtime.fileCache.purge(workspaceId: entry.workspace.id)
@@ -2088,6 +2111,8 @@ extension AppModel {
                         return
                     }
                     runtime.accessValidated = true
+                    try? await runtime.store.writer.rememberWorkspaceWrites(boundary: entry.boundary, authority: .typedMembership,
+                                                                            activity: runtime.activity, lease: lease)
                     await runtime.sync.accessEpochChanged(entry.connection, entry.workspace)
                     stage = "write-open"
                     try await openWrites(lease: lease)
@@ -2099,6 +2124,7 @@ extension AppModel {
                         runtime.writeActivity.pause()
                         runtime.accessValidated = false
                         runtime.validated = false
+                        try? await runtime.store.writer.forgetWorkspaceWrites(workspaceId: entry.workspace.id, activity: runtime.activity, lease: lease)
                         return
                     }
                     guard entry.enabled, runtime.activity.isEnabled else { return }
@@ -2114,12 +2140,17 @@ extension AppModel {
                 runtime.resumeRetry?.cancel(); runtime.resumeRetry = nil
                 runtime.resumeFailures = 0
             } catch {
+                guard entry.enabled, entry.runtime === runtime, (try? runtime.activity.check(lease)) != nil else { return }
+                if !(error is CancellationError), !ConnectionFailure.isTransient(error) {
+                    runtime.writeActivity.pause()
+                    runtime.accessValidated = false
+                    runtime.validated = false
+                    try? await runtime.store.writer.forgetWorkspaceWrites(workspaceId: entry.workspace.id, activity: runtime.activity, lease: lease)
+                }
                 if !(error is CancellationError) { runtime.lastStartupFailure = Self.startupFailureSummary(error, stage: stage) }
                 if !(error is CancellationError) { notice = "\(entry.workspace.label) could not reconnect: \(error.localizedDescription)" }
-                // A failed startup uses perform (no read retries). Reads may subsequently
-                // recover independently, while every write still hits the closed fence.
-                // Retry validation itself, then let the existing validated resume drain
-                // retained sends; never open write authority on an unvalidated workspace.
+                // Validation retries independently of cached reads and retained sends. A remembered
+                // write lease survives only a transient failure and still expires at its recorded deadline.
                 if ConnectionFailure.isTransient(error), entry.enabled, entry.runtime === runtime,
                    runtime.activity.isEnabled, runtime.resumeFailures < SyncBackoff.readRetries {
                     runtime.resumeFailures += 1

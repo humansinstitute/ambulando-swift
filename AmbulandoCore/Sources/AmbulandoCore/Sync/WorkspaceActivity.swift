@@ -10,22 +10,25 @@ public final class WorkspaceActivity: @unchecked Sendable {
     private let lock = NSLock()
     private let contextId = UUID()
     private var active: Bool
+    private var deadline: ContinuousClock.Instant?
     private var generation: UInt64 = 0
     private var cancellations: [UUID: @Sendable () -> Void] = [:]
 
     public init(enabled: Bool = true) { active = enabled }
-    public var isEnabled: Bool { lock.withLock { active } }
+    private var currentlyActive: Bool { active && (deadline.map { $0 > ContinuousClock.now } ?? true) }
+    public var isEnabled: Bool { lock.withLock { currentlyActive } }
+    public var usesRememberedDeadline: Bool { lock.withLock { currentlyActive && deadline != nil } }
 
     public func lease() throws -> UInt64 {
         try lock.withLock {
-            guard active, WorkspaceLeaseContext.leases[contextId].map({ $0 == generation }) ?? true else { throw CancellationError() }
+            guard currentlyActive, WorkspaceLeaseContext.leases[contextId].map({ $0 == generation }) ?? true else { throw CancellationError() }
             return generation
         }
     }
 
     public func check(_ lease: UInt64) throws {
         try lock.withLock {
-            guard active, lease == generation else { throw CancellationError() }
+            guard currentlyActive, lease == generation else { throw CancellationError() }
         }
     }
 
@@ -57,6 +60,7 @@ public final class WorkspaceActivity: @unchecked Sendable {
     public func pause() {
         let pending = lock.withLock {
             active = false
+            deadline = nil
             generation &+= 1
             let pending = Array(cancellations.values)
             cancellations.removeAll()
@@ -65,18 +69,20 @@ public final class WorkspaceActivity: @unchecked Sendable {
         for cancel in pending { cancel() }
     }
 
-    public func resume() {
+    public func resume(until deadline: Date? = nil) {
         lock.withLock {
-            guard !active else { return }
-            generation &+= 1
-            active = true
+            if !currentlyActive {
+                generation &+= 1
+                active = true
+            }
+            self.deadline = deadline.map { ContinuousClock.now.advanced(by: .seconds($0.timeIntervalSinceNow)) }
         }
     }
 
     fileprivate func register(_ lease: UInt64, cancel: @escaping @Sendable () -> Void) -> UUID? {
         let id = UUID()
         let accepted = lock.withLock {
-            guard active, lease == generation else { return false }
+            guard currentlyActive, lease == generation else { return false }
             cancellations[id] = cancel
             return true
         }

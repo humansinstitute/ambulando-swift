@@ -46,6 +46,7 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         var denyDestinationTx = false
         /// Every request fails as a dropped connection (a transient outage).
         var offline = false
+        var installationHashOverride: String?
         /// Journal order for the generic `/sync` endpoint the real `CoreApplicationRuntime` reads.
         var sequence = 0
         var rowSequence: [String: Int] = [:]
@@ -146,7 +147,7 @@ final class CorePersonalInboxEngineTests: XCTestCase {
                 ])])
             case appBase + "/installation":
                 return .object(["workspace_id": .string(workspaceId), "app_npub": .string(appNpub), "installed": .bool(true),
-                                "manifest_version": .integer(schema.version), "manifest_sha256": .string(schema.sha256)])
+                                "manifest_version": .integer(schema.version), "manifest_sha256": .string(installationHashOverride ?? schema.sha256)])
             case appBase + "/capabilities":
                 let tables: [CoreJSON] = schema.tables.map { name, declaration in
                     let foreign: [CoreJSON] = (declaration["foreign_keys"]?.values ?? []).compactMap { key in
@@ -1040,6 +1041,41 @@ final class CorePersonalInboxEngineTests: XCTestCase {
         server.seedResource(strategyScopeId, parent: nil, owner: humanActorId)
         server.seedRow(table: "scopes", id: displayScope, containerId: displayScope, createdByActorId: humanActorId, data: ["name": .string("Direct messages"), "kind": .string("dm")])
         return server
+    }
+
+    func testFreshReadinessSurvivesOfflineRecheckButIsRevokedWhenInstallationChanges() async throws {
+        let server = try makeServer()
+        let identity = try await makeIdentity()
+        let directory = temporaryDirectory()
+        let first = try makeLifecycleRuntime(server: server, directory: directory, identity: identity)
+        await first.pollTick()
+        let returning = try makeLifecycleRuntime(server: server, directory: directory, identity: identity)
+        let authority = returning.runtime.writeAuthority
+        let remembered = try await returning.store.reader.rememberedWorkspaceWriteDeadline(boundary: returning.boundary, authority: authority)
+        let deadline = try XCTUnwrap(remembered)
+        returning.writeActivity.pause()
+        returning.writeActivity.resume(until: deadline)
+
+        server.offline = true
+        do {
+            try await returning.runtime.catchUp()
+            XCTFail("The live validation should fail while offline")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+        XCTAssertTrue(returning.writeActivity.usesRememberedDeadline)
+
+        server.offline = false
+        server.installationHashOverride = String(repeating: "a", count: 64)
+        do {
+            try await returning.runtime.catchUp()
+            XCTFail("A changed manifest must stop the remembered write lease")
+        } catch let error as FreshCoreError {
+            XCTAssertEqual(error.code, "application_update_required")
+        }
+        XCTAssertFalse(returning.writeActivity.isEnabled)
+        let cleared = try await returning.store.reader.rememberedWorkspaceWriteDeadline(boundary: returning.boundary, authority: authority)
+        XCTAssertNil(cleared)
     }
 
     func testRuntimeCatchUpDrivesInboxThroughOutageReopenReadyProposalAndUncertainSelectionWithoutDuplicates() async throws {

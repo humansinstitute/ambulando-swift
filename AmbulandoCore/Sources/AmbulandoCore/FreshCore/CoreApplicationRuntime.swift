@@ -6,6 +6,9 @@ public actor CoreApplicationRuntime {
     public let store: LocalStore
     public let activity: WorkspaceActivity
     public let writeActivity: WorkspaceActivity
+    public nonisolated var writeAuthority: WorkspaceWriteConfirmation.Authority {
+        .freshInstallation(version: app.schema.version, sha256: app.schema.sha256)
+    }
     let connectionId: String?
     private var catchingUp = false
     /// Runs after each completed catch-up (activation, poll, reconnect, background refresh) with writes reopened.
@@ -22,10 +25,21 @@ public actor CoreApplicationRuntime {
         let lease = try activity.lease()
         do {
             try await activity.withLease(lease) { [self] in try await run() }
+            try? await store.writer.rememberWorkspaceWrites(boundary: app.boundary, authority: writeAuthority,
+                                                            activity: activity, lease: lease)
             if let caughtUp, activity.isEnabled { await caughtUp() }
         }
         catch {
-            writeActivity.pause()
+            try activity.check(lease)
+            if error is CancellationError || Task.isCancelled {
+                writeActivity.pause()
+                throw error
+            }
+            let transient = ConnectionFailure.isTransient(error)
+            if !transient || !writeActivity.usesRememberedDeadline { writeActivity.pause() }
+            if !transient {
+                try? await store.writer.forgetWorkspaceWrites(workspaceId: app.boundary.workspaceId, activity: activity, lease: lease)
+            }
             if let denied = error as? FreshCoreError, denied.code == "workspace_access_removed" {
                 try await store.writer.invalidateCoreWorkspaceAccess(boundary: app.boundary, connectionId: connectionId)
             }

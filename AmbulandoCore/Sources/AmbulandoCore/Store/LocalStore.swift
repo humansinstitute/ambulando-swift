@@ -269,6 +269,7 @@ public actor StoreWriter {
     }
 
     func deleteWorkspaceRows(_ workspaceId: String) throws {
+        try forgetWorkspaceWrites(workspaceId: workspaceId)
         try invalidateLocalContent(workspace: workspaceId)
         for table in ["scopes", "channels", "messages", "threads", "members", "channel_sync"] + Schema.v3WorkspaceTables + Schema.v4WorkspaceTables + Schema.v7WorkspaceTables + Schema.v9WorkspaceTables + Schema.v15PersonalInboxServerTables {
             try db.prepare("DELETE FROM \(table) WHERE workspace_id = ?").run([.text(workspaceId)])
