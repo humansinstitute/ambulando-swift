@@ -256,6 +256,9 @@ enum ChiefOfStaffTables {
             "archived": row.flag("archived"), "source_origin": row.text("source_origin") ?? "discovered",
         ]
         if let updated = row.text("topic_updated_at") { record["updated_at"] = updated }
+        // Version 5 columns; a version 4 row has none, and its body_json may still carry them. The column wins over the body.
+        if let keywords = row.text("keywords_json"), case let list = parseArray(keywords), !list.isEmpty { record["keywords"] = list }
+        if let active = row.text("last_human_activity_at") { record["last_human_activity_at"] = active }
         return restore(record, parseObject(row.text("body_json")))
     }
 

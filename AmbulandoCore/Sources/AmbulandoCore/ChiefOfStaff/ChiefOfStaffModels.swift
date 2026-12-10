@@ -839,6 +839,30 @@ public struct ChiefOfStaffTopic: Sendable, Equatable, Identifiable {
     }
 }
 
+/// One word or short phrase someone would use when asking about a topic, with who set it (manifest version 5: `agent_proposed` or `owner_corrected`).
+public struct ChiefOfStaffKeyword: Sendable, Equatable {
+    public let keyword: String
+    public let provenance: String
+    public var ownerCorrected: Bool { provenance == "owner_corrected" }
+}
+
+extension ChiefOfStaffTopic {
+    /// Keywords carried with the topic row (`keywords_json`, or the same list in its body); empty before manifest version 5 or when the agent has not set any.
+    /// Plain strings are accepted as agent proposals; unknown provenance is kept as written.
+    public var keywords: [ChiefOfStaffKeyword] {
+        guard let list = organisation.object["keywords"] as? [Any] else { return [] }
+        var seen = Set<String>()
+        return list.compactMap { item in
+            let word: String?, provenance: String
+            if let text = item as? String { word = text; provenance = "agent_proposed" }
+            else if let o = item as? [String: Any] { word = o["keyword"] as? String; provenance = (o["provenance"] as? String) ?? "agent_proposed" }
+            else { return nil }
+            guard let word = word?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !word.isEmpty, seen.insert(word).inserted else { return nil }
+            return ChiefOfStaffKeyword(keyword: word, provenance: provenance)
+        }
+    }
+}
+
 public struct ChiefOfStaffEvidence: Sendable, Equatable, Identifiable {
     public let id: String
     public let topicId: String

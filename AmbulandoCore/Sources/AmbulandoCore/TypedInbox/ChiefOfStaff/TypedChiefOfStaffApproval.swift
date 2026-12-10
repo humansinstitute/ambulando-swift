@@ -31,7 +31,8 @@ extension TypedChiefOfStaffPackage {
 
 /// The one explicit owner operation that installs the reviewed Chief of Staff manifest on a typed workspace, exactly like the Inbox
 /// approval: stage it (idempotent; Tower returns the checksum it holds), compare that checksum with the bundled digest, and only then
-/// approve exactly that version. It stages only over the exact reviewed base (Inbox version 3, `expected_manifest_version` 3): on any
+/// approve exactly that version. It stages only over the exact reviewed base (version 4 over Inbox version 3, version 5 over version 4, with
+/// `expected_manifest_version` set to that base): on any
 /// other installed state Tower refuses and nothing is written. It can reach nothing but this workspace's and application's manifest
 /// and approval routes, and nothing in the app calls it except the owner's own confirmation. Tower enforces `workspace.manage`.
 public struct TypedChiefOfStaffApproval: Sendable {
@@ -50,9 +51,9 @@ public struct TypedChiefOfStaffApproval: Sendable {
     }
 
     public func stage(_ profile: TypedChiefOfStaffPackage.Profile) async throws -> TypedInboxReview {
-        // Fail closed before any request: only a bundled profile that extends exactly the reviewed Inbox version 3.
+        // Fail closed before any request: only a bundled profile that extends exactly its reviewed base.
         guard package.profiles.contains(where: { $0.version == profile.version && $0.sha256 == profile.sha256 }) else { throw TypedChiefOfStaffApprovalError("not_bundled_profile") }
-        guard profile.base == TypedInboxInstallBase(version: 3, sha256: TypedInboxPackage.reviewedVersion3Sha256) else { throw TypedChiefOfStaffApprovalError("unreviewed_base") }
+        guard profile.base == TypedChiefOfStaffPackage.reviewedBases[profile.version] else { throw TypedChiefOfStaffApprovalError("unreviewed_base") }
         let r = try await client.exchange(method: "PUT", path: "\(base)/manifest", appNpub: nil, jsonBody: try TypedInboxApproval.stageBody(profile).canonicalData())
         let o = (try? CoreJSON.parse(r.body)).flatMap { $0.fields == nil ? nil : $0 }
         guard (200...299).contains(r.status) else { throw TypedChiefOfStaffApprovalError(o?["code"]?.text ?? "http_\(r.status)") }

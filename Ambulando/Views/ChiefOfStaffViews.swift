@@ -621,6 +621,13 @@ private struct ChiefOfStaffTopicDetailView: View {
                             .font(.amb(.caption))
                             .foregroundStyle(.secondary)
                     }
+                    if !topic.keywords.isEmpty {
+                        // Words that find this topic; the ones the owner set are marked, because a rebuild or weekly review never overwrites them.
+                        Text("Keywords: " + topic.keywords.map { $0.ownerCorrected ? "\($0.keyword) (you)" : $0.keyword }.joined(separator: ", "))
+                            .font(.amb(.caption))
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("chief-of-staff-topic-keywords")
+                    }
                     if !topic.description.isEmpty {
                         Text(topic.description).font(.amb(.body))
                     }

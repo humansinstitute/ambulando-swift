@@ -128,7 +128,7 @@ public struct ChiefOfStaffTopicIndex: Sendable {
         if q.isEmpty { return visible }
         return visible.filter { t in
             hierarchy.path(t).lowercased().contains(q) || t.role.lowercased().contains(q) || t.kind.lowercased().contains(q)
-                || t.description.lowercased().contains(q) || t.aliases.contains { $0.lowercased().contains(q) }
+                || t.description.lowercased().contains(q) || t.aliases.contains { $0.lowercased().contains(q) } || t.keywords.contains { $0.keyword.contains(q) }
                 || (evidenceText[t.id] ?? []).contains { $0.contains(q) }
         }
     }

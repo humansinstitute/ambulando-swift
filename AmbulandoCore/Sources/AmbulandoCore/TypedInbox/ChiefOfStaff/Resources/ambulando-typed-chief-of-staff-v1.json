@@ -1532,6 +1532,1552 @@
     },
     "version": 4
    }
+  },
+  {
+   "manifest_version": 5,
+   "manifest_sha256": "088ba18c34087c594741212f2fc410a7da47decceb75d54f10b76b9ed7837abd",
+   "install_from": [
+    {
+     "manifest_version": 4,
+     "manifest_sha256": "68a182d539eebf124b346edcf2c269afe5c083d63c6e982bd5ed6177f9809ea5"
+    }
+   ],
+   "manifest": {
+    "app_slug": "ambulando",
+    "legacy_read_version": 1,
+    "tables": {
+     "file_resource_view_states": {
+      "columns": {
+       "channel_id": {
+        "type": "uuid"
+       },
+       "id": {
+        "type": "uuid"
+       },
+       "inbox_dismissed_activity_version": {
+        "nullable": true,
+        "type": "bigint"
+       },
+       "inbox_unread_activity_version": {
+        "nullable": true,
+        "type": "bigint"
+       },
+       "inbox_version": {
+        "default": 0,
+        "type": "int"
+       },
+       "resource_id": {
+        "immutable": true,
+        "type": "uuid"
+       },
+       "resource_type": {
+        "enum": [
+         "file"
+        ],
+        "immutable": true,
+        "max_len": 16,
+        "type": "text"
+       },
+       "scope_id": {
+        "type": "uuid"
+       },
+       "viewed_activity_version": {
+        "default": "0",
+        "monotonic": "increase",
+        "type": "bigint"
+       }
+      },
+      "indexes": [
+       [
+        "resource_type",
+        "resource_id"
+       ]
+      ],
+      "key_scope": "actor",
+      "policy": {
+       "mode": "owner_only"
+      },
+      "profile": "MR",
+      "unique": [
+       [
+        "created_by_actor_id",
+        "resource_type",
+        "resource_id"
+       ]
+      ]
+     },
+     "resource_view_states": {
+      "columns": {
+       "channel_id": {
+        "type": "uuid"
+       },
+       "id": {
+        "type": "uuid"
+       },
+       "inbox_dismissed_activity_version": {
+        "nullable": true,
+        "type": "bigint"
+       },
+       "inbox_unread_activity_version": {
+        "nullable": true,
+        "type": "bigint"
+       },
+       "inbox_version": {
+        "default": 0,
+        "type": "int"
+       },
+       "resource_id": {
+        "immutable": true,
+        "type": "uuid"
+       },
+       "resource_type": {
+        "enum": [
+         "thread",
+         "task",
+         "document"
+        ],
+        "immutable": true,
+        "max_len": 16,
+        "type": "text"
+       },
+       "scope_id": {
+        "type": "uuid"
+       },
+       "viewed_activity_version": {
+        "default": "0",
+        "monotonic": "increase",
+        "type": "bigint"
+       }
+      },
+      "indexes": [
+       [
+        "resource_type",
+        "resource_id"
+       ]
+      ],
+      "key_scope": "actor",
+      "policy": {
+       "mode": "owner_only"
+      },
+      "profile": "MR",
+      "unique": [
+       [
+        "created_by_actor_id",
+        "resource_type",
+        "resource_id"
+       ]
+      ]
+     },
+     "inbox_bindings": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "owner_actor_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "owner_npub": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "inbox_scope_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "assigned_cos_actor_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "assigned_cos_npub": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "assigned_cos_display_name": {
+        "type": "text",
+        "max_len": 256,
+        "nullable": true
+       },
+       "assignment_revision": {
+        "type": "bigint",
+        "default": "0",
+        "monotonic": "increase"
+       },
+       "runtime_kind": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "autopilot",
+         "cloud"
+        ],
+        "nullable": true
+       },
+       "runtime_installation_id": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "runtime_endpoint_url": {
+        "type": "text",
+        "max_len": 2048,
+        "nullable": true
+       },
+       "contract_version": {
+        "type": "int",
+        "default": 1
+       },
+       "skill_version": {
+        "type": "text",
+        "max_len": 64,
+        "default": "processing-inbox.v1"
+       },
+       "provisioning_state": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "active",
+         "awaiting_scope",
+         "unassigned"
+        ]
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "container_id"
+       ],
+       [
+        "owner_actor_id"
+       ],
+       [
+        "assigned_cos_actor_id"
+       ]
+      ],
+      "unique": [
+       [
+        "owner_actor_id"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_human",
+       "update_own": "ambulando.inbox_human",
+       "update_any": "ambulando.inbox_human",
+       "delete_own": "ambulando.inbox_human",
+       "delete_any": "ambulando.inbox_human"
+      }
+     },
+     "capture_items": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "source_message_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "source_thread_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "source_row_version": {
+        "type": "bigint",
+        "default": "1",
+        "monotonic": "increase"
+       },
+       "captured_at": {
+        "type": "timestamptz",
+        "immutable": true
+       },
+       "processing_generation": {
+        "type": "bigint",
+        "default": "1",
+        "monotonic": "increase"
+       },
+       "disposition": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "active",
+         "processed",
+         "archived"
+        ]
+       },
+       "active_proposal_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "active_selection_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "active_handoff_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "processed_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "container_id",
+        "disposition",
+        "captured_at"
+       ],
+       [
+        "source_message_id"
+       ],
+       [
+        "source_thread_id"
+       ]
+      ],
+      "unique": [
+       [
+        "source_message_id"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_human",
+       "update_own": "ambulando.inbox_human",
+       "update_any": "ambulando.inbox_human",
+       "delete_own": "ambulando.inbox_human",
+       "delete_any": "ambulando.inbox_human"
+      }
+     },
+     "capture_preparations": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "capture_item_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "processing_generation": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "source_row_version": {
+        "type": "bigint"
+       },
+       "assignment_revision": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "assigned_producer_actor_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "assigned_producer_npub": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "runtime_kind": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "autopilot",
+         "cloud"
+        ]
+       },
+       "status": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "claimed",
+         "preparing",
+         "ready",
+         "failed",
+         "expired",
+         "superseded"
+        ]
+       },
+       "attempt_operation_id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "lease_expires_at": {
+        "type": "timestamptz"
+       },
+       "proposal_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "error_code": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "error_message": {
+        "type": "text",
+        "max_len": 1024,
+        "nullable": true
+       },
+       "coverage_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "{}"
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "capture_item_id",
+        "processing_generation"
+       ],
+       [
+        "status"
+       ]
+      ],
+      "unique": [
+       [
+        "capture_item_id",
+        "processing_generation",
+        "assignment_revision",
+        "assigned_producer_actor_id"
+       ]
+      ],
+      "foreign_keys": [
+       {
+        "columns": [
+         "capture_item_id"
+        ],
+        "table": "capture_items",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       }
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_producer",
+       "update_own": "ambulando.inbox_producer",
+       "delete_own": "ambulando.inbox_producer"
+      }
+     },
+     "capture_proposals": {
+      "profile": "IH",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "capture_item_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "processing_generation": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "source_message_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "source_row_version": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "assignment_revision": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "preparing_actor_npub": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "contract_version": {
+        "type": "int",
+        "immutable": true
+       },
+       "skill_version": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "interpretation": {
+        "type": "text",
+        "max_len": 2048,
+        "immutable": true
+       },
+       "commentary_message_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "topics_evidence_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "[]",
+        "immutable": true
+       },
+       "coverage_gaps_json": {
+        "type": "text",
+        "max_len": 4096,
+        "default": "[]",
+        "immutable": true
+       },
+       "content_sha256": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "capture_item_id",
+        "processing_generation"
+       ],
+       [
+        "source_message_id"
+       ]
+      ],
+      "foreign_keys": [
+       {
+        "columns": [
+         "capture_item_id"
+        ],
+        "table": "capture_items",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       }
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_producer"
+      }
+     },
+     "proposal_options": {
+      "profile": "IH",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "proposal_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "option_key": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "presentation_order": {
+        "type": "int",
+        "immutable": true
+       },
+       "is_recommendation": {
+        "type": "bool",
+        "default": false,
+        "immutable": true
+       },
+       "is_chat_handoff": {
+        "type": "bool",
+        "default": false,
+        "immutable": true
+       },
+       "label": {
+        "type": "text",
+        "max_len": 256,
+        "immutable": true
+       },
+       "rationale": {
+        "type": "text",
+        "max_len": 1024,
+        "immutable": true,
+        "nullable": true
+       },
+       "action_kind": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "payload_version": {
+        "type": "int",
+        "default": 1,
+        "immutable": true
+       },
+       "destination_scope_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_channel_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_thread_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_label": {
+        "type": "text",
+        "max_len": 256,
+        "immutable": true
+       },
+       "prepared_body": {
+        "type": "text",
+        "max_len": 16000,
+        "immutable": true
+       },
+       "prepared_mentions_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "[]",
+        "immutable": true
+       },
+       "action_payload_json": {
+        "type": "text",
+        "max_len": 16384,
+        "default": "{}",
+        "immutable": true
+       },
+       "referenced_sources_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "[]",
+        "immutable": true
+       },
+       "preconditions_json": {
+        "type": "text",
+        "max_len": 4096,
+        "default": "{}",
+        "immutable": true
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "proposal_id"
+       ]
+      ],
+      "unique": [
+       [
+        "proposal_id",
+        "option_key"
+       ],
+       [
+        "proposal_id",
+        "presentation_order"
+       ]
+      ],
+      "foreign_keys": [
+       {
+        "columns": [
+         "proposal_id"
+        ],
+        "table": "capture_proposals",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       }
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_producer"
+      }
+     },
+     "capture_selections": {
+      "profile": "IH",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "capture_item_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "processing_generation": {
+        "type": "bigint",
+        "immutable": true
+       },
+       "proposal_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "proposal_content_sha256": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true,
+        "nullable": true
+       },
+       "option_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "option_key": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "selection_kind": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "proposal_option",
+         "chat_handoff",
+         "archive"
+        ]
+       },
+       "operation_id": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "destination_channel_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_thread_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_message_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "selected_outgoing_body": {
+        "type": "text",
+        "max_len": 16000,
+        "immutable": true,
+        "nullable": true
+       },
+       "selected_mentions_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "[]",
+        "immutable": true
+       },
+       "signed_instruction_event_json": {
+        "type": "text",
+        "max_len": 32768,
+        "immutable": true,
+        "nullable": true
+       },
+       "outgoing_body_sha256": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true,
+        "nullable": true
+       },
+       "signed_event_id": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true,
+        "nullable": true
+       },
+       "selected_at": {
+        "type": "timestamptz",
+        "immutable": true
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "capture_item_id"
+       ],
+       [
+        "proposal_id"
+       ]
+      ],
+      "unique": [
+       [
+        "capture_item_id",
+        "processing_generation"
+       ],
+       [
+        "operation_id"
+       ]
+      ],
+      "foreign_keys": [
+       {
+        "columns": [
+         "capture_item_id"
+        ],
+        "table": "capture_items",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       },
+       {
+        "columns": [
+         "proposal_id"
+        ],
+        "table": "capture_proposals",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       },
+       {
+        "columns": [
+         "option_id"
+        ],
+        "table": "proposal_options",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       }
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_human"
+      }
+     },
+     "capture_handoffs": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "uuid"
+       },
+       "capture_item_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "selection_id": {
+        "type": "uuid",
+        "immutable": true
+       },
+       "operation_id": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "action_kind": {
+        "type": "text",
+        "max_len": 64,
+        "immutable": true
+       },
+       "status": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "pending",
+         "uncertain",
+         "confirmed",
+         "failed"
+        ]
+       },
+       "destination_scope_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_channel_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_thread_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_message_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_record_type": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "destination_record_id": {
+        "type": "uuid",
+        "nullable": true
+       },
+       "destination_label": {
+        "type": "text",
+        "max_len": 256
+       },
+       "signed_event_id": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "error_code": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "error_message": {
+        "type": "text",
+        "max_len": 1024,
+        "nullable": true
+       },
+       "completed_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "metadata_json": {
+        "type": "text",
+        "max_len": 32768,
+        "default": "{}"
+       }
+      },
+      "indexes": [
+       [
+        "capture_item_id"
+       ],
+       [
+        "status"
+       ]
+      ],
+      "unique": [
+       [
+        "selection_id"
+       ],
+       [
+        "operation_id"
+       ]
+      ],
+      "foreign_keys": [
+       {
+        "columns": [
+         "capture_item_id"
+        ],
+        "table": "capture_items",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       },
+       {
+        "columns": [
+         "selection_id"
+        ],
+        "table": "capture_selections",
+        "references": [
+         "id"
+        ],
+        "on_delete": "restrict"
+       }
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.inbox_read",
+       "insert": "ambulando.inbox_human",
+       "update_own": "ambulando.inbox_human",
+       "update_any": "ambulando.inbox_human",
+       "delete_own": "ambulando.inbox_human",
+       "delete_any": "ambulando.inbox_human"
+      }
+     },
+     "cos_topics": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "cohort_id": {
+        "type": "text",
+        "max_len": 192,
+        "immutable": true
+       },
+       "epoch": {
+        "type": "int",
+        "immutable": true
+       },
+       "topic_key": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "name": {
+        "type": "text",
+        "max_len": 512
+       },
+       "kind": {
+        "type": "text",
+        "max_len": 64
+       },
+       "aliases_json": {
+        "type": "text",
+        "max_len": 4096,
+        "default": "[]"
+       },
+       "description": {
+        "type": "text",
+        "max_len": 4096,
+        "default": ""
+       },
+       "archived": {
+        "type": "bool",
+        "default": false
+       },
+       "source_origin": {
+        "type": "text",
+        "max_len": 32,
+        "default": "discovered"
+       },
+       "visible": {
+        "type": "bool",
+        "default": true
+       },
+       "merged_into": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "topic_updated_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "body_json": {
+        "type": "text",
+        "max_len": 24576,
+        "default": "{}"
+       },
+       "raw_json": {
+        "type": "text",
+        "max_len": 24576,
+        "nullable": true
+       },
+       "content_sha256": {
+        "type": "text",
+        "max_len": 64
+       },
+       "changed_at": {
+        "type": "timestamptz",
+        "server": "now"
+       },
+       "keywords_json": {
+        "type": "text",
+        "max_len": 2048,
+        "default": "[]"
+       },
+       "last_human_activity_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "broader_topic_key": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       }
+      },
+      "indexes": [
+       [
+        "container_id",
+        "changed_at"
+       ],
+       [
+        "container_id",
+        "topic_key"
+       ],
+       [
+        "container_id",
+        "last_human_activity_at"
+       ],
+       [
+        "container_id",
+        "broader_topic_key"
+       ]
+      ],
+      "unique": [
+       [
+        "container_id",
+        "topic_key"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.cos_read",
+       "insert": "ambulando.cos_write",
+       "update_own": "ambulando.cos_write",
+       "update_any": "ambulando.cos_write",
+       "delete_own": "ambulando.cos_write",
+       "delete_any": "ambulando.cos_write"
+      }
+     },
+     "cos_evidence": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "cohort_id": {
+        "type": "text",
+        "max_len": 192,
+        "immutable": true
+       },
+       "epoch": {
+        "type": "int",
+        "immutable": true
+       },
+       "evidence_key": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "topic_key": {
+        "type": "text",
+        "max_len": 128
+       },
+       "source_type": {
+        "type": "text",
+        "max_len": 16,
+        "enum": [
+         "message",
+         "thread",
+         "audio_note",
+         "task",
+         "doc",
+         "file"
+        ]
+       },
+       "record_id": {
+        "type": "text",
+        "max_len": 64
+       },
+       "channel_id": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "channel_name": {
+        "type": "text",
+        "max_len": 256,
+        "nullable": true
+       },
+       "thread_id": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "source_title": {
+        "type": "text",
+        "max_len": 512,
+        "default": ""
+       },
+       "explanation": {
+        "type": "text",
+        "max_len": 4096,
+        "default": ""
+       },
+       "score_bp": {
+        "type": "int",
+        "default": 0
+       },
+       "status": {
+        "type": "text",
+        "max_len": 16,
+        "enum": [
+         "active",
+         "stale",
+         "deleted",
+         "inaccessible"
+        ],
+        "default": "active"
+       },
+       "pinned": {
+        "type": "bool",
+        "default": false
+       },
+       "visible": {
+        "type": "bool",
+        "default": true
+       },
+       "evidence_updated_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "body_json": {
+        "type": "text",
+        "max_len": 24576,
+        "default": "{}"
+       },
+       "raw_json": {
+        "type": "text",
+        "max_len": 24576,
+        "nullable": true
+       },
+       "content_sha256": {
+        "type": "text",
+        "max_len": 64
+       },
+       "changed_at": {
+        "type": "timestamptz",
+        "server": "now"
+       },
+       "source_author_kind": {
+        "type": "text",
+        "max_len": 16,
+        "enum": [
+         "human",
+         "agent",
+         "unknown"
+        ],
+        "default": "unknown"
+       }
+      },
+      "indexes": [
+       [
+        "container_id",
+        "changed_at"
+       ],
+       [
+        "container_id",
+        "topic_key",
+        "score_bp"
+       ],
+       [
+        "container_id",
+        "record_id"
+       ],
+       [
+        "container_id",
+        "evidence_key"
+       ]
+      ],
+      "unique": [
+       [
+        "container_id",
+        "topic_key",
+        "source_type",
+        "record_id"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.cos_read",
+       "insert": "ambulando.cos_write",
+       "update_own": "ambulando.cos_write",
+       "update_any": "ambulando.cos_write",
+       "delete_own": "ambulando.cos_write",
+       "delete_any": "ambulando.cos_write"
+      }
+     },
+     "cos_corrections": {
+      "profile": "IH",
+      "columns": {
+       "id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "cohort_id": {
+        "type": "text",
+        "max_len": 192,
+        "immutable": true
+       },
+       "epoch": {
+        "type": "int",
+        "immutable": true
+       },
+       "correction_key": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "kind": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "rename",
+         "set_description",
+         "set_aliases",
+         "set_kind",
+         "merge_topics",
+         "reject_evidence",
+         "pin_evidence",
+         "archive_topic",
+         "add_keyword",
+         "remove_keyword",
+         "add_alias",
+         "remove_alias"
+        ],
+        "immutable": true
+       },
+       "topic_key": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true,
+        "immutable": true
+       },
+       "payload_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "{}",
+        "immutable": true
+       },
+       "author_npub": {
+        "type": "text",
+        "max_len": 128,
+        "immutable": true
+       },
+       "authored_at": {
+        "type": "timestamptz",
+        "immutable": true
+       }
+      },
+      "indexes": [
+       [
+        "container_id",
+        "authored_at"
+       ],
+       [
+        "container_id",
+        "correction_key"
+       ]
+      ],
+      "unique": [
+       [
+        "container_id",
+        "correction_key"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.cos_read",
+       "insert": "ambulando.cos_write"
+      }
+     },
+     "cos_job_status": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "cohort_id": {
+        "type": "text",
+        "max_len": 192,
+        "immutable": true
+       },
+       "epoch": {
+        "type": "int",
+        "immutable": true
+       },
+       "bound_agent_npub": {
+        "type": "text",
+        "max_len": 128
+       },
+       "schedule_state": {
+        "type": "text",
+        "max_len": 32,
+        "enum": [
+         "unconfigured",
+         "pending",
+         "scheduled",
+         "running",
+         "healthy",
+         "error",
+         "disabled_stale"
+        ],
+        "default": "pending"
+       },
+       "assignment_revision_seen": {
+        "type": "int",
+        "default": 0
+       },
+       "autopilot_job_id": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "pipeline_definition_id": {
+        "type": "text",
+        "max_len": 128,
+        "nullable": true
+       },
+       "cron_expression": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "timezone": {
+        "type": "text",
+        "max_len": 64,
+        "nullable": true
+       },
+       "last_run_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "last_success_at": {
+        "type": "timestamptz",
+        "nullable": true
+       },
+       "last_error": {
+        "type": "text",
+        "max_len": 2048,
+        "nullable": true
+       },
+       "topic_count": {
+        "type": "int",
+        "default": 0
+       },
+       "evidence_count": {
+        "type": "int",
+        "default": 0
+       },
+       "cursor_summary": {
+        "type": "text",
+        "max_len": 512,
+        "nullable": true
+       },
+       "snapshot_revision": {
+        "type": "bigint",
+        "default": "0",
+        "monotonic": "increase"
+       },
+       "storage_phase": {
+        "type": "text",
+        "max_len": 16,
+        "enum": [
+         "files",
+         "imported",
+         "active"
+        ],
+        "default": "files"
+       },
+       "import_summary_json": {
+        "type": "text",
+        "max_len": 4096,
+        "default": "{}"
+       },
+       "body_json": {
+        "type": "text",
+        "max_len": 8192,
+        "default": "{}"
+       },
+       "changed_at": {
+        "type": "timestamptz",
+        "server": "now"
+       }
+      },
+      "indexes": [],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.cos_read",
+       "insert": "ambulando.cos_write",
+       "update_own": "ambulando.cos_write",
+       "update_any": "ambulando.cos_write",
+       "delete_own": "ambulando.cos_write",
+       "delete_any": "ambulando.cos_write"
+      }
+     },
+     "cos_coverage": {
+      "profile": "MR",
+      "columns": {
+       "id": {
+        "type": "text",
+        "max_len": 128
+       },
+       "cohort_id": {
+        "type": "text",
+        "max_len": 192,
+        "immutable": true
+       },
+       "epoch": {
+        "type": "int",
+        "immutable": true
+       },
+       "section": {
+        "type": "text",
+        "max_len": 16,
+        "enum": [
+         "summary",
+         "unsupported"
+        ],
+        "immutable": true
+       },
+       "seq": {
+        "type": "int",
+        "immutable": true
+       },
+       "payload_json": {
+        "type": "text",
+        "max_len": 24576,
+        "default": "{}"
+       },
+       "content_sha256": {
+        "type": "text",
+        "max_len": 64
+       },
+       "changed_at": {
+        "type": "timestamptz",
+        "server": "now"
+       }
+      },
+      "indexes": [
+       [
+        "container_id",
+        "section",
+        "seq"
+       ]
+      ],
+      "unique": [
+       [
+        "container_id",
+        "section",
+        "seq"
+       ]
+      ],
+      "policy": {
+       "mode": "container",
+       "read": "ambulando.cos_read",
+       "insert": "ambulando.cos_write",
+       "update_own": "ambulando.cos_write",
+       "update_any": "ambulando.cos_write",
+       "delete_own": "ambulando.cos_write",
+       "delete_any": "ambulando.cos_write"
+      }
+     }
+    },
+    "verbs": {
+     "ambulando.inbox_read": "channel.read",
+     "ambulando.inbox_human": "channel.write",
+     "ambulando.inbox_producer": "comment.create",
+     "ambulando.cos_read": "file.read",
+     "ambulando.cos_write": "file.write"
+    },
+    "version": 5
+   }
   }
  ]
 }

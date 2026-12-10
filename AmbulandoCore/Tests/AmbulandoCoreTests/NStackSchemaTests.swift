@@ -10,39 +10,52 @@ final class NStackSchemaTests: XCTestCase {
     let v2 = TypedInboxInstallBase(version: 2, sha256: TypedInboxPackage.reviewedVersion2BaseSha256)
     let v3 = TypedInboxInstallBase(version: 3, sha256: TypedInboxPackage.reviewedVersion3Sha256)
     let v4 = TypedInboxInstallBase(version: 4, sha256: TypedChiefOfStaffPackage.reviewedVersion4Sha256)
+    let v5 = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
 
     func snapshot(_ installed: NStackSchemaInstalled, canApprove: Bool = true) -> NStackSchemaSnapshot {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    func testChainIsBaseThenInboxV3ThenChiefOfStaffV4() {
+    func testChainIsBaseThenInboxV3ThenChiefOfStaffV4ThenV5() {
         let s = snapshot(.installed(v2))
-        XCTAssertEqual(s.entries.map(\.version), [2, 3, 4])
-        XCTAssertEqual(s.entries.map(\.kind), [.inbox, .inbox, .chiefOfStaff])
+        XCTAssertEqual(s.entries.map(\.version), [2, 3, 4, 5])
+        XCTAssertEqual(s.entries.map(\.kind), [.inbox, .inbox, .chiefOfStaff, .chiefOfStaff])
+        XCTAssertEqual(s.entries[3].baseSha256, v4.sha256, "version 5 extends exactly version 4")
         XCTAssertEqual(s.entries[1].sha256, v3.sha256)
         XCTAssertEqual(s.entries[2].sha256, v4.sha256)
+        XCTAssertEqual(s.entries[3].sha256, v5.sha256)
     }
 
     func testOnV2OnlyInboxV3IsPendingAndV4WaitsOnIt() {
         let s = snapshot(.installed(v2))
         XCTAssertNil(s.problem)
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .pending, .waiting(onVersion: 3)])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .pending, .waiting(onVersion: 3), .waiting(onVersion: 3)])
         XCTAssertEqual(s.pending.map(\.version), [3])
-        XCTAssertEqual(s.awaiting.map(\.version), [3, 4])
+        XCTAssertEqual(s.awaiting.map(\.version), [3, 4, 5])
     }
 
     func testOnV3ChiefOfStaffV4IsPendingWithItsReviewSummary() {
         let s = snapshot(.installed(v3))
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .pending])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .pending, .waiting(onVersion: 4)])
         let summary = try! XCTUnwrap(s.pending.first?.summary)
         XCTAssertEqual(summary.sha256, v4.sha256)
         XCTAssertEqual(summary.baseSha256, v3.sha256)
         XCTAssertFalse(summary.addedTables.isEmpty)
     }
 
-    func testOnV4EverythingIsAppliedAndNothingIsPending() {
+    func testOnV4ChiefOfStaffV5IsPendingAndOwnerOnlyColumnsAreSummarised() {
         let s = snapshot(.installed(v4))
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .pending])
+        XCTAssertEqual(s.pending.map(\.version), [5])
+        let summary = try! XCTUnwrap(s.pending.first?.summary)
+        XCTAssertEqual(summary.sha256, v5.sha256)
+        XCTAssertEqual(summary.baseSha256, v4.sha256)
+        XCTAssertEqual(s.pending.first?.title, "Chief of Staff topic index tables (version 5)")
+    }
+
+    func testOnV5EverythingIsAppliedAndNothingIsPending() {
+        let s = snapshot(.installed(v5))
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .applied])
         XCTAssertTrue(s.pending.isEmpty)
         XCTAssertTrue(s.awaiting.isEmpty)
     }
@@ -54,7 +67,7 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(s.problem?.reasonCode, "unsupported_v3")
         XCTAssertTrue(s.entries.allSatisfy { $0.status == .unknown })
         XCTAssertTrue(s.pending.isEmpty)
-        XCTAssertTrue(snapshot(.installed(TypedInboxInstallBase(version: 5, sha256: "ab"))).pending.isEmpty)
+        XCTAssertTrue(snapshot(.installed(TypedInboxInstallBase(version: 6, sha256: "ab"))).pending.isEmpty)
     }
 
     func testNotInstalledAndUnavailableAreVisibleWithReasonCodes() {

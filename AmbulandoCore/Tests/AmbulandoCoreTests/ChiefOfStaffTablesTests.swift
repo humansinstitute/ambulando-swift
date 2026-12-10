@@ -130,7 +130,7 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
             if sub.hasPrefix("tables/cos_"), sub.hasSuffix("/query") {
                 let table = String(sub.dropFirst("tables/".count).dropLast("/query".count))
                 let b = body(request)
-                XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), String(profile.version))
+                XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), String(tower.installedVersion))
                 let clause = (b["where"] as? [[String: Any]])?.first
                 XCTAssertEqual(clause?["column"] as? String, "container_id"); XCTAssertEqual(clause?["value"] as? String, channelId)
                 XCTAssertEqual(b["limit"] as? Int, 200)
@@ -203,6 +203,35 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         // Keyset pages only: never the snapshot sync (10,000-row cap) and never a Files read.
         XCTAssertTrue(tower.log.allSatisfy { !$0.contains("/sync") && !$0.contains("/files") })
         XCTAssertTrue(tower.log.contains { $0.contains("tables/cos_evidence/query") })
+    }
+
+    func testVersion5ColumnsAreToleratedReadWithTheV5HeaderAndKeywordsKeepTheirProvenance() async throws {
+        let v5 = package.profiles[1]
+        let tower = makeTower(version: v5.version, sha: v5.sha256)
+        // Version 5 rows: the added columns on topics and evidence, plus a topic whose keywords come from the body only (and plain strings).
+        var topics = fixtureRows("topics")
+        topics[0]["keywords_json"] = "[{\"keyword\":\"Running\",\"provenance\":\"agent_proposed\"},{\"keyword\":\"ballot\",\"provenance\":\"owner_corrected\"},{\"keyword\":\"running\",\"provenance\":\"owner_corrected\"}]"
+        topics[0]["last_human_activity_at"] = "2026-12-09T01:00:00+00:00"
+        topics[0]["broader_topic_key"] = "plat"
+        topics[1]["body_json"] = "{\"keywords\":[\"marathon\",{\"keyword\":\"entry\",\"provenance\":\"owner_corrected\"},{\"provenance\":\"x\"},7]}"
+        var evidence = fixtureRows("evidence")
+        for i in evidence.indices { evidence[i]["source_author_kind"] = i == 0 ? "human" : "unknown" }
+        tower.rows["cos_topics"] = topics; tower.rows["cos_evidence"] = evidence
+        let (service, transport) = try await service(tower)
+        let result = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        let (ontology, _, _) = try ready(result)
+        if case .ready(_, _, _, _, _, _, _, _, let version) = result { XCTAssertEqual(version, 5) }
+        XCTAssertEqual(ontology.evidence.count, 2, "the new evidence column changes nothing the reader shows")
+        let first = try XCTUnwrap(ontology.topics.first { $0.id == (topics[0]["topic_key"] as? String) })
+        XCTAssertEqual(first.keywords, [ChiefOfStaffKeyword(keyword: "running", provenance: "agent_proposed"), ChiefOfStaffKeyword(keyword: "ballot", provenance: "owner_corrected")],
+                       "lowercased, de-duplicated by word, provenance kept")
+        XCTAssertTrue(first.keywords[1].ownerCorrected)
+        XCTAssertEqual(first.organisation.object["last_human_activity_at"] as? String, "2026-12-09T01:00:00+00:00")
+        let second = try XCTUnwrap(ontology.topics.first { $0.id == (topics[1]["topic_key"] as? String) })
+        XCTAssertEqual(second.keywords, [ChiefOfStaffKeyword(keyword: "marathon", provenance: "agent_proposed"), ChiefOfStaffKeyword(keyword: "entry", provenance: "owner_corrected")])
+        // A version 4 row (no keyword columns) simply has none.
+        XCTAssertTrue(ChiefOfStaffTopic(id: "t", name: "T", kind: "project").keywords.isEmpty)
+        _ = transport
     }
 
     func testKeysetPagingReadsEveryRowBeyondOnePage() async throws {

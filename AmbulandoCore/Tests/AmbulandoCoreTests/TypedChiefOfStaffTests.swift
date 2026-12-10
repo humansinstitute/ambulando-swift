@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import AmbulandoCore
 
-/// The reviewed Chief of Staff tables manifest (version 4 over Inbox version 3): its bundle, the installer states, and the owner's
+/// The reviewed Chief of Staff tables manifests (version 4 over Inbox version 3, version 5 over version 4): their bundle, the installer states, and the owner's
 /// one-confirmation approval, against an in-process Tower that records every request.
 final class TypedChiefOfStaffTests: XCTestCase {
     let ws = "00000000-0000-4000-8000-000000000001"
@@ -17,6 +17,7 @@ final class TypedChiefOfStaffTests: XCTestCase {
         var installedVersion: Int64 = 3
         var installedSha = TypedInboxPackage.reviewedVersion3Sha256
         var staged: [Int64: String] = [:]
+        var approvedVersion: Int64 = 4
         private(set) var calls: [String] = []
         var stageBodies: [CoreJSON] = []
         var stageStatus = 200
@@ -40,7 +41,6 @@ final class TypedChiefOfStaffTests: XCTestCase {
                 let relative = String(path[path.range(of: "/apps/\(TypedWorld.app)/")!.upperBound...])
                 let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
                 calls.append("\(request.httpMethod!) \(relative)" + (header.map { " [\($0)]" } ?? ""))
-                let profile = package.profiles[0]
                 switch (request.httpMethod!, relative) {
                 case ("PUT", "manifest"):
                     if stageStatus != 200 { return try reply(request, stageStatus, ["code": .string(stageCode)]) }
@@ -49,14 +49,15 @@ final class TypedChiefOfStaffTests: XCTestCase {
                     // Tower stages only `expected_manifest_version + 1`.
                     guard body["expected_manifest_version"]?.number == installedVersion else { return try reply(request, 409, ["code": .string("manifest_conflict")]) }
                     let digest = SHA256Hex.of(try body["manifest"]!.manifestCanonicalData())
-                    staged[4] = digest
-                    return try reply(request, 200, ["checksum": .string(stageChecksumOverride ?? digest), "manifest_version": .integer(profile.version), "approved": .bool(false)])
+                    approvedVersion = installedVersion + 1
+                    staged[approvedVersion] = digest
+                    return try reply(request, 200, ["checksum": .string(stageChecksumOverride ?? digest), "manifest_version": .integer(approvedVersion), "approved": .bool(false)])
                 case ("POST", "manifest/approve"):
                     let body = try CoreJSON.parse(request.httpBody!)
-                    XCTAssertEqual(body["manifest_version"]?.number, 4)
+                    XCTAssertEqual(body["manifest_version"]?.number, approvedVersion)
                     if approveStatus != 200 { return try reply(request, approveStatus, ["code": .string("manifest_conflict")]) }
-                    if !approveIsNoOp { installedVersion = 4; installedSha = staged[4] ?? "" }
-                    return try reply(request, 200, ["checksum": .string(staged[4] ?? ""), "approved": .bool(true)])
+                    if !approveIsNoOp { installedVersion = approvedVersion; installedSha = staged[approvedVersion] ?? "" }
+                    return try reply(request, 200, ["checksum": .string(staged[approvedVersion] ?? ""), "approved": .bool(true)])
                 case ("GET", "capabilities"):
                     if notInstalled { return try reply(request, 404, ["code": .string("not_installed")]) }
                     if capabilitiesStatus != 200 { return try reply(request, capabilitiesStatus, ["code": .string("unavailable")]) }
@@ -65,7 +66,7 @@ final class TypedChiefOfStaffTests: XCTestCase {
                         tables = package.tables.map { .object(["name": .string($0), "binding": .object(["state": .string("active"), "verified": .bool(tablesVerified)])]) }
                     }
                     return try reply(request, 200, ["contract": .string("app-data-v5"), "storage_manifest_version": .string(String(installedVersion)),
-                                                    "storage_manifest_sha256": .string(installedSha), "ready": .bool(header != nil && installedVersion == 4), "tables": .array(tables)])
+                                                    "storage_manifest_sha256": .string(installedSha), "ready": .bool(header != nil && installedVersion >= 4), "tables": .array(tables)])
                 default:
                     XCTFail("unexpected request \(request.httpMethod!) \(relative)"); return try reply(request, 500, [:])
                 }
@@ -86,9 +87,15 @@ final class TypedChiefOfStaffTests: XCTestCase {
 
     func testTheBundledManifestIsByteIdenticalToAndroidsAndPinnedToTheReviewedDigest() throws {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "ambulando-typed-chief-of-staff-v1", withExtension: "json"))
-        // sha256 of Android's core/src/main/resources/app-schema/ambulando-typed-chief-of-staff-v1.json at 4d989abe.
-        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "541f60545b4ef14f311a59e6eb78bfc1bbe633d251d1abd5f28de4519f8fd7f8")
-        let profile = try XCTUnwrap(package.profiles.single)
+        // sha256 of Android's core/src/main/resources/app-schema/ambulando-typed-chief-of-staff-v1.json at bc8b2e39 (version 5 final).
+        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "5d4a3d599314e8f54920a4564674d2e44647098edde318088ca0d6ba0e6ee2ea")
+        XCTAssertEqual(package.profiles.map(\.version), [4, 5])
+        let v5 = package.profiles[1]
+        XCTAssertEqual(v5.sha256, "088ba18c34087c594741212f2fc410a7da47decceb75d54f10b76b9ed7837abd")
+        XCTAssertEqual(v5.sha256, TypedChiefOfStaffPackage.reviewedVersion5Sha256)
+        XCTAssertEqual(v5.base, TypedInboxInstallBase(version: 4, sha256: "68a182d539eebf124b346edcf2c269afe5c083d63c6e982bd5ed6177f9809ea5"), "version 5 extends exactly version 4")
+        XCTAssertEqual(SHA256Hex.of(try v5.manifestData), v5.sha256)
+        let profile = package.profiles[0]
         XCTAssertEqual(profile.version, 4)
         XCTAssertEqual(profile.sha256, "68a182d539eebf124b346edcf2c269afe5c083d63c6e982bd5ed6177f9809ea5")
         XCTAssertEqual(profile.sha256, TypedChiefOfStaffPackage.reviewedVersion4Sha256)
@@ -115,12 +122,17 @@ final class TypedChiefOfStaffTests: XCTestCase {
         let profile = package.profiles[0]
         XCTAssertEqual(package.resolve(installedVersion: 4, installedSha256: profile.sha256), .current(profile))
         XCTAssertEqual(package.resolve(installedVersion: 3, installedSha256: v3Sha), .install(profile))
-        for (version, sha) in [(3 as Int64, String(repeating: "0", count: 64)), (2, v3Sha), (4, v3Sha), (4, String(repeating: "0", count: 64)), (5, profile.sha256)] {
+        XCTAssertEqual(package.resolve(installedVersion: 5, installedSha256: package.profiles[1].sha256), .current(package.profiles[1]))
+        for (version, sha) in [(3 as Int64, String(repeating: "0", count: 64)), (2, v3Sha), (4, v3Sha), (4, String(repeating: "0", count: 64)), (5, profile.sha256), (5, String(repeating: "0", count: 64)), (6, package.profiles[1].sha256)] {
             XCTAssertEqual(package.resolve(installedVersion: version, installedSha256: sha), .unsupported, "v\(version) \(sha.prefix(8))")
         }
         let inbox = try TypedInboxPackage.bundled()
         let successors = package.inboxSuccessors
-        XCTAssertEqual(successors, [TypedInboxInstallBase(version: 4, sha256: profile.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha)])
+        let v5 = package.profiles[1]
+        XCTAssertEqual(successors, [TypedInboxInstallBase(version: 4, sha256: profile.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha),
+                                    TypedInboxInstallBase(version: 5, sha256: v5.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha)], "version 5 maps to the Inbox root, not to version 4")
+        guard case .current(let viaV5) = inbox.resolve(installedVersion: 5, installedSha256: v5.sha256, successors: successors) else { return XCTFail("Inbox not current over v5") }
+        XCTAssertEqual(viaV5.version, 3)
         guard case .current(let v3) = inbox.resolve(installedVersion: 4, installedSha256: profile.sha256, successors: successors) else { return XCTFail("Inbox not current over v4") }
         XCTAssertEqual(v3.version, 3)
         XCTAssertEqual(inbox.resolve(installedVersion: 4, installedSha256: profile.sha256), .unsupported, "without the successor the Inbox would stop")
@@ -133,6 +145,17 @@ final class TypedChiefOfStaffTests: XCTestCase {
         XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "4", storageSha: nil))
         XCTAssertFalse(AppDataCompatibility.allows(.v52, storage: "4", storageSha: TypedChiefOfStaffPackage.reviewedVersion4Sha256))
         XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "4", storageSha: TypedChiefOfStaffPackage.reviewedVersion4Sha256), .v53)
+    }
+
+    func testTheDeckKeepsItsReadProfileBehindExactlyTheReviewedVersion5Digest() {
+        let v5 = TypedChiefOfStaffPackage.reviewedVersion5Sha256
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "5", storageSha: v5))
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "5", storageSha: String(repeating: "0", count: 64)))
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "5", storageSha: nil))
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "5", storageSha: TypedChiefOfStaffPackage.reviewedVersion4Sha256))
+        XCTAssertFalse(AppDataCompatibility.allows(.v52, storage: "5", storageSha: v5))
+        XCTAssertEqual(AppDataCompatibility.selectableProfile(storage: "5", storageSha: v5), .v53)
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "6", storageSha: v5), "a later storage manifest is never accepted blind")
     }
 
     // MARK: Installer
@@ -178,6 +201,27 @@ final class TypedChiefOfStaffTests: XCTestCase {
         XCTAssertTrue(calls.dropFirst(2).allSatisfy { $0.hasPrefix("GET capabilities") }, "readback only: \(calls)")
         XCTAssertTrue(calls.contains("GET capabilities [4]"))
         XCTAssertFalse(calls.contains { $0.contains("tables/") || $0.contains("batch") }, "approval writes no rows")
+    }
+
+    func testVersion5StagesOverExactlyVersion4ApprovesAndReadsBack() async throws {
+        let v4 = package.profiles[0], v5 = package.profiles[1]
+        let (tower, approval, installer) = try await make { $0.installedVersion = 4; $0.installedSha = TypedChiefOfStaffPackage.reviewedVersion4Sha256 }
+        let before = try await installer.state()
+        XCTAssertEqual(before, .ready(profileVersion: 4), "version 4 keeps working while version 5 waits for approval")
+        let review = try await approval.stage(v5)
+        XCTAssertEqual(try XCTUnwrap(tower.stageBodies.first)["expected_manifest_version"]?.number, 4, "exact base: version 4")
+        let approved = try await approval.approve(review)
+        XCTAssertEqual(approved, .ready(profileVersion: 5))
+        XCTAssertTrue(tower.callList.contains("GET capabilities [5]"), "tables read back with the version 5 header")
+        let after = try await installer.state()
+        XCTAssertEqual(after, .ready(profileVersion: 5))
+        // Version 5 is never staged over Inbox version 3 (version 4 would be skipped) or over a different version 4.
+        let (quiet, approval2, _) = try await make()
+        let skipped = TypedChiefOfStaffPackage.Profile(version: 5, sha256: v5.sha256, base: v4.base, manifest: v5.manifest)
+        do { _ = try await approval2.stage(skipped); XCTFail() } catch let e as TypedChiefOfStaffApprovalError { XCTAssertEqual(e.code, "unreviewed_base") }
+        let other = TypedChiefOfStaffPackage.Profile(version: 5, sha256: v5.sha256, base: TypedInboxInstallBase(version: 4, sha256: String(repeating: "f", count: 64)), manifest: v5.manifest)
+        do { _ = try await approval2.stage(other); XCTFail() } catch let e as TypedChiefOfStaffApprovalError { XCTAssertEqual(e.code, "unreviewed_base") }
+        XCTAssertTrue(quiet.callList.isEmpty)
     }
 
     func testFailsClosedOnAnyBaseOtherThanInboxV3() async throws {

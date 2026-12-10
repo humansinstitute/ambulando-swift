@@ -64,3 +64,13 @@ What changed:
 Not a cold-start gate: Mac has no equivalent of Android's `WritesNotReady` that Topics waits on. Cached rendering reads only local state. Network calls go through the workspace's `WorkspaceActivity`, which cancels (does not queue) requests while the workspace is not active; a cancelled refresh leaves the stored index on screen.
 
 Tombstones: until the 24 h full read, a row deleted on the server stays in the local copy. The agent hides topics with `visible`/`merged_into` rather than deleting them, which a delta does see.
+
+## Version 5: topic keywords (Mac 229)
+
+Version 5 is a column-only manifest over the installed version 4 (digest `088ba18c…7abd`, extends exactly `68a182d5…`). The bundled `ambulando-typed-chief-of-staff-v1.json` is byte-identical to Android's at `bc8b2e39` (it holds both profiles; version 4 is unchanged).
+
+- **Added columns**: `cos_topics.keywords_json` (`[{keyword, provenance: agent_proposed|owner_corrected}]`), `cos_topics.last_human_activity_at`, `cos_topics.broader_topic_key`, `cos_evidence.source_author_kind`; the `cos_corrections.kind` enum gains `add_keyword`, `remove_keyword`, `add_alias`, `remove_alias`.
+- **Approval**: Manage Workspace → NStack Schema lists "Chief of Staff topic index tables (version 5)" as pending once version 4 is installed. The owner's approval uses the same exact-base staged flow, now over `reviewedBases[5]` (version 4 only; never over Inbox version 3, which would skip version 4). Version 4 keeps working until then, and rows are read with the installed profile's header (4 or 5).
+- **Compatibility**: the Deck's release-2 read profile is accepted behind exactly storage `5` with the version 5 digest. The Inbox treats version 5 as a successor of Inbox version 3 (`inboxSuccessors` is transitive, so version 5 maps to the Inbox root, not to version 4).
+- **Reader**: unknown columns are ignored. `topic(from:)` adds `keywords` and `last_human_activity_at` from the columns (or the same fields in `body_json`) to the topic record, where they ride in the topic's preserved fields; `ChiefOfStaffTopic.keywords` reads them (lowercased, de-duplicated, provenance kept). Unknown correction kinds are preserved and skipped by replay, so the new keyword/alias kinds are harmless until a later build applies them.
+- **UI**: the topic detail shows "Keywords: …" with "(you)" on owner-corrected words, and the topic filter also matches keywords. Nothing writes keywords yet; keyword and alias corrections are written by the agent and Android.
