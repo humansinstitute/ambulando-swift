@@ -252,7 +252,6 @@ struct CanvasBoardView: View {
         .sheet(isPresented: $creatingBoard) {
             NewBoardSheet(channels: model.navigation.value.groups.flatMap(\.channels), labels: model.navigation.value.labels,
                           preferred: model.context.channelId) { title, channel in createBoard(title: title, channelId: channel, value) }
-                .macSheetSize(minWidth: 420, idealWidth: 480, minHeight: 300, idealHeight: 360)
         }
         .alert("Rename canvas", isPresented: $renaming) {
             TextField("Title", text: $renameTitle).accessibilityIdentifier("canvas.rename.title")
@@ -1318,29 +1317,38 @@ struct NewBoardSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var channel = ""
+    @State private var created = false
+    @FocusState private var titleFocused: Bool
+
+    private var canCreate: Bool { !created && !channel.isEmpty }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Board name", text: $title).accessibilityIdentifier("canvas.board.title")
+        AmbFormSheet(
+            title: "New whiteboard", confirmTitle: "Create", confirmEnabled: canCreate, confirmIdentifier: "canvas.board.create",
+            onCancel: { dismiss() }, onConfirm: submit
+        ) {
+            AmbFormTextField(label: "Board name", text: $title, identifier: "canvas.board.title", focus: $titleFocused)
+            AmbFormRow(label: "Channel") {
                 Picker("Channel", selection: $channel) {
                     ForEach(channels) { c in Text("#" + (labels[c.id] ?? c.name)).tag(c.id) }
                 }
                 .accessibilityIdentifier("canvas.board.channel")
-                Text("The board is saved as a file in this channel and placed on the canvas. People who can read the channel can open it.")
-                    .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             }
-            .macGroupedForm()
-            .navigationTitle("New whiteboard")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { create(title, channel) }.disabled(channel.isEmpty).accessibilityIdentifier("canvas.board.create")
-                }
-            }
+            Text("The board is saved as a file in this channel and placed on the canvas. People who can read the channel can open it.")
+                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
         }
         .presentationDetents([.medium])
-        .onAppear { channel = preferred.flatMap { id in channels.contains { $0.id == id } ? id : nil } ?? channels.first?.id ?? "" }
+        .onAppear {
+            channel = preferred.flatMap { id in channels.contains { $0.id == id } ? id : nil } ?? channels.first?.id ?? ""
+            #if os(macOS)
+            titleFocused = true
+            #endif
+        }
+    }
+
+    private func submit() {
+        guard canCreate else { return }
+        created = true
+        create(title, channel)
     }
 }

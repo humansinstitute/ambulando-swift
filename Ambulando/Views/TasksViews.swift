@@ -867,25 +867,38 @@ struct TaskEditSheet: View {
     @State private var title = ""
     @State private var detail = ""
 
+    @State private var submitted = false
+    @FocusState private var titleFocused: Bool
+
+    private var canSave: Bool { !submitted && !title.trimmingCharacters(in: .whitespaces).isEmpty }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("Title") { TextField("Title", text: $title, axis: .vertical).lineLimit(1...4).accessibilityIdentifier("edittask.title") }
-                Section("Description") { ContentTextEntry(text: $detail, placeholder: "Description", workspace: workspace, field: "task-description-\(row.task.id)", multilineEditor: true).frame(minHeight: 160).accessibilityIdentifier("edittask.description") }
+        AmbFormSheet(
+            title: "Edit task", confirmTitle: "Save", confirmEnabled: canSave, confirmIdentifier: "edittask.save",
+            width: 520, scrolls: true, onCancel: { dismiss() }, onConfirm: save
+        ) {
+            #if os(macOS)
+            AmbFormTextField(label: "Title", text: $title, axis: .vertical, lineLimit: 1...4, identifier: "edittask.title", focus: $titleFocused)
+            AmbFormRow(label: "Description") {
+                ContentTextEntry(text: $detail, placeholder: "Description", workspace: workspace, field: "task-description-\(row.task.id)", multilineEditor: true).frame(minHeight: 160).accessibilityIdentifier("edittask.description")
+                    .ambFormEditorBox()
             }
-            .navigationTitle("Edit task")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }.disabled(title.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("edittask.save")
-                }
-            }
-            .onAppear { title = row.title; detail = row.task.description ?? "" }
+            #else
+            Section("Title") { TextField("Title", text: $title, axis: .vertical).lineLimit(1...4).accessibilityIdentifier("edittask.title") }
+            Section("Description") { ContentTextEntry(text: $detail, placeholder: "Description", workspace: workspace, field: "task-description-\(row.task.id)", multilineEditor: true).frame(minHeight: 160).accessibilityIdentifier("edittask.description") }
+            #endif
+        }
+        .onAppear {
+            title = row.title; detail = row.task.description ?? ""
+            #if os(macOS)
+            titleFocused = true
+            #endif
         }
     }
 
     private func save() {
+        guard canSave else { return }
+        submitted = true
         var patch: [String: String] = [:]
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if t != row.task.title { patch["title"] = t }
@@ -894,7 +907,7 @@ struct TaskEditSheet: View {
         let payload: [String: any Sendable] = ["base_row_version": row.task.rowVersion,
                                                "base": ["title": row.task.title, "description": row.task.description ?? "", "priority": row.task.priority],
                                                "patch": patch]
-        if model.submit(WriteIntent(kind: .taskPatch, targetId: row.id, payload: payload), in: workspace) { dismiss() }
+        if model.submit(WriteIntent(kind: .taskPatch, targetId: row.id, payload: payload), in: workspace) { dismiss() } else { submitted = false }
     }
 }
 

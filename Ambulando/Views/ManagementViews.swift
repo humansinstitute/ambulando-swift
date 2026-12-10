@@ -90,6 +90,20 @@ struct ManagementStatusView: View {
 
 // MARK: New channel
 
+extension View {
+    /// A multi-line content editor inside an `AmbFormSheet` on the Mac: the same padded, bordered box as `AmbFormTextField`.
+    /// The iPhone keeps the plain `Form` row.
+    @ViewBuilder func ambFormEditorBox() -> some View {
+        #if os(macOS)
+        padding(8)
+            .background(Amb.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Amb.borderStrong, lineWidth: 1))
+        #else
+        self
+        #endif
+    }
+}
+
 /// sol "New channel": name, optional description and channel context prompt; in a DM scope, a member to message.
 struct NewChannelSheet: View {
     @Environment(AppModel.self) private var model
@@ -115,105 +129,14 @@ struct NewChannelSheet: View {
     private var candidates: [DirectMessagePlanner.Candidate] { DirectMessagePlanner.candidates(members: members, viewerNpub: model.connection?.signerNpub) }
     private var directoryKey: String { "directory:" + (model.selectedWorkspace?.id ?? "") }
 
+    @FocusState private var nameFocused: Bool
+
+    private var canCreate: Bool {
+        !phase.isWorking && (isDirect ? person != nil : !name.trimmingCharacters(in: .whitespaces).isEmpty)
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                Section { Text(scope.name).foregroundStyle(Amb.mutedForeground) } header: { Text("Scope") }
-                if isDirect {
-                    Section {
-                        if directoryLoading && candidates.isEmpty {
-                            HStack(spacing: 8) { ProgressView(); Text("Loading people and agents…").foregroundStyle(Amb.mutedForeground) }
-                                .accessibilityIdentifier("newChannel.loading")
-                        } else if candidates.isEmpty {
-                            Text(directoryError ?? "No other people or agents are available in this workspace yet.")
-                                .foregroundStyle(Amb.mutedForeground).accessibilityIdentifier("newChannel.empty")
-                        } else {
-                            ForEach(candidates) { candidate in
-                                Button { person = candidate.id } label: {
-                                    HStack {
-                                        Text(candidate.title + (candidate.isAgent ? " · agent" : ""))
-                                        Spacer()
-                                        if person == candidate.id { Image(systemName: "checkmark").accessibilityHidden(true) }
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(person == candidate.id ? .isSelected : [])
-                                .accessibilityIdentifier("newChannel.recipient.\(candidate.id)")
-                            }
-                        }
-                        if let directoryError, !candidates.isEmpty {
-                            Text(directoryError).font(.amb(.caption)).foregroundStyle(.secondary)
-                        }
-                        if directoryError != nil {
-                            Button("Retry people") { Task { await loadDirectory() } }.accessibilityIdentifier("newChannel.retryPeople")
-                        }
-                    } header: { Text("Direct message") } footer: {
-                        Text("An existing conversation with this person opens instead of a new one.")
-                    }
-                } else {
-                    Section("Channel access") {
-                        Text("You receive Manage access. Add people or groups below; leaving this list empty keeps the channel private to you. Scope roles do not share channel content.")
-                            .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                        Picker("Add person or group", selection: $accessRecipient) {
-                            Text("Choose a recipient").tag("")
-                            ForEach(accessMembers.filter { $0.fields["npub"] != model.connection?.signerNpub }) { row in Text("Person or agent · " + row.title).tag("actor:" + row.id) }
-                            ForEach(accessGroups) { row in Text("Group · " + row.title).tag("group:" + row.id) }
-                        }.accessibilityIdentifier("newChannel.accessRecipient")
-                        Button("Add access") {
-                            let parts = accessRecipient.split(separator: ":", maxSplits: 1).map(String.init)
-                            guard parts.count == 2 else { return }
-                            let row = InitialChannelGrant(principalType: parts[0], principalId: parts[1])
-                            if !grants.contains(where: { $0.id == row.id }) { grants.append(row) }
-                            accessRecipient = ""
-                        }.disabled(accessRecipient.isEmpty).accessibilityIdentifier("newChannel.addAccess")
-                        ForEach($grants) { $grant in
-                            VStack(alignment: .leading) {
-                                Text((grant.principalType == "group" ? accessGroups : accessMembers).first { $0.id == grant.principalId }?.title ?? grant.principalId)
-                                Picker("Access", selection: $grant.access) {
-                                    Text("View").tag("view"); Text("Contribute").tag("contribute"); Text("Manage").tag("manage")
-                                }
-                                Button("Remove", role: .destructive) { grants.removeAll { $0.id == grant.id } }
-                            }
-                        }
-                        if let accessLoadError {
-                            Text(accessLoadError).font(.amb(.caption)).foregroundStyle(.secondary)
-                            Button("Retry recipients") { Task { await loadAccessRecipients() } }.accessibilityIdentifier("newChannel.retryRecipients")
-                        }
-                    }
-                    Section("Channel name") {
-                        TextField("Channel name", text: $name, prompt: Text("e.g. general, design, ops"))
-                            #if os(macOS)
-                            // Grouped forms otherwise render the example as a static left label,
-                            // with an unmarked editable area only on the right of the boxed row.
-                            .labelsHidden().textFieldStyle(.roundedBorder)
-                            #endif
-                            .noCapitalization()
-                            .accessibilityIdentifier("newChannel.name")
-                    }
-                    Section("Description (optional)") {
-                        WorkspaceContentTextEntry(text: $description, placeholder: "What's this channel about?", field: "new-channel-description-\(scope.id)").accessibilityIdentifier("newChannel.description")
-                    }
-                    Section {
-                        WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(scope.id)").lineLimit(2...6)
-                            .accessibilityIdentifier("newChannel.prompt")
-                    } header: { Text("Channel context prompt (optional)") }
-                }
-            }
-            .macGroupedForm()
-            .modifier(KeyboardDone())
-            .modifier(ManagementStatusInset(phase: phase, retry: create))
-            .navigationTitle(isDirect ? "New direct message" : "New channel")
-            .macSheetSize(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 600)
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(phase.isWorking).accessibilityIdentifier("newChannel.cancel") }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { create() }
-                        .disabled(phase.isWorking || (isDirect ? person == nil : name.trimmingCharacters(in: .whitespaces).isEmpty))
-                        .accessibilityIdentifier("newChannel.create")
-                }
-            }
+        presentation
             .interactiveDismissDisabled(phase.isWorking)
             .task {
                 if isDirect { await loadDirectory() } else { await loadAccessRecipients() }
@@ -232,7 +155,145 @@ struct NewChannelSheet: View {
             }
             .onChange(of: model.selectedWorkspaceBoundary) { _, _ in dismiss() }
             .onChange(of: model.connection?.id) { _, _ in dismiss() }
+    }
+
+    @ViewBuilder private var presentation: some View {
+        #if os(macOS)
+        AmbFormSheet(
+            title: isDirect ? "New direct message" : "New channel", confirmTitle: "Create", confirmEnabled: canCreate,
+            working: phase.isWorking, confirmIdentifier: "newChannel.create", cancelIdentifier: "newChannel.cancel",
+            width: 520, scrolls: true,
+            onCancel: { dismiss() }, onConfirm: create
+        ) {
+            fields
         }
+        .modifier(ManagementStatusInset(phase: phase, retry: create))
+        .onAppear { if !isDirect { nameFocused = true } }
+        #else
+        NavigationStack {
+            Form { fields }
+                .modifier(KeyboardDone())
+                .modifier(ManagementStatusInset(phase: phase, retry: create))
+                .navigationTitle(isDirect ? "New direct message" : "New channel")
+                .inlineTitle()
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(phase.isWorking).accessibilityIdentifier("newChannel.cancel") }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Create") { create() }
+                            .disabled(!canCreate)
+                            .accessibilityIdentifier("newChannel.create")
+                    }
+                }
+        }
+        #endif
+    }
+
+    @ViewBuilder private var fields: some View {
+        AmbFormSection(title: "Scope") { Text(scope.name).foregroundStyle(Amb.mutedForeground) }
+        if isDirect {
+            AmbFormSection(title: "Direct message", footer: "An existing conversation with this person opens instead of a new one.") {
+                if directoryLoading && candidates.isEmpty {
+                    HStack(spacing: 8) { ProgressView(); Text("Loading people and agents…").foregroundStyle(Amb.mutedForeground) }
+                        .accessibilityIdentifier("newChannel.loading")
+                } else if candidates.isEmpty {
+                    Text(directoryError ?? "No other people or agents are available in this workspace yet.")
+                        .foregroundStyle(Amb.mutedForeground).accessibilityIdentifier("newChannel.empty")
+                } else {
+                    ForEach(candidates) { candidate in
+                        Button { person = candidate.id } label: {
+                            HStack {
+                                Text(candidate.title + (candidate.isAgent ? " · agent" : ""))
+                                Spacer()
+                                if person == candidate.id { Image(systemName: "checkmark").accessibilityHidden(true) }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(person == candidate.id ? .isSelected : [])
+                        .accessibilityIdentifier("newChannel.recipient.\(candidate.id)")
+                    }
+                }
+                if let directoryError, !candidates.isEmpty {
+                    Text(directoryError).font(.amb(.caption)).foregroundStyle(.secondary)
+                }
+                if directoryError != nil {
+                    Button("Retry people") { Task { await loadDirectory() } }.accessibilityIdentifier("newChannel.retryPeople")
+                }
+            }
+        } else {
+            #if os(macOS)
+            // The Mac sheet leads with what is being created; access follows, so the name is never scrolled away.
+            channelContentFields
+            accessSection
+            #else
+            accessSection
+            channelContentFields
+            #endif
+        }
+    }
+
+    @ViewBuilder private var accessSection: some View {
+        AmbFormSection(title: "Channel access") {
+            Text("You receive Manage access. Add people or groups below; leaving this list empty keeps the channel private to you. Scope roles do not share channel content.")
+                .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+            AmbFormRow(label: "Add person or group") {
+                Picker("Add person or group", selection: $accessRecipient) {
+                    Text("Choose a recipient").tag("")
+                    ForEach(accessMembers.filter { $0.fields["npub"] != model.connection?.signerNpub }) { row in Text("Person or agent · " + row.title).tag("actor:" + row.id) }
+                    ForEach(accessGroups) { row in Text("Group · " + row.title).tag("group:" + row.id) }
+                }.accessibilityIdentifier("newChannel.accessRecipient")
+            }
+            Button("Add access") {
+                let parts = accessRecipient.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2 else { return }
+                let row = InitialChannelGrant(principalType: parts[0], principalId: parts[1])
+                if !grants.contains(where: { $0.id == row.id }) { grants.append(row) }
+                accessRecipient = ""
+            }.disabled(accessRecipient.isEmpty).accessibilityIdentifier("newChannel.addAccess")
+            ForEach($grants) { $grant in
+                VStack(alignment: .leading) {
+                    Text((grant.principalType == "group" ? accessGroups : accessMembers).first { $0.id == grant.principalId }?.title ?? grant.principalId)
+                    Picker("Access", selection: $grant.access) {
+                        Text("View").tag("view"); Text("Contribute").tag("contribute"); Text("Manage").tag("manage")
+                    }
+                    Button("Remove", role: .destructive) { grants.removeAll { $0.id == grant.id } }
+                }
+            }
+            if let accessLoadError {
+                Text(accessLoadError).font(.amb(.caption)).foregroundStyle(.secondary)
+                Button("Retry recipients") { Task { await loadAccessRecipients() } }.accessibilityIdentifier("newChannel.retryRecipients")
+            }
+        }
+    }
+
+    @ViewBuilder private var channelContentFields: some View {
+        #if os(macOS)
+        AmbFormTextField(label: "Channel name", text: $name, prompt: "e.g. general, design, ops", identifier: "newChannel.name",
+                         focus: $nameFocused, onSubmit: create)
+        AmbFormRow(label: "Description (optional)") {
+            WorkspaceContentTextEntry(text: $description, placeholder: "What's this channel about?", field: "new-channel-description-\(scope.id)")
+                .accessibilityIdentifier("newChannel.description")
+                .ambFormEditorBox()
+        }
+        AmbFormRow(label: "Channel context prompt (optional)") {
+            WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(scope.id)").lineLimit(2...6)
+                .accessibilityIdentifier("newChannel.prompt")
+                .ambFormEditorBox()
+        }
+        #else
+        Section("Channel name") {
+            TextField("Channel name", text: $name, prompt: Text("e.g. general, design, ops"))
+                .noCapitalization()
+                .accessibilityIdentifier("newChannel.name")
+        }
+        Section("Description (optional)") {
+            WorkspaceContentTextEntry(text: $description, placeholder: "What's this channel about?", field: "new-channel-description-\(scope.id)").accessibilityIdentifier("newChannel.description")
+        }
+        Section {
+            WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(scope.id)").lineLimit(2...6)
+                .accessibilityIdentifier("newChannel.prompt")
+        } header: { Text("Channel context prompt (optional)") }
+        #endif
     }
 
     /// Shows the cached directory at once, then asks Tower for the current one; the sheet re-reads when that finishes.
@@ -303,6 +364,7 @@ struct NewChannelSheet: View {
     }
 
     private func create() {
+        guard canCreate else { return }
         let scopeId = scope.id, name = name, description = description, prompt = prompt, grants = grants
         let expectedWorkspace = scope.workspaceId, expectedConnection = model.connection?.id
         guard !isDirect || person != nil else { return }

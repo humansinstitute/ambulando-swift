@@ -209,32 +209,37 @@ struct DocumentCreateSheet: View {
     @State private var error: String?
     @State private var saving = false
 
+    @FocusState private var titleFocused: Bool
+
+    private var canCreate: Bool { !saving && model.isUnlocked && !title.trimmingCharacters(in: .whitespaces).isEmpty && channelId != nil }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Title", text: $title).accessibilityIdentifier("newdoc.title")
+        AmbFormSheet(
+            title: "New document", confirmTitle: "Create", confirmEnabled: canCreate, working: saving, error: error,
+            confirmIdentifier: "newdoc.create", width: 520, onCancel: { dismiss() }, onConfirm: create
+        ) {
+            AmbFormTextField(label: "Title", text: $title, identifier: "newdoc.title", focus: $titleFocused)
+            AmbFormRow(label: "Channel") {
                 Picker("Channel", selection: $channelId) {
                     ForEach(choice.channels(in: context)) { Text("#\(choice.channelName($0.id) ?? "Channel")").tag(Optional($0.id)) }
                 }.disabled(sourceThread != nil || saving)
-                Section("Text") { ContentTextEntry(text: $text, placeholder: "Document text", workspace: workspace, field: "newdoc", multilineEditor: true).frame(minHeight: 160).accessibilityIdentifier("newdoc.text") }
-                if let error { Text(error).foregroundStyle(Amb.destructive) }
             }
-            .navigationTitle("New document")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Creating…" : "Create") { create() }.disabled(saving || !model.isUnlocked || title.trimmingCharacters(in: .whitespaces).isEmpty || channelId == nil)
-                        .accessibilityIdentifier("newdoc.create")
-                }
+            AmbFormSection(title: "Text") {
+                ContentTextEntry(text: $text, placeholder: "Document text", workspace: workspace, field: "newdoc", multilineEditor: true).frame(minHeight: 160).accessibilityIdentifier("newdoc.text")
+                    .ambFormEditorBox()
             }
-            .onAppear { channelId = sourceThread?.channelId ?? channelId ?? context.channelId ?? choice.channels(in: context).first?.id }
+        }
+        .onAppear {
+            channelId = sourceThread?.channelId ?? channelId ?? context.channelId ?? choice.channels(in: context).first?.id
+            #if os(macOS)
+            titleFocused = true
+            #endif
         }
     }
 
     /// The body is built in the web format and staged on the device; the write queue uploads it and creates the record.
     private func create() {
-        guard !saving, let channelId, let staging = model.staging else { return }
+        guard canCreate, let channelId, let staging = model.staging else { return }
         guard !UploadToken.contains(in: text) else { error = ComposerUploadError.unresolved.localizedDescription; return }
         let capturedText = text, clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         saving = true; error = nil
@@ -1698,26 +1703,34 @@ struct ArtefactCreateSheet: View {
     @State private var channel: String?
     @State private var error: String?
     @State private var saving = false
+    @FocusState private var titleFocused: Bool
+    private var canCreate: Bool { !saving && channel != nil && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.isUnlocked }
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Title", text: $title)
+        AmbFormSheet(
+            title: type == .whiteboard ? "New whiteboard" : "New HTML", confirmTitle: "Create", confirmEnabled: canCreate, working: saving,
+            error: error, width: type == .html ? 520 : 440, onCancel: { dismiss() }, onConfirm: create
+        ) {
+            AmbFormTextField(label: "Title", text: $title, focus: $titleFocused)
+            AmbFormRow(label: "Channel") {
                 Picker("Channel", selection: $channel) {
                     ForEach(choice.channels(in: context)) { Text(choice.channelName($0.id) ?? "Channel").tag(Optional($0.id)) }
                 }.disabled(sourceThread != nil || saving)
-                if type == .html { TextEditor(text: $source).font(.amb(.body, design: .monospaced)).frame(minHeight: 240) }
-                if let error { Text(error).foregroundStyle(Amb.destructive) }
             }
-            .navigationTitle(type == .whiteboard ? "New whiteboard" : "New HTML")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
-                ToolbarItem(placement: .confirmationAction) { Button(saving ? "Creating…" : "Create") { create() }.disabled(saving || channel == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.isUnlocked) }
+            if type == .html {
+                AmbFormRow(label: "HTML") {
+                    TextEditor(text: $source).font(.amb(.body, design: .monospaced)).frame(minHeight: 240).ambFormEditorBox()
+                }
             }
-            .onAppear { channel = sourceThread?.channelId ?? context.channelId ?? choice.channels(in: context).first?.id }
+        }
+        .onAppear {
+            channel = sourceThread?.channelId ?? context.channelId ?? choice.channels(in: context).first?.id
+            #if os(macOS)
+            titleFocused = true
+            #endif
         }
     }
     private func create() {
-        guard !saving, let channel, let staging = model.staging else { return }
+        guard canCreate, let channel, let staging = model.staging else { return }
         let capturedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines), capturedSource = source
         saving = true; error = nil
         Task {

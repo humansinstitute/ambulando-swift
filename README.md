@@ -1,3 +1,7 @@
+# Modal forms (Mac source build 231)
+
+Small Mac sheets share one form style: sized to their content with 24pt insets, a clear title, each field's label above a padded field that rings in the accent when focused, errors under the fields, and Cancel (Escape) beside one filled primary action (Return). Rename thread no longer shows a blank band, an inline label beside an edge-to-edge field or ghost buttons. The iPhone and iPad keep their native sheets. See [docs/modal-forms.md](docs/modal-forms.md). Pete pulls GitHub main and builds locally; source delivery does not establish MacBook installation. Android ships the same style in 0.9.134; web and iPhone visual parity are tracked on the task.
+
 # Personal Inbox (Mac source build 210)
 
 Inbox sits between Home and Goals. Its + captures a thought into your private Inbox channel; the capture is saved locally first and sent through the workspace's existing sync lifecycle, including after an outage. Chief of Staff proposals appear as numbered options; a tap signs and sends the exact prepared instruction as you, and the chat icon starts a new thread in your CoS DM. The Deck activity card is renamed Activity / Channel activity, with unchanged unread behaviour. The schema artifact gains installation profiles so released 60-table workspaces upgrade to v2. See [docs/personal-inbox.md](docs/personal-inbox.md). Pete pulls GitHub main and builds locally; source delivery does not establish MacBook installation or live host activation. Android ships separately; web and iPhone are pending.

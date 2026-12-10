@@ -159,6 +159,9 @@ struct BrowserFavouriteEditor: View {
     @State private var photo: PhotosPickerItem?
     @State private var error: String?
     #if os(macOS)
+    @FocusState private var nameFocused: Bool
+    @FocusState private var addressFocused: Bool
+    @FocusState private var symbolFocused: Bool
     @State private var choosingFile = false
     #endif
     private let isNew: Bool
@@ -179,70 +182,73 @@ struct BrowserFavouriteEditor: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Name", text: $draft.title).accessibilityIdentifier("favourite.name")
-                    TextField("Address", text: $address).urlEntry().autocorrectionDisabled().accessibilityIdentifier("favourite.address")
-                }
-                Section {
-                    HStack(spacing: 16) {
-                        BrowserFavouriteIcon(favourite: preview, size: 64)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(iconDescription).font(.amb(.subheadline))
-                            Text("A picture is shown first, then your emoji or text, then the site's own icon.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                        }
-                    }
-                    .accessibilityIdentifier("favourite.icon.preview")
-                    TextField("Emoji or up to 3 letters", text: $symbol).autocorrectionDisabled().accessibilityIdentifier("favourite.symbol")
-                    PhotosPicker(selection: $photo, matching: .images) { Label("Choose Picture from Photos", systemImage: "photo") }
-                        .accessibilityIdentifier("favourite.photo")
-                    #if os(macOS)
-                    Button { choosingFile = true } label: { Label("Choose Picture File…", systemImage: "folder") }
-                        .accessibilityIdentifier("favourite.file")
-                    #endif
-                    if draft.image != nil {
-                        Button(role: .destructive) { draft.image = nil } label: { Label("Remove Picture", systemImage: "xmark.circle") }
-                            .accessibilityIdentifier("favourite.photo.remove")
-                    }
-                } header: { Text("Icon") }
-                if let error {
-                    Text(error).font(.amb(.footnote)).foregroundStyle(Amb.destructive).accessibilityIdentifier("favourite.error")
-                }
-                if !isNew {
-                    Section {
-                        Button(role: .destructive) { model.browser.removeFavourite(draft.id); dismiss() } label: { Text("Remove Favourite") }
-                            .accessibilityIdentifier("favourite.remove")
+        AmbFormSheet(
+            title: isNew ? "Add Favourite" : "Edit Favourite", confirmTitle: "Save", confirmIdentifier: "favourite.save",
+            onCancel: { dismiss() }, onConfirm: save
+        ) {
+            AmbFormSection {
+                #if os(macOS)
+                AmbFormTextField(label: "Name", text: $draft.title, identifier: "favourite.name", focus: $nameFocused)
+                AmbFormTextField(label: "Address", text: $address, identifier: "favourite.address", focus: $addressFocused)
+                    .autocorrectionDisabled()
+                #else
+                TextField("Name", text: $draft.title).accessibilityIdentifier("favourite.name")
+                TextField("Address", text: $address).urlEntry().autocorrectionDisabled().accessibilityIdentifier("favourite.address")
+                #endif
+            }
+            AmbFormSection(title: "Icon") {
+                HStack(spacing: 16) {
+                    BrowserFavouriteIcon(favourite: preview, size: 64)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(iconDescription).font(.amb(.subheadline))
+                        Text("A picture is shown first, then your emoji or text, then the site's own icon.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     }
                 }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(isNew ? "Add Favourite" : "Edit Favourite")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }.fontWeight(.semibold).accessibilityIdentifier("favourite.save")
+                .accessibilityIdentifier("favourite.icon.preview")
+                #if os(macOS)
+                AmbFormTextField(label: "Emoji or up to 3 letters", text: $symbol, identifier: "favourite.symbol", focus: $symbolFocused)
+                    .autocorrectionDisabled()
+                #else
+                TextField("Emoji or up to 3 letters", text: $symbol).autocorrectionDisabled().accessibilityIdentifier("favourite.symbol")
+                #endif
+                PhotosPicker(selection: $photo, matching: .images) { Label("Choose Picture from Photos", systemImage: "photo") }
+                    .accessibilityIdentifier("favourite.photo")
+                #if os(macOS)
+                Button { choosingFile = true } label: { Label("Choose Picture File…", systemImage: "folder") }
+                    .accessibilityIdentifier("favourite.file")
+                #endif
+                if draft.image != nil {
+                    Button(role: .destructive) { draft.image = nil } label: { Label("Remove Picture", systemImage: "xmark.circle") }
+                        .accessibilityIdentifier("favourite.photo.remove")
                 }
             }
-            .onChange(of: photo) { _, item in
-                guard let item else { return }
-                photo = nil
-                Task {
-                    let data = try? await item.loadTransferable(type: Data.self)
-                    usePicture(data)
+            if let error {
+                Text(error).font(.amb(.footnote)).foregroundStyle(Amb.destructive).accessibilityIdentifier("favourite.error")
+            }
+            if !isNew {
+                AmbFormSection {
+                    Button(role: .destructive) { model.browser.removeFavourite(draft.id); dismiss() } label: { Text("Remove Favourite") }
+                        .accessibilityIdentifier("favourite.remove")
                 }
             }
-            #if os(macOS)
-            .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.image]) { result in
-                guard case .success(let url) = result else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                usePicture(try? Data(contentsOf: url))
-            }
-            #endif
         }
-        .macSheetSize(minWidth: 420, idealWidth: 480, minHeight: 440, idealHeight: 520)
+        .onChange(of: photo) { _, item in
+            guard let item else { return }
+            photo = nil
+            Task {
+                let data = try? await item.loadTransferable(type: Data.self)
+                usePicture(data)
+            }
+        }
+        #if os(macOS)
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.image]) { result in
+            guard case .success(let url) = result else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            usePicture(try? Data(contentsOf: url))
+        }
+        .onAppear { nameFocused = true }
+        #endif
     }
 
     private var iconDescription: String {

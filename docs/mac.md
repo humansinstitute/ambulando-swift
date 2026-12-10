@@ -350,7 +350,9 @@ Developer ID and **not notarized**.
   (`appRowTextSize`). System pop-up menus, list section headers and footers, and web pages keep their own size. The
   shortcuts act in the main window and its sheets; in the Browser window use the View menu.
   The iPhone and iPad keep Dynamic Type.
-- Channel settings, Settings and New channel/scope use grouped, scrolling forms sized to fit the smallest window.
+- Channel settings, Settings and scope pages use grouped, scrolling forms sized to fit the smallest window. Small modal
+  forms (New channel, Rename thread, Get it done, document/artefact/wiki/board create, Move document, Edit task,
+  checkpoints, browser favourites) use the shared [modal-form sheet](modal-forms.md) from Mac build 231.
 
 
 ## Layout regression checks

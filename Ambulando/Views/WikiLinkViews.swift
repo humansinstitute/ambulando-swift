@@ -405,40 +405,36 @@ struct WikiCreateSheet: View {
     let wiki: WikiLinkController
     let target: WikiTarget
     @State private var channelId: String?
+    @State private var created = false
+
+    private var canCreate: Bool { !created && channelId != nil }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Text("There is no page called “\(target.title)” yet.")
-                    DestinationPicker(context: wiki.context, channelId: $channelId)
-                    if let channelId {
-                        Text("It will be created as a \(wiki.context.kindWord(forChannel: channelId)) in \(wiki.context.place(ofChannel: channelId)) and linked here. "
-                             + "Anyone who can read that channel can open it; a link does not give anyone access.")
-                            .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                    }
+        AmbFormSheet(
+            title: "Create page", confirmTitle: "Create and link", confirmEnabled: canCreate,
+            confirmIdentifier: "wiki.create.confirm", cancelIdentifier: "wiki.create.cancel",
+            onCancel: { dismiss() }, onConfirm: create
+        ) {
+            AmbFormSection {
+                Text("There is no page called “\(target.title)” yet.")
+                AmbFormRow(label: "Create in") { DestinationPicker(context: wiki.context, channelId: $channelId) }
+                if let channelId {
+                    Text("It will be created as a \(wiki.context.kindWord(forChannel: channelId)) in \(wiki.context.place(ofChannel: channelId)) and linked here. "
+                         + "Anyone who can read that channel can open it; a link does not give anyone access.")
+                        .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                 }
-            }
-            .navigationTitle("Create page")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.accessibilityIdentifier("wiki.create.cancel") }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Create and link") {
-                        if let channelId { wiki.createAndLink(title: target.title, channelId: channelId, for: .reference(target)) }
-                    }
-                    .disabled(channelId == nil)
-                    .accessibilityIdentifier("wiki.create.confirm")
-                }
-            }
-            .task {
-                await wiki.refresh()
-                channelId = channelId ?? wiki.sourceChannelId ?? wiki.context.choice.channels.first?.id
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 460, minHeight: 300)
-        #endif
+        .task {
+            await wiki.refresh()
+            channelId = channelId ?? wiki.sourceChannelId ?? wiki.context.choice.channels.first?.id
+        }
+    }
+
+    private func create() {
+        guard canCreate, let channelId else { return }
+        created = true
+        wiki.createAndLink(title: target.title, channelId: channelId, for: .reference(target))
     }
 }
 
@@ -622,11 +618,19 @@ struct DocumentMoveSheet: View {
         return DocMovePlan.consequences(from: from, to: to, viewerNpub: model.identity.npub, names: wiki.context.names)
     }
 
+    private var canMove: Bool {
+        !working && destination != nil && model.isUnlocked && !(consequences?.touchesPrivateConversation == true && !acknowledgedPrivate)
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if let source { LabeledContent("Now in", value: wiki.context.place(of: source)) }
+        AmbFormSheet(
+            title: "Move document", confirmTitle: "Move", confirmEnabled: canMove, working: working, error: problem,
+            errorIdentifier: "wiki.move.problem", confirmIdentifier: "wiki.move.confirm", cancelIdentifier: "wiki.move.cancel",
+            width: 480, onCancel: { dismiss() }, onConfirm: move
+        ) {
+            AmbFormSection {
+                if let source { LabeledContent("Now in", value: wiki.context.place(of: source)) }
+                AmbFormRow(label: "Move to") {
                     Picker("Move to", selection: $destination) {
                         ForEach(wiki.context.choice.channels.filter { $0.id != source?.channelId }) { channel in
                             Text(wiki.context.place(ofChannel: channel.id)).tag(Optional(channel.id))
@@ -634,36 +638,22 @@ struct DocumentMoveSheet: View {
                     }
                     .accessibilityIdentifier("wiki.move.destination")
                 }
-                if let consequences {
-                    Section("What changes") {
-                        ForEach(consequences.lines, id: \.self) { Text($0).font(.amb(.footnote)) }
-                        if consequences.touchesPrivateConversation {
-                            Toggle("I understand who can read it afterwards", isOn: $acknowledgedPrivate).accessibilityIdentifier("wiki.move.acknowledge")
-                        }
+            }
+            if let consequences {
+                AmbFormSection(title: "What changes") {
+                    ForEach(consequences.lines, id: \.self) { Text($0).font(.amb(.footnote)) }
+                    if consequences.touchesPrivateConversation {
+                        Toggle("I understand who can read it afterwards", isOn: $acknowledgedPrivate).accessibilityIdentifier("wiki.move.acknowledge")
                     }
                 }
-                if !model.isUnlocked { Text("Moving needs you to be unlocked and connected. Nothing is queued for later.").foregroundStyle(Amb.warning) }
-                if let problem { Text(problem).foregroundStyle(Amb.destructive).accessibilityIdentifier("wiki.move.problem") }
             }
-            .navigationTitle("Move document")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.accessibilityIdentifier("wiki.move.cancel") }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(working ? "Moving…" : "Move") { move() }
-                        .disabled(working || destination == nil || !model.isUnlocked || (consequences?.touchesPrivateConversation == true && !acknowledgedPrivate))
-                        .accessibilityIdentifier("wiki.move.confirm")
-                }
-            }
-            .task { await wiki.refresh() }
+            if !model.isUnlocked { Text("Moving needs you to be unlocked and connected. Nothing is queued for later.").foregroundStyle(Amb.warning) }
         }
-        #if os(macOS)
-        .frame(minWidth: 480, minHeight: 440)
-        #endif
+        .task { await wiki.refresh() }
     }
 
     private func move() {
-        guard let destination, let channel = wiki.context.channel(destination), let saver = model.saver, let connection = model.connection else { return }
+        guard canMove, let destination, let channel = wiki.context.channel(destination), let saver = model.saver, let connection = model.connection else { return }
         working = true; problem = nil
         Task {
             // The current row version, read just now, and the editor's unsaved text made durable first.

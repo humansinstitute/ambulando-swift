@@ -274,7 +274,35 @@ private struct CheckpointFormSheet: View {
     @State private var hasDate = false
     @State private var date = Date()
 
+    @FocusState private var titleFocused: Bool
+    @FocusState private var descriptionFocused: Bool
+    @State private var committed = false
+
+    private var canSave: Bool { !committed && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
+        content
+            .onAppear {
+                guard let c = form.editing else { return }
+                title = c.title; description = c.description ?? ""
+                if let d = GoalFormat.controlDate(c.date) { date = d; hasDate = true }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        #if os(macOS)
+        AmbFormSheet(
+            title: form.editing == nil ? "Add checkpoint" : "Edit checkpoint", confirmTitle: form.editing == nil ? "Add" : "Save",
+            confirmEnabled: canSave, confirmIdentifier: "checkpoint.form.save",
+            onCancel: { dismiss() }, onConfirm: commit
+        ) {
+            AmbFormTextField(label: "Checkpoint", text: $title, identifier: "checkpoint.form.title", focus: $titleFocused)
+            AmbFormTextField(label: "Description (optional)", text: $description, axis: .vertical, lineLimit: 2...5, focus: $descriptionFocused)
+            Toggle("Date", isOn: $hasDate)
+            if hasDate { DatePicker("Date", selection: $date, displayedComponents: .date).labelsHidden() }
+        }
+        .task { titleFocused = true }
+        #else
         VStack(spacing: 0) {
             Form {
                 TextField("Checkpoint", text: $title).accessibilityIdentifier("checkpoint.form.title")
@@ -287,20 +315,15 @@ private struct CheckpointFormSheet: View {
                 Spacer()
                 Button(form.editing == nil ? "Add" : "Save") { commit() }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("checkpoint.form.save")
+                    .disabled(!canSave).accessibilityIdentifier("checkpoint.form.save")
             }.padding()
         }
-        #if os(macOS)
-        .frame(minWidth: 420, minHeight: 300)
         #endif
-        .onAppear {
-            guard let c = form.editing else { return }
-            title = c.title; description = c.description ?? ""
-            if let d = GoalFormat.controlDate(c.date) { date = d; hasDate = true }
-        }
     }
 
     private func commit() {
+        guard canSave else { return }
+        committed = true
         let day = hasDate ? GoalFormat.string(from: date) : nil
         if let old = form.editing {
             var next = old; next.title = title; next.date = day; next.description = description

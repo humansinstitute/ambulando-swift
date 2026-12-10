@@ -632,36 +632,21 @@ struct RenameThreadSheet: View {
     private var normalized: String? { try? ThreadTitle.normalized(text) }
     private var canSave: Bool { !saving && originalVersion != nil && normalized != nil && normalized != original }
 
+    private var lengthError: String? {
+        text.count > ThreadTitle.maxLength ? "Thread titles can be up to \(ThreadTitle.maxLength) characters." : nil
+    }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Thread title", text: $text)
-                    .focused($focused)
-                    .submitLabel(.done)
-                    .onSubmit { if canSave { save() } }
-                    .disabled(saving)
-                    .accessibilityIdentifier("thread.rename.field")
-                if text.count > ThreadTitle.maxLength {
-                    Text("Thread titles can be up to \(ThreadTitle.maxLength) characters.").font(.amb(.footnote)).foregroundStyle(Amb.destructive)
-                        .accessibilityIdentifier("thread.rename.length")
-                }
-                if let failure {
-                    Text(failure).font(.amb(.footnote)).foregroundStyle(Amb.destructive).accessibilityIdentifier("thread.rename.error")
-                }
+        AmbFormSheet(
+            title: "Rename thread", confirmTitle: "Save", confirmEnabled: canSave, working: saving, error: failure,
+            errorIdentifier: "thread.rename.error", confirmIdentifier: "thread.rename.save", cancelIdentifier: "thread.rename.cancel",
+            onCancel: { dismiss() }, onConfirm: save
+        ) {
+            AmbFormTextField(label: "Thread title", text: $text, error: lengthError, identifier: "thread.rename.field", focus: $focused) {
+                if canSave { save() }
             }
-            .navigationTitle("Rename thread")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving).accessibilityIdentifier("thread.rename.cancel") }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { save() } label: { if saving { ProgressView().controlSize(.small) } else { Text("Save") } }
-                        .disabled(!canSave).accessibilityIdentifier("thread.rename.save")
-                }
-            }
+            .disabled(saving)
         }
-        #if os(macOS)
-        .frame(minWidth: 380, minHeight: 170)
-        #endif
         .task {
             guard originalVersion == nil else { return }
             // Capture the edit base once on opening, before sync can change the cache while typing.
@@ -677,7 +662,7 @@ struct RenameThreadSheet: View {
     }
 
     private func save() {
-        guard let title = normalized else { return }
+        guard canSave, let title = normalized else { return }
         saving = true; failure = nil
         Task { @MainActor in
             do {

@@ -62,39 +62,50 @@ struct GetItDoneSheet: View {
     private var rootId: String { message.threadSourceId ?? message.threadId ?? message.id }
     private var source: String { "@[Chat thread](mention:chat:\(message.channelId)#\(rootId))" }
 
+    @State private var submitted = false
+    @FocusState private var titleFocused: Bool
+    @FocusState private var instructionsFocused: Bool
+
+    private var canCreate: Bool { !submitted && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
-        NavigationStack {
-            Form {
-                Section("Task") {
-                    TextField("What should happen?", text: $title, axis: .vertical).accessibilityIdentifier("getitdone.title")
+        AmbFormSheet(
+            title: "Get it done", confirmTitle: "Create task", confirmEnabled: canCreate, error: failure,
+            confirmIdentifier: "getitdone.create", width: 520, scrolls: true, onCancel: { dismiss() }, onConfirm: create
+        ) {
+            AmbFormSection(title: "Task") {
+                #if os(macOS)
+                AmbFormTextField(label: "What should happen?", text: $title, axis: .vertical, lineLimit: 1...10, identifier: "getitdone.title", focus: $titleFocused)
+                #else
+                TextField("What should happen?", text: $title, axis: .vertical).accessibilityIdentifier("getitdone.title")
+                #endif
+                AmbFormRow(label: "Output") {
                     Picker("Output", selection: $output) {
                         ForEach(GetItDone.Output.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
+                }
+                AmbFormRow(label: "Assignee") {
                     Picker("Assignee", selection: $assignee) {
                         Text("Unassigned").tag(Optional<String>.none)
                         ForEach(members) { Text($0.label + ($0.mentionType == .agent ? " (agent)" : "")).tag(Optional($0.npub)) }
                     }
-                    TextField("Extra instructions (optional)", text: $instructions, axis: .vertical)
                 }
-                Section("From this conversation") {
-                    Text(GetItDone.excerpt(thread)).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                }
-                if let failure { Text(failure).foregroundStyle(Amb.destructive).font(.amb(.footnote)) }
+                #if os(macOS)
+                AmbFormTextField(label: "Extra instructions (optional)", text: $instructions, axis: .vertical, lineLimit: 1...10, focus: $instructionsFocused)
+                #else
+                TextField("Extra instructions (optional)", text: $instructions, axis: .vertical)
+                #endif
             }
-            .navigationTitle("Get it done")
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Create task") { create() }.disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("getitdone.create")
-                }
+            AmbFormSection(title: "From this conversation") {
+                Text(GetItDone.excerpt(thread)).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
             }
-            .task { await load() }
         }
-        #if os(macOS)
-        .frame(minWidth: 460, minHeight: 420)
-        #endif
+        .task {
+            #if os(macOS)
+            titleFocused = true
+            #endif
+            await load()
+        }
     }
 
     private func load() async {
@@ -109,6 +120,8 @@ struct GetItDoneSheet: View {
     }
 
     private func create() {
+        guard canCreate else { return }
+        submitted = true
         let prompt = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let description = GetItDone.description(prompt: prompt, output: output, extra: instructions, sourceReference: source, messages: thread)
         var metadata: [String: any Sendable] = ["source_links": [["type": "chat", "id": "\(message.channelId)#\(rootId)"]]]
@@ -121,6 +134,7 @@ struct GetItDoneSheet: View {
             model.notice = "Task queued: it is created in this channel and sent to Tower."
             dismiss()
         } else {
+            submitted = false
             failure = "Could not queue the task. Check the connection and try again."
         }
     }
