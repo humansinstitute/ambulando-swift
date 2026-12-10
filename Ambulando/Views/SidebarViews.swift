@@ -309,11 +309,7 @@ struct SidebarContent: View {
                                 identifier: "sidebar.chiefOfStaff.dm", unread: chiefChannel.map { nav.unread.contains($0.id) } ?? false) {
                     Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
                 } action: {
-                    #if os(macOS)
                     model.openChiefOfStaffDeck()
-                    #else
-                    model.openChiefOfStaffDM()
-                    #endif
                 }
                 SidebarShortcut(title: "Note to self", selected: false, identifier: "sidebar.self") {
                     Image(systemName: "square.and.pencil").frame(width: 24)
@@ -744,9 +740,6 @@ struct WorkspacePeerLinks: View {
         SidebarShortcut(title: "Routines", selected: model.loopsSelected, identifier: "sidebar.loops") {
             Image(systemName: "repeat")
         } action: { model.openLoops() }
-        SidebarShortcut(title: "Apps", selected: model.mode == .toolbox, identifier: "sidebar.apps") {
-            Image(systemName: "square.grid.2x2")
-        } action: { model.popToRoot(.toolbox); model.show(.toolbox) }
         #else
         Button { model.showReminders() } label: {
             Label("Reminders", systemImage: "bookmark")
@@ -767,5 +760,8 @@ struct WorkspacePeerLinks: View {
         .accessibilityAddTraits(model.loopsSelected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.loops")
         #endif
+        SidebarShortcut(title: "Apps", selected: model.mode == .toolbox, identifier: "sidebar.apps") {
+            Image(systemName: "square.grid.2x2").frame(width: 24)
+        } action: { model.popToRoot(.toolbox); model.show(.toolbox) }
     }
 }

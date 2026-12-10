@@ -171,6 +171,16 @@ private struct WorkspaceNavigationGroup: View {
 
     private var active: Bool { model.selectedWorkspaceBoundary == entry.boundary }
 
+    private var peerDestinations: [(title: String, symbol: String, selected: Bool, open: () -> Void)] {
+        [
+            ("Inbox", "tray", model.personalInboxSelected, { model.openPersonalInbox() }),
+            ("Goals", "target", model.workspaceGoalsSelected, { model.openGoals() }),
+            ("Reminders", "bookmark", model.remindersSelected, { model.showReminders() }),
+            ("Routines", "repeat", model.loopsSelected, { model.openLoops() }),
+            ("Apps", "square.grid.2x2", model.mode == .toolbox, { model.popToRoot(.toolbox); model.show(.toolbox) })
+        ]
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
@@ -217,30 +227,24 @@ private struct WorkspaceNavigationGroup: View {
                 .buttonStyle(.plain).foregroundStyle(Amb.foreground)
                 .accessibilityLabel("Home in \(entry.workspace.label)")
                 .accessibilityIdentifier("workspace.home.\(entry.workspace.label)")
-                ForEach(["Inbox", "Goals", "Reminders", "Routines"], id: \.self) { destination in
-                    let selected = active && (destination == "Inbox" ? model.personalInboxSelected : destination == "Goals" ? model.workspaceGoalsSelected
-                                              : destination == "Reminders" ? model.remindersSelected : model.loopsSelected)
+                ForEach(peerDestinations, id: \.title) { destination in
+                    let selected = active && destination.selected
                     Button {
                         Task {
                             await model.activateWorkspace(entry)
                             guard entry.enabled, model.selectedWorkspaceBoundary == entry.boundary else { return }
-                            switch destination {
-                            case "Inbox": model.openPersonalInbox()
-                            case "Goals": model.openGoals()
-                            case "Reminders": model.showReminders()
-                            default: model.openLoops()
-                            }
+                            destination.open()
                         }
                     } label: {
-                        Label(destination, systemImage: destination == "Inbox" ? "tray" : destination == "Goals" ? "target" : destination == "Reminders" ? "bookmark" : "repeat")
+                        Label(destination.title, systemImage: destination.symbol)
                             .font(.amb(.subheadline).weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading).padding(.horizontal, 10)
                     }
                     .buttonStyle(.plain).foregroundStyle(Amb.foreground)
                     .background(selected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityLabel("\(destination) in \(entry.workspace.label)")
-                    .accessibilityIdentifier("workspace.\(destination.lowercased()).\(entry.workspace.label)")
+                    .accessibilityLabel("\(destination.title) in \(entry.workspace.label)")
+                    .accessibilityIdentifier("workspace.\(destination.title.lowercased()).\(entry.workspace.label)")
                 }
                 if !entry.navigation.loaded {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Loading saved navigation…").font(.amb(.caption)) }.padding(8)

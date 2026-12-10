@@ -23,19 +23,31 @@ struct DeckView: View {
 
     private var cards: [DeckCard] {
         let hasPins = model.pins.value.items.contains { model.pins.value.isPinned($0.pin.resourceType, $0.pin.resourceId) }
-        return DeckCard.allCases.filter { $0 != .pinned || hasPins }
+        return DeckCard.allCases.filter {
+            switch $0 {
+            case .pinned: hasPins
+            case .canvas: workspace.isFeatureEnabled(WorkspaceFeature.canvas)
+            default: true
+            }
+        }
     }
 
     var body: some View {
-        #if os(macOS)
         if model.deckSurface == .home && model.context == .home {
             HomeView(workspace: workspace, store: store).navigationTitle("Home")
         } else {
+            #if os(macOS)
             MacDeckDashboard(workspace: workspace, store: store).navigationTitle("Deck")
+            #else
+            pagingDashboard
+            #endif
         }
-        #else
+    }
+
+    #if os(iOS)
+    private var pagingDashboard: some View {
         let cards = cards
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             ScrollView(.horizontal) {
                 // Not lazy: every card stays alive, so each keeps its own scroll position while you swipe.
                 HStack(spacing: 0) {
@@ -74,8 +86,8 @@ struct DeckView: View {
         .onChange(of: model.deckInboxRequests) { _, _ in withAnimation(.snappy) { card = .inbox } }
         // The last pin removed while Pinned items is shown: Inbox takes its place, as on the web.
         .onChange(of: cards) { _, now in if let card, !now.contains(card) { self.card = .inbox } }
-        #endif
     }
+    #endif
 
     @ViewBuilder private func page(_ card: DeckCard) -> some View {
         switch card {
@@ -961,8 +973,11 @@ struct DeckHelloCard: View {
     let store: LocalStore
     var active = true
     @State private var name = LiveQuery<String?>(initial: nil)
+    #if os(macOS)
     @State private var wapps = LiveQuery<[PersonalWappRecord]>(initial: [])
     @State private var napplets = LiveQuery<[InstalledNapplet]>(initial: [])
+
+    #endif
 
     var body: some View {
         let nav = model.navigation.value
@@ -972,6 +987,7 @@ struct DeckHelloCard: View {
                 Text(contextLabel(nav)).font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
             }
             .padding(.horizontal, 4).padding(.bottom, 6)
+            #if os(macOS)
             RuntimeAppsSection(workspace: workspace, store: store, active: active)
             GenericAppsSection(workspace: workspace, store: store, active: active)
             Text("Apps").font(.amb(.footnote).weight(.heavy)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 4)
@@ -999,23 +1015,30 @@ struct DeckHelloCard: View {
             }
             if model.dailyMetricsVisible(workspace) && model.dailyMetricsLast(workspace) { dailyMetrics }
             if wapps.loaded && wapps.value.isEmpty && napplets.value.isEmpty { DeckNote(text: "WApps you add in the web app appear here and in Toolbox.") }
+            #endif
         }
         .task {
-            let w = workspace.id, store = store, connection = model.connection?.id ?? "", me = model.connection?.signerNpub
+            let w = workspace.id, store = store, me = model.connection?.signerNpub
+            #if os(macOS)
+            let connection = model.connection?.id ?? ""
             wapps.start(store: store, matches: { $0.workspaceId == w && $0.table == .toolbox }) { try await store.reader.personalWapps(connectionId: connection, workspaceId: w) }
             napplets.start(store: store, matches: { $0.table == .appState }) { try await store.reader.installedNapplets(connectionId: connection, workspaceId: w) }
+            model.openToolbox(workspace)
+            #endif
             name.start(store: store, matches: { $0.workspaceId == w && $0.table == .members }) {
                 try await store.reader.members(workspaceId: w).first { $0.npub == me }?.label
             }
-            model.openToolbox(workspace)
         }
     }
 
+    #if os(macOS)
     private var dailyMetrics: some View {
         Button { model.openDailyMetrics(in: workspace) } label: {
             AppLauncherCard(title: "Daily Metrics", subtitle: "Personal napplet", sources: [], workspace: workspace)
         }.buttonStyle(.plain).accessibilityIdentifier("deck.napplet.daily-tracker")
     }
+
+    #endif
 
     private var greeting: String {
         let hour = Calendar.current.component(.hour, from: Date())

@@ -19,7 +19,7 @@ struct WorkspaceShell: View {
     var body: some View {
         HStack(spacing: 0) {
             if tablet.visible {
-                TabletSidebar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext))
+                TabletSidebar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext).filter { $0 != .toolbox })
                     .frame(width: 280)
                 Divider()
             }
@@ -43,7 +43,7 @@ struct WorkspaceShell: View {
             // it), so typing never re-lays-out the shell or the other sections.
             // A canvas (or its full-screen board) takes the whole screen; its own controls sit at the bottom instead.
             if !tablet.visible && !canvasOnTop {
-                SectionBar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext))
+                SectionBar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext).filter { $0 != .toolbox })
             }
             }
         }
@@ -136,7 +136,7 @@ struct WorkspaceShell: View {
             }
         case .toolbox:
             SectionStack(section: section, path: $model.toolboxPath, showSettings: $showSettings, contextBar: false, banner: { banners }) {
-                workspaceSurface { ToolboxView(workspace: $0, store: $1) }
+                workspaceSurface { AppsView(workspace: $0, store: $1) }
             }
         }
     }
@@ -273,9 +273,11 @@ struct SectionBar: View {
                     navigationButton(title: "Home", image: "globe", active: model.workspaceHomeSelected,
                                      id: "home", width: buttonWidth(geometry.size.width)) { model.showWorkspaceHome() }
                     ForEach(sections, id: \.self) { section in
-                        navigationButton(title: section.title, image: section.systemImage, active: model.mode == section,
+                        navigationButton(title: section.title, image: section.systemImage, active: section == .deck ? model.deckDashboardSelected : model.mode == section,
                                          id: section.rawValue, width: buttonWidth(geometry.size.width)) {
-                            if model.mode == section { model.popToRoot(section) } else { model.show(section) }
+                            if section == .deck { model.showDeckDashboard() }
+                            else if model.mode == section { model.popToRoot(section) }
+                            else { model.show(section) }
                         }
                     }
                 }

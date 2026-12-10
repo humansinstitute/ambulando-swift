@@ -24,7 +24,7 @@ enum AppMode: String, CaseIterable, Codable {
         case .files: "Files"
         case .agents: "Agents"
         case .context: "Context"
-        case .toolbox: "Toolbox"
+        case .toolbox: "Apps"
         }
     }
 
@@ -37,7 +37,7 @@ enum AppMode: String, CaseIterable, Codable {
         case .files: "folder"
         case .agents: "sparkles"
         case .context: "point.3.connected.trianglepath.dotted"
-        case .toolbox: "wrench.and.screwdriver"
+        case .toolbox: "square.grid.2x2"
         }
     }
 

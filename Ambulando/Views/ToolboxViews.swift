@@ -80,11 +80,7 @@ struct ToolboxView: View {
     }
 
     private var managementTitle: String {
-        #if os(macOS)
         "Manage apps"
-        #else
-        "Toolbox"
-        #endif
     }
 
     private func row(_ wapp: PersonalWappRecord, origin: String?) -> some View {
@@ -276,13 +272,12 @@ extension WebViewRepresentable: NSViewRepresentable {
 }
 #endif
 
-#if os(macOS)
 /// Apps reuses the Toolbox route so saved links keep their native destinations.
-struct MacAppsView: View {
+struct AppsView: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let store: LocalStore
-    @State private var launchers = LiveQuery<MacAppsSnapshot>(initial: MacAppsSnapshot())
+    @State private var launchers = LiveQuery<AppsSnapshot>(initial: AppsSnapshot())
     @State private var managing = false
     @State private var ownerBoundary: String?
     @Environment(\.scenePhase) private var scenePhase
@@ -293,7 +288,7 @@ struct MacAppsView: View {
         workspace.id == model.selectedWorkspace?.id && workspace.appNpub == model.selectedWorkspace?.appNpub && ownerBoundary == currentBoundary
     }
     private var canLaunch: Bool { permitted && active }
-    private var snapshot: MacAppsSnapshot { permitted ? launchers.value : MacAppsSnapshot() }
+    private var snapshot: AppsSnapshot { permitted ? launchers.value : AppsSnapshot() }
     private var queryContext: [String] {
         [currentBoundary ?? "", String(model.isUnlocked), String(model.canRead), String(model.navigation.value.accessLost), String(active)]
     }
@@ -304,39 +299,38 @@ struct MacAppsView: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Apps").font(.amb(.largeTitle).weight(.bold))
-                        Text("Your apps, together in one place.").font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
                     }
                     Spacer()
                     Button("Manage apps", systemImage: "slider.horizontal.3") { if permitted { managing = true } }.disabled(!permitted)
                         .accessibilityIdentifier("apps.manage")
                 }
-                MacAppGrid {
+                AppCardGrid {
                     Button { if canLaunch { model.openGoals() } } label: {
-                        MacAppCard(title: "Goals", subtitle: "Your goals and progress", symbol: "target")
+                        AppCard(title: "Goals", subtitle: "Your goals and progress", symbol: "target")
                     }.accessibilityIdentifier("apps.goals")
                     Button { if canLaunch { model.openWorkspaceReport(in: workspace) } } label: {
-                        MacAppCard(title: "Workspace Report", subtitle: "Workspace activity at a glance", symbol: "chart.bar.doc.horizontal")
+                        AppCard(title: "Workspace Report", subtitle: "Workspace activity at a glance", symbol: "chart.bar.doc.horizontal")
                     }.accessibilityIdentifier("apps.workspace-report")
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     ForEach(snapshot.apps) { app in
                         Button { if canLaunch, let url = app.safeLaunchURL { model.browser.launch(url) } } label: {
-                            MacAppCard(title: app.title, subtitle: app.safeLaunchURL == nil ? "Secure launch URL unavailable" : (app.description ?? "Web app"), sources: app.logoCandidates, workspace: workspace)
+                            AppCard(title: app.title, subtitle: app.safeLaunchURL == nil ? "Secure launch URL unavailable" : (app.description ?? "Web app"), sources: app.logoCandidates, workspace: workspace)
                         }.disabled(app.safeLaunchURL == nil).accessibilityIdentifier("wapp.\(app.title)")
                     }
                     ForEach(snapshot.agents, id: \.npub) { agent in
                         Button { if canLaunch, let url = agent.safeURL { model.browser.launch(url) } } label: {
-                            MacAppCard(title: snapshot.people.name(agent.npub), subtitle: agent.safeURL == nil ? "Secure launch URL unavailable" : "Dive deeper in Autopilot", person: snapshot.people.person(agent.npub))
+                            AppCard(title: snapshot.people.name(agent.npub), subtitle: agent.safeURL == nil ? "Secure launch URL unavailable" : "Dive deeper in Autopilot", person: snapshot.people.person(agent.npub))
                         }.disabled(agent.safeURL == nil).accessibilityIdentifier("apps.agent.\(agent.npub)")
                     }
                     ForEach(snapshot.napplets) { app in
                         Button { if canLaunch { model.push(.webContent(workspaceId: workspace.id, source: .installedNapplet(key: app.key, title: app.title)), in: .toolbox) } } label: {
-                            MacAppCard(title: app.title, subtitle: "Workspace napplet", symbol: "app.badge")
+                            AppCard(title: app.title, subtitle: "Workspace napplet", symbol: "app.badge")
                         }.accessibilityIdentifier("napplet.\(app.key)")
                     }
                 }.disabled(!canLaunch)
                 RuntimeAppsSection(workspace: workspace, store: store, active: active && permitted, cards: true).disabled(!canLaunch)
                 GenericAppsSection(workspace: workspace, store: store, active: active && permitted, cards: true).disabled(!canLaunch)
-                if model.dailyMetricsVisible(workspace), model.dailyMetricsLast(workspace) { MacAppGrid { dailyMetrics }.disabled(!canLaunch) }
+                if model.dailyMetricsVisible(workspace), model.dailyMetricsLast(workspace) { AppCardGrid { dailyMetrics }.disabled(!canLaunch) }
                 if !model.isUnlocked || !model.canRead || model.navigation.value.accessLost {
                     Text(model.isUnlocked && model.canRead ? "Workspace access is unavailable." : "Unlock to open your apps.").font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
                 }
@@ -367,7 +361,10 @@ struct MacAppsView: View {
                     .disabled(!permitted)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { managing = false } } }
                     .navigationDestination(for: WorkRoute.self) { WorkDestination(route: $0) }
-            }.frame(minWidth: 520, minHeight: 560)
+            }
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 560)
+            #endif
         }
         .task(id: queryContext) { startLaunchers() }
         .onDisappear { launchers.stop() }
@@ -396,7 +393,7 @@ struct MacAppsView: View {
             let napplets = try await store.reader.installedNapplets(connectionId: c, workspaceId: w)
             // Durable identity within each source; equal display names and URLs are not identities.
             var appIDs = Set<String>(), agentIDs = Set<String>(), nappletIDs = Set<String>()
-            return MacAppsSnapshot(apps: apps.filter { appIDs.insert($0.id).inserted },
+            return AppsSnapshot(apps: apps.filter { appIDs.insert($0.id).inserted },
                 agents: agents.filter { agentIDs.insert($0.npub).inserted },
                 napplets: napplets.filter { nappletIDs.insert($0.key).inserted },
                 people: try await store.reader.people(workspaceId: w),
@@ -406,7 +403,7 @@ struct MacAppsView: View {
     }
     private var dailyMetrics: some View {
         Button { if canLaunch { model.openDailyMetrics(in: workspace) } } label: {
-            MacAppCard(title: "Daily Metrics", subtitle: "Your personal daily tracker", symbol: "chart.bar.xaxis")
+            AppCard(title: "Daily Metrics", subtitle: "Your personal daily tracker", symbol: "chart.bar.xaxis")
         }.accessibilityIdentifier("apps.daily-tracker")
     }
     private var refreshKeys: [String] {
@@ -418,7 +415,7 @@ struct MacAppsView: View {
         if let sync = model.sync, let c = model.connection { Task { await sync.refreshPersonalAgentLaunchers(c, workspace, force: force) } }
     }
 }
-private struct MacAppsSnapshot: Equatable, Sendable {
+private struct AppsSnapshot: Equatable, Sendable {
     var apps: [PersonalWappRecord] = []
     var agents: [PersonalAgentLauncher] = []
     var napplets: [InstalledNapplet] = []
@@ -426,7 +423,7 @@ private struct MacAppsSnapshot: Equatable, Sendable {
     var complete = true
 }
 
-struct MacAppGrid<Content: View>: View {
+struct AppCardGrid<Content: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 16)], spacing: 16, content: content)
@@ -434,7 +431,7 @@ struct MacAppGrid<Content: View>: View {
     }
 }
 
-struct MacAppCard: View {
+struct AppCard: View {
     let title: String
     let subtitle: String
     var symbol = "app"
@@ -466,4 +463,3 @@ struct MacAppCard: View {
         .onHover { hovering = $0 }
     }
 }
-#endif

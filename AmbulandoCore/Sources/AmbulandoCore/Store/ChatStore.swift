@@ -46,7 +46,7 @@ public enum OutboxState: String, Sendable, Codable {
     case sending
     /// Network/server problem; retried automatically with backoff using the same frozen request.
     case retrying
-    /// Tower rejected the request permanently; the user chooses retry, edit or discard.
+    /// A failed send waits for explicit retry or, if still unsigned, recovery.
     case failed
 }
 
@@ -75,6 +75,24 @@ public struct OutboxItem: Sendable, Equatable, Identifiable {
     public var artefactContext: Data? = nil
 
     public var target: ChatTarget { ChatTarget(connectionId: connectionId, workspaceId: workspaceId, channelId: channelId, threadId: threadId) }
+    public var canDiscard: Bool { state != .sending && request == nil }
+    public var canRestoreDraft: Bool {
+        canDiscard && artefactContext == nil && attachments.allSatisfy {
+            !$0.staged.isEmpty && ($0.text != nil || $0.mimeType.hasPrefix("image/"))
+        }
+    }
+}
+
+public enum OutboxRemovalError: LocalizedError, Equatable {
+    case sendMayHaveStarted, cannotRestore, draftOccupied
+
+    public var errorDescription: String? {
+        switch self {
+        case .sendMayHaveStarted: "This send may have reached NStack. Retry it to check without creating a duplicate."
+        case .cannotRestore: "This send cannot be restored to the composer."
+        case .draftOccupied: "There is already a draft in this conversation. Your saved send was kept."
+        }
+    }
 }
 
 public struct FeedPost: Sendable, Equatable, Identifiable {
@@ -267,6 +285,16 @@ extension StoreWriter {
         return frozen
     }
 
+    /// Claim the exact frozen request before posting; another action may already have changed its state.
+    public func claimOutboxSend(id: String, request: Data) async throws -> Bool {
+        try db.prepare("UPDATE outbox SET state = ?, updated_at = ? WHERE id = ? AND request = ? AND state IN (?, ?)")
+            .run([.text(OutboxState.sending.rawValue), .text(now()), .text(id), .blob(request),
+                  .text(OutboxState.queued.rawValue), .text(OutboxState.retrying.rawValue)])
+        guard db.changes > 0 else { return false }
+        if let key = try outboxChange(id) { await emit([key]) }
+        return true
+    }
+
     public func markOutbox(id: String, state: OutboxState, status: Int? = nil, code: String? = nil, error: String? = nil,
                            countAttempt: Bool = false) async throws {
         try db.prepare("""
@@ -301,7 +329,8 @@ extension StoreWriter {
     @discardableResult
     public func discardOutbox(id: String, restoreDraft: Bool) async throws -> Bool {
         guard let item = try outboxItem(id) else { return false }
-        guard item.state != .sending else { return false }
+        guard item.canDiscard else { throw OutboxRemovalError.sendMayHaveStarted }
+        if restoreDraft && !item.canRestoreDraft { throw OutboxRemovalError.cannotRestore }
         var kept = false
         try db.transaction {
             if restoreDraft {
@@ -314,7 +343,8 @@ extension StoreWriter {
                 """).run([.text(item.target.draftKey), .text(item.connectionId), .text(item.workspaceId), .text(item.channelId), item.threadId.sql,
                           .text(text), .text(JSONText.mentions(mentions)), .text(draftStamp()), .text(JSONText.attachments(restored)),
                           .int(try nextDraftRevision())])
-                kept = db.changes > 0 && !item.attachments.isEmpty
+                guard db.changes > 0 else { throw OutboxRemovalError.draftOccupied }
+                kept = !item.attachments.isEmpty
             }
             try db.prepare("DELETE FROM outbox WHERE id = ?").run([.text(id)])
         }

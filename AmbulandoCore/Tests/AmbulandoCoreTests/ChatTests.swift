@@ -256,9 +256,14 @@ final class OutboxTests: XCTestCase {
         try await relaunched.store.writer.retryOutbox(id: item.id)
         let retried = try await relaunched.store.reader.outboxItem(id: item.id)
         XCTAssertEqual(retried?.request, first)
-        try await relaunched.store.writer.discardOutbox(id: item.id, restoreDraft: true)
-        let draft = try await relaunched.store.reader.draft(target)
-        XCTAssertEqual(draft?.text, "change this")
+        do {
+            try await relaunched.store.writer.discardOutbox(id: item.id, restoreDraft: true)
+            XCTFail("A frozen request may already have reached NStack")
+        } catch let error as OutboxRemovalError {
+            XCTAssertEqual(error, .sendMayHaveStarted)
+        }
+        let retained = try await relaunched.store.reader.outboxItem(id: item.id)
+        XCTAssertEqual(retained?.request, first)
     }
 
     func testRetryableFailureKeepsConversationOrder() async throws {
@@ -327,13 +332,12 @@ final class OutboxTests: XCTestCase {
         }
     }
 
-    func testEditFailedSendRestoresComposerText() async throws {
-        let h = try await ChatHarness.make()
-        h.tower.inject(.status(400, "validation_error"))
+    func testEditUnsignedSendRestoresComposerText() async throws {
+        let h = try await ChatHarness.make(unlocked: false)
         let me = Mention(type: .person, npub: TestKeys.npub, label: "Me")
         let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "fix @Me", mentions: [me], target: h.target(),
                                                                     connection: h.connection, workspace: h.workspace))
-        try await waitFor { try await h.store.reader.outboxItem(id: item.id)?.state == .failed }
+        await h.engine.waitUntilIdle()
         try await h.store.writer.discardOutbox(id: item.id, restoreDraft: true)
         let draft = try await h.store.reader.draft(h.target())
         XCTAssertEqual(draft?.text, "fix @Me")
@@ -341,6 +345,37 @@ final class OutboxTests: XCTestCase {
         XCTAssertNotNil(draft?.updatedAt)
         let remaining = try await items(h)
         XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testOnlyTheExactFrozenRequestCanBeClaimedOnce() async throws {
+        let h = try await ChatHarness.make(unlocked: false)
+        let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "Saved send", mentions: [], target: h.target(),
+                                                                    connection: h.connection, workspace: h.workspace))
+        let request = Data("frozen request".utf8)
+        _ = try await h.store.writer.freezeOutbox(id: item.id, request: request)
+        let mismatched = try await h.store.writer.claimOutboxSend(id: item.id, request: Data("different request".utf8))
+        let first = try await h.store.writer.claimOutboxSend(id: item.id, request: request)
+        let second = try await h.store.writer.claimOutboxSend(id: item.id, request: request)
+        XCTAssertFalse(mismatched)
+        XCTAssertTrue(first)
+        XCTAssertFalse(second)
+    }
+
+    func testRestoringAnUnsignedSendKeepsAnOccupiedDraftAndTheSend() async throws {
+        let h = try await ChatHarness.make(unlocked: false)
+        let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "Saved send", mentions: [], target: h.target(),
+                                                                    connection: h.connection, workspace: h.workspace))
+        _ = try await h.store.writer.saveDraft(h.target(), Draft(text: "New draft", mentions: []))
+        do {
+            try await h.outbox.discard(item.id, restoreDraft: true)
+            XCTFail("Restore must not delete the saved send when the draft is occupied")
+        } catch let error as OutboxRemovalError {
+            XCTAssertEqual(error, .draftOccupied)
+        }
+        let draft = try await h.store.reader.draft(h.target())
+        let retained = try await h.store.reader.outboxItem(id: item.id)
+        XCTAssertEqual(draft?.text, "New draft")
+        XCTAssertEqual(retained?.body, "Saved send")
     }
 
     func testLockedComposeWaitsForExplicitUnlockAndSurvivesRelaunch() async throws {

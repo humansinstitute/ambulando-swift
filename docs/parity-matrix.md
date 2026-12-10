@@ -245,3 +245,17 @@ under Other ways to connect. iPhone shares the view HTTPS-only; Grandparent Chat
 connection now releases its partitions even after their connection rows were deleted, so re-adding the same NStack in one
 session opens normally. `-AmbulandoMacAddWorkspaceCheck` drives the view through accessibility against a real core NStack
 fixture (synthetic parts are listed in its result). Source delivery does not establish an installed MacBook update.
+
+## Recent Android updates on iPhone
+
+Reference points are Android 0.9.132 and the Swift release sources for iPhone 119 and Mac 227.
+
+| Behavior | Swift implementation and remaining checks |
+| --- | --- |
+| Home and Daily Briefing | Swift's private, verified briefing reader and cached narrative are now available on iPhone Home. Deck remains a separate destination. Goals remain available from the sidebar, and the phone Home omits the Goals cards. |
+| Deck and Solo | The paging Deck honors the workspace Canvas flag, which defaults off. The floating composer and assigned-agent unread indicator use existing Swift code. Note to Self and the assigned agent open their existing channel Deck. |
+| Apps | iPhone uses the shared adaptive Apps cards for WApps, agent links, installed apps, File apps and built-in apps. Open Apps from the workspace sidebar after Routines. Setup and installation remain in Manage apps. The saved Toolbox route still resolves existing links. |
+| Personal Inbox, schema and Topics | The iPhone enters the shared Inbox and NStack Schema views. Cold typed Inbox discovery checks the existing private channel and its grants before reading its rows. The Chief of Staff Topics view reads from the shared tables-only cache and refreshes changed rows. Live capture, agent preparation, approval and handoff each need an authorized account check. |
+| Saved sends | A signed storage denial leaves the attachment and queued item available for explicit retry. Later messages can proceed. Unsigned items can be discarded or restored to an empty draft. Frozen requests retain their exact bytes for idempotent retry. |
+| Workspace switching and ordering | The shared workspace selector lists enabled workspaces and restores their own navigation and data. Phone task comments and expanded agent progress are newest first. |
+| Connection and device differences | iPhone uses the existing HTTPS connection and workspace setup. Swift already renders cached views independently of membership validation, but native writes still wait for revalidation on startup. Android's week-long remembered write readiness, bundled FIPS and Garmin controls are separate implementation gaps. |

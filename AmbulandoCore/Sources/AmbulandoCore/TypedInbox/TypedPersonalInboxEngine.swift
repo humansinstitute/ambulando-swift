@@ -472,10 +472,23 @@ public final class TypedPersonalInboxEngine: PersonalInboxEngine, @unchecked Sen
         // Not approved here yet: nothing to read, nothing to write, and nothing queued is touched.
         guard let tables = await approvedTables() else { return PersonalInboxSyncResult(binding: try await store.reader.personalInboxBinding(try keys), captureCount: 0, proposalCount: 0) }
         let known = try await store.reader.state(channelStateKey())
-        if known == nil && !provisionIfMissing { return PersonalInboxSyncResult(binding: nil, captureCount: 0, proposalCount: 0) }
-        try await ensureProvisioned(assignedCosNpub: assignedCosNpub, assignedCosDisplayName: assignedCosDisplayName, runtimeKind: runtimeKind, reconcileUnassigned: reconcileUnassigned)
-        guard let channelId = await state.realChannelId ?? known else { return PersonalInboxSyncResult(binding: nil, captureCount: 0, proposalCount: 0) }
-        await state.set(channelId)
+        let channelId: String
+        if provisionIfMissing || known != nil {
+            try await ensureProvisioned(assignedCosNpub: assignedCosNpub, assignedCosDisplayName: assignedCosDisplayName,
+                                        runtimeKind: runtimeKind, reconcileUnassigned: reconcileUnassigned)
+            guard let verified = await state.realChannelId else { throw PersonalInboxValidationError("inbox_channel_unverified") }
+            channelId = verified
+        } else {
+            switch try await space.resolve() {
+            case .ready(let channel, _):
+                channelId = channel.id
+                await state.set(channel.id)
+            case .needsProvision:
+                return PersonalInboxSyncResult(binding: nil, captureCount: 0, proposalCount: 0)
+            case .unsafe(let reason):
+                throw PersonalInboxValidationError("inbox_channel_unexpected_grants", message: reason)
+            }
+        }
         var captures = 0, proposals = 0
         for table in TypedInboxTables.names {
             for row in try await tables.rows(table) where row["container_id"]?.text == channelId {

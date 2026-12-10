@@ -23,9 +23,11 @@ struct TabletSidebar: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(sections, id: \.self) { section in
-                    let selected = model.mode == section
+                    let selected = section == .deck ? model.deckDashboardSelected : model.mode == section
                     Button {
-                        if selected { model.popToRoot(section) } else { model.show(section) }
+                        if section == .deck { model.showDeckDashboard() }
+                        else if selected { model.popToRoot(section) }
+                        else { model.show(section) }
                     } label: {
                         Label(section.title, systemImage: section.systemImage)
                             .font(.amb(.body).weight(selected ? .semibold : .regular))

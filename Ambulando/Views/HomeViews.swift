@@ -1,4 +1,3 @@
-#if os(macOS)
 import AmbulandoCore
 import SwiftUI
 
@@ -8,7 +7,8 @@ struct HomeView: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
 
-    var body: some View {
+    private var content: some View {
+        #if os(macOS)
         GeometryReader { geometry in
             let wide = geometry.size.width >= 900
             ScrollView {
@@ -33,6 +33,20 @@ struct HomeView: View {
                 .padding(.horizontal, 24).padding(.vertical, 16)
             }
         }
+        #else
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HomeBriefing(workspace: workspace)
+                HomeLatestUpdates(workspace: workspace, store: store)
+            }
+            .padding(16)
+            .tabletReadingWidth(720)
+        }
+        #endif
+    }
+
+    var body: some View {
+        content
         .background(Amb.card)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home")
@@ -46,6 +60,7 @@ private struct HomeHeading: View {
     }
 }
 
+#if os(macOS)
 /// The three goals in focus are full cards; the next one peeks, quieter but readable. "Show all goals" reveals the rest
 /// in place (no nested scroll), so the briefing and latest chats stay near the top of a narrow Home.
 private enum HomeFocus { static let count = 3; static let shown = 4 }
@@ -237,6 +252,8 @@ struct GoalProgressDots: View {
 }
 
 /// Rick's saved dated paragraphs; journal metadata remains in the private source record.
+#endif
+
 private struct HomeBriefing: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -290,7 +307,7 @@ private struct HomeBriefing: View {
                                 .accessibilityIdentifier("home.briefing.empty")
                             if day == today, let latest = saved.journal.entries.keys.filter({ $0 < today }).max() {
                                 Button("Latest saved briefing: \(GoalFormat.date(latest) ?? latest)") { selectedDay = latest }
-                                    .buttonStyle(.link).font(.amb(.subheadline)).accessibilityIdentifier("home.briefing.stale")
+                                    .buttonStyle(.borderless).font(.amb(.subheadline)).accessibilityIdentifier("home.briefing.stale")
                             }
                         }
                     } else if !current.loading, current.error == nil {
@@ -397,4 +414,3 @@ private struct HomeLatestUpdates: View {
         model.openFiles(workspace, scopeId: nil)
     }
 }
-#endif

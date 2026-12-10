@@ -22,7 +22,7 @@ final class CanvasNapletsUITests: XCTestCase {
 
     func testNapletsAreInteractiveOnTheCanvas() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20))
         app.section("Deck")

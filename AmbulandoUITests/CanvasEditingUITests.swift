@@ -35,7 +35,7 @@ final class CanvasEditingUITests: XCTestCase {
     }
 
     private func openNewCanvas(_ app: XCUIApplication, _ name: String) {
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
         app.section("Deck")
@@ -152,7 +152,7 @@ final class CanvasEditingUITests: XCTestCase {
 
     func testAddMoveResizeRemoveAndRenameOnABoard() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
         app.section("Deck")

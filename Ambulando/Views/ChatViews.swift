@@ -820,6 +820,7 @@ struct OutboxRow: View {
     @Environment(AppModel.self) private var model
     let item: OutboxItem
     let people: PeopleDirectory
+    @State private var confirmingDiscard = false
 
     private var status: (text: String, icon: String, tone: Color) {
         switch item.state {
@@ -847,18 +848,20 @@ struct OutboxRow: View {
                 }
                 Label(status.text, systemImage: status.icon).font(.amb(.caption)).foregroundStyle(status.tone)
                     .accessibilityIdentifier("outbox.status")
-                if item.state == .failed || item.state == .retrying {
-                    HStack(spacing: 16) {
-                        Button(item.state == .failed ? "Retry" : "Retry now") { retry() }.accessibilityIdentifier("outbox.retry")
-                        if item.state == .failed {
-                            Button("Edit") { Task { try? await model.outbox?.discard(item.id, restoreDraft: true) } }
-                                .accessibilityIdentifier("outbox.edit")
-                            Button("Discard", role: .destructive) { Task { try? await model.outbox?.discard(item.id, restoreDraft: false) } }
-                        }
+                HStack(spacing: 16) {
+                    if item.state == .failed || item.state == .retrying {
+                        Button(item.state == .failed ? "Retry" : "Retry now") { retry() }
+                            .accessibilityIdentifier("outbox.retry")
                     }
-                    .font(.amb(.caption).weight(.semibold))
-                    .buttonStyle(.borderless)
+                    if item.canRestoreDraft {
+                        Button("Edit") { remove(restoreDraft: true) }.accessibilityIdentifier("outbox.edit")
+                    }
+                    if item.canDiscard {
+                        Button("Discard", role: .destructive) { confirmingDiscard = true }
+                    }
                 }
+                .font(.amb(.caption).weight(.semibold))
+                .buttonStyle(.borderless)
             }
             Spacer(minLength: 0)
             SyncDot(state: item.state == .failed ? .failed : .pending).padding(.top, 4)
@@ -867,6 +870,18 @@ struct OutboxRow: View {
         .background(item.state == .failed ? Amb.destructiveBackground.opacity(0.5) : Color.clear)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("outbox.row")
+        .confirmationDialog("Discard this saved send?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { remove(restoreDraft: false) }
+        }
+    }
+
+    private func remove(restoreDraft: Bool) {
+        guard let outbox = model.outbox, model.connection?.id == item.connectionId,
+              model.selectedWorkspaceId == item.workspaceId else { return }
+        Task {
+            do { try await outbox.discard(item.id, restoreDraft: restoreDraft) }
+            catch { model.notice = error.localizedDescription }
+        }
     }
 
     private func retry() {

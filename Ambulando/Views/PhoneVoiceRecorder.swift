@@ -268,10 +268,7 @@ final class PhoneVoiceRecorder {
             self.event?(.interrupted(message))
         }
     }
-    deinit {
-        timer?.invalidate()
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
-    }
+    isolated deinit { detachCallbacks() }
 }
 
 struct PhoneVoiceRecorderView: View {

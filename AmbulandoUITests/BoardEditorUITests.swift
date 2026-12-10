@@ -9,7 +9,7 @@ final class BoardEditorUITests: XCTestCase {
 
     private func launch(reset: Bool, extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture"] + (reset ? ["-AmbulandoFixtureReset"] : []) + extra
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas"] + (reset ? ["-AmbulandoFixtureReset"] : []) + extra
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20))
         return app

@@ -5,7 +5,7 @@ final class NavigationStripUITests: XCTestCase {
     func testWholeStripScrollsAndNavigationResets() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-sections.chat", "YES", "-sections.agents", "YES", "-sections.context", "YES"]
         app.launch()
         let home = app.buttons["section.home"].firstMatch
         XCTAssertTrue(home.waitForExistence(timeout: 20))
@@ -16,14 +16,30 @@ final class NavigationStripUITests: XCTestCase {
         XCTAssertTrue(home.isSelected)
         strip.swipeLeft()
         XCTAssertFalse(home.isHittable, "Home scrolls away with the controls")
-        let toolbox = app.buttons["section.toolbox"].firstMatch
-        XCTAssertTrue(toolbox.isHittable)
-        toolbox.tap()
+        let files = app.buttons["section.files"].firstMatch
+        XCTAssertTrue(files.isHittable)
+        files.tap()
         XCTAssertTrue(home.waitForExistence(timeout: 5))
         XCTAssertTrue(home.isHittable, "actual navigation resets strip left")
         XCTAssertFalse(home.isSelected)
         home.tap()
         XCTAssertTrue(home.isSelected)
+    }
+
+    func testHomeDeckAndAppsHaveDistinctDestinations() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launch()
+        app.section("Home")
+        XCTAssertTrue(app.descendants(matching: .any)["home.briefing"].firstMatch.waitForExistence(timeout: 15))
+        app.section("Deck")
+        XCTAssertTrue(app.buttons["deck.fab.new"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["deck.page.canvas"].exists)
+        app.section("Apps")
+        XCTAssertTrue(app.buttons["apps.manage"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["apps.workspace-report"].exists)
+        XCTAssertFalse(app.buttons["section.toolbox"].exists)
     }
 
     /// Run on both iPhone and iPad; compact uses the strip, wide uses the tablet sidebar.

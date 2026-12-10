@@ -34,7 +34,17 @@ final class DeckComposeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
         app.launch()
-        app.selectSidebarChannel("design")
+        app.openSidebar()
+        let design = app.buttons["sidebar.channel.design"].firstMatch
+        if !design.exists {
+            let scope = app.buttons["sidebar.collapse.Ambulando"].firstMatch
+            XCTAssertTrue(scope.waitForExistence(timeout: 10))
+            if scope.label.hasPrefix("Expand") { scope.tap() }
+        }
+        let sidebar = app.scrollViews["sidebar.scroll"].firstMatch
+        for _ in 0..<3 where !design.isHittable { sidebar.swipeUp() }
+        XCTAssertTrue(design.isHittable)
+        design.tap()
         let fab = app.buttons["deck.fab.new"].firstMatch
         for card in ["inbox", "recent"] {
             app.deckCard(card)
@@ -60,6 +70,7 @@ final class DeckComposeUITests: XCTestCase {
         app.launch()
         app.openSidebar()
         app.buttons["sidebar.home"].firstMatch.tap()
+        app.section("Deck")
         let fab = app.buttons["deck.fab.new"].firstMatch
         XCTAssertTrue(fab.waitForExistence(timeout: 10))
         fab.tap()

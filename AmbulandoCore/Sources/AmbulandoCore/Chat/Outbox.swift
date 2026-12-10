@@ -248,12 +248,21 @@ public struct OutboxSender: Sendable {
                         if !Task.isCancelled { try? await store.writer.markOutbox(id: item.id, state: .queued, code: Self.waitingCode, error: Self.waitingMessage) }
                         throw CancellationError()
                     }
-                    let permanent = error is FileTransferError
+                    let denied: Bool
+                    switch error {
+                    case TowerError.http(403, _, let stage): denied = stage != "upload"
+                    case let error as FreshCoreError: denied = error.status == 403
+                    default: denied = false
+                    }
+                    let permanent = denied || error is FileTransferError
+                    let message = (error as? LocalizedError)?.errorDescription ?? Self.networkMessage(error)
                     try await store.writer.markOutbox(id: item.id, state: permanent ? .failed : .retrying,
-                                                      error: "Attachment upload: " + ((error as? LocalizedError)?.errorDescription ?? Self.networkMessage(error)),
+                                                      status: denied ? 403 : nil, error: "Attachment upload: " + message,
                                                       countAttempt: true)
-                    blocked.insert(conversation)
-                    if !permanent { nextRetry = min(nextRetry ?? .max, item.attempts + 1) }
+                    if !permanent {
+                        blocked.insert(conversation)
+                        nextRetry = min(nextRetry ?? .max, item.attempts + 1)
+                    }
                     continue
                 }
                 let inherited = ready.threadId == nil ? nil : try await store.reader.thread(workspaceId: ready.workspaceId, id: ready.threadId!)?.inheritedAgentRecipient
@@ -263,7 +272,7 @@ public struct OutboxSender: Sendable {
             }
             guard let request else { continue }
             guard try await admitted(item) else { continue }
-            try await store.writer.markOutbox(id: item.id, state: .sending, status: item.lastStatus, code: item.lastCode, error: item.lastError)
+            guard try await store.writer.claimOutboxSend(id: item.id, request: request) else { continue }
             let exchanged: Result<(status: Int, body: Data), Error>
             do {
                 let path = try TowerAPI.base(item.workspaceId) + "/channels/" + TowerAPI.uuid(item.channelId) + "/messages"

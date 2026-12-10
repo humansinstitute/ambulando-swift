@@ -52,6 +52,13 @@ extension XCUIApplication {
 
     /// Opens a section from the bottom bar (Deck, Chat, Tasks, Docs, Files, Agents, Context, Toolbox).
     @MainActor func section(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        if ["toolbox", "apps"].contains(name.lowercased()) {
+            openSidebar()
+            let apps = buttons["sidebar.apps"].firstMatch
+            XCTAssertTrue(apps.waitForExistence(timeout: 10), file: file, line: line)
+            apps.tap()
+            return
+        }
         let button = buttons["section.\(name.lowercased())"].firstMatch
         XCTAssertTrue(button.waitForExistence(timeout: 10), "section \(name) in the bar", file: file, line: line)
         let strip = descendants(matching: .any)["section.bar"].firstMatch

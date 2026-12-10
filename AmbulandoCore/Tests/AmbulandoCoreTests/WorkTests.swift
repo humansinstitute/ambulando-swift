@@ -697,6 +697,30 @@ final class WorkTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: h.staging.appendingPathComponent(attachment.staged).path))
     }
 
+    func testDeniedAttachmentKeepsStagedBytesAndDoesNotBlockTheNextSend() async throws {
+        let h = try await WorkHarness.make()
+        let png = try ImagePrivacy.strippedPNG(SamplePixels.jpegWithEXIF())
+        let attachment = try ImagePrivacy.stage(png, in: h.staging, filename: "denied.png")
+        let transport = StubTransport { request in
+            if request.url?.path.hasSuffix("/storage/prepare") == true { return (403, ["code": "storage_forbidden"]) }
+            return try h.transport.handlerResult(request)
+        }
+        let sender = OutboxSender(store: h.store, engine: h.engine, identity: h.chat.identity, transport: transport, staging: h.staging)
+        let target = h.chat.target()
+        let denied = try await h.store.writer.enqueueSend(target: target, origin: h.connection.origin,
+            signerNpub: h.connection.signerNpub, appNpub: h.workspace.appNpub, body: "Denied", mentions: [], attachments: [attachment])
+        _ = try await h.store.writer.enqueueSend(target: target, origin: h.connection.origin,
+            signerNpub: h.connection.signerNpub, appNpub: h.workspace.appNpub, body: "Still send", mentions: [])
+        try await sender.drain(h.connection)
+
+        let remaining = try await h.store.reader.outbox(target: target)
+        XCTAssertEqual(remaining.map(\.id), [denied.id])
+        XCTAssertEqual(remaining.first?.state, .failed)
+        XCTAssertEqual(remaining.first?.lastStatus, 403)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: h.staging.appendingPathComponent(attachment.staged).path))
+        XCTAssertEqual(h.chat.tower.recordedPosts.count, 1)
+    }
+
     // MARK: Search
 
     func testLocalSearchIsWorkspaceScopedAndInjectionSafe() async throws {

@@ -118,7 +118,7 @@ struct MacWorkspaceShell: View {
             }
         case .toolbox:
             SectionStack(section: section, path: $model.toolboxPath, showSettings: $ui.showSettings, contextBar: false, banner: { banners }) {
-                workspaceSurface { MacAppsView(workspace: $0, store: $1) }
+                workspaceSurface { AppsView(workspace: $0, store: $1) }
             }
         }
     }

@@ -8,13 +8,7 @@ struct RuntimeAppsSection: View {
     var active = true
     var management = false
     var cards = false
-    private var showsManagement: Bool {
-        #if os(macOS)
-        management
-        #else
-        true
-        #endif
-    }
+    private var showsManagement: Bool { management }
     @Environment(\.scenePhase) private var scenePhase
     @State private var refresh = 0
     @State private var apps = LiveQuery<[RuntimeInstallation]>(initial:[])
@@ -31,12 +25,11 @@ struct RuntimeAppsSection: View {
                     Button("Refresh apps", systemImage: "arrow.clockwise") { refresh += 1 }.labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
             }
-            #if os(macOS)
             if cards {
-                MacAppGrid {
+                AppCardGrid {
                     ForEach(apps.value) { app in
                         Button { open(app) } label: {
-                            MacAppCard(title: app.manifest.title, subtitle: app.pendingManifest == nil ? "Workspace app" : "Update available", textIcon: app.manifest.icon)
+                            AppCard(title: app.manifest.title, subtitle: app.pendingManifest == nil ? "Workspace app" : "Update available", textIcon: app.manifest.icon)
                         }.accessibilityIdentifier("runtime.app.\(app.id)")
                     }
                 }
@@ -45,11 +38,6 @@ struct RuntimeAppsSection: View {
                 Button { open(app) } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
             }
             }
-            #else
-            ForEach(apps.value) { app in
-                Button { open(app) } label: { Label(app.manifest.title,systemImage:"app").badge(app.pendingManifest == nil ? 0 : 1) }.buttonStyle(.borderless).accessibilityIdentifier("runtime.app.\(app.id)")
-            }
-            #endif
             if showsManagement {
                 if apps.value.isEmpty { Text("Your bot can publish an app here for you. Shared access to an app does not grant access to its records.").font(.amb(.caption)).foregroundStyle(.secondary) }
                 DisclosureGroup("Reconnect a removed app") {

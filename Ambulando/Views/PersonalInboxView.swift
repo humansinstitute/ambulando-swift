@@ -17,6 +17,7 @@ private struct PersonalInboxViewSnapshot: Sendable, Equatable {
 /// - Chat icon hands off to a new contextual thread in the viewer's canonical CoS DM.
 struct PersonalInboxView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     let workspace: WorkspaceRecord
     let store: LocalStore
 
@@ -37,6 +38,8 @@ struct PersonalInboxView: View {
     @State private var targetResolved = false
     /// Typed workspaces only: what the workspace's own App Data installation says about the Inbox (nil until first read).
     @State private var typedState: TypedInboxState?
+    @State private var hydrated = false
+    @State private var refreshing = false
     @State private var reviewOpen = false
 
     enum InboxTab: String, CaseIterable {
@@ -136,17 +139,19 @@ struct PersonalInboxView: View {
                 return PersonalInboxViewSnapshot(binding: binding, active: active, agents: agents, enrolledNpubs: enrolled)
             }
             consumeCaptureRequest()
-            if let target, target.typed != nil { typedState = await model.refreshTypedInboxState(target) }
             model.openAgents(workspace, channelIds: []) // targeted: the roster that says whether the CoS is enrolled here
             // Cached cards are already showing; this targeted read and any queued work run in the background.
             // An assigned Chief of Staff with no Inbox binding yet is provisioned from that assignment, never asked for again.
             await refreshCos()
-            if let target, let message = try? await model.syncPersonalInbox(target, provisionIfMissing: cos.reconcile && cos.isAssigned) { statusNotice = message }
+            await refreshInbox(provisionIfMissing: cos.reconcile && cos.isAssigned)
             // The assignment may have changed in Settings (or on another device): refresh it, then follow it.
             let before = cos
             await model.chiefOfStaffModel(for: workspace)?.refresh()
             await refreshCos()
-            if cos != before, cos.reconcile, let target, let message = try? await model.syncPersonalInbox(target, provisionIfMissing: cos.isAssigned) { statusNotice = message }
+            if cos != before, cos.reconcile { await refreshInbox(provisionIfMissing: cos.isAssigned) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await refreshInbox() } }
         }
         .task(id: snap.binding) { await refreshCos() }
         .task(id: "\(cos.npub ?? "")|\(cos.runtimeKind ?? "")|\(snap.enrolledNpubs.sorted())") { await bindEnrolledRuntime() }
@@ -196,6 +201,24 @@ struct PersonalInboxView: View {
         }
         .sheet(isPresented: $settingsOpen) {
             if let connection = model.connection { WorkspaceManagementView(workspace: workspace, connection: connection) }
+        }
+    }
+
+    private func refreshInbox(provisionIfMissing: Bool = false) async {
+        guard !refreshing, let target, target.isCurrent, model.personalInboxSelected else { return }
+        refreshing = true
+        defer { refreshing = false }
+        if target.typed != nil { typedState = await model.refreshTypedInboxState(target) }
+        do {
+            let notice = try await model.syncPersonalInbox(target, provisionIfMissing: provisionIfMissing)
+            let hydrated = await target.sender.hydrated
+            guard !Task.isCancelled, target.isCurrent else { return }
+            statusNotice = notice
+            self.hydrated = hydrated
+        } catch is CancellationError {
+        } catch {
+            guard target.isCurrent else { return }
+            statusNotice = PersonalInboxSender.describe(error)
         }
     }
 
@@ -250,7 +273,7 @@ struct PersonalInboxView: View {
             tabButton(title: "Active (\(snap.active.count))", target: .active, id: "inbox.tab.active")
             tabButton(title: tab == .processed ? "Processed (\(processedQuery.value.count))" : "Processed", target: .processed, id: "inbox.tab.processed")
             Button {
-                perform { model, target in try await model.syncPersonalInbox(target) }
+                Task { await refreshInbox() }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.amb(.subheadline).weight(.semibold))
@@ -259,7 +282,7 @@ struct PersonalInboxView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(target == nil)
+            .disabled(target == nil || refreshing)
             .help("Refresh Inbox")
             .accessibilityLabel("Refresh Inbox")
             .accessibilityIdentifier("inbox.refresh")
@@ -417,7 +440,8 @@ struct PersonalInboxView: View {
                         .foregroundStyle(Amb.primaryText)
                         .accessibilityIdentifier("inbox.typedReview")
                 } else {
-                    Button("Check again") { Task { @MainActor in typedState = await model.refreshTypedInboxState(target); _ = try? await model.syncPersonalInbox(target) } }
+                    Button("Check again") { Task { await refreshInbox() } }
+                        .disabled(refreshing)
                         .font(.amb(.footnote).weight(.semibold))
                         .buttonStyle(.plain)
                         .foregroundStyle(Amb.mutedForeground)
@@ -466,11 +490,13 @@ struct PersonalInboxView: View {
                     Image(systemName: "tray")
                         .font(.system(size: 32))
                         .foregroundStyle(Amb.mutedForeground)
-                    Text("Your Inbox is clear")
+                    let checked = query.loaded && hydrated && (!isTyped || typedReady) && statusNotice == nil &&
+                        model.syncError(forKey: PersonalInboxSender.key) == nil
+                    Text(checked ? "Your Inbox is clear" : refreshing ? "Checking Inbox…" : "Inbox hasn’t been checked")
                         .font(.amb(.headline))
                         .foregroundStyle(Amb.foreground)
                         .accessibilityIdentifier("inbox.empty")
-                    Text("Click + to capture a thought without deciding where it belongs.")
+                    Text("Use Capture to save a thought without deciding where it belongs.")
                         .font(.amb(.footnote))
                         .foregroundStyle(Amb.mutedForeground)
                 }

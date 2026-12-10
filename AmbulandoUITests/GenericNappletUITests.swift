@@ -34,9 +34,11 @@ import XCTest
         // Fixture workspace identity comes from the live native sample connection, not a network account.
         // Use UUID fallback in the picker so the test does not assume a workspace identifier.
         for id in codeIDs {
+            app.buttons["apps.manage"].tap()
             XCTAssertTrue(app.buttons["generic.add"].waitForExistence(timeout:15)); app.buttons["generic.add"].tap()
             let input = app.textFields["generic.file-link"]; XCTAssertTrue(input.waitForExistence(timeout:10)); input.tap(); input.typeText(id)
             app.buttons["generic.verify"].tap(); XCTAssertTrue(app.buttons["generic.install"].waitForExistence(timeout:15)); app.buttons["generic.install"].tap()
+            app.navigationBars["Manage apps"].buttons["Done"].tap()
             XCTAssertTrue(app.buttons["generic.app.\(id)"].waitForExistence(timeout:15),app.debugDescription)
         }
         func open(_ id:String,approve:Bool) {
@@ -48,7 +50,7 @@ import XCTest
             XCTAssertTrue(app.buttons["generic.menu"].waitForExistence(timeout:15)); XCTAssertTrue(app.webViews.buttons["Save"].waitForExistence(timeout:15),app.debugDescription)
             XCTAssertTrue(app.webViews.staticTexts["ready"].waitForExistence(timeout:15),app.debugDescription)
         }
-        func close() { app.buttons["generic.menu"].tap(); app.buttons["Close"].tap(); XCTAssertTrue(app.buttons["generic.add"].waitForExistence(timeout:10),"Close must pop the single selected app to Apps, without exposing another app route") }
+        func close() { app.buttons["generic.menu"].tap(); app.buttons["Close"].tap(); XCTAssertTrue(app.buttons["apps.manage"].waitForExistence(timeout:10),"Close must pop the single selected app to Apps, without exposing another app route") }
         for (index,id) in codeIDs.enumerated() {
             open(id,approve:true)
             app.webViews.buttons["Save"].tap()

@@ -34,7 +34,7 @@ extension MacThreadRegression {
         defer { window.orderOut(nil) }
         func mount(_ width: CGFloat) async {
             window.setContentSize(NSSize(width: width, height: 760))
-            window.contentView = NSHostingView(rootView: MacAppsView(workspace: workspace, store: store).environment(model).environment(\.scenePhase, .active))
+            window.contentView = NSHostingView(rootView: AppsView(workspace: workspace, store: store).environment(model).environment(\.scenePhase, .active))
             window.makeKeyAndOrderFront(nil)
             await settle()
         }

@@ -10,13 +10,7 @@ struct GenericAppsSection: View {
     var active = true
     var management = false
     var cards = false
-    private var showsManagement: Bool {
-        #if os(macOS)
-        management
-        #else
-        true
-        #endif
-    }
+    private var showsManagement: Bool { management }
     @Environment(\.scenePhase) private var scenePhase
     @State private var verifiedEntries: [String: Entry] = [:]
     @State private var verifiedContext: [String] = []
@@ -58,12 +52,11 @@ struct GenericAppsSection: View {
                     Button("Refresh", systemImage:"arrow.clockwise") { refreshing += 1 }.labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
             }
-            #if os(macOS)
             if cards {
-                MacAppGrid {
+                AppCardGrid {
                     ForEach(apps) { app in
                         Button { model.push(.file(workspaceId: workspace.id, fileId: app.id), in: model.mode) } label: {
-                            MacAppCard(title: app.binding.title, subtitle: "Personal File app", textIcon: app.binding.icon)
+                            AppCard(title: app.binding.title, subtitle: "Personal File app", textIcon: app.binding.icon)
                         }.accessibilityIdentifier("generic.app.\(app.id)")
                     }
                 }
@@ -74,13 +67,6 @@ struct GenericAppsSection: View {
                 }.buttonStyle(.borderless).accessibilityIdentifier("generic.app.\(app.id)")
             }
             }
-            #else
-            ForEach(apps) { app in
-                Button { model.push(.file(workspaceId:workspace.id,fileId:app.id),in:model.mode) } label: {
-                    HStack { Text(app.binding.icon); Text(app.binding.title); Spacer(); Image(systemName:"chevron.right") }
-                }.buttonStyle(.borderless).accessibilityIdentifier("generic.app.\(app.id)")
-            }
-            #endif
             if showsManagement {
                 Text("Install an existing NStack HTML File. Apps use personal File pins; removing an app keeps its Files and history.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
@@ -92,25 +78,17 @@ struct GenericAppsSection: View {
             let c = model.connection?.id ?? "", includeEpoch = cards
             pins.start(store:store,matches:{ ($0.workspaceId == workspace.id && [.pins,.access].contains($0.table)) || (includeEpoch && $0.table == .appState) }) {
                 let revision = try await store.reader.genericFilePinsRevision(connectionId:c,workspaceId:workspace.id)
-                #if os(macOS)
                 if includeEpoch { return "\(revision):\(try await store.reader.state("local-content.epoch") ?? "")" }
-                #endif
                 return String(revision)
             }
         }
         .task(id:context) {
             apps = []; guard active, scenePhase == .active, let c = model.connection, let sync = model.sync, model.canRead else { return }
             var cacheContext = [c.id, c.origin, c.signerNpub, workspace.id, model.selectedWorkspaceBoundary?.id ?? "", String(model.wikiContextEpoch), String(refreshing)]
-            #if os(macOS)
             if cards { cacheContext.append(pins.value) }
-            #endif
             if cacheContext != verifiedContext { verifiedEntries = [:]; verifiedContext = cacheContext }
             let boundary = context
-            #if os(macOS)
             if !cards { await sync.refreshPins(c, workspace) }
-            #else
-            await sync.refreshPins(c, workspace)
-            #endif
             var verified: [Entry] = []
             var all:[PinRecord] = [], cursor = ""
             do {
@@ -122,7 +100,6 @@ struct GenericAppsSection: View {
                 }
             } catch { return }
             let order = Dictionary(all.sorted(by: PinRecord.displayOrder).enumerated().map { ($0.element.resourceId, $0.offset) }, uniquingKeysWith: min)
-            #if os(macOS)
             // Publish all already verified local launchers before asking for any uncached File.
             // This reuses the host's encrypted, full-boundary content cache; it grants no runtime authority.
             if cards {
@@ -142,7 +119,6 @@ struct GenericAppsSection: View {
                 guard !Task.isCancelled, context == boundary else { return }; apps = verified.sorted { (order[$0.id] ?? Int.max) < (order[$1.id] ?? Int.max) }
                 await sync.refreshPins(c, workspace)
             }
-            #endif
             for pin in all.sorted(by:PinRecord.displayOrder) {
                 if verified.contains(where: { $0.id == pin.resourceId }) { continue }
                 guard !Task.isCancelled, context == boundary else { return }

@@ -167,18 +167,16 @@ final class BrowserUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["#general"].waitForExistence(timeout: 10), "Ambulando returns to the same channel")
     }
 
-    /// Deck → Hello and Links → Apps opens the WApp as a browser tab with `window.nostr`; **Ambulando** returns to the
-    /// same Deck card, and launching the app again shows its existing tab rather than a new one.
-    func testDeckAppLaunchesInTheSignedBrowserAndReturnsToTheDeckCard() {
+    /// Apps opens the WApp in the signed browser and reuses its tab after returning.
+    func testAppLaunchesInTheSignedBrowserAndReturnsToApps() {
         let app = XCUIApplication()
         app.launchArguments = ["-AmbulandoUITestFixture", "-appearance", "light", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.staticTexts["Sample data on this iPhone. Not connected to a Tower."].waitForExistence(timeout: 15))
-        app.section("Deck")
-        app.deckCard("hello")
-        let launcher = app.buttons["deck.app.Sample Artifacts"].firstMatch
+        app.section("Apps")
+        let launcher = app.buttons["wapp.Sample Artifacts"].firstMatch
         XCTAssertTrue(launcher.waitForExistence(timeout: 15), "the WApp is listed under Apps")
-        XCTAssertFalse(app.buttons["deck.app.Legacy tool"].exists, "a WApp without HTTPS is not offered")
+        XCTAssertFalse(app.buttons["wapp.Legacy tool"].isEnabled, "a WApp without HTTPS cannot launch")
         launcher.tap()
 
         // The browser, not the sandboxed labelled view: the page gets window.nostr and signing asks first.
@@ -190,14 +188,14 @@ final class BrowserUITests: XCTestCase {
         XCTAssertTrue(allow.waitForExistence(timeout: 10), "the WApp asks before it sees the key")
         allow.tap()
         XCTAssertTrue(webText(app, "pubkey ").waitForExistence(timeout: 10))
-        capture(app, "deck-app-browser")
+        capture(app, "apps-browser")
 
-        // Back to Ambulando: the same Deck card, with the tab still open.
+        // Back to the same Apps launcher, with the tab still open.
         app.buttons["browser.return"].tap()
-        XCTAssertTrue(launcher.waitForExistence(timeout: 10), "returns to Hello and Links")
-        XCTAssertTrue(app.buttons["section.deck"].isSelected && launcher.isHittable, "the Deck section and card are kept")
+        XCTAssertTrue(launcher.waitForExistence(timeout: 10), "returns to Apps")
+        XCTAssertTrue(launcher.isHittable)
         XCTAssertEqual(app.buttons["browser.open"].firstMatch.label, "Browser, 1 open tab")
-        capture(app, "deck-app-returned")
+        capture(app, "apps-returned")
 
         // Launching it again shows the same tab and page.
         launcher.tap()

@@ -1475,6 +1475,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
 
     private func workspace(_ id: String, _ label: String) -> [String: Any] {
         ["identity": WorkspaceReportFixture.enabled && id == Self.studio ? WorkspaceReportFixture.identity : (NappletRuntimeFixture.enabled ? ["workspace_id":id,"app_npub":Self.appNpub,"workspace_owner_npub":Self.ana,"tower_service_npub":Self.appNpub,"workspace_service_npub":Self.appNpub] : ["workspace_id": id, "app_npub": Self.appNpub, "workspace_owner_npub": (briefing != nil || Self.typedInboxOwner) && id == Self.studio ? actorNpub : Self.ana]), "label": label, "slug": label.lowercased(),
+         "metadata": ["feature_flags": ["canvas": ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureCanvas")]],
          "tower_base_url": FixtureEnvironment.origin, "membership": ["role": "member"]]
     }
     private func scope(_ id: String, _ w: String, _ name: String) -> [String: Any] {

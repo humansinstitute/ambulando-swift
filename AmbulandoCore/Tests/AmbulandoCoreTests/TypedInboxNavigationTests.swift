@@ -19,6 +19,22 @@ final class TypedInboxNavigationTests: XCTestCase {
     private let ids = (inboxScope: "b0000000-0000-4000-8000-000000000001", ownScope: "b0000000-0000-4000-8000-000000000002", home: "b0000000-0000-4000-8000-000000000003",
                        inboxChannel: "c0000000-0000-4000-8000-000000000001", general: "c0000000-0000-4000-8000-000000000002", mine: "c0000000-0000-4000-8000-000000000003")
 
+    func testASecondDeviceReadsTheExistingInboxWithoutProvisioning() async throws {
+        let first = try await TypedHarness()
+        try await first.queueCapture("cold-inbox", "Capture from another device")
+        _ = try await first.drain()
+        let second = try await TypedHarness(sharing: first)
+        let writes = first.port.writes
+        let bindingBeforeSync = try await second.store.reader.personalInboxBinding(second.keys)
+        XCTAssertNil(bindingBeforeSync)
+
+        try await second.sync()
+
+        let cards = try await second.activeCards()
+        XCTAssertEqual(cards.map(\.sourceBody), ["Capture from another device"])
+        XCTAssertEqual(first.port.writes, writes)
+    }
+
     func testTheTypedInboxChannelAndItsScopeAreNotOrdinaryNavigation() {
         let scopes = [scope(ids.inboxScope, "Inbox"), scope(ids.home, "Home")]
         let channels = [channel(ids.inboxChannel, scope: ids.inboxScope, name: "Inbox", metadata: inboxMeta), channel(ids.general, scope: ids.home, name: "general")]

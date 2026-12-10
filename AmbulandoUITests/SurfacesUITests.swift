@@ -10,7 +10,7 @@ final class SurfacesUITests: XCTestCase {
     private func launch(reset: Bool = true) -> XCUIApplication {
         let app = XCUIApplication()
         // These navigation tests explicitly enable the optional Chat, Agents and Context controls.
-        app.launchArguments = ["-AmbulandoUITestFixture", "-sections.chat", "YES", "-sections.agents", "YES", "-sections.context", "YES"] + (reset ? ["-AmbulandoFixtureReset"] : [])
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-sections.chat", "YES", "-sections.agents", "YES", "-sections.context", "YES"] + (reset ? ["-AmbulandoFixtureReset"] : [])
         app.launch()
         XCTAssertTrue(app.staticTexts["Sample data on this iPhone. Not connected to a Tower."].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
@@ -121,7 +121,7 @@ final class SurfacesUITests: XCTestCase {
         openSurface(app, "toolbox")
         let wapp = app.buttons["wapp.Timesheets"].firstMatch
         XCTAssertTrue(wapp.waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["Not opened: its address is not HTTPS"].exists)
+        XCTAssertFalse(app.buttons["wapp.Legacy tool"].isEnabled)
         capture(app, "toolbox")
         // A WApp opens as an in-app browser tab; Ambulando returns to the Toolbox.
         wapp.tap()

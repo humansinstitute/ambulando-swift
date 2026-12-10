@@ -6,7 +6,7 @@ final class InstalledNappletUITests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
     func testInstalledRegisterSavesReopensAndExplicitRefreshDiscardsOnlyUnsavedDraft() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20))
         app.section("Toolbox")
@@ -51,7 +51,7 @@ final class InstalledNappletUITests: XCTestCase {
     }
     func testDeniedSnapshotDestroysTheLiveDocumentAndClearsLauncher() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20))
         app.section("Toolbox")
@@ -69,7 +69,7 @@ final class InstalledNappletUITests: XCTestCase {
 
     func testConflictReauthorizesAndRetainsTheOriginalUnsavedNoteUntilDiscard() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20)); app.section("Toolbox")
         let launcher = app.buttons["napplet.project_register"].firstMatch
@@ -91,7 +91,7 @@ final class InstalledNappletUITests: XCTestCase {
 
     func testNarrowedFieldsDestroyTheOldDocumentAndCreateANewSession() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20)); app.section("Toolbox")
         let launcher = app.buttons["napplet.project_register"].firstMatch
@@ -109,7 +109,7 @@ final class InstalledNappletUITests: XCTestCase {
 
     func testPersonalWappAndCanvasHtmlKeepTheirSeparateLaunchAndSandboxPaths() {
         let app = XCUIApplication()
-        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureReset"]
+        app.launchArguments = ["-AmbulandoUITestFixture", "-AmbulandoFixtureCanvas", "-AmbulandoFixtureReset"]
         app.launch()
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 20)); app.section("Toolbox")
         let wapp = app.buttons["wapp.Timesheets"].firstMatch
