@@ -1010,3 +1010,333 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         await engine.shutdown()
     }
 }
+
+// MARK: - WP2 follow-up: Tower agent-activity v2 lifecycle per chat job
+
+/// Tower-faithful fake of `agent-activities` (contract: tower docs/design/agent_activity_turn_contract.md):
+/// greater sequence required, terminal is final, immutable turn/session, v2 lease epoch/sequence, single-use resume challenge.
+private final class FakeTowerActivities: @unchecked Sendable {
+    struct Snapshot { var state: String; var sequence: Int; var turnId: String; var sessionId: String; var epoch: Int; var leaseSequence: Int; var expired: Bool }
+    private let lock = NSLock()
+    private var rows: [String: Snapshot] = [:]
+    private(set) var puts: [[String: Any]] = []
+    private(set) var leaseCalls: [[String: Any]] = []
+    var failPuts = 0
+    var expireNextRenew = false
+    private var challenge: String?
+
+    func record(_ path: String) -> String? {
+        let parts = path.split(separator: "/").map(String.init)
+        guard let i = parts.firstIndex(of: "agent-activities"), i + 1 < parts.count else { return nil }
+        return parts[i + 1]
+    }
+
+    func handle(_ req: LocalHTTPTestServer.RecordedRequest, path: String) -> LocalHTTPTestServer.HTTPResponse? {
+        guard path.contains("/agent-activities/"), let id = record(path) else { return nil }
+        let body = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+        lock.lock(); defer { lock.unlock() }
+        func snap(_ s: Snapshot) -> [String: Any] { ["state": s.state, "sequence": s.sequence, "lease_epoch": s.epoch, "lease_sequence": s.leaseSequence, "turn_id": s.turnId] }
+        if req.method == "PUT" {
+            puts.append(body)
+            if failPuts > 0 { failPuts -= 1; return .json(503, ["error": "unavailable"]) }
+            let seq = body["sequence"] as? Int ?? -1, state = body["state"] as? String ?? ""
+            let turn = body["turn_id"] as? String ?? "", session = body["session_id"] as? String ?? ""
+            if var cur = rows[id] {
+                if cur.turnId != turn { return .json(409, ["code": "agent_activity_turn_identity_mismatch", "current": snap(cur)]) }
+                if ["completed", "failed", "cancelled"].contains(cur.state) {
+                    return cur.state == state && cur.sequence == seq ? .json(200, ["agent_activity": snap(cur), "idempotent": true]) : .json(409, ["code": "agent_activity_terminal", "current": snap(cur)])
+                }
+                if seq <= cur.sequence { return .json(409, ["code": "stale_agent_activity_sequence", "current": snap(cur)]) }
+                cur.state = state; cur.sequence = seq; rows[id] = cur
+                return .json(200, ["agent_activity": snap(cur)])
+            }
+            let created = Snapshot(state: state, sequence: seq, turnId: turn, sessionId: session, epoch: 1, leaseSequence: 0, expired: false)
+            rows[id] = created
+            return .json(201, ["agent_activity": snap(created)])
+        }
+        // POST .../lease
+        leaseCalls.append(body)
+        guard var cur = rows[id] else { return .json(404, ["code": "agent_activity_not_found"]) }
+        if ["completed", "failed", "cancelled"].contains(cur.state) { return .json(409, ["code": "agent_activity_terminal", "current": snap(cur)]) }
+        switch body["action"] as? String {
+        case "renew":
+            if expireNextRenew { expireNextRenew = false; cur.expired = true; rows[id] = cur; return .json(409, ["code": "agent_activity_lease_expired", "current": snap(cur)]) }
+            if cur.expired { return .json(409, ["code": "agent_activity_lease_expired", "current": snap(cur)]) }
+            guard body["lease_epoch"] as? Int == cur.epoch else { return .json(409, ["code": "stale_lease_epoch", "current": snap(cur)]) }
+            let ls = body["lease_sequence"] as? Int ?? -1
+            guard ls > cur.leaseSequence else { return .json(409, ["code": "stale_lease_sequence", "current": snap(cur)]) }
+            cur.leaseSequence = ls; rows[id] = cur
+            return .json(200, ["agent_activity": snap(cur)])
+        case "resume_challenge":
+            guard cur.expired else { return .json(409, ["code": "agent_activity_lease_live", "current": snap(cur)]) }
+            let value = String(repeating: "ab", count: 32)
+            challenge = value
+            return .json(200, ["agent_activity": snap(cur), "challenge": ["value": value, "lease_epoch": cur.epoch, "next_lease_epoch": cur.epoch + 1]])
+        case "resume":
+            guard let c = challenge, body["challenge"] as? String == c, body["lease_epoch"] as? Int == cur.epoch + 1 else { return .json(409, ["code": "agent_activity_resume_challenge_invalid", "current": snap(cur)]) }
+            challenge = nil
+            cur.epoch += 1; cur.leaseSequence = 0; cur.expired = false; rows[id] = cur
+            return .json(200, ["agent_activity": snap(cur)])
+        default:
+            return .json(400, ["code": "invalid"])
+        }
+    }
+
+    func snapshot(_ id: String) -> Snapshot? { lock.lock(); defer { lock.unlock() }; return rows[id] }
+    func allPuts() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return puts }
+    func allLeaseCalls() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return leaseCalls }
+    func setFailPuts(_ n: Int) { lock.lock(); failPuts = n; lock.unlock() }
+    func setExpireNextRenew() { lock.lock(); expireNextRenew = true; lock.unlock() }
+}
+
+final class LocalAgentActivityTests: XCTestCase {
+    private let appNpub = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
+
+    /// Publisher + database against the fake Tower, without running jobs.
+    private func unitRig(_ tower: FakeTowerActivities) throws -> (LocalAgentDatabase, AgentActivityPublisher, LocalHTTPTestServer, String, URL) {
+        let root = try makeTempDir("activity-unit")
+        let db = try LocalAgentDatabase(path: root.appendingPathComponent("db.sqlite").path)
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore())
+        let server = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            return tower.handle(req, path: path) ?? .json(404, ["error": "not_found"])
+        }
+        let binding = WorkspaceEnrollmentBinding(origin: server.baseURL, workspaceId: UUID().uuidString.lowercased(), appNpub: appNpub, agentNpub: identity.npub)
+        try db.saveBinding(binding)
+        let publisher = AgentActivityPublisher(db: db, client: NStackAgentClient(identity: identity), agentNpub: identity.npub, heartbeatInterval: .milliseconds(50))
+        let jobId = "notif:\(binding.id):\(UUID().uuidString.lowercased())"
+        try db.ensureActivity(jobId: jobId, bindingId: binding.id, channelId: UUID().uuidString.lowercased(), threadId: UUID().uuidString.lowercased(),
+                              triggerMessageId: UUID().uuidString.lowercased(), sessionId: try AgentActivityPublisher.sessionId(db: db))
+        return (db, publisher, server, jobId, root)
+    }
+
+    func testOneLifecyclePerJobWithIncreasingSequenceStableIdentityAndTerminalFinality() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)
+        await publisher.transition(jobId: jobId, to: .waiting)
+        await publisher.transition(jobId: jobId, to: .working)
+        await publisher.transition(jobId: jobId, to: .completed)
+        await publisher.transition(jobId: jobId, to: .working) // after terminal: ignored
+        let puts = tower.allPuts()
+        XCTAssertEqual(puts.map { $0["state"] as? String }, ["working", "waiting", "working", "completed"])
+        XCTAssertEqual(puts.map { $0["sequence"] as? Int }, [1, 2, 3, 4])
+        XCTAssertEqual(Set(puts.compactMap { $0["turn_id"] as? String }), [jobId])
+        XCTAssertEqual(Set(puts.compactMap { $0["session_id"] as? String }).count, 1)
+        XCTAssertTrue(puts.allSatisfy { $0["contract"] as? String == "agent-activity/v2" && $0["visibility"] as? String == "user_visible" })
+        let record = try XCTUnwrap(db.activity(jobId: jobId))
+        XCTAssertEqual(record.status, "published")
+        XCTAssertEqual(record.desiredState, .completed)
+    }
+
+    func testHeartbeatsRenewTheLeaseWhileWorkingAndStopAtTerminal() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)
+        try await Task.sleep(for: .milliseconds(400))
+        let renewals = tower.allLeaseCalls().filter { $0["action"] as? String == "renew" }
+        XCTAssertGreaterThanOrEqual(renewals.count, 2)
+        XCTAssertEqual(renewals.map { $0["lease_sequence"] as? Int }, Array(1...renewals.count).map { Optional($0) })
+        XCTAssertTrue(renewals.allSatisfy { $0["lease_epoch"] as? Int == 1 })
+        await publisher.transition(jobId: jobId, to: .completed)
+        let afterTerminal = tower.allLeaseCalls().count
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(tower.allLeaseCalls().count, afterTerminal, "No renewals after a terminal state.")
+        XCTAssertEqual(try db.activity(jobId: jobId)?.leaseEpoch, 1)
+    }
+
+    func testExpiredLeaseIsResumedLiveWithASingleUseChallenge() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)
+        await publisher.stopAllHeartbeats()
+        tower.setExpireNextRenew()
+        _ = await publisher.heartbeat(jobId: jobId)
+        let actions = tower.allLeaseCalls().map { $0["action"] as? String }
+        XCTAssertEqual(actions, ["renew", "resume_challenge", "resume"])
+        XCTAssertEqual(try db.activity(jobId: jobId)?.leaseEpoch, 2)
+        _ = await publisher.heartbeat(jobId: jobId)
+        let last = try XCTUnwrap(tower.allLeaseCalls().last)
+        XCTAssertEqual(last["lease_epoch"] as? Int, 2)
+        XCTAssertEqual(last["lease_sequence"] as? Int, 1)
+        await publisher.transition(jobId: jobId, to: .completed)
+    }
+
+    func testDeliveryFailureStaysPendingAndNeverReplaysAStaleWorkingAfterTerminal() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        tower.setFailPuts(2)
+        await publisher.transition(jobId: jobId, to: .working)       // 503
+        await publisher.transition(jobId: jobId, to: .completed)     // 503
+        XCTAssertEqual(try db.activity(jobId: jobId)?.status, "pending")
+        await publisher.flushPending()
+        let accepted = tower.allPuts().suffix(1)
+        XCTAssertEqual(accepted.first?["state"] as? String, "completed", "Only the latest desired state is delivered; working is never replayed after completion.")
+        XCTAssertEqual(try db.activity(jobId: jobId)?.status, "published")
+    }
+
+    func testStaleSequenceIsRaisedPastTowerAndRetriedOnce() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)            // seq 1
+        // Simulate a lost local write: Tower already holds sequence 1 while the journal thinks it must resend from a lower point.
+        try db.markActivityPublished(jobId: jobId, sequence: 1, leaseEpoch: 1)
+        _ = try db.setActivityDesired(jobId: jobId, state: .waiting, summary: "Waiting for you")
+        try db.raiseActivitySequence(jobId: jobId, above: -1)
+        await publisher.flushPending()
+        XCTAssertEqual(tower.allPuts().last?["state"] as? String, "waiting")
+        XCTAssertEqual(try db.activity(jobId: jobId)?.status, "published")
+    }
+
+    func testRestartRecoveryReportsALiveTurnAsStoppedNeverCompletedOrWorking() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)
+        await publisher.stopAllHeartbeats()
+        let activityId = try XCTUnwrap(db.activity(jobId: jobId)?.activityId)
+        // Host process restarts: the journal is reopened.
+        let reopened = try LocalAgentDatabase(path: root.appendingPathComponent("db.sqlite").path)
+        let recovered = try XCTUnwrap(reopened.activity(jobId: jobId))
+        XCTAssertEqual(recovered.desiredState, .failed)
+        XCTAssertEqual(recovered.desiredSummary, AgentActivityState.hostRestartSummary)
+        XCTAssertEqual(recovered.status, "pending")
+        let republisher = AgentActivityPublisher(db: reopened, client: NStackAgentClient(identity: try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore())), agentNpub: (try reopened.listBindings().first?.agentNpub) ?? "")
+        await republisher.flushPending()
+        XCTAssertEqual(tower.snapshot(activityId)?.state, "failed")
+        XCTAssertEqual(tower.snapshot(activityId)?.sequence, 2)
+        _ = publisher
+    }
+
+    func testPermanentRefusalAbandonsDeliveryInsteadOfRetryingForever() async throws {
+        let tower = FakeTowerActivities()
+        let root = try makeTempDir("activity-refused")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try LocalAgentDatabase(path: root.appendingPathComponent("db.sqlite").path)
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore())
+        let server = try LocalHTTPTestServer { _ in .json(404, ["code": "agent_activity_thread_not_found"]) }
+        let binding = WorkspaceEnrollmentBinding(origin: server.baseURL, workspaceId: UUID().uuidString.lowercased(), appNpub: appNpub, agentNpub: identity.npub)
+        try db.saveBinding(binding)
+        let publisher = AgentActivityPublisher(db: db, client: NStackAgentClient(identity: identity), agentNpub: identity.npub)
+        try db.ensureActivity(jobId: "j1", bindingId: binding.id, channelId: "c", threadId: "t", triggerMessageId: "m", sessionId: "s")
+        await publisher.transition(jobId: "j1", to: .working)
+        XCTAssertEqual(try db.activity(jobId: "j1")?.status, "abandoned")
+        XCTAssertTrue(try db.pendingActivities().isEmpty)
+        _ = tower
+    }
+
+    // MARK: Engine: chat intake -> job -> activity lifecycle
+
+    private struct EngineRig {
+        let engine: LocalAgentHostEngine
+        let tower: FakeTowerActivities
+        let server: LocalHTTPTestServer
+        let root: URL
+        let channelId: String
+        let threadId: String
+        let messageId: String
+    }
+
+    /// One signed chat mention (and optionally one task assignment) from a trusted author; BYO CLI fixture runs for `cliSeconds`.
+    private func engineRig(cliSeconds: Double, includeTask: Bool = false) async throws -> EngineRig {
+        let root = try makeTempDir("activity-engine")
+        let workspaceId = UUID().uuidString.lowercased(), channelId = UUID().uuidString.lowercased()
+        let threadId = UUID().uuidString.lowercased(), messageId = UUID().uuidString.lowercased()
+        let subId = UUID().uuidString.lowercased(), chatNotif = UUID().uuidString.lowercased(), taskNotif = UUID().uuidString.lowercased()
+        let taskId = UUID().uuidString.lowercased()
+        var authorBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, 32, &authorBytes)
+        let authorScalar = Data(authorBytes)
+        let authorKey = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
+        let authorNpub = NostrKeys.npub(publicKeyHex: Data(authorKey.xonly.bytes).hexString)!
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: InMemorySecretStore(), activityHeartbeatInterval: .milliseconds(100))
+        let agentNpub = engine.identity.npub
+        let message = try makeSignedChatMessage(authorScalar: authorScalar, workspaceId: workspaceId, channelId: channelId, threadId: threadId, messageId: messageId,
+                                                body: "@[Mac](mention:agent:\(agentNpub)) Summarise the folder.", mentionedAgentNpub: agentNpub)
+        let messageData = try JSONSerialization.data(withJSONObject: message)
+        let tower = FakeTowerActivities()
+        let server = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if let r = tower.handle(req, path: path) { return r }
+            if path.hasSuffix("/agent-notifications"), req.method == "GET" {
+                var notes: [[String: Any]] = [["id": chatNotif, "seq": 1, "kind": "chat_mention", "state": "active"]]
+                if includeTask { notes.append(["id": taskNotif, "seq": 2, "kind": "task_assigned", "state": "active"]) }
+                return .json(200, ["notifications": notes, "next_cursor": "c-1", "has_more": false])
+            }
+            if path.hasSuffix("/\(chatNotif)/context") {
+                return .json(200, ["notification_id": chatNotif, "kind": "chat_mention", "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
+                                   "trigger_message": (try? JSONSerialization.jsonObject(with: messageData)) ?? [:], "transcript": []])
+            }
+            if path.hasSuffix("/\(taskNotif)/context") {
+                return .json(200, ["notification_id": taskNotif, "kind": "task_assigned", "trigger_task": [
+                    "id": taskId, "workspace_id": workspaceId, "channel_id": channelId, "title": "Tidy notes", "description": "x", "state": "ready",
+                    "assigned_to_npub": agentNpub, "created_by_actor_npub": authorNpub, "row_version": 1]])
+            }
+            if path.hasSuffix("/ack") { return .json(200, ["ok": true]) }
+            if path.hasSuffix("/messages") || path.hasSuffix("/comments") { return .json(201, ["ok": true]) }
+            return .json(404, ["error": "not_found", "path": path])
+        }
+        let fakeCLI = root.appendingPathComponent("fake-cli.sh")
+        try "#!/bin/sh\nsleep \(cliSeconds)\necho '{\"type\":\"result\",\"result\":\"Folder summarised\"}'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+        try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode, cliExecutablePath: fakeCLI.path))
+        try engine.db.saveBinding(WorkspaceEnrollmentBinding(origin: server.baseURL, workspaceId: workspaceId, appNpub: appNpub, agentNpub: agentNpub,
+                                                             subscriptionId: subId, trustedAuthors: [authorNpub], cursor: "c-0"))
+        try engine.db.setDesiredState(.enabled)
+        return EngineRig(engine: engine, tower: tower, server: server, root: root, channelId: channelId, threadId: threadId, messageId: messageId)
+    }
+
+    func testChatJobPublishesWorkingWithLeaseRenewalsThenCompletedAndTaskJobsPublishNone() async throws {
+        let rig = try await engineRig(cliSeconds: 0.6, includeTask: true)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        _ = try await rig.engine.runSingleCycle()   // admits both, runs the chat job (first queued)
+        _ = try await rig.engine.runSingleCycle()   // runs the task job
+        let puts = rig.tower.allPuts()
+        XCTAssertEqual(puts.map { $0["state"] as? String }, ["working", "completed"], "Exactly one lifecycle, for the chat job only.")
+        let first = try XCTUnwrap(puts.first)
+        XCTAssertEqual(first["channel_id"] as? String, rig.channelId)
+        XCTAssertEqual(first["thread_id"] as? String, rig.threadId)
+        XCTAssertEqual(first["trigger_message_id"] as? String, rig.messageId)
+        XCTAssertEqual(first["agent_npub"] as? String, rig.engine.identity.npub)
+        XCTAssertGreaterThanOrEqual(rig.tower.allLeaseCalls().filter { $0["action"] as? String == "renew" }.count, 2, "Renewals while the job runs.")
+        let jobs = try rig.engine.db.listJobs(limit: 10)
+        XCTAssertEqual(jobs.count, 2)
+        XCTAssertTrue(jobs.allSatisfy { $0.status == "completed" })
+        await rig.engine.shutdown()
+    }
+
+    func testStopDuringAChatJobPublishesCancelledNeverCompleted() async throws {
+        let rig = try await engineRig(cliSeconds: 3)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let cycle = Task { try await rig.engine.runSingleCycle() }
+        for _ in 0..<50 where rig.tower.allPuts().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try await rig.engine.stop()
+        _ = try? await cycle.value
+        let states = rig.tower.allPuts().compactMap { $0["state"] as? String }
+        XCTAssertEqual(states.first, "working")
+        XCTAssertTrue(states.contains("cancelled"))
+        XCTAssertFalse(states.contains("completed"))
+        XCTAssertFalse(states.contains("failed"))
+        XCTAssertEqual(try rig.engine.db.listJobs(limit: 5).first?.status, "cancelled")
+        let renewalsAfterStop = rig.tower.allLeaseCalls().count
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(rig.tower.allLeaseCalls().count, renewalsAfterStop, "No renewals after Stop.")
+        await rig.engine.shutdown()
+    }
+
+    func testSignerAdmitsOnlyTheTwoActivityProducerRoutes() {
+        let uuid = UUID().uuidString.lowercased()
+        XCTAssertTrue(AgentSigningPolicy.isAgentActivityWrite(method: "PUT", sub: "/agent-activities/\(uuid)"))
+        XCTAssertTrue(AgentSigningPolicy.isAgentActivityWrite(method: "POST", sub: "/agent-activities/\(uuid)/lease"))
+        XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "GET", sub: "/agent-activities/\(uuid)"))
+        XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "PUT", sub: "/agent-activities"))
+        XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "PUT", sub: "/agent-activities/NOT-A-UUID"))
+        XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "POST", sub: "/agent-activities/\(uuid)/lease/extra"))
+        XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "DELETE", sub: "/agent-activities/\(uuid)"))
+    }
+}

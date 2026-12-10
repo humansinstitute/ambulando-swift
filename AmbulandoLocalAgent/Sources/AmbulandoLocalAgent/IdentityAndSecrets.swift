@@ -179,11 +179,12 @@ public struct AgentSigningPolicy: Sendable {
             throw LocalAgentError.message("Agent signer denied unapproved workspace: \(workspaceId)")
         }
         let sub = String(rest[slash...])
-        let allowed =
+        let allowed: Bool =
             (method == "GET" && (sub == "/me" || sub == "/members")) ||
             sub.hasPrefix("/agent-notifications") ||
             sub.hasPrefix("/channels/") ||
-            sub.hasPrefix("/tasks/")
+            sub.hasPrefix("/tasks/") ||
+            Self.isAgentActivityWrite(method: method, sub: sub)
         guard allowed else {
             throw LocalAgentError.message("Agent signer denied unapproved workspace subpath: \(sub)")
         }
@@ -372,5 +373,16 @@ public final class LocalAgentIdentity: Sendable {
             "body_sha256": hash,
             "nostr_event": event.jsonObject,
         ]
+    }
+}
+
+
+extension AgentSigningPolicy {
+    /// Exactly the two Tower agent-activity producer routes: `PUT /agent-activities/{uuid}` and `POST /agent-activities/{uuid}/lease`.
+    static func isAgentActivityWrite(method: String, sub: String) -> Bool {
+        let parts = sub.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, parts[0].isEmpty, parts[1] == "agent-activities", isLowercaseUUID(parts[2]) else { return false }
+        if parts.count == 3 { return method.uppercased() == "PUT" }
+        return parts.count == 4 && parts[3] == "lease" && method.uppercased() == "POST"
     }
 }

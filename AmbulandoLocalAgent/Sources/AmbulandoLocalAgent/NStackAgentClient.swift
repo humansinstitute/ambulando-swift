@@ -419,6 +419,15 @@ public actor NStackAgentClient {
         return data
     }
 
+    /// Signed activity write that returns any status with its JSON body (409 answers carry the canonical snapshot).
+    func executeActivity(binding: WorkspaceEnrollmentBinding, method: String, path: String, body: [String: Any]) async throws -> TowerActivityResponse {
+        let req = try signedRequest(binding: binding, method: method, pathAndQuery: path, bodyObject: body)
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw LocalAgentError.message("Invalid HTTP response from NStack.") }
+        let json = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        return TowerActivityResponse(status: http.statusCode, json: json)
+    }
+
     public func verifyMembership(binding: WorkspaceEnrollmentBinding) async throws -> String {
         let data = try await executeJSON(
             binding: binding,

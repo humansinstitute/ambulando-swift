@@ -13,6 +13,7 @@ public actor LocalAgentHostEngine {
     public nonisolated let piRunner: PiDurableRunner?
     public nonisolated let cliAdapter: CLISDKAdapter
     public nonisolated let nstackClient: NStackAgentClient
+    public nonisolated let activity: AgentActivityPublisher
     public nonisolated let privateRoot: URL
 
     private var connectionState: ConnectionLifecycleState = .stopped
@@ -31,7 +32,8 @@ public actor LocalAgentHostEngine {
         privateRoot: URL,
         secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
         piPaths: PiDurablePaths? = nil,
-        urlSession: URLSession? = nil
+        urlSession: URLSession? = nil,
+        activityHeartbeatInterval: Duration = AgentActivityPublisher.heartbeatInterval
     ) throws {
         self.privateRoot = privateRoot
         try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -54,7 +56,9 @@ public actor LocalAgentHostEngine {
             self.piRunner = nil
         }
         self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: privateRoot)
-        self.nstackClient = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
+        let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
+        self.nstackClient = client
+        self.activity = AgentActivityPublisher(db: localDB, client: client, agentNpub: localIdentity.npub, heartbeatInterval: activityHeartbeatInterval)
         self.connectionState = (try? localDB.desiredState()) == .stopped ? .stopped : .connecting
     }
 
@@ -144,11 +148,14 @@ public actor LocalAgentHostEngine {
         loopTask?.cancel()
         loopTask = nil
         if let activeJobId {
+            // Record the cancellation before killing processes, so the job's own completion cannot report another outcome first.
+            try? db.updateJobStatus(id: activeJobId, status: "cancelled", result: "Stopped by user.", errorCode: "stopped")
+            await activity.transition(jobId: activeJobId, to: .cancelled, summary: "Cancelled: the agent was stopped on the Mac.")
             await piRunner?.cancelActive()
             await cliAdapter.cancelActive()
-            try? db.updateJobStatus(id: activeJobId, status: "cancelled", result: "Stopped by user.", errorCode: "stopped")
             self.activeJobId = nil
         }
+        await activity.stopAllHeartbeats()
         connectionState = .stopped
         db.log("info", category: "lifecycle", "Agent stopped explicitly; persisted across relaunch and reboot.")
     }
@@ -165,6 +172,8 @@ public actor LocalAgentHostEngine {
         }
         await piRunner?.cancelActive()
         await cliAdapter.cancelActive()
+        // No terminal write on shutdown: the lease lapses ("Stopped responding") and restart recovery reports the turn as stopped.
+        await activity.stopAllHeartbeats()
     }
 
     private func startInternal(reason: String) async {
@@ -316,6 +325,8 @@ public actor LocalAgentHostEngine {
         // Reconcile uncertain outbox deliveries first, then flush pending replies.
         let flushed = try await reconcileAndFlushOutbox()
         if flushed > 0 { didWork = true }
+        // Deliver activity states left pending (failed attempts, restart recovery). Best-effort; never blocks intake.
+        await activity.flushPending()
 
         // Run next queued job if available.
         if let job = try db.nextQueuedJob() {
@@ -508,14 +519,43 @@ public actor LocalAgentHostEngine {
 
     public func cancelActiveJob() async {
         guard let jobId = activeJobId else { return }
+        try? db.updateJobStatus(id: jobId, status: "cancelled", result: "Cancelled by user.", errorCode: "cancelled")
+        await activity.transition(jobId: jobId, to: .cancelled, summary: "Cancelled on the Mac.")
         await piRunner?.cancelActive()
         await cliAdapter.cancelActive()
-        try? db.updateJobStatus(id: jobId, status: "cancelled", result: "Cancelled by user.", errorCode: "cancelled")
         activeJobId = nil
+    }
+
+    /// For approval flows: a job waiting on a person shows "Waiting for you"; returning to work resumes "working".
+    public func setJobWaiting(jobId: String, waiting: Bool) async {
+        await activity.transition(jobId: jobId, to: waiting ? .waiting : .working)
+    }
+
+    /// Chat jobs get one Tower activity lifecycle (task jobs have no thread or trigger message, so they publish none).
+    private func beginActivity(for job: LocalAgentJob) async -> Bool {
+        guard job.kind == "chat", !job.bindingId.isEmpty,
+              let raw = try? db.getJobTriggerJSON(job.id),
+              let trigger = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)),
+              let channelId = trigger["channel_id"], let threadId = trigger["thread_id"], let messageId = trigger["message_id"],
+              let sessionId = try? AgentActivityPublisher.sessionId(db: db),
+              (try? db.ensureActivity(jobId: job.id, bindingId: job.bindingId, channelId: channelId, threadId: threadId, triggerMessageId: messageId, sessionId: sessionId)) != nil
+        else { return false }
+        await activity.transition(jobId: job.id, to: .working)
+        return true
+    }
+
+    private func finishActivity(for job: LocalAgentJob) async {
+        let status = (try? db.getJob(job.id))?.status ?? "failed"
+        switch status {
+        case "completed": await activity.transition(jobId: job.id, to: .completed)
+        case "cancelled": await activity.transition(jobId: job.id, to: .cancelled)
+        default: await activity.transition(jobId: job.id, to: .failed, summary: "Stopped: the request could not be completed.")
+        }
     }
 
     public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
         activeJobId = job.id
+        let tracked = await beginActivity(for: job)
         defer { activeJobId = nil }
         do {
             try db.updateJobStatus(id: job.id, status: "running")
@@ -527,9 +567,9 @@ public actor LocalAgentHostEngine {
                 ?? folders.first?.canonicalPath
                 ?? FileManager.default.temporaryDirectory.path
 
-            let finalStatus: String
-            let finalAnswer: String
-            let errorCode: String?
+            var finalStatus: String
+            var finalAnswer: String
+            var errorCode: String?
 
             switch provider.mode {
             case .byoOpenRouter, .managedTinfoil:
@@ -565,6 +605,13 @@ public actor LocalAgentHostEngine {
                 errorCode = output.exitCode == 0 ? nil : "cli_exit_\(output.exitCode)"
             }
 
+            // A Stop/cancel recorded while the provider ran wins over whatever the killed process returned.
+            if (try? db.getJob(job.id))?.status == "cancelled" {
+                finalStatus = "cancelled"
+                finalAnswer = "Cancelled on the Mac before this request finished."
+                errorCode = "cancelled"
+            }
+
             if !job.bindingId.isEmpty,
                let triggerRaw = try db.getJobTriggerJSON(job.id),
                let trigger = try? JSONDecoder().decode([String: String].self, from: Data(triggerRaw.utf8)) {
@@ -585,9 +632,12 @@ public actor LocalAgentHostEngine {
             }
         } catch {
             let safe = SecretRedactor.redact(error.localizedDescription)
-            try? db.updateJobStatus(id: job.id, status: "failed", result: safe, errorCode: "execution_error")
+            if (try? db.getJob(job.id))?.status != "cancelled" {
+                try? db.updateJobStatus(id: job.id, status: "failed", result: safe, errorCode: "execution_error")
+            }
             db.log("error", category: "execution", "Job \(job.id) failed: \(safe)")
         }
+        if tracked { await finishActivity(for: job) }
     }
 
     // MARK: - Durable Outbox & Interrupted Delivery Reconciliation

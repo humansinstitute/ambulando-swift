@@ -105,6 +105,28 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                     updated_at REAL NOT NULL
                 )
                 """)
+            // Tower agent-activity v2 lifecycle per chat job: durable desired state, delivered with a monotonic sequence.
+            try executeUnlocked("""
+                CREATE TABLE IF NOT EXISTS agent_activities(
+                    job_id TEXT PRIMARY KEY,
+                    binding_id TEXT NOT NULL,
+                    activity_id TEXT NOT NULL UNIQUE,
+                    turn_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    trigger_message_id TEXT NOT NULL,
+                    desired_state TEXT NOT NULL,
+                    desired_summary TEXT NOT NULL DEFAULT '',
+                    desired_sequence INTEGER NOT NULL,
+                    published_sequence INTEGER NOT NULL DEFAULT 0,
+                    lease_epoch INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """)
             try executeUnlocked("""
                 CREATE TABLE IF NOT EXISTS logs(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,6 +150,11 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             try executeUnlocked(
                 "UPDATE outbox SET status='uncertain', updated_at=? WHERE status='sending'",
                 [now]
+            )
+            // A turn that was live when the host stopped is reported as stopped (failed), never as completed or still working.
+            try executeUnlocked(
+                "UPDATE agent_activities SET desired_state='failed', desired_summary=?, desired_sequence=desired_sequence+1, status='pending', updated_at=? WHERE desired_state IN ('working','waiting') AND status != 'abandoned'",
+                [AgentActivityState.hostRestartSummary, now]
             )
         }
     }
@@ -640,6 +667,95 @@ public final class LocalAgentDatabase: @unchecked Sendable {
     }
 
     // MARK: - Bounded Secret-Redacted Logs
+
+    // MARK: - Agent activity journal (Tower agent-activity v2)
+
+    /// Creates the activity row for a chat job once (stable activity/turn/session identity), or returns the existing row.
+    @discardableResult
+    public func ensureActivity(jobId: String, bindingId: String, channelId: String, threadId: String, triggerMessageId: String, sessionId: String) throws -> AgentActivityRecord {
+        try withLock {
+            let now = String(Date().timeIntervalSince1970)
+            try executeUnlocked("""
+                INSERT OR IGNORE INTO agent_activities(job_id, binding_id, activity_id, turn_id, session_id, channel_id, thread_id, trigger_message_id,
+                    desired_state, desired_summary, desired_sequence, published_sequence, lease_epoch, status, created_at, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'unpublished', '', 0, 0, 0, 'pending', ?, ?)
+                """, [jobId, bindingId, UUID().uuidString.lowercased(), jobId, sessionId, channelId, threadId, triggerMessageId, now, now])
+            guard let row = try rowsUnlocked("SELECT * FROM agent_activities WHERE job_id=?", [jobId]).first else {
+                throw LocalAgentError.message("Activity row missing for job \(jobId).")
+            }
+            return Self.decodeActivity(row)
+        }
+    }
+
+    /// Records the next desired state with a higher sequence. Terminal states are final: later changes are ignored.
+    @discardableResult
+    public func setActivityDesired(jobId: String, state: AgentActivityState, summary: String) throws -> AgentActivityRecord? {
+        try withLock {
+            guard let row = try rowsUnlocked("SELECT * FROM agent_activities WHERE job_id=?", [jobId]).first else { return nil }
+            let current = Self.decodeActivity(row)
+            if current.desiredState?.isTerminal == true || current.status == "abandoned" { return current }
+            if current.desiredState == state && current.desiredSummary == summary { return current }
+            try executeUnlocked(
+                "UPDATE agent_activities SET desired_state=?, desired_summary=?, desired_sequence=desired_sequence+1, status='pending', updated_at=? WHERE job_id=?",
+                [state.rawValue, String(summary.prefix(500)), String(Date().timeIntervalSince1970), jobId]
+            )
+            return Self.decodeActivity(try rowsUnlocked("SELECT * FROM agent_activities WHERE job_id=?", [jobId]).first ?? row)
+        }
+    }
+
+    public func activity(jobId: String) throws -> AgentActivityRecord? {
+        try withLock { try rowsUnlocked("SELECT * FROM agent_activities WHERE job_id=?", [jobId]).first.map(Self.decodeActivity) }
+    }
+
+    public func pendingActivities() throws -> [AgentActivityRecord] {
+        try withLock {
+            try rowsUnlocked("SELECT * FROM agent_activities WHERE status='pending' AND desired_sequence > 0 ORDER BY created_at ASC LIMIT 100").map(Self.decodeActivity)
+        }
+    }
+
+    /// Marks `sequence` delivered (and the lease epoch Tower reported). Delivered once published_sequence reaches desired_sequence.
+    public func markActivityPublished(jobId: String, sequence: Int, leaseEpoch: Int?) throws {
+        try withLock {
+            try executeUnlocked("""
+                UPDATE agent_activities SET published_sequence=MAX(published_sequence, CAST(?1 AS INTEGER)),
+                    lease_epoch=CASE WHEN CAST(?2 AS INTEGER) > 0 THEN CAST(?2 AS INTEGER) ELSE lease_epoch END,
+                    status=CASE WHEN MAX(published_sequence, CAST(?1 AS INTEGER)) >= desired_sequence THEN 'published' ELSE 'pending' END, last_error='', updated_at=?3 WHERE job_id=?4
+                """, [String(sequence), String(leaseEpoch ?? 0), String(Date().timeIntervalSince1970), jobId])
+        }
+    }
+
+    /// After a stale-sequence answer, the next write must exceed Tower's current sequence.
+    public func raiseActivitySequence(jobId: String, above current: Int) throws {
+        try withLock {
+            try executeUnlocked(
+                "UPDATE agent_activities SET desired_sequence=MAX(desired_sequence, CAST(? AS INTEGER)), status='pending', updated_at=? WHERE job_id=?",
+                [String(current + 1), String(Date().timeIntervalSince1970), jobId]
+            )
+        }
+    }
+
+    public func setActivityLeaseEpoch(jobId: String, epoch: Int) throws {
+        try withLock {
+            try executeUnlocked("UPDATE agent_activities SET lease_epoch=MAX(lease_epoch, CAST(? AS INTEGER)), updated_at=? WHERE job_id=?", [String(epoch), String(Date().timeIntervalSince1970), jobId])
+        }
+    }
+
+    /// Stops delivery attempts for a lifecycle Tower refuses permanently (removed thread, identity conflict, access revoked).
+    public func abandonActivity(jobId: String, error: String) throws {
+        try withLock {
+            try executeUnlocked("UPDATE agent_activities SET status='abandoned', last_error=?, updated_at=? WHERE job_id=?", [String(error.prefix(300)), String(Date().timeIntervalSince1970), jobId])
+        }
+    }
+
+    private static func decodeActivity(_ row: [String: String]) -> AgentActivityRecord {
+        AgentActivityRecord(
+            jobId: row["job_id"] ?? "", bindingId: row["binding_id"] ?? "", activityId: row["activity_id"] ?? "", turnId: row["turn_id"] ?? "",
+            sessionId: row["session_id"] ?? "", channelId: row["channel_id"] ?? "", threadId: row["thread_id"] ?? "", triggerMessageId: row["trigger_message_id"] ?? "",
+            desiredState: AgentActivityState(rawValue: row["desired_state"] ?? ""), desiredSummary: row["desired_summary"] ?? "",
+            desiredSequence: Int(row["desired_sequence"] ?? "") ?? 0, publishedSequence: Int(row["published_sequence"] ?? "") ?? 0,
+            leaseEpoch: Int(row["lease_epoch"] ?? "") ?? 0, status: row["status"] ?? "", lastError: row["last_error"] ?? ""
+        )
+    }
 
     public func log(_ level: String, category: String, _ message: String, extraSecrets: [String] = []) {
         let safe = SecretRedactor.redact(message, extraSecrets: extraSecrets)
