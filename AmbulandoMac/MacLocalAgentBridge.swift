@@ -340,7 +340,7 @@ final class MacLocalAgentBridge {
         do {
             let account = try await model.managedRelayAccount(relayOrigin: relayOrigin)
             relayAccount = account
-            let grant = try await model.createManagedRelayGrant(relayOrigin: relayOrigin, agentNpub: npub, accountId: account.accountId, days: days)
+            let grant = try await model.createManagedRelayGrant(relayOrigin: relayOrigin, agentNpub: npub, days: days)
             var next = provider
             next.mode = .managedTinfoil
             next.modelId = Self.managedModel

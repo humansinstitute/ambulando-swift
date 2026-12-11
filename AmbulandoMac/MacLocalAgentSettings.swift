@@ -225,9 +225,10 @@ struct MacLocalAgentSettingsSection: View {
         LabeledContent("Relay", value: agent.relayOrigin)
         if let status = agent.relayStatus { Text(status).font(.amb(.caption)) }
         if let account = agent.relayAccount {
-            LabeledContent("Available credit", value: account.availableDisplay ?? "Not reported")
-            if let pico = account.availablePicoUSD, (Int64(pico) ?? 0) < 210_000_000_000 {
-                errorRow("Below USD 0.21, so the relay will refuse requests (insufficient_credit). Test credit has to be allocated to your account; this build does not purchase credit.")
+            LabeledContent("Available credit", value: account.availableDisplay)
+            LabeledContent("Relay admission", value: account.admissionState)
+            if account.admissionState != "ok" {
+                errorRow("The relay will refuse requests (\(account.admissionState)); it needs at least \(account.minimumDisplay ?? "its minimum") available. Test credit has to be allocated to your account; this build does not purchase credit.")
             }
         }
         if let error = agent.relayError { errorRow(error) }
