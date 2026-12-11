@@ -763,5 +763,11 @@ struct WorkspacePeerLinks: View {
         SidebarShortcut(title: "Apps", selected: model.mode == .toolbox, identifier: "sidebar.apps") {
             Image(systemName: "square.grid.2x2").frame(width: 24)
         } action: { model.popToRoot(.toolbox); model.show(.toolbox) }
+        #if os(macOS)
+        // Always visible on Mac: this Mac's agents, with the purple + to create one (the iPhone/iPad keep the Settings toggle).
+        SidebarShortcut(title: "Agents", selected: model.mode == .agents, identifier: "sidebar.agents") {
+            Image(systemName: "sparkles").frame(width: 24)
+        } action: { model.popToRoot(.agents); model.show(.agents) }
+        #endif
     }
 }

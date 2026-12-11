@@ -28,12 +28,17 @@ extension MacThreadRegression {
         model.sidebarOpen = true; await settle()
         for width in [900, 1440] {
             appWindow.setContentSize(NSSize(width: width, height: 800)); await settle()
-            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines"), ("sidebar.apps", "apps")] {
+            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines"), ("sidebar.apps", "apps"), ("sidebar.agents", "agents")] {
                 try press(appWindow, id); await settle()
+                if id == "sidebar.agents" {
+                    try require(model.mode == .agents, "Agents sidebar row opens the Agents section")
+                    try require(find(appWindow, "agents.new") != nil, "Agents page shows the purple + for a new agent")
+                    try require(find(appWindow, "agents.local.turnOn") != nil || find(appWindow, "agents.local.primary") != nil, "Agents page lists this Mac's agents or the helper control")
+                }
                 try snapshot(appWindow, model: model, name: "sidebar-shell-\(width)-\(name)")
             }
         }
-        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 600), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 720), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "Sidebar fixture"
         window.acceptsMouseMovedEvents = true
         let host = NSHostingView(rootView: SidebarContent().background(Amb.card).environment(model).environment(MacUI()).appTextSize())
@@ -44,8 +49,11 @@ extension MacThreadRegression {
         await settle()
         let groups = model.navigation.value.groups.filter { !$0.isDirectMessages }
         try require(groups.count >= 2, "Fixture needs two scopes")
-        let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.apps", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
+        let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.apps", "sidebar.agents", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
         for id in ids { try require(find(window, id) != nil, "Fixed control \(id)") }
+        let downIsIncreasing = frame(of: find(window, "sidebar.goals")!).minY > frame(of: find(window, "sidebar.home")!).minY
+        let agentsBelowApps = frame(of: find(window, "sidebar.agents")!).minY > frame(of: find(window, "sidebar.apps")!).minY
+        try require(agentsBelowApps == downIsIncreasing, "Agents sits directly below Apps")
         // Exercise the shared fixed rows in actual narrow and wide production renders.
         for width in [240, 360] {
             window.setContentSize(NSSize(width: width, height: 720)); await settle()
@@ -89,7 +97,7 @@ extension MacThreadRegression {
             try require(model.workspaceHomeSelected, "Keyboard focused Home retains route")
 
         }
-        window.setContentSize(NSSize(width: 280, height: 600)); await settle()
+        window.setContentSize(NSSize(width: 280, height: 720)); await settle()
         for group in groups {
             for channel in group.channels {
                 try require(find(window, "sidebar.channel.\(model.navigation.value.label(channel))") == nil, "Scopes default collapsed")
@@ -153,7 +161,7 @@ extension MacThreadRegression {
             try require(window.frame.contains(rect), "Large-text fixed control remains in window: \(id), \(rect)")
         }
         try snapshot(window, model: model, name: "sidebar-short-large-text")
-        TextScale.shared.reset(); window.setContentSize(NSSize(width: 280, height: 600)); await settle()
+        TextScale.shared.reset(); window.setContentSize(NSSize(width: 280, height: 720)); await settle()
         try snapshot(window, model: model, name: "sidebar-short")
         if let original = model.workspaceEntries.first(where: { $0.boundary == model.selectedWorkspaceBoundary }),
            let other = model.workspaceEntries.first(where: { $0.workspace.id != original.workspace.id }) {

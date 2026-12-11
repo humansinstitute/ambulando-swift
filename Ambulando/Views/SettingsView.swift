@@ -123,7 +123,11 @@ struct SettingsView: View {
                     #endif
                     Toggle("Context", isOn: $showContext).accessibilityIdentifier("settings.sections.context")
                 } header: { Text("Sections") } footer: {
+                    #if os(macOS)
+                    Text("Chat and Context navigation buttons are hidden unless you turn them on. Agents is always in the sidebar. Hiding Chat keeps your conversations available from Deck and links.")
+                    #else
                     Text("Chat, Agents and Context navigation buttons are hidden unless you turn them on. Hiding Chat keeps your conversations available from Deck and links.")
+                    #endif
                 }
                 Section {
                     Picker("Default document opening mode", selection: Binding(get: { model.documentOpeningMode },
