@@ -228,7 +228,7 @@ final class AppDataProfileTests: XCTestCase {
         }
         w.winns.external(table, id: UUID().uuidString.lowercased(), data: [
             "resource_type": "task", "resource_id": H.task, "viewed_activity_version": "20",
-            "inbox_version": 3, "inbox_unread_activity_version": "20"
+            "scope_id": Fixtures.scopeA, "channel_id": Fixtures.channel1, "inbox_version": 3, "inbox_unread_activity_version": "20"
         ])
         let api = try w.api(w.winnsConnection)
         let access = try await access(w)
