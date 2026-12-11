@@ -1,71 +1,197 @@
 #!/bin/zsh
-# Builds and stages the companion AmbulandoAgentHost binary + bundled Pi Durable 1.5.0 runtime into an Ambulando.app bundle,
-# signing every nested Mach-O leaf before the enclosing app is signed.
+# Builds and stages the companion helper app (Contents/Helpers/AmbulandoAgentHost.app) + bundled Pi Durable 1.5.0 runtime into an
+# Ambulando.app bundle, signing every nested Mach-O leaf before the enclosing app is signed. The helper is a nested .app bundle,
+# not a LaunchAgent: a sandboxed Ambulando.app cannot register an unsandboxed LaunchAgent, but it can launch a nested companion
+# app via LaunchServices, and that helper registers itself as a login item (SMAppService.mainApp).
 #
 # Usage:
-#   scripts/build-local-agent-runtime.sh <path-to-Ambulando.app> [sign-identity]
+#   scripts/build-local-agent-runtime.sh <path-to-Ambulando.app> [sign-identity] [archs]
+#
+# Optional environment variables:
+#   AMBULANDO_NODE_BIN             explicit path to Node >= 22.19.0
+#   AMBULANDO_SIGN_IDENTITY_NAME   signing certificate display name (used to enable --timestamp for Developer ID SHA-1 hashes)
+#   AMBULANDO_AGENT_ARCHS          space-separated architectures to build (default: host uname -m)
 set -euo pipefail
+unsetopt MONITOR 2>/dev/null || true
+trap '' TTIN TTOU
+autoload -Uz is-at-least
 
 ROOT=${0:A:h:h}
-APP=${1:?Usage: scripts/build-local-agent-runtime.sh <Ambulando.app> [sign-identity]}
+APP=${1:?Usage: scripts/build-local-agent-runtime.sh <Ambulando.app> [sign-identity] [archs]}
 IDENTITY=${2:--}
+ARCHS_RAW=${3:-${AMBULANDO_AGENT_ARCHS:-$(uname -m)}}
+IDENTITY_NAME=${AMBULANDO_SIGN_IDENTITY_NAME:-$IDENTITY}
 SCRATCH="$ROOT/build/local-agent-release"
 RUNTIME_SRC="$ROOT/LocalAgentRuntime"
+MIN_NODE="22.19.0"
 
 [[ -d "$APP" ]] || { print -u2 "error: app bundle not found: $APP"; exit 1; }
 
+# Find a real Node >= 22.19.0 binary (checking explicit override, PATH, and standard macOS / version-manager paths).
+# Resolves symlinks and shim wrappers via process.execPath so the bundled binary is always a real Mach-O executable.
+resolve_node() {
+    local -a candidates=()
+    local -a seen=()
+    local -a rejected=()
+    local cand real ver
+
+    if [[ -n ${AMBULANDO_NODE_BIN:-} ]]; then
+        candidates+=("$AMBULANDO_NODE_BIN")
+    fi
+    if command -v node >/dev/null 2>&1; then
+        candidates+=("$(command -v node)")
+    fi
+    local dir
+    for dir in \
+        "$HOME/.local/bin" \
+        /opt/homebrew/bin \
+        /usr/local/bin \
+        "$HOME/.volta/bin" \
+        "$HOME/.local/share/mise/shims" \
+        "$HOME/.asdf/shims" \
+        "$HOME/.nodenv/shims"; do
+        [[ -x "$dir/node" ]] && candidates+=("$dir/node")
+    done
+    local -a nvm_bins=("$HOME"/.nvm/versions/node/v*/bin/node(NOn))
+    local -a fnm_bins1=("$HOME/Library/Application Support/fnm/node-versions"/v*/installation/bin/node(NOn))
+    local -a fnm_bins2=("$HOME/.local/share/fnm/node-versions"/v*/installation/bin/node(NOn))
+    candidates+=($nvm_bins $fnm_bins1 $fnm_bins2)
+
+    for cand in $candidates; do
+        [[ -n "$cand" && -x "$cand" ]] || continue
+        local key=${cand:A}
+        (( ${seen[(Ie)$key]} )) && continue
+        seen+=("$key")
+
+        ver=$("$cand" -p 'process.versions.node' 2>/dev/null) || continue
+        if ! is-at-least "$MIN_NODE" "$ver"; then
+            rejected+=("$cand (v$ver)")
+            continue
+        fi
+        real=$("$cand" -p 'process.execPath' 2>/dev/null) || continue
+        real=${real:A}
+        [[ -x "$real" ]] || continue
+        if ! file -b "$real" | grep -q "Mach-O"; then
+            rejected+=("$cand -> $real (not Mach-O)")
+            continue
+        fi
+        print -r -- "$real|$ver|${cand:h}"
+        return 0
+    done
+
+    print -u2 "error: Node >= $MIN_NODE is required to bundle LocalAgentRuntime (Pi Durable 1.5.0)."
+    if (( ${#rejected} )); then
+        print -u2 "    Found incompatible Node installations: ${(j:, :)rejected}"
+    else
+        print -u2 "    No node executable found in PATH, Homebrew, /usr/local/bin, ~/.local/bin, nvm, fnm, volta, mise, or asdf."
+    fi
+    print -u2 "    Install Node 22.19+ (https://nodejs.org or brew install node) or set AMBULANDO_NODE_BIN."
+    return 1
+}
+
+NODE_INFO=$(resolve_node)
+NODE_BIN=${NODE_INFO%%|*}
+NODE_REST=${NODE_INFO#*|}
+NODE_VER=${NODE_REST%%|*}
+NODE_CAND_DIR=${NODE_REST#*|}
+NODE_REAL_DIR=${NODE_BIN:h}
+
+# Ensure npm matching the chosen Node is discoverable.
+path=("$NODE_CAND_DIR" "$NODE_REAL_DIR" $path)
+
 print "==> Ensuring LocalAgentRuntime Pi Durable 1.5.0 dependencies"
-(cd "$RUNTIME_SRC" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+LOCK_STAMP=$(shasum -a 256 "$RUNTIME_SRC/package.json" "$RUNTIME_SRC/package-lock.json" | shasum -a 256 | cut -d' ' -f1)
+LOCK_STAMP_FILE="$RUNTIME_SRC/node_modules/.ambulando-lock-stamp"
+if [[ -f "$RUNTIME_SRC/node_modules/@earendil-works/pi-durable/package.json" \
+      && -f "$LOCK_STAMP_FILE" \
+      && "$(<$LOCK_STAMP_FILE)" == "$LOCK_STAMP" ]]; then
+    print "    LocalAgentRuntime node_modules up to date"
+else
+    command -v npm >/dev/null 2>&1 || {
+        print -u2 "error: npm is required to install LocalAgentRuntime dependencies (selected Node $NODE_VER at $NODE_BIN)."
+        exit 1
+    }
+    (cd "$RUNTIME_SRC" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+    print -r -- "$LOCK_STAMP" >| "$LOCK_STAMP_FILE"
+fi
 
-print "==> Building AmbulandoAgentHost (Release, arm64)"
-swift build -c release --arch arm64 \
-    --package-path "$ROOT/AmbulandoLocalAgent" \
-    --scratch-path "$SCRATCH"
+# Build AmbulandoAgentHost for each requested architecture (separately, because SwiftPM's multi-arch XCBuild mode
+# fails on swift-secp256k1's SharedSourcesPlugin), then combine with lipo when multiple architectures are built.
+local -a req_archs=(${=ARCHS_RAW})
+local -a valid_archs=()
+local a
+for a in $req_archs; do
+    case "$a" in
+        arm64|x86_64) (( ${valid_archs[(Ie)$a]} )) || valid_archs+=("$a") ;;
+    esac
+done
+(( ${#valid_archs} )) || valid_archs=("$(uname -m)")
 
-HOST_BIN="$SCRATCH/arm64-apple-macosx/release/AmbulandoAgentHost"
-[[ -x "$HOST_BIN" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $HOST_BIN"; exit 1; }
+local -a built_bins=()
+for a in $valid_archs; do
+    print "==> Building AmbulandoAgentHost (Release, $a)"
+    swift build -c release --arch "$a" \
+        --package-path "$ROOT/AmbulandoLocalAgent" \
+        --scratch-path "$SCRATCH"
+    local bin="$SCRATCH/${a}-apple-macosx/release/AmbulandoAgentHost"
+    [[ -x "$bin" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $bin"; exit 1; }
+    built_bins+=("$bin")
+done
 
-# Locate Node >= 22 binary to bundle alongside Pi Durable 1.5.0.
-NODE_BIN=${AMBULANDO_NODE_BIN:-$(command -v node || true)}
-[[ -n "$NODE_BIN" && -x "$NODE_BIN" ]] || { print -u2 "error: node >= 22.19 is required to bundle LocalAgentRuntime"; exit 1; }
-NODE_VER=$("$NODE_BIN" -p 'process.versions.node')
-print "    Bundling Node $NODE_VER from $NODE_BIN"
+if (( ${#built_bins} == 1 )); then
+    HOST_BIN=${built_bins[1]}
+else
+    HOST_BIN="$SCRATCH/AmbulandoAgentHost-universal"
+    lipo -create $built_bins -output "$HOST_BIN"
+    chmod 755 "$HOST_BIN"
+fi
+HOST_ARCHS=$(lipo -archs "$HOST_BIN" 2>/dev/null || print unknown)
+NODE_ARCHS=$(lipo -archs "$NODE_BIN" 2>/dev/null || print unknown)
+print "    Bundling AmbulandoAgentHost ($HOST_ARCHS) and Node $NODE_VER ($NODE_ARCHS) from $NODE_BIN"
 
-HELPERS_DIR="$APP/Contents/Helpers"
-LAUNCH_DIR="$APP/Contents/Library/LaunchAgents"
+HELPER_APP="$APP/Contents/Helpers/AmbulandoAgentHost.app"
 RUNTIME_DST="$APP/Contents/Resources/LocalAgentRuntime"
 
-rm -rf "$RUNTIME_DST"
-mkdir -p "$HELPERS_DIR" "$LAUNCH_DIR" "$RUNTIME_DST/node/bin"
+rm -rf "$RUNTIME_DST" "$HELPER_APP" "$APP/Contents/Helpers/AmbulandoAgentHost" "$APP/Contents/Library/LaunchAgents/studio.otherstuff.ambulando.mac.agent-host.plist"
+mkdir -p "$HELPER_APP/Contents/MacOS" "$RUNTIME_DST/node/bin"
 
-cp "$HOST_BIN" "$HELPERS_DIR/AmbulandoAgentHost"
-chmod 755 "$HELPERS_DIR/AmbulandoAgentHost"
-cp "$ROOT/Config/studio.otherstuff.ambulando.mac.agent-host.plist" "$LAUNCH_DIR/studio.otherstuff.ambulando.mac.agent-host.plist"
+cp "$HOST_BIN" "$HELPER_APP/Contents/MacOS/AmbulandoAgentHost"
+chmod 755 "$HELPER_APP/Contents/MacOS/AmbulandoAgentHost"
+cp "$ROOT/Config/AmbulandoAgentHost-Info.plist" "$HELPER_APP/Contents/Info.plist"
+
+# Align the helper's CFBundleVersion with the enclosing Ambulando.app when available so LaunchServices tracks upgrades cleanly.
+APP_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)
+if [[ -n "$APP_BUILD_VER" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$HELPER_APP/Contents/Info.plist"
+fi
 
 cp "$NODE_BIN" "$RUNTIME_DST/node/bin/node"
 chmod 755 "$RUNTIME_DST/node/bin/node"
 cp "$RUNTIME_SRC/worker.mjs" "$RUNTIME_SRC/package.json" "$RUNTIME_SRC/package-lock.json" "$RUNTIME_DST/"
 ditto "$RUNTIME_SRC/node_modules" "$RUNTIME_DST/node_modules"
+rm -f "$RUNTIME_DST/node_modules/.ambulando-lock-stamp"
 
-# Sign nested Mach-O binaries cleanly (node + any native addons + companion host binary).
+# Sign nested Mach-O binaries cleanly (node + any native addons + companion helper app).
 timestamp=--timestamp=none
-[[ $IDENTITY == "Developer ID Application"* ]] && timestamp=--timestamp
+if [[ $IDENTITY == "Developer ID Application"* || $IDENTITY_NAME == "Developer ID Application"* ]]; then
+    timestamp=--timestamp
+fi
 
 print "==> Signing bundled LocalAgentRuntime Mach-O leaves with $IDENTITY"
-while IFS= read -r -d '' file; do
+find "$RUNTIME_DST" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' file; do
     if file -b "$file" | grep -q "Mach-O"; then
         codesign --force --options runtime $timestamp \
             --entitlements "$ROOT/Config/LocalAgentNode.entitlements" \
             --sign "$IDENTITY" "$file"
     fi
-done < <(find "$RUNTIME_DST" -type f -print0)
+done
 
-print "==> Signing companion AmbulandoAgentHost with $IDENTITY"
+print "==> Signing companion AmbulandoAgentHost.app with $IDENTITY"
 codesign --force --options runtime $timestamp \
     --identifier "studio.otherstuff.ambulando.mac.agent-host" \
     --entitlements "$ROOT/Config/LocalAgentHost.entitlements" \
-    --sign "$IDENTITY" "$HELPERS_DIR/AmbulandoAgentHost"
+    --sign "$IDENTITY" "$HELPER_APP"
 
-codesign --verify --strict --verbose=1 "$HELPERS_DIR/AmbulandoAgentHost"
+codesign --verify --strict --verbose=1 "$HELPER_APP"
 codesign --verify --strict --verbose=1 "$RUNTIME_DST/node/bin/node"
-print "==> Staged and signed AmbulandoAgentHost + Pi Durable 1.5.0 inside $APP"
+print "==> Staged and signed AmbulandoAgentHost ($HOST_ARCHS) + Pi Durable 1.5.0 inside $APP"

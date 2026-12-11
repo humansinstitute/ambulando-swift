@@ -64,9 +64,9 @@ struct MacLocalAgentsSection: View {
 
     private var helperText: String {
         switch agent.registrationStatus {
-        case .requiresApproval: "Approve Ambulando in System Settings > General > Login Items & Extensions to run agents on this Mac."
-        case .notFound: "This build of Ambulando has no agent helper. Rebuild with scripts/mac-install.sh."
-        default: agent.optedIn ? "Starting the agent helper…" : "Agents run in a helper that starts with Ambulando. Turn it on to see and create agents on this Mac."
+        case .requiresApproval: "Allow Ambulando Agent in System Settings > General > Login Items & Extensions so agents also start at login."
+        case .notFound: agent.bundleProblem ?? "The agent helper is not part of this app."
+        default: agent.bundleProblem ?? (agent.optedIn ? "Starting the agent helper…" : "Agents run in a helper that starts with Ambulando. Turn it on to see and create agents on this Mac.")
         }
     }
 

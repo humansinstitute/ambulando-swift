@@ -165,8 +165,8 @@ else
 fi
 
 stage="staging and signing local Pi Durable agent host"
-print "==> Staging companion AmbulandoAgentHost and Pi Durable 1.5.0 runtime"
-"$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity"
+print "==> Staging companion AmbulandoAgentHost.app (arm64 + x86_64) and Pi Durable 1.5.0 runtime"
+AMBULANDO_SIGN_IDENTITY_NAME="$identity" "$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "arm64 x86_64"
 
 stage="signing the app"
 # Developer ID signatures carry Apple's secure timestamp (needed for notarization); others do not need one.
@@ -184,6 +184,15 @@ sign_out=$(codesign --force --options runtime $timestamp --entitlements Config/A
     fail "signing failed."
 }
 verify_out=$(codesign --verify --strict --deep "$APP" 2>&1) || { print -u2 -r -- "$verify_out"; fail "the signed app did not verify."; }
+for required_piece in \
+    "Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
+    "Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" \
+    "Contents/Resources/LocalAgentRuntime/node/bin/node" \
+    "Contents/Resources/LocalAgentRuntime/worker.mjs" \
+    "Contents/Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json"; do
+    [[ -e "$APP/$required_piece" ]] || fail "the built app is missing required local-agent piece: $required_piece"
+done
+codesign --verify --strict "$APP/Contents/Helpers/AmbulandoAgentHost.app" >/dev/null 2>&1 || fail "the bundled AmbulandoAgentHost.app signature did not verify."
 
 stage="reading the built app's version"
 version=$(plist_value "$APP" CFBundleShortVersionString) || fail "cannot read the version from $APP."

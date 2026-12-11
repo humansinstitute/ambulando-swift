@@ -4,14 +4,15 @@ import AppKit
 import Foundation
 import ServiceManagement
 
-/// WP1 -> WP6 bridge inside the sandboxed Mac app: registers the bundled companion host (`SMAppService.agent`), finds its
-/// authenticated loopback endpoint, and mirrors its persisted state (connection, grants, provider, enrolments, jobs) for the
+/// WP1 -> WP6 bridge inside the sandboxed Mac app: launches the bundled companion helper app through LaunchServices (a sandboxed
+/// app cannot register an unsandboxed LaunchAgent), has the helper register itself as a login item, finds its authenticated
+/// loopback endpoint, and mirrors its persisted state (connection, grants, provider, enrolments, jobs) for the
 /// Settings "Local agent" section. The app holds no agent keys, provider secrets or run state of its own; it only asks the host.
 @MainActor
 @Observable
 final class MacLocalAgentBridge {
-    static let launchAgentPlistName = "studio.otherstuff.ambulando.mac.agent-host.plist"
-    /// Remembers that the owner turned the agent on, so launch re-registers the helper if macOS dropped it. Explicit Stop is
+    nonisolated static let helperBundleIdentifier = "studio.otherstuff.ambulando.mac.agent-host"
+    /// Remembers that the owner turned the agent on, so launch starts the helper again if it is not running. Explicit Stop is
     /// kept by the host itself (`desired_state`), not here.
     static let optedInKey = "localAgent.optedIn"
 
@@ -44,8 +45,11 @@ final class MacLocalAgentBridge {
 
     var relayOrigin: String { UserDefaults.standard.string(forKey: Self.relayOriginKey) ?? Self.previewRelayDefault }
 
+    private(set) var loginItem: LocalAgentLoginItem.Status?
+    private(set) var connectedHelperBundlePath: String?
     private var rootClient: LocalAgentHostClient?
     private var clientPort: UInt16 = 0
+    private var replacedStaleHelper = false
     /// Every agent-scoped action addresses the selected agent; nil is the original Mac agent (Settings > Local agent).
     private(set) var selectedAgentId: String?
     private(set) var agents: [LocalAgentSummary] = []
@@ -55,41 +59,105 @@ final class MacLocalAgentBridge {
 
     init() { refreshRegistrationStatus() }
 
+    /// What this app bundle lacks of the local agent (empty when complete). The build's "Local agent helper" phase adds all of it.
+    nonisolated static func missingBundlePieces(bundle: Bundle = .main) -> [String] {
+        let base = bundle.bundleURL.appendingPathComponent("Contents")
+        let fm = FileManager.default
+        let pieces: [(name: String, relPath: String, requireExecutable: Bool)] = [
+            ("agent helper app", "Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost", true),
+            ("agent helper Info.plist", "Helpers/AmbulandoAgentHost.app/Contents/Info.plist", false),
+            ("Node runtime", "Resources/LocalAgentRuntime/node/bin/node", true),
+            ("Pi Durable worker", "Resources/LocalAgentRuntime/worker.mjs", false),
+            ("Pi Durable packages", "Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json", false),
+        ]
+        return pieces.filter { piece in
+            let fullPath = base.appendingPathComponent(piece.relPath).path
+            return piece.requireExecutable ? !fm.isExecutableFile(atPath: fullPath) : !fm.fileExists(atPath: fullPath)
+        }.map(\.name)
+    }
+
+    /// A user-facing explanation when the bundle is incomplete, naming the missing pieces and the supported rebuild.
+    var bundleProblem: String? {
+        let missing = Self.missingBundlePieces()
+        guard !missing.isEmpty else { return nil }
+        return "This build of Ambulando is missing: \(missing.joined(separator: ", ")). Rebuild it in Xcode or with scripts/mac-install.sh; the \"Local agent helper\" build step adds them. It needs Node 22.19 or newer."
+    }
+
+    nonisolated static var helperAppURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AmbulandoAgentHost.app") }
+
+    private var expectedHelperBundlePath: String { Self.helperAppURL.resolvingSymlinksInPath().path }
+
+    /// True when a connected helper came from a different/replaced app bundle (or lost its runtime) while this bundle is complete.
+    private var needsStaleHelperReplacement: Bool {
+        guard bundleProblem == nil, reachability == .connected else { return false }
+        if let runningPath = connectedHelperBundlePath, runningPath != expectedHelperBundlePath { return true }
+        if let state, !state.piRuntimeAvailable { return true }
+        return false
+    }
+
+    private func replaceStaleHelperIfNeeded() async {
+        guard needsStaleHelperReplacement, let staleClient = rootClient else { return }
+        replacedStaleHelper = true
+        let stalePort = clientPort
+        try? await staleClient.quitHelper()
+        // Wait briefly for the previous helper process to release control-endpoint.json before launching this bundle's helper.
+        for _ in 0..<20 {
+            let current = Self.loadDescriptor()
+            if current == nil || current?.port != stalePort { break }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil; state = nil
+        await launchHelper()
+        await waitForHost(seconds: 20)
+    }
+
     var optedIn: Bool { UserDefaults.standard.bool(forKey: Self.optedInKey) }
     var agentNpub: String? { state?.health.agentNpub }
 
-    // MARK: Registration
+    // MARK: Helper lifecycle
 
+    /// Derived, not asked of macOS: the helper is "registered" when it reports itself as an enabled login item.
     func refreshRegistrationStatus() {
-        switch SMAppService.agent(plistName: Self.launchAgentPlistName).status {
-        case .notRegistered: registrationStatus = .notRegistered
+        if bundleProblem != nil { registrationStatus = .notFound; return }
+        switch loginItem {
         case .enabled: registrationStatus = .enabled
         case .requiresApproval: registrationStatus = .requiresApproval
-        case .notFound: registrationStatus = .notFound
-        @unknown default: registrationStatus = .unknown
+        default: registrationStatus = .notRegistered
         }
     }
 
-    /// Opt in: register the bundled helper, wait for it to publish its endpoint, then clear any earlier Stop.
+    /// Opens the helper app through LaunchServices, so it runs on its own rather than as a sandboxed child of this app.
+    private func launchHelper() async {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        do { _ = try await NSWorkspace.shared.openApplication(at: Self.helperAppURL, configuration: configuration) }
+        catch { lastError = "Could not start the agent helper: \(Self.describe(error))" }
+    }
+
+    /// Opt in: start the helper, wait for it to publish its endpoint, ask it to start at login, then clear any earlier Stop.
     func turnOn() async {
         guard !busy else { return }
         busy = true; defer { busy = false }
         UserDefaults.standard.set(true, forKey: Self.optedInKey)
         lastError = nil; notice = nil
-        registerHelperIfNeeded()
-        guard registrationStatus == .enabled else {
-            if registrationStatus == .requiresApproval {
-                notice = "Allow Ambulando in System Settings > General > Login Items & Extensions, then come back here."
-            } else if registrationStatus == .notFound {
-                lastError = "The agent helper is missing from this build of Ambulando. Rebuild with scripts/mac-install.sh, which bundles it."
-            }
-            startPolling()
-            return
+        if let problem = bundleProblem { lastError = problem; refreshRegistrationStatus(); startPolling(); return }
+        await refresh()
+        if needsStaleHelperReplacement {
+            await replaceStaleHelperIfNeeded()
+        } else if reachability != .connected {
+            await launchHelper()
+            await waitForHost(seconds: 20)
         }
-        await waitForHost(seconds: 12)
-        if let client {
-            do { _ = try await client.start() } catch { lastError = Self.describe(error) }
+        guard let rootClient else {
+            if lastError == nil { lastError = "The agent helper did not start within 20 seconds. Check that it can run (Node 22.19+ is bundled; see Console for AmbulandoAgentHost)." }
+            startPolling(); return
         }
+        do {
+            loginItem = try await rootClient.setLoginItem(enabled: true)
+            if loginItem == .requiresApproval { notice = "Allow Ambulando Agent in System Settings > General > Login Items & Extensions so it also starts at login." }
+        } catch { notice = "The helper is running but could not be set to start at login: \(Self.describe(error))" }
+        if let client { do { _ = try await client.start() } catch { lastError = Self.describe(error) } }
         await refresh()
         startPolling()
     }
@@ -107,36 +175,42 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    /// Remove the helper from Login Items completely (also forgets the opt-in). The host's data and Keychain items remain.
+    /// Stop the helper, remove it from Login Items and forget the opt-in. Agent data and Keychain items remain on this Mac.
     func removeHelper() async {
         UserDefaults.standard.set(false, forKey: Self.optedInKey)
-        if let client { _ = try? await client.stop() }
-        do { try await SMAppService.agent(plistName: Self.launchAgentPlistName).unregister(); lastError = nil }
-        catch { lastError = Self.describe(error) }
+        if let rootClient {
+            if let client { _ = try? await client.stop() }
+            do { loginItem = try await rootClient.setLoginItem(enabled: false); lastError = nil } catch { lastError = Self.describe(error) }
+            try? await rootClient.quitHelper()
+        }
         pollTask?.cancel(); pollTask = nil
-        rootClient = nil; state = nil; agents = []; reachability = .notStarted
+        rootClient = nil; state = nil; agents = []; reachability = .notStarted; loginItem = nil
         refreshRegistrationStatus()
     }
 
     func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
 
-    private func registerHelperIfNeeded() {
-        refreshRegistrationStatus()
-        guard registrationStatus == .notRegistered || registrationStatus == .notFound else { return }
-        do { try SMAppService.agent(plistName: Self.launchAgentPlistName).register(); lastError = nil }
-        catch { lastError = Self.describe(error) }
-        refreshRegistrationStatus()
-    }
-
     // MARK: Observation
 
     /// Called when the app launches or Settings opens. Reconnects to an already-running helper and, if the owner opted in,
-    /// makes sure it is registered; never registers anything before the owner has opted in.
+    /// starts this bundle's helper when none is answering (including after a stale control-endpoint.json or app upgrade).
     func activate() {
         refreshRegistrationStatus()
-        if optedIn, registrationStatus == .notRegistered { registerHelperIfNeeded() }
-        guard optedIn || registrationStatus == .enabled else { reachability = .notStarted; return }
+        guard optedIn else { reachability = Self.loadDescriptor() == nil ? .notStarted : .unknown; if Self.loadDescriptor() != nil { startPolling() }; return }
         startPolling()
+        guard bundleProblem == nil, !busy else { return }
+        Task {
+            await refresh()
+            guard optedIn, bundleProblem == nil, !busy else { return }
+            if reachability != .connected {
+                await launchHelper()
+                await waitForHost(seconds: 20)
+            } else if !replacedStaleHelper, needsStaleHelperReplacement {
+                await replaceStaleHelperIfNeeded()
+                if let rootClient { loginItem = try? await rootClient.setLoginItem(enabled: true) }
+                await refresh()
+            }
+        }
     }
 
     func startPolling() {
@@ -162,8 +236,9 @@ final class MacLocalAgentBridge {
     func refresh() async {
         refreshRegistrationStatus()
         guard let descriptor = Self.loadDescriptor() else {
-            rootClient = nil; clientPort = 0
-            reachability = registrationStatus == .enabled ? .unreachable("The agent helper is registered but has not started yet.") : .notStarted
+            rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil
+            loginItem = nil
+            reachability = optedIn ? .unreachable("The agent helper is not running.") : .notStarted
             return
         }
         if rootClient == nil || clientPort != descriptor.port {
@@ -173,12 +248,14 @@ final class MacLocalAgentBridge {
             if let rootClient {
                 agents = try await rootClient.agents()
                 device = try await rootClient.device()
+                loginItem = try? await rootClient.loginItemStatus()
                 if let selectedAgentId, !agents.contains(where: { $0.id == selectedAgentId }) { self.selectedAgentId = nil }
             }
             state = try await client?.state()
+            connectedHelperBundlePath = descriptor.helperBundlePath
             reachability = .connected
         } catch {
-            rootClient = nil; clientPort = 0
+            rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil
             reachability = .unreachable("The agent helper is not answering (\(Self.describe(error))).")
         }
     }

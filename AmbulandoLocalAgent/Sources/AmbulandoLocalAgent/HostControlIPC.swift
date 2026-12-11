@@ -9,6 +9,16 @@ public struct HostControlEndpointDescriptor: Codable, Sendable, Equatable {
     public let token: String
     public let pid: Int32
     public let agentNpub: String
+    public let helperBundlePath: String?
+
+    public init(version: String, port: UInt16, token: String, pid: Int32, agentNpub: String, helperBundlePath: String? = nil) {
+        self.version = version
+        self.port = port
+        self.token = token
+        self.pid = pid
+        self.agentNpub = agentNpub
+        self.helperBundlePath = helperBundlePath
+    }
 }
 
 /// Authenticated loopback JSON control server owned by `AmbulandoAgentHost`.
@@ -79,12 +89,16 @@ public final class HostControlServer: @unchecked Sendable {
         self.boundPort = port
         let agentNpub: String
         if let fixedEngine { agentNpub = fixedEngine.identity.npub } else { agentNpub = try await registry!.engine(id: nil).identity.npub }
+        let helperPath = Bundle.main.bundleURL.pathExtension == "app"
+            ? Bundle.main.bundleURL.resolvingSymlinksInPath().path
+            : nil
         let descriptor = HostControlEndpointDescriptor(
             version: "local_agent_ipc.v1",
             port: port,
             token: token,
             pid: getpid(),
-            agentNpub: agentNpub
+            agentNpub: agentNpub,
+            helperBundlePath: helperPath
         )
         let parent = descriptorURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -178,6 +192,16 @@ public final class HostControlServer: @unchecked Sendable {
                 engine = fixedEngine
             } else if let registry {
                 switch (method, path) {
+                case ("GET", "/v1/login-item"):
+                    return (200, Data("{\"status\":\"\(LocalAgentLoginItem.status().rawValue)\"}".utf8))
+                case ("POST", "/v1/login-item"):
+                    struct Req: Decodable { let enabled: Bool }
+                    let status = try LocalAgentLoginItem.set(enabled: try decoder.decode(Req.self, from: body).enabled)
+                    return (200, Data("{\"status\":\"\(status.rawValue)\"}".utf8))
+                case ("POST", "/v1/quit"):
+                    // Answer first, then leave; the process manager sees a normal exit and nothing relaunches it.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { kill(getpid(), SIGTERM) }
+                    return (200, Data("{\"ok\":true}".utf8))
                 case ("GET", "/v1/device"):
                     return (200, encodeJSON(await registry.deviceIdentity()))
                 case ("POST", "/v1/device/name"):
@@ -341,6 +365,23 @@ public actor LocalAgentHostClient {
 
     public func device() async throws -> LocalDeviceIdentity {
         try await send("GET", path: "/v1/device", as: LocalDeviceIdentity.self)
+    }
+
+    public func loginItemStatus() async throws -> LocalAgentLoginItem.Status {
+        struct Body: Decodable { let status: LocalAgentLoginItem.Status }
+        return try await send("GET", path: "/v1/login-item", as: Body.self).status
+    }
+
+    @discardableResult
+    public func setLoginItem(enabled: Bool) async throws -> LocalAgentLoginItem.Status {
+        struct Body: Decodable { let status: LocalAgentLoginItem.Status }
+        return try await send("POST", path: "/v1/login-item", body: try JSONEncoder().encode(["enabled": enabled]), as: Body.self).status
+    }
+
+    /// Asks the helper to exit (it also stops being a login item first if the caller turned that off).
+    public func quitHelper() async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/quit", as: Ack.self)
     }
 
     public func agents() async throws -> [LocalAgentSummary] {

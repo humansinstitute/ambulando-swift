@@ -73,6 +73,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     #if DEBUG
     func applicationDidFinishLaunching(_ notification: Notification) {
         if MacFipsCheck.runIfRequested() { return }
+        if MacLocalAgentBundleCheck.runIfRequested() { return }
         guard ProcessInfo.processInfo.arguments.contains("-AmbulandoMacThreadRegression"),
               FixtureEnvironment.requested else { return }
         Task { @MainActor in

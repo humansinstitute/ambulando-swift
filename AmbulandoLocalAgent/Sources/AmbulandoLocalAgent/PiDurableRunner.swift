@@ -34,28 +34,65 @@ public struct PiDurablePaths: Sendable {
     }
 
     public static func locateDefault(hostPrivateRoot: URL, bundleResources: URL? = Bundle.main.resourceURL) -> PiDurablePaths? {
-        let fm = FileManager.default
-        // The real executable, not argv[0]: launchd passes ProgramArguments[0] verbatim, which need not be a path.
+        // The real executable, not argv[0]: launchd / LaunchServices may pass argv[0] verbatim.
         let exeURL = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
-        let appContentsResources = exeURL
-            .deletingLastPathComponent() // Contents/Helpers
-            .deletingLastPathComponent() // Contents
-            .appendingPathComponent("Resources", isDirectory: true)
+        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        // When running as a bundled .app (e.g. AmbulandoAgentHost.app inside Ambulando.app), require the bundled runtime
+        // strictly so missing runtime assets cannot silently mask themselves by falling back to a developer checkout.
+        let allowDevFallbacks = bundleURL.pathExtension != "app"
+        return locate(
+            executableURL: exeURL,
+            bundleResources: bundleResources,
+            hostPrivateRoot: hostPrivateRoot,
+            allowDevFallbacks: allowDevFallbacks
+        )
+    }
 
-        let candidateNodes: [URL] = [
-            appContentsResources.appendingPathComponent("LocalAgentRuntime/node/bin/node"),
-            bundleResources?.appendingPathComponent("LocalAgentRuntime/node/bin/node"),
-            URL(fileURLWithPath: "/Users/mini/.local/bin/node"),
-            URL(fileURLWithPath: "/opt/homebrew/bin/node"),
-            URL(fileURLWithPath: "/usr/local/bin/node"),
-        ].compactMap { $0 }
+    public static func locate(
+        executableURL: URL,
+        bundleResources: URL?,
+        hostPrivateRoot: URL,
+        allowDevFallbacks: Bool
+    ) -> PiDurablePaths? {
+        let fm = FileManager.default
+        let exeURL = executableURL.resolvingSymlinksInPath()
+        // The helper is a nested app (Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/...) or a bare
+        // executable in Contents/Helpers; the runtime lives in the enclosing Ambulando.app's Resources either way.
+        var ancestorResources: [URL] = []
+        var cursor = exeURL.deletingLastPathComponent()
+        for _ in 0..<7 {
+            ancestorResources.append(cursor.deletingLastPathComponent().appendingPathComponent("Resources", isDirectory: true))
+            cursor = cursor.deletingLastPathComponent()
+        }
 
-        let candidateWorkers: [URL] = [
-            appContentsResources.appendingPathComponent("LocalAgentRuntime/worker.mjs"),
-            bundleResources?.appendingPathComponent("LocalAgentRuntime/worker.mjs"),
-            URL(fileURLWithPath: fm.currentDirectoryPath).appendingPathComponent("LocalAgentRuntime/worker.mjs"),
-            URL(fileURLWithPath: "/Users/mini/code/ambulando/native-ip/LocalAgentRuntime/worker.mjs"),
-        ].compactMap { $0 }
+        var candidateNodes: [URL] = ancestorResources.map { $0.appendingPathComponent("LocalAgentRuntime/node/bin/node") }
+        var candidateWorkers: [URL] = ancestorResources.map { $0.appendingPathComponent("LocalAgentRuntime/worker.mjs") }
+        if let bundleResources {
+            candidateNodes.append(bundleResources.appendingPathComponent("LocalAgentRuntime/node/bin/node"))
+            candidateWorkers.append(bundleResources.appendingPathComponent("LocalAgentRuntime/worker.mjs"))
+        }
+
+        if allowDevFallbacks {
+            let home = fm.homeDirectoryForCurrentUser
+            candidateNodes.append(contentsOf: [
+                home.appendingPathComponent(".local/bin/node"),
+                URL(fileURLWithPath: "/opt/homebrew/bin/node"),
+                URL(fileURLWithPath: "/usr/local/bin/node"),
+            ])
+            if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+                for dir in envPath.split(separator: ":") {
+                    candidateNodes.append(URL(fileURLWithPath: String(dir), isDirectory: true).appendingPathComponent("node"))
+                }
+            }
+            candidateWorkers.append(URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true).appendingPathComponent("LocalAgentRuntime/worker.mjs"))
+            // Package-relative fallback for `swift test` runs invoked from AmbulandoLocalAgent/.
+            let repoRoot = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // AmbulandoLocalAgent
+                .deletingLastPathComponent() // Sources
+                .deletingLastPathComponent() // AmbulandoLocalAgent pkg
+                .deletingLastPathComponent() // repo root
+            candidateWorkers.append(repoRoot.appendingPathComponent("LocalAgentRuntime/worker.mjs"))
+        }
 
         guard let node = candidateNodes.first(where: { fm.isExecutableFile(atPath: $0.path) }),
               let worker = candidateWorkers.first(where: { fm.fileExists(atPath: $0.path) }) else {

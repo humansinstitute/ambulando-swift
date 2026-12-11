@@ -39,6 +39,7 @@ struct MacLocalAgentSettingsSection: View {
             if let state = agent.state {
                 LabeledContent("Agent key", value: shortNpub(state.health.agentNpub))
                 LabeledContent("Runtime", value: runtimeText(state))
+                LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
             }
             if let error = agent.lastError { errorRow(error) }
@@ -81,7 +82,7 @@ struct MacLocalAgentSettingsSection: View {
             }
         }
         switch agent.registrationStatus {
-        case .requiresApproval: return "Needs approval in Login Items"
+        case .requiresApproval: return "Running; allow it in Login Items to start at login"
         case .notFound: return "Helper missing from this build"
         default: break
         }
@@ -89,6 +90,15 @@ struct MacLocalAgentSettingsSection: View {
         case .unreachable(let reason): return reason
         case .connected: return "Connected"
         default: return agent.optedIn ? "Starting…" : "Off"
+        }
+    }
+
+    private var loginText: String {
+        switch agent.loginItem {
+        case .enabled: "Yes"
+        case .requiresApproval: "Waiting for your approval in Login Items"
+        case .notRegistered, .notFound: "No"
+        default: "Unknown"
         }
     }
 
