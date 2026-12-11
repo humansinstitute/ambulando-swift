@@ -14,15 +14,27 @@ public struct HostControlEndpointDescriptor: Codable, Sendable, Equatable {
 /// Authenticated loopback JSON control server owned by `AmbulandoAgentHost`.
 /// Requires exact per-launch bearer token; never accepts unauthenticated requests or exposes raw secrets.
 public final class HostControlServer: @unchecked Sendable {
-    private let engine: LocalAgentHostEngine
+    private let fixedEngine: LocalAgentHostEngine?
+    private let registry: LocalAgentRegistry?
     private let descriptorURL: URL
     private let token: String
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "studio.otherstuff.ambulando.local-agent.ipc")
     public private(set) var boundPort: UInt16 = 0
 
+    /// Single-agent server (tests and tools): every route addresses `engine`.
     public init(engine: LocalAgentHostEngine, descriptorURL: URL) throws {
-        self.engine = engine
+        self.fixedEngine = engine
+        self.registry = nil
+        self.descriptorURL = descriptorURL
+        self.token = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
+    }
+
+    /// Multi-agent server: `/v1/agents` manages agents, `/v1/agents/<id>/...` addresses one, and the original `/v1/...` routes
+    /// address the original agent so installed clients keep working.
+    public init(registry: LocalAgentRegistry, descriptorURL: URL) throws {
+        self.fixedEngine = nil
+        self.registry = registry
         self.descriptorURL = descriptorURL
         self.token = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
     }
@@ -65,7 +77,8 @@ public final class HostControlServer: @unchecked Sendable {
             listener.start(queue: queue)
         }
         self.boundPort = port
-        let agentNpub = engine.identity.npub
+        let agentNpub: String
+        if let fixedEngine { agentNpub = fixedEngine.identity.npub } else { agentNpub = try await registry!.engine(id: nil).identity.npub }
         let descriptor = HostControlEndpointDescriptor(
             version: "local_agent_ipc.v1",
             port: port,
@@ -159,6 +172,41 @@ public final class HostControlServer: @unchecked Sendable {
         decoder.dateDecodingStrategy = .iso8601
 
         do {
+            var path = path
+            let engine: LocalAgentHostEngine
+            if let fixedEngine {
+                engine = fixedEngine
+            } else if let registry {
+                switch (method, path) {
+                case ("GET", "/v1/device"):
+                    return (200, encodeJSON(await registry.deviceIdentity()))
+                case ("POST", "/v1/device/name"):
+                    struct Req: Decodable { let name: String }
+                    try await registry.renameDevice(try decoder.decode(Req.self, from: body).name)
+                    return (200, encodeJSON(await registry.deviceIdentity()))
+                case ("GET", "/v1/agents"):
+                    return (200, encodeJSON(try await registry.list()))
+                case ("POST", "/v1/agents"):
+                    struct Req: Decodable { let name: String; let baseFolder: String? }
+                    let req = try decoder.decode(Req.self, from: body)
+                    return (200, encodeJSON(try await registry.create(name: req.name, baseFolder: req.baseFolder)))
+                default: break
+                }
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 4, parts[0] == "v1", parts[1] == "agents" {
+                    if method == "POST", parts.count == 4, parts[3] == "remove" {
+                        try await registry.remove(id: parts[2])
+                        return (200, Data("{\"ok\":true}".utf8))
+                    }
+                    engine = try await registry.engine(id: parts[2])
+                    path = "/v1/" + parts[3...].joined(separator: "/")
+                } else {
+                    engine = try await registry.engine(id: nil)
+                }
+            } else {
+                return (500, Data("{\"error\":\"no_agent_host\"}".utf8))
+            }
+
             switch (method, path) {
             case ("GET", "/v1/health"):
                 let snapshot = try await engine.healthSnapshot()
@@ -250,8 +298,11 @@ private struct HostErrorBody: Decodable { let error: String }
 public actor LocalAgentHostClient {
     private let descriptor: HostControlEndpointDescriptor
     private let session: URLSession
+    /// Nil addresses the original agent; otherwise the agent with this id.
+    public let agentId: String?
 
-    public init(descriptor: HostControlEndpointDescriptor) {
+    public init(descriptor: HostControlEndpointDescriptor, agentId: String? = nil) {
+        self.agentId = agentId
         self.descriptor = descriptor
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
@@ -264,7 +315,8 @@ public actor LocalAgentHostClient {
     }
 
     private func send<T: Decodable>(_ method: String, path: String, body: Data? = nil, timeout: TimeInterval? = nil, as type: T.Type) async throws -> T {
-        guard let url = URL(string: "http://127.0.0.1:\(descriptor.port)\(path)") else {
+        let routed = agentId.map { "/v1/agents/\($0)" + path.dropFirst(3) } ?? path
+        guard let url = URL(string: "http://127.0.0.1:\(descriptor.port)\(routed)") else {
             throw LocalAgentError.message("Invalid host IPC URL.")
         }
         var req = URLRequest(url: url)
@@ -282,6 +334,27 @@ public actor LocalAgentHostClient {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(T.self, from: data)
+    }
+
+    /// A client for one agent on the same host.
+    public nonisolated func scoped(to agentId: String?) -> LocalAgentHostClient { LocalAgentHostClient(descriptor: descriptor, agentId: agentId) }
+
+    public func device() async throws -> LocalDeviceIdentity {
+        try await send("GET", path: "/v1/device", as: LocalDeviceIdentity.self)
+    }
+
+    public func agents() async throws -> [LocalAgentSummary] {
+        try await send("GET", path: "/v1/agents", as: [LocalAgentSummary].self)
+    }
+
+    public func createAgent(name: String, baseFolder: String?) async throws -> LocalAgentSummary {
+        struct Req: Encodable { let name: String; let baseFolder: String? }
+        return try await send("POST", path: "/v1/agents", body: try JSONEncoder().encode(Req(name: name, baseFolder: baseFolder)), timeout: 60, as: LocalAgentSummary.self)
+    }
+
+    public func removeAgent(id: String) async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/agents/\(id)/remove", timeout: 60, as: Ack.self)
     }
 
     public func health() async throws -> AgentHealthSnapshot {

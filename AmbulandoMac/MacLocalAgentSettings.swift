@@ -34,6 +34,7 @@ struct MacLocalAgentSettingsSection: View {
 
     private var statusSection: some View {
         Section {
+            if let row = agent.selectedAgent { LabeledContent("Agent", value: row.name) }
             LabeledContent("Status", value: statusText).accessibilityIdentifier("localAgent.status")
             if let state = agent.state {
                 LabeledContent("Agent key", value: shortNpub(state.health.agentNpub))

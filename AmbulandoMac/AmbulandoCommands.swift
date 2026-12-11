@@ -41,7 +41,7 @@ struct AmbulandoCommands: Commands {
                 .disabled(textScale.isDefault)
         }
         CommandMenu("Go") {
-            ForEach(Array(AppMode.visible(chat: showChat, agents: showAgents, context: showContext).enumerated()), id: \.element) { index, section in
+            ForEach(Array(AppMode.visible(chat: showChat, agents: true, context: showContext).enumerated()), id: \.element) { index, section in
                 Button(section.title) { model.show(section) }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                     .disabled(!ready)

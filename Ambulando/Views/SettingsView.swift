@@ -118,7 +118,9 @@ struct SettingsView: View {
                 NotificationSettingsSection()
                 Section {
                     Toggle("Show Chat", isOn: $showChat).accessibilityIdentifier("settings.sections.chat")
+                    #if !os(macOS)
                     Toggle("Agents", isOn: $showAgents).accessibilityIdentifier("settings.sections.agents")
+                    #endif
                     Toggle("Context", isOn: $showContext).accessibilityIdentifier("settings.sections.context")
                 } header: { Text("Sections") } footer: {
                     Text("Chat, Agents and Context navigation buttons are hidden unless you turn them on. Hiding Chat keeps your conversations available from Deck and links.")

@@ -31,7 +31,7 @@ struct MacWorkspaceShell: View {
                 .background(MacSidebarSizing(visible: ui.sidebarVisible))
             VStack(spacing: 0) {
                 if !model.macFocusedArtefact {
-                MacSectionBar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext))
+                MacSectionBar(sections: AppMode.visible(chat: showChat, agents: true, context: showContext))
                 Divider()
                 }
                 sectionView(model.mode)

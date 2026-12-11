@@ -44,8 +44,13 @@ final class MacLocalAgentBridge {
 
     var relayOrigin: String { UserDefaults.standard.string(forKey: Self.relayOriginKey) ?? Self.previewRelayDefault }
 
-    private var client: LocalAgentHostClient?
+    private var rootClient: LocalAgentHostClient?
     private var clientPort: UInt16 = 0
+    /// Every agent-scoped action addresses the selected agent; nil is the original Mac agent (Settings > Local agent).
+    private(set) var selectedAgentId: String?
+    private(set) var agents: [LocalAgentSummary] = []
+    private(set) var device: LocalDeviceIdentity?
+    private var client: LocalAgentHostClient? { rootClient?.scoped(to: selectedAgentId) }
     private var pollTask: Task<Void, Never>?
 
     init() { refreshRegistrationStatus() }
@@ -109,7 +114,7 @@ final class MacLocalAgentBridge {
         do { try await SMAppService.agent(plistName: Self.launchAgentPlistName).unregister(); lastError = nil }
         catch { lastError = Self.describe(error) }
         pollTask?.cancel(); pollTask = nil
-        client = nil; state = nil; reachability = .notStarted
+        rootClient = nil; state = nil; agents = []; reachability = .notStarted
         refreshRegistrationStatus()
     }
 
@@ -157,18 +162,23 @@ final class MacLocalAgentBridge {
     func refresh() async {
         refreshRegistrationStatus()
         guard let descriptor = Self.loadDescriptor() else {
-            client = nil; clientPort = 0
+            rootClient = nil; clientPort = 0
             reachability = registrationStatus == .enabled ? .unreachable("The agent helper is registered but has not started yet.") : .notStarted
             return
         }
-        if client == nil || clientPort != descriptor.port {
-            client = LocalAgentHostClient(descriptor: descriptor); clientPort = descriptor.port
+        if rootClient == nil || clientPort != descriptor.port {
+            rootClient = LocalAgentHostClient(descriptor: descriptor); clientPort = descriptor.port
         }
         do {
+            if let rootClient {
+                agents = try await rootClient.agents()
+                device = try await rootClient.device()
+                if let selectedAgentId, !agents.contains(where: { $0.id == selectedAgentId }) { self.selectedAgentId = nil }
+            }
             state = try await client?.state()
             reachability = .connected
         } catch {
-            client = nil; clientPort = 0
+            rootClient = nil; clientPort = 0
             reachability = .unreachable("The agent helper is not answering (\(Self.describe(error))).")
         }
     }
@@ -186,6 +196,35 @@ final class MacLocalAgentBridge {
               let descriptor = try? LocalAgentHostClient.loadDescriptor(from: url),
               kill(descriptor.pid, 0) == 0 || errno == EPERM else { return nil }
         return descriptor
+    }
+
+    // MARK: Agents on this device
+
+    var selectedAgent: LocalAgentSummary? { agents.first { $0.id == (selectedAgentId ?? "primary") } }
+
+    func select(agentId: String?) async {
+        selectedAgentId = agentId == "primary" ? nil : agentId
+        state = nil; lastTask = nil; lastError = nil; notice = nil
+        await refresh()
+    }
+
+    /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
+    func createAgent(name: String, baseFolder: String?) async -> Bool {
+        guard let rootClient, !busy else { return false }
+        busy = true; defer { busy = false }
+        do {
+            let created = try await rootClient.createAgent(name: name, baseFolder: baseFolder)
+            selectedAgentId = created.id; state = nil; lastError = nil; notice = nil
+            await refresh()
+            return true
+        } catch { lastError = Self.describe(error); return false }
+    }
+
+    func removeAgent(_ id: String) async {
+        guard let rootClient, id != "primary" else { return }
+        do { try await rootClient.removeAgent(id: id); if selectedAgentId == id { selectedAgentId = nil; state = nil } }
+        catch { lastError = Self.describe(error) }
+        await refresh()
     }
 
     // MARK: Setup actions

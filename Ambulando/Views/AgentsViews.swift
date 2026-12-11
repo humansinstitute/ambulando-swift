@@ -33,6 +33,9 @@ struct AgentsView: View {
         let stale = value.activity.filter { AgentLiveness.phase($0, now: now) == .stopped }
         let recent = value.activity.filter(\.isTerminal)
         List {
+            #if os(macOS)
+            MacLocalAgentsSection()
+            #endif
             Section("Agents in this workspace") {
                 if value.agents.isEmpty {
                     Text(snapshot.loaded ? "No agents are installed in this workspace." : "Loading…").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
@@ -81,7 +84,12 @@ struct AgentsView: View {
         .scrollContentBackground(.hidden)
         }
         .navigationTitle("Agents")
-        .toolbar { ToolbarItem(placement: .primaryAction) { Button("Add agents") { showingSetup = true }.disabled(!model.isUnlocked) } }
+        .toolbar {
+            #if os(macOS)
+            ToolbarItem(placement: .primaryAction) { MacCreateAgentButton() }
+            #endif
+            ToolbarItem(placement: .primaryAction) { Button("Add agents") { showingSetup = true }.disabled(!model.isUnlocked) }
+        }
         .sheet(isPresented: $showingSetup) { NStackAgentSetupView(workspace: workspace) }
         .refreshable { model.openAgents(workspace, channelIds: channelIds, force: true) }
         .task(id: model.context) { start(); model.openAgents(workspace, channelIds: channelIds) }

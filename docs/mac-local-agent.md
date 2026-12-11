@@ -1,4 +1,4 @@
-# Mac local agent setup (source build 235)
+# Mac local agent setup (source builds 234–236)
 
 **Settings > Local agent** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
@@ -20,3 +20,21 @@ The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-end
 - `swift test --package-path AmbulandoLocalAgent` (needs `npm ci --ignore-scripts` in `LocalAgentRuntime`): includes a real Pi Durable probe and the IPC state routes.
 - `scripts/mac-install.sh --no-install` builds, stages the helper and Node runtime, and signs everything.
 - Not covered by automated checks: SMAppService approval on a signed install, enrolment against a live workspace, inference with a real key.
+
+## Agents on this Mac (source build 236)
+
+**Agents** is always in the Mac section strip (the Settings toggle is hidden on Mac). Its top section, **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<name>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
+
+### What is genuinely per agent
+
+The helper now runs one `LocalAgentHostEngine` per agent (`LocalAgentRegistry`): its own Keychain signing key (`agent-<id>`) and provider key (`openrouter-<id>`), private state folder (`<base folder>/.ambulando-agent`), provider choice, folder grants, internet grant, enrolments and jobs. The agent that existed in builds 234–235 is kept as the original "Mac agent" (Keychain accounts `agent-primary` / `openrouter`, state in the host root), and the unscoped `/v1/...` routes still address it. New routes: `GET /v1/device`, `GET|POST /v1/agents`, `POST /v1/agents/<id>/remove` and `/v1/agents/<id>/<route>` for every existing route. Removing an agent unsubscribes it and deletes its keys; its base folder and files are left alone.
+
+### Device identity
+
+`device.json` in the host root holds a random UUID and a friendly name (initially the Mac's name), generated once and persisted; `agents.json` records which device runs each agent. It is not derived from hardware and is separate from every agent key.
+
+### Limitations and open decisions (not built)
+
+- Agents are separate identities and state but are not sandboxed from each other (broad local execution was accepted for the initial proof).
+- Nothing publishes the agent-to-device mapping to NStack yet, so Android cannot show where an agent runs. The existing `workspace_agents` record has `runtime_installation_id`, `runtime_actor_npub`, `runtime_service_npub`, `runtime_endpoint_url` and `metadata_json`, but those rows are verified against an Autopilot control plane (`freshRuntimeVerified`), so a local agent written there would read as "Setup needed". Choosing between reusing them with a local-device runtime kind, a new app-data table, or `metadata_json` is a cross-repo decision to confirm before any shared write.
+- The Agents list on Mac shows this device's agents; agents on other devices appear only through the shared roster once a mapping exists.

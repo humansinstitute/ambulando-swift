@@ -58,10 +58,11 @@ struct AmbulandoAgentHostMain {
                 exit(0)
             }
 
-            let engine = try LocalAgentHostEngine(privateRoot: root)
+            let diagnosticFlags: Set<String> = ["--probe", "--health"]
+            let engine = args.contains(where: diagnosticFlags.contains) ? try LocalAgentHostEngine(privateRoot: root) : nil
 
             if args.contains("--probe") {
-                guard let runner = engine.piRunner else {
+                guard let runner = engine?.piRunner else {
                     fputs("Pi Durable runtime not located.\n", stderr)
                     exit(1)
                 }
@@ -72,7 +73,7 @@ struct AmbulandoAgentHostMain {
             }
 
             if args.contains("--health") {
-                let snap = try await engine.healthSnapshot()
+                let snap = try await engine!.healthSnapshot()
                 let data = try encoder.encode(snap)
                 print(String(decoding: data, as: UTF8.self))
                 exit(0)
@@ -80,9 +81,12 @@ struct AmbulandoAgentHostMain {
 
             // Default / --daemon mode: boot engine, start authenticated IPC control server, run until SIGTERM/SIGINT.
             let descriptorURL = root.appendingPathComponent("control-endpoint.json")
-            let ipcServer = try HostControlServer(engine: engine, descriptorURL: descriptorURL)
+            // One engine per configured agent (own identity, base folder, provider and grants); the original agent keeps the host root.
+            let baseParent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ambulando", isDirectory: true)
+            let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent)
+            try await registry.bootAll(installSystemObservers: true)
+            let ipcServer = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
             let descriptor = try await ipcServer.start()
-            await engine.boot(installSystemObservers: true)
 
             let readyLine = String(decoding: try JSONEncoder().encode(descriptor), as: UTF8.self)
             fputs("AMBULANDO_AGENT_HOST_READY port=\(descriptor.port) pid=\(descriptor.pid) npub=\(descriptor.agentNpub)\n", stderr)
@@ -116,7 +120,7 @@ struct AmbulandoAgentHostMain {
             term.cancel()
             intr.cancel()
             ipcServer.stop()
-            await engine.shutdown()
+            await registry.shutdownAll()
             exit(0)
         } catch {
             fputs("AmbulandoAgentHost error: \(SecretRedactor.redact(error.localizedDescription))\n", stderr)

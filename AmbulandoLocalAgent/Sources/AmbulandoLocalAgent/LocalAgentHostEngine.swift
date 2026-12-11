@@ -15,6 +15,11 @@ public actor LocalAgentHostEngine {
     public nonisolated let nstackClient: NStackAgentClient
     public nonisolated let activity: AgentActivityPublisher
     public nonisolated let privateRoot: URL
+    /// "primary" is the original single host agent (Keychain accounts `agent-primary` / `openrouter`, kept for installed data);
+    /// every other agent has its own identity and provider-key accounts.
+    public nonisolated let agentKey: String
+    public nonisolated let providerAccount: String
+    public nonisolated let identityAccount: String
 
     private var connectionState: ConnectionLifecycleState = .stopped
     private var activeJobId: String?
@@ -31,11 +36,16 @@ public actor LocalAgentHostEngine {
     public init(
         privateRoot: URL,
         secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+        agentKey: String = "primary",
         piPaths: PiDurablePaths? = nil,
         urlSession: URLSession? = nil,
         activityHeartbeatInterval: Duration = AgentActivityPublisher.heartbeatInterval
     ) throws {
         self.privateRoot = privateRoot
+        self.agentKey = agentKey
+        let identityAccount = agentKey == "primary" ? "agent-primary" : "agent-\(agentKey)"
+        self.identityAccount = identityAccount
+        self.providerAccount = agentKey == "primary" ? "openrouter" : "openrouter-\(agentKey)"
         try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let dbPath = privateRoot.appendingPathComponent("local-agent.sqlite").path
         let localDB = try LocalAgentDatabase(path: dbPath)
@@ -43,7 +53,7 @@ public actor LocalAgentHostEngine {
         self.secretStore = secretStore
 
         let persistedNpub = try localDB.getSetting("agent_npub")
-        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: secretStore)
+        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: secretStore, account: identityAccount)
         self.identity = localIdentity
         if persistedNpub != localIdentity.npub {
             try localDB.setSetting("agent_npub", value: localIdentity.npub)
@@ -51,7 +61,7 @@ public actor LocalAgentHostEngine {
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: privateRoot)
         if let resolvedPaths {
-            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: secretStore, identity: localIdentity, db: localDB, urlSession: urlSession)
+            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: secretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
         } else {
             self.piRunner = nil
         }
@@ -64,9 +74,10 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Lifecycle (Auto-start on launch/wake/network return; durable explicit Stop)
 
-    public func boot(installSystemObservers: Bool = true) async {
-        // Sweep orphaned workers from any prior crash.
-        let swept = ProcessScan.sweepOrphans(markerPrefix: "host-")
+    public func boot(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async {
+        // Sweep orphaned workers from any prior crash. With several agents in one host the registry sweeps once, before any
+        // engine starts, so a late-created agent never kills another agent's live worker.
+        let swept = sweepOrphans ? ProcessScan.sweepOrphans(markerPrefix: "host-") : 0
         if swept > 0 {
             db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on boot.")
         }
@@ -258,14 +269,20 @@ public actor LocalAgentHostEngine {
         guard !trimmed.isEmpty else { throw LocalAgentError.message("API key cannot be empty.") }
         try secretStore.upsert(
             service: KeychainLocalAgentSecretStore.providerService,
-            account: "openrouter",
+            account: providerAccount,
             data: Data(trimmed.utf8)
         )
         db.log("info", category: "provider", "Saved OpenRouter API key in host Keychain (\(SecretRedactor.maskAPIKey(trimmed))).", extraSecrets: [trimmed])
     }
 
+    /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
+    public func destroyKeys() throws {
+        try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
+        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
+    }
+
     public func clearOpenRouterAPIKey() throws {
-        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter")
+        try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
         db.log("info", category: "provider", "Removed OpenRouter API key from host Keychain.")
     }
 
@@ -724,7 +741,7 @@ public actor LocalAgentHostEngine {
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
             provider: try db.providerConfig(),
-            openRouterKeyStored: ((try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter")) ?? nil) != nil,
+            openRouterKeyStored: ((try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) ?? nil) != nil,
             bindings: try db.listBindings(),
             recentJobs: try db.listJobs(limit: 10),
             piRuntimeAvailable: piRunner != nil,

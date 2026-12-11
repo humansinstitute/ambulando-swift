@@ -95,6 +95,7 @@ public actor PiDurableRunner {
     private let secretStore: LocalAgentSecretStore
     private let identity: LocalAgentIdentity
     private let db: LocalAgentDatabase
+    private let providerAccount: String
     private let session: URLSession
     private var activeProcess: ManagedProcess?
     private var activeRunHadInternet = false
@@ -104,8 +105,10 @@ public actor PiDurableRunner {
         secretStore: LocalAgentSecretStore,
         identity: LocalAgentIdentity,
         db: LocalAgentDatabase,
+        providerAccount: String = "openrouter",
         urlSession: URLSession? = nil
     ) {
+        self.providerAccount = providerAccount
         self.paths = paths
         self.secretStore = secretStore
         self.identity = identity
@@ -417,7 +420,7 @@ public actor PiDurableRunner {
                 }
                 guard let keyData = try secretStore.read(
                     service: KeychainLocalAgentSecretStore.providerService,
-                    account: "openrouter"
+                    account: providerAccount
                 ), let apiKey = String(data: keyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !apiKey.isEmpty else {
                     sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "OpenRouter API key is not configured in host Keychain."], to: proc)
