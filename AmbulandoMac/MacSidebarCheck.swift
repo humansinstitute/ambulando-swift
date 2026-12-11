@@ -34,6 +34,20 @@ extension MacThreadRegression {
                     try require(model.mode == .agents, "Agents sidebar row opens the Agents section")
                     try require(find(appWindow, "agents.new") != nil, "Agents page shows the purple + for a new agent")
                     try require(find(appWindow, "agents.local.turnOn") != nil || find(appWindow, "agents.local.primary") != nil, "Agents page lists this Mac's agents or the helper control")
+                    if width == 900, ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAgentsLayoutSample") {
+                        // Synthetic rows only: the purple + opens a usable create sheet, Cancel closes it, and a row opens that agent's own detail.
+                        try press(appWindow, "agents.new"); await settle()
+                        guard let create = appWindow.attachedSheet else { throw Failure(description: "Purple + opens the create sheet") }
+                        try require(find(create, "agents.new.name") != nil && find(create, "agents.new.create") != nil && find(create, "agents.new.cancel") != nil, "Create sheet has name, Create and Cancel")
+                        try snapshot(create, model: model, name: "agents-create-sheet")
+                        try press(create, "agents.new.cancel"); await settle()
+                        try require(appWindow.attachedSheet == nil, "Cancel closes the create sheet")
+                        try press(appWindow, "agents.local.socrates"); await settle()
+                        guard let detail = appWindow.attachedSheet, find(detail, "agents.detail.done") != nil else { throw Failure(description: "A row opens that agent's detail") }
+                        try snapshot(detail, model: model, name: "agents-detail-socrates")
+                        try press(detail, "agents.detail.done"); await settle()
+                        try require(appWindow.attachedSheet == nil, "Done closes the agent detail")
+                    }
                 }
                 try snapshot(appWindow, model: model, name: "sidebar-shell-\(width)-\(name)")
             }

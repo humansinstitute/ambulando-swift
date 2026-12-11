@@ -16,7 +16,7 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (242) |
+| Version | 0.1.0 (243) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
 | Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed nested companion app `Contents/Helpers/AmbulandoAgentHost.app` (launched via LaunchServices and self-registered as a login item via `SMAppService.mainApp`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution. Bundled automatically by the Xcode `Local agent helper` build phase in Debug, Release, and Test builds as well as `scripts/mac-install.sh`. |

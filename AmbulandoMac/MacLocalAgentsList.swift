@@ -32,7 +32,7 @@ struct MacLocalAgentsSection: View {
                 .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
             }
         }
-        .task { agent.activate(); await agent.refresh() }
+        .task { agent.observe(); await agent.refresh() }
         .sheet(item: Binding(get: { detail.map { SheetId(id: $0) } }, set: { detail = $0?.id })) { sheet in
             MacLocalAgentDetail(agentId: sheet.id)
         }
@@ -159,7 +159,7 @@ struct MacLocalAgentDetail: View {
             }
             .formStyle(.grouped)
             .navigationTitle(agent.selectedAgent?.name ?? "Agent")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.accessibilityIdentifier("agents.detail.done") } }
             .confirmationDialog("Remove this agent?", isPresented: $confirmRemove) {
                 Button("Remove agent", role: .destructive) { Task { await agent.removeAgent(agentId); dismiss() } }
             }
@@ -205,7 +205,7 @@ struct MacCreateAgentSheet: View {
                     Spacer()
                     Button("Choose…") { choose() }
                 }
-                Text("The agent works inside this folder. Existing files stay untouched.")
+                Text("Creating an agent does not change existing files.")
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             }
             LabeledContent("Runs on", value: agent.device.map { "\($0.name) (this computer)" } ?? "This computer")
@@ -213,7 +213,7 @@ struct MacCreateAgentSheet: View {
             if let error = agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("agents.new.cancel")
                 Button("Create agent") { Task {
                     if agent.reachability != .connected { await agent.turnOn() }
                     if await agent.createAgent(name: name, baseFolder: chosenFolder) { dismiss() }
@@ -222,7 +222,7 @@ struct MacCreateAgentSheet: View {
                     .disabled(slug.isEmpty || agent.busy || agent.bundleProblem != nil).accessibilityIdentifier("agents.new.create")
             }
         }
-        .padding(24).frame(width: 480)
+        .padding(24).frame(width: 480).background(Amb.background)
     }
 
     private func choose() {

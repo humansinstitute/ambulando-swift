@@ -26,7 +26,7 @@ struct MacLocalAgentSettingsSection: View {
                 taskSection(state)
             }
         }
-        .task { agent.activate(); await agent.refresh() }
+        .task { agent.observe(); await agent.refresh() }
         .onDisappear { if !agent.optedIn { agent.stopPolling() } }
     }
 
@@ -52,6 +52,8 @@ struct MacLocalAgentSettingsSection: View {
                     Button("Stop") { Task { await agent.stop() } }.accessibilityIdentifier("localAgent.stop")
                 } else if agent.state != nil {
                     Button("Start") { Task { await agent.start() } }.accessibilityIdentifier("localAgent.start")
+                } else if agent.reachability == .connected {
+                    Text("Loading this agent…").font(.amb(.caption)).foregroundStyle(.secondary)
                 } else {
                     Button(agent.optedIn ? "Retry" : "Turn on local agent") { Task { await agent.turnOn() } }
                         .disabled(agent.busy).accessibilityIdentifier("localAgent.turnOn")

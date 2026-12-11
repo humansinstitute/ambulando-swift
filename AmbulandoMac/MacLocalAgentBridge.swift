@@ -221,6 +221,16 @@ final class MacLocalAgentBridge {
         }
     }
 
+    /// For pages that merely show agents: reads whatever helper is already running and keeps it fresh, but never starts anything.
+    /// Starting the helper is only for the owner's Turn on action and the one-time launch activation above.
+    func observe() {
+        #if DEBUG
+        if layoutSample { return }
+        #endif
+        refreshRegistrationStatus()
+        if optedIn || Self.loadDescriptor() != nil { startPolling() } else { reachability = .notStarted }
+    }
+
     func startPolling() {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
