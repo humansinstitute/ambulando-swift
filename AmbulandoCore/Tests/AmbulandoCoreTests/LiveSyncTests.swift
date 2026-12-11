@@ -31,12 +31,15 @@ final class FakeEventTower: @unchecked Sendable {
             rowVersion += 1
             events.append(["id": UUID().uuidString.lowercased(), "cursor": Self.cursor(rowVersion), "row_version": rowVersion, "workspace_id": workspace,
                            "scope_id": NSNull(), "channel_id": channel as Any, "entity_type": type, "entity_id": id as Any, "operation": op,
+                           "actor_id": Self.viewer, "created_at": "2026-10-01T00:00:00Z",
                            "entity_row_version": entityRowVersion as Any, "payload": payload, "event_type": "flightdeck_pg.\(type).\(op)"])
             return rowVersion
         }
     }
 
     var head: Int { lock.withLock { rowVersion } }
+
+    static let viewer = "d312422d-43ad-4cd4-aa2c-f52e086a8ac1"
 
     func handler() -> StubTransport.Handler {
         let chatHandler = chat.handler()
@@ -258,6 +261,119 @@ final class LiveSyncTests: XCTestCase {
         h.tower.emit("message", id: kept["id"] as? String, entityRowVersion: 1)
         _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
         XCTAssertEqual(h.chat.tower.recordedGets.count, gets)
+    }
+
+    func testReadStateBurstFetchesOnlyItsChannelAndAppliesNewestState() async throws {
+        let h = try await LiveHarness.make()
+        let id = UUID().uuidString.lowercased()
+        h.tower.tasks[id] = FakeEventTower.task(id, title: "A task", version: 12)
+        try await h.store.writer.saveEventCursor(connectionId: h.connection.id, workspaceId: h.workspace.id, FakeEventTower.cursor(0))
+
+        for version in 1...30 {
+            h.tower.emit("resource_view_state", id: id, op: "updated", entityRowVersion: version,
+                         payload: ["resource_id": id, "resource_type": "task"])
+        }
+        let before = h.transport.requests.count
+        h.transport.setHandler { request in
+            if request.url!.path.hasSuffix("/resource-view-states") {
+                let row: [String: Any] = ["workspace_id": Fixtures.workspaceId, "channel_id": Fixtures.channel1,
+                    "resource_type": "task", "resource_id": id, "activity_version": 12, "viewed_activity_version": 12,
+                    "row_version": 30, "inbox_version": 4, "inbox_unread_activity_version": 12, "inbox_unread": true]
+                return (200, ["states": [row], "next_cursor": NSNull()])
+            }
+            return try h.tower.handler()(request)
+        }
+
+        _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
+        let reads = h.transport.requests.dropFirst(before).filter { $0.url!.path.hasSuffix("/resource-view-states") }
+        XCTAssertEqual(reads.count, 1)
+        let query = reads.first.flatMap { URLComponents(url: $0.url!, resolvingAgainstBaseURL: false)?.queryItems }
+        XCTAssertEqual(query?.first { $0.name == "channel_id" }?.value, Fixtures.channel1)
+        XCTAssertEqual(query?.first { $0.name == "resource_type" }?.value, "task")
+        let state = try await h.store.reader.viewState(workspaceId: h.workspace.id, type: .task, id: id)
+        XCTAssertEqual(state?.viewedActivityVersion, 12)
+        XCTAssertEqual(state?.inboxVersion, 4)
+        XCTAssertEqual(state?.inboxMarkedUnread, true)
+        let cursor = try await h.cursor()
+        XCTAssertEqual(cursor, FakeEventTower.cursor(h.tower.head))
+    }
+
+    func testCompleteReadStateBurstAppliesWithoutReadingAndRejectsStaleReplay() async throws {
+        let h = try await LiveHarness.make()
+        let id = UUID().uuidString.lowercased()
+        h.tower.tasks[id] = FakeEventTower.task(id, title: "A task", version: 12)
+        try await h.store.writer.saveEventCursor(connectionId: h.connection.id, workspaceId: h.workspace.id, FakeEventTower.cursor(0))
+        var cached = ViewStateRecord(workspaceId: h.workspace.id, resourceType: .task, resourceId: id,
+                                     scopeId: nil, channelId: Fixtures.channel1, activityVersion: 12, viewedActivityVersion: 11,
+                                     attentionActivityVersion: 12, mentionActivityVersion: 10, channelMentionsOnly: true,
+                                     rowVersion: 1, updatedAt: "2026-10-01T00:00:00Z")
+        cached.inboxVersion = 1
+        try await h.store.writer.upsertViewStates(workspaceId: h.workspace.id, [cached])
+
+        func emit(_ version: Int, viewed: Int, markedUnread: Bool) {
+            h.tower.emit("resource_view_state", id: id, op: "updated", entityRowVersion: version, payload: [
+                "viewer_actor_id": FakeEventTower.viewer, "resource_type": "task", "resource_id": id, "row_version": version,
+                "activity_version": 12, "viewed_activity_version": viewed, "attention_activity_version": 12,
+                "inbox_version": version, "inbox_dismissed_activity_version": NSNull(),
+                "inbox_unread_activity_version": markedUnread ? 12 as Any : NSNull(),
+                "inbox_dismissed": false, "inbox_unread": markedUnread
+            ])
+        }
+
+        let before = h.transport.requests.count
+        for version in 2...30 { emit(version, viewed: 12, markedUnread: version == 30) }
+        _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
+        emit(29, viewed: 10, markedUnread: false)
+        _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
+
+        let reads = h.transport.requests.dropFirst(before).filter { $0.url!.path.hasSuffix("/resource-view-states") }
+        XCTAssertTrue(reads.isEmpty)
+        let state = try await h.store.reader.viewState(workspaceId: h.workspace.id, type: .task, id: id)
+        XCTAssertEqual(state?.viewedActivityVersion, 12)
+        XCTAssertEqual(state?.inboxVersion, 30)
+        XCTAssertEqual(state?.inboxMarkedUnread, true)
+        XCTAssertEqual(state?.mentionActivityVersion, 10)
+        XCTAssertEqual(state?.channelMentionsOnly, true)
+        let cursor = try await h.cursor()
+        XCTAssertEqual(cursor, FakeEventTower.cursor(h.tower.head))
+    }
+
+    func testScopedReadRetriesIncompletePageAndFallsBackForMovedResource() async throws {
+        let h = try await LiveHarness.make()
+        let id = UUID().uuidString.lowercased()
+        try await h.store.writer.saveEventCursor(connectionId: h.connection.id, workspaceId: h.workspace.id, FakeEventTower.cursor(0))
+        h.tower.emit("resource_view_state", id: id, op: "updated", payload: ["resource_type": "task", "resource_id": id])
+        h.transport.setHandler { request in
+            if request.url!.path.hasSuffix("/resource-view-states") {
+                let query = request.url!.query ?? ""
+                if !query.contains("channel_id=") { return (500, ["code": "unexpected_global_read"]) }
+                if query.contains("cursor=") { throw URLError(.notConnectedToInternet) }
+                return (200, ["states": [], "next_cursor": "page-2"])
+            }
+            return try h.tower.handler()(request)
+        }
+        do {
+            _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
+            XCTFail("Expected an incomplete scoped read to fail")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+        let retainedCursor = try await h.cursor()
+        XCTAssertEqual(retainedCursor, FakeEventTower.cursor(0))
+        h.transport.setHandler { request in
+            if request.url!.path.hasSuffix("/resource-view-states") {
+                let scoped = request.url!.query?.contains("channel_id=") == true
+                let row: [String: Any] = ["workspace_id": Fixtures.workspaceId, "channel_id": Fixtures.channel2,
+                    "resource_type": "task", "resource_id": id, "activity_version": 12, "viewed_activity_version": 12, "row_version": 3]
+                return (200, ["states": scoped ? [] : [row], "next_cursor": NSNull()])
+            }
+            return try h.tower.handler()(request)
+        }
+        _ = try await h.sync.catchUpEventsAndWait(h.connection, h.workspace)
+        let state = try await h.store.reader.viewState(workspaceId: h.workspace.id, type: .task, id: id)
+        XCTAssertEqual(state?.channelId, Fixtures.channel2)
+        let cursor = try await h.cursor()
+        XCTAssertEqual(cursor, FakeEventTower.cursor(h.tower.head))
     }
 
     func testIncompleteInboxEventKeepsCursorAndCompleteCacheThenReplays() async throws {

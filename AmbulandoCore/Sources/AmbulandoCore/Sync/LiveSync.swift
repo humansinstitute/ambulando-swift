@@ -348,6 +348,10 @@ extension WorkspaceSync {
             }
             try await group.waitForAll()
         }
+
+        if !plan.refreshes.contains(.inbox), !plan.viewStateTargets.isEmpty {
+            try await synchronizeViewStateEvents(connection, workspace, targets: plan.viewStateTargets)
+        }
     }
 
     /// Agent lifecycles carried by events are merged directly (every renewal's deadline reaches the device without a

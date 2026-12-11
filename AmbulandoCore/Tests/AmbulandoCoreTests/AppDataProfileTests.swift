@@ -218,6 +218,33 @@ final class AppDataProfileTests: XCTestCase {
         XCTAssertEqual(local?.inboxVersion, 3); XCTAssertTrue(local?.inboxMarkedUnread ?? false)
     }
 
+    func testScopedViewStateUsesGenericAuthorityWithoutQueryingOtherResources() async throws {
+        let w = try await world(storage: 2)
+        let other = UUID().uuidString.lowercased()
+        let workspace = w.winnsWorkspace.id
+        w.winnsTyped.states = [H.task, other].map { id in
+            ["workspace_id": workspace, "resource_id": id, "resource_type": "task",
+             "channel_id": Fixtures.channel1, "activity_version": 20, "viewed_activity_version": 3, "inbox_version": 0]
+        }
+        w.winns.external(table, id: UUID().uuidString.lowercased(), data: [
+            "resource_type": "task", "resource_id": H.task, "viewed_activity_version": "20",
+            "inbox_version": 3, "inbox_unread_activity_version": "20"
+        ])
+        let api = try w.api(w.winnsConnection)
+        let access = try await access(w)
+        let scoped = try await api.eventViewStates(workspaceId: workspace, appNpub: TestKeys.npub,
+            scope: .init(channel: Fixtures.channel1, type: .task), ids: [H.task], access: access)
+        let states = try XCTUnwrap(scoped)
+        XCTAssertEqual(states.map(\.resourceId), [H.task])
+        XCTAssertEqual(states.first?.viewedActivityVersion, 20)
+        XCTAssertEqual(states.first?.inboxVersion, 3)
+        XCTAssertEqual(states.first?.inboxMarkedUnread, true)
+        let queries = w.winns.recorded.filter { $0.path.hasSuffix("/query") }
+        XCTAssertEqual(queries.count, 1)
+        let filters = queries.first?.body?["where"] as? [[String: String]]
+        XCTAssertEqual(filters?.first { $0["column"] == "resource_id" }?["value"], H.task)
+    }
+
     func testAnActualReadAtTheSameCursorEndsTheOverrideAndMovesTheTokenInOneWrite() async throws {
         let w = try await world(storage: 2)
         try await seed(w, activity: 20, viewed: 20)

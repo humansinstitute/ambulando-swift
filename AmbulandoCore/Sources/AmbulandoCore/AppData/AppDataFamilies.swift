@@ -48,8 +48,12 @@ extension TowerAPI {
     /// `type:resource` → the viewer's stored read position and (release 2) personal inbox state, from the generic rows. A row of a type
     /// this build does not know is not part of any card and is skipped, never an error.
     func genericViews(_ c: AppDataClient) async throws -> [String: GenericView] {
+        Self.genericViews(try await c.readAll(.resourceViewState).upserts)
+    }
+
+    static func genericViews(_ rows: [AppDataRow]) -> [String: GenericView] {
         var views: [String: GenericView] = [:]
-        for row in try await c.readAll(.resourceViewState).upserts {
+        for row in rows {
             guard let typed = row.typedObject, let type = typed["resource_type"] as? String, ViewStateRecord.ResourceType(rawValue: type) != nil, type != "file",
                   let id = typed["resource_id"] as? String, let value = flexibleInt(typed["viewed_activity_version"]) else { continue }
             views[type + ":" + id] = GenericView(viewed: value, inboxVersion: flexibleInt(typed["inbox_version"]) ?? 0,

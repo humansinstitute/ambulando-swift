@@ -22,6 +22,8 @@ public struct TowerEvent: Sendable, Equatable {
     /// The `payload` of an `agent_activity` event (the serialized lifecycle with any commentary delta, or a lease
     /// change), kept so the change is applied directly instead of refetching the channel.
     public var activityPayload: Data? = nil
+    var viewStateType: ViewStateRecord.ResourceType?
+    var viewStateDelta: ViewStateRecord?
 
     public init(rowVersion: Int, cursor: String, workspaceId: String, entityType: String, entityId: String?, operation: String,
                 scopeId: String? = nil, channelId: String? = nil, threadId: String? = nil, parentId: String? = nil, entityRowVersion: Int? = nil,
@@ -44,6 +46,28 @@ public struct TowerEvent: Sendable, Equatable {
                   channelId: lowerUUID(o["channel_id"] as? String) ?? lowerUUID(payload["channel_id"] as? String),
                   threadId: lowerUUID(payload["thread_id"] as? String), parentId: parent, entityRowVersion: flexibleInt(o["entity_row_version"]),
                   canvasId: lowerUUID(payload["canvas_id"] as? String), componentId: lowerUUID(payload["component_id"] as? String))
+        if type == "resource_view_state", lowerUUID(payload["resource_id"] as? String) == entityId {
+            viewStateType = (payload["resource_type"] as? String).flatMap(ViewStateRecord.ResourceType.init(rawValue:))
+            // Tower exposes these actor-private updates to the viewer alone. Some older
+            // events carry only the target, or omit parts of the personal Inbox state.
+            let inboxTokens = ["inbox_dismissed_activity_version", "inbox_unread_activity_version"]
+            if entityId != nil, let version = entityRowVersion, version > 0, flexibleInt(payload["row_version"]) == version,
+               let activity = flexibleInt(payload["activity_version"]), activity >= 0,
+               let viewed = flexibleInt(payload["viewed_activity_version"]), viewed >= 0,
+               let attention = flexibleInt(payload["attention_activity_version"]), attention >= 0,
+               let inbox = flexibleInt(payload["inbox_version"]), inbox >= 0,
+               inboxTokens.allSatisfy({ payload[$0] is NSNull || (flexibleInt(payload[$0]) ?? -1) >= 0 }),
+               payload["inbox_dismissed"] is Bool, payload["inbox_unread"] is Bool,
+               let actor = lowerUUID(o["actor_id"] as? String), lowerUUID(payload["viewer_actor_id"] as? String) == actor,
+               let timestamp = o["created_at"] as? String {
+                var fields = payload
+                fields["workspace_id"] = workspaceId
+                fields["scope_id"] = scopeId
+                fields["channel_id"] = channelId
+                fields["updated_at"] = timestamp
+                if let raw = try? rawJSON(fields) { viewStateDelta = try? ViewStateRecord(raw: raw) }
+            }
+        }
         if type == "agent_activity", !payload.isEmpty { activityPayload = try? rawJSON(payload) }
     }
 }
@@ -166,6 +190,12 @@ public struct EventPlan: Sendable, Equatable {
         case lease(rowId: String, turnId: String?, AgentLease)
     }
 
+    struct ViewStateScope: Hashable, Sendable {
+        let channel: String
+        let type: ViewStateRecord.ResourceType
+    }
+
+    var viewStateTargets: [ViewStateScope: [String: TowerEvent]] = [:]
     public var refreshes: Set<Refresh> = []
     public var activityChanges: [ActivityChange] = []
     public var tombstones: Set<Tombstone> = []
@@ -259,7 +289,14 @@ public struct EventPlan: Sendable, Equatable {
             case "private_preference":
                 plan.refreshes.insert(.attentionPreferences)
             case "resource_view_state":
-                plan.refreshes.insert(.inbox)
+                if e.operation == "updated", let channel, let id = e.entityId, let type = e.viewStateType {
+                    let scope = ViewStateScope(channel: channel, type: type)
+                    if e.rowVersion > (plan.viewStateTargets[scope]?[id]?.rowVersion ?? -1) {
+                        plan.viewStateTargets[scope, default: [:]][id] = e
+                    }
+                } else {
+                    plan.refreshes.insert(.inbox)
+                }
             case "scope", "channel":
                 plan.refreshes.insert(.structure)
             case "canvas", "canvas_order":
@@ -303,6 +340,9 @@ public struct EventPlan: Sendable, Equatable {
             }
         }
         plan.versions = plan.versions.filter { plan.refreshes.contains($0.key) }
+        if plan.refreshes.contains(.access), !plan.viewStateTargets.isEmpty {
+            plan.refreshes.insert(.inbox)
+        }
         return plan
     }
 }

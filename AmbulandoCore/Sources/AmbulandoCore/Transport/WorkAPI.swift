@@ -148,6 +148,32 @@ extension TowerAPI {
         return Self.overlay(states, views: try await genericViews(generic), profile: profile)
     }
 
+    /// The typed projection supplies activity and attention counters. Generic workspaces still
+    /// read the authoritative personal state by natural key, as their write path does.
+    func eventViewStates(workspaceId: String, appNpub: String, scope: EventPlan.ViewStateScope,
+                         ids: Set<String>, access: AppDataAccess) async throws -> [ViewStateRecord]? {
+        // Keep file inbox materialization on the existing path. Generic files use a
+        // separate table, and older typed endpoints may reject a file filter.
+        if scope.type == .file { return nil }
+        let query = [URLQueryItem(name: "channel_id", value: try Self.uuid(scope.channel)),
+                     URLQueryItem(name: "resource_type", value: scope.type.rawValue)]
+        let rows = try await pages(try Self.base(workspaceId) + "/resource-view-states", appNpub: appNpub,
+                                   key: "states", query: query, requireComplete: true)
+        let states = rows.compactMap { try? ViewStateRecord(raw: rawJSON($0)) }
+            .filter { $0.workspaceId == workspaceId && $0.channelId == scope.channel && $0.resourceType == scope.type && ids.contains($0.resourceId) }
+        guard Set(states.map(\.resourceId)) == ids else { return nil }
+        guard let generic = access.client, let profile = access.profile else { return states }
+        var views: [String: GenericView] = [:]
+        for state in states {
+            try Task.checkCancellation()
+            let filters = [AppDataTransport.Filter("resource_type", .eq, scope.type.rawValue),
+                           AppDataTransport.Filter("resource_id", .eq, state.resourceId)]
+            let rows = try await generic.readAll(.resourceViewState, where: filters)
+            views.merge(Self.genericViews(rows.upserts)) { _, latest in latest }
+        }
+        return Self.overlay(states, views: views, profile: profile)
+    }
+
     // MARK: Messages and reactions
 
     public func message(workspaceId: String, appNpub: String, messageId: String) async throws -> MessageRecord? {

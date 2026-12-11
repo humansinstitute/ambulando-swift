@@ -4,6 +4,7 @@ import Foundation
 /// connection and workspace boundary. Navigation and unchanged notification polls may reuse a baseline; reconciliation always dirties it.
 actor InboxSnapshots {
     private var running: [String: Task<Void, Error>] = [:]
+    private var scoped: [String: Task<Bool, Error>] = [:]
     private var dirty = Set<String>()
     private var baselines = Set<String>()
     private var gone: [String: ContinuousClock.Instant] = [:]
@@ -21,6 +22,10 @@ actor InboxSnapshots {
     func markGone(_ resource: String) { gone[resource] = ContinuousClock.now + Self.goneLifetime }
 
     func refresh(_ key: String, reuseBaseline: Bool, work: @escaping @Sendable () async throws -> Void) async throws {
+        while let task = scoped[key] {
+            _ = try? await task.value
+            try Task.checkCancellation()
+        }
         try Task.checkCancellation()
         if let task = running[key] {
             if !reuseBaseline { dirty.insert(key) }
@@ -34,6 +39,26 @@ actor InboxSnapshots {
         try await withTaskCancellationHandler {
             try await task.value
             try Task.checkCancellation()
+        } onCancel: { task.cancel() }
+    }
+
+    /// Keep a complete snapshot from deleting a row that a newer scoped read just added.
+    func refreshScoped(_ key: String, work: @escaping @Sendable () async throws -> Bool) async throws -> Bool {
+        while running[key] != nil || scoped[key] != nil {
+            try Task.checkCancellation()
+            if let task = running[key] { _ = try? await task.value }
+            else if let task = scoped[key] { _ = try? await task.value }
+        }
+        try Task.checkCancellation()
+        let task = Task {
+            defer { scoped[key] = nil }
+            return try await work()
+        }
+        scoped[key] = task
+        return try await withTaskCancellationHandler {
+            let complete = try await task.value
+            try Task.checkCancellation()
+            return complete
         } onCancel: { task.cancel() }
     }
 

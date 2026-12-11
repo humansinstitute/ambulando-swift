@@ -163,6 +163,59 @@ extension WorkspaceSync {
         }
     }
 
+    /// Refresh only the resources named by supported events. A moved or inaccessible record
+    /// may be absent from its old channel, so reconcile with the complete snapshot in that case.
+    func synchronizeViewStateEvents(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord,
+                                    targets: [EventPlan.ViewStateScope: [String: TowerEvent]]) async throws {
+        let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
+        let complete = try await inboxSnapshots.refreshScoped(key) {
+            try await self.identity.requireReader(npub: connection.signerNpub)
+            let api = self.api(origin: try TowerOrigin(connection.origin))
+            let access = await api.appDataAccess(.resourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
+            if access.route == .suspended { throw TowerAPI.appDataSuspended }
+            var states: [ViewStateRecord] = []
+            for (scope, events) in targets {
+                var ids = Set<String>()
+                for (id, event) in events {
+                    try Task.checkCancellation()
+                    // Reuse the cached activity and mention policy only if the event describes
+                    // the same projection. Generic routes resolve their own authority below.
+                    if access.route == .typed, let delta = event.viewStateDelta,
+                       let local = try await self.store.reader.viewState(workspaceId: workspace.id, type: scope.type, id: id),
+                       let inbox = delta.inboxVersion, let localInbox = local.inboxVersion,
+                       local.scopeId == delta.scopeId, local.channelId == delta.channelId,
+                       local.activityVersion == delta.activityVersion, local.attentionActivityVersion == delta.attentionActivityVersion {
+                        if local.rowVersion >= delta.rowVersion, localInbox >= inbox,
+                           local.viewedActivityVersion >= delta.viewedActivityVersion { continue }
+                        if local.rowVersion <= delta.rowVersion, localInbox <= inbox {
+                            var state = ViewStateRecord(workspaceId: workspace.id, resourceType: scope.type, resourceId: id,
+                                scopeId: local.scopeId, channelId: local.channelId, activityVersion: local.activityVersion,
+                                viewedActivityVersion: delta.viewedActivityVersion, attentionActivityVersion: local.attentionActivityVersion,
+                                mentionActivityVersion: local.mentionActivityVersion, channelMentionsOnly: local.channelMentionsOnly,
+                                rowVersion: delta.rowVersion, updatedAt: delta.updatedAt)
+                            state.copyInbox(from: delta)
+                            states.append(state)
+                            continue
+                        }
+                    }
+                    ids.insert(id)
+                }
+                guard !ids.isEmpty else { continue }
+                guard let rows = try await api.eventViewStates(workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                               scope: scope, ids: ids, access: access) else { return false }
+                states += rows
+            }
+            try Task.checkCancellation()
+            try await self.store.writer.upsertViewStates(workspaceId: workspace.id, states)
+            try await self.hydrateInbox(states, key: key, workspace: workspace, api: api)
+            return true
+        }
+        if !complete {
+            try await synchronizeInbox(connection, workspace)
+            await engine.clearConnectionFailure(Self.inboxKey(workspace.id))
+        }
+    }
+
     /// Shared by visible refresh and event materialization. Events await every dirty rerun before committing their cursor.
     func synchronizeInbox(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, reuseBaseline: Bool = false) async throws {
         let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
@@ -177,37 +230,41 @@ extension WorkspaceSync {
                                                 now: ServerClock.shared.now(origin: try? TowerOrigin(connection.origin).description))
             try Task.checkCancellation()
             try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true)
-            var fetched = 0, attempts = 0
-            for state in states where (state.unread || state.needsAttention) && fetched < Self.inboxHydrationLimit && attempts < Self.inboxHydrationAttempts {
-                try Task.checkCancellation()
-                let resource = "\(key)/\(state.resourceType.rawValue):\(state.resourceId)"
-                if await sync.inboxSnapshots.isGone(resource) { continue }
-                /// One bounded read; only an existing record counts against the budget, a gone one is remembered.
-                func hydrate<T>(_ read: () async throws -> T, save: (T) async throws -> Void) async throws {
-                    attempts += 1
-                    let value: T
-                    do { value = try await read() }
-                    catch where Self.isRecordMissing(error) { await sync.inboxSnapshots.markGone(resource); return }
-                    catch where Self.isRecordGone(error) { return }   // forbidden now: retried next pass, never remembered
-                    catch is CancellationError { throw CancellationError() }
-                    catch { fetched += 1; return }
-                    fetched += 1
-                    try await save(value)
-                }
-                switch state.resourceType {
-                case .task:
-                    guard try await sync.store.reader.task(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
-                    try await hydrate({ try await api.task(workspaceId: workspace.id, appNpub: workspace.appNpub, taskId: state.resourceId) }) { try await sync.store.writer.upsertTasks(workspaceId: workspace.id, [$0]) }
-                case .document:
-                    guard try await sync.store.reader.doc(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
-                    try await hydrate({ try await api.doc(workspaceId: workspace.id, appNpub: workspace.appNpub, docId: state.resourceId) }) { try await sync.store.writer.upsertDocs(workspaceId: workspace.id, [$0]) }
-                case .thread:
-                    guard try await sync.store.reader.thread(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
-                    try await hydrate({ try await api.thread(workspaceId: workspace.id, appNpub: workspace.appNpub, threadId: state.resourceId) }) { try await sync.store.writer.upsertThreads(workspaceId: workspace.id, [$0]) }
-                case .file:
-                    // Files arrive with their channel's file list; a file state alone needs no separate read.
-                    continue
-                }
+            try await sync.hydrateInbox(states, key: key, workspace: workspace, api: api)
+        }
+    }
+
+    private func hydrateInbox(_ states: [ViewStateRecord], key: String, workspace: WorkspaceRecord, api: TowerAPI) async throws {
+        var fetched = 0, attempts = 0
+        for state in states where (state.unread || state.needsAttention) && fetched < Self.inboxHydrationLimit && attempts < Self.inboxHydrationAttempts {
+            try Task.checkCancellation()
+            let resource = "\(key)/\(state.resourceType.rawValue):\(state.resourceId)"
+            if await inboxSnapshots.isGone(resource) { continue }
+            /// One bounded read; only an existing record counts against the budget, a gone one is remembered.
+            func hydrate<T>(_ read: () async throws -> T, save: (T) async throws -> Void) async throws {
+                attempts += 1
+                let value: T
+                do { value = try await read() }
+                catch where Self.isRecordMissing(error) { await inboxSnapshots.markGone(resource); return }
+                catch where Self.isRecordGone(error) { return }   // forbidden now: retried next pass, never remembered
+                catch is CancellationError { throw CancellationError() }
+                catch { fetched += 1; return }
+                fetched += 1
+                try await save(value)
+            }
+            switch state.resourceType {
+            case .task:
+                guard try await store.reader.task(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
+                try await hydrate({ try await api.task(workspaceId: workspace.id, appNpub: workspace.appNpub, taskId: state.resourceId) }) { try await store.writer.upsertTasks(workspaceId: workspace.id, [$0]) }
+            case .document:
+                guard try await store.reader.doc(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
+                try await hydrate({ try await api.doc(workspaceId: workspace.id, appNpub: workspace.appNpub, docId: state.resourceId) }) { try await store.writer.upsertDocs(workspaceId: workspace.id, [$0]) }
+            case .thread:
+                guard try await store.reader.thread(workspaceId: workspace.id, id: state.resourceId) == nil else { continue }
+                try await hydrate({ try await api.thread(workspaceId: workspace.id, appNpub: workspace.appNpub, threadId: state.resourceId) }) { try await store.writer.upsertThreads(workspaceId: workspace.id, [$0]) }
+            case .file:
+                // Files arrive with their channel's file list; a file state alone needs no separate read.
+                continue
             }
         }
     }
