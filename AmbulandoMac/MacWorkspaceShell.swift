@@ -31,7 +31,7 @@ struct MacWorkspaceShell: View {
                 .background(MacSidebarSizing(visible: ui.sidebarVisible))
             VStack(spacing: 0) {
                 if !model.macFocusedArtefact {
-                MacSectionBar(sections: AppMode.visible(chat: showChat, agents: true, context: showContext))
+                MacSectionBar(sections: AppMode.visible(chat: showChat, agents: false, context: showContext))
                 Divider()
                 }
                 sectionView(model.mode)
@@ -55,7 +55,6 @@ struct MacWorkspaceShell: View {
             ui.sidebarVisible = true
             model.sidebarOpen = false
         }
-        .onChange(of: showAgents) { _, on in if !on && model.mode == .agents { model.mode = .deck } }
         .onChange(of: showContext) { _, on in if !on && model.mode == .context { model.mode = .deck } }
         .onChange(of: model.contextSelections) { _, _ in model.resetContextSections() }
         .onChange(of: model.navigation.value) { _, _ in model.validateContext() }
@@ -109,7 +108,8 @@ struct MacWorkspaceShell: View {
                 workspaceSurface { FilesView(workspace: $0, store: $1) }
             }
         case .agents:
-            SectionStack(section: section, path: $model.agentsPath, showSettings: $ui.showSettings, banner: { banners }) {
+            // A left-sidebar destination beside Routines and Apps, not a channel tab: no context bar.
+            SectionStack(section: section, path: $model.agentsPath, showSettings: $ui.showSettings, contextBar: false, banner: { banners }) {
                 workspaceSurface { AgentsView(workspace: $0, store: $1) }
             }
         case .context:

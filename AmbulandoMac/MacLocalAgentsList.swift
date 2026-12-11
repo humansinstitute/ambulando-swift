@@ -7,52 +7,30 @@ private func tilde(_ path: String) -> String {
     return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
 }
 
-/// Agents > "On this Mac": every agent configured on this computer, each with its own identity, base folder and status, as the
-/// device's helper reports them. Rows are real per-agent records; the helper is not a single shared row.
+/// Agents > "On this Mac": every agent configured on this computer as a readable row (name, device, status, base folder). A row
+/// opens that agent's own configuration. Rows are real per-agent records, not one shared host.
 struct MacLocalAgentsSection: View {
     @Environment(MacUI.self) private var ui
     @State private var detail: String?
+    @State private var hovered: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
     var body: some View {
-        Section {
-            if agent.reachability != .connected {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(helperText).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                    if let error = agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
-                    HStack {
-                        if agent.registrationStatus == .requiresApproval { Button("Open Login Items") { agent.openLoginItems() } }
-                        Button(agent.optedIn ? "Retry" : "Turn on local agents") { Task { await agent.turnOn() } }
-                            .disabled(agent.busy).accessibilityIdentifier("agents.local.turnOn")
-                    }
-                }
-            }
-            ForEach(agent.agents) { row in
-                Button { detail = row.id } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "sparkles").foregroundStyle(Amb.primary).frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(row.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
-                            Text(row.baseFolder.map(tilde) ?? "Folders set in its settings")
-                                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1).truncationMode(.middle)
-                            Text("\(shortNpub(row.agentNpub)) · \(row.deviceName)").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(status(row)).font(.amb(.caption).weight(.semibold)).foregroundStyle(color(row))
-                            Text(row.enrolledWorkspaceCount == 0 ? "Not enrolled" : "\(row.enrolledWorkspaceCount) workspace\(row.enrolledWorkspaceCount == 1 ? "" : "s")")
-                                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("agents.local.\(row.slug)")
-            }
-        } header: {
+        VStack(alignment: .leading, spacing: 8) {
             Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
-        } footer: {
-            Text("Each agent has its own signing key, base folder, model access and workspace enrolments. This device's ID is stored on this Mac and names where each agent runs.")
+                .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            if agent.reachability != .connected { helperCard }
+            else if agent.agents.isEmpty { emptyCard }
+            if !agent.agents.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(agent.agents.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 { Divider().padding(.leading, 60) }
+                        agentRow(row)
+                    }
+                }
+                .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+                .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
+            }
         }
         .task { agent.activate(); await agent.refresh() }
         .sheet(item: Binding(get: { detail.map { SheetId(id: $0) } }, set: { detail = $0?.id })) { sheet in
@@ -62,20 +40,82 @@ struct MacLocalAgentsSection: View {
 
     private struct SheetId: Identifiable { let id: String }
 
-    private var helperText: String {
-        switch agent.registrationStatus {
-        case .requiresApproval: "Allow Ambulando Agent in System Settings > General > Login Items & Extensions so agents also start at login."
-        case .notFound: agent.bundleProblem ?? "The agent helper is not part of this app."
-        default: agent.bundleProblem ?? (agent.optedIn ? "Starting the agent helper…" : "Agents run in a helper that starts with Ambulando. Turn it on to see and create agents on this Mac.")
+    private func agentRow(_ row: LocalAgentSummary) -> some View {
+        Button { detail = row.id } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "sparkles").font(.amb(.body)).foregroundStyle(.white)
+                    .frame(width: 36, height: 36).background(Amb.primary, in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
+                    Label(row.deviceName, systemImage: "desktopcomputer").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    Label(row.baseFolder.map(tilde) ?? "No base folder yet", systemImage: "folder")
+                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(2).truncationMode(.middle)
+                }
+                Spacer(minLength: 12)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(status(row)).font(.amb(.caption).weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 2)
+                        .foregroundStyle(color(row)).background(background(row), in: Capsule())
+                    Text(row.enrolledWorkspaceCount == 0 ? "Not enrolled" : "\(row.enrolledWorkspaceCount) workspace\(row.enrolledWorkspaceCount == 1 ? "" : "s")")
+                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                }
+                Image(systemName: "chevron.right").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.top, 10)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(hovered == row.id ? Amb.selectedFill : Color.clear)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 ? row.id : (hovered == row.id ? nil : hovered) }
+        .accessibilityIdentifier("agents.local.\(row.slug)")
+    }
+
+    private var emptyCard: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "sparkles").font(.amb(.title2)).foregroundStyle(Amb.primary)
+            Text("No agents on this Mac yet").font(.amb(.subheadline).weight(.semibold))
+            Text("Create one with the purple + above. Each agent gets its own identity and folder.")
+                .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity).padding(24)
+        .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+        .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
+    }
+
+    private var helperCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(helperTitle).font(.amb(.subheadline).weight(.semibold))
+            if let detailText = helperDetail { Text(detailText).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).fixedSize(horizontal: false, vertical: true) }
+            if let error = agent.lastError { Text(error).font(.amb(.footnote)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
+            if agent.bundleProblem == nil {
+                HStack {
+                    if agent.registrationStatus == .requiresApproval { Button("Open Login Items") { agent.openLoginItems() } }
+                    Button(agent.optedIn ? "Try again" : "Turn on agents") { Task { await agent.turnOn() } }
+                        .buttonStyle(.borderedProminent).tint(Amb.primary).disabled(agent.busy).accessibilityIdentifier("agents.local.turnOn")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+        .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+        .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
+    }
+
+    private var helperTitle: String {
+        if agent.bundleProblem != nil { return "Agents can't run in this build" }
+        return agent.optedIn ? "Starting agents…" : "Agents are off"
+    }
+
+    private var helperDetail: String? {
+        if let problem = agent.bundleProblem { return problem }
+        if agent.registrationStatus == .requiresApproval { return "Allow Ambulando Agent in System Settings > General > Login Items & Extensions to start agents at login." }
+        return agent.optedIn ? nil : "Turn on agents to run them on this Mac."
     }
 
     private func status(_ row: LocalAgentSummary) -> String {
         if row.desiredState == .stopped { return "Stopped" }
         switch row.connectionState {
         case .connected: return row.lastError == nil ? "Running" : "Error"
-        case .connecting: return "Starting…"
-        case .reconnecting: return "Reconnecting…"
+        case .connecting: return "Starting"
+        case .reconnecting: return "Reconnecting"
         case .offline: return "Offline"
         case .error: return "Error"
         case .stopped: return "Stopped"
@@ -83,7 +123,11 @@ struct MacLocalAgentsSection: View {
     }
 
     private func color(_ row: LocalAgentSummary) -> Color {
-        status(row) == "Running" ? Amb.brandOrange : status(row) == "Error" ? Amb.destructive : Amb.mutedForeground
+        switch status(row) { case "Running": Amb.success; case "Error": Amb.destructive; case "Starting", "Reconnecting": Amb.warning; default: Amb.mutedForeground }
+    }
+
+    private func background(_ row: LocalAgentSummary) -> Color {
+        switch status(row) { case "Running": Amb.successBackground; case "Error": Amb.destructiveBackground; case "Starting", "Reconnecting": Amb.warningBackground; default: Amb.selectedFill }
     }
 }
 
@@ -130,7 +174,9 @@ struct MacCreateAgentButton: View {
     @Environment(MacUI.self) private var ui
     @State private var creating = false
     var body: some View {
-        Button { creating = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)).foregroundStyle(Amb.primary) }
+        Button { creating = true } label: {
+            Image(systemName: "plus").font(.amb(.body).weight(.semibold)).foregroundStyle(.white).frame(width: 30, height: 30).background(Amb.primary, in: Circle())
+        }
             .buttonStyle(.plain).help("New agent on this Mac").accessibilityLabel("New agent").accessibilityIdentifier("agents.new")
             .sheet(isPresented: $creating) { MacCreateAgentSheet() }
     }
@@ -159,22 +205,21 @@ struct MacCreateAgentSheet: View {
                     Spacer()
                     Button("Choose…") { choose() }
                 }
-                Text("The agent works inside this folder and keeps its private state in a hidden .ambulando-agent folder there. Existing files are never touched.")
+                Text("The agent works inside this folder. Existing files stay untouched.")
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             }
             LabeledContent("Runs on", value: agent.device.map { "\($0.name) (this computer)" } ?? "This computer")
-            Text("It gets its own signing key. Next you enrol it in a workspace and choose how it reaches a model.")
-                .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-            if agent.reachability != .connected {
-                Text("The agent helper is not running. Turn it on from the Agents list first.").font(.amb(.caption)).foregroundStyle(Amb.destructive)
-            }
+            if let problem = agent.bundleProblem { Text(problem).font(.amb(.caption)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
             if let error = agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Create agent") { Task { if await agent.createAgent(name: name, baseFolder: chosenFolder) { dismiss() } } }
+                Button("Create agent") { Task {
+                    if agent.reachability != .connected { await agent.turnOn() }
+                    if await agent.createAgent(name: name, baseFolder: chosenFolder) { dismiss() }
+                } }
                     .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(Amb.primary)
-                    .disabled(slug.isEmpty || agent.busy || agent.reachability != .connected).accessibilityIdentifier("agents.new.create")
+                    .disabled(slug.isEmpty || agent.busy || agent.bundleProblem != nil).accessibilityIdentifier("agents.new.create")
             }
         }
         .padding(24).frame(width: 480)

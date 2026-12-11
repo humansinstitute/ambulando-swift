@@ -23,7 +23,7 @@ The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-end
 
 ## Agents on this Mac (source build 236)
 
-**Agents** is always in the Mac section strip (the Settings toggle is hidden on Mac). Its top section, **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<name>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
+**Agents** is a main destination in the Mac left sidebar directly below Apps (beside Routines and Apps); it is not in the Home/Deck/Chat/Tasks strip and has no Settings toggle on Mac. The page has an Agents header with the purple **+** always visible, then **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<name>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
 
 ### What is genuinely per agent
 

@@ -57,7 +57,12 @@ final class MacLocalAgentBridge {
     private var client: LocalAgentHostClient? { rootClient?.scoped(to: selectedAgentId) }
     private var pollTask: Task<Void, Never>?
 
-    init() { refreshRegistrationStatus() }
+    init() {
+        refreshRegistrationStatus()
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAgentsLayoutSample") { injectLayoutSample(device: "Layout sample Mac") }
+        #endif
+    }
 
     /// What this app bundle lacks of the local agent (empty when complete). The build's "Local agent helper" phase adds all of it.
     nonisolated static func missingBundlePieces(bundle: Bundle = .main) -> [String] {
@@ -80,7 +85,7 @@ final class MacLocalAgentBridge {
     var bundleProblem: String? {
         let missing = Self.missingBundlePieces()
         guard !missing.isEmpty else { return nil }
-        return "This build of Ambulando is missing: \(missing.joined(separator: ", ")). Rebuild it in Xcode or with scripts/mac-install.sh; the \"Local agent helper\" build step adds them. It needs Node 22.19 or newer."
+        return "The agent helper isn't part of this build (\(missing.joined(separator: ", ")) missing). Build Ambulando again in Xcode with Node 22.19 or newer installed."
     }
 
     nonisolated static var helperAppURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AmbulandoAgentHost.app") }
@@ -195,6 +200,9 @@ final class MacLocalAgentBridge {
     /// Called when the app launches or Settings opens. Reconnects to an already-running helper and, if the owner opted in,
     /// starts this bundle's helper when none is answering (including after a stale control-endpoint.json or app upgrade).
     func activate() {
+        #if DEBUG
+        if layoutSample { return }
+        #endif
         refreshRegistrationStatus()
         guard optedIn else { reachability = Self.loadDescriptor() == nil ? .notStarted : .unknown; if Self.loadDescriptor() != nil { startPolling() }; return }
         startPolling()
@@ -233,7 +241,33 @@ final class MacLocalAgentBridge {
         }
     }
 
+    #if DEBUG
+    /// Layout screenshots only (`-AmbulandoMacAgentsLayoutSample`): fills the list with clearly synthetic rows and stops refresh
+    /// from replacing them. Never reachable in a release build and never talks to a helper.
+    private var layoutSample = false
+    func injectLayoutSample(device name: String) {
+        layoutSample = true
+        let deviceId = "layout-sample-device"
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        func decode<T: Decodable>(_ json: [String: Any]) -> T { try! decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: json)) }
+        device = decode(["deviceId": deviceId, "name": name, "createdAt": "2026-12-11T00:00:00Z"])
+        func row(_ id: String, _ title: String, _ folder: String?, _ state: String, _ conn: String, _ enrolled: Int) -> LocalAgentSummary {
+            var json: [String: Any] = ["id": id, "name": title, "slug": id, "deviceId": deviceId, "deviceName": name, "agentNpub": "npub1layoutsample\(id)",
+                                       "desiredState": state, "connectionState": conn, "providerMode": "byo_openrouter", "enrolledWorkspaceCount": enrolled, "isOriginal": id == "primary"]
+            if let folder { json["baseFolder"] = folder }
+            return decode(json)
+        }
+        agents = [row("socrates", "Socrates", NSHomeDirectory() + "/.ambulando/socrates", "enabled", "connected", 1),
+                  row("plato", "Plato", NSHomeDirectory() + "/.ambulando/plato-with-a-very-long-folder-name-for-wrapping/notes", "enabled", "reconnecting", 0),
+                  row("primary", "Mac agent", nil, "stopped", "stopped", 0)]
+        reachability = .connected
+    }
+    #endif
+
     func refresh() async {
+        #if DEBUG
+        if layoutSample { return }
+        #endif
         refreshRegistrationStatus()
         guard let descriptor = Self.loadDescriptor() else {
             rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil

@@ -61,7 +61,7 @@ struct MacLocalAgentSettingsSection: View {
                 }
             }
         } header: { Text("Local agent") } footer: {
-            Text("Runs Pi Durable on this Mac in a separate helper that starts with Ambulando, reconnects after sleep and network changes, and stays stopped after you press Stop. Its signing key, provider key and run history stay in the helper, outside Ambulando's sandbox.")
+            Text("Keeps running after you close the window and reconnects after sleep. Stop keeps it off until you start it again.")
         }
     }
 
@@ -134,7 +134,7 @@ struct MacLocalAgentSettingsSection: View {
                     .accessibilityIdentifier("localAgent.enrol")
             }
         } header: { Text("Workspace") } footer: {
-            Text("As workspace owner you add the agent's key as an agent member, then the helper subscribes to mentions and assigned tasks signed by you. The agent can only act where you enrol it.")
+            Text("The agent only acts in workspaces you enrol it in, on requests signed by you.")
         }
     }
 
@@ -179,7 +179,7 @@ struct MacLocalAgentSettingsSection: View {
                 Button("Revoke now", role: .destructive) { Task { await agent.revokeInternet() } }
             }
         } header: { Text("Internet") } footer: {
-            Text("Lets the agent's tools reach the internet directly while a grant is active. Revoking stops running work from going further online immediately. Model requests are separate and use the provider below.")
+            Text("Lets the agent's tools reach the internet while allowed. Revoke stops it immediately.")
         }
     }
 
@@ -225,12 +225,12 @@ struct MacLocalAgentSettingsSection: View {
                 managedPreview(state)
             }
         } header: { Text("Model access") } footer: {
-            Text("Your own OpenRouter key or an installed CLI needs no Ambulando account. The key is stored only in the helper's Keychain and never reaches the model or its tools.")
+            Text("Your own key or an installed CLI needs no Ambulando account. Keys stay in this Mac's Keychain.")
         }
     }
 
     @ViewBuilder private func managedPreview(_ state: LocalAgentStateSnapshot) -> some View {
-        Text("DEVELOPMENT PREVIEW. No checkout or subscription. Uses your own Ambulando identity as payer, a real signed spending grant for this agent key, and the relay's real metered inference and accounting. It needs test credit on your account and never buys anything automatically.")
+        Text("Development preview: no checkout. You sign a spending grant for this agent; usage is metered against test credit on your account.")
             .font(.amb(.caption)).foregroundStyle(.secondary)
         LabeledContent("Relay", value: agent.relayOrigin)
         if let status = agent.relayStatus { Text(status).font(.amb(.caption)) }
@@ -245,7 +245,7 @@ struct MacLocalAgentSettingsSection: View {
         if state.provider.mode == .managedTinfoil, let grant = state.provider.tinfoilGrantId {
             LabeledContent("Spending grant", value: shortNpub(grant))
         } else {
-            errorRow("Managed model access is not configured: no spending grant exists for this agent yet.")
+            errorRow("No spending grant yet.")
         }
         HStack {
             Button("Check relay and balance") { Task { await agent.checkRelay(model: model) } }
@@ -287,7 +287,7 @@ struct MacLocalAgentSettingsSection: View {
                 .accessibilityIdentifier("localAgent.taskResult")
             }
         } header: { Text("First task") } footer: {
-            Text("Runs for real with the model access chosen above. If nothing is configured the result says exactly what is missing.")
+            Text("Runs with the model access chosen above.")
         }
     }
 }

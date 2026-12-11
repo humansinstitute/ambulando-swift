@@ -24,6 +24,14 @@ struct AgentsView: View {
     private var channelIds: [String] { model.navigation.value.channels(in: model.context).map(\.id) }
 
     var body: some View {
+        #if os(macOS)
+        macPage
+        #else
+        phoneBody
+        #endif
+    }
+
+    @ViewBuilder private var phoneBody: some View {
         let value = snapshot.value
         // Liveness is evaluated against Tower's clock from each lease deadline, never from a stored `lease_health`.
         let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
@@ -33,9 +41,6 @@ struct AgentsView: View {
         let stale = value.activity.filter { AgentLiveness.phase($0, now: now) == .stopped }
         let recent = value.activity.filter(\.isTerminal)
         List {
-            #if os(macOS)
-            MacLocalAgentsSection()
-            #endif
             Section("Agents in this workspace") {
                 if value.agents.isEmpty {
                     Text(snapshot.loaded ? "No agents are installed in this workspace." : "Loading…").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
@@ -85,9 +90,6 @@ struct AgentsView: View {
         }
         .navigationTitle("Agents")
         .toolbar {
-            #if os(macOS)
-            ToolbarItem(placement: .primaryAction) { MacCreateAgentButton() }
-            #endif
             ToolbarItem(placement: .primaryAction) { Button("Add agents") { showingSetup = true }.disabled(!model.isUnlocked) }
         }
         .sheet(isPresented: $showingSetup) { NStackAgentSetupView(workspace: workspace) }
@@ -328,3 +330,92 @@ struct NStackAgentSetupView: View {
         }
     }
 }
+
+#if os(macOS)
+extension AgentsView {
+    /// The Mac Agents destination: a header with the always-visible purple +, this Mac's agents as readable rows, then the
+    /// workspace's shared agents and their recent activity. Nothing here explains implementation.
+    @ViewBuilder var macPage: some View {
+        let value = snapshot.value
+        let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("Agents").font(.amb(.title2).weight(.semibold)).accessibilityAddTraits(.isHeader).accessibilityIdentifier("agents.title")
+                Spacer()
+                MacCreateAgentButton()
+            }
+            .padding(.horizontal, 24).padding(.vertical, 14)
+            Divider()
+            TimelineView(.periodic(from: .now, by: AgentLiveness.refreshInterval)) { _ in
+                let now = ServerClock.shared.now(origin: origin)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        MacLocalAgentsSection()
+                        if !value.agents.isEmpty { workspaceAgents(value, now: now) }
+                        let live = value.activity.filter { AgentLiveness.phase($0, now: now).isLive }
+                        let finished = Array(value.activity.filter(\.isTerminal).prefix(12))
+                        if !live.isEmpty { activityCard("Working now", live, value) }
+                        if !finished.isEmpty { activityCard("Recently finished", finished, value) }
+                    }
+                    .padding(24).frame(maxWidth: 820, alignment: .leading).frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .background(Amb.background)
+        .navigationTitle("Agents")
+        .task(id: model.context) { start(); model.openAgents(workspace, channelIds: channelIds) }
+    }
+
+    private func workspaceAgents(_ value: AgentsSnapshot, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("In this workspace").font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            VStack(spacing: 0) {
+                ForEach(Array(value.agents.enumerated()), id: \.element.id) { index, agent in
+                    if index > 0 { Divider().padding(.leading, 56) }
+                    let busy = value.activity.contains { $0.agentNpub == agent.agentNpub && AgentLiveness.isWorking($0, now: now) }
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles").foregroundStyle(Amb.primaryText).frame(width: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(agent.displayName).font(.amb(.subheadline).weight(.semibold))
+                            Text(String(agent.agentNpub.prefix(12)) + "…").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                        }
+                        Spacer()
+                        Text(busy ? "Working" : agent.freshRuntimeVerified == false ? "Setup needed" : "Idle")
+                            .font(.amb(.caption).weight(.semibold)).foregroundStyle(busy ? Amb.brandOrange : Amb.mutedForeground)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .accessibilityElement(children: .combine).accessibilityIdentifier("agent.\(agent.displayName)")
+                }
+            }
+            .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
+        }
+    }
+
+    private func activityCard(_ title: String, _ rows: [AgentActivityRecord], _ value: AgentsSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, activity in
+                    if index > 0 { Divider().padding(.leading, 14) }
+                    Button { open(activity) } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(value.names[activity.agentNpub] ?? "Agent").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
+                                Text(activity.state.replacingOccurrences(of: "_", with: " ").capitalized).font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+                                Spacer()
+                                Text(ChatTime.label(activity.updatedAt)).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                            }
+                            if let text = activity.label ?? activity.summary { Text(text).font(.amb(.footnote)).foregroundStyle(Amb.foreground).lineLimit(2) }
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).disabled(activity.threadId == nil)
+                }
+            }
+            .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
+        }
+    }
+}
+#endif
