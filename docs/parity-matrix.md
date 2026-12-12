@@ -263,3 +263,10 @@ Reference points are Android 0.9.132 and the Swift release sources for iPhone 12
 ## Standalone FIPS (iPhone build 121 source)
 
 [Start or stop Ambulando FIPS](iphone-fips.md) from Settings or select it while adding an exact FIPS NStack address. The VPN and node key are owned by Ambulando. iOS consent and live peer checks require a physical device.
+
+## Account-owned agents across machines
+
+Android and Mac have [private draft encoding](owned-agent-edits.md) in core only. The shared roster, pending edits, host reconciliation and acknowledgement remain open on both platforms.
+
+- Web parity remains open. Verify encrypted draft interoperability, owner partitioning and offline recovery before enabling editing.
+- iPhone parity remains open. The shared Swift library alone does not expose remote agents or editing in the iPhone Agents view.
