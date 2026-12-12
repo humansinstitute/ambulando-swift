@@ -154,6 +154,15 @@ extension LocalAgentProfileTests {
         let row = try XCTUnwrap(rows.first)
         let agent = try XCTUnwrap(NostrKeys.publicKeyHex(npub: row.agentNpub))
         let scoped = client.scoped(to: row.id)
+        let other = try await client.createAgent(name: "Second", baseFolder: nil)
+        let hash = String(repeating: "a", count: 64)
+        let second = client.scoped(to: other.id)
+        let token = try await second.avatarAuthorization(npub: other.agentNpub, hash: hash)
+        XCTAssertEqual(token.pubkey, NostrKeys.publicKeyHex(npub: other.agentNpub))
+        do {
+            _ = try await scoped.avatarAuthorization(npub: other.agentNpub, hash: hash)
+            XCTFail("Wrong agent signed")
+        } catch {}
         let owner = String(repeating: "2", count: 64)
         let origin = "https://service.test"
         let unbound = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent)

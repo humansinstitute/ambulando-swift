@@ -341,6 +341,19 @@ public final class LocalAgentIdentity: Sendable {
         return "Nostr " + encoded.base64EncodedString()
     }
 
+    func authorizeAvatar(npub: String, hash: String) throws -> NostrEvent {
+        guard npub == self.npub, hash.utf8.count == 64,
+              hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw LocalAgentError.message("Invalid avatar authorization.")
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+        let tags = [["t", "upload"], ["x", hash], ["server", "blossom.primal.net"], ["expiration", String(now + 120)]]
+        return try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: .init(kind: 24242, tags: tags,
+                content: "Upload this public agent avatar to Primal", createdAt: now), secretScalar: scalar)
+        }
+    }
+
     func signProfile(content: String, createdAt: Int64) throws -> NostrEvent {
         try withSecretScalar { scalar in
             try NostrSerialization.sign(template: .init(kind: 0, tags: [], content: content, createdAt: createdAt), secretScalar: scalar)
