@@ -399,7 +399,28 @@ private struct ChannelAdministrationPage: View {
     @State private var pending: AdministrationRow?
     @State private var scopeAccess: ScopeAdministrationAccess?
 
-    var body: some View {
+    #if os(macOS)
+    @State private var cachedMembers = LiveQuery<[MemberRecord]>(initial: [])
+    #endif
+
+    @ViewBuilder private var accessList: some View {
+        #if os(macOS)
+        MacChannelAccess(workspace: workspace.label, grants: query.value, members: members, groups: groups,
+                         cachedMembers: cachedMembers.value, scope: scopeAccess, canManage: canManage, refresh: { Task { await refresh() } },
+                         revoke: { pending = $0 }) { row in
+            AdministrationEditor(kind: .grant(channel.id, row), workspace: workspace, connection: connection,
+                                 members: members, groups: groups, channelAuthority: canManage)
+        }
+        .task {
+            guard let store = model.store, model.selectedWorkspace?.id == workspace.id,
+                  model.selectedWorkspace?.appNpub == workspace.appNpub, model.connection?.id == connection.id else { return }
+            let id = workspace.id
+            cachedMembers.start(store: store, matches: { $0.table == .access || ($0.workspaceId == id && $0.table == .members) }) {
+                try await store.reader.members(workspaceId: id)
+            }
+        }
+        .onDisappear { cachedMembers.stop() }
+        #else
         List {
             Section {
                 Text(workspace.label).font(.amb(.caption))
@@ -429,7 +450,12 @@ private struct ChannelAdministrationPage: View {
                     }
                 }
             }
-        }.navigationTitle(model.navigation.value.label(channel))
+        }
+        #endif
+    }
+
+    var body: some View {
+        accessList.navigationTitle(model.navigation.value.label(channel))
         .modifier(ManagementStatusInset(phase: phase))
         .task {
             if let store = model.store {

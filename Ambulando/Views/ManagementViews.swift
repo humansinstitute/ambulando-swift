@@ -422,7 +422,10 @@ struct ChannelSettingsSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(phase.isWorking) } }
             .interactiveDismissDisabled(phase.isWorking)
         }
-        .macSheetSize(minWidth: 520, idealWidth: 620, minHeight: 420, idealHeight: 640)
+        #if os(macOS)
+        .macSheetSize(minWidth: min(780, (NSScreen.main?.visibleFrame.width ?? 860) - 80),
+                      idealWidth: 860, minHeight: 420, idealHeight: 680)
+        #endif
         .onAppear { model.loadMembership(force: true) }
     }
 
