@@ -282,7 +282,11 @@ public final class LocalAgentDatabase: @unchecked Sendable {
     }
 
     public func providerConfig() throws -> ProviderConfiguration {
-        try loadJSON(ProviderConfiguration.self, key: "provider_config") ?? ProviderConfiguration()
+        try loadJSON(ProviderConfiguration.self, key: "provider_config") ?? .managedDefault
+    }
+
+    func preserveLegacyOpenRouterDefault() throws {
+        if try getSetting("provider_config") == nil { try setProviderConfig(ProviderConfiguration()) }
     }
 
     public func setProviderConfig(_ config: ProviderConfiguration) throws {

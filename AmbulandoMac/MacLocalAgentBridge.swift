@@ -37,7 +37,7 @@ final class MacLocalAgentBridge {
     private(set) var lastTask: LocalAgentJob?
 
     /// Development preview relay (no checkout, no hosted subscription): the live managed relay in test billing mode.
-    static let previewRelayDefault = "https://ambulando-ai.a.otherstuff.ai"
+    static let previewRelayDefault = ManagedRelayPayerClient.origin
     static let relayOriginKey = "localAgent.relayOrigin"
     private(set) var relayStatus: String?
     private(set) var relayAccount: ManagedRelayAccount?
@@ -96,7 +96,11 @@ final class MacLocalAgentBridge {
     private var needsStaleHelperReplacement: Bool {
         guard bundleProblem == nil, reachability == .connected else { return false }
         if let runningPath = connectedHelperBundlePath, runningPath != expectedHelperBundlePath { return true }
-        if let state, !state.piRuntimeAvailable { return true }
+        if let state {
+            if !state.piRuntimeAvailable { return true }
+            // Xcode can replace a bundle in place while its previous helper is still running.
+            if state.health.version.compare(LocalAgentHostEngine.hostVersion, options: .numeric) == .orderedAscending { return true }
+        }
         return false
     }
 
@@ -255,6 +259,7 @@ final class MacLocalAgentBridge {
     /// Layout screenshots only (`-AmbulandoMacAgentsLayoutSample`): fills the list with clearly synthetic rows and stops refresh
     /// from replacing them. Never reachable in a release build and never talks to a helper.
     private var layoutSample = false
+    private var layoutSampleProfile = LocalAgentProfile(name: "Socrates", displayName: "Socrates on this Mac", about: "An example local agent.")
     func injectLayoutSample(device name: String) {
         layoutSample = true
         let deviceId = "layout-sample-device"
@@ -276,7 +281,25 @@ final class MacLocalAgentBridge {
 
     func refresh() async {
         #if DEBUG
-        if layoutSample { return }
+        if layoutSample {
+            if let agent = selectedAgent {
+                let json: [String: Any] = [
+                    "health": ["ok": true, "version": LocalAgentHostEngine.hostVersion, "pid": 0, "agentNpub": agent.agentNpub,
+                               "desiredState": agent.desiredState.rawValue, "connectionState": agent.connectionState.rawValue,
+                               "internetAllowed": false, "internetMode": "off", "providerMode": "managed_tinfoil",
+                               "modelId": Self.managedModel, "enrolledWorkspaceCount": agent.enrolledWorkspaceCount,
+                               "uncertainOutboxCount": 0, "interruptedJobCount": 0, "updatedAt": "2026-12-11T00:00:00Z"],
+                    "folders": [], "internet": ["mode": "off", "revision": 1],
+                    "provider": ["mode": "managed_tinfoil", "modelId": Self.managedModel,
+                                 "openRouterBaseURL": "https://openrouter.ai/api/v1", "unrestrictedLocalExecution": true],
+                    "openRouterKeyStored": false, "bindings": [], "recentJobs": [], "piRuntimeAvailable": true, "installedCLIs": []
+                ]
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                state = try? decoder.decode(LocalAgentStateSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+            }
+            return
+        }
         #endif
         refreshRegistrationStatus()
         guard let descriptor = Self.loadDescriptor() else {
@@ -349,6 +372,28 @@ final class MacLocalAgentBridge {
     }
 
     // MARK: Setup actions
+
+    func loadProfile() async throws -> LocalAgentProfile {
+        #if DEBUG
+        if layoutSample { return layoutSampleProfile }
+        #endif
+        guard let client else { throw LocalAgentError.message("Start the local agent first.") }
+        let fallback = selectedAgent?.name ?? "Mac agent"
+        return try await client.profile() ?? LocalAgentProfile(name: fallback)
+    }
+
+    func saveProfile(_ profile: LocalAgentProfile) async throws -> LocalAgentProfileSave {
+        #if DEBUG
+        if layoutSample {
+            layoutSampleProfile = profile
+            return LocalAgentProfileSave(profile: profile, published: false)
+        }
+        #endif
+        guard let client else { throw LocalAgentError.message("Start the local agent first.") }
+        let result = try await client.saveProfile(profile)
+        await refresh()
+        return result
+    }
 
     /// Adds the host's public key as an agent member of the selected workspace (owner only), then enrols the host for that
     /// workspace's addressed notifications. Both steps report their exact failure.
@@ -440,7 +485,9 @@ final class MacLocalAgentBridge {
     func checkRelay(model: AppModel) async {
         relayError = nil
         do {
-            var request = URLRequest(url: URL(string: relayOrigin + "/health")!)
+            let origin = try TowerOrigin(relayOrigin)
+            guard origin.description == Self.previewRelayDefault else { throw TowerError.unsafeOrigin }
+            var request = URLRequest(url: origin.url.appending(path: "health"))
             request.timeoutInterval = 15
             let (data, _) = try await URLSession.shared.data(for: request)
             let health = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -474,7 +521,7 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    static let managedModel = "gpt-oss-120b"
+    static let managedModel = ProviderConfiguration.managedDefault.modelId
 
     // MARK: Errors
 

@@ -251,6 +251,13 @@ public final class HostControlServer: @unchecked Sendable {
             case ("GET", "/v1/state"):
                 return (200, encodeJSON(try await engine.stateSnapshot()))
 
+            case ("GET", "/v1/profile"):
+                return (200, encodeJSON(ProfileRead(profile: try await engine.readProfile())))
+
+            case ("POST", "/v1/profile"):
+                let profile = try decoder.decode(LocalAgentProfile.self, from: body)
+                return (200, encodeJSON(try await engine.saveProfile(profile)))
+
             case ("POST", "/v1/enroll"):
                 struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
                 let req = try decoder.decode(Req.self, from: body)
@@ -423,6 +430,14 @@ public actor LocalAgentHostClient {
         try await send("GET", path: "/v1/logs", as: [LocalAgentLogEntry].self)
     }
 
+    public func profile() async throws -> LocalAgentProfile? {
+        try await send("GET", path: "/v1/profile", as: ProfileRead.self).profile
+    }
+
+    public func saveProfile(_ profile: LocalAgentProfile) async throws -> LocalAgentProfileSave {
+        try await send("POST", path: "/v1/profile", body: JSONEncoder().encode(profile), as: LocalAgentProfileSave.self)
+    }
+
     public func state() async throws -> LocalAgentStateSnapshot {
         try await send("GET", path: "/v1/state", as: LocalAgentStateSnapshot.self)
     }
@@ -468,3 +483,5 @@ public actor LocalAgentHostClient {
         return try await send("POST", path: "/v1/jobs/run-local", body: body, timeout: 1800, as: LocalAgentJob.self)
     }
 }
+
+private struct ProfileRead: Codable { let profile: LocalAgentProfile? }

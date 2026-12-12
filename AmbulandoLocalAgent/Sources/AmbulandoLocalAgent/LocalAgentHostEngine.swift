@@ -5,7 +5,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.0.0"
+    public static let hostVersion = "1.1.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -32,6 +32,10 @@ public actor LocalAgentHostEngine {
     private var networkSatisfied = true
     private var wakeObserver: NSObjectProtocol?
     private var isShutDown = false
+    private var profileSaving = false
+    private let profileRelays = LocalAgentProfileRelays()
+    private static let profileKey = "nostr_profile_event"
+
 
     public init(
         privateRoot: URL,
@@ -57,6 +61,12 @@ public actor LocalAgentHostEngine {
         self.identity = localIdentity
         if persistedNpub != localIdentity.npub {
             try localDB.setSetting("agent_npub", value: localIdentity.npub)
+        }
+
+        // Older builds let owners save an OpenRouter key without writing a provider configuration.
+        if persistedNpub != nil,
+           (try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) != nil {
+            try localDB.preserveLegacyOpenRouterDefault()
         }
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: privateRoot)
@@ -731,6 +741,43 @@ public actor LocalAgentHostEngine {
             }
         }
         return processed
+    }
+
+    func savedProfile() throws -> LocalAgentProfile? {
+        try db.loadJSON(NostrEvent.self, key: Self.profileKey).map { LocalAgentProfile(content: $0.content) }
+    }
+
+    func readProfile() async throws -> LocalAgentProfile? {
+        if let saved = try savedProfile() { return saved }
+        return try await profileRelays.latest(pubkey: identity.publicKeyHex).map { LocalAgentProfile(content: $0.content) }
+    }
+
+    func saveProfile(_ profile: LocalAgentProfile) async throws -> LocalAgentProfileSave {
+        guard !profileSaving else { throw LocalAgentError.message("A profile save is already in progress.") }
+        profileSaving = true
+        defer { profileSaving = false }
+        let stored = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
+        let remote: NostrEvent?
+        do { remote = try await profileRelays.latest(pubkey: identity.publicKeyHex) }
+        catch {
+            guard stored != nil else { throw error }
+            remote = nil
+        }
+        let current = [stored, remote].compactMap { $0 }.sorted(by: LocalAgentProfileRelays.newer).first
+        let content = try profile.merging(into: current?.content ?? "{}")
+        let now = Int64(Date().timeIntervalSince1970)
+        let event: NostrEvent
+        if let current, current.content == content {
+            event = current
+        } else {
+            guard (current?.created_at ?? 0) <= now else {
+                throw LocalAgentError.message("The existing profile timestamp is ahead of this Mac. Check the clock and try again.")
+            }
+            event = try identity.signProfile(content: content, createdAt: max(now, (current?.created_at ?? 0) + 1))
+        }
+        try db.saveJSON(event, key: Self.profileKey)
+        let published = await profileRelays.publish(event)
+        return LocalAgentProfileSave(profile: LocalAgentProfile(content: event.content), published: published)
     }
 
     // MARK: - Health & Diagnostics Snapshot (WP1 -> WP6 Seam)

@@ -43,8 +43,12 @@ struct MacLocalAgentsSection: View {
     private func agentRow(_ row: LocalAgentSummary) -> some View {
         Button { detail = row.id } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "sparkles").font(.amb(.body)).foregroundStyle(.white)
-                    .frame(width: 36, height: 36).background(Amb.primary, in: Circle())
+                if let picture = row.picture, let url = URL(string: picture), url.scheme?.lowercased() == "https" {
+                    PersonAvatar(person: PersonDisplay(npub: row.agentNpub, name: row.name, avatarURL: url, nameSource: .nostr), size: 36)
+                } else {
+                    Image(systemName: "sparkles").font(.amb(.body)).foregroundStyle(.white)
+                        .frame(width: 36, height: 36).background(Amb.primary, in: Circle())
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(row.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
                     Label(row.deviceName, systemImage: "desktopcomputer").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)

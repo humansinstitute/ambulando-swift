@@ -113,6 +113,9 @@ public enum BYOCLIKind: String, Codable, Sendable, Equatable {
 }
 
 public struct ProviderConfiguration: Codable, Sendable, Equatable {
+    public static let managedDefault = Self(mode: .managedTinfoil, modelId: "gpt-oss-120b",
+                                            tinfoilRelayOrigin: "https://ambulando-ai.a.otherstuff.ai")
+
     public var mode: ProviderMode
     public var modelId: String
     public var openRouterBaseURL: String

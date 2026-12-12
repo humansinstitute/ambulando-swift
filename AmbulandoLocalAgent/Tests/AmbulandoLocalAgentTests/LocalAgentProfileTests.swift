@@ -1,0 +1,96 @@
+import Foundation
+import XCTest
+@testable import AmbulandoLocalAgent
+
+final class LocalAgentProfileTests: XCTestCase {
+    func testKindZeroEditPreservesOtherMetadataAndIdentity() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let database = try LocalAgentDatabase(path: root.appendingPathComponent("test.sqlite").path)
+        let secrets = InMemorySecretStore()
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: secrets)
+        let oldContent = #"{"name":"Old","displayName":"Old label","picture":"https://example.com/old.png","nip05":"old@example.com","extra":{"enabled":true}}"#
+        var profile = LocalAgentProfile(content: oldContent)
+        profile.name = "Socrates"
+        profile.displayName = "Desk agent"
+        profile.about = "Works on this Mac"
+        profile.picture = ""
+        let content = try profile.merging(into: oldContent)
+        let metadata = try XCTUnwrap(LocalAgentProfile.metadata(content))
+        XCTAssertEqual(metadata["displayName"] as? String, "Desk agent")
+        XCTAssertEqual(metadata["display_name"] as? String, "Desk agent")
+        XCTAssertEqual(metadata["nip05"] as? String, "old@example.com")
+        XCTAssertEqual((metadata["extra"] as? [String: Bool])?["enabled"], true)
+        XCTAssertNil(metadata["picture"])
+        let event = try identity.signProfile(content: content, createdAt: 1_800_000_000)
+        XCTAssertEqual(event.kind, 0)
+        XCTAssertEqual(event.pubkey, identity.publicKeyHex)
+        XCTAssertTrue(NostrSerialization.verify(event))
+        try database.saveJSON(event, key: "nostr_profile_event")
+
+        let reopened = try LocalAgentDatabase(path: root.appendingPathComponent("test.sqlite").path)
+        let reopenedIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: identity.npub, secretStore: secrets)
+        XCTAssertEqual(reopenedIdentity.npub, identity.npub)
+        XCTAssertEqual(try reopened.loadJSON(NostrEvent.self, key: "nostr_profile_event"), event)
+        XCTAssertEqual(LocalAgentProfile(content: event.content), profile)
+    }
+
+    func testManagedDefaultPreservesStoredBYOChoice() throws {
+        let database = try LocalAgentDatabase(path: ":memory:")
+        XCTAssertEqual(try database.providerConfig(), .managedDefault)
+        let byo = ProviderConfiguration(mode: .byoOpenRouter, modelId: "custom/model")
+        try database.setProviderConfig(byo)
+        XCTAssertEqual(try database.providerConfig(), byo)
+    }
+
+    func testLegacyOpenRouterKeyKeepsOpenRouterWithoutStoredConfiguration() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let oldEngine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        try secrets.upsert(service: KeychainLocalAgentSecretStore.providerService, account: oldEngine.providerAccount,
+                           data: Data("fixture-provider-key".utf8))
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        XCTAssertEqual(try reopened.db.providerConfig().mode, .byoOpenRouter)
+    }
+
+    func testOpeningLegacyHelperStatePreservesBindingAndStopWithProfileIPC() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let secrets = InMemorySecretStore()
+        let legacyIdentity = try LocalAgentIdentity.loadOrCreate(secretStore: secrets)
+        let legacyDB = try LocalAgentDatabase(path: root.appendingPathComponent("local-agent.sqlite").path)
+        let provider = ProviderConfiguration(mode: .byoCLISDK, cliKind: .codex)
+        let binding = WorkspaceEnrollmentBinding(origin: "https://example.com", workspaceId: UUID().uuidString.lowercased(),
+                                                 appNpub: legacyIdentity.npub, agentNpub: legacyIdentity.npub,
+                                                 subscriptionId: UUID().uuidString.lowercased(), cursor: "fixture-cursor")
+        try legacyDB.setSetting("agent_npub", value: legacyIdentity.npub)
+        try legacyDB.setProviderConfig(provider)
+        try legacyDB.setDesiredState(.stopped)
+        try legacyDB.saveBinding(binding)
+
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        await engine.boot(installSystemObservers: false, sweepOrphans: false)
+        let server = try HostControlServer(engine: engine, descriptorURL: root.appendingPathComponent("endpoint.json"))
+        let descriptor = try await server.start()
+        defer { server.stop() }
+        let client = LocalAgentHostClient(descriptor: descriptor)
+        let state = try await client.state()
+        XCTAssertEqual(state.health.version, LocalAgentHostEngine.hostVersion)
+        XCTAssertEqual(state.health.agentNpub, legacyIdentity.npub)
+        XCTAssertEqual(state.health.desiredState, .stopped)
+        XCTAssertEqual(state.health.connectionState, .stopped)
+        XCTAssertEqual(state.provider, provider)
+        XCTAssertEqual(state.bindings, [binding])
+
+        let profile = LocalAgentProfile(name: "Existing agent", about: "Same Mac identity")
+        let event = try engine.identity.signProfile(content: profile.merging(into: "{}"), createdAt: 1_800_000_000)
+        try engine.db.saveJSON(event, key: "nostr_profile_event")
+        let readback = try await client.profile()
+        XCTAssertEqual(readback, profile)
+        XCTAssertEqual(event.pubkey, legacyIdentity.publicKeyHex)
+        await engine.shutdown()
+    }
+}

@@ -44,7 +44,14 @@ extension MacThreadRegression {
                         try require(appWindow.attachedSheet == nil, "Cancel closes the create sheet")
                         try press(appWindow, "agents.local.socrates"); await settle()
                         guard let detail = appWindow.attachedSheet, find(detail, "agents.detail.done") != nil else { throw Failure(description: "A row opens that agent's detail") }
-                        try snapshot(detail, model: model, name: "agents-detail-socrates")
+                        try await waitFor(detail, "localAgent.profile.name", "Local agent profile name editor")
+                        for field in ["displayName", "picture", "about"] {
+                            try require(find(detail, "localAgent.profile.\(field)") != nil, "Profile editor shows \(field)")
+                        }
+                        try press(detail, "localAgent.profile.save")
+                        try await waitFor(detail, "localAgent.profile.status", "Local agent profile save feedback")
+                        try snapshot(detail, model: model, name: "agents-detail-socrates-profile")
+                        print("LOCAL_AGENT_PROFILE_UI_PASS profile fields and local-save feedback (layout fixture)")
                         try press(detail, "agents.detail.done"); await settle()
                         try require(appWindow.attachedSheet == nil, "Done closes the agent detail")
                     }

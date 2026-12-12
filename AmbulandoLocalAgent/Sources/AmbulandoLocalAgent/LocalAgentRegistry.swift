@@ -35,6 +35,7 @@ public struct LocalAgentSummary: Codable, Sendable, Equatable, Identifiable {
     public var enrolledWorkspaceCount: Int
     public var lastError: String?
     public var isOriginal: Bool
+    public var picture: String? = nil
 }
 
 /// Owns every agent on this device: one `LocalAgentHostEngine` per agent, each with its own private state folder, Keychain
@@ -131,10 +132,13 @@ public actor LocalAgentRegistry {
         for record in records {
             guard let engine = engines[record.id] else { continue }
             let health = try await engine.healthSnapshot()
-            rows.append(LocalAgentSummary(id: record.id, name: record.name, slug: record.slug, baseFolder: record.baseFolder, deviceId: record.deviceId,
+            let profile = try await engine.savedProfile()
+            let profileName = [profile?.displayName, profile?.name].compactMap { $0 }.first { !$0.isEmpty }
+            rows.append(LocalAgentSummary(id: record.id, name: profileName ?? record.name, slug: record.slug, baseFolder: record.baseFolder, deviceId: record.deviceId,
                                           deviceName: device.name, agentNpub: health.agentNpub, desiredState: health.desiredState,
                                           connectionState: health.connectionState, providerMode: health.providerMode,
-                                          enrolledWorkspaceCount: health.enrolledWorkspaceCount, lastError: health.lastError, isOriginal: record.id == "primary"))
+                                          enrolledWorkspaceCount: health.enrolledWorkspaceCount, lastError: health.lastError, isOriginal: record.id == "primary",
+                                          picture: profile?.picture))
         }
         return rows
     }

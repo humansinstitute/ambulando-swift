@@ -341,6 +341,12 @@ public final class LocalAgentIdentity: Sendable {
         return "Nostr " + encoded.base64EncodedString()
     }
 
+    func signProfile(content: String, createdAt: Int64) throws -> NostrEvent {
+        try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: .init(kind: 0, tags: [], content: content, createdAt: createdAt), secretScalar: scalar)
+        }
+    }
+
     /// Route-bound kind 33358 chat instruction signature for same-thread replies.
     public func chatInstructionSignature(
         body: String,

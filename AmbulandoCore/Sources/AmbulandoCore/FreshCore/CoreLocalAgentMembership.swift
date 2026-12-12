@@ -16,7 +16,12 @@ extension WorkspaceSync {
     public func addLocalAgentMember(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, agentNpub: String) async throws -> LocalAgentWorkspaceTarget {
         try await identity.requireSigner(npub: connection.signerNpub)
         guard NostrKeys.isValidNpub(agentNpub) else { throw FreshCoreError("local_agent_npub_invalid") }
-        guard let services = api(origin: try TowerOrigin(connection.origin)).client.coreServices else { throw FreshCoreError("fresh_operation_unsupported") }
+        let origin = try TowerOrigin(connection.origin)
+        let client = api(origin: origin).client
+        guard let services = client.coreServices else {
+            if coreApplication != nil { throw FreshCoreError("native_request_boundary_mismatch") }
+            return try await addTypedLocalAgentMember(connection, workspace, agentNpub: agentNpub, origin: origin)
+        }
         try services.require(workspace: workspace.id, app: workspace.appNpub)
         let app = services.app
         try await app.requireBoundary()
@@ -34,5 +39,36 @@ extension WorkspaceSync {
                                       "ops": .array([.object(["kind": .string("add_member"), "npub": .string(agentNpub), "actor_kind": .string("agent")])])])
         _ = try await app.backend.send(method: "POST", path: "/api/v5/workspaces/\(app.boundary.workspaceId)/authority-change", rawBody: try body.canonicalData())
         return target
+    }
+
+    private func addTypedLocalAgentMember(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, agentNpub: String,
+                                          origin: TowerOrigin) async throws -> LocalAgentWorkspaceTarget {
+        if let boundary, try boundary != WorkspaceBoundary(connection: connection, workspace: workspace) {
+            throw FreshCoreError("native_request_boundary_mismatch")
+        }
+        let signer = BoundSigner(inner: identity, expectedHex: NostrKeys.publicKeyHex(npub: connection.signerNpub) ?? "")
+        let client = TowerClient(origin: origin, transport: transport, signer: signer)
+        let path = try TowerAPI.base(workspace.id) + "/members"
+        let directory = try await client.request(path: path, appNpub: workspace.appNpub)
+        let payload = try JSONDecoder().decode(CoreJSON.self, from: directory)
+        guard let members = payload["members"]?.values,
+              payload["next_cursor"]?.text == nil, payload["has_more"] != .bool(true) else {
+            throw TowerError.malformed("local agent member directory")
+        }
+        if let existing = members.compactMap({ $0["actor"] }).first(where: { $0["npub"]?.text == agentNpub }) {
+            guard existing["kind"]?.text == "agent" else { throw FreshCoreError("local_agent_npub_is_not_an_agent_member") }
+        } else {
+            guard workspace.ownerNpub == connection.signerNpub else {
+                throw FreshCoreError("agent_workspace_membership_required", status: 403)
+            }
+            let body: CoreJSON = .object(["member_npub": .string(agentNpub), "role": .string("member"), "kind": .string("agent")])
+            let result = try await client.request(method: "POST", path: path, appNpub: workspace.appNpub, jsonBody: body.canonicalData())
+            let actor = try JSONDecoder().decode(CoreJSON.self, from: result)["actor"]
+            guard actor?["npub"]?.text == agentNpub, actor?["kind"]?.text == "agent" else {
+                throw TowerError.malformed("local agent membership")
+            }
+        }
+        return LocalAgentWorkspaceTarget(origin: origin.description, workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                         ownerNpub: workspace.ownerNpub ?? connection.signerNpub, humanNpub: connection.signerNpub)
     }
 }

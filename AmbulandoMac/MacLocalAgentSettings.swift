@@ -17,6 +17,9 @@ struct MacLocalAgentSettingsSection: View {
 
     var body: some View {
         Group {
+            if let state = agent.state {
+                MacLocalAgentProfileSection(agent: agent).id(state.health.agentNpub)
+            }
             statusSection
             if let state = agent.state {
                 enrolSection(state)
@@ -192,12 +195,16 @@ struct MacLocalAgentSettingsSection: View {
         Section {
             Picker("Model access", selection: Binding(get: { provider.mode }, set: { mode in
                 var next = provider; next.mode = mode
+                if mode == .byoOpenRouter, provider.modelId == ProviderConfiguration.managedDefault.modelId {
+                    next.modelId = ProviderConfiguration().modelId
+                }
+                if mode == .managedTinfoil { next.modelId = ProviderConfiguration.managedDefault.modelId }
                 if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = state.installedCLIs.first }
                 Task { await agent.setProvider(next) }
             })) {
                 Text("My OpenRouter key").tag(ProviderMode.byoOpenRouter)
                 Text("Installed CLI").tag(ProviderMode.byoCLISDK)
-                Text("Ambulando managed (development preview)").tag(ProviderMode.managedTinfoil)
+                Text("Managed Tinfoil (development preview)").tag(ProviderMode.managedTinfoil)
             }
             switch provider.mode {
             case .byoOpenRouter:
@@ -290,6 +297,66 @@ struct MacLocalAgentSettingsSection: View {
             }
         } header: { Text("First task") } footer: {
             Text("Runs with the model access chosen above.")
+        }
+    }
+}
+
+
+private struct MacLocalAgentProfileSection: View {
+    let agent: MacLocalAgentBridge
+    @State private var draft = LocalAgentProfile()
+    @State private var loaded = false
+    @State private var saving = false
+    @State private var status: String?
+    @State private var failed = false
+
+    var body: some View {
+        Section {
+            if loaded {
+                TextField("Name", text: $draft.name).accessibilityIdentifier("localAgent.profile.name")
+                TextField("Display name", text: $draft.displayName).accessibilityIdentifier("localAgent.profile.displayName")
+                TextField("Avatar URL", text: $draft.picture, prompt: Text("https://…")).accessibilityIdentifier("localAgent.profile.picture")
+                TextField("Bio", text: $draft.about, axis: .vertical).lineLimit(2...5).accessibilityIdentifier("localAgent.profile.about")
+                Button(saving ? "Saving…" : "Save profile") { Task { await save() } }
+                    .disabled(saving).accessibilityIdentifier("localAgent.profile.save")
+            } else if failed {
+                Button("Retry loading profile") { Task { await load() } }
+            } else {
+                ProgressView("Loading profile…").controlSize(.small)
+            }
+            if let status {
+                Text(status).font(.amb(.caption))
+                    .foregroundStyle(failed ? Color.red : Color.secondary)
+                    .accessibilityIdentifier("localAgent.profile.status")
+            }
+        } header: { Text("Nostr profile") } footer: {
+            Text("Saving publishes these fields to public Nostr relays. You can edit them before or after enrolling.")
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        failed = false
+        status = nil
+        do {
+            draft = try await agent.loadProfile()
+            loaded = true
+        } catch {
+            failed = true
+            status = error.localizedDescription
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        do {
+            let result = try await agent.saveProfile(draft)
+            failed = !result.published
+            status = result.published ? "Profile saved and published." : "Profile saved on this Mac. No relay confirmed publication. Save again to retry."
+        } catch {
+            failed = true
+            status = error.localizedDescription
         }
     }
 }
