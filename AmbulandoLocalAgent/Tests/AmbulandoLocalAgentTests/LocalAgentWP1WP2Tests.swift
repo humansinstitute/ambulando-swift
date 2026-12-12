@@ -1069,8 +1069,10 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         }
         let state = MockState()
 
+        let activity = FakeTowerActivities()
         let mockNStack = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if let response = activity.handle(req, path: path) { return response }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" {
                 return .json(200, [
                     "notifications": [
@@ -1136,7 +1138,13 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
 
         // Account-free BYO CLI SDK fixture script (no OpenRouter key and no Ambulando billing account!).
         let fakeCLI = root.appendingPathComponent("fake-claude.sh")
-        try "#!/bin/sh\necho '{\"type\":\"result\",\"result\":\"BYO CLI completed task\"}'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try """
+            #!/bin/sh
+            echo '{"type":"system","subtype":"init"}'
+            echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"path":"/private/file"}}]}}'
+            echo '{"type":"user","message":{"content":[{"type":"tool_result","content":"private data"}]}}'
+            echo '{"type":"result","result":"BYO CLI completed task"}'
+            """.write(to: fakeCLI, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
 
         try await engine.setProviderConfig(ProviderConfiguration(
@@ -1172,6 +1180,11 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         for job in jobs.reversed() {
             await engine.executeJob(job, explicitWorkDir: root.path)
         }
+        let updates = activity.allPuts()
+        XCTAssertEqual(updates.compactMap { $0["body"] as? String }, ["Thinking…", "Read file · started", "Tool · completed"])
+        XCTAssertTrue(updates.allSatisfy { $0["thread_id"] as? String == dmThreadId && $0["channel_id"] as? String == dmChannelId })
+        XCTAssertEqual(updates.last?["state"] as? String, "completed")
+        XCTAssertFalse(String(describing: updates).contains("private"))
         // First flush: DM succeeds, task comment gets 503 -> marked uncertain.
         _ = try? await engine.reconcileAndFlushOutbox()
         XCTAssertEqual(try engine.db.countOutbox(status: "uncertain"), 1)
@@ -1421,7 +1434,7 @@ final class LocalAgentActivityTests: XCTestCase {
     }
 
     /// One signed chat mention (and optionally one task assignment) from a trusted author; BYO CLI fixture runs for `cliSeconds`.
-    private func engineRig(cliSeconds: Double, includeTask: Bool = false) async throws -> EngineRig {
+    private func engineRig(cliSeconds: Double, includeTask: Bool = false, events: String = "", kind: BYOCLIKind = .claudeCode) async throws -> EngineRig {
         let root = try makeTempDir("activity-engine")
         let workspaceId = UUID().uuidString.lowercased(), channelId = UUID().uuidString.lowercased()
         let threadId = UUID().uuidString.lowercased(), messageId = UUID().uuidString.lowercased()
@@ -1460,9 +1473,12 @@ final class LocalAgentActivityTests: XCTestCase {
             return .json(404, ["error": "not_found", "path": path])
         }
         let fakeCLI = root.appendingPathComponent("fake-cli.sh")
-        try "#!/bin/sh\nsleep \(cliSeconds)\necho '{\"type\":\"result\",\"result\":\"Folder summarised\"}'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        let answer = kind == .codex
+            ? #"{"type":"item.completed","item":{"type":"agent_message","text":"Folder summarised"}}"#
+            : #"{"type":"result","result":"Folder summarised"}"#
+        try "#!/bin/sh\n\(events)\nsleep \(cliSeconds)\necho '\(answer)'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
-        try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode, cliExecutablePath: fakeCLI.path))
+        try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "cli", cliKind: kind, cliExecutablePath: fakeCLI.path))
         try engine.db.saveBinding(WorkspaceEnrollmentBinding(origin: server.baseURL, workspaceId: workspaceId, appNpub: appNpub, agentNpub: agentNpub,
                                                              subscriptionId: subId, trustedAuthors: [authorNpub], cursor: "c-0"))
         try engine.db.setDesiredState(.enabled)
@@ -1486,6 +1502,64 @@ final class LocalAgentActivityTests: XCTestCase {
         XCTAssertEqual(jobs.count, 2)
         XCTAssertTrue(jobs.allSatisfy { $0.status == "completed" })
         await rig.engine.shutdown()
+    }
+
+    func testPublicProgressReachesTheSameChatBeforeTheFinalReply() async throws {
+        let rig = try await engineRig(cliSeconds: 1, events: """
+            echo '{"type":"turn.started"}'
+            echo '{"type":"item.completed","item":{"type":"reasoning","text":"private reasoning"}}'
+            echo '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking the project list."}}'
+            echo '{"type":"item.started","item":{"type":"command_execution","command":"cat /private/file"}}'
+            echo '{"type":"item.completed","item":{"type":"command_execution","exit_code":0,"aggregated_output":"private output"}}'
+            """, kind: .codex)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let cycle = Task { try await rig.engine.runSingleCycle() }
+        for _ in 0..<100 where rig.tower.allPuts().count < 5 { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(try rig.engine.db.listJobs(limit: 1).first?.status, "running")
+        let live = rig.tower.allPuts()
+        XCTAssertEqual(live.compactMap { $0["body"] as? String },
+                       ["Thinking…", "Checking the project list.", "Run command · started", "Run command · completed"])
+        XCTAssertTrue(live.allSatisfy { $0["state"] as? String == "working" && $0["thread_id"] as? String == rig.threadId })
+        XCTAssertFalse(String(describing: live).contains("private"))
+        _ = try await cycle.value
+        let all = rig.tower.allPuts()
+        XCTAssertEqual(all.compactMap { $0["sequence"] as? Int }, Array(1...6))
+        XCTAssertEqual(Set(all.compactMap { $0["turn_id"] as? String }).count, 1)
+        XCTAssertEqual(all.last?["state"] as? String, "completed")
+        XCTAssertEqual(try rig.engine.db.listJobs(limit: 1).first?.result, "Folder summarised")
+        await rig.engine.shutdown()
+    }
+
+    func testPublicProgressRejectsPrivateProviderEvents() {
+        XCTAssertNil(LocalAgentProgress.pi(["t": "progress", "text": "private text"]))
+        XCTAssertEqual(LocalAgentProgress.pi(["t": "progress", "text": "Running tool read"])?.text, "Read file · started")
+        XCTAssertEqual(LocalAgentProgress.pi(["t": "tool_event", "tool": "private", "ok": false, "summary": "/secret"])?.text, "Tool · failed")
+        let claude: [String: Any] = ["type": "assistant", "message": ["content": [
+            ["type": "thinking", "thinking": "private"], ["type": "text", "text": "draft"],
+            ["type": "tool_use", "name": "Bash", "input": ["command": "private"]]
+        ]]]
+        XCTAssertEqual(LocalAgentProgress.cli(claude, kind: .claudeCode).map(\.text), ["Run command · started"])
+        for phase in ["final_answer", "reasoning", ""] {
+            let event: [String: Any] = ["type": "event_msg", "payload": ["type": "agent_message", "phase": phase, "message": "private"]]
+            XCTAssertTrue(LocalAgentProgress.cli(event, kind: .codex).isEmpty)
+        }
+        let path: [String: Any] = ["type": "event_msg", "payload": ["type": "agent_message", "phase": "commentary", "message": "Reading /private/file"]]
+        XCTAssertEqual(LocalAgentProgress.cli(path, kind: .codex), [.thinking])
+    }
+
+    func testProgressCannotResumeWaitingOrTerminalJobs() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        await publisher.transition(jobId: jobId, to: .working)
+        await publisher.progress(jobId: jobId, update: .thinking)
+        await publisher.progress(jobId: jobId, update: .thinking)
+        await publisher.transition(jobId: jobId, to: .waiting)
+        await publisher.progress(jobId: jobId, update: .tool("read"))
+        await publisher.transition(jobId: jobId, to: .cancelled)
+        await publisher.progress(jobId: jobId, update: .tool("read", succeeded: true))
+        XCTAssertEqual(tower.allPuts().compactMap { $0["state"] as? String }, ["working", "working", "waiting", "cancelled"])
+        XCTAssertEqual(try db.activity(jobId: jobId)?.desiredState, .cancelled)
     }
 
     func testStopDuringAChatJobPublishesCancelledNeverCompleted() async throws {
@@ -1755,6 +1829,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         // Helpers from builds 248 (1.2.0) and 249 (1.3.0) behave differently, so this version must replace them too.
         XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.2.0", options: .numeric), .orderedDescending)
         XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.3.0", options: .numeric), .orderedDescending)
+        XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.4.0", options: .numeric), .orderedDescending)
     }
 
     func testRevokedConsumerFailsClosedUntilTheOwnerRemovesTheEnrolment() async throws {

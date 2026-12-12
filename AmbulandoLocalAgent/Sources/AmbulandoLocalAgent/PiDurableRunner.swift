@@ -238,6 +238,7 @@ public actor PiDurableRunner {
         instructions: String? = nil,
         history: [[String: String]] = [],
         onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
+        progress: AsyncStream<LocalAgentProgress>.Continuation? = nil,
         onEvent: (@Sendable (String) -> Void)? = nil
     ) async throws -> PiDurableRunOutput {
         guard activeProcess == nil else {
@@ -314,6 +315,7 @@ public actor PiDurableRunner {
                   let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = frame["t"] as? String else { continue }
 
+            if let progress, let update = LocalAgentProgress.pi(frame) { progress.yield(update) }
             switch type {
             case "hello":
                 let startFrame: [String: Any] = ["t": "start", "run": runSpec]

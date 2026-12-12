@@ -46,7 +46,8 @@ public actor CLISDKAdapter {
         executableOverride: String?,
         prompt: String,
         workDir: String,
-        readOnlyFolders: [String]
+        readOnlyFolders: [String],
+        progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard let executable = Self.discoverExecutable(for: kind, overridePath: executableOverride) else {
             throw LocalAgentError.message("Installed CLI for \(kind.rawValue) was not found.")
@@ -87,11 +88,17 @@ public actor CLISDKAdapter {
             try? db.appendTranscript(jobId: jobId, chunk: line + "\n")
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            if let result = obj["result"] as? String, !result.isEmpty {
+            if let progress {
+                for update in LocalAgentProgress.cli(obj, kind: kind) { progress.yield(update) }
+            }
+            // Only final response shapes may feed the durable chat reply. In particular,
+            // a reasoning item or progress line must never become a fallback answer.
+            if obj["type"] as? String == "result", let result = obj["result"] as? String, !result.isEmpty {
                 finalText = result
-            } else if let text = obj["text"] as? String, !text.isEmpty {
-                finalText = text
-            } else if let item = obj["item"] as? [String: Any], let text = item["text"] as? String, !text.isEmpty {
+            } else if kind == .codex, obj["type"] as? String == "item.completed",
+                      let item = obj["item"] as? [String: Any], item["type"] as? String == "agent_message",
+                      item["phase"] == nil || item["phase"] as? String == "final_answer",
+                      let text = item["text"] as? String, !text.isEmpty {
                 finalText = text
             }
         }

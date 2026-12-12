@@ -5,7 +5,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.4.0"
+    public static let hostVersion = "1.5.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -670,6 +670,7 @@ public actor LocalAgentHostEngine {
     public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
         activeJobId = job.id
         let tracked = await beginActivity(for: job)
+        let progress = tracked ? LocalAgentProgressStream(jobId: job.id, publisher: activity) : nil
         defer { activeJobId = nil }
         do {
             try db.updateJobStatus(id: job.id, status: "running")
@@ -697,7 +698,8 @@ public actor LocalAgentHostEngine {
                     workDir: workDir,
                     folders: folders,
                     internetGrant: internet,
-                    provider: provider
+                    provider: provider,
+                    progress: progress?.continuation
                 )
                 finalStatus = output.status == "done" ? "completed" : output.status
                 finalAnswer = output.answerText.isEmpty ? "Completed." : output.answerText
@@ -712,7 +714,8 @@ public actor LocalAgentHostEngine {
                     executableOverride: provider.cliExecutablePath,
                     prompt: job.prompt,
                     workDir: workDir,
-                    readOnlyFolders: roPaths
+                    readOnlyFolders: roPaths,
+                    progress: progress?.continuation
                 )
                 finalStatus = output.status
                 finalAnswer = output.text
@@ -751,6 +754,7 @@ public actor LocalAgentHostEngine {
             }
             db.log("error", category: "execution", "Job \(job.id) failed: \(safe)")
         }
+        await progress?.finish()
         if tracked { await finishActivity(for: job) }
     }
 

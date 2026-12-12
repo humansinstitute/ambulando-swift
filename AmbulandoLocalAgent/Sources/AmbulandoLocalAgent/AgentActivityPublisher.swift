@@ -126,8 +126,18 @@ public actor AgentActivityPublisher {
             return
         }
         await deliver(jobId: jobId)
-        if state == .working { startHeartbeat(jobId: jobId) }
+        if state == .working, let current = try? db.activity(jobId: jobId),
+           current.desiredState == .working, current.status != "abandoned" { startHeartbeat(jobId: jobId) }
         if state.isTerminal { stopHeartbeat(jobId: jobId) }
+    }
+
+    /// PG appends commentary to the same turn on a higher-sequence working PUT.
+    /// Never resume an approval, revive a stopped job or override a terminal state.
+    func progress(jobId: String, update: LocalAgentProgress) async {
+        guard !Task.isCancelled, let current = try? db.activity(jobId: jobId),
+              current.desiredState == .working, current.status != "abandoned",
+              current.desiredSummary != update.text else { return }
+        await transition(jobId: jobId, to: .working, summary: update.text)
     }
 
     /// Delivers every pending desired state (after a failed attempt or a host restart).
@@ -145,7 +155,7 @@ public actor AgentActivityPublisher {
     func deliver(jobId: String, retryingStale: Bool = true) async -> Bool {
         guard let record = try? db.activity(jobId: jobId), record.status == "pending", let state = record.desiredState,
               let binding = try? binding(record.bindingId) else { return false }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "channel_id": record.channelId,
             "thread_id": record.threadId,
             "trigger_message_id": record.triggerMessageId,
@@ -161,6 +171,9 @@ public actor AgentActivityPublisher {
             "observed_at": Self.iso(),
             "expires_in_seconds": Self.leaseTTLSeconds,
         ]
+        if state == .working, record.desiredSummary != state.label {
+            body["body"] = record.desiredSummary
+        }
         let response: TowerActivityResponse
         do {
             response = try await client.putAgentActivity(binding: binding, activityId: record.activityId, body: ActivityJSON(body))
