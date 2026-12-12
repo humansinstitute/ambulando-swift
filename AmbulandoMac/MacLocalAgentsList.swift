@@ -15,7 +15,8 @@ private struct AgentHomeLink: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(path).textSelection(.enabled).font(.amb(.caption))
+            Text("Agent home").font(.caption.bold()).foregroundStyle(.secondary)
+            Text(path).textSelection(.enabled).font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
             Button("Open in Finder") {
                 Task {
                     do {
@@ -29,8 +30,19 @@ private struct AgentHomeLink: View {
     }
 }
 
-/// Agents > "On this Mac": every agent configured on this computer as a readable row (name, device, status, base folder). A row
-/// opens that agent's own configuration. Rows are real per-agent records, not one shared host.
+enum MacAgentTab: String, CaseIterable {
+    case overview = "Overview", access = "Access", activity = "Activity", advanced = "Advanced"
+}
+
+struct MacAgentSelection: Hashable {
+    enum Source: Hashable {
+        case local(String), account(String), workspace(String), activity
+    }
+    let account: String?
+    let workspace: String
+    let source: Source
+}
+
 struct MacLocalAgentsSection: View {
     @Environment(AppModel.self) private var model
     private var visible: [LocalAgentSummary] {
@@ -41,7 +53,9 @@ struct MacLocalAgentsSection: View {
         return agent.agents.filter { ui.accountAgents.linked.contains($0.id) || ui.accountAgents.unbound.contains($0.id) }
     }
     @Environment(MacUI.self) private var ui
-    @State private var detail: String?
+    let query: String
+    let selected: MacAgentSelection.Source?
+    let select: (MacAgentSelection.Source) -> Void
     @State private var hovered: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
@@ -51,18 +65,26 @@ struct MacLocalAgentsSection: View {
                 .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             if agent.reachability != .connected { helperCard }
             else if visible.isEmpty { emptyCard }
+            if visible.isEmpty && agent.state == nil && (agent.optedIn || agent.registrationStatus == .enabled) {
+                Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
+            }
             if !visible.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(visible.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.deviceName.localizedCaseInsensitiveContains(query) }.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Divider().padding(.leading, 60) }
                         if ui.accountAgents.unbound.contains(row.id) {
-                            HStack {
+                            VStack(alignment: .leading, spacing: 6) {
                                 VStack(alignment: .leading) {
                                     Text(row.name)
                                     if let folder = row.baseFolder { AgentHomeLink(agentId: row.id, path: folder) }
                                 }
                                 Spacer()
-                                Button("Link to my account") { Task { await ui.accountAgents.link(row, model: model) } }
+                                Button("Link to my account") {
+                                    Task {
+                                        await ui.accountAgents.link(row, model: model)
+                                        select(.local(row.id))
+                                    }
+                                }
                             }.padding(12)
                         } else { agentRow(row) }
                     }
@@ -72,15 +94,11 @@ struct MacLocalAgentsSection: View {
             }
         }
         .task { agent.observe(); await agent.refresh() }
-        .sheet(item: Binding(get: { detail.map { SheetId(id: $0) } }, set: { detail = $0?.id })) { sheet in
-            MacLocalAgentDetail(agentId: sheet.id)
-        }
+        .onDisappear { if !agent.optedIn { agent.stopPolling() } }
     }
 
-    private struct SheetId: Identifiable { let id: String }
-
     private func agentRow(_ row: LocalAgentSummary) -> some View {
-        Button { detail = row.id } label: {
+        Button { select(.local(row.id)) } label: {
             HStack(alignment: .top, spacing: 12) {
                 if let picture = row.picture, let url = URL(string: picture), url.scheme?.lowercased() == "https" {
                     PersonAvatar(person: PersonDisplay(npub: row.agentNpub, name: row.name, avatarURL: url, nameSource: .nostr), size: 36)
@@ -90,21 +108,12 @@ struct MacLocalAgentsSection: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(row.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground)
-                    Label(row.deviceName, systemImage: "desktopcomputer").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                    Label(row.baseFolder.map(tilde) ?? "No base folder yet", systemImage: "folder")
-                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(2).truncationMode(.middle)
+                    Text(status(row)).font(.caption.bold()).foregroundStyle(color(row))
                 }
-                Spacer(minLength: 12)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(status(row)).font(.amb(.caption).weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 2)
-                        .foregroundStyle(color(row)).background(background(row), in: Capsule())
-                    Text(row.enrolledWorkspaceCount == 0 ? "Not enrolled" : "\(row.enrolledWorkspaceCount) workspace\(row.enrolledWorkspaceCount == 1 ? "" : "s")")
-                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                }
-                Image(systemName: "chevron.right").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.top, 10)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
-            .background(hovered == row.id ? Amb.selectedFill : Color.clear)
+            .background(selected == .local(row.id) || hovered == row.id ? Amb.selectedFill : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -169,67 +178,65 @@ struct MacLocalAgentsSection: View {
         switch status(row) { case "Running": Amb.success; case "Error": Amb.destructive; case "Starting", "Reconnecting": Amb.warning; default: Amb.mutedForeground }
     }
 
-    private func background(_ row: LocalAgentSummary) -> Color {
-        switch status(row) { case "Running": Amb.successBackground; case "Error": Amb.destructiveBackground; case "Starting", "Reconnecting": Amb.warningBackground; default: Amb.selectedFill }
-    }
 }
 
-/// One agent's setup: the same controls as Settings > Local agent, addressed to this agent.
 struct MacLocalAgentDetail: View {
     @Environment(MacUI.self) private var ui
-    @Environment(\.dismiss) private var dismiss
     let agentId: String
+    let tab: MacAgentTab
     @State private var confirmRemove = false
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let row = agent.selectedAgent, row.id == agentId {
+        Group {
+            if let row = agent.selectedAgent, row.id == agentId,
+               agent.state == nil || agent.state?.health.agentNpub == row.agentNpub {
+                if tab == .overview {
                     Section {
-                        LabeledContent("Name", value: row.name)
-                        if let folder = row.baseFolder { LabeledContent("Agent home") { AgentHomeLink(agentId: row.id, path: folder) } }
                         LabeledContent("Runs on", value: row.deviceName)
-                        MacAgentKeyRow(npub: row.agentNpub)
+                        if let folder = row.baseFolder { AgentHomeLink(agentId: row.id, path: folder) }
+                        LabeledContent("Enrolled workspaces", value: String(row.enrolledWorkspaceCount))
                     }
                 }
-                if (agent.selectedAgentId ?? "primary") == agentId {
-                    MacLocalAgentSettingsSection(showsAgentKey: agent.selectedAgent == nil)
-                }
-                if agentId != "primary" {
+                MacLocalAgentSettingsSection(tab: tab)
+                if tab == .advanced && agentId != "primary" {
                     Section {
                         Button("Remove agent", role: .destructive) { confirmRemove = true }
                     } footer: { Text("Deletes this agent's keys from this Mac and unsubscribes it. Its base folder and files stay where they are.") }
                 }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(agent.selectedAgent?.name ?? "Agent")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.accessibilityIdentifier("agents.detail.done") } }
-            .confirmationDialog("Remove this agent?", isPresented: $confirmRemove) {
-                Button("Remove agent", role: .destructive) { Task { await agent.removeAgent(agentId); dismiss() } }
+            } else {
+                ProgressView()
             }
         }
-        .frame(minWidth: 560, minHeight: 640)
-        .task { await agent.select(agentId: agentId) }
+        .confirmationDialog("Remove this agent?", isPresented: $confirmRemove) {
+            Button("Remove agent", role: .destructive) { Task { await agent.removeAgent(agentId) } }
+        }
+        .task(id: agentId) {
+            guard !Task.isCancelled else { return }
+            if agent.selectedAgent?.id != agentId { await agent.select(agentId: agentId) }
+            else { await agent.refresh() }
+        }
     }
 }
 
 /// The purple +: a new agent on this computer, with its own identity and base folder.
 struct MacCreateAgentButton: View {
-    @Environment(MacUI.self) private var ui
+    let created: (String) -> Void
     @State private var creating = false
     var body: some View {
         Button { creating = true } label: {
             Image(systemName: "plus").font(.amb(.body).weight(.semibold)).foregroundStyle(.white).frame(width: 30, height: 30).background(Amb.primary, in: Circle())
         }
             .buttonStyle(.plain).help("New agent on this Mac").accessibilityLabel("New agent").accessibilityIdentifier("agents.new")
-            .sheet(isPresented: $creating) { MacCreateAgentSheet() }
+            .sheet(isPresented: $creating) { MacCreateAgentSheet(created: created) }
     }
 }
 
 struct MacCreateAgentSheet: View {
+    let created: (String) -> Void
     @Environment(MacUI.self) private var ui
     @Environment(\.dismiss) private var dismiss
+    @State private var reviewing = false
     @State private var name = ""
     @State private var chosenFolder: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
@@ -239,19 +246,26 @@ struct MacCreateAgentSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New agent on this Mac").font(.amb(.title3).weight(.semibold))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Name").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                TextField("Socrates", text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("agents.new.name")
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                HStack {
-                    Text(folder).font(.amb(.body)).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button("Choose…") { choose() }
+            if reviewing {
+                Text("Review access").font(.headline)
+                LabeledContent("Name", value: name)
+                LabeledContent("Base folder", value: folder)
+                Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Name").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    TextField("Socrates", text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("agents.new.name")
                 }
-                Text("Existing files are preserved. The agent will read AGENTS.md and installed skills here.")
-                    .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    HStack {
+                        Text(folder).font(.amb(.body)).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button("Choose…") { choose() }
+                    }
+                    Text("Existing files are preserved. The agent will read AGENTS.md and installed skills here.")
+                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                }
             }
             LabeledContent("Runs on", value: agent.device.map { "\($0.name) (this computer)" } ?? "This computer")
             if let problem = agent.bundleProblem { Text(problem).font(.amb(.caption)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
@@ -259,12 +273,24 @@ struct MacCreateAgentSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("agents.new.cancel")
-                Button("Create agent") { Task {
-                    if agent.reachability != .connected { await agent.turnOn() }
-                    if await agent.createAgent(name: name, baseFolder: chosenFolder) { dismiss() }
-                } }
-                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(Amb.primary)
-                    .disabled(slug.isEmpty || agent.busy || agent.bundleProblem != nil).accessibilityIdentifier("agents.new.create")
+                if reviewing { Button("Back") { reviewing = false }.disabled(agent.busy) }
+                if !reviewing {
+                    Button("Review access") { reviewing = true }.keyboardShortcut(.defaultAction)
+                        .disabled(slug.isEmpty).accessibilityIdentifier("agents.new.review")
+                } else {
+                    Button("Create agent") { Task {
+                        if agent.reachability != .connected { await agent.turnOn() }
+                        if await agent.createAgent(name: name, baseFolder: chosenFolder) {
+                            if let id = agent.selectedAgentId {
+                                ui.accountAgents.refreshAfterCreation()
+                                created(id)
+                            }
+                            dismiss()
+                        }
+                    } }
+                        .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(Amb.primary)
+                        .disabled(slug.isEmpty || agent.busy || agent.bundleProblem != nil).accessibilityIdentifier("agents.new.create")
+                }
             }
         }
         .padding(24).frame(width: 480).background(Amb.background)

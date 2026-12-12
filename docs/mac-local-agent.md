@@ -1,6 +1,6 @@
-# Mac local agent setup (source builds 234–262)
+# Mac local agent setup (source builds 234–263)
 
-**Settings > Local agent** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
+**Agents → On this Mac** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
 ## What it does
 
@@ -51,7 +51,16 @@ The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-end
 
 ## Agents on this Mac (source build 236)
 
-**Agents** is a main destination in the Mac left sidebar directly below Apps (beside Routines and Apps); it is not in the Home/Deck/Chat/Tasks strip and has no Settings toggle on Mac. The page has an Agents header with the purple **+** always visible, then **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<slug>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
+Choose **Agents** in the main sidebar or **Settings → Workspace → Agents → Open Agents**. Search by name and choose a row to inspect it in place. The main window remembers selection within the current account and workspace as you navigate. The same agent can have a local configuration, an account snapshot and a workspace listing. Each has its own controls.
+
+Use **+** to name a local agent, choose its base folder (default `~/.ambulando/<slug>`) and review access before creation. Link unbound agents explicitly. Select a linked agent under **On this Mac** for the following controls.
+
+- **Overview** shows status, start or stop, the home folder and profile including public avatar upload.
+- **Access** covers enrolment, trusted authors and workspace groups where permitted, folders and internet.
+- **Activity** includes a local test task and available activity in the current context.
+- **Advanced** contains the public key, runtime version, model and helper controls, and removal for additional agents.
+
+Run the Mac Test executable with `-AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacSidebarCheck -AmbulandoMacAgentsLayoutSample` for synthetic UI checks. This fixture avoids running the installed helper or publishing profiles.
 
 ### Agent homes (Mac build 259)
 

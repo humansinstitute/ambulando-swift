@@ -20,151 +20,146 @@ struct SettingsView: View {
     /// A value from the installed app's Info.plist (the version and build actually running).
     private func bundleValue(_ key: String) -> String { Bundle.main.infoDictionary?[key] as? String ?? "Unknown" }
 
+    private enum Page: String, CaseIterable {
+        case profile = "Profile", appearance = "Appearance", notifications = "Notifications"
+        case navigation = "Navigation", documents = "Documents", identity = "Identity"
+        case usage = "Usage & Billing"
+        case workspace = "Manage Workspace", attention = "Attention", agents = "Agents"
+        case connection = "Connection", advanced = "Advanced", about = "About"
+
+        var group: String {
+            switch self {
+            case .workspace, .attention, .agents: "Workspace"
+            case .connection, .advanced, .about: "System"
+            default: "Personal"
+            }
+        }
+
+        var index: (icon: String, terms: String) {
+            switch self {
+            case .usage: ("chart.bar", "AI cost billing tokens account")
+            case .profile: ("person.circle", "nostr public names pictures refresh")
+            case .appearance: ("paintpalette", "theme light dark system text size zoom")
+            case .notifications: ("bell", "inbox unread sound alerts push")
+            case .navigation: ("sidebar.left", "sections chat context sidebar")
+            case .documents: ("doc.text", "open view edit default")
+            case .identity: ("key", "lock encrypted backup back up remove public key npub")
+            case .workspace: ("person.2", "members permissions groups roles invites")
+            case .attention: ("tray", "inbox types")
+            case .agents: ("sparkles", "local helper model folders internet trust")
+            case .connection: ("network", "tower transport live updates disconnect refresh")
+            case .advanced: ("gearshape.2", "app data autopilot origin sync diagnostics export errors")
+            case .about: ("info.circle", "version platform build")
+            }
+        }
+    }
+
+    #if os(macOS)
+    @State private var page = Page.profile
+    @State private var search = ""
+    @Environment(\.openWindow) private var openWindow
+    private var matches: [Page] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Page.allCases.filter {
+            query.isEmpty || "\($0.group) \($0.rawValue) \($0.index.terms)".localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Search settings", text: $search)
+                    .textFieldStyle(.plain).foregroundStyle(Amb.foreground)
+                    .onSubmit { if let first = matches.first { page = first } }
+                    .accessibilityIdentifier("settings.search")
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("Clear search")
+                }
+            }
+            .padding(8).background(Amb.card, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Amb.border)).padding(12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    if matches.isEmpty { Text("No matching settings").foregroundStyle(.secondary) }
+                    ForEach(["Personal", "Workspace", "System"], id: \.self) { group in
+                        let items = matches.filter { $0.group == group }
+                        if !items.isEmpty {
+                            Text(group).font(.caption.bold()).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 12)
+                            ForEach(items, id: \.self) { item in
+                                Button { page = item } label: {
+                                    Label(item.rawValue, systemImage: item.index.icon)
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(9)
+                                        .background(page == item ? Amb.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 8))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).foregroundStyle(page == item ? Amb.primaryText : Amb.foreground)
+                                .accessibilityAddTraits(page == item ? .isSelected : [])
+                                .accessibilityIdentifier("settings.page.\(item)")
+                            }
+                        }
+                    }
+                }.padding(.horizontal, 10).padding(.bottom)
+            }
+        }
+        .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
+        .background(Amb.background)
+        .onChange(of: search) { if !matches.contains(page), let first = matches.first { page = first } }
+    }
+
+    @ViewBuilder private var preview: some View {
+        Section("Theme") {
+            HStack(spacing: 12) {
+                ForEach(AppearancePreference.allCases) { option in
+                    Button { appearance = option.rawValue } label: {
+                        VStack {
+                            HStack(spacing: 8) {
+                                RoundedRectangle(cornerRadius: 4).fill(Amb.selectedFill).frame(width: 24)
+                                VStack(alignment: .leading) {
+                                    Text("Aa").font(.amb(.title2).bold())
+                                    Capsule().fill(Amb.primary).frame(height: 5)
+                                    Capsule().fill(.secondary.opacity(0.3)).frame(height: 5)
+                                }
+                            }
+                            .padding(10).frame(height: 88).background(Amb.background, in: RoundedRectangle(cornerRadius: 9))
+                            .environment(\.colorScheme, option.colorScheme ?? (NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light))
+                            Text(option.label)
+                        }.padding(6).overlay(RoundedRectangle(cornerRadius: 10).stroke(appearance == option.rawValue ? Amb.primary : Amb.border, lineWidth: 2))
+                    }.buttonStyle(.plain).accessibilityAddTraits(appearance == option.rawValue ? .isSelected : [])
+                }
+            }.padding(.vertical, 8)
+        }
+        Section("Text size") {
+            let scale = TextScale.shared
+            HStack {
+                Text(Double(scale.factor).formatted(.percent))
+                Spacer()
+                Button("Smaller") { scale.decrease() }.disabled(!scale.canDecrease)
+                Button("Reset") { scale.reset() }.disabled(scale.isDefault)
+                Button("Larger") { scale.increase() }.disabled(!scale.canIncrease)
+            }.buttonStyle(.bordered)
+            Text("Changes apply immediately.").font(.amb(.body)).foregroundStyle(.secondary)
+        }
+    }
+    #endif
+
+    private func shows(_ item: Page) -> Bool {
+        #if os(macOS)
+        page == item
+        #else
+        true
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Group {
-                if let account = model.me.value, let npub = model.identity.npub {
-                    Section("Profile") { ProfileHeader(account: account, npub: npub) }
-                }
-                if let workspace = model.selectedWorkspace, model.connection != nil {
-                    Section("Workspace") {
-                        Button("Manage Workspace") { showWorkspaceManagement = true }.accessibilityIdentifier("settings.manageWorkspace")
-                        Text(workspace.label).font(.amb(.caption)).foregroundStyle(.secondary)
-                    }
-                }
-                #if os(macOS)
-                MacUsageSettings()
-                #endif
-                Section("Identity") {
-                    LabeledContent("Public key", value: model.identity.npub.map(shortNpub) ?? "None")
-                    switch model.identity {
-                    case .unlocked:
-                        Button("Lock now") { Task { await model.lock() } }
-                        if !Product.isGrandparentChat { Button("Back up identity (encrypted)…") { showBackup = true }.accessibilityIdentifier("settings.backupIdentity") }
-                    case .locked, .none, .unavailable: EmptyView()
-                    }
-                    if model.identity.npub != nil {
-                        Button("Remove identity from this \(Device.name)", role: .destructive) { confirmRemove = true }
-                    }
-                }
-                if let connection = model.connection {
-                    Section("Connection") {
-                        LabeledContent("Tower", value: connection.origin)
-                        LabeledContent("Transport", value: (try? TowerOrigin(connection.origin).isFips) == true ? "FIPS + NIP-98" : "HTTPS + NIP-98")
-                        LabeledContent("Workspaces", value: "\(model.workspaces.value.count)")
-                        ConnectionStatusRow()
-                        Button("Refresh now") { model.refresh(force: true) }.disabled(model.identity.npub == nil)
-                        if !Product.isGrandparentChat { OnboardingEntry(origin: connection.origin) }
-                        if !Product.isGrandparentChat { TopupEntry(origin: connection.origin) }
-                        Button("Disconnect and clear local data", role: .destructive) {
-                            Task { unsent = await model.unsentCount(); confirmDisconnect = true }
-                        }
-                    }
-                }
-                #if os(iOS)
-                if !Product.isGrandparentChat {
-                    Section("FIPS") { FipsVPNControls(vpn: model.fipsVPN) }
-                }
-                #endif
-                #if os(macOS)
-                MacLocalAgentSettingsSection().id(model.agentAccount)
-                #endif
-                AppDataSettingsSection()
-                Section {
-                    TextField("Autopilot HTTPS origin", text: $autopilotAdministrationOrigin)
-                } header: { Text("Advanced connection") } footer: {
-                    Text("Optional origin for managed app activation. Catalog and activation requests require explicit confirmation before signing to this host. It is a device preference, not a workspace authority grant.")
-                }
-                Section("Sync") {
-                    LabeledContent("Running", value: "\(model.syncStatus.running.count)")
-                    LabeledContent("Queued", value: "\(model.syncStatus.queued.count)")
-                    ForEach(model.syncStatus.errors.sorted(by: { $0.key < $1.key }), id: \.key) { key, message in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(key.split(separator: ":").first.map(String.init) ?? key).font(.amb(.caption).weight(.semibold))
-                            Text(message).font(.amb(.caption)).foregroundStyle(Amb.destructive)
-                        }
-                    }
-                }
-                Section {
-                    ShareLink(item: DiagnosticsExport(model: model), preview: SharePreview("Ambulando diagnostics")) {
-                        Label("Export diagnostics", systemImage: "square.and.arrow.up")
-                    }
-                        .accessibilityIdentifier("settings.diagnostics.export")
-                } header: { Text("Diagnostics") } footer: {
-                    Text("Export diagnostics shares a short text log of recent connection attempts: times (UTC), the kind of request, how long it took and the error code. It contains your Tower's address but no keys, messages, names or record ids, and nothing is sent unless you share it.")
-                }
-                Section {
-                    Toggle("Public Nostr profiles", isOn: Binding(get: { model.publicProfilesEnabled },
-                                                                  set: { on in Task { await model.setPublicProfiles(on) } }))
-                        .accessibilityIdentifier("settings.profiles.toggle")
-                    Button("Refresh Nostr profiles") { model.refreshProfiles(force: true) }
-                        .disabled(!model.publicProfilesEnabled || model.connection == nil)
-                        .accessibilityIdentifier("settings.profiles.refresh")
-                    LabeledContent("Saved on this \(Device.name)", value: "\(model.me.value?.savedProfiles ?? 0)")
-                        .accessibilityIdentifier("settings.profiles.saved")
-                } header: { Text("Nostr profiles") } footer: {
-                    Text("Names and pictures from people's public Nostr profiles are saved on this \(Device.name) and shown offline. A name set in the workspace comes first. Profiles are read from relay.primal.net, nos.lol and purplepag.es, as in the web app, and each picture is fetched from the address in the profile, which sees this \(Device.name)'s network address. Nothing is signed or sent with them. Turning this off stops all of these requests; saved names and pictures stay until you disconnect.")
-                }
-                #if os(iOS)
-                BackgroundSection(live: live)
-                #else
-                Section {
-                    LabeledContent("Live updates", value: live.map(BackgroundSection.liveLabel) ?? "—")
-                        .accessibilityIdentifier("settings.liveStatus")
-                } header: { Text("Updates") } footer: {
-                    Text("While Ambulando is running on this Mac, changes arrive live and unsent work is retried. Closing the window keeps it running; quitting stops updates until it is opened again.")
-                }
-                #endif
-                if let fixture = model.fixture { FixtureControls(fixture: fixture, model: model) }
-                AttentionTypesSettingsSection()
-                NotificationSettingsSection()
-                Section {
-                    Toggle("Show Chat", isOn: $showChat).accessibilityIdentifier("settings.sections.chat")
-                    #if !os(macOS)
-                    Toggle("Agents", isOn: $showAgents).accessibilityIdentifier("settings.sections.agents")
-                    #endif
-                    Toggle("Context", isOn: $showContext).accessibilityIdentifier("settings.sections.context")
-                } header: { Text("Sections") } footer: {
-                    #if os(macOS)
-                    Text("Chat and Context navigation buttons are hidden unless you turn them on. Agents is always in the sidebar. Hiding Chat keeps your conversations available from Deck and links.")
-                    #else
-                    Text("Chat, Agents and Context navigation buttons are hidden unless you turn them on. Hiding Chat keeps your conversations available from Deck and links.")
-                    #endif
-                }
-                Section {
-                    Picker("Default document opening mode", selection: Binding(get: { model.documentOpeningMode },
-                        set: { mode in Task { await model.setDocumentOpeningMode(mode) } })) {
-                        Text("View").tag(DocumentOpeningMode.view)
-                        Text("Edit").tag(DocumentOpeningMode.edit)
-                    }
-                    .accessibilityIdentifier("settings.documentOpeningMode")
-                    .disabled(model.identity.npub == nil)
-                } header: { Text("Documents") } footer: {
-                    Text("Choose how existing documents open. Saved for your user on this device across workspaces. You can still switch View and Edit in a document.")
-                }
-                Section("Appearance") {
-                    Picker("Theme", selection: $appearance) {
-                        ForEach(AppearancePreference.allCases) { Text($0.label).tag($0.rawValue) }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                Section {
-                    AboutRow(label: "Version", value: bundleValue("CFBundleShortVersionString"), id: "settings.version")
-                    AboutRow(label: "Build", value: bundleValue("CFBundleVersion"), id: "settings.build")
-                    AboutRow(label: "Platform", value: Device.name, id: "settings.platform")
-                    Text("FIPS transport is not part of this build. This app uses HTTPS only; notifications are read from Tower's inbox.")
-                        .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                } header: { Text("About") }
-                }
-                .ambListRows()
-            }
-            .macGroupedForm()
-            .scrollContentBackground(.hidden)
-            .background(Amb.canvas)   // grouped rows (white) on the recessed surface
+            content
             .navigationTitle("Settings")
             .inlineTitle()
+            #if !os(macOS)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            #endif
             .task {
                 while !Task.isCancelled {
                     live = await model.liveStatus()
@@ -191,6 +186,211 @@ struct SettingsView: View {
                      + "Removes saved workspaces, channels, messages and drafts for this Tower from this \(Device.name). Nothing on the server changes.")
             }
         }
+    }
+
+    @ViewBuilder private var content: some View {
+        #if os(macOS)
+        HSplitView {
+            sidebar
+            VStack(alignment: .leading, spacing: 0) {
+                Text(page.rawValue).font(.amb(.title2).bold()).padding(.horizontal, 22).padding(.top, 20)
+                preferences.id(page)
+            }.frame(minWidth: 440, maxWidth: .infinity).background(Amb.canvas)
+        }
+        #else
+        preferences
+        #endif
+    }
+
+    private var preferences: some View {
+        Form {
+            Group {
+                if shows(.profile) {
+                    if let account = model.me.value, let npub = model.identity.npub {
+                        Section("Profile") { ProfileHeader(account: account, npub: npub) }
+                    }
+                }
+                if shows(.workspace) {
+                    if let workspace = model.selectedWorkspace, model.connection != nil {
+                        Section("Workspace") {
+                            Button("Manage Workspace") { showWorkspaceManagement = true }.accessibilityIdentifier("settings.manageWorkspace")
+                            Text(workspace.label).font(.amb(.caption)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                #if os(macOS)
+                if shows(.usage) { MacUsageSettings() }
+                #endif
+                if shows(.identity) {
+                    Section("Identity") {
+                        LabeledContent("Public key", value: model.identity.npub.map(shortNpub) ?? "None")
+                        switch model.identity {
+                        case .unlocked:
+                            Button("Lock now") { Task { await model.lock() } }
+                            if !Product.isGrandparentChat { Button("Back up identity (encrypted)…") { showBackup = true }.accessibilityIdentifier("settings.backupIdentity") }
+                        case .locked, .none, .unavailable: EmptyView()
+                        }
+                        if model.identity.npub != nil {
+                            Button("Remove identity from this \(Device.name)", role: .destructive) { confirmRemove = true }
+                        }
+                    }
+                }
+                if shows(.connection) {
+                    if let connection = model.connection {
+                        Section("Connection") {
+                            LabeledContent("Tower", value: connection.origin)
+                            LabeledContent("Transport", value: (try? TowerOrigin(connection.origin).isFips) == true ? "FIPS + NIP-98" : "HTTPS + NIP-98")
+                            LabeledContent("Workspaces", value: "\(model.workspaces.value.count)")
+                            ConnectionStatusRow()
+                            Button("Refresh now") { model.refresh(force: true) }.disabled(model.identity.npub == nil)
+                            if !Product.isGrandparentChat { OnboardingEntry(origin: connection.origin) }
+                            if !Product.isGrandparentChat { TopupEntry(origin: connection.origin) }
+                            Button("Disconnect and clear local data", role: .destructive) {
+                                Task { unsent = await model.unsentCount(); confirmDisconnect = true }
+                            }
+                        }
+                    }
+                    #if os(iOS)
+                    if !Product.isGrandparentChat {
+                        Section("FIPS") { FipsVPNControls(vpn: model.fipsVPN) }
+                    }
+                    #endif
+                }
+                if shows(.agents) {
+                    #if os(macOS)
+                    Section("On this Mac") {
+                        Button("Open Agents") {
+                            model.mode = .agents
+                            model.agentsPath = []
+                            openWindow(id: MacWindow.main)
+                            dismiss()
+                        }
+                        Text("Choose an agent to manage its profile, workspace access, folders and model.")
+                    }
+                    #endif
+                }
+                if shows(.advanced) {
+                    AppDataSettingsSection()
+                    Section {
+                        TextField("Autopilot HTTPS origin", text: $autopilotAdministrationOrigin)
+                    } header: { Text("Advanced connection") } footer: {
+                        Text("Optional origin for managed app activation. Catalog and activation requests require explicit confirmation before signing to this host. It is a device preference, not a workspace authority grant.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Section("Sync") {
+                        LabeledContent("Running", value: "\(model.syncStatus.running.count)")
+                        LabeledContent("Queued", value: "\(model.syncStatus.queued.count)")
+                        ForEach(model.syncStatus.errors.sorted(by: { $0.key < $1.key }), id: \.key) { key, message in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(key.split(separator: ":").first.map(String.init) ?? key).font(.amb(.caption).weight(.semibold))
+                                Text(message).font(.amb(.caption)).foregroundStyle(Amb.destructive)
+                            }
+                        }
+                    }
+                    Section {
+                        ShareLink(item: DiagnosticsExport(model: model), preview: SharePreview("Ambulando diagnostics")) {
+                            Label("Export diagnostics", systemImage: "square.and.arrow.up")
+                        }
+                            .accessibilityIdentifier("settings.diagnostics.export")
+                    } header: { Text("Diagnostics") } footer: {
+                        Text("Export diagnostics shares a short text log of recent connection attempts: times (UTC), the kind of request, how long it took and the error code. It contains your Tower's address but no keys, messages, names or record ids, and nothing is sent unless you share it.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if shows(.profile) {
+                    Section {
+                        Toggle("Public Nostr profiles", isOn: Binding(get: { model.publicProfilesEnabled },
+                                                                      set: { on in Task { await model.setPublicProfiles(on) } }))
+                            .accessibilityIdentifier("settings.profiles.toggle")
+                        Button("Refresh Nostr profiles") { model.refreshProfiles(force: true) }
+                            .disabled(!model.publicProfilesEnabled || model.connection == nil)
+                            .accessibilityIdentifier("settings.profiles.refresh")
+                        LabeledContent("Saved on this \(Device.name)", value: "\(model.me.value?.savedProfiles ?? 0)")
+                            .accessibilityIdentifier("settings.profiles.saved")
+                    } header: { Text("Nostr profiles") } footer: {
+                        Text("Names and pictures from people's public Nostr profiles are saved on this \(Device.name) and shown offline. A name set in the workspace comes first. Profiles are read from relay.primal.net, nos.lol and purplepag.es, as in the web app, and each picture is fetched from the address in the profile, which sees this \(Device.name)'s network address. Nothing is signed or sent with them. Turning this off stops all of these requests; saved names and pictures stay until you disconnect.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if shows(.connection) {
+                    #if os(iOS)
+                    BackgroundSection(live: live)
+                    #else
+                    Section {
+                        LabeledContent("Live updates", value: live.map(BackgroundSection.liveLabel) ?? "—")
+                            .accessibilityIdentifier("settings.liveStatus")
+                    } header: { Text("Updates") } footer: {
+                        Text("While Ambulando is running on this Mac, changes arrive live and unsent work is retried. Closing the window keeps it running; quitting stops updates until it is opened again.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    #endif
+                }
+                if shows(.advanced) {
+                    if let fixture = model.fixture { FixtureControls(fixture: fixture, model: model) }
+                }
+                if shows(.attention) {
+                    AttentionTypesSettingsSection()
+                }
+                if shows(.notifications) {
+                    NotificationSettingsSection()
+                }
+                if shows(.navigation) {
+                    Section {
+                        Toggle("Show Chat", isOn: $showChat).accessibilityIdentifier("settings.sections.chat")
+                        #if !os(macOS)
+                        Toggle("Agents", isOn: $showAgents).accessibilityIdentifier("settings.sections.agents")
+                        #endif
+                        Toggle("Context", isOn: $showContext).accessibilityIdentifier("settings.sections.context")
+                    } header: { Text("Sections") } footer: {
+                        #if os(macOS)
+                        Text("Chat and Context navigation buttons are hidden unless you turn them on. Agents is always in the sidebar. Hiding Chat keeps your conversations available from Deck and links.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                        #else
+                        Text("Chat, Agents and Context navigation buttons are hidden unless you turn them on. Hiding Chat keeps your conversations available from Deck and links.")
+                        #endif
+                    }
+                }
+                if shows(.documents) {
+                    Section {
+                        Picker("Default document opening mode", selection: Binding(get: { model.documentOpeningMode },
+                            set: { mode in Task { await model.setDocumentOpeningMode(mode) } })) {
+                            Text("View").tag(DocumentOpeningMode.view)
+                            Text("Edit").tag(DocumentOpeningMode.edit)
+                        }
+                        .accessibilityIdentifier("settings.documentOpeningMode")
+                        .disabled(model.identity.npub == nil)
+                    } header: { Text("Documents") } footer: {
+                        Text("Choose how existing documents open. Saved for your user on this device across workspaces. You can still switch View and Edit in a document.")
+                            .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if shows(.appearance) {
+                    #if os(macOS)
+                    preview
+                    #else
+                    Section("Appearance") {
+                        Picker("Theme", selection: $appearance) {
+                            ForEach(AppearancePreference.allCases) { Text($0.label).tag($0.rawValue) }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    #endif
+                }
+                if shows(.about) {
+                    Section {
+                        AboutRow(label: "Version", value: bundleValue("CFBundleShortVersionString"), id: "settings.version")
+                        AboutRow(label: "Build", value: bundleValue("CFBundleVersion"), id: "settings.build")
+                        AboutRow(label: "Platform", value: Device.name, id: "settings.platform")
+                        Text("FIPS transport is not part of this build. This app uses HTTPS only; notifications are read from Tower's inbox.")
+                            .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+                    } header: { Text("About") }
+                }
+            }
+            .ambListRows()
+        }
+        .macGroupedForm()
+        .scrollContentBackground(.hidden)
+        .background(Amb.canvas)   // grouped rows (white) on the recessed surface
     }
 }
 
@@ -238,7 +438,9 @@ private struct ProfileHeader: View {
                     Text("Public profile: \(publicName)").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                         .accessibilityIdentifier("profile.publicName")
                 }
+                #if !os(macOS)
                 Text(shortNpub(npub)).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
+                #endif
             }
         }
         .padding(.vertical, 4)

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Menu bar commands and keyboard shortcuts. They act on the one `AppModel`, so they work whichever view has focus.
 struct AmbulandoCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     let model: AppModel
     let ui: MacUI
     private let textScale = TextScale.shared
@@ -14,7 +15,7 @@ struct AmbulandoCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { ui.showSettings = true }
+            Button("Settings…") { openWindow(id: MacWindow.preferences) }
                 .keyboardShortcut(",")
                 .disabled(!ready)
         }

@@ -23,8 +23,19 @@ struct WorkspaceManagementView: View {
                 #if os(macOS)
                 NavigationSplitView {
                     List(WorkspaceManagementSection.allCases, selection: $selection) { section in
-                        Label(section.title, systemImage: section.icon).tag(section).accessibilityIdentifier("admin.section.\(section.rawValue)")
-                    }.navigationTitle(workspace.label)
+                        Button { selection = section } label: {
+                            Label(section.title, systemImage: section.icon)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .tag(section)
+                        .accessibilityIdentifier("admin.section.\(section.rawValue)")
+                    }
+                    .safeAreaInset(edge: .top, alignment: .leading) {
+                        Label(workspace.label, systemImage: "building.2")
+                            .font(.amb(.headline)).padding(14)
+                    }
                     .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
                 } detail: {
                     NavigationStack { detail(selection ?? .workspace)

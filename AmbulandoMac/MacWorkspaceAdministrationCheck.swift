@@ -108,10 +108,11 @@ extension MacThreadRegression {
         let hostWindow = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1100, height: 780), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         hostWindow.isReleasedWhenClosed = false
         defer { hostWindow.close() }
-        hostWindow.contentView = NSHostingView(rootView: ManagementSettingsHost().environment(model))
+        hostWindow.contentView = NSHostingView(rootView: SettingsView().environment(model))
         hostWindow.makeKeyAndOrderFront(nil)
         await settle(); await settle()
-        guard let settings = hostWindow.attachedSheet else { throw Failure(description: "Settings sheet") }
+        let settings = hostWindow
+        try press(settings, "settings.page.workspace"); await settle()
         try press(settings, "settings.manageWorkspace"); await settle(); await settle()
         guard let management = settings.attachedSheet else { throw Failure(description: "Workspace management sheet") }
         try click(management, "admin.section.scopes"); await settle()
@@ -242,20 +243,21 @@ extension MacThreadRegression {
             try snapshot(window, model: model, name: "mac-workspace-\(section.rawValue)-narrow")
             window.setContentSize(NSSize(width: 1100, height: 780))
         }
-        window.contentView = NSHostingView(rootView: ManagementSettingsHost().environment(model))
+        window.contentView = NSHostingView(rootView: SettingsView().environment(model))
         window.setContentSize(NSSize(width: 900, height: 700)); window.makeKeyAndOrderFront(nil)
         await settle(); await settle()
-        guard let settings = window.attachedSheet else { throw Failure(description: "Settings sheet must be presented") }
+        let settings = window
+        try press(settings, "settings.page.workspace"); await settle()
         try press(settings, "settings.manageWorkspace")
         await settle(); await settle()
         guard let management = settings.attachedSheet else { throw Failure(description: "Manage Workspace must present above Settings") }
         let available = management.screen?.visibleFrame.size ?? NSSize(width: 1200, height: 900)
         let size = management.contentView?.bounds.size ?? .zero
-        try require(size.width >= min(1000, available.width - 48) && size.height >= min(700, available.height - 80), "nested management uses larger display-safe size: \(size)")
-        try require(management.styleMask.contains(.resizable), "nested management sheet is resizable")
+        try require(size.width >= min(1000, available.width - 48) && size.height >= min(700, available.height - 80), "management uses larger display-safe size: \(size)")
+        try require(management.styleMask.contains(.resizable), "management sheet is resizable")
         try click(management, "admin.section.groups"); await settle(); await settle()
-        try snapshot(management, model: model, name: "mac-management-nested-settings")
-        try require(find(management, "admin.editor.group") != nil, "actual nested sheet navigates to the group browser")
+        try snapshot(management, model: model, name: "mac-management-settings")
+        try require(find(management, "admin.editor.group") != nil, "actual sheet navigates to the group browser")
         if let other = model.workspaces.value.first(where: { $0.id != workspace.id }) {
             model.selectWorkspace(other.id); await settle()
             try require(containsText(management, "Workspace changed") || containsText(management, other.label), "workspace switch fences or reconstructs management for the selected workspace")
@@ -263,17 +265,9 @@ extension MacThreadRegression {
             model.selectWorkspace(workspace.id); await settle()
         }
         print("MANAGEMENT_SHEET_SIZE \(size)")
-        settings.endSheet(management); window.endSheet(settings)
+        settings.endSheet(management)
         try require(model.selectedWorkspace?.id == workspace.id, "inspection preserves workspace")
         _ = original
-    }
-}
-private struct ManagementSettingsHost: View {
-    @State private var settings = true
-    var body: some View {
-        Color.clear.sheet(isPresented: $settings) {
-            SettingsView().frame(minWidth: 560, idealWidth: 640, minHeight: 420, idealHeight: 760)
-        }
     }
 }
 #endif

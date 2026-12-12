@@ -20,6 +20,8 @@ final class MacAccountAgents {
     private var generation = UUID()
     private var refreshRequested = false
 
+    func refreshAfterCreation() { refreshRequested = true }
+
     func run(_ model: AppModel) async {
         let token = UUID()
         generation = token
@@ -148,33 +150,71 @@ final class MacAccountAgents {
 
 struct MacAccountAgentsSection: View {
     @Environment(MacUI.self) private var ui
+    var query = ""
+    var selected: MacAgentSelection.Source?
+    var select: (MacAgentSelection.Source) -> Void = { _ in }
+    private var roster: MacAccountAgents { ui.accountAgents }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("My agents").font(.headline)
+            if roster.unavailable {
+                Text("Sync unavailable. Saved changes stay on this Mac until reconnection.").foregroundStyle(.secondary)
+            }
+            ForEach(roster.snapshots.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.machine.localizedCaseInsensitiveContains(query) }) { item in
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    Button { select(.account(item.id)) } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.title).font(.headline)
+                            Text(item.machine + " · " + roster.presence(item, now: context.date)).font(.caption).foregroundStyle(.secondary)
+                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(selected == .account(item.id) ? Amb.selectedFill : Amb.card, in: RoundedRectangle(cornerRadius: 9))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
+extension AccountAgent {
+    var title: String { displayName.isEmpty ? name : displayName }
+}
+
+extension MacAccountAgents {
+    var snapshots: [AccountAgent] {
+        state.records.values.filter { $0.key == $0.id }.sorted { $0.title < $1.title }
+    }
+
+    func presence(_ value: AccountAgent, now: Date) -> String {
+        value.status == "offline" || (state.seen[value.id]?.timeIntervalSince(now) ?? -181) < -180 ? "Offline" : "Online"
+    }
+}
+
+struct MacAccountAgentDetail: View {
+    @Environment(MacUI.self) private var ui
     @Environment(AppModel.self) private var model
+    let value: AccountAgent
     @State private var editing: AccountAgent?
     @State private var error = false
     private var roster: MacAccountAgents { ui.accountAgents }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("My agents").font(.headline)
-            if roster.unavailable {
-                Text("Sync unavailable. Saved changes stay on this Mac until reconnection.").foregroundStyle(.secondary)
-            }
-            ForEach(roster.state.records.values.filter { $0.key == $0.id }.sorted { $0.name < $1.name }) { snapshot in
-                TimelineView(.periodic(from: .now, by: 15)) { context in
-                    row(snapshot, now: context.date)
-                }
+        if let editing {
+            AccountAgentEditor(draft: editing, roster: roster, scope: model.agentAccount) { self.editing = nil }
+        } else {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                row(value, now: context.date)
             }
             if error { Text("Could not discard this edit.").foregroundStyle(.red) }
-        }
-        .sheet(item: $editing) { value in
-            AccountAgentEditor(draft: value, roster: roster, scope: model.agentAccount)
+            if !value.about.isEmpty { Text(value.about) }
+            if !value.instructions.isEmpty { Section("Instructions for new tasks") { Text(value.instructions) } }
         }
     }
 
     private func row(_ value: AccountAgent, now: Date) -> some View {
         let state = roster.state
         let seen = state.seen[value.id]
-        let offline = value.status == "offline" || (seen?.timeIntervalSince(now) ?? -181) < -180
         let queued = state.queued[value.editKey]
         let remote = state.records[value.editKey]
         let edit = queued ?? remote
@@ -185,7 +225,7 @@ struct MacAccountAgentsSection: View {
         return HStack {
             VStack(alignment: .leading, spacing: 4) {
                 Text(value.displayName.isEmpty ? value.name : value.displayName).font(.headline)
-                Text(value.machine + " · " + (offline ? "Offline" : "Online"))
+                Text(value.machine + " · " + roster.presence(value, now: now))
                 if let seen { Text("Last seen \(seen.formatted())").foregroundStyle(.secondary) }
             }
             Spacer()
@@ -207,7 +247,7 @@ private struct AccountAgentEditor: View {
     let roster: MacAccountAgents
     let scope: String?
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    let dismiss: () -> Void
     @State private var failed = false
     @State private var saving = false
     private var conflictingEdit: AccountAgent? {
@@ -246,22 +286,35 @@ private struct AccountAgentEditor: View {
                     }
                 }.disabled(saving || scope != model.agentAccount || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(24).frame(width: 520)
-    }
-}
-
-struct MacAccountAgentsContainer: View {
-    let account: String
-    @Environment(MacUI.self) private var ui
-    var body: some View {
-        if ui.accountAgents.account == account {
-            MacAccountAgentsSection()
-            MacLocalAgentsSection()
-        }
+        }.padding(8)
     }
 }
 
 #if DEBUG
+/// Offline fixture for the account editor regression. Only accepts the disposable test origin.
+private actor AgentMailboxFixture: HTTPTransport {
+    private var records = [String: [String: String]]()
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url, url.host == "agents.invalid",
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+        else { throw URLError(.badURL) }
+        guard let body = request.httpBody else {
+            return (try JSONEncoder().encode(["items": Array(records.values)]), response)
+        }
+        let input = try JSONDecoder().decode([String: String].self, from: body)
+        let key = url.lastPathComponent
+        let revision = records[key]?["revision"] ?? "0"
+        guard input["expected_revision"] == revision, let ciphertext = input["ciphertext"] else {
+            throw URLError(.badServerResponse)
+        }
+        let record = ["key": key, "revision": try AccountAgent.next(revision),
+                      "ciphertext": ciphertext, "updated_at": Date().ISO8601Format()]
+        records[key] = record
+        return (try JSONEncoder().encode(record), response)
+    }
+}
+
 extension MacAccountAgents {
     /// Runs before normal app startup. Only synthetic identities and temporary helper state.
     static func integrationCheck(model: AppModel, ui: MacUI) async throws {
@@ -276,7 +329,10 @@ extension MacAccountAgents {
         let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         try await identity.importIdentity(nsec: Bech32.encode(hrp: "nsec", data: bytes), pin: "135790")
         let owner = try await identity.publicKeyHex()
-        guard let address = ProcessInfo.processInfo.environment["AMBULANDO_TEST_PRIVATE_ORIGIN"],
+        let offline = ProcessInfo.processInfo.arguments.contains("-AmbulandoMailboxFixture")
+        let endpoint = offline ? "https://agents.invalid" : ProcessInfo.processInfo.environment["AMBULANDO_TEST_PRIVATE_ORIGIN"]
+        let transport: any HTTPTransport = offline ? AgentMailboxFixture() : URLSessionTransport()
+        guard let address = endpoint,
               let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: owner),
               let agent = AmbulandoCore.NostrKeys.publicKeyHex(npub: descriptor.agentNpub) else { throw IdentityError.locked }
         let origin = try TowerOrigin(address)
@@ -285,8 +341,8 @@ extension MacAccountAgents {
         _ = try await client.accountSettings(owner: owner, origin: address, agent: agent, link: true)
         let host = MacAccountAgents()
         let remote = ui.accountAgents
-        let hostBox = AgentMailbox(origin: origin, owner: owner, identity: identity, transport: URLSessionTransport(), root: root)
-        let remoteBox = AgentMailbox(origin: origin, owner: owner, identity: identity, transport: URLSessionTransport(),
+        let hostBox = AgentMailbox(origin: origin, owner: owner, identity: identity, transport: transport, root: root)
+        let remoteBox = AgentMailbox(origin: origin, owner: owner, identity: identity, transport: transport,
                                      root: root.appendingPathComponent("remote"))
         remote.account = address
         remote.mailbox = remoteBox
@@ -299,6 +355,8 @@ extension MacAccountAgents {
         guard let snapshot = remote.state.records.values.first else { throw IdentityError.locked }
         let view = NSHostingView(rootView: MacAccountAgentsSection().environment(ui).environment(model).frame(width: 640))
         try MacThreadRegression.require(view.fittingSize.height > 40, "Agent roster rendered")
+        let detail = NSHostingView(rootView: MacAccountAgentDetail(value: snapshot).environment(ui).environment(model).frame(width: 390))
+        try MacThreadRegression.require(detail.fittingSize.height > 40, "Inline account detail rendered")
         var draft = try snapshot.pending(after: "0")
         draft.name = "Test agent"
         draft.instructions = "Synthetic only"

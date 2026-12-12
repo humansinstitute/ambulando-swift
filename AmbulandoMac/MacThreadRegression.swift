@@ -1292,6 +1292,7 @@ enum MacThreadRegression {
         settings.contentView = NSHostingView(rootView: SettingsView().environment(model))
         settings.makeKeyAndOrderFront(nil)
         await settle()
+        try press(settings, "settings.page.navigation"); await settle()
         try require(find(settings, "settings.sections.chat") != nil, "Show Chat is discoverable in actual Settings")
         // SwiftUI Toggle can apply AXPress while returning false; verify its resulting saved/UI state below.
         guard let toggle = find(settings, "settings.sections.chat") else { throw Failure(description: "Missing Show Chat switch") }

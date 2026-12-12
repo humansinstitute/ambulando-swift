@@ -38,12 +38,19 @@ extension MacThreadRegression {
                         // Synthetic rows only: the purple + opens a usable create sheet, Cancel closes it, and a row opens that agent's own detail.
                         try press(appWindow, "agents.new"); await settle()
                         guard let create = appWindow.attachedSheet else { throw Failure(description: "Purple + opens the create sheet") }
-                        try require(find(create, "agents.new.name") != nil && find(create, "agents.new.create") != nil && find(create, "agents.new.cancel") != nil, "Create sheet has name, Create and Cancel")
+                        try require(find(create, "agents.new.name") != nil && find(create, "agents.new.review") != nil && find(create, "agents.new.cancel") != nil, "Create sheet has name, Review and Cancel")
                         try snapshot(create, model: model, name: "agents-create-sheet")
+                        try click(create, "agents.new.name"); await settle()
+                        guard let field = create.firstResponder as? NSTextView else { throw Failure(description: "Creation name editor") }
+                        field.insertText("Review Sample", replacementRange: field.selectedRange()); await settle()
+                        try press(create, "agents.new.review"); await settle()
+                        try await waitFor(create, "agents.new.create", "Creation requires final review")
+                        try snapshot(create, model: model, name: "agents-review")
                         try press(create, "agents.new.cancel"); await settle()
                         try require(appWindow.attachedSheet == nil, "Cancel closes the create sheet")
                         try press(appWindow, "agents.local.socrates"); await settle()
-                        guard let detail = appWindow.attachedSheet, find(detail, "agents.detail.done") != nil else { throw Failure(description: "A row opens that agent's detail") }
+                        let detail = appWindow
+                        try require(detail.attachedSheet == nil, "Local agent opens inline")
                         try await waitFor(detail, "localAgent.profile.name", "Local agent profile name editor")
                         for field in ["displayName", "picture", "about"] {
                             try require(find(detail, "localAgent.profile.\(field)") != nil, "Profile editor shows \(field)")
@@ -52,8 +59,41 @@ extension MacThreadRegression {
                         try await waitFor(detail, "localAgent.profile.status", "Local agent profile save feedback")
                         try snapshot(detail, model: model, name: "agents-detail-socrates-profile")
                         print("LOCAL_AGENT_PROFILE_UI_PASS profile fields and local-save feedback (layout fixture)")
-                        try press(detail, "agents.detail.done"); await settle()
-                        try require(appWindow.attachedSheet == nil, "Done closes the agent detail")
+                        try press(detail, "agents.tab.access"); await settle()
+                        try await waitFor(detail, "localAgent.addFolder", "Folder permissions")
+                        try snapshot(detail, model: model, name: "agents-access")
+                        try press(detail, "agents.tab.activity"); await settle()
+                        try press(detail, "agents.tab.advanced"); await settle()
+                        try await waitFor(detail, "localAgent.runtime", "Advanced runtime details")
+                        try press(detail, "agents.local.primary"); await settle()
+                        try await waitFor(detail, "localAgent.start", "Stopped agent actions")
+                        try press(detail, "agents.local.socrates"); await settle()
+                        try await waitFor(detail, "localAgent.stop", "Running agent actions")
+                        try click(detail, "agents.search"); await settle()
+                        guard let filter = detail.firstResponder as? NSTextView else { throw Failure(description: "Agent search editor") }
+                        filter.insertText("Plato", replacementRange: filter.selectedRange()); await settle()
+                        try require(find(detail, "agents.local.plato") != nil && find(detail, "agents.local.socrates") == nil, "Filter local roster")
+                        try require(find(detail, "localAgent.stop") != nil, "Filtering keeps the selected detail")
+                        filter.setSelectedRange(NSRange(location: 0, length: filter.string.utf16.count))
+                        filter.insertText("", replacementRange: filter.selectedRange()); await settle()
+                        let prefs = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 960, height: 670),
+                                             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+                        prefs.isReleasedWhenClosed = false
+                        defer { prefs.close() }
+                        prefs.contentView = NSHostingView(rootView: SettingsView().environment(model))
+                        prefs.makeKeyAndOrderFront(nil); await settle()
+                        try await waitFor(prefs, "settings.search", "Preferences search")
+                        try press(prefs, "settings.page.appearance"); await settle()
+                        try snapshot(prefs, model: model, name: "preferences-appearance")
+                        prefs.setContentSize(NSSize(width: 720, height: 480)); await settle()
+                        try press(prefs, "settings.page.navigation"); await settle()
+                        try await waitFor(prefs, "settings.sections.chat", "Navigation controls")
+                        try snapshot(prefs, model: model, name: "preferences-compact")
+                        try click(prefs, "settings.search"); await settle()
+                        guard let search = prefs.firstResponder as? NSTextView else { throw Failure(description: "Settings search editor") }
+                        search.insertText("billing", replacementRange: search.selectedRange()); await settle()
+                        try require(find(prefs, "settings.page.usage") != nil && find(prefs, "settings.page.profile") == nil, "Search narrows to Usage")
+                        print("AGENTS_PREFERENCES_PASS inline detail, access, activity, advanced, switching and resized preferences")
                     }
                 }
                 try snapshot(appWindow, model: model, name: "sidebar-shell-\(width)-\(name)")

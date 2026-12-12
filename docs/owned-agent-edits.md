@@ -1,6 +1,6 @@
 # Account agents on Mac
 
-The Agents page shows private account snapshots above the local helper controls and workspace activity. An unlocked Mac app polls the selected account’s NStack origin every 15 seconds and publishes a heartbeat every 60 seconds while the helper is reachable. Each row uses the service snapshot timestamp. After 180 seconds without a heartbeat the host appears offline. Closing the app, locking the account or changing service stops that account’s work. The helper never receives the account secret. It seals its instructions and receipt with AES-GCM using a separate device-only Keychain key per agent. The existing local profile remains the agent’s signed kind-0 metadata.
+Choose **Agents → My agents** for private account snapshots. Select a row and use **Overview → Edit** to edit it inline. An unlocked Mac app polls the selected account’s NStack origin every 15 seconds and publishes a heartbeat every 60 seconds while the helper is reachable. Each row uses the service snapshot timestamp. After 180 seconds without a heartbeat the host appears offline. Closing the app, locking the account or changing service stops that account’s work. The helper never receives the account secret. It seals its instructions and receipt with AES-GCM using a separate device-only Keychain key per agent. The existing local profile remains the agent’s signed kind-0 metadata.
 
 ## Ownership and settings
 
@@ -20,5 +20,6 @@ An editor freezes the snapshot base and next edit revision when it opens. The lo
 
 Run the Swift package tests filtered to AgentMailboxTests and LocalAgentProfileTests. The optional live test uses a disposable signer and synthetic settings when AMBULANDO_TEST_PRIVATE_ORIGIN is set to an authorised test origin. That service retains two opaque slots because the contract has no delete operation.
 
+Run a standalone, ad hoc signed copy of the Mac Test executable alongside its debug dylib with `-AmbulandoMacAccountAgentsCheck -AmbulandoMailboxFixture` for an offline check with an in-memory transport. The embedded test host needs the same home directory access as the standalone helper. The sandboxed app cannot run this particular fixture in-process.
 
 For a full Debug smoke check, set the same test origin and run the built Mac executable with `-AmbulandoMacAccountAgentsCheck`. The check uses temporary storage, two mailbox clients, a real loopback helper with in-memory secrets and a SwiftUI roster. It verifies pending delivery with the host absent, helper profile readback, acknowledgement, stale editor conflict and clearing the roster on sign-out. It does not exercise an installed login item or production Keychain.

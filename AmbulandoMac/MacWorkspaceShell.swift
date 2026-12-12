@@ -58,9 +58,11 @@ struct MacWorkspaceShell: View {
         .onChange(of: showContext) { _, on in if !on && model.mode == .context { model.mode = .deck } }
         .onChange(of: model.contextSelections) { _, _ in model.resetContextSections() }
         .onChange(of: model.navigation.value) { _, _ in model.validateContext() }
-        .sheet(isPresented: $ui.showSettings) {
-            // No taller minimum than the smallest window: the form scrolls inside the sheet.
-            SettingsView().frame(minWidth: 560, idealWidth: 640, minHeight: 420, idealHeight: 760)
+        .onChange(of: ui.showSettings) { _, requested in
+            if requested {
+                ui.showSettings = false
+                openWindow(id: MacWindow.preferences)
+            }
         }
         .sheet(isPresented: $ui.showSearch) {
             if let workspace = model.selectedWorkspace, let store = model.store {

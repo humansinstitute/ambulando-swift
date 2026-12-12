@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 struct MacLocalAgentSettingsSection: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
-    var showsAgentKey = true
+    let tab: MacAgentTab
     @State private var modelId = ""
     @State private var managedModels: [String]?
     @State private var catalogueError: String?
@@ -42,33 +42,41 @@ struct MacLocalAgentSettingsSection: View {
 
     private var controls: some View {
         Group {
-            if let state = agent.state {
-                MacLocalAgentProfileSection(agent: agent, npub: state.health.agentNpub).id(state.health.agentNpub)
-            }
-            statusSection
-            if let state = agent.state {
-                enrolSection(state)
-                foldersSection(state)
-                internetSection(state)
-                providerSection(state).disabled(agent.busy)
-                taskSection(state)
+            if tab == .overview {
+                statusSection
+                if let state = agent.state {
+                    MacLocalAgentProfileSection(agent: agent, npub: state.health.agentNpub).id(state.health.agentNpub)
+                }
+            } else if let state = agent.state {
+                switch tab {
+                case .access:
+                    enrolSection(state)
+                    foldersSection(state)
+                    internetSection(state)
+                case .activity: taskSection(state)
+                case .advanced:
+                    Section("Technical details") {
+                        MacAgentKeyRow(npub: state.health.agentNpub)
+                        LabeledContent("Runtime", value: runtimeText(state)).accessibilityIdentifier("localAgent.runtime")
+                        if agent.optedIn || agent.registrationStatus == .enabled {
+                            Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
+                        }
+                    }
+                    providerSection(state).disabled(agent.busy)
+                case .overview: EmptyView()
+                }
+            } else {
+                statusSection
             }
         }
-        .task { agent.observe(); await agent.refresh() }
-        .onDisappear { if !agent.optedIn { agent.stopPolling() } }
     }
 
     // MARK: Status
 
     private var statusSection: some View {
         Section {
-            if let row = agent.selectedAgent { LabeledContent("Agent", value: row.name) }
             LabeledContent("Status", value: statusText).accessibilityIdentifier("localAgent.status")
             if let state = agent.state {
-                if showsAgentKey {
-                    MacAgentKeyRow(npub: state.health.agentNpub)
-                }
-                LabeledContent("Runtime", value: runtimeText(state))
                 LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
             }
@@ -88,12 +96,13 @@ struct MacLocalAgentSettingsSection: View {
                     Button(agent.optedIn ? "Retry" : "Turn on local agent") { Task { await agent.turnOn() } }
                         .disabled(agent.busy).accessibilityIdentifier("localAgent.turnOn")
                 }
-                if agent.optedIn || agent.registrationStatus == .enabled {
+                if agent.state == nil && (agent.optedIn || agent.registrationStatus == .enabled) {
                     Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
                 }
             }
         } header: { Text("Local agent") } footer: {
             Text("Keeps running after you close the window and reconnects after sleep. Stop keeps it off until you start it again.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -185,6 +194,7 @@ struct MacLocalAgentSettingsSection: View {
             }
         } header: { Text("Workspace") } footer: {
             Text("Only you and the authors you trust in this workspace can instruct this agent. Existing folder, internet and model permissions still apply.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -205,6 +215,7 @@ struct MacLocalAgentSettingsSection: View {
             Button("Add folder…") { Task { await agent.chooseFolder() } }.accessibilityIdentifier("localAgent.addFolder")
         } header: { Text("Folders") } footer: {
             Text("The agent reads and edits files only inside these folders.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -230,6 +241,7 @@ struct MacLocalAgentSettingsSection: View {
             }
         } header: { Text("Internet") } footer: {
             Text("Lets the agent's tools reach the internet while allowed. Revoke stops it immediately.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -276,6 +288,7 @@ struct MacLocalAgentSettingsSection: View {
             }
         } header: { Text("Model access") } footer: {
             Text("Your own key or an installed CLI needs no Ambulando account. Keys stay in this Mac's Keychain.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -356,7 +369,7 @@ struct MacLocalAgentSettingsSection: View {
     @ViewBuilder private func taskSection(_ state: LocalAgentStateSnapshot) -> some View {
         Section {
             if state.folders.isEmpty {
-                Text("Add a folder above to try a first task.").font(.amb(.caption)).foregroundStyle(.secondary)
+                Text("Add a folder in Access to try a first task.").font(.amb(.caption)).foregroundStyle(.secondary)
             } else {
                 Picker("Folder", selection: $taskFolder) {
                     ForEach(state.folders) { Text(URL(fileURLWithPath: $0.path).lastPathComponent).tag($0.path) }
@@ -379,7 +392,8 @@ struct MacLocalAgentSettingsSection: View {
                 .accessibilityIdentifier("localAgent.taskResult")
             }
         } header: { Text("First task") } footer: {
-            Text("Runs with the model access chosen above.")
+            Text("Runs with the model selected in Advanced.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -429,6 +443,7 @@ private struct MacLocalAgentProfileSection: View {
             }
         } header: { Text("Nostr profile") } footer: {
             Text("Saving publishes these fields to public Nostr relays. You can edit them before or after enrolling.")
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
         .task { await load() }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.jpeg, .png, .heic]) { result in

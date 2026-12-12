@@ -69,6 +69,23 @@ struct AmbulandoMacApp: App {
         }
         .defaultSize(width: 1200, height: 820)
 
+        Window("Settings", id: MacWindow.preferences) {
+            Group {
+                if delegate.model.phase == .ready, delegate.model.connection != nil {
+                    SettingsView().id(delegate.model.agentAccount)
+                } else {
+                    Text("Open and unlock Ambulando to manage settings.")
+                }
+            }
+            .appTextSize()
+            .environment(delegate.model)
+            .environment(delegate.ui)
+            .tint(Amb.primary)
+            .preferredColorScheme(AppearancePreference(rawValue: appearance)?.colorScheme)
+            .frame(minWidth: 720, minHeight: 460)
+        }
+        .defaultSize(width: 980, height: 690)
+
         Window("Browser", id: MacWindow.browser) {
             MacBrowserWindow()
                 .appTextSize()
@@ -82,6 +99,7 @@ struct AmbulandoMacApp: App {
 }
 
 enum MacWindow {
+    static let preferences = "preferences"
     static let main = "main"
     static let browser = "browser"
     static let canvas = "canvas"
@@ -172,6 +190,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 final class MacUI {
     var sidebarVisible = true
     var showSettings = false
+    var agentSelection: MacAgentSelection?
     var showSearch = false
     var showNotifications = false
     var showUnlock = false
