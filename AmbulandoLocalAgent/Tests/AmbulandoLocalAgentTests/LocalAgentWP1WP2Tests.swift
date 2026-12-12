@@ -199,6 +199,67 @@ private func makeSignedChatMessage(
     ]
 }
 
+// MARK: - Tower `agent_notifications.v1` response shapes
+// Mirrors nostr-stack src/services/agent-notifications.ts (createOrRecoverSubscription, serializeEnvelope, contextIn).
+
+func towerSubscription(id: String, consumerId: String, recipient: String, cursor: String, created: Bool, ackedThrough: Int = 0,
+                       gap: [String: Any]? = nil) -> [String: Any] {
+    var body: [String: Any] = [
+        "recipient_npub": recipient,
+        "created": created,
+        "subscription": ["id": id, "consumer_id": consumerId, "floor_at": "2026-12-12T01:05:23.000Z", "policy_version": 1,
+                         "acked_through_seq": ackedThrough, "created_at": "2026-12-12T01:05:23.000Z"],
+        "cursor": cursor,
+    ]
+    if let gap { body["gap"] = gap }
+    return body
+}
+
+private func towerEnvelope(id: String, kind: String, sourceType: String, sourceId: String, channelId: String, threadId: Any, taskId: Any,
+                           author: Any) -> [String: Any] {
+    ["id": id, "seq": 1, "kind": kind, "reason": "canonical_mention", "state": "active",
+     "source": ["type": sourceType, "id": sourceId, "version": 1, "channel_id": channelId, "thread_id": threadId, "task_id": taskId, "doc_id": NSNull()],
+     "author_npub": author, "occurred_at": "2026-12-12T01:06:00.000Z", "origin_notification_id": NSNull()]
+}
+
+private func towerChannel(_ channel: [String: Any]) -> [String: Any] {
+    var full = channel
+    full["scope_id"] = full["scope_id"] ?? UUID().uuidString.lowercased()
+    full["name"] = full["name"] ?? "general"
+    full["participant_npubs"] = full["participant_npubs"] ?? []
+    full["metadata"] = ["agent_chat": NSNull()]
+    full["agent_chat"] = NSNull()
+    return full
+}
+
+func towerMessageContext(id: String, kind: String, channel: [String: Any], message: Any, window: [Any] = []) -> [String: Any] {
+    let msg = message as? [String: Any] ?? [:]
+    let channelId = channel["id"] as? String ?? ""
+    let threadId = msg["thread_id"] as? String ?? ""
+    return [
+        "notification": towerEnvelope(id: id, kind: kind, sourceType: "message", sourceId: msg["id"] as? String ?? "", channelId: channelId,
+                                      threadId: threadId, taskId: NSNull(), author: msg["created_by_actor_npub"] ?? NSNull()),
+        "policy": ["context": "bounded_transcript", "window_messages": 20, "window_bytes": 32_768],
+        "channel": towerChannel(channel),
+        "thread": ["id": threadId, "title": "", "source_message_id": msg["id"] ?? NSNull(), "parent_thread_id": NSNull(), "branch_point_message_id": NSNull()],
+        "trigger": ["type": "message", "message": message],
+        "window": ["messages": window, "truncated": false],
+    ]
+}
+
+func towerTaskContext(id: String, author: String, channel: [String: Any], task: [String: Any]) -> [String: Any] {
+    var fullTask = task
+    fullTask["scope_id"] = fullTask["scope_id"] ?? UUID().uuidString.lowercased()
+    return [
+        "notification": towerEnvelope(id: id, kind: "task_assigned", sourceType: "task", sourceId: task["id"] as? String ?? "",
+                                      channelId: channel["id"] as? String ?? "", threadId: NSNull(), taskId: task["id"] ?? NSNull(), author: author),
+        "policy": ["context": "bounded_transcript", "window_messages": 20, "window_bytes": 32_768],
+        "channel": towerChannel(channel),
+        "trigger": ["type": "task", "task": fullTask, "comment": NSNull()],
+        "window": ["comments": [], "truncated": false],
+    ]
+}
+
 // MARK: - WP1 & WP2 Test Suite
 
 final class LocalAgentWP1WP2Tests: XCTestCase {
@@ -789,7 +850,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
                 return .json(200, ["actor_npub": agentNpub, "profile": "notification_only"])
             }
             if path.hasSuffix("/agent-notifications/subscriptions"), req.method == "POST" {
-                return .json(201, ["subscription_id": subId, "cursor": "cur-0", "created": true])
+                return .json(201, towerSubscription(id: subId, consumerId: (try? JSONSerialization.jsonObject(with: req.body) as? [String: Any])?["consumer_id"] as? String ?? "", recipient: agentNpub, cursor: "cur-0", created: true))
             }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" {
                 return .json(200, [
@@ -804,23 +865,11 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             }
             if path.hasSuffix("/agent-notifications/\(notifGood)/context") {
                 let goodMsg = (try? JSONSerialization.jsonObject(with: goodMessageData)) ?? [:]
-                return .json(200, [
-                    "notification_id": notifGood,
-                    "kind": "chat_mention",
-                    "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
-                    "trigger_message": goodMsg,
-                    "transcript": [],
-                ])
+                return .json(200, towerMessageContext(id: notifGood, kind: "chat_mention", channel: ["id": channelId, "workspace_id": workspaceId, "kind": "channel"], message: goodMsg))
             }
             if path.hasSuffix("/agent-notifications/\(notifTampered)/context") {
                 let tamperedMsg = (try? JSONSerialization.jsonObject(with: tamperedMessageData)) ?? [:]
-                return .json(200, [
-                    "notification_id": notifTampered,
-                    "kind": "chat_mention",
-                    "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
-                    "trigger_message": tamperedMsg,
-                    "transcript": [],
-                ])
+                return .json(200, towerMessageContext(id: notifTampered, kind: "chat_mention", channel: ["id": channelId, "workspace_id": workspaceId, "kind": "channel"], message: tamperedMsg))
             }
             if path.contains("/agent-notifications/"), path.hasSuffix("/ack"), req.method == "POST" {
                 let parts = path.split(separator: "/")
@@ -1035,37 +1084,25 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
                 ])
             }
             if path.hasSuffix("/agent-notifications/\(notifDM)/context") {
-                return .json(200, [
-                    "notification_id": notifDM,
-                    "kind": "direct_message",
-                    "channel": ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub]],
-                    "trigger_message": (try? JSONSerialization.jsonObject(with: dmMsgData)) ?? [:],
-                ])
+                return .json(200, towerMessageContext(id: notifDM, kind: "direct_message", channel: ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub]],
+                                                      message: (try? JSONSerialization.jsonObject(with: dmMsgData)) ?? [:]))
             }
             if path.hasSuffix("/agent-notifications/\(notifBadGroupDM)/context") {
-                return .json(200, [
-                    "notification_id": notifBadGroupDM,
-                    "kind": "direct_message",
-                    "channel": ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub, appNpub]],
-                    "trigger_message": (try? JSONSerialization.jsonObject(with: groupDmMsgData)) ?? [:],
-                ])
+                return .json(200, towerMessageContext(id: notifBadGroupDM, kind: "direct_message", channel: ["id": dmChannelId, "workspace_id": workspaceId, "kind": "dm", "participant_npubs": [agentNpub, authorNpub, appNpub]],
+                                                      message: (try? JSONSerialization.jsonObject(with: groupDmMsgData)) ?? [:]))
             }
             if path.hasSuffix("/agent-notifications/\(notifTask)/context") {
-                return .json(200, [
-                    "notification_id": notifTask,
-                    "kind": "task_assigned",
-                    "trigger_task": [
-                        "id": taskId,
-                        "workspace_id": workspaceId,
-                        "channel_id": taskChannelId,
-                        "title": "Audit folder",
-                        "description": "Count markdown files.",
-                        "state": "ready",
-                        "assigned_to_npub": agentNpub,
-                        "created_by_actor_npub": authorNpub,
-                        "row_version": 1,
-                    ],
-                ])
+                return .json(200, towerTaskContext(id: notifTask, author: authorNpub, channel: ["id": taskChannelId, "workspace_id": workspaceId, "kind": "channel"], task: [
+                    "id": taskId,
+                    "workspace_id": workspaceId,
+                    "channel_id": taskChannelId,
+                    "title": "Audit folder",
+                    "description": "Count markdown files.",
+                    "state": "ready",
+                    "priority": NSNull(),
+                    "assigned_to_npub": agentNpub,
+                    "row_version": 1,
+                ]))
             }
             if path.hasSuffix("/agent-notifications/\(notifGone)/context") {
                 return .json(410, ["code": "source_gone", "message": "Message deleted"])
@@ -1409,13 +1446,13 @@ final class LocalAgentActivityTests: XCTestCase {
                 return .json(200, ["notifications": notes, "next_cursor": "c-1", "has_more": false])
             }
             if path.hasSuffix("/\(chatNotif)/context") {
-                return .json(200, ["notification_id": chatNotif, "kind": "chat_mention", "channel": ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
-                                   "trigger_message": (try? JSONSerialization.jsonObject(with: messageData)) ?? [:], "transcript": []])
+                return .json(200, towerMessageContext(id: chatNotif, kind: "chat_mention", channel: ["id": channelId, "workspace_id": workspaceId, "kind": "channel"],
+                                                      message: (try? JSONSerialization.jsonObject(with: messageData)) ?? [:]))
             }
             if path.hasSuffix("/\(taskNotif)/context") {
-                return .json(200, ["notification_id": taskNotif, "kind": "task_assigned", "trigger_task": [
+                return .json(200, towerTaskContext(id: taskNotif, author: authorNpub, channel: ["id": channelId, "workspace_id": workspaceId, "kind": "channel"], task: [
                     "id": taskId, "workspace_id": workspaceId, "channel_id": channelId, "title": "Tidy notes", "description": "x", "state": "ready",
-                    "assigned_to_npub": agentNpub, "created_by_actor_npub": authorNpub, "row_version": 1]])
+                    "priority": NSNull(), "assigned_to_npub": agentNpub, "row_version": 1]))
             }
             if path.hasSuffix("/ack") { return .json(200, ["ok": true]) }
             if path.hasSuffix("/messages") || path.hasSuffix("/comments") { return .json(201, ["ok": true]) }
@@ -1478,5 +1515,196 @@ final class LocalAgentActivityTests: XCTestCase {
         XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "PUT", sub: "/agent-activities/NOT-A-UUID"))
         XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "POST", sub: "/agent-activities/\(uuid)/lease/extra"))
         XCTAssertFalse(AgentSigningPolicy.isAgentActivityWrite(method: "DELETE", sub: "/agent-activities/\(uuid)"))
+    }
+}
+
+// MARK: - Enrolment against Tower's real subscription contract, and retry after partial success
+
+final class LocalAgentEnrolmentContractTests: XCTestCase {
+    /// Tower subscription state keyed like `flightdeck_pg_agent_notification_subscriptions` (workspace, recipient, consumer).
+    private final class FakeSubscriptions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var byConsumer: [String: (id: String, revoked: Bool)] = [:]
+        private var posts: [String] = []
+        var dropNextCreatedResponse = false
+
+        func handle(consumerId: String, recipient: String) -> (status: Int, body: [String: Any]) {
+            lock.lock(); defer { lock.unlock() }
+            posts.append(consumerId)
+            if let existing = byConsumer[consumerId] {
+                if existing.revoked { return (403, ["error": "subscription_revoked", "code": "subscription_revoked", "message": "This subscription was revoked"]) }
+                return (200, towerSubscription(id: existing.id, consumerId: consumerId, recipient: recipient, cursor: "\(existing.id)~recovered", created: false))
+            }
+            let id = UUID().uuidString.lowercased()
+            byConsumer[consumerId] = (id, false)
+            if dropNextCreatedResponse {
+                // Committed server-side, but the client never sees a usable answer (the Mac 246 shape mismatch, a drop, a timeout).
+                dropNextCreatedResponse = false
+                return (502, ["error": "simulated_drop_after_commit"])
+            }
+            return (201, towerSubscription(id: id, consumerId: consumerId, recipient: recipient, cursor: "\(id)~fresh", created: true))
+        }
+        func revoke(consumerId: String) { lock.lock(); defer { lock.unlock() }; byConsumer[consumerId]?.revoked = true }
+        var subscriptionCount: Int { lock.lock(); defer { lock.unlock() }; return byConsumer.count }
+        var postedConsumers: [String] { lock.lock(); defer { lock.unlock() }; return posts }
+    }
+
+    private func makeServer(agentNpub: @escaping @Sendable () -> String, subs: FakeSubscriptions) throws -> LocalHTTPTestServer {
+        try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agentNpub(), "kind": "agent"], "membership": ["role": "member"]]) }
+            if path.hasSuffix("/agent-notifications/access-profile"), req.method == "PUT" {
+                return .json(200, ["actor_npub": agentNpub(), "profile": "notification_only", "scope": "workspace"])
+            }
+            if path.hasSuffix("/agent-notifications/subscriptions"), req.method == "POST" {
+                let consumer = ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any])?["consumer_id"] as? String ?? ""
+                let answer = subs.handle(consumerId: consumer, recipient: agentNpub())
+                return .json(answer.status, answer.body)
+            }
+            return .json(404, ["error": "not_found", "path": path])
+        }
+    }
+
+    private func makeEngine() throws -> (LocalAgentHostEngine, URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("enrol-contract-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return (try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore()), root)
+    }
+
+    private func request(_ origin: String, _ workspaceId: String, _ agentNpub: String, trusted: [String]) -> WorkspaceEnrollmentBinding {
+        WorkspaceEnrollmentBinding(origin: origin, workspaceId: workspaceId, appNpub: "npub1app", agentNpub: agentNpub, trustedAuthors: trusted)
+    }
+
+    func testTowerSubscriptionResponseDecodesCreatedRecoveredAndGap() throws {
+        let created = try JSONSerialization.data(withJSONObject: towerSubscription(id: "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", consumerId: "ambulando-mac-x",
+                                                                                 recipient: "npub1agent", cursor: "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6~t", created: true))
+        let sub = try JSONDecoder().decode(AgentNotificationSubscriptionResponse.self, from: created)
+        XCTAssertEqual(sub.subscription_id, "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6")
+        XCTAssertEqual(sub.subscription.consumer_id, "ambulando-mac-x")
+        XCTAssertEqual(sub.cursor, "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6~t")
+        XCTAssertEqual(sub.created, true)
+        XCTAssertNil(sub.gap)
+
+        let recovered = try JSONSerialization.data(withJSONObject: towerSubscription(
+            id: "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", consumerId: "ambulando-mac-x", recipient: "npub1agent", cursor: "c", created: false, ackedThrough: 3,
+            gap: ["code": "cursor_gap", "from_seq": 4, "through_seq": 9, "recovery_seq": 9]))
+        let again = try JSONDecoder().decode(AgentNotificationSubscriptionResponse.self, from: recovered)
+        XCTAssertEqual(again.created, false)
+        XCTAssertEqual(again.gap, .init(code: "cursor_gap", from_seq: 4, through_seq: 9, recovery_seq: 9))
+
+        // The shape Mac 246 expected (top-level subscription_id) is not what Tower sends; it must not be what we accept.
+        XCTAssertThrowsError(try JSONDecoder().decode(AgentNotificationSubscriptionResponse.self,
+                                                      from: Data(#"{"subscription_id":"x","cursor":"c","created":true}"#.utf8)))
+    }
+
+    func testEnrolsAgainstTowerShapeAndPersistsSubscription() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let binding = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        XCTAssertNotNil(binding.subscriptionId)
+        XCTAssertEqual(binding.cursor, "\(binding.subscriptionId!)~fresh")
+        XCTAssertEqual(try engine.db.listBindings(), [binding])
+        XCTAssertEqual(subs.subscriptionCount, 1)
+    }
+
+    func testRetryAfterSubscriptionCommittedButAnswerLostRecoversTheSameSubscription() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        subs.dropNextCreatedResponse = true
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        do {
+            _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+            XCTFail("The first attempt must report the lost answer.")
+        } catch {}
+        XCTAssertTrue(try engine.db.listBindings().isEmpty, "A failed enrolment is not shown as watching the workspace.")
+
+        // The Mac app builds a fresh request (new random consumer) on retry; the engine must reuse the pending consumer.
+        let binding = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        XCTAssertEqual(subs.subscriptionCount, 1, "Retry recovers the committed subscription instead of creating a second consumer.")
+        XCTAssertEqual(Set(subs.postedConsumers).count, 1)
+        XCTAssertEqual(binding.consumerId, subs.postedConsumers.first)
+        XCTAssertEqual(binding.cursor, "\(binding.subscriptionId!)~recovered")
+        XCTAssertEqual(try engine.db.listBindings().count, 1)
+    }
+
+    func testReEnrolKeepsTheBindingConsumerSubscriptionAndCursor() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        try engine.db.updateBindingCursor(id: first.id, cursor: "advanced-cursor")
+        let second = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner", "npub1other"]))
+
+        XCTAssertEqual(second.id, first.id)
+        XCTAssertEqual(second.consumerId, first.consumerId)
+        XCTAssertEqual(second.subscriptionId, first.subscriptionId)
+        XCTAssertEqual(second.cursor, "advanced-cursor", "Re-enrolling must not rewind or skip delivered notifications.")
+        XCTAssertEqual(second.trustedAuthors, ["npub1owner", "npub1other"])
+        XCTAssertEqual(try engine.db.listBindings().count, 1, "One workspace, one consumer: no duplicate jobs per mention.")
+        XCTAssertEqual(subs.subscriptionCount, 1)
+    }
+
+    func testRevokedConsumerIsReplacedOnEnrol() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        subs.revoke(consumerId: first.consumerId)
+        let second = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+
+        XCTAssertEqual(second.id, first.id)
+        XCTAssertNotEqual(second.consumerId, first.consumerId)
+        XCTAssertNotEqual(second.subscriptionId, first.subscriptionId)
+        XCTAssertEqual(second.cursor, "\(second.subscriptionId!)~fresh", "A new subscription never inherits the revoked one's cursor.")
+        XCTAssertEqual(try engine.db.listBindings().count, 1)
+    }
+
+    func testTowerContextShapesHydrateMessageAndTaskTriggers() throws {
+        let ws = UUID().uuidString.lowercased(), channel = UUID().uuidString.lowercased(), thread = UUID().uuidString.lowercased()
+        let message = try makeSignedChatMessage(authorScalar: Data(repeating: 7, count: 32), workspaceId: ws, channelId: channel, threadId: thread,
+                                                body: "@[Mac](mention:agent:npub1agent) hi", mentionedAgentNpub: "npub1agent")
+        let messageContext = try JSONDecoder().decode(NotificationContextPayload.self, from: JSONSerialization.data(withJSONObject:
+            towerMessageContext(id: "n1", kind: "chat_mention", channel: ["id": channel, "workspace_id": ws, "kind": "channel"], message: message, window: [message])))
+        XCTAssertEqual(messageContext.trigger_message?.thread_id, thread)
+        XCTAssertEqual(messageContext.transcript?.count, 1)
+        XCTAssertEqual(messageContext.kind, "chat_mention")
+        XCTAssertNil(messageContext.trigger_task)
+
+        let task = UUID().uuidString.lowercased()
+        let taskContext = try JSONDecoder().decode(NotificationContextPayload.self, from: JSONSerialization.data(withJSONObject:
+            towerTaskContext(id: "n2", author: "npub1owner", channel: ["id": channel, "workspace_id": ws, "kind": "channel"], task: [
+                "id": task, "workspace_id": ws, "channel_id": channel, "title": "T", "description": NSNull(), "state": "ready", "priority": NSNull(),
+                "assigned_to_npub": "npub1agent", "row_version": 2])))
+        XCTAssertEqual(taskContext.trigger_task?.id, task)
+        XCTAssertNil(taskContext.trigger_task?.created_by_actor_npub, "Tower's task context names no creator.")
+        XCTAssertEqual(taskContext.notification?.author_npub, "npub1owner")
+        guard case .success = InstructionVerifier.verifyTaskTrigger(task: taskContext.trigger_task!, authorNpub: taskContext.notification?.author_npub,
+                                                                     expectedWorkspaceId: ws, agentNpub: "npub1agent", trustedAuthors: ["npub1owner"]) else {
+            return XCTFail("An assignment by a trusted author is admitted.")
+        }
+        guard case .failure = InstructionVerifier.verifyTaskTrigger(task: taskContext.trigger_task!, authorNpub: "npub1stranger",
+                                                                     expectedWorkspaceId: ws, agentNpub: "npub1agent", trustedAuthors: ["npub1owner"]) else {
+            return XCTFail("An assignment by an untrusted author is refused.")
+        }
+
+        // Invocation triggers carry a reduced task; they decode without a task trigger instead of failing the whole context.
+        var invocation = towerTaskContext(id: "n3", author: "npub1owner", channel: ["id": channel, "workspace_id": ws, "kind": "channel"], task: ["id": task])
+        invocation["trigger"] = ["type": "invocation", "invocation": ["id": task, "prompt": "p"], "document": NSNull(), "task": ["id": task, "title": "T", "description": NSNull(), "state": "ready"]]
+        let invocationContext = try JSONDecoder().decode(NotificationContextPayload.self, from: JSONSerialization.data(withJSONObject: invocation))
+        XCTAssertNil(invocationContext.trigger_task)
+        XCTAssertNil(invocationContext.trigger_message)
     }
 }

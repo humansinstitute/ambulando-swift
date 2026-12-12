@@ -11,14 +11,19 @@ final class LocalAgentTransportTests: XCTestCase {
         raw["identity"] = directoryIdentity
         let workspace = try WorkspaceRecord(raw: Fixtures.json(raw))
         let npub = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "2", count: 64)))
-        let actor = ["npub": npub, "kind": "agent", "actor_id": Fixtures.scopeA]
+        // Tower POST /members (201) and owner-view GET /members bodies (flightdeck-pg.ts), including identity and audit.
+        let actorId = Fixtures.scopeA, workspaceId = workspace.id, owner = harness.connection.signerNpub
+        let actor: @Sendable () -> [String: Any] = { ["actor_id": actorId, "id": actorId, "npub": npub, "kind": "agent", "display_name": NSNull()] }
+        let membership: @Sendable () -> [String: Any] = { ["workspace_id": workspaceId, "actor_id": actorId, "role": "member", "joined_at": "2026-12-12T01:05:22.269Z"] }
+        let identity: @Sendable () -> [String: Any] = { ["actor_npub": owner, "workspace_id": workspaceId] }
         let transport = StubTransport { request in
             XCTAssertEqual(request.url?.path, "/api/v4/flightdeck-pg/workspaces/\(workspace.id)/members")
             XCTAssertEqual(request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub"), workspace.appNpub)
             if request.httpMethod == "GET" { return (200, ["members": [], "next_cursor": NSNull()]) }
             let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
             XCTAssertEqual(body, ["member_npub": npub, "role": "member", "kind": "agent"])
-            return (201, ["actor": actor])
+            return (201, ["identity": identity(), "actor": ["actor_id": actorId, "npub": npub, "kind": "agent", "display_name": NSNull()], "membership": membership(),
+                          "audit": ["event_id": UUID().uuidString.lowercased(), "operation": "workspace_member.create", "actor_npub": owner]])
         }
         let sync = WorkspaceSync(store: harness.store, engine: SyncEngine(), identity: harness.identity, transport: transport)
         let result = try await sync.addLocalAgentMember(harness.connection, workspace, agentNpub: npub)
@@ -28,7 +33,8 @@ final class LocalAgentTransportTests: XCTestCase {
 
         transport.setHandler { request in
             XCTAssertEqual(request.httpMethod, "GET")
-            return (200, ["members": [["actor": actor]], "next_cursor": NSNull()])
+            // Retry after a partial enrolment: the agent is already a member, so its exact identity and permissions stay as they are.
+            return (200, ["identity": identity(), "members": [["actor": actor(), "membership": membership()]], "next_cursor": NSNull()])
         }
         _ = try await sync.addLocalAgentMember(harness.connection, workspace, agentNpub: npub)
         XCTAssertEqual(transport.recorded.filter { $0.httpMethod == "POST" }.count, 1)

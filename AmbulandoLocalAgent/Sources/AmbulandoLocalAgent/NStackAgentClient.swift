@@ -41,14 +41,30 @@ public struct NStackDiscoveryReport: Sendable, Equatable {
 
 // MARK: - Strict `agent_notifications.v1` Wire Types
 
+/// `POST /agent-notifications/subscriptions` answer (201 created, 200 recovered): the subscription is nested, and `gap`
+/// is present only when retention removed rows after a recovered consumer's acknowledged position.
 public struct AgentNotificationSubscriptionResponse: Codable, Sendable, Equatable {
+    public struct Subscription: Codable, Sendable, Equatable {
+        public let id: String
+        public let consumer_id: String
+        public let floor_at: String?
+        public let policy_version: Int?
+        public let acked_through_seq: Int64?
+        public let created_at: String?
+    }
+    public struct Gap: Codable, Sendable, Equatable {
+        public let code: String
+        public let from_seq: Int64
+        public let through_seq: Int64
+        public let recovery_seq: Int64
+    }
     public let recipient_npub: String?
-    public let subscription_id: String
-    public let consumer_id: String?
-    public let cursor: String
-    public let floor_at: String?
     public let created: Bool?
-    public let gap: Bool?
+    public let subscription: Subscription
+    public let cursor: String
+    public let gap: Gap?
+
+    public var subscription_id: String { subscription.id }
 }
 
 public struct AgentNotificationEnvelope: Codable, Sendable, Equatable {
@@ -169,14 +185,43 @@ public struct TriggerTaskDescriptor: Codable, Sendable, Equatable {
     }
 }
 
+/// `GET /agent-notifications/{id}/context`: `{notification, policy, channel, thread?, trigger: {type, …}, window?}`.
+/// Only message and task triggers are hydrated; other trigger types (documents, invocations) leave both nil and are
+/// suppressed as unsupported by the engine.
 public struct NotificationContextPayload: Codable, Sendable, Equatable {
-    public let notification_id: String?
-    public let kind: String?
+    public struct Trigger: Codable, Sendable, Equatable {
+        public let type: String
+        public let message: SignedTriggerMessage?
+        public let task: TriggerTaskDescriptor?
+
+        public init(type: String, message: SignedTriggerMessage? = nil, task: TriggerTaskDescriptor? = nil) {
+            self.type = type; self.message = message; self.task = task
+        }
+
+        enum CodingKeys: String, CodingKey { case type, message, task }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            type = try c.decode(String.self, forKey: .type)
+            message = type == "message" ? try c.decode(SignedTriggerMessage.self, forKey: .message) : nil
+            task = type == "task" || type == "task_comment" ? try c.decode(TriggerTaskDescriptor.self, forKey: .task) : nil
+        }
+    }
+    public struct Window: Codable, Sendable, Equatable {
+        public let messages: [SignedTriggerMessage]?
+        public let truncated: Bool?
+    }
+    public let notification: AgentNotificationEnvelope?
     public let channel: TriggerChannelDescriptor?
-    public let trigger_message: SignedTriggerMessage?
-    public let trigger_task: TriggerTaskDescriptor?
-    public let transcript: [SignedTriggerMessage]?
-    public let truncated: Bool?
+    public let trigger: Trigger
+    public let window: Window?
+
+    public var notification_id: String? { notification?.id }
+    public var kind: String? { notification?.kind }
+    public var trigger_message: SignedTriggerMessage? { trigger.message }
+    public var trigger_task: TriggerTaskDescriptor? { trigger.task }
+    public var transcript: [SignedTriggerMessage]? { window?.messages }
+    public var truncated: Bool? { window?.truncated }
 }
 
 public enum NotificationAckOutcome: String, Codable, Sendable {
@@ -282,8 +327,11 @@ public enum InstructionVerifier {
         return .success(event.id)
     }
 
+    /// `authorNpub` is the instructing actor Tower attests for the notification (the task context carries no creator, so
+    /// the engine passes the envelope's `author_npub`, i.e. who assigned or mentioned the agent).
     public static func verifyTaskTrigger(
         task: TriggerTaskDescriptor,
+        authorNpub: String?,
         expectedWorkspaceId: String,
         agentNpub: String,
         trustedAuthors: Set<String>
@@ -295,7 +343,7 @@ public enum InstructionVerifier {
             return .failure(.message("Task trigger failed workspace/assignment verification."))
         }
         if !trustedAuthors.isEmpty {
-            guard let author = task.created_by_actor_npub, trustedAuthors.contains(author) else {
+            guard let author = authorNpub, trustedAuthors.contains(author) else {
                 return .failure(.message("Task author is not in trusted authors allowlist."))
             }
         }

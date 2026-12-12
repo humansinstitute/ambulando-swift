@@ -298,20 +298,59 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Enrollment & Revocation (WP2)
 
+    /// Enrolment is safe to repeat. Re-enrolling a workspace this agent already watches updates that binding (same id,
+    /// consumer, subscription and cursor) instead of adding a second consumer that would admit every mention twice. A
+    /// first enrolment that failed after Tower created the subscription is retried with the same consumer id, which Tower
+    /// recovers instead of creating another subscription. Only a consumer Tower reports as revoked is replaced.
     public func enrollWorkspace(_ binding: WorkspaceEnrollmentBinding, setNotificationOnlyProfile: Bool = true) async throws -> WorkspaceEnrollmentBinding {
         var updated = binding
         updated.agentNpub = identity.npub
+        let pendingKey = "pending_consumer:\(updated.origin)|\(updated.workspaceId)|\(updated.agentNpub)"
+        if let existing = try db.listBindings().first(where: {
+            $0.origin == updated.origin && $0.workspaceId == updated.workspaceId && $0.agentNpub == updated.agentNpub
+        }) {
+            updated.id = existing.id
+            updated.consumerId = existing.consumerId
+            updated.subscriptionId = existing.subscriptionId
+            updated.cursor = existing.cursor
+            updated.cursorGap = existing.cursorGap
+        } else if let pending = try db.getSetting(pendingKey), !pending.isEmpty {
+            updated.consumerId = pending
+        }
         _ = try await nstackClient.verifyMembership(binding: updated)
         if setNotificationOnlyProfile {
             try? await nstackClient.setNotificationOnlyAccessProfile(binding: updated)
         }
-        let sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
+        try db.setSetting(pendingKey, value: updated.consumerId)
+        let sub: AgentNotificationSubscriptionResponse
+        do {
+            sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
+        } catch LocalAgentError.httpError(let status, let code, _) where status == 403 && code == "subscription_revoked" {
+            // Tower refuses to recover a revoked consumer; enrolment after revocation needs a new consumer id.
+            db.log("warn", category: "enrollment", "Consumer \(updated.consumerId) was revoked on workspace \(updated.workspaceId); enrolling a new consumer.")
+            updated.consumerId = WorkspaceEnrollmentBinding(origin: updated.origin, workspaceId: updated.workspaceId, appNpub: updated.appNpub, agentNpub: updated.agentNpub).consumerId
+            updated.subscriptionId = nil
+            updated.cursor = nil
+            updated.cursorGap = nil
+            try db.setSetting(pendingKey, value: updated.consumerId)
+            sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
+        }
+        if updated.subscriptionId != sub.subscription_id {
+            // A different subscription's cursor is never valid for this one.
+            updated.cursor = nil
+            updated.cursorGap = nil
+        }
         updated.subscriptionId = sub.subscription_id
         if updated.cursor == nil || updated.cursor?.isEmpty == true {
             updated.cursor = sub.cursor
         }
+        if let gap = sub.gap {
+            db.log("warn", category: "enrollment", "Recovered subscription on workspace \(updated.workspaceId) skips notifications \(gap.from_seq)-\(gap.through_seq) removed by retention.")
+        }
+        updated.enabled = true
         try db.saveBinding(updated)
-        db.log("info", category: "enrollment", "Enrolled agent \(identity.npub) on workspace \(updated.workspaceId) (subscription \(sub.subscription_id)).")
+        try db.setSetting(pendingKey, value: "")
+        db.log("info", category: "enrollment", "Enrolled agent \(identity.npub) on workspace \(updated.workspaceId) (subscription \(sub.subscription_id), \(sub.created == true ? "created" : "recovered")).")
         return updated
     }
 
@@ -491,6 +530,7 @@ public actor LocalAgentHostEngine {
         if let task = context.trigger_task {
             switch InstructionVerifier.verifyTaskTrigger(
                 task: task,
+                authorNpub: task.created_by_actor_npub ?? context.notification?.author_npub ?? envelope.author_npub,
                 expectedWorkspaceId: binding.workspaceId,
                 agentNpub: identity.npub,
                 trustedAuthors: trusted
