@@ -415,9 +415,19 @@ final class MacLocalAgentBridge {
         lastError = nil; notice = nil; enrolmentError = nil
         let workspaceId = model.selectedWorkspace?.id ?? ""
         do {
+            let summary = selectedAgent
+            let boundary = model.selectedWorkspaceBoundary
             let target = try await model.addLocalAgentMember(agentNpub: npub)
             _ = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub])
-            notice = "Enrolled. Mention the agent in this workspace to give it work."
+            notice = "Enrolled. Group membership is optional."
+            // Check the existing directory name after enrolment. An actor may already have
+            // a custom name on this server, even when joining this workspace for the first time.
+            if let boundary, boundary == model.selectedWorkspaceBoundary, model.isUnlocked,
+               let summary, summary.agentNpub == npub, let manager = model.manager,
+               let workspace = model.selectedWorkspace, let connection = model.connection {
+                do { try await manager.fillAgentName(connection, workspace, npub: npub, name: summary.name) }
+                catch { notice = "Enrolled. Could not confirm the directory name. Refresh the workspace directory below." }
+            }
         } catch { enrolmentError = (workspaceId, Self.describeEnrolment(error)) }
         await refresh()
     }

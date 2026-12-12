@@ -139,10 +139,21 @@ struct MacLocalAgentSettingsSection: View {
                 }
             }
             if let workspace = model.selectedWorkspace {
-                let enrolled = state.bindings.contains { $0.workspaceId == workspace.id }
+                let boundary = model.selectedWorkspaceBoundary
+                let enrolled = state.bindings.contains {
+                    $0.workspaceId == workspace.id && $0.appNpub == workspace.appNpub &&
+                    $0.origin == boundary?.origin && $0.agentNpub == state.health.agentNpub &&
+                    $0.trustedAuthors.contains(boundary?.signerNpub ?? "")
+                }
                 Button(enrolled ? "Re-enrol in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
                     .disabled(agent.busy || !model.isUnlocked || state.health.desiredState != .enabled)
                     .accessibilityIdentifier("localAgent.enrol")
+                if enrolled, let boundary, let connection = model.connection, model.isUnlocked,
+                   let summary = agent.selectedAgent, summary.agentNpub == state.health.agentNpub {
+                    MacAgentGroups(connection: connection, workspace: workspace, boundary: boundary,
+                                   npub: summary.agentNpub, name: summary.name)
+                        .id(boundary.id + summary.agentNpub)
+                }
                 if let failure = agent.enrolmentError, failure.workspaceId == workspace.id { errorRow(failure.message) }
             }
         } header: { Text("Workspace") } footer: {
@@ -401,5 +412,142 @@ struct MacAgentKeyRow: View {
         guard AmbulandoCore.NostrKeys.isValidNpub(npub) else { return false }
         pasteboard.clearContents()
         return pasteboard.setString(npub, forType: .string)
+    }
+}
+
+/// Online management actions are additive. Leaving this section alone changes no group access.
+private struct MacAgentGroups: View {
+    @Environment(AppModel.self) private var model
+    let connection: ConnectionRecord
+    let workspace: WorkspaceRecord
+    let boundary: WorkspaceBoundary
+    let npub: String
+    let name: String
+    @State private var groups = LiveQuery<[AdministrationRow]>(initial: [])
+    @State private var members = LiveQuery<[AdministrationRow]>(initial: [])
+    @State private var selected: Set<String> = []
+    @State private var newName = ""
+    @State private var working = false
+    @State private var failure: String?
+    @State private var confirmed = false
+    @State private var expanded = true
+
+    private var member: AdministrationRow? {
+        members.value.first { $0.fields["npub"] == npub && $0.fields["kind"] == "agent" }
+    }
+
+    private var canEdit: Bool { model.membership?.isAdmin == true && confirmed && member != nil && !working }
+    private var draft: String { newName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var available: Set<String> {
+        Set(groups.value.filter { AgentGroupStatus.status($0, npub: npub) == .available }.map(\.id))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Workspace groups · Optional").font(.headline)
+                Spacer()
+                if working { ProgressView().controlSize(.small) }
+                Button("Refresh") { Task { await run(.refresh) } }.disabled(working)
+            }
+            if let member {
+                if let display = member.fields["display_name"], !display.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Directory name · \(display)").foregroundStyle(.secondary)
+                } else {
+                    Button("Use \(name) as directory name") { Task { await run(.name) } }.disabled(!canEdit)
+                }
+            } else if confirmed {
+                Text("No agent membership found in \(workspace.label). Check enrolment.")
+            }
+            if let failure { Text(failure).foregroundStyle(Amb.destructive).textSelection(.enabled) }
+            if model.membership?.isAdmin == false {
+                Text("A workspace administrator can change group membership.").foregroundStyle(.secondary)
+            }
+            DisclosureGroup("Choose groups for \(name)", isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Groups can grant access to channels and other workspace content. Select only the groups this agent needs.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(groups.value) { group in
+                        groupRow(group)
+                    }
+                    Divider()
+                    TextField("New group name (optional)", text: $newName).textFieldStyle(.roundedBorder).disabled(!canEdit)
+                    HStack {
+                        Button(draft.isEmpty ? "Add to selected groups" : "Create group and add agent") {
+                            Task { await run(.groups) }
+                        }
+                        .disabled(!canEdit || (selected.isDisjoint(with: available) && draft.isEmpty))
+                        Button("Skip") {
+                            selected.removeAll()
+                            newName = ""
+                            expanded = false
+                        }.disabled(working)
+                    }
+                }.padding(.top, 6)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task {
+            guard let store = model.store else { return }
+            let c = connection.id, w = workspace.id
+            groups.start(store: store, matches: { $0.table == .appState || $0.table == .access },
+                         load: { try await store.reader.administrationRows(connection: c, workspace: w, list: .groups) })
+            members.start(store: store, matches: { $0.table == .appState || $0.table == .access },
+                          load: { try await store.reader.administrationRows(connection: c, workspace: w, list: .members) })
+            await run(.refresh)
+        }
+        .onDisappear { groups.stop(); members.stop() }
+        .onChange(of: available) { _, ids in selected.formIntersection(ids) }
+    }
+
+    @ViewBuilder private func groupRow(_ group: AdministrationRow) -> some View {
+        switch AgentGroupStatus.status(group, npub: npub) {
+        case .member: LabeledContent(group.title, value: "Member")
+        case .inherited: LabeledContent(group.title, value: "Via another group")
+        case .managed: LabeledContent(group.title, value: "Managed by workspace")
+        case .available:
+            Toggle(group.title, isOn: Binding(get: { selected.contains(group.id) }, set: { checked in
+                if checked { selected.insert(group.id) } else { selected.remove(group.id) }
+            })).toggleStyle(.checkbox).disabled(!canEdit)
+        }
+    }
+
+    private enum Action { case refresh, name, groups }
+
+    private func run(_ action: Action) async {
+        guard !working, model.selectedWorkspaceBoundary == boundary, model.isUnlocked, let manager = model.manager else { return }
+        guard action == .refresh || canEdit else { return }
+        working = true
+        defer { working = false }
+        failure = nil
+        confirmed = false
+        do {
+            switch action {
+            case .refresh:
+                model.loadMembership(force: true)
+                try await manager.refreshAdministration(connection, workspace, list: .members)
+                try await manager.refreshAdministration(connection, workspace, list: .groups)
+            case .name:
+                try await manager.fillAgentName(connection, workspace, npub: npub, name: name)
+            case .groups:
+                try await manager.addAgentToGroups(connection, workspace, npub: npub,
+                                                   selected: selected.intersection(available), newName: draft)
+                selected.removeAll()
+                newName = ""
+            }
+            confirmed = true
+        } catch {
+            failure = action == .refresh
+                ? "Directory unavailable. Saved entries may be out of date. \(error.localizedDescription)"
+                : "Check the directory before retrying. Some changes may have been saved. \(error.localizedDescription)"
+            if action != .refresh {
+                if case ManagementError.savedButNotRefreshed = error { newName = "" }
+                do {
+                    try await manager.refreshAdministration(connection, workspace, list: .members)
+                    try await manager.refreshAdministration(connection, workspace, list: .groups)
+                    confirmed = true
+                } catch { failure = (failure ?? "") + " Refresh to retry." }
+            }
+        }
     }
 }

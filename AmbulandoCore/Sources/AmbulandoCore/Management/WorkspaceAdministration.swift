@@ -9,6 +9,8 @@ public struct AdministrationRow: Codable, Sendable, Equatable, Identifiable {
     public let children: [AdministrationRow]
     public let raw: Data
     public let childGroupIds: [String]
+    /// Optional so saved directories from older builds remain readable.
+    let effectiveMemberNpubs: Set<String>?
     public let filters: [String: [String]]
 
     public var channelPermissions: [String] {
@@ -30,6 +32,7 @@ public struct AdministrationRow: Codable, Sendable, Equatable, Identifiable {
         filters = (object["filters"] as? [String: Any] ?? [:]).reduce(into: [:]) { result, item in if let values = item.value as? [String] { result[item.key] = values } }
         raw = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data()
         childGroupIds = object["child_group_ids"] as? [String] ?? []
+        effectiveMemberNpubs = (object["effective_member_npubs"] as? [String]).map { Set($0) }
         fields = object.reduce(into: [:]) { result, item in
             if let value = item.value as? String { result[item.key] = value }
         }
@@ -189,6 +192,11 @@ extension ScopeChannelManager {
     /// Every write rechecks /me. No stale screen capability authorizes a request. Exact resource authority remains on Tower.
     /// Broader native entry points are conservatively restricted to workspace admins until resource capability projections exist.
     public func administer(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, command: AdministrationCommand) async throws {
+        _ = try await administrationResult(connection, workspace, command: command)
+    }
+
+    /// The caller must use the returned group identity, never a directory match by name.
+    func administrationResult(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, command: AdministrationCommand) async throws -> [String: Any] {
         let request = try command.request()
         let fresh = try await membership(connection, workspace)
         if !fresh.isAdmin {
@@ -213,6 +221,7 @@ extension ScopeChannelManager {
         if case .profile = command {
             try await store.writer.confirmAdministrationProfile(connection: connection.id, workspace: workspace.id, submitted: request.2 ?? Data(), returned: JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]))
         }
+        return result
     }
 }
 
