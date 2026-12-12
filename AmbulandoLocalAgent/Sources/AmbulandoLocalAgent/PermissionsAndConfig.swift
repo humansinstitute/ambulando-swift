@@ -118,6 +118,24 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
 
     public var mode: ProviderMode
     public var modelId: String
+    // Optional for configurations saved before the provider picker remembered separate models.
+    private var previousTinfoilModel: String?
+    private var previousOpenRouterModel: String?
+
+    public func switching(to target: ProviderMode) -> Self {
+        guard target != mode else { return self }
+        var next = self
+        if mode == .managedTinfoil { next.previousTinfoilModel = modelId }
+        if mode == .byoOpenRouter { next.previousOpenRouterModel = modelId }
+        next.mode = target
+        switch target {
+        case .managedTinfoil: next.modelId = next.previousTinfoilModel ?? Self.managedDefault.modelId
+        case .byoOpenRouter: next.modelId = next.previousOpenRouterModel ?? Self().modelId
+        case .byoCLISDK: break
+        }
+        return next
+    }
+
     public var openRouterBaseURL: String
     public var cliKind: BYOCLIKind?
     public var cliExecutablePath: String?

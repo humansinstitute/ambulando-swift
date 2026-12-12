@@ -594,7 +594,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         let paths = PiDurablePaths(nodeExecutable: node, workerScript: fixture, hostPrivateRoot: host)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
         try await engine.setProviderConfig(ProviderConfiguration(
-            mode: .managedTinfoil, modelId: "gpt-oss-120b", tinfoilRelayOrigin: relay.baseURL,
+            mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
             tinfoilGrantId: UUID().uuidString.lowercased()
         ))
         let work = root.appendingPathComponent("work")
@@ -603,6 +603,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertNil(job.errorCode)
         XCTAssertTrue(job.result.contains("Authenticated reply"), job.result)
         let post = try XCTUnwrap(relay.requests.first { $0.method == "POST" })
+        XCTAssertEqual(post.headers["x-tinfoil-model"], "fixture-alternate-model")
         let effects = try engine.db.listSideEffects(status: "completed")
         XCTAssertEqual(effects.count, 1)
         XCTAssertEqual(effects.first?.digest, SHA256Hex.of(post.body))

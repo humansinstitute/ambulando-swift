@@ -4,6 +4,36 @@ import XCTest
 /// Fixtures mirror ambulando-web `docs/contracts/ai-service-v1.md` §3/§6 and `services/ai/src` `account` and `grant_json`
 /// (read at ambulando-web d36edba). They are contract fixtures, not a live relay response.
 final class ManagedRelayModelsTests: XCTestCase {
+    func testSelectedModelsArePerAgentAndSurviveReopeningAndModeChanges() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let path = root.appendingPathComponent("agent.sqlite").path
+        let db = try LocalAgentDatabase(path: path)
+        let other = try LocalAgentDatabase(path: ":memory:")
+        var config = try db.providerConfig()
+        config.modelId = "selected-model"
+        config.tinfoilGrantId = "original"
+        config.tinfoilPayerAccountId = "payer"
+        try db.setProviderConfig(config)
+        XCTAssertEqual(try other.providerConfig(), .managedDefault)
+        let reopened = try LocalAgentDatabase(path: path)
+        let selected = try reopened.providerConfig()
+        XCTAssertEqual(selected.modelId, "selected-model")
+        var open = selected.switching(to: .byoOpenRouter)
+        XCTAssertEqual(open.modelId, ProviderConfiguration().modelId)
+        open.modelId = "byo/other"
+        try reopened.setProviderConfig(open.switching(to: .byoCLISDK))
+        var restored = try db.providerConfig().switching(to: .managedTinfoil)
+        XCTAssertEqual(restored.modelId, "selected-model")
+        XCTAssertEqual(restored.tinfoilGrantId, "original")
+        restored = restored.switching(to: .managedTinfoil)
+        restored.tinfoilGrantId = "renewed"
+        XCTAssertEqual(restored.modelId, "selected-model")
+        XCTAssertEqual(restored.tinfoilPayerAccountId, "payer")
+        XCTAssertEqual(restored.switching(to: .byoOpenRouter).modelId, "byo/other")
+    }
+
     func testAccountProjectionParsesContractShape() throws {
         let json = """
         {"version":1,"account_id":"6f2f0a52-3f6d-4c0e-9d57-0d1d1c6f2a11","owner":{"kind":"person","npub":"npub1x"},"currency":"USD",

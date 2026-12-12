@@ -9,13 +9,13 @@ if (!process.argv[2]) {
   await import('../worker.mjs');
 } else {
   const event = (delta, finish_reason) => 'data: ' + JSON.stringify({
-    id: 'cmpl-test', object: 'chat.completion.chunk', model: 'gpt-oss-120b',
+    id: 'cmpl-test', object: 'chat.completion.chunk', model: 'fixture-alternate-model',
     choices: [{ index: 0, delta, finish_reason }],
   }) + '\n\n';
   const answer = event({ role: 'assistant', content: 'Authenticated reply' }, null)
     + event({}, 'stop') + 'data: [DONE]\n\n';
   const { request, nonce, chunks } = await exchange(process.argv[2], readFileSync(0), answer);
-  assert.equal(request.model, 'gpt-oss-120b');
+  assert.equal(request.model, 'fixture-alternate-model');
   assert(JSON.stringify(request.messages).includes('transport-canary'));
   process.stdout.write(Buffer.concat([nonce, ...chunks]));
 }

@@ -325,7 +325,10 @@ final class MacLocalAgentBridge {
                 loginItem = try? await rootClient.loginItemStatus()
                 if let selectedAgentId, !agents.contains(where: { $0.id == selectedAgentId }) { self.selectedAgentId = nil }
             }
-            state = try await client?.state()
+            let requestedAgent = selectedAgentId
+            let snapshot = try await client?.state()
+            guard requestedAgent == selectedAgentId else { return }
+            state = snapshot
             if let failed = enrolmentError?.workspaceId,
                state?.bindings.contains(where: { $0.workspaceId == failed && $0.enabled && $0.subscriptionId != nil }) == true {
                 enrolmentError = nil
@@ -467,8 +470,10 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    func setProvider(_ config: ProviderConfiguration) async {
-        guard let client else { return }
+    func setProvider(_ config: ProviderConfiguration, for npub: String) async {
+        guard !busy, let client, agentNpub == npub, selectedAgent?.agentNpub == npub else { return }
+        busy = true
+        defer { busy = false }
         do { try await client.setProvider(config); lastError = nil } catch { lastError = Self.describe(error) }
         await refresh()
     }
@@ -531,9 +536,7 @@ final class MacLocalAgentBridge {
             let account = try await model.managedRelayAccount(relayOrigin: relayOrigin)
             relayAccount = account
             let grant = try await model.createManagedRelayGrant(relayOrigin: relayOrigin, agentNpub: npub, days: days)
-            var next = provider
-            next.mode = .managedTinfoil
-            next.modelId = Self.managedModel
+            var next = provider.switching(to: .managedTinfoil)
             next.tinfoilRelayOrigin = relayOrigin
             next.tinfoilGrantId = grant.grantId
             next.tinfoilPayerAccountId = grant.accountId

@@ -11,6 +11,9 @@ struct MacLocalAgentSettingsSection: View {
     @Environment(MacUI.self) private var ui
     var showsAgentKey = true
     @State private var modelId = ""
+    @State private var managedModels: [String]?
+    @State private var catalogueError: String?
+    @State private var catalogueRefresh = 0
     @State private var apiKey = ""
     @State private var taskPrompt = "List the files in this folder and summarise what it is for."
     @State private var taskFolder = ""
@@ -27,7 +30,7 @@ struct MacLocalAgentSettingsSection: View {
                 enrolSection(state)
                 foldersSection(state)
                 internetSection(state)
-                providerSection(state)
+                providerSection(state).disabled(agent.busy)
                 taskSection(state)
             }
         }
@@ -212,13 +215,9 @@ struct MacLocalAgentSettingsSection: View {
         let provider = state.provider
         Section {
             Picker("Model access", selection: Binding(get: { provider.mode }, set: { mode in
-                var next = provider; next.mode = mode
-                if mode == .byoOpenRouter, provider.modelId == ProviderConfiguration.managedDefault.modelId {
-                    next.modelId = ProviderConfiguration().modelId
-                }
-                if mode == .managedTinfoil { next.modelId = ProviderConfiguration.managedDefault.modelId }
+                var next = provider.switching(to: mode)
                 if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = state.installedCLIs.first }
-                Task { await agent.setProvider(next) }
+                Task { await agent.setProvider(next, for: state.health.agentNpub) }
             })) {
                 Text("My OpenRouter key").tag(ProviderMode.byoOpenRouter)
                 Text("Installed CLI").tag(ProviderMode.byoCLISDK)
@@ -227,7 +226,7 @@ struct MacLocalAgentSettingsSection: View {
             switch provider.mode {
             case .byoOpenRouter:
                 TextField("Model", text: $modelId, prompt: Text(provider.modelId))
-                    .onSubmit { saveModel(provider) }.onAppear { if modelId.isEmpty { modelId = provider.modelId } }
+                    .onSubmit { saveModel(state) }.onAppear { modelId = provider.modelId }
                 if state.openRouterKeyStored {
                     LabeledContent("API key", value: "Stored in the helper's Keychain")
                     Button("Remove key", role: .destructive) { Task { await agent.clearOpenRouterKey() } }
@@ -236,14 +235,14 @@ struct MacLocalAgentSettingsSection: View {
                     Button("Save key") { let key = apiKey; apiKey = ""; Task { await agent.saveOpenRouterKey(key) } }
                         .disabled(apiKey.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("localAgent.saveKey")
                 }
-                Button("Use model") { saveModel(provider) }.disabled(modelId.isEmpty || modelId == provider.modelId)
+                Button("Use model") { saveModel(state) }.disabled(modelId.isEmpty || modelId == provider.modelId)
             case .byoCLISDK:
                 if state.installedCLIs.isEmpty {
                     Text("No Claude Code or Codex command was found in ~/.local/bin, /opt/homebrew/bin, /usr/local/bin or ~/.bun/bin.")
                         .font(.amb(.caption)).foregroundStyle(Amb.destructive)
                 } else {
                     Picker("CLI", selection: Binding(get: { provider.cliKind ?? state.installedCLIs[0] }, set: { kind in
-                        var next = provider; next.cliKind = kind; Task { await agent.setProvider(next) }
+                        var next = provider; next.cliKind = kind; Task { await agent.setProvider(next, for: state.health.agentNpub) }
                     })) {
                         ForEach(state.installedCLIs, id: \.self) { Text($0 == .claudeCode ? "Claude Code" : "Codex").tag($0) }
                     }
@@ -257,6 +256,48 @@ struct MacLocalAgentSettingsSection: View {
     }
 
     @ViewBuilder private func managedPreview(_ state: LocalAgentStateSnapshot) -> some View {
+        let current = state.provider.modelId
+        let options = managedModels ?? []
+        Picker("Tinfoil model", selection: Binding(get: { current }, set: { choice in
+            guard choice != current, options.contains(choice) else { return }
+            var next = state.provider
+            next.modelId = choice
+            Task { await agent.setProvider(next, for: state.health.agentNpub) }
+        })) {
+            if !options.contains(current) { Text(current).tag(current).disabled(true) }
+            ForEach(options, id: \.self) { id in Text(id).tag(id) }
+        }
+        .disabled(options.isEmpty)
+        .accessibilityIdentifier("localAgent.tinfoilModel")
+        .task(id: catalogueRefresh) {
+            managedModels = nil
+            catalogueError = nil
+            do {
+                let list = try await ManagedRelayPayerClient.activeModels(origin: agent.relayOrigin)
+                if !Task.isCancelled { managedModels = list }
+            } catch {
+                if !Task.isCancelled { catalogueError = "Couldn’t refresh Tinfoil models. Your saved choice is unchanged." }
+            }
+        }
+        HStack {
+            if let catalogueError {
+                errorRow(catalogueError)
+            } else if let managedModels {
+                if managedModels.isEmpty {
+                    errorRow("No models are enabled on this relay.")
+                } else if !managedModels.contains(current) {
+                    errorRow("Your saved model is unavailable. Choose an enabled model.")
+                } else {
+                    Text(managedModels.count == 1 ? "Only one model is enabled on this relay." : "Changes apply to this agent’s next request.")
+                        .font(.amb(.caption)).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Checking available models…").font(.amb(.caption)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Refresh models") { catalogueRefresh += 1 }
+                .disabled(managedModels == nil && catalogueError == nil)
+        }
         Text("Development preview: no checkout. You sign a spending grant for this agent; usage is metered against test credit on your account.")
             .font(.amb(.caption)).foregroundStyle(.secondary)
         LabeledContent("Relay", value: agent.relayOrigin)
@@ -281,9 +322,9 @@ struct MacLocalAgentSettingsSection: View {
         }
     }
 
-    private func saveModel(_ provider: ProviderConfiguration) {
-        var next = provider; next.modelId = modelId.trimmingCharacters(in: .whitespaces)
-        Task { await agent.setProvider(next) }
+    private func saveModel(_ state: LocalAgentStateSnapshot) {
+        var next = state.provider; next.modelId = modelId.trimmingCharacters(in: .whitespaces)
+        Task { await agent.setProvider(next, for: state.health.agentNpub) }
     }
 
     // MARK: First task

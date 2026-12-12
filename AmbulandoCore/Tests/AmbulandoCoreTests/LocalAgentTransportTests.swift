@@ -40,6 +40,38 @@ final class LocalAgentTransportTests: XCTestCase {
         XCTAssertEqual(transport.recorded.filter { $0.httpMethod == "POST" }.count, 1)
     }
 
+    func testPublicManagedModelsUseOnlyTheApprovedRelayAndItsActiveTariffs() async throws {
+        let origin = ManagedRelayPayerClient.origin
+        let transport = StubTransport { request in
+            XCTAssertEqual(request.url?.absoluteString, origin + "/v1/tariffs")
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertFalse(request.httpShouldHandleCookies)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return (200, ["version": 1, "tariffs": [["model": "z-model"], ["model": "a/model"], ["model": "a/model"]]])
+        }
+        let ids = try await ManagedRelayPayerClient.activeModels(origin: origin, transport: transport)
+        XCTAssertEqual(ids, ["a/model", "z-model"])
+        do {
+            _ = try await ManagedRelayPayerClient.activeModels(origin: "https://untrusted.example", transport: transport)
+            XCTFail("Requested models from a different relay")
+        } catch { XCTAssertEqual(error as? TowerError, .unsafeOrigin) }
+        XCTAssertEqual(transport.recorded.count, 1)
+
+        let empty = StubTransport { _ in (200, ["version": 1, "tariffs": []]) }
+        let none = try await ManagedRelayPayerClient.activeModels(origin: origin, transport: empty)
+        XCTAssertEqual(none, [])
+        for invalid in [
+            StubTransport { _ in (200, ["version": 2, "tariffs": [["model": "unknown"]]]) },
+            StubTransport { _ in (200, ["version": 1, "tariffs": [["model": "bad\nheader"]]]) },
+            StubTransport { _ in (503, [:]) },
+        ] {
+            do {
+                _ = try await ManagedRelayPayerClient.activeModels(origin: origin, transport: invalid)
+                XCTFail("Accepted an unavailable or malformed model list")
+            } catch {}
+        }
+    }
+
     func testManagedRelaySignsOnlyExactPayerRoutes() async throws {
         let identity = try await makeIdentity()
         let transport = StubTransport { _ in (200, [:]) }

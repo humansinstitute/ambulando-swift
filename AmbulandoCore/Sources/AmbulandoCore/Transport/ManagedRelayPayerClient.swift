@@ -4,6 +4,37 @@ import Foundation
 public struct ManagedRelayPayerClient: Sendable {
     public static let origin = "https://ambulando-ai.a.otherstuff.ai"
 
+    private static let catalogueTransport = URLSessionTransport(timeout: 12)
+
+    /// Only active tariffs admit managed requests. This read needs neither a payer nor a grant.
+    public static func activeModels(origin: String) async throws -> [String] {
+        try await activeModels(origin: origin, transport: catalogueTransport)
+    }
+
+    static func activeModels(origin: String, transport: any HTTPTransport) async throws -> [String] {
+        let relay = try TowerOrigin(origin)
+        guard relay.description == Self.origin else { throw TowerError.unsafeOrigin }
+        var request = URLRequest(url: relay.url.appending(path: "v1/tariffs"))
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await transport.send(request)
+        guard response.statusCode == 200 else {
+            throw ManagedRelayRequestError(status: response.statusCode, code: "model_list_unavailable")
+        }
+        struct Catalogue: Decodable {
+            struct Tariff: Decodable { let model: String }
+            let version: Int
+            let tariffs: [Tariff]
+        }
+        let valid = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/:")
+        guard let catalogue = try? JSONDecoder().decode(Catalogue.self, from: data), catalogue.version == 1,
+              catalogue.tariffs.allSatisfy({ !$0.model.isEmpty && $0.model.utf8.count <= 256 &&
+                  $0.model.unicodeScalars.allSatisfy(valid.contains) }) else {
+            throw TowerError.malformed("managed model list")
+        }
+        return Set(catalogue.tariffs.map(\.model)).sorted()
+    }
+
     let signer: any EventSigner
     let expectedNpub: String
     let transport: any HTTPTransport
