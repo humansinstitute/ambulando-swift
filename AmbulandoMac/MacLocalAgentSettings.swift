@@ -143,6 +143,7 @@ struct MacLocalAgentSettingsSection: View {
                 Button(enrolled ? "Re-enrol in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
                     .disabled(agent.busy || !model.isUnlocked || state.health.desiredState != .enabled)
                     .accessibilityIdentifier("localAgent.enrol")
+                if let failure = agent.enrolmentError, failure.workspaceId == workspace.id { errorRow(failure.message) }
             }
         } header: { Text("Workspace") } footer: {
             Text("The agent only acts in workspaces you enrol it in, on requests signed by you.")

@@ -135,7 +135,9 @@ public struct SignedTriggerMessage: Codable, Sendable, Equatable {
     public let id: String
     public let workspace_id: String
     public let channel_id: String
-    public let thread_id: String
+    /// Tower sends null for a message outside any thread. Such a message decodes (so one row cannot poison a context or
+    /// its window) but is never admitted: a reply needs a verified thread route.
+    public let thread_id: String?
     public let thread_source_message_id: String?
     public let body: String
     public let created_at: String
@@ -186,8 +188,8 @@ public struct TriggerTaskDescriptor: Codable, Sendable, Equatable {
 }
 
 /// `GET /agent-notifications/{id}/context`: `{notification, policy, channel, thread?, trigger: {type, …}, window?}`.
-/// Only message and task triggers are hydrated; other trigger types (documents, invocations) leave both nil and are
-/// suppressed as unsupported by the engine.
+/// Only message and task triggers are hydrated; other trigger types (task comments, documents, invocations) leave both
+/// nil and are suppressed as unsupported by the engine.
 public struct NotificationContextPayload: Codable, Sendable, Equatable {
     public struct Trigger: Codable, Sendable, Equatable {
         public let type: String
@@ -204,7 +206,8 @@ public struct NotificationContextPayload: Codable, Sendable, Equatable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             type = try c.decode(String.self, forKey: .type)
             message = type == "message" ? try c.decode(SignedTriggerMessage.self, forKey: .message) : nil
-            task = type == "task" || type == "task_comment" ? try c.decode(TriggerTaskDescriptor.self, forKey: .task) : nil
+            // Only a task trigger can be an assignment. Task comments (and documents, invocations) are not run as work.
+            task = type == "task" ? try c.decode(TriggerTaskDescriptor.self, forKey: .task) : nil
         }
     }
     public struct Window: Codable, Sendable, Equatable {
@@ -252,7 +255,7 @@ public enum InstructionVerifier {
         allowUnmentionedDirect: Bool
     ) -> Result<String, LocalAgentError> {
         guard isLowercaseUUID(message.id),
-              isLowercaseUUID(message.thread_id),
+              let threadId = message.thread_id, isLowercaseUUID(threadId),
               message.workspace_id == expectedWorkspaceId,
               isLowercaseUUID(message.channel_id),
               (message.record_state ?? "active") == "active",

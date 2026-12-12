@@ -31,6 +31,9 @@ final class MacLocalAgentBridge {
     private(set) var reachability: Reachability = .unknown
     private(set) var state: LocalAgentStateSnapshot?
     private(set) var lastError: String?
+    /// The last enrolment failure, for the workspace it happened in only. Cleared by a later success, by switching agent,
+    /// and once that workspace shows up enrolled (for example after the helper was replaced or retried elsewhere).
+    private(set) var enrolmentError: (workspaceId: String, message: String)?
     private(set) var notice: String?
     private(set) var busy = false
     private(set) var taskRunning = false
@@ -323,6 +326,10 @@ final class MacLocalAgentBridge {
                 if let selectedAgentId, !agents.contains(where: { $0.id == selectedAgentId }) { self.selectedAgentId = nil }
             }
             state = try await client?.state()
+            if let failed = enrolmentError?.workspaceId,
+               state?.bindings.contains(where: { $0.workspaceId == failed && $0.enabled && $0.subscriptionId != nil }) == true {
+                enrolmentError = nil
+            }
             connectedHelperBundlePath = descriptor.helperBundlePath
             reachability = .connected
         } catch {
@@ -352,7 +359,7 @@ final class MacLocalAgentBridge {
 
     func select(agentId: String?) async {
         selectedAgentId = agentId == "primary" ? nil : agentId
-        state = nil; lastTask = nil; lastError = nil; notice = nil
+        state = nil; lastTask = nil; lastError = nil; enrolmentError = nil; notice = nil
         await refresh()
     }
 
@@ -405,12 +412,13 @@ final class MacLocalAgentBridge {
         guard let client, let npub = agentNpub else { lastError = "Start the local agent first."; return }
         guard !busy else { return }
         busy = true; defer { busy = false }
-        lastError = nil; notice = nil
+        lastError = nil; notice = nil; enrolmentError = nil
+        let workspaceId = model.selectedWorkspace?.id ?? ""
         do {
             let target = try await model.addLocalAgentMember(agentNpub: npub)
             _ = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub])
             notice = "Enrolled. Mention the agent in this workspace to give it work."
-        } catch { lastError = Self.describeEnrolment(error) }
+        } catch { enrolmentError = (workspaceId, Self.describeEnrolment(error)) }
         await refresh()
     }
 

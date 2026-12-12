@@ -5,7 +5,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.3.0"
+    public static let hostVersion = "1.4.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -225,6 +225,8 @@ public actor LocalAgentHostEngine {
             }
             do {
                 let hadWork = try await runSingleCycle()
+                // A failure is reported only while it lasts; the next good cycle clears it.
+                lastError = nil
                 backoffSeconds = 1.0
                 if !hadWork {
                     try? await Task.sleep(for: .seconds(2))
@@ -382,6 +384,7 @@ public actor LocalAgentHostEngine {
         updated.enabled = true
         try db.saveBinding(updated)
         try db.setSetting(pendingKey, value: "")
+        lastError = nil
         db.log("info", category: "enrollment", "Enrolled agent \(identity.npub) on workspace \(updated.workspaceId) (subscription \(sub.subscription_id), \(sub.created == true ? "created" : "recovered")).")
         return updated
     }
@@ -540,10 +543,12 @@ public actor LocalAgentHostEngine {
                 return false
 
             case .success(let eventId):
+                // verifyChatTrigger only succeeds for a message with a lowercase UUID thread.
+                guard let threadId = message.thread_id else { return false }
                 let triggerRecord: [String: String] = [
                     "target_kind": "chat",
                     "channel_id": message.channel_id,
-                    "thread_id": message.thread_id,
+                    "thread_id": threadId,
                     "message_id": message.id,
                     "origin_notification_id": envelope.id,
                 ]
@@ -568,7 +573,8 @@ public actor LocalAgentHostEngine {
             }
         }
 
-        if let task = context.trigger_task {
+        // Only an assignment runs a task; a mention on a task the agent is assigned to is not a new instruction.
+        if let task = context.trigger_task, (context.kind ?? envelope.kind) == "task_assigned", envelope.kind == "task_assigned" {
             switch InstructionVerifier.verifyTaskTrigger(
                 task: task,
                 authorNpub: task.created_by_actor_npub ?? context.notification?.author_npub ?? envelope.author_npub,

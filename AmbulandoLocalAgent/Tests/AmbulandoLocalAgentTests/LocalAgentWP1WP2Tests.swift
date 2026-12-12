@@ -1752,8 +1752,9 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         let health = try decoder.decode(AgentHealthSnapshot.self, from: Data(old.utf8))
         XCTAssertNil(health.build, "The app treats a helper that reports no build as stale and replaces it.")
         XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare(health.version, options: .numeric), .orderedDescending)
-        // Build 248's helper reported 1.2.0; this build's enrolment rules differ, so its version must replace that helper too.
+        // Helpers from builds 248 (1.2.0) and 249 (1.3.0) behave differently, so this version must replace them too.
         XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.2.0", options: .numeric), .orderedDescending)
+        XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.3.0", options: .numeric), .orderedDescending)
     }
 
     func testRevokedConsumerFailsClosedUntilTheOwnerRemovesTheEnrolment() async throws {
@@ -1833,6 +1834,145 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         XCTAssertEqual(again.id, a.id)
         XCTAssertEqual(again.consumerId, a.consumerId)
         XCTAssertEqual(try engine.db.listBindings().count, 2)
+    }
+
+    /// A Tower intake fake: one page of envelopes, a context per notification id, and the recorded acks.
+    private final class Intake: @unchecked Sendable {
+        private let lock = NSLock()
+        private var acks: [(id: String, outcome: String, code: String?)] = []
+        func ack(_ id: String, _ body: Data) {
+            let o = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            lock.lock(); defer { lock.unlock() }; acks.append((id, o["outcome"] as? String ?? "", o["code"] as? String))
+        }
+        var recorded: [(id: String, outcome: String, code: String?)] { lock.lock(); defer { lock.unlock() }; return acks }
+    }
+
+    private func runIntake(_ engine: LocalAgentHostEngine, workspaceId: String, owner: String,
+                           envelopes: [[String: Any]], contexts: [String: Data]) async throws -> (admitted: Int, acks: [(id: String, outcome: String, code: String?)]) {
+        let agent = engine.identity.npub
+        let intake = Intake(), subs = FakeSubscriptions()
+        let page = try JSONSerialization.data(withJSONObject: ["has_more": false, "next_cursor": "after", "notifications": envelopes])
+        let server = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agent, "kind": "agent"]]) }
+            if path.hasSuffix("/access-profile") { return .json(200, ["actor_npub": agent, "profile": "notification_only"]) }
+            if path.hasSuffix("/subscriptions") {
+                let consumer = ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any])?["consumer_id"] as? String ?? ""
+                let answer = subs.handle(consumerId: consumer, recipient: agent)
+                return .json(answer.status, answer.body)
+            }
+            if path.hasSuffix("/agent-notifications"), req.method == "GET" { return .json(200, (try? JSONSerialization.jsonObject(with: page)) ?? [:]) }
+            let parts = path.split(separator: "/").map(String.init)
+            if path.hasSuffix("/context"), let id = parts.dropLast().last, let data = contexts[id] {
+                return .json(200, (try? JSONSerialization.jsonObject(with: data)) ?? [:])
+            }
+            if path.hasSuffix("/ack"), let id = parts.dropLast().last { intake.ack(id, req.body); return .json(200, ["outcome": "ok"]) }
+            return .json(404, ["error": "not_found", "path": path])
+        }
+        let binding = try await engine.enrollWorkspace(request(server.baseURL, workspaceId, agent, trusted: [owner]))
+        let admitted = try await engine.pollAndAdmit(binding: binding)
+        return (admitted, intake.recorded)
+    }
+
+    private func envelope(_ id: String, kind: String, type: String, sourceId: String, channel: String, thread: Any = NSNull(), task: Any = NSNull(), author: String) -> [String: Any] {
+        ["id": id, "seq": 1, "kind": kind, "reason": "canonical_mention", "state": "active",
+         "source": ["type": type, "id": sourceId, "version": 1, "channel_id": channel, "thread_id": thread, "task_id": task, "doc_id": NSNull()],
+         "author_npub": author, "occurred_at": "2026-12-12T02:00:00.000Z", "origin_notification_id": NSNull()]
+    }
+
+    func testNullThreadDecodesButIsNeverAdmitted() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let ownerScalar = Data(repeating: 9, count: 32)
+        let owner = NostrKeys.npub(publicKeyHex: Data(try P256K.Schnorr.PrivateKey(dataRepresentation: ownerScalar).xonly.bytes).hexString)!
+        let ws = UUID().uuidString.lowercased(), channel = UUID().uuidString.lowercased(), messageId = UUID().uuidString.lowercased()
+        let notification = UUID().uuidString.lowercased()
+        // A correctly signed mention that Tower serves with thread_id null (no reply route).
+        var message = try makeSignedChatMessage(authorScalar: ownerScalar, workspaceId: ws, channelId: channel, threadId: "unused", messageId: messageId,
+                                                body: "@[A](mention:agent:\(agent)) go", mentionedAgentNpub: agent, rootWithoutThreadTag: true)
+        message["thread_id"] = NSNull(); message["thread_source_message_id"] = NSNull()
+        var context = towerMessageContext(id: notification, kind: "chat_mention", channel: ["id": channel, "workspace_id": ws, "kind": "channel"], message: message, window: [message])
+        context["thread"] = NSNull()
+        let decoded = try JSONDecoder().decode(NotificationContextPayload.self, from: JSONSerialization.data(withJSONObject: context))
+        XCTAssertNil(decoded.trigger_message?.thread_id)
+        XCTAssertEqual(decoded.transcript?.count, 1, "A null-thread row in the window does not fail the whole context.")
+        guard case .failure = InstructionVerifier.verifyChatTrigger(message: decoded.trigger_message!, channel: decoded.channel, expectedWorkspaceId: ws,
+                                                                     agentNpub: agent, trustedAuthors: [owner], allowUnmentionedDirect: false) else {
+            return XCTFail("A trigger without a thread route is refused even with a valid signature.")
+        }
+
+        let result = try await runIntake(engine, workspaceId: ws, owner: owner,
+                                         envelopes: [envelope(notification, kind: "chat_mention", type: "message", sourceId: messageId, channel: channel, author: owner)],
+                                         contexts: [notification: try JSONSerialization.data(withJSONObject: context)])
+        XCTAssertEqual(result.admitted, 0)
+        XCTAssertEqual(result.acks.map(\.outcome), ["suppressed"])
+        XCTAssertEqual(result.acks.first?.code, "invalid_instruction")
+        XCTAssertTrue(try engine.db.listJobs(limit: 5).isEmpty)
+    }
+
+    func testTaskCommentAndTaskMentionAreSuppressedNotRunAsAssignments() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let owner = "npub1owner"
+        let ws = UUID().uuidString.lowercased(), channel = UUID().uuidString.lowercased(), task = UUID().uuidString.lowercased()
+        let commentNote = UUID().uuidString.lowercased(), mentionNote = UUID().uuidString.lowercased()
+        let assignedTask: [String: Any] = ["id": task, "workspace_id": ws, "channel_id": channel, "scope_id": UUID().uuidString.lowercased(), "title": "T",
+                                           "description": "d", "state": "ready", "priority": NSNull(), "assigned_to_npub": agent, "row_version": 1]
+        var commentContext = towerTaskContext(id: commentNote, author: owner, channel: ["id": channel, "workspace_id": ws, "kind": "channel"], task: assignedTask)
+        commentContext["trigger"] = ["type": "task_comment", "task": assignedTask,
+                                     "comment": ["id": UUID().uuidString.lowercased(), "body": "@agent please", "author_npub": owner, "mentions": [], "created_at": "2026-12-12T02:00:00.000Z"]]
+        var mentionContext = towerTaskContext(id: mentionNote, author: owner, channel: ["id": channel, "workspace_id": ws, "kind": "channel"], task: assignedTask)
+        mentionContext["notification"] = envelope(mentionNote, kind: "task_mention", type: "task", sourceId: task, channel: channel, task: task, author: owner)
+
+        let decoded = try JSONDecoder().decode(NotificationContextPayload.self, from: JSONSerialization.data(withJSONObject: commentContext))
+        XCTAssertEqual(decoded.trigger.type, "task_comment")
+        XCTAssertNil(decoded.trigger_task)
+
+        let result = try await runIntake(engine, workspaceId: ws, owner: owner, envelopes: [
+            envelope(commentNote, kind: "task_comment_mention", type: "task_comment", sourceId: UUID().uuidString.lowercased(), channel: channel, task: task, author: owner),
+            envelope(mentionNote, kind: "task_mention", type: "task", sourceId: task, channel: channel, task: task, author: owner),
+        ], contexts: [commentNote: try JSONSerialization.data(withJSONObject: commentContext), mentionNote: try JSONSerialization.data(withJSONObject: mentionContext)])
+        XCTAssertEqual(result.admitted, 0)
+        XCTAssertEqual(result.acks.map(\.outcome), ["suppressed", "suppressed"])
+        XCTAssertEqual(Set(result.acks.compactMap(\.code)), ["unsupported_kind"])
+        XCTAssertTrue(try engine.db.listJobs(limit: 5).isEmpty, "Neither runs the task the agent is assigned to.")
+    }
+
+    func testEnrolmentPreservesAgentProfileProviderGrantFoldersAndInternet() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+        let folder = root.appendingPathComponent("code", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let profile = try engine.identity.signProfile(content: LocalAgentProfile(name: "Socrates", about: "Mac agent").merging(into: "{}"), createdAt: 1_800_000_000)
+        try engine.db.saveJSON(profile, key: "nostr_profile_event")
+        try await engine.setProviderConfig(ProviderConfiguration(mode: .managedTinfoil, modelId: ProviderConfiguration.managedDefault.modelId,
+                                                           tinfoilRelayOrigin: "https://relay.example", tinfoilGrantId: "grant-123", tinfoilPayerAccountId: "acct-9"))
+        try await engine.setFolderGrants([FolderGrant(path: folder.path, mode: .readWrite)])
+        _ = try await engine.setInternetPermission(.hours24)
+        func snapshot() throws -> (String, String?, ProviderConfiguration, [FolderGrant], InternetPermissionMode) {
+            (engine.identity.npub, try engine.db.loadJSON(NostrEvent.self, key: "nostr_profile_event").map { "\($0.id)|\($0.sig)|\($0.content)" },
+             try engine.db.providerConfig(), try engine.db.folderGrants(), try engine.db.internetGrant().mode)
+        }
+        let before = try snapshot()
+
+        let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        subs.revoke(consumerId: first.consumerId)
+        do { _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"])); XCTFail("revoked") } catch {}
+
+        let after = try snapshot()
+        XCTAssertEqual(after.0, before.0, "Same agent key.")
+        XCTAssertEqual(after.1, before.1, "Same saved Nostr profile (name Socrates).")
+        let savedName = try await engine.savedProfile()?.name
+        XCTAssertEqual(savedName, "Socrates")
+        XCTAssertEqual(after.2, before.2, "Same provider and spending grant.")
+        XCTAssertEqual(after.2.tinfoilGrantId, "grant-123")
+        XCTAssertEqual(after.3, before.3, "Same folder grants.")
+        XCTAssertEqual(after.4, before.4, "Same internet permission.")
     }
 
     func testTowerContextShapesHydrateMessageAndTaskTriggers() throws {
