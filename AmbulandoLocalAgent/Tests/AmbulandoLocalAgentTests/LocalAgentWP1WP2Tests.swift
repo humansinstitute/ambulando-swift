@@ -19,6 +19,9 @@ private final class LocalHTTPTestServer: @unchecked Sendable {
         let contentType: String
         let body: Data
 
+        var routerHost: String?
+        var responseNonce: String?
+
         static func json(_ status: Int = 200, _ object: Any) -> HTTPResponse {
             let data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
             return HTTPResponse(status: status, contentType: "application/json", body: data)
@@ -35,7 +38,7 @@ private final class LocalHTTPTestServer: @unchecked Sendable {
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "test.http.server")
-    private let handler: @Sendable (RecordedRequest) -> HTTPResponse
+    private let handler: @Sendable (RecordedRequest) async -> HTTPResponse
     private let lock = NSLock()
     private var _requests: [RecordedRequest] = []
     private(set) var port: UInt16 = 0
@@ -43,7 +46,7 @@ private final class LocalHTTPTestServer: @unchecked Sendable {
     var baseURL: String { "http://127.0.0.1:\(port)" }
     var requests: [RecordedRequest] { lock.lock(); defer { lock.unlock() }; return _requests }
 
-    init(handler: @escaping @Sendable (RecordedRequest) -> HTTPResponse) throws {
+    init(handler: @escaping @Sendable (RecordedRequest) async -> HTTPResponse) throws {
         self.handler = handler
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
@@ -116,11 +119,15 @@ private final class LocalHTTPTestServer: @unchecked Sendable {
                         body: Data(buf[bodyStart..<(bodyStart + contentLength)])
                     )
                     self.lock.lock(); self._requests.append(recorded); self.lock.unlock()
-                    let resp = self.handler(recorded)
-                    let head = "HTTP/1.1 \(resp.status) OK\r\nContent-Type: \(resp.contentType)\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n\r\n"
-                    var out = Data(head.utf8)
-                    out.append(resp.body)
-                    conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                    Task {
+                        let resp = await self.handler(recorded)
+                        let router = resp.routerHost.map { "Tinfoil-Router-Host: \($0)\r\n" } ?? ""
+                        let nonce = resp.responseNonce.map { "Ehbp-Response-Nonce: \($0)\r\n" } ?? ""
+                        let head = "HTTP/1.1 \(resp.status) OK\r\nContent-Type: \(resp.contentType)\r\nContent-Length: \(resp.body.count)\r\n\(router)\(nonce)Connection: close\r\n\r\n"
+                        var out = Data(head.utf8)
+                        out.append(resp.body)
+                        conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+                    }
                     return
                 }
             }
@@ -488,12 +495,94 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
 
     // MARK: WP1 — Managed Tinfoil Relay Seam (Aligned with ai-service-v1.md)
 
+    func testManagedTinfoilAuthenticatedStreamingRoundTrip() async throws {
+        let root = try makeTempDir("managed-round-trip")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("host-private")
+        let runtime = try XCTUnwrap(PiDurablePaths.locateDefault(hostPrivateRoot: host))
+        let fixture = runtime.workerScript.deletingLastPathComponent().appendingPathComponent("test/local-transport.mjs")
+        let node = runtime.nodeExecutable
+        let relay = try LocalHTTPTestServer { req in
+            if req.method == "GET" {
+                return .init(status: 200, contentType: "application/octet-stream", body: Data([1]),
+                             routerHost: "router-0.tinfoil.sh")
+            }
+            XCTAssertNil(req.body.range(of: Data("transport-canary".utf8)))
+            guard let key = req.headers["ehbp-encapsulated-key"] else { return .json(400, [:]) }
+            let peer = Process()
+            peer.executableURL = node
+            peer.arguments = [fixture.path, key]
+            let input = Pipe(), output = Pipe()
+            peer.standardInput = input
+            peer.standardOutput = output
+            do {
+                try peer.run()
+                try input.fileHandleForWriting.write(contentsOf: req.body)
+                try input.fileHandleForWriting.close()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                peer.waitUntilExit()
+                guard peer.terminationStatus == 0, data.count > 32 else { return .json(500, [:]) }
+                return .init(status: 200, contentType: "text/event-stream", body: Data(data.dropFirst(32)),
+                             responseNonce: data.prefix(32).map { String(format: "%02x", $0) }.joined())
+            } catch {
+                XCTFail(error.localizedDescription)
+                return .json(500, [:])
+            }
+        }
+        let paths = PiDurablePaths(nodeExecutable: node, workerScript: fixture, hostPrivateRoot: host)
+        let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .managedTinfoil, modelId: "gpt-oss-120b", tinfoilRelayOrigin: relay.baseURL,
+            tinfoilGrantId: UUID().uuidString.lowercased()
+        ))
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let job = try await engine.runLocalFolderTask(prompt: "transport-canary", folderPath: work.path)
+        XCTAssertNil(job.errorCode)
+        XCTAssertTrue(job.result.contains("Authenticated reply"), job.result)
+        let post = try XCTUnwrap(relay.requests.first { $0.method == "POST" })
+        let effects = try engine.db.listSideEffects(status: "completed")
+        XCTAssertEqual(effects.count, 1)
+        XCTAssertEqual(effects.first?.digest, SHA256Hex.of(post.body))
+        XCTAssertEqual(effects.first?.id, post.headers["x-ambulando-call-id"])
+        await engine.shutdown()
+    }
+
     func testManagedTinfoilRelayHeadersSigningAndInsufficientCreditHandling() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["AMBULANDO_TEST_PUBLIC_ATTESTATION"] == "1")
+        try await exerciseManagedRelay(publicAttestation: true)
+    }
+
+    func testManagedTinfoilRejectsInvalidAttestationBeforeDispatch() async throws {
+        try await exerciseManagedRelay(publicAttestation: false)
+    }
+
+    private func exerciseManagedRelay(publicAttestation: Bool) async throws {
         let root = try makeTempDir("wp1-tinfoil-seam")
         defer { try? FileManager.default.removeItem(at: root) }
         let grantId = UUID().uuidString.lowercased()
 
         let mockRelay = try LocalHTTPTestServer { req in
+            let auth = req.headers["authorization"] ?? ""
+            let event = Data(base64Encoded: String(auth.dropFirst(6))).flatMap { try? JSONDecoder().decode(NostrEvent.self, from: $0) }
+            XCTAssertTrue(auth.hasPrefix("Nostr "))
+            XCTAssertTrue(event?.tags.contains(["method", req.method]) == true)
+            if req.method == "GET" {
+                XCTAssertNil(req.headers["x-ambulando-grant-id"])
+                XCTAssertTrue(req.body.isEmpty)
+                XCTAssertFalse(event?.tags.contains(where: { $0.first == "payload" }) ?? true)
+                guard publicAttestation, req.pathAndQuery.hasPrefix("/v1/relay/router-attestation?nonce="),
+                      let url = URL(string: "https://atc.tinfoil.sh" + req.pathAndQuery.dropFirst("/v1/relay".count)),
+                      let (data, response) = try? await URLSession.shared.data(from: url),
+                      let http = response as? HTTPURLResponse else { return .json(200, [:]) }
+                return .init(status: http.statusCode, contentType: "application/octet-stream", body: data,
+                             routerHost: http.value(forHTTPHeaderField: "Tinfoil-Router-Host"))
+            }
+            XCTAssertTrue(publicAttestation)
+            XCTAssertTrue(event?.tags.contains(["payload", SHA256Hex.of(req.body)]) == true)
+            XCTAssertNotNil(req.headers["ehbp-encapsulated-key"])
+            XCTAssertNotNil(req.headers["x-tinfoil-enclave-url"])
+            XCTAssertNil(req.body.range(of: Data("Hello managed Tinfoil".utf8)))
             XCTAssertEqual(req.pathAndQuery, "/v1/relay/v1/chat/completions")
             XCTAssertTrue(req.headers["authorization"]?.hasPrefix("Nostr ") == true)
             XCTAssertEqual(req.headers["x-ambulando-grant-id"], grantId)
@@ -519,13 +608,20 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         ))
 
         let job = try await engine.runLocalFolderTask(prompt: "Hello managed Tinfoil", folderPath: workDir.path)
+        XCTAssertTrue(mockRelay.requests.contains { $0.method == "GET" })
+        if !publicAttestation {
+            XCTAssertTrue(mockRelay.requests.allSatisfy { $0.method == "GET" })
+            XCTAssertEqual(job.errorCode, "managed_attestation_failed")
+            await engine.shutdown()
+            return
+        }
         XCTAssertEqual(job.errorCode, "insufficient_credit", "job=\(job.status) result=\(job.result)")
         let effects = try engine.db.listSideEffects(status: "rejected")
         XCTAssertEqual(effects.count, 1)
         if let first = effects.first {
             XCTAssertTrue(first.result.contains("insufficient_credit"))
         }
-        XCTAssertEqual(mockRelay.requests.count, 1)
+        XCTAssertEqual(mockRelay.requests.filter { $0.method == "POST" }.count, 1)
         await engine.shutdown()
     }
 

@@ -8,6 +8,7 @@
 //   host -> worker: probe | start | gw_head | gw_chunk | gw_end | gw_error | tool_res | internet_revoked | cancel
 //   worker -> host: hello | probe_result | gw_req | gw_abort | tool_req | tool_event | progress | result | cancelled | fatal
 
+import { managedBridge } from './managed.mjs';
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
@@ -78,6 +79,8 @@ function probeInfo(gatewayPort) {
 // Loopback inference gateway (pi-ai -> 127.0.0.1 -> stdio -> Swift host)
 const pendingGateway = new Map(); // id -> { res }
 let nextGatewayId = 1;
+const managed = managedBridge(frame => send(frame), () => nextGatewayId++);
+let managedModel;
 let gatewayRequests = 0;
 
 function startGateway() {
@@ -103,8 +106,12 @@ function startGateway() {
     });
     req.on('end', () => {
       if (rejected) return;
-      const id = nextGatewayId++;
       gatewayRequests += 1;
+      if (managedModel !== undefined) {
+        void managed.complete(Buffer.concat(chunks).toString('utf8'), managedModel, res);
+        return;
+      }
+      const id = nextGatewayId++;
       pendingGateway.set(id, { res });
       res.on('close', () => {
         if (pendingGateway.delete(id)) send({ t: 'gw_abort', id });
@@ -690,6 +697,7 @@ rl.on('line', (line) => {
     setTimeout(() => process.exit(0), 20);
   } else if (frame.t === 'start' && !started) {
     started = true;
+    if (frame.run?.managedTinfoil) managedModel = frame.run.model.id;
     executeRun(frame.run || {}, port).then(
       (result) => {
         if (result.status === 'cancelled') send({ t: 'cancelled', result });
@@ -703,7 +711,8 @@ rl.on('line', (line) => {
       setTimeout(() => process.exit(0), 50);
     });
   } else if (frame.t?.startsWith('gw_')) {
-    handleGatewayFrame(frame);
+    if (managedModel !== undefined) managed.handle(frame);
+    else handleGatewayFrame(frame);
   } else if (frame.t === 'tool_res') {
     handleToolResponse(frame);
   } else if (frame.t === 'internet_revoked') {

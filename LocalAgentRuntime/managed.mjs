@@ -1,0 +1,95 @@
+// Virtual SDK origin. Only relative relay paths cross stdio. Swift owns the actual destination.
+const relay = 'https://bridge.invalid/v1/relay';
+
+export function managedBridge(send, nextId) {
+  const pending = new Map();
+
+  async function hostFetch(input, init, onPost) {
+    const request = new Request(input, init);
+    if (!request.url.startsWith(relay + '/')) throw new Error('Unexpected relay destination');
+    const id = nextId();
+    const frame = { t: 'gw_req', id, method: request.method, path: request.url.slice(relay.length) };
+    if (request.method === 'POST') {
+      onPost(id);
+      frame.key = request.headers.get('ehbp-encapsulated-key');
+      frame.enclave = request.headers.get('x-tinfoil-enclave-url');
+      if (!frame.key || !frame.enclave) throw new Error('Missing EHBP headers');
+      frame.ciphertext = Buffer.from(await request.arrayBuffer()).toString('base64');
+    }
+    request.signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      let stream;
+      const body = new ReadableStream({
+        start(controller) { stream = controller; },
+        cancel() { pending.delete(id); },
+      });
+      function fail(error) {
+        pending.delete(id);
+        reject(error);
+        stream.error(error);
+      }
+      request.signal.addEventListener('abort', () => fail(request.signal.reason), { once: true });
+      pending.set(id, (reply) => {
+        switch (reply.t) {
+          case 'gw_head':
+            try {
+              resolve(new Response(body, { status: reply.status, headers: reply.headers }));
+            } catch (error) {
+              fail(error);
+            }
+            break;
+          case 'gw_chunk':
+            stream.enqueue(Buffer.from(reply.b64, 'base64'));
+            break;
+          case 'gw_end':
+            pending.delete(id);
+            stream.close();
+            break;
+          case 'gw_error':
+            fail(new Error(reply.code));
+            break;
+        }
+      });
+      send(frame);
+    });
+  }
+
+  async function complete(body, model, res) {
+    let router, postId;
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const { signal } = controller;
+    const sealedFetch = (input, init) => hostFetch(input, init, id => {
+      if (postId !== undefined) throw new Error('Refusing inference replay');
+      postId = id;
+    });
+    try {
+      if (JSON.parse(body).model !== model) throw new Error('Model mismatch');
+      const { RouterHTTPClient, attestationRelay, routerAttestationRelay } = await import('tinfoil');
+      router = await RouterHTTPClient.create({
+        signal,
+        transport: { kind: 'ehbp', proxyURL: relay + '/', fetch: sealedFetch },
+        fetchAttestation: attestationRelay(relay, { fetch: hostFetch }),
+        fetchRouterAttestation: routerAttestationRelay(relay, { fetch: hostFetch }),
+      });
+      await router.ensureVerified({ signal });
+      const response = await router.fetch(router.baseURL + 'v1/chat/completions', {
+        method: 'POST', body, signal,
+        headers: { 'content-type': 'application/json', 'x-tinfoil-model': model },
+      });
+      res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'text/event-stream' });
+      for await (const chunk of response.body) res.write(chunk);
+      if (response.ok) send({ t: 'managed_verified', id: postId });
+      res.end();
+    } catch {
+      const code = router ? 'managed_transport_failed' : 'managed_attestation_failed';
+      send({ t: 'managed_error', id: postId, code });
+      if (res.destroyed) return;
+      if (res.headersSent) res.destroy();
+      else res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code, message: code } }));
+    } finally {
+      await router?.close();
+    }
+  }
+  return { complete, handle: frame => pending.get(frame.id)?.(frame) };
+}

@@ -167,7 +167,7 @@ fi
 
 cp "$NODE_BIN" "$RUNTIME_DST/node/bin/node"
 chmod 755 "$RUNTIME_DST/node/bin/node"
-cp "$RUNTIME_SRC/worker.mjs" "$RUNTIME_SRC/package.json" "$RUNTIME_SRC/package-lock.json" "$RUNTIME_DST/"
+cp "$RUNTIME_SRC/worker.mjs" "$RUNTIME_SRC/managed.mjs" "$RUNTIME_SRC/package.json" "$RUNTIME_SRC/package-lock.json" "$RUNTIME_DST/"
 ditto "$RUNTIME_SRC/node_modules" "$RUNTIME_DST/node_modules"
 rm -f "$RUNTIME_DST/node_modules/.ambulando-lock-stamp"
 

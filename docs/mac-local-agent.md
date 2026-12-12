@@ -48,3 +48,20 @@ The helper now runs one `LocalAgentHostEngine` per agent (`LocalAgentRegistry`):
 - Agents are separate identities and state but are not sandboxed from each other (broad local execution was accepted for the initial proof).
 - Nothing publishes the agent-to-device mapping to NStack yet, so Android cannot show where an agent runs. The existing `workspace_agents` record has `runtime_installation_id`, `runtime_actor_npub`, `runtime_service_npub`, `runtime_endpoint_url` and `metadata_json`, but those rows are verified against an Autopilot control plane (`freshRuntimeVerified`), so a local agent written there would read as "Setup needed". Choosing between reusing them with a local-device runtime kind, a new app-data table, or `metadata_json` is a cross-repo decision to confirm before any shared write.
 - The Agents list on Mac shows this device's agents; agents on other devices appear only through the shared roster once a mapping exists.
+
+## Managed inference transport
+
+The bundled Pi Durable worker uses the official Tinfoil SDK to verify the router on each managed completion. Its virtual bridge origin is local to the SDK. Swift selects the configured relay, signs the two permitted attestation GET routes and forwards the router host and document. The worker seals the request to the verified HPKE key and sends binary data as base64 over stdio. The host signs and journals the decoded ciphertext, attaches a fresh call ID, the configured model and the human-approved grant, and forwards the SDK enclave and encapsulated key. The provider credential stays on the service.
+
+Swift returns the response nonce and ciphertext stream to the worker. Only authenticated chunks reach Pi. A successful HTTP status alone leaves the journal uncertain until the worker confirms decryption. That confirmation covers transport completion only. The service owns charging and settlement. Failure never switches to BYO or resends a plaintext request.
+
+Run these checks from the repository root after installing the locked runtime dependencies.
+
+```sh
+npm --prefix LocalAgentRuntime ci --ignore-scripts
+npm --prefix LocalAgentRuntime test
+swift test --package-path AmbulandoLocalAgent --filter ManagedTinfoil
+AMBULANDO_TEST_PUBLIC_ATTESTATION=1 swift test --package-path AmbulandoLocalAgent --filter ManagedTinfoil
+```
+
+The offline round trip uses a test-only verifier and local HPKE peer. Neither ships in the app. Invalid documents exercise the real verifier. The optional network test retrieves a public router attestation, verifies it in the sandboxed worker and checks the signed ciphertext against a loopback relay that returns insufficient credit. It sends no inference to Tinfoil and needs no provider credential or funded grant.

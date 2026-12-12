@@ -46,7 +46,7 @@ stamp=$({
         AmbulandoLocalAgent/Package.resolved \
         LocalAgentRuntime/package.json \
         LocalAgentRuntime/package-lock.json \
-        LocalAgentRuntime/worker.mjs \
+        LocalAgentRuntime/worker.mjs LocalAgentRuntime/managed.mjs \
         Config/AmbulandoAgentHost-Info.plist \
         Config/LocalAgentHost.entitlements \
         Config/LocalAgentNode.entitlements \
@@ -60,6 +60,8 @@ complete() {
     [[ -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
        && -f "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" \
        && -x "$app/Contents/Resources/LocalAgentRuntime/node/bin/node" \
+       && -f "$app/Contents/Resources/LocalAgentRuntime/managed.mjs" \
+       && -f "$app/Contents/Resources/LocalAgentRuntime/node_modules/tinfoil/package.json" \
        && -f "$app/Contents/Resources/LocalAgentRuntime/worker.mjs" \
        && -f "$app/Contents/Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json" ]]
 }

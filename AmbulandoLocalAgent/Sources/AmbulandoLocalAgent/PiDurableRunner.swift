@@ -284,6 +284,7 @@ public actor PiDurableRunner {
         let sessionDb = scratch.appendingPathComponent("pi-durable-session.sqlite").path
         let iso = ISO8601DateFormatter()
         let runSpec: [String: Any] = [
+            "managedTinfoil": provider.mode == .managedTinfoil,
             "model": [
                 "id": provider.modelId,
                 "contextWindow": 128_000,
@@ -306,6 +307,7 @@ public actor PiDurableRunner {
 
         var terminalOutput: PiDurableRunOutput?
         var lastGatewayErrorCode: String?
+        var pendingVerification: [Int: String] = [:]
 
         for await line in proc.lines {
             guard let data = line.data(using: .utf8),
@@ -318,12 +320,21 @@ public actor PiDurableRunner {
                 let startData = try JSONSerialization.data(withJSONObject: startFrame)
                 _ = proc.send(String(decoding: startData, as: UTF8.self))
 
+            case "managed_verified":
+                if let id = frame["id"] as? Int, let call = pendingVerification.removeValue(forKey: id) {
+                    try db.updateSideEffect(id: call, status: "completed", result: "Authenticated EHBP response")
+                    lastGatewayErrorCode = nil
+                }
+            case "managed_error":
+                if lastGatewayErrorCode == nil {
+                    lastGatewayErrorCode = frame["code"] as? String
+                }
             case "gw_req":
                 let reqId = frame["id"] as? Int ?? 0
-                let bodyString = frame["body"] as? String ?? "{}"
                 let gatewayOutcome = await handleGatewayRequest(
                     reqId: reqId,
-                    bodyData: Data(bodyString.utf8),
+                    pendingVerification: &pendingVerification,
+                    frame: frame.compactMapValues { $0 as? String },
                     jobId: jobId,
                     bindingId: bindingId,
                     provider: provider,
@@ -439,15 +450,16 @@ public actor PiDurableRunner {
     /// Host-side inference gateway. Attaches BYO OpenRouter key OR managed Tinfoil NIP-98 headers without exposing secrets to worker.
     private func handleGatewayRequest(
         reqId: Int,
-        bodyData: Data,
+        pendingVerification: inout [Int: String],
+        frame: [String: String],
         jobId: String,
         bindingId: String,
         provider: ProviderConfiguration,
         proc: ManagedProcess
     ) async -> String? {
+        var journalId: String?
         do {
             var request: URLRequest
-            var journalId: String?
 
             switch provider.mode {
             case .byoOpenRouter:
@@ -465,7 +477,7 @@ public actor PiDurableRunner {
                 }
                 request = URLRequest(url: url)
                 request.httpMethod = "POST"
-                request.httpBody = bodyData
+                request.httpBody = Data((frame["body"] ?? "{}").utf8)
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.setValue("Ambulando Mac Local Agent", forHTTPHeaderField: "X-Title")
@@ -473,10 +485,34 @@ public actor PiDurableRunner {
             case .managedTinfoil:
                 guard let relayOrigin = provider.tinfoilRelayOrigin?.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
                       let grantId = provider.tinfoilGrantId, isLowercaseUUID(grantId),
-                      let url = URL(string: relayOrigin + "/v1/relay/v1/chat/completions") else {
-                    sendFrame(["t": "gw_error", "id": reqId, "status": 400, "code": "managed_tinfoil_unconfigured", "message": "Managed Tinfoil relay origin and grant_id are required."], to: proc)
+                      let origin = URL(string: relayOrigin),
+                      let path = frame["path"],
+                      let url = URL(string: relayOrigin + "/v1/relay" + path) else {
+                    sendFrame(["t": "gw_error", "id": reqId, "status": 400, "code": "managed_tinfoil_unconfigured",
+                               "message": "Managed relay origin and grant are required."], to: proc)
                     return "managed_tinfoil_unconfigured"
                 }
+                let policy = AgentSigningPolicy(allowedRelayOrigin: try AgentSigningPolicy.normalizedOrigin(origin))
+                request = URLRequest(url: url)
+                request.httpShouldHandleCookies = false
+                if frame["method"] == "GET",
+                   path.hasPrefix("/router-attestation?") || path.hasPrefix("/.well-known/tinfoil-attestation?") {
+                    let auth = try identity.managedRelayAuthorization(url: url, method: "GET", ciphertextBody: nil, policy: policy)
+                    request.setValue(auth, forHTTPHeaderField: "Authorization")
+                    break
+                }
+                guard frame["method"] == "POST", path == "/v1/chat/completions",
+                      let encoded = frame["ciphertext"],
+                      let bodyData = Data(base64Encoded: encoded), !bodyData.isEmpty,
+                      let key = frame["key"], [64, 2240].contains(key.utf8.count),
+                      key.allSatisfy({ $0.isHexDigit }),
+                      let enclave = frame["enclave"],
+                      let host = URL(string: enclave)?.host, host.hasSuffix(".tinfoil.sh"),
+                      enclave == "https://" + host else {
+                    throw LocalAgentError.message("Invalid managed EHBP request.")
+                }
+                request.setValue(key, forHTTPHeaderField: "Ehbp-Encapsulated-Key")
+                request.setValue(enclave, forHTTPHeaderField: "X-Tinfoil-Enclave-Url")
                 let callId = UUID().uuidString.lowercased()
                 let bodyDigest = SHA256Hex.of(bodyData)
                 // Persist dispatch intent BEFORE sending upstream (ai-service-v1.md §5).
@@ -487,9 +523,7 @@ public actor PiDurableRunner {
                     operationKey: "managed_tinfoil:\(provider.modelId):\(grantId)",
                     digest: bodyDigest
                 )
-                let policy = AgentSigningPolicy(allowedRelayOrigin: try AgentSigningPolicy.normalizedOrigin(url))
                 let auth = try identity.managedRelayAuthorization(url: url, method: "POST", ciphertextBody: bodyData, policy: policy)
-                request = URLRequest(url: url)
                 request.httpMethod = "POST"
                 request.httpBody = bodyData
                 request.setValue(auth, forHTTPHeaderField: "Authorization")
@@ -503,14 +537,15 @@ public actor PiDurableRunner {
                 return "wrong_runner"
             }
 
-            let (bytes, response) = try await session.bytes(for: request)
+            let (bytes, response) = try await session.bytes(for: request, delegate: provider.mode == .managedTinfoil ? RelayNoRedirect() : nil)
             guard let http = response as? HTTPURLResponse else {
                 if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "non-http response") }
                 sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "bad_gateway", "message": "Invalid upstream response."], to: proc)
                 return "bad_gateway"
             }
 
-            if !(200...299).contains(http.statusCode) {
+            let encrypted = http.value(forHTTPHeaderField: "Ehbp-Response-Nonce") != nil
+            if !(200...299).contains(http.statusCode) && !(journalId != nil && encrypted) {
                 var errorData = Data()
                 for try await b in bytes {
                     errorData.append(b)
@@ -528,7 +563,11 @@ public actor PiDurableRunner {
             }
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "text/event-stream"
-            sendFrame(["t": "gw_head", "id": reqId, "status": http.statusCode, "contentType": contentType], to: proc)
+            var headers = ["content-type": contentType]
+            for name in ["Ehbp-Response-Nonce", "Tinfoil-Router-Host"] {
+                headers[name] = http.value(forHTTPHeaderField: name)
+            }
+            sendFrame(["t": "gw_head", "id": reqId, "status": http.statusCode, "contentType": contentType, "headers": headers], to: proc)
 
             var buffer = Data()
             buffer.reserveCapacity(8192)
@@ -542,15 +581,29 @@ public actor PiDurableRunner {
             if !buffer.isEmpty {
                 sendFrame(["t": "gw_chunk", "id": reqId, "b64": buffer.base64EncodedString()], to: proc)
             }
-            sendFrame(["t": "gw_end", "id": reqId], to: proc)
             if let journalId {
-                try? db.updateSideEffect(id: journalId, status: "completed", result: "HTTP \(http.statusCode)")
+                // HTTP success alone cannot establish that the ciphertext authenticated.
+                try db.updateSideEffect(id: journalId, status: "uncertain", result: "HTTP \(http.statusCode)")
+                if encrypted && (200...299).contains(http.statusCode) {
+                    pendingVerification[reqId] = journalId
+                }
             }
+            sendFrame(["t": "gw_end", "id": reqId], to: proc)
             return nil
         } catch {
+            if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "transport error") }
             let safe = SecretRedactor.redact(error.localizedDescription)
             sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "gateway_transport_error", "message": safe], to: proc)
             return "gateway_transport_error"
         }
+    }
+}
+
+private final class RelayNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
