@@ -88,6 +88,8 @@ final class MacLocalAgentBridge {
         return "The agent helper isn't part of this build (\(missing.joined(separator: ", ")) missing). Build Ambulando again in Xcode with Node 22.19 or newer installed."
     }
 
+    nonisolated static var appBuild: String? { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String }
+
     nonisolated static var helperAppURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AmbulandoAgentHost.app") }
 
     private var expectedHelperBundlePath: String { Self.helperAppURL.resolvingSymlinksInPath().path }
@@ -98,8 +100,10 @@ final class MacLocalAgentBridge {
         if let runningPath = connectedHelperBundlePath, runningPath != expectedHelperBundlePath { return true }
         if let state {
             if !state.piRuntimeAvailable { return true }
-            // Xcode can replace a bundle in place while its previous helper is still running.
+            // Xcode or an install can replace a bundle in place while its previous helper is still running. A helper from
+            // another build (or one too old to report its build) keeps that build's behaviour until it is restarted.
             if state.health.version.compare(LocalAgentHostEngine.hostVersion, options: .numeric) == .orderedAscending { return true }
+            if let appBuild = Self.appBuild, state.health.build != appBuild { return true }
         }
         return false
     }

@@ -153,7 +153,8 @@ private func makeSignedChatMessage(
     body: String,
     mentionedAgentNpub: String? = nil,
     directRecipientNpub: String? = nil,
-    tamperBodyAfterSign: String? = nil
+    tamperBodyAfterSign: String? = nil,
+    rootWithoutThreadTag: Bool = false
 ) throws -> [String: Any] {
     let key = try P256K.Schnorr.PrivateKey(dataRepresentation: authorScalar)
     let pubHex = Data(key.xonly.bytes).hexString
@@ -165,8 +166,7 @@ private func makeSignedChatMessage(
         ["body_sha256", bodyHash],
         ["workspace_id", workspaceId],
         ["channel_id", channelId],
-        ["thread_id", threadId],
-    ]
+    ] + (rootWithoutThreadTag ? [] : [["thread_id", threadId]])
     let event = try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: body, createdAt: now), secretScalar: authorScalar)
     var mentions: [[String: Any]] = []
     if let mentionedAgentNpub {
@@ -189,6 +189,7 @@ private func makeSignedChatMessage(
         "workspace_id": workspaceId,
         "channel_id": channelId,
         "thread_id": threadId,
+        "thread_source_message_id": rootWithoutThreadTag ? messageId : NSNull(),
         "body": tamperBodyAfterSign ?? body,
         "created_at": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: TimeInterval(now))),
         "created_by_actor_npub": authorNpub,
@@ -1643,15 +1644,108 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
 
         let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
         try engine.db.updateBindingCursor(id: first.id, cursor: "advanced-cursor")
-        let second = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner", "npub1other"]))
+        let second = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1someone-else"]))
 
         XCTAssertEqual(second.id, first.id)
         XCTAssertEqual(second.consumerId, first.consumerId)
         XCTAssertEqual(second.subscriptionId, first.subscriptionId)
         XCTAssertEqual(second.cursor, "advanced-cursor", "Re-enrolling must not rewind or skip delivered notifications.")
-        XCTAssertEqual(second.trustedAuthors, ["npub1owner", "npub1other"])
+        XCTAssertEqual(second.trustedAuthors, ["npub1owner"], "Re-enrolling never replaces or widens who may instruct the agent.")
+        XCTAssertEqual(try engine.db.listBindings().first?.trustedAuthors, ["npub1owner"])
         XCTAssertEqual(try engine.db.listBindings().count, 1, "One workspace, one consumer: no duplicate jobs per mention.")
         XCTAssertEqual(subs.subscriptionCount, 1)
+    }
+
+    func testOverlappingEnrolmentsShareOneConsumerAndBinding() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+        let origin = server.baseURL
+
+        // Each request carries its own random binding id and consumer, as the app's IPC route creates them.
+        let requestA = request(origin, ws, agent, trusted: ["npub1owner"]), requestB = request(origin, ws, agent, trusted: ["npub1owner"])
+        XCTAssertNotEqual(requestA.consumerId, requestB.consumerId)
+        async let a = engine.enrollWorkspace(requestA)
+        async let b = engine.enrollWorkspace(requestB)
+        let (first, second) = try await (a, b)
+
+        XCTAssertEqual(first.id, second.id)
+        XCTAssertEqual(first.consumerId, second.consumerId)
+        XCTAssertEqual(first.subscriptionId, second.subscriptionId)
+        XCTAssertEqual(Set(subs.postedConsumers).count, 1)
+        XCTAssertEqual(subs.subscriptionCount, 1)
+        XCTAssertEqual(try engine.db.listBindings().count, 1)
+    }
+
+    func testFirstNotificationAfterEnrolIsAdmittedAndAcked() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let ownerScalar = Data(repeating: 9, count: 32)
+        let ownerKey = try P256K.Schnorr.PrivateKey(dataRepresentation: ownerScalar)
+        let owner = NostrKeys.npub(publicKeyHex: Data(ownerKey.xonly.bytes).hexString)!
+        let ws = UUID().uuidString.lowercased(), channel = UUID().uuidString.lowercased()
+        let messageId = UUID().uuidString.lowercased(), thread = UUID().uuidString.lowercased(), notification = UUID().uuidString.lowercased()
+        // A new top-level message from the Mac app: signed with no thread_id tag; Tower creates its thread.
+        let message = try makeSignedChatMessage(authorScalar: ownerScalar, workspaceId: ws, channelId: channel, threadId: thread, messageId: messageId,
+                                                body: "@[Socrates](mention:agent:\(agent)) list the folder", mentionedAgentNpub: agent, rootWithoutThreadTag: true)
+
+        final class Seen: @unchecked Sendable {
+            private let lock = NSLock(); private var cursor: String?; private var ackBody: Data?
+            func poll(_ value: String?) { lock.lock(); defer { lock.unlock() }; cursor = value }
+            func ack(_ body: Data) { lock.lock(); defer { lock.unlock() }; ackBody = body }
+            var pollCursor: String? { lock.lock(); defer { lock.unlock() }; return cursor }
+            var ack: [String: Any]? { lock.lock(); defer { lock.unlock() }; return ackBody.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } }
+        }
+        let messageData = try JSONSerialization.data(withJSONObject: message)
+        let seen = Seen()
+        let subs = FakeSubscriptions()
+        let server = try LocalHTTPTestServer { req in
+            let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agent, "kind": "agent"]]) }
+            if path.hasSuffix("/agent-notifications/access-profile") { return .json(200, ["actor_npub": agent, "profile": "notification_only"]) }
+            if path.hasSuffix("/agent-notifications/subscriptions") {
+                let consumer = ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any])?["consumer_id"] as? String ?? ""
+                let answer = subs.handle(consumerId: consumer, recipient: agent)
+                return .json(answer.status, answer.body)
+            }
+            if path.hasSuffix("/agent-notifications"), req.method == "GET" {
+                let query = URLComponents(string: "http://x" + req.pathAndQuery)?.queryItems ?? []
+                seen.poll(query.first { $0.name == "cursor" }?.value)
+                return .json(200, ["subscription_id": "ignored", "has_more": false, "next_cursor": "after-1", "notifications": [
+                    ["id": notification, "seq": 1, "kind": "chat_mention", "reason": "canonical_mention", "state": "active",
+                     "source": ["type": "message", "id": messageId, "version": 1, "channel_id": channel, "thread_id": thread, "task_id": NSNull(), "doc_id": NSNull()],
+                     "author_npub": owner, "occurred_at": "2026-12-12T02:00:00.000Z", "origin_notification_id": NSNull()]]])
+            }
+            if path.hasSuffix("/agent-notifications/\(notification)/context") {
+                return .json(200, towerMessageContext(id: notification, kind: "chat_mention", channel: ["id": channel, "workspace_id": ws, "kind": "channel"],
+                                                      message: (try? JSONSerialization.jsonObject(with: messageData)) ?? [:]))
+            }
+            if path.hasSuffix("/agent-notifications/\(notification)/ack") {
+                seen.ack(req.body)
+                return .json(200, ["notification_id": notification, "outcome": "handled"])
+            }
+            return .json(404, ["error": "not_found", "path": path])
+        }
+
+        let binding = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: [owner]))
+        let admitted = try await engine.pollAndAdmit(binding: binding)
+
+        XCTAssertEqual(admitted, 1, "The owner's first signed mention after enrolment becomes a job.")
+        XCTAssertEqual(seen.pollCursor, binding.cursor, "The first poll starts at the subscription's cursor.")
+        XCTAssertEqual(seen.ack?["subscription_id"] as? String, binding.subscriptionId)
+        XCTAssertEqual(seen.ack?["outcome"] as? String, "handled")
+        XCTAssertEqual(try engine.db.listJobs(limit: 5).count, 1)
+        XCTAssertEqual(try engine.db.listBindings().first?.cursor, "after-1")
+    }
+
+    func testHealthFromAHelperBeforeBuildReportingDecodesWithoutBuild() throws {
+        let old = #"{"ok":true,"version":"1.1.0","pid":1,"agentNpub":"npub1a","desiredState":"enabled","connectionState":"connected","internetAllowed":false,"internetMode":"off","providerMode":"managed_tinfoil","modelId":"m","enrolledWorkspaceCount":0,"uncertainOutboxCount":0,"interruptedJobCount":0,"updatedAt":"2026-12-12T00:00:00Z"}"#
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        let health = try decoder.decode(AgentHealthSnapshot.self, from: Data(old.utf8))
+        XCTAssertNil(health.build, "The app treats a helper that reports no build as stale and replaces it.")
+        XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare(health.version, options: .numeric), .orderedDescending)
     }
 
     func testRevokedConsumerIsReplacedOnEnrol() async throws {

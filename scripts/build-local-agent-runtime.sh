@@ -11,6 +11,7 @@
 #   AMBULANDO_NODE_BIN             explicit path to Node >= 22.19.0
 #   AMBULANDO_SIGN_IDENTITY_NAME   signing certificate display name (used to enable --timestamp for Developer ID SHA-1 hashes)
 #   AMBULANDO_AGENT_ARCHS          space-separated architectures to build (default: host uname -m)
+#   AMBULANDO_APP_BUILD_VERSION    helper CFBundleVersion (default: the enclosing app's CFBundleVersion)
 set -euo pipefail
 unsetopt MONITOR 2>/dev/null || true
 trap '' TTIN TTOU
@@ -160,7 +161,8 @@ chmod 755 "$HELPER_APP/Contents/MacOS/AmbulandoAgentHost"
 cp "$ROOT/Config/AmbulandoAgentHost-Info.plist" "$HELPER_APP/Contents/Info.plist"
 
 # Align the helper's CFBundleVersion with the enclosing Ambulando.app when available so LaunchServices tracks upgrades cleanly.
-APP_BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)
+# Xcode passes the build being produced (its Info.plist may not be written yet); otherwise read the finished app's plist.
+APP_BUILD_VER=${AMBULANDO_APP_BUILD_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist" 2>/dev/null || true)}
 if [[ -n "$APP_BUILD_VER" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$HELPER_APP/Contents/Info.plist"
 fi

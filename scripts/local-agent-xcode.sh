@@ -36,7 +36,9 @@ else
     target_archs=${NATIVE_ARCH_ACTUAL:-$(uname -m)}
 fi
 
-app_build_ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist" 2>/dev/null || print -r -- "${CURRENT_PROJECT_VERSION:-}")
+# This phase runs before Xcode writes the app's Info.plist, which still holds the previous build's number on an in-place
+# rebuild. The generated plist takes CFBundleVersion from CURRENT_PROJECT_VERSION, so that is the authoritative value.
+app_build_ver=${CURRENT_PROJECT_VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$app/Contents/Info.plist" 2>/dev/null || true)}
 
 stamp_file="$app/Contents/Resources/LocalAgentRuntime/.stage-stamp"
 stamp=$({
@@ -81,6 +83,7 @@ env -i \
     ${DEVELOPER_DIR:+DEVELOPER_DIR=$DEVELOPER_DIR} \
     ${AMBULANDO_NODE_BIN:+AMBULANDO_NODE_BIN=$AMBULANDO_NODE_BIN} \
     ${sign_name:+AMBULANDO_SIGN_IDENTITY_NAME=$sign_name} \
+    ${app_build_ver:+AMBULANDO_APP_BUILD_VERSION=$app_build_ver} \
     zsh "$root/scripts/build-local-agent-runtime.sh" "$app" "$sign_id" "$target_archs" </dev/null
 
 complete || { print -u2 "error: local agent staging finished but $app is still missing a helper, plist, or runtime piece"; exit 1; }

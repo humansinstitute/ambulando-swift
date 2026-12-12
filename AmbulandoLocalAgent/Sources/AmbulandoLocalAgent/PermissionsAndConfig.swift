@@ -238,6 +238,8 @@ public struct LocalAgentLogEntry: Codable, Sendable, Equatable, Identifiable {
 public struct AgentHealthSnapshot: Codable, Sendable, Equatable {
     public var ok: Bool
     public var version: String
+    /// The helper bundle's `CFBundleVersion` (the Ambulando build it shipped in). Absent from helpers before build 248.
+    public var build: String? = nil
     public var pid: Int32
     public var agentNpub: String
     public var desiredState: DesiredAgentState

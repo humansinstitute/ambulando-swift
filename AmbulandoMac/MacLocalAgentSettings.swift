@@ -113,7 +113,9 @@ struct MacLocalAgentSettingsSection: View {
 
     private func runtimeText(_ state: LocalAgentStateSnapshot) -> String {
         guard state.piRuntimeAvailable else { return "Pi Durable runtime missing from this build" }
-        return "Pi Durable \(state.health.piDurableVersion ?? "?") · Node \(state.health.nodeVersion ?? "?")"
+        // The helper's own build shows whether the running helper is this app's (a stale one keeps its old behaviour).
+        let helper = state.health.build.map { "Helper \($0) · " } ?? "Helper (old build) · "
+        return helper + "Pi Durable \(state.health.piDurableVersion ?? "?") · Node \(state.health.nodeVersion ?? "?")"
     }
 
     private func errorRow(_ text: String) -> some View {
