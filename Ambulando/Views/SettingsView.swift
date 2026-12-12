@@ -33,6 +33,9 @@ struct SettingsView: View {
                         Text(workspace.label).font(.amb(.caption)).foregroundStyle(.secondary)
                     }
                 }
+                #if os(macOS)
+                MacUsageSettings()
+                #endif
                 Section("Identity") {
                     LabeledContent("Public key", value: model.identity.npub.map(shortNpub) ?? "None")
                     switch model.identity {
