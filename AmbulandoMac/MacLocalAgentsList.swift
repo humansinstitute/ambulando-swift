@@ -10,6 +10,14 @@ private func tilde(_ path: String) -> String {
 /// Agents > "On this Mac": every agent configured on this computer as a readable row (name, device, status, base folder). A row
 /// opens that agent's own configuration. Rows are real per-agent records, not one shared host.
 struct MacLocalAgentsSection: View {
+    @Environment(AppModel.self) private var model
+    private var visible: [LocalAgentSummary] {
+        #if DEBUG
+        if agent.layoutSample { return agent.agents }
+        #endif
+        guard model.agentAccount != nil, ui.accountAgents.account == model.agentAccount else { return [] }
+        return agent.agents.filter { ui.accountAgents.linked.contains($0.id) || ui.accountAgents.unbound.contains($0.id) }
+    }
     @Environment(MacUI.self) private var ui
     @State private var detail: String?
     @State private var hovered: String?
@@ -20,12 +28,18 @@ struct MacLocalAgentsSection: View {
             Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
                 .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             if agent.reachability != .connected { helperCard }
-            else if agent.agents.isEmpty { emptyCard }
-            if !agent.agents.isEmpty {
+            else if visible.isEmpty { emptyCard }
+            if !visible.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array(agent.agents.enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Divider().padding(.leading, 60) }
-                        agentRow(row)
+                        if ui.accountAgents.unbound.contains(row.id) {
+                            HStack {
+                                Text(row.name)
+                                Spacer()
+                                Button("Link to my account") { Task { await ui.accountAgents.link(row, model: model) } }
+                            }.padding(12)
+                        } else { agentRow(row) }
                     }
                 }
                 .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
@@ -76,7 +90,7 @@ struct MacLocalAgentsSection: View {
     private var emptyCard: some View {
         VStack(spacing: 6) {
             Image(systemName: "sparkles").font(.amb(.title2)).foregroundStyle(Amb.primary)
-            Text("No agents on this Mac yet").font(.amb(.subheadline).weight(.semibold))
+            Text("No agents available for this account on this Mac").font(.amb(.subheadline).weight(.semibold))
             Text("Create one with the purple + above. Each agent gets its own identity and folder.")
                 .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).multilineTextAlignment(.center)
         }

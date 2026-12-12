@@ -266,7 +266,10 @@ Reference points are Android 0.9.132 and the Swift release sources for iPhone 12
 
 ## Account-owned agents across machines
 
-Android and Mac have [private draft encoding](owned-agent-edits.md) in core only. The shared roster, pending edits, host reconciliation and acknowledgement remain open on both platforms.
+Task `06baa1dc-9853-4dd4-8525-6e4cacec893f`
+
+- Mac build 257 adds the [private roster, encrypted queue and helper reconciliation](owned-agent-edits.md). Verify on two installed machines with the same account.
+- Android production delivery and Zapstore verification are tracked separately by Rick. Check interoperability against the account-private object format.
 
 - Web parity remains open. Verify encrypted draft interoperability, owner partitioning and offline recovery before enabling editing.
 - iPhone parity remains open. The shared Swift library alone does not expose remote agents or editing in the iPhone Agents view.

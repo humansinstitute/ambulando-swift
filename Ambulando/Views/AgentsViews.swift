@@ -350,7 +350,9 @@ extension AgentsView {
                 let now = ServerClock.shared.now(origin: origin)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        MacLocalAgentsSection()
+                        if let account = model.agentAccount {
+                            MacAccountAgentsContainer(account: account).id(account)
+                        }
                         if !value.agents.isEmpty { workspaceAgents(value, now: now) }
                         let live = value.activity.filter { AgentLiveness.phase($0, now: now).isLive }
                         let finished = Array(value.activity.filter(\.isTerminal).prefix(12))

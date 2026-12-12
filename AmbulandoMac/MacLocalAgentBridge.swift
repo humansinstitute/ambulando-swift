@@ -265,7 +265,7 @@ final class MacLocalAgentBridge {
     #if DEBUG
     /// Layout screenshots only (`-AmbulandoMacAgentsLayoutSample`): fills the list with clearly synthetic rows and stops refresh
     /// from replacing them. Never reachable in a release build and never talks to a helper.
-    private var layoutSample = false
+    private(set) var layoutSample = false
     private var layoutSampleProfile = LocalAgentProfile(name: "Socrates", displayName: "Socrates on this Mac", about: "An example local agent.")
     func injectLayoutSample(device name: String) {
         layoutSample = true

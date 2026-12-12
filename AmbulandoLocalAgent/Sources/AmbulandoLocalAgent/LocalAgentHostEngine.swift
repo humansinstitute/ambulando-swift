@@ -1,11 +1,12 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Network
 
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.5.0"
+    public static let hostVersion = "1.6.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -289,6 +290,7 @@ public actor LocalAgentHostEngine {
 
     /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
     public func destroyKeys() throws {
+        try secretStore.delete(service: Self.receiptService, account: identity.publicKeyHex)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
     }
@@ -734,7 +736,7 @@ public actor LocalAgentHostEngine {
                 let output = try await piRunner.run(
                     jobId: job.id,
                     bindingId: job.bindingId,
-                    prompt: job.prompt,
+                    prompt: try configuredPrompt(job.prompt),
                     workDir: workDir,
                     folders: folders,
                     internetGrant: internet,
@@ -752,7 +754,7 @@ public actor LocalAgentHostEngine {
                     jobId: job.id,
                     kind: cliKind,
                     executableOverride: provider.cliExecutablePath,
-                    prompt: job.prompt,
+                    prompt: try configuredPrompt(job.prompt),
                     workDir: workDir,
                     readOnlyFolders: roPaths,
                     progress: progress?.continuation
@@ -954,5 +956,132 @@ public actor LocalAgentHostEngine {
             lastError: lastError,
             updatedAt: Date()
         )
+    }
+}
+
+public struct AgentSettings: Codable, Sendable {
+    public var name, displayName, about, instructions, base, request, status: String
+    public var revision: UInt64
+
+    public init(name: String, displayName: String, about: String, instructions: String, base: String,
+                request: String, status: String, revision: UInt64) {
+        self.name = name
+        self.displayName = displayName
+        self.about = about
+        self.instructions = instructions
+        self.base = base
+        self.request = request
+        self.status = status
+        self.revision = revision
+    }
+}
+
+struct SettingsCommand: Codable, Sendable {
+    let owner, origin, agent: String
+    let link: Bool
+    let edit: AgentSettings?
+}
+
+private struct HostReceipt: Codable {
+    let owner, origin, agent: String
+    var instructions = ""
+    var generation = UUID()
+    var revision: UInt64 = 0
+    var request = ""
+    var status = "online"
+}
+
+extension LocalAgentHostEngine {
+    private static let receiptKey = "account-settings-v1"
+
+    private static let receiptService = "studio.otherstuff.ambulando.mac.agent-host.settings.v1"
+
+    // The helper must run tasks without the human signer. Protect its copy separately
+    // with a device-only key, never the user's Nostr secret or a provider credential.
+    private func receiptEncryptionKey(create: Bool) throws -> SymmetricKey {
+        let agent = identity.publicKeyHex
+        if let data = try secretStore.read(service: Self.receiptService, account: agent) {
+            return SymmetricKey(data: data)
+        }
+        guard create else { throw LocalAgentError.message("Agent settings key unavailable") }
+        let key = SymmetricKey(size: .bits256)
+        try secretStore.insert(service: Self.receiptService, account: agent, data: key.withUnsafeBytes { Data($0) })
+        return key
+    }
+
+    private func loadReceipt() throws -> HostReceipt? {
+        guard let data = try db.loadJSON(Data.self, key: Self.receiptKey) else { return nil }
+        let box = try AES.GCM.SealedBox(combined: data)
+        let bytes = try AES.GCM.open(box, using: receiptEncryptionKey(create: false),
+                                     authenticating: Data(identity.publicKeyHex.utf8))
+        return try JSONDecoder().decode(HostReceipt.self, from: bytes)
+    }
+
+    private func configuredPrompt(_ prompt: String) throws -> String {
+        guard let settings = try loadReceipt(),
+              settings.agent == identity.publicKeyHex, !settings.instructions.isEmpty else { return prompt }
+        return settings.instructions + "\n\nTask:\n" + prompt
+    }
+
+    func accountSettings(_ command: SettingsCommand) throws -> AgentSettings? {
+        guard !profileSaving, command.agent == identity.publicKeyHex,
+              let npub = NostrKeys.npub(publicKeyHex: command.owner), npub != identity.npub else {
+            throw LocalAgentError.message("Agent unavailable")
+        }
+        return try db.transaction {
+            let bindings = try db.listBindings()
+            guard bindings.allSatisfy({ $0.trustedAuthors.first == npub && $0.agentNpub == identity.npub }),
+                  bindings.isEmpty || bindings.contains(where: { $0.origin == command.origin }) else {
+                throw LocalAgentError.message("Different account")
+            }
+            let saved = try loadReceipt()
+            if saved == nil && bindings.isEmpty && !command.link { return nil }
+            var receipt = saved ?? HostReceipt(owner: command.owner, origin: command.origin, agent: command.agent)
+            guard receipt.owner == command.owner, receipt.origin == command.origin, receipt.agent == command.agent else {
+                throw LocalAgentError.message("Different account")
+            }
+            var event = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
+            var profile = LocalAgentProfile(content: event?.content ?? "{}")
+            func version() -> String {
+                let bytes = Data((receipt.generation.uuidString + (event?.id ?? "") + receipt.instructions).utf8)
+                return Data(SHA256.hash(data: bytes)).hexString
+            }
+            if let edit = command.edit, edit.revision > receipt.revision {
+                guard UUID(uuidString: edit.request) != nil, edit.status == "pending" else {
+                    throw LocalAgentError.message("Invalid request")
+                }
+                let valid = !edit.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    zip([edit.name, edit.displayName, edit.about, edit.instructions], [2048,2048,4096,16384])
+                    .allSatisfy { $0.0.utf8.count <= $0.1 && !$0.0.utf8.contains(0) }
+                receipt.revision = edit.revision
+                if edit.base != version() {
+                    receipt.status = "conflict"
+                } else if !valid || edit.request == receipt.request {
+                    receipt.status = "rejected"
+                } else {
+                    profile.name = edit.name
+                    profile.displayName = edit.displayName
+                    profile.about = edit.about
+                    let content = try profile.merging(into: event?.content ?? "{}")
+                    let timestamp = max(Int64(Date().timeIntervalSince1970), (event?.created_at ?? 0) + 1)
+                    event = try identity.signProfile(content: content, createdAt: timestamp)
+                    try db.saveJSON(event, key: Self.profileKey)
+                    profile = LocalAgentProfile(content: content)
+                    receipt.instructions = edit.instructions
+                    receipt.generation = UUID()
+                    receipt.status = "applied"
+                }
+                receipt.request = edit.request
+            }
+            if saved == nil || saved?.revision != receipt.revision {
+                let encrypted = try AES.GCM.seal(JSONEncoder().encode(receipt), using: receiptEncryptionKey(create: saved == nil),
+                                                 authenticating: Data(identity.publicKeyHex.utf8))
+                guard let combined = encrypted.combined else { throw LocalAgentError.message("Could not seal settings") }
+                try db.saveJSON(combined, key: Self.receiptKey)
+            }
+            return AgentSettings(name: profile.name, displayName: profile.displayName, about: profile.about,
+                                 instructions: receipt.instructions, base: version(), request: receipt.request,
+                                 status: receipt.status, revision: receipt.revision)
+        }
     }
 }

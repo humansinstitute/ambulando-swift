@@ -65,7 +65,7 @@ struct SettingsView: View {
                 }
                 #endif
                 #if os(macOS)
-                MacLocalAgentSettingsSection()
+                MacLocalAgentSettingsSection().id(model.agentAccount)
                 #endif
                 AppDataSettingsSection()
                 Section {

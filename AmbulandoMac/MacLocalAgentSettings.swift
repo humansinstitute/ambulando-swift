@@ -20,7 +20,26 @@ struct MacLocalAgentSettingsSection: View {
 
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
+    private var canManage: Bool {
+        #if DEBUG
+        if agent.layoutSample { return true }
+        #endif
+        guard let account = model.agentAccount, ui.accountAgents.account == account else { return false }
+        guard let row = agent.selectedAgent else { return agent.state == nil }
+        return ui.accountAgents.linked.contains(row.id) && agent.state?.health.agentNpub == row.agentNpub
+    }
+
     var body: some View {
+        if canManage {
+            controls
+        } else {
+            Section("Local agent") {
+                Text("Open Agents to link or select an agent for this account.")
+            }
+        }
+    }
+
+    private var controls: some View {
         Group {
             if let state = agent.state {
                 MacLocalAgentProfileSection(agent: agent).id(state.health.agentNpub)

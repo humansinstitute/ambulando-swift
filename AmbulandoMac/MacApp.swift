@@ -12,23 +12,45 @@ struct AmbulandoMacApp: App {
     @AppStorage("appearance") private var appearance = AppearancePreference.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
 
+    @ViewBuilder private var mainContent: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAccountAgentsCheck") {
+            Text("Testing account agents").task {
+                do {
+                    try await MacAccountAgents.integrationCheck(model: delegate.model, ui: delegate.ui)
+                    print("PASS account agents roster, pending, helper, acknowledgement, sign out")
+                    fflush(stdout)
+                    exit(0)
+                } catch { print("FAIL account agents: \(error)"); fflush(stdout); exit(1) }
+            }
+        } else { normalContent }
+        #else
+        normalContent
+        #endif
+    }
+
+    private var normalContent: some View {
+        RootView()
+            .background(MacMainWindowCloseGuard(model: delegate.model))
+            .appTextSize()
+            .environment(delegate.model)
+            .environment(delegate.ui)
+            .tint(Amb.primary)
+            .preferredColorScheme(AppearancePreference(rawValue: appearance)?.colorScheme)
+            .frame(minWidth: 900, minHeight: 600)
+            .onAppear {
+                MacHangDiagnostics.shared.start()
+                delegate.model.markFirstFrame()
+                delegate.model.sceneDidBecomeActive()
+            }
+            .task { delegate.ui.localAgent.activate() }
+            .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
+            .task { await delegate.model.start() }
+    }
+
     var body: some Scene {
         Window(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Ambulando", id: MacWindow.main) {
-            RootView()
-                .background(MacMainWindowCloseGuard(model: delegate.model))
-                .appTextSize()
-                .environment(delegate.model)
-                .environment(delegate.ui)
-                .tint(Amb.primary)
-                .preferredColorScheme(AppearancePreference(rawValue: appearance)?.colorScheme)
-                .frame(minWidth: 900, minHeight: 600)
-                .onAppear {
-                    MacHangDiagnostics.shared.start()
-                    delegate.model.markFirstFrame()
-                    delegate.model.sceneDidBecomeActive()
-                }
-                .task { delegate.ui.localAgent.activate() }
-                .task { await delegate.model.start() }
+            mainContent
         }
         .defaultSize(width: 1280, height: 820)
         // The app keeps syncing with the window closed (as desktop chat apps do); live updates restart on activation.
@@ -155,6 +177,7 @@ final class MacUI {
     var showUnlock = false
     /// The Local agent helper bridge (Settings > Local agent); reconnects to a running helper at launch.
     let localAgent = MacLocalAgentBridge()
+    let accountAgents = MacAccountAgents()
 }
 
 /// The browser window: the shared `BrowserView`. Its **Ambulando** button and closing the window both end the browsing

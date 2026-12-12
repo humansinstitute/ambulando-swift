@@ -95,8 +95,8 @@ public actor LocalAgentRegistry {
     // MARK: Lifecycle
 
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
-    public func bootAll(installSystemObservers: Bool = true) async throws {
-        let swept = ProcessScan.sweepOrphans(markerPrefix: "host-")
+    public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
+        let swept = sweepOrphans ? ProcessScan.sweepOrphans(markerPrefix: "host-") : 0
         for record in records {
             let engine = try makeEngine(record)
             engines[record.id] = engine

@@ -251,6 +251,10 @@ public final class HostControlServer: @unchecked Sendable {
             case ("GET", "/v1/state"):
                 return (200, encodeJSON(try await engine.stateSnapshot()))
 
+            case ("POST", "/v1/account-settings"):
+                let command = try decoder.decode(SettingsCommand.self, from: body)
+                return (200, encodeJSON(try await engine.accountSettings(command)))
+
             case ("GET", "/v1/profile"):
                 return (200, encodeJSON(ProfileRead(profile: try await engine.readProfile())))
 
@@ -436,6 +440,12 @@ public actor LocalAgentHostClient {
 
     public func recentLogs() async throws -> [LocalAgentLogEntry] {
         try await send("GET", path: "/v1/logs", as: [LocalAgentLogEntry].self)
+    }
+
+    public func accountSettings(owner: String, origin: String, agent: String, link: Bool = false,
+                                edit: AgentSettings? = nil) async throws -> AgentSettings? {
+        let command = SettingsCommand(owner: owner, origin: origin, agent: agent, link: link, edit: edit)
+        return try await send("POST", path: "/v1/account-settings", body: JSONEncoder().encode(command), as: AgentSettings?.self)
     }
 
     public func profile() async throws -> LocalAgentProfile? {

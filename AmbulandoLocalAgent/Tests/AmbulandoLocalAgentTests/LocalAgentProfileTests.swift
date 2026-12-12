@@ -94,3 +94,81 @@ final class LocalAgentProfileTests: XCTestCase {
         await engine.shutdown()
     }
 }
+
+extension LocalAgentProfileTests {
+    func testPrivateSettingsOwnershipConflictAndReplay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let agent = engine.identity.publicKeyHex
+        let owner = String(repeating: "1", count: 64)
+        func command(_ edit: AgentSettings? = nil, link: Bool = false) -> SettingsCommand {
+            SettingsCommand(owner: owner, origin: "https://a.test", agent: agent, link: link, edit: edit)
+        }
+        let unbound = try await engine.accountSettings(command())
+        XCTAssertNil(unbound)
+        let first = try await engine.accountSettings(command(link: true))
+        var edit = try XCTUnwrap(first)
+        edit.name = "Ada"
+        edit.instructions = "Ask before writing"
+        edit.request = UUID().uuidString
+        edit.status = "pending"
+        edit.revision = 1
+        let applied = try await engine.accountSettings(command(edit))
+        XCTAssertEqual(applied?.status, "applied")
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let stored = try XCTUnwrap(engine.db.loadJSON(Data.self, key: "account-settings-v1"))
+        XCTAssertNil(stored.range(of: Data(edit.instructions.utf8)))
+        let replay = try await reopened.accountSettings(command(edit))
+        XCTAssertEqual(replay?.base, applied?.base)
+        XCTAssertEqual(replay?.instructions, edit.instructions)
+        let local = try engine.identity.signProfile(content: "{\"name\":\"Local\"}", createdAt: 123)
+        try engine.db.saveJSON(local, key: "nostr_profile_event")
+        edit.base = try XCTUnwrap(applied?.base)
+        edit.request = UUID().uuidString
+        edit.revision = 2
+        let conflict = try await engine.accountSettings(command(edit))
+        XCTAssertEqual(conflict?.status, "conflict")
+        XCTAssertEqual(conflict?.name, "Local")
+        XCTAssertEqual(conflict?.request, edit.request)
+        for (key, service) in [(String(repeating: "2", count: 64), "https://a.test"), (owner,"https://b.test")] {
+            do {
+                _ = try await engine.accountSettings(.init(owner: key, origin: service, agent: agent, link: true, edit: edit))
+                XCTFail("Unexpected rebinding")
+            } catch {}
+        }
+    }
+}
+
+extension LocalAgentProfileTests {
+    func testScopedAccountIPC() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: root, secretStore: InMemorySecretStore())
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let server = try HostControlServer(registry: registry, descriptorURL: root.appendingPathComponent("endpoint.json"))
+        let client = try await LocalAgentHostClient(descriptor: server.start())
+        defer { server.stop() }
+        let rows = try await client.agents()
+        let row = try XCTUnwrap(rows.first)
+        let agent = try XCTUnwrap(NostrKeys.publicKeyHex(npub: row.agentNpub))
+        let scoped = client.scoped(to: row.id)
+        let owner = String(repeating: "2", count: 64)
+        let origin = "https://service.test"
+        let unbound = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent)
+        XCTAssertNil(unbound)
+        let linked = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent, link: true)
+        var edit = try XCTUnwrap(linked)
+        edit.revision = 1
+        edit.name = "Updated"
+        edit.instructions = "Be precise"
+        edit.status = "pending"
+        edit.request = UUID().uuidString
+        let applied = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent, edit: edit)
+        XCTAssertEqual(applied?.status, "applied")
+        let profile = try await scoped.profile()
+        XCTAssertEqual(profile?.name, edit.name)
+        await registry.shutdownAll()
+    }
+}

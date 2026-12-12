@@ -1,0 +1,193 @@
+import Foundation
+
+public struct AccountAgent: Codable, Identifiable, Sendable {
+    public var v = 1
+    public var owner, key, revision, host, agent, name, displayName, about, instructions, base, status, request, machine: String
+    public var id: String { "s_" + suffix }
+    public var editKey: String { "e_" + suffix }
+    private var suffix: String { String(SHA256Hex.of(host + agent).prefix(60)) }
+
+    public init(owner: String, host: String, agent: String, machine: String, name: String, displayName: String,
+                about: String, instructions: String, base: String, status: String, request: String) {
+        self.owner = owner
+        self.host = host
+        self.agent = agent
+        self.machine = machine
+        self.name = name
+        self.displayName = displayName
+        self.about = about
+        self.instructions = instructions
+        self.base = base
+        self.status = status
+        self.request = request
+        revision = "1"
+        key = ""
+        key = id
+    }
+
+    public func pending(after previous: String) throws -> Self {
+        var edit = self
+        edit.key = editKey
+        edit.revision = try Self.next(previous)
+        edit.request = UUID().uuidString.lowercased()
+        edit.status = "pending"
+        return edit
+    }
+
+    public static func next(_ value: String) throws -> String {
+        guard let number = UInt64(value), number < UInt64.max, String(number) == value else { throw AgentMailbox.invalid }
+        return String(number + 1)
+    }
+
+    func validate() throws {
+        let fields = [name, displayName, about, instructions, machine]
+        let credential = #"(?i)(?:nsec1[a-z0-9]{58}|sk-(?:or-v1-|proj-)?[a-z0-9_-]{24,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|authorization:\s*bearer\s+\S+)"#
+        guard !fields.contains(where: { $0.range(of: credential, options: .regularExpression) != nil }),
+              v == 1, [owner, agent, host, base].allSatisfy({ value in
+            value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }), let number = UInt64(revision), number > 0, revision == String(number),
+        request.isEmpty || UUID(uuidString: request) != nil,
+        (key == editKey && status == "pending" && !request.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        || (key == id && (["online","offline"].contains(status) || (!request.isEmpty && ["applied","conflict","rejected"].contains(status)))),
+        zip(fields, [2048, 2048, 4096, 16384, 2048])
+            .allSatisfy({ $0.0.utf8.count <= $0.1 && !$0.0.utf8.contains(0) }) else { throw AgentMailbox.invalid }
+    }
+}
+
+private struct AccountSigner: EventSigner {
+    let identity: IdentityService
+    let owner: String
+    func publicKeyHex() async throws -> String { owner }
+    func sign(_ template: NostrEventTemplate) async throws -> NostrEvent {
+        try await identity.signForBrowser(template, expectedPublicKey: owner)
+    }
+}
+
+public actor AgentMailbox {
+    static let invalid = TowerError.malformed("private agent record")
+    private static let path = "/api/v4/user/private/ambulando-agents-v1"
+    private let owner: String
+    private let identity: IdentityService
+    private let client: TowerClient
+    private let directory: URL
+
+    struct Item: Codable {
+        let key, revision, ciphertext, updated_at: String
+    }
+    struct Page: Decodable {
+        let items: [Item]
+        let next_after: String?
+    }
+    public struct State: Sendable {
+        public var records = [String: AccountAgent]()
+        public var seen = [String: Date]()
+        public var queued = [String: AccountAgent]()
+        public var deliveryFailed = false
+        public init() {}
+    }
+
+    public init(origin: TowerOrigin, owner: String, identity: IdentityService, transport: HTTPTransport,
+                root: URL = URL.applicationSupportDirectory) {
+        self.owner = owner
+        self.identity = identity
+        client = TowerClient(origin: origin, transport: transport, signer: AccountSigner(identity: identity, owner: owner))
+        directory = root.appendingPathComponent(SHA256Hex.of(origin.description + Self.path + "/" + owner))
+    }
+
+    private func seal(_ value: AccountAgent) async throws -> Item {
+        try value.validate()
+        guard value.owner == owner else { throw Self.invalid }
+        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        let cipher = try await identity.nip44(.encrypt(peer: owner, plaintext: json), expectedPublicKey: owner)
+        return Item(key: value.key, revision: value.revision, ciphertext: cipher, updated_at: "")
+    }
+
+    private func open(_ item: Item) async throws -> AccountAgent {
+        let json = try await identity.nip44(.decrypt(peer: owner, payload: item.ciphertext), expectedPublicKey: owner)
+        let value = try JSONDecoder().decode(AccountAgent.self, from: Data(json.utf8))
+        try value.validate()
+        guard value.owner == owner, value.key == item.key, value.revision == item.revision else { throw Self.invalid }
+        return value
+    }
+
+    private func save<T: Encodable>(_ value: T, to file: String) throws {
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(value).write(to: directory.appendingPathComponent(file), options: .atomic)
+    }
+
+    public func enqueue(_ edit: AccountAgent) async throws {
+        guard edit.key == edit.editKey else { throw Self.invalid }
+        let item = try await seal(edit)
+        guard !FileManager.default.fileExists(atPath: directory.appendingPathComponent(edit.key).path) else { throw Self.invalid }
+        try save(item, to: edit.key)
+    }
+
+    public func discard(_ edit: AccountAgent) throws {
+        guard edit.owner == owner, edit.key == edit.editKey else { throw Self.invalid }
+        try FileManager.default.removeItem(at: directory.appendingPathComponent(edit.key))
+    }
+
+    private func read(_ items: [Item]) async throws -> State {
+        var state = State()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for item in items {
+            try Task.checkCancellation()
+            guard let value = try? await open(item) else { continue }
+            state.records[item.key] = value
+            state.seen[item.key] = fractional.date(from: item.updated_at) ?? ISO8601DateFormatter().date(from: item.updated_at)
+        }
+        for file in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where file.hasPrefix("e_") {
+            let item = try JSONDecoder().decode(Item.self, from: Data(contentsOf: directory.appendingPathComponent(file)))
+            let value = try await open(item)
+            guard file == value.editKey else { throw Self.invalid }
+            state.queued[file] = value
+        }
+        return state
+    }
+
+    public func cached() async throws -> State {
+        let data = try? Data(contentsOf: directory.appendingPathComponent("cache"))
+        return try await read(data.map { try JSONDecoder().decode([Item].self, from: $0) } ?? [])
+    }
+
+    public func refresh() async throws -> State {
+        var cursor: String?
+        var items = [Item]()
+        repeat {
+            let query = cursor.map { [URLQueryItem(name: "after", value: $0)] } ?? []
+            let data = try await client.request(path: Self.path, query: query)
+            let page = try JSONDecoder().decode(Page.self, from: data)
+            items += page.items
+            guard items.count <= 1024, page.next_after == nil || (!page.items.isEmpty && page.next_after != cursor) else { throw Self.invalid }
+            cursor = page.next_after
+        } while cursor != nil
+        var state = try await read(items)
+        try save(items, to: "cache")
+        for (key, draft) in state.queued {
+            let current = state.records[key]
+            if current?.request == draft.request || state.records[draft.id]?.request == draft.request {
+                try discard(draft)
+                state.queued[key] = nil
+            } else if try AccountAgent.next(current?.revision ?? "0") == draft.revision {
+                do { try await put(draft) }
+                catch {
+                    try Task.checkCancellation()
+                    state.deliveryFailed = true
+                }
+                // Retain until readback, including after interrupted or uncertain delivery.
+            }
+        }
+        return state
+    }
+
+    public func put(_ value: AccountAgent) async throws {
+        let item = try await seal(value)
+        guard let revision = UInt64(item.revision), revision > 0 else { throw Self.invalid }
+        let body = try JSONEncoder().encode(["expected_revision": String(revision - 1), "ciphertext": item.ciphertext])
+        let data = try await client.request(method: "PUT", path: Self.path + "/" + item.key, jsonBody: body)
+        let result = try JSONDecoder().decode(Item.self, from: data)
+        guard result.key == item.key, result.revision == item.revision, result.ciphertext == item.ciphertext else { throw Self.invalid }
+    }
+}

@@ -6,7 +6,7 @@ import SQLite3
 /// so nothing is silently replayed after a crash or reboot.
 public final class LocalAgentDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock() // Settings access can nest inside transaction.
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     public let path: String
 
