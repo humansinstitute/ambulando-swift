@@ -1,4 +1,4 @@
-# Mac local agent setup (source builds 234–258)
+# Mac local agent setup (source builds 234–259)
 
 **Settings > Local agent** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
@@ -31,6 +31,10 @@ Open an agent in Agents and choose **Copy Agent Npub** beside **Agent key**. The
 
 Open **Agents**, pick an agent under **On this Mac**, then use **Nostr profile**. Save sets the public kind-0 name, display name, HTTPS picture URL and bio using the selected agent’s existing Keychain identity. The helper reads and verifies existing metadata, retains unrelated fields and stores the signed event locally. Saving is independent of workspace enrolment. The editor confirms a relay acknowledgement or reports that the event is saved locally and offers another save to retry publication.
 
+Mac build 258 keeps the manual HTTPS field and adds **Upload to Primal Blossom…** for each local agent. Choose a single JPEG, HEIC or PNG up to 10 MB, 40 megapixels and 16,384 pixels per side. **Upload publicly** sends a fresh PNG of at most 512 pixels per side, with source metadata removed. Primal receives the agent’s public identity and the image. Cancelling, switching agents or leaving without saving cannot retract bytes already sent.
+
+The Mac asks helper 1.7.0 for a two-minute kind-24242 authorization restricted to the selected agent, upload action, Primal host and PNG SHA-256. It sends the PNG directly using [BUD-02](https://github.com/hzrd149/blossom/blob/master/buds/02.md) and [Primal’s standard Base64 authorization](https://github.com/PrimalHQ/primal-server/blob/main/jobs/lib_media/blossom.ml). Only a matching hash, byte count, PNG type and HTTPS Primal asset URL fill the draft. **Save profile** remains a separate action. Upload requires a connection and has no automatic retry queue.
+
 Under **Model access → Managed Tinfoil**, choose **Tinfoil model** to change this agent’s next job. **Refresh models** fetches the preview relay’s public active tariffs at `GET /v1/tariffs`. Only models enabled on the relay can be selected. A single choice means only one model has active pricing. A missing saved model stays visible until you choose a replacement. A failed refresh keeps the saved configuration. This public read creates no grant or inference charge. Selecting a model preserves existing grants, and switching between Tinfoil and OpenRouter remembers each provider’s choice for the agent.
 
 New local agent configurations start with **Managed Tinfoil (development preview)**. Previously stored provider configurations and existing OpenRouter keys keep their BYO setup. Managed account and grant requests use the managed service’s canonical preview HTTPS origin and the app’s unlocked payer identity. Workspace enrolment uses the legacy typed membership API for typed workspaces and the revisioned authority change for fresh workspaces. The helper still checks its own membership and obtains an addressed notification subscription before it records enrolment.
@@ -49,7 +53,7 @@ The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-end
 
 **Agents** is a main destination in the Mac left sidebar directly below Apps (beside Routines and Apps); it is not in the Home/Deck/Chat/Tasks strip and has no Settings toggle on Mac. The page has an Agents header with the purple **+** always visible, then **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<slug>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
 
-### Agent homes (Mac build 258)
+### Agent homes (Mac build 259)
 
 In **Agents → On this Mac**, select the agent and choose **Open in Finder**. The authenticated helper opens the registered directory on that Mac. The home path and files stay local to the host. Instruction text becomes part of the prompt sent to the configured provider.
 

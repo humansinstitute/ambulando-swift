@@ -6,7 +6,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.6.0"
+    public static let hostVersion = "1.7.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity

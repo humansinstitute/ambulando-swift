@@ -262,6 +262,10 @@ public final class HostControlServer: @unchecked Sendable {
             case ("GET", "/v1/profile"):
                 return (200, encodeJSON(ProfileRead(profile: try await engine.readProfile())))
 
+            case ("POST", "/v1/profile/avatar-authorization"):
+                let request = try decoder.decode(AvatarAuthorization.self, from: body)
+                return (200, encodeJSON(try engine.identity.authorizeAvatar(npub: request.npub, hash: request.hash)))
+
             case ("POST", "/v1/profile"):
                 let profile = try decoder.decode(LocalAgentProfile.self, from: body)
                 return (200, encodeJSON(try await engine.saveProfile(profile)))
@@ -461,6 +465,23 @@ public actor LocalAgentHostClient {
         try await send("GET", path: "/v1/profile", as: ProfileRead.self).profile
     }
 
+    public func uploadAvatar(_ image: PrimalAvatar, npub: String) async throws -> URL {
+        try Task.checkCancellation()
+        let event = try await avatarAuthorization(npub: npub, hash: image.hash)
+        return try await image.upload(event: event)
+    }
+
+    func avatarAuthorization(npub: String, hash: String) async throws -> NostrEvent {
+        let body = try JSONEncoder().encode(AvatarAuthorization(npub: npub, hash: hash))
+        let event = try await send("POST", path: "/v1/profile/avatar-authorization", body: body, as: NostrEvent.self)
+        guard event.pubkey == NostrKeys.publicKeyHex(npub: npub), event.kind == 24242,
+              event.tags.contains(["x", hash]), event.tags.contains(["server", "blossom.primal.net"]),
+              event.tags.contains(["t", "upload"]), NostrSerialization.verify(event) else {
+            throw LocalAgentError.message("Could not verify avatar authorization.")
+        }
+        return event
+    }
+
     public func saveProfile(_ profile: LocalAgentProfile) async throws -> LocalAgentProfileSave {
         try await send("POST", path: "/v1/profile", body: JSONEncoder().encode(profile), as: LocalAgentProfileSave.self)
     }
@@ -515,4 +536,5 @@ public actor LocalAgentHostClient {
     }
 }
 
+private struct AvatarAuthorization: Codable { let npub: String; let hash: String }
 private struct ProfileRead: Codable { let profile: LocalAgentProfile? }

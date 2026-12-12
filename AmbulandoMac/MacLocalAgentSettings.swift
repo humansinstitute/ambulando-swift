@@ -2,6 +2,7 @@ import AppKit
 import AmbulandoCore
 import AmbulandoLocalAgent
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Settings > Local agent: turn the integrated Pi Durable agent on, see its connection and errors, enrol the selected workspace,
 /// grant folders and direct internet, choose how it reaches a model, and run a first folder task. Every control reflects state the
@@ -42,7 +43,7 @@ struct MacLocalAgentSettingsSection: View {
     private var controls: some View {
         Group {
             if let state = agent.state {
-                MacLocalAgentProfileSection(agent: agent).id(state.health.agentNpub)
+                MacLocalAgentProfileSection(agent: agent, npub: state.health.agentNpub).id(state.health.agentNpub)
             }
             statusSection
             if let state = agent.state {
@@ -386,6 +387,10 @@ struct MacLocalAgentSettingsSection: View {
 
 private struct MacLocalAgentProfileSection: View {
     let agent: MacLocalAgentBridge
+    let npub: String
+    @State private var choosing = false
+    @State private var selectedFile: URL?
+    @State private var uploading: Task<Void, Never>?
     @State private var draft = LocalAgentProfile()
     @State private var loaded = false
     @State private var saving = false
@@ -398,9 +403,20 @@ private struct MacLocalAgentProfileSection: View {
                 TextField("Name", text: $draft.name).accessibilityIdentifier("localAgent.profile.name")
                 TextField("Display name", text: $draft.displayName).accessibilityIdentifier("localAgent.profile.displayName")
                 TextField("Avatar URL", text: $draft.picture, prompt: Text("https://…")).accessibilityIdentifier("localAgent.profile.picture")
+                    .disabled(uploading != nil || saving)
+                if uploading != nil {
+                    HStack {
+                        ProgressView("Uploading to Primal…").controlSize(.small)
+                        Button("Cancel") { cancelUpload() }
+                    }
+                } else {
+                    Button("Upload to Primal Blossom…") { choosing = true }
+                        .disabled(saving)
+                        .accessibilityIdentifier("localAgent.profile.upload")
+                }
                 TextField("Bio", text: $draft.about, axis: .vertical).lineLimit(2...5).accessibilityIdentifier("localAgent.profile.about")
                 Button(saving ? "Saving…" : "Save profile") { Task { await save() } }
-                    .disabled(saving).accessibilityIdentifier("localAgent.profile.save")
+                    .disabled(saving || uploading != nil).accessibilityIdentifier("localAgent.profile.save")
             } else if failed {
                 Button("Retry loading profile") { Task { await load() } }
             } else {
@@ -415,6 +431,70 @@ private struct MacLocalAgentProfileSection: View {
             Text("Saving publishes these fields to public Nostr relays. You can edit them before or after enrolling.")
         }
         .task { await load() }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.jpeg, .png, .heic]) { result in
+            switch result {
+            case .success(let url): selectedFile = url
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError {
+                    failed = true
+                    status = "Could not select that image."
+                }
+            }
+        }
+        .alert("Upload a public avatar?", isPresented: Binding(
+            get: { selectedFile != nil }, set: { if !$0 { selectedFile = nil } }
+        ), presenting: selectedFile) { file in
+            Button("Upload publicly", role: .destructive) { upload(file) }
+            Button("Cancel", role: .cancel) {}
+        } message: { file in
+            Text("Primal Blossom will host a public copy of “\(file.lastPathComponent)” immediately, signed by this agent (\(npub)). It may remain public even if you cancel or never save. Save profile separately to publish the URL on Nostr.")
+        }
+        .onDisappear {
+            selectedFile = nil
+            if uploading != nil { cancelUpload() }
+        }
+    }
+
+    private func cancelUpload() {
+        uploading?.cancel()
+        uploading = nil
+        failed = false
+        status = "Cancelled. An image already sent may remain public."
+    }
+
+    private func upload(_ file: URL) {
+        guard agent.agentNpub == npub, uploading == nil, !saving else { return }
+        failed = false
+        status = nil
+        uploading = Task {
+            defer { if !Task.isCancelled { uploading = nil } }
+            let image: PrimalAvatar
+            do {
+                image = try await Self.prepare(file)
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+                status = "Could not read this image. Choose a single JPEG, PNG or HEIC up to 10 MB, 40 megapixels and 16,384 pixels per side."
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                let url = try await agent.uploadAvatar(image, npub: npub)
+                try Task.checkCancellation()
+                draft.picture = url.absoluteString
+                status = "Public image uploaded. Save profile to publish the new URL."
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+                status = "Upload unconfirmed. Check your connection and local agent, then retry. An image already sent may remain public."
+            }
+        }
+    }
+
+    nonisolated private static func prepare(_ file: URL) async throws -> PrimalAvatar {
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        return try PrimalAvatar(file: file)
     }
 
     private func load() async {
@@ -430,6 +510,7 @@ private struct MacLocalAgentProfileSection: View {
     }
 
     private func save() async {
+        guard agent.agentNpub == npub, uploading == nil, !saving else { return }
         saving = true
         defer { saving = false }
         do {

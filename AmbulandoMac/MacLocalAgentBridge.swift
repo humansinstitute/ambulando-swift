@@ -392,6 +392,15 @@ final class MacLocalAgentBridge {
 
     // MARK: Setup actions
 
+    func uploadAvatar(_ image: PrimalAvatar, npub: String) async throws -> URL {
+        guard let client, agentNpub == npub, selectedAgent?.agentNpub == npub else {
+            throw CancellationError()
+        }
+        let url = try await client.uploadAvatar(image, npub: npub)
+        guard agentNpub == npub, selectedAgent?.agentNpub == npub else { throw CancellationError() }
+        return url
+    }
+
     func loadProfile() async throws -> LocalAgentProfile {
         #if DEBUG
         if layoutSample { return layoutSampleProfile }
