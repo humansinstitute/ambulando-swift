@@ -125,11 +125,72 @@ final class TypedInboxSpaceTests: XCTestCase {
         XCTAssertEqual(prompt(channel), "Owner wrote this"); XCTAssertFalse(port.writes.contains("prompt"))
     }
 
+    /// Tower hands a freshly created channel version 1; the fake starts at 1 so a bump is observable.
+    private func emptyLegacy(_ port: MemoryTypedPort) async throws -> ChannelRecord {
+        try await legacyInbox(port, metadata: marker([:]))
+    }
+
+    /// Wraps a port so a hook runs after each channel read, to drive a write that lands between the repair's read and its write.
+    private final class ReadHook: TypedInboxPort, @unchecked Sendable {
+        let inner: MemoryTypedPort; let after: @Sendable (Int) throws -> Void; private let lock = NSLock(); private var reads = 0
+        init(_ inner: MemoryTypedPort, after: @escaping @Sendable (Int) throws -> Void) { self.inner = inner; self.after = after }
+        func scopes() async throws -> [ScopeRecord] { try await inner.scopes() }
+        func channels(scopeId: String) async throws -> [ChannelRecord] { try await inner.channels(scopeId: scopeId) }
+        func members() async throws -> [MemberRecord] { try await inner.members() }
+        func createScope(name: String, description: String) async throws -> ScopeRecord { try await inner.createScope(name: name, description: description) }
+        func createChannel(scopeId: String, name: String, description: String, metadata: CoreJSON, grants: [String: Set<String>]) async throws -> ChannelRecord { try await inner.createChannel(scopeId: scopeId, name: name, description: description, metadata: metadata, grants: grants) }
+        func grants(channelId: String) async throws -> [ChannelGrantBundle] { try await inner.grants(channelId: channelId) }
+        func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws { try await inner.replaceGrant(channelId: channelId, actorId: actorId, permissions: permissions) }
+        func removeGrant(channelId: String, actorId: String) async throws { try await inner.removeGrant(channelId: channelId, actorId: actorId) }
+        func readChannel(channelId: String) async throws -> VersionedChannel? {
+            let read = try await inner.readChannel(channelId: channelId)
+            let n = lock.withLock { reads += 1; return reads }
+            try after(n); return read
+        }
+        func saveContextPromptIfUnchanged(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord { try await inner.saveContextPromptIfUnchanged(channel: channel, prompt: prompt) }
+    }
+
+    func testAPromptSavedBetweenTheReadAndTheWriteIsNotOverwritten() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        let old = try await emptyLegacy(port)
+        let racing = ReadHook(port) { n in if n == 1 { try port.editElsewhere(old.id, prompt: "Edited elsewhere") } }
+        let s = TypedInboxSpace(port: racing, viewerNpub: me.npub, owner: pkg.ownerPermissions, chiefOfStaff: pkg.chiefOfStaffPermissions)
+        guard case .ready(let channel, _) = try await s.ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(port.versionConflicts, 1)
+        XCTAssertEqual(prompt(channel), "Edited elsewhere"); XCTAssertFalse(port.writes.contains("prompt"))
+    }
+
+    func testAnUnrelatedEditBetweenTheReadAndTheWriteIsRetriedAgainstTheNewVersionAndStillFillsTheEmptyDefault() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        let old = try await emptyLegacy(port)
+        let racing = ReadHook(port) { n in if n == 1 { try port.editElsewhere(old.id, prompt: nil) } }   // a rename: version moves, prompt stays empty
+        let s = TypedInboxSpace(port: racing, viewerNpub: me.npub, owner: pkg.ownerPermissions, chiefOfStaff: pkg.chiefOfStaffPermissions)
+        guard case .ready(let channel, _) = try await s.ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(port.versionConflicts, 1); XCTAssertEqual(prompt(channel), try TypedInboxChannelDefaults.bundled())
+        XCTAssertEqual(port.writes.filter { $0 == "prompt" }.count, 1)
+    }
+
+    func testATowerWithoutConditionalPatchIsNeverWrittenUnconditionally() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me); port.conditionalPatch = false
+        _ = try await emptyLegacy(port)
+        guard case .ready(let channel, _) = try await space(port).ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(prompt(channel), ""); XCTAssertFalse(port.writes.contains("prompt"))
+    }
+
+    func testRepeatedConflictsGiveUpAfterBoundedAttemptsWithoutWriting() async throws {
+        let port = MemoryTypedPort(members: [me, rick], creator: me)
+        let old = try await emptyLegacy(port)
+        let churn = ReadHook(port) { _ in try port.editElsewhere(old.id, prompt: nil) }
+        let s = TypedInboxSpace(port: churn, viewerNpub: me.npub, owner: pkg.ownerPermissions, chiefOfStaff: pkg.chiefOfStaffPermissions)
+        guard case .ready(let channel, _) = try await s.ensure(cosNpub: rick.npub) else { return XCTFail() }
+        XCTAssertEqual(port.versionConflicts, 3); XCTAssertEqual(prompt(channel), ""); XCTAssertFalse(port.writes.contains("prompt"))
+    }
+
     func testTheBundledDefaultsFitTowersLimitAndMatchTheReviewedAutopilotDocument() throws {
         let text = try TypedInboxChannelDefaults.bundled()
         XCTAssertLessThanOrEqual(text.count, TypedInboxChannelDefaults.maxCharacters)
         let url = try XCTUnwrap(Bundle.module.url(forResource: "inbox-channel-defaults", withExtension: "md"))
-        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "d6ff02fe691532207409cdb98ee6527e98012a7610e91cb14bd0751f85cbb975")
+        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "bfce448f2b0d506a0ea665908a5195da3ccaf0a76c675a3c551ad26b4c8b929d")
         XCTAssertTrue(text.contains("45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab"))
     }
 

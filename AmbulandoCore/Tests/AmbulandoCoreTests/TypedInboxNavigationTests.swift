@@ -74,11 +74,15 @@ final class TypedInboxNavigationTests: XCTestCase {
         func message(_ id: String, channel: String, thread: String, at: String, body: String) -> MessageRecord {
             MessageRecord(workspaceId: w, id: id, channelId: channel, threadId: thread, threadSourceId: id, body: body, senderNpub: TestKeys.npub, createdAt: at)
         }
-        func thread(_ id: String, channel: String) -> ThreadRecord { ThreadRecord(workspaceId: w, id: id, channelId: channel, sourceMessageId: id, title: nil, updatedAt: "2026-12-07T10:00:00Z") }
+        // Keep both records inside the rolling Deck window so the exclusion is actually exercised.
+        let now = Date()
+        let teamTime = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3600))
+        let captureTime = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        func thread(_ id: String, channel: String) -> ThreadRecord { ThreadRecord(workspaceId: w, id: id, channelId: channel, sourceMessageId: id, title: nil, updatedAt: channel == ids.general ? teamTime : captureTime) }
         _ = try await h.store.writer.upsertThreads(workspaceId: w, [thread("11111111-0000-4000-8000-000000000001", channel: ids.general), thread("11111111-0000-4000-8000-000000000002", channel: ids.inboxChannel)])
         _ = try await h.store.writer.upsertMessages([
-            message("11111111-0000-4000-8000-000000000001", channel: ids.general, thread: "11111111-0000-4000-8000-000000000001", at: "2026-12-07T09:00:00Z", body: "team update"),
-            message("11111111-0000-4000-8000-000000000002", channel: ids.inboxChannel, thread: "11111111-0000-4000-8000-000000000002", at: "2026-12-07T10:00:00Z", body: "private capture"),
+            message("11111111-0000-4000-8000-000000000001", channel: ids.general, thread: "11111111-0000-4000-8000-000000000001", at: teamTime, body: "team update"),
+            message("11111111-0000-4000-8000-000000000002", channel: ids.inboxChannel, thread: "11111111-0000-4000-8000-000000000002", at: captureTime, body: "private capture"),
         ])
         let unfiltered = try await h.store.reader.deckThreads(workspaceId: w, channelIds: nil)
         XCTAssertTrue(unfiltered.contains { $0.channelId == ids.inboxChannel }, "the capture thread exists locally")

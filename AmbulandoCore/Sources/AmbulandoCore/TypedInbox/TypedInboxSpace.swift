@@ -23,8 +23,23 @@ public protocol TypedInboxPort: Sendable {
     /// Replaces one actor's whole bundle with exactly `permissions`.
     func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws
     func removeGrant(channelId: String, actorId: String) async throws
-    /// Saves `prompt` as the channel's `agent_chat.context_prompt`; Tower merges the key into the channel's other metadata.
-    func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord
+    /// A fresh single-channel read (nil when it is gone) with its current `row_version` and whether this Tower honours `expected_row_version`.
+    func readChannel(channelId: String) async throws -> VersionedChannel?
+    /// Saves `prompt` as the channel's `agent_chat.context_prompt` only if the channel's `row_version` is still `channel`'s, with the metadata
+    /// merge done server-side under that check. Throws `ChannelVersionConflict` when the channel changed; never writes unconditionally.
+    func saveContextPromptIfUnchanged(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord
+}
+
+/// A channel read together with whether its Tower supports conditional PATCH (`concurrency.conditional_patch = expected_row_version`).
+public struct VersionedChannel: Sendable, Equatable {
+    public let channel: ChannelRecord
+    public let conditionalPatch: Bool
+    public init(channel: ChannelRecord, conditionalPatch: Bool) { self.channel = channel; self.conditionalPatch = conditionalPatch }
+}
+
+/// The channel changed since it was read, so the conditional write was refused and nothing was written.
+public struct ChannelVersionConflict: Error, Equatable, Sendable {
+    public init() {}
 }
 
 /// The Inbox channel's default instructions, saved as `metadata.agent_chat.context_prompt` so ordinary agent dispatch carries the app
@@ -91,14 +106,24 @@ public struct TypedInboxSpace: Sendable {
     private func instructions() throws -> String { try defaultInstructions ?? TypedInboxChannelDefaults.bundled() }
 
     /// Fills an empty channel default so an owner mention reaches the agent with the app contract. A saved prompt, including one the
-    /// owner edited, is never replaced. Tower merges channel metadata but has no row-version check, so the channel is read again
-    /// immediately before the single write rather than relying on the earlier read.
+    /// owner edited, is never replaced: the write is conditional on the channel's `row_version`, so an edit that lands between the read
+    /// and the write makes Tower refuse it (we re-read and look again). A Tower that does not advertise conditional PATCH would accept
+    /// the write unconditionally, so on such a server the repair is skipped rather than attempted.
     private func withDefaultInstructions(_ channel: ChannelRecord) async throws -> ChannelRecord {
-        guard AgentChatConfig.contextPrompt(channel.metadata).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return channel }
-        guard let fresh = try await port.channels(scopeId: channel.scopeId).first(where: { $0.id == channel.id }) else { return channel }
-        guard AgentChatConfig.contextPrompt(fresh.metadata).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fresh }
-        return try await port.saveContextPrompt(channel: fresh, prompt: try instructions())
+        func isEmpty(_ c: ChannelRecord) -> Bool { AgentChatConfig.contextPrompt(c.metadata).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard isEmpty(channel) else { return channel }
+        var current = channel
+        for _ in 0..<Self.repairAttempts {
+            guard let fresh = try await port.readChannel(channelId: channel.id) else { return current }
+            current = fresh.channel
+            guard isEmpty(current), fresh.conditionalPatch else { return current }
+            do { return try await port.saveContextPromptIfUnchanged(channel: current, prompt: try instructions()) }
+            catch is ChannelVersionConflict { continue }
+        }
+        return current
     }
+
+    private static let repairAttempts = 3
 
     private static func metadata(_ channel: ChannelRecord) -> [String: Any]? { channel.rawObject["metadata"] as? [String: Any] }
 
@@ -260,12 +285,26 @@ public struct TowerTypedInboxPort: TypedInboxPort {
                            .object(["permissions": .array(permissions.sorted().map(CoreJSON.string))]))
     }
 
-    public func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
+    public func readChannel(channelId: String) async throws -> VersionedChannel? {
+        let o: CoreJSON
+        do { o = try await send("GET", try base + "/channels/" + TowerAPI.uuid(channelId)) }
+        catch TowerError.http(let status, _, _) where status == 404 { return nil }
+        guard let row = o["channel"] else { throw TowerError.malformed("channel") }
+        let channel = try ChannelRecord(raw: row.canonicalData())
+        guard channel.workspaceId == workspaceId, channel.id == channelId.lowercased() else { throw TowerError.malformed("channel") }
+        // Older Towers serialise a literal row_version of 1 and ignore expected_row_version; only the explicit marker proves the check is enforced.
+        let conditional = o["concurrency"]?["conditional_patch"]?.text == "expected_row_version" && channel.rowVersion >= 1
+        return VersionedChannel(channel: channel, conditionalPatch: conditional)
+    }
+
+    public func saveContextPromptIfUnchanged(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
         let metadata = try CoreJSON.parse(JSONSerialization.data(withJSONObject: AgentChatConfig.write(channel.metadata, contextPrompt: prompt)))
-        let o = try await send("PATCH", try base + "/channels/" + TowerAPI.uuid(channel.id), .object(["metadata": metadata]))
+        let o: CoreJSON
+        do { o = try await send("PATCH", try base + "/channels/" + TowerAPI.uuid(channel.id), .object(["expected_row_version": .integer(Int64(channel.rowVersion)), "metadata": metadata])) }
+        catch TowerError.http(let status, let code, _) where status == 409 && code == "channel_version_conflict" { throw ChannelVersionConflict() }
         guard let row = o["channel"] else { throw TowerError.malformed("channel") }
         let saved = try ChannelRecord(raw: row.canonicalData())
-        guard saved.workspaceId == workspaceId, saved.id == channel.id else { throw TowerError.malformed("channel") }
+        guard saved.workspaceId == workspaceId, saved.id == channel.id, saved.rowVersion > channel.rowVersion else { throw TowerError.malformed("channel") }
         return saved
     }
 

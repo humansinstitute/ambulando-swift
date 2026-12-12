@@ -104,13 +104,33 @@ final class MemoryTypedPort: TypedInboxPort, @unchecked Sendable {
     func replaceGrant(channelId: String, actorId: String, permissions: Set<String>) async throws {
         lock.withLock { writes.append("replace:\(actorId)"); grantMap[channelId]?[actorId] = permissions }
     }
-    func saveContextPrompt(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
+    /// Whether this fake Tower advertises and enforces conditional PATCH; false emulates a Tower that serialises row_version 1 and ignores the check.
+    var conditionalPatch = true
+    private(set) var versionConflicts = 0
+    func readChannel(channelId: String) async throws -> VersionedChannel? {
+        lock.withLock { channelList.first { $0.id == channelId }.map { VersionedChannel(channel: $0, conditionalPatch: conditionalPatch) } }
+    }
+    private func rewrite(_ channel: ChannelRecord, prompt: String?, version: Int) throws -> ChannelRecord {
+        var object = (try JSONSerialization.jsonObject(with: channel.raw) as? [String: Any]) ?? [:]
+        if let prompt { object["metadata"] = AgentChatConfig.write(channel.metadata, contextPrompt: prompt) }
+        object["row_version"] = version
+        return try ChannelRecord(raw: raw(object))
+    }
+    /// Another writer (an owner edit, a rename, anything that saves the channel) bumps the version.
+    func editElsewhere(_ channelId: String, prompt: String?) throws {
         try lock.withLock {
+            guard let index = channelList.firstIndex(where: { $0.id == channelId }) else { return }
+            channelList[index] = try rewrite(channelList[index], prompt: prompt, version: max(channelList[index].rowVersion, 1) + 1)
+        }
+    }
+    func saveContextPromptIfUnchanged(channel: ChannelRecord, prompt: String) async throws -> ChannelRecord {
+        try lock.withLock {
+            guard let index = channelList.firstIndex(where: { $0.id == channel.id }) else { throw TowerError.http(status: 404, code: "channel_not_found", stage: nil) }
+            let current = channelList[index]
+            guard current.rowVersion == channel.rowVersion else { versionConflicts += 1; throw ChannelVersionConflict() }
             writes.append("prompt")
-            var object = (try JSONSerialization.jsonObject(with: channel.raw) as? [String: Any]) ?? [:]
-            object["metadata"] = AgentChatConfig.write(channel.metadata, contextPrompt: prompt)
-            let saved = try ChannelRecord(raw: raw(object))
-            if let index = channelList.firstIndex(where: { $0.id == channel.id }) { channelList[index] = saved }
+            let saved = try rewrite(current, prompt: prompt, version: max(current.rowVersion, 1) + 1)
+            channelList[index] = saved
             return saved
         }
     }
