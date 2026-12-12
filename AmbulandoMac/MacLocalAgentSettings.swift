@@ -1,3 +1,4 @@
+import AppKit
 import AmbulandoCore
 import AmbulandoLocalAgent
 import SwiftUI
@@ -8,6 +9,7 @@ import SwiftUI
 struct MacLocalAgentSettingsSection: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
+    var showsAgentKey = true
     @State private var modelId = ""
     @State private var apiKey = ""
     @State private var taskPrompt = "List the files in this folder and summarise what it is for."
@@ -40,7 +42,9 @@ struct MacLocalAgentSettingsSection: View {
             if let row = agent.selectedAgent { LabeledContent("Agent", value: row.name) }
             LabeledContent("Status", value: statusText).accessibilityIdentifier("localAgent.status")
             if let state = agent.state {
-                LabeledContent("Agent key", value: shortNpub(state.health.agentNpub))
+                if showsAgentKey {
+                    MacAgentKeyRow(npub: state.health.agentNpub)
+                }
                 LabeledContent("Runtime", value: runtimeText(state))
                 LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
@@ -358,5 +362,41 @@ private struct MacLocalAgentProfileSection: View {
             failed = true
             status = error.localizedDescription
         }
+    }
+}
+
+struct MacAgentKeyRow: View {
+    let npub: String
+    @State private var feedback: String?
+
+    var body: some View {
+        LabeledContent("Agent key") {
+            if AmbulandoCore.NostrKeys.isValidNpub(npub) {
+                HStack {
+                    Text(shortNpub(npub))
+                    Button(feedback ?? "Copy Agent Npub") {
+                        feedback = Self.copy(npub) ? "Copied" : "Copy failed"
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("localAgent.copyNpub")
+                }
+            } else {
+                Text("Unavailable")
+            }
+        }
+        .onChange(of: npub) { feedback = nil }
+        .task(id: feedback) {
+            guard feedback != nil else { return }
+            do {
+                try await Task.sleep(for: .seconds(2))
+                feedback = nil
+            } catch { return }
+        }
+    }
+
+    static func copy(_ npub: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        guard AmbulandoCore.NostrKeys.isValidNpub(npub) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(npub, forType: .string)
     }
 }

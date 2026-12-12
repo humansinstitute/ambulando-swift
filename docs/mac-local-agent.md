@@ -11,6 +11,10 @@
 5. **Model access**: your own OpenRouter key (stored only in the helper's Keychain service, never returned), or an installed Claude Code / Codex CLI. Neither needs an Ambulando account. **Ambulando managed (development preview)** skips checkout and hosted subscription but keeps the real parts: your Ambulando identity signs `GET /v1/account` and `POST /v1/grants` to the relay (default `https://ambulando-ai.a.otherstuff.ai`, test billing mode), the helper signs each metered request with the agent key, and the relay admits it only with at least USD 0.21 available. Test credit must be allocated to your account separately; nothing is purchased or funded automatically. Without a grant the section says managed access is not configured. The account and grant response shapes are parsed strictly against ambulando-web's `ai-service-v1.md` §3/§6 and `services/ai/src` (checked at d36edba, with contract-fixture tests in `ManagedRelayModelsTests`); they have not been exercised against the live relay with a real payer signature.
 6. **First task** runs a real job in a granted folder and shows the host's recorded status, result and error code. With no key the result is `missing_openrouter_key`; inference is never simulated.
 
+## Copying an agent’s public key
+
+Open an agent in Agents and choose **Copy Agent Npub** beside **Agent key**. The row shows a shortened key. **Copied** confirms the full public npub was written to the Mac clipboard. An unavailable or invalid key has no copy action. To check selection, switch between two agents and compare each pasted value with its full public npub.
+
 ## Editing a local agent profile
 
 Open **Agents**, pick an agent under **On this Mac**, then use **Nostr profile**. Save sets the public kind-0 name, display name, HTTPS picture URL and bio using the selected agent’s existing Keychain identity. The helper reads and verifies existing metadata, retains unrelated fields and stores the signed event locally. Saving is independent of workspace enrolment. The editor confirms a relay acknowledgement or reports that the event is saved locally and offers another save to retry publication.

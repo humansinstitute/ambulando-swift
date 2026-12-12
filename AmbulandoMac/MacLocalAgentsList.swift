@@ -146,15 +146,17 @@ struct MacLocalAgentDetail: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let row = agent.selectedAgent {
+                if let row = agent.selectedAgent, row.id == agentId {
                     Section {
                         LabeledContent("Name", value: row.name)
                         if let folder = row.baseFolder { LabeledContent("Base folder", value: tilde(folder)) }
                         LabeledContent("Runs on", value: row.deviceName)
-                        LabeledContent("Agent key", value: shortNpub(row.agentNpub))
+                        MacAgentKeyRow(npub: row.agentNpub)
                     }
                 }
-                MacLocalAgentSettingsSection()
+                if (agent.selectedAgentId ?? "primary") == agentId {
+                    MacLocalAgentSettingsSection(showsAgentKey: agent.selectedAgent == nil)
+                }
                 if agentId != "primary" {
                     Section {
                         Button("Remove agent", role: .destructive) { confirmRemove = true }
