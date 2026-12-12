@@ -7,6 +7,28 @@ private func tilde(_ path: String) -> String {
     return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
 }
 
+private struct AgentHomeLink: View {
+    @Environment(MacUI.self) private var ui
+    let agentId: String
+    let path: String
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(path).textSelection(.enabled).font(.amb(.caption))
+            Button("Open in Finder") {
+                Task {
+                    do {
+                        try await ui.localAgent.openHome(agentId)
+                        failed = false
+                    } catch { failed = true }
+                }
+            }
+            if failed { Text("Couldn’t open the agent home. Check the folder and its permissions.") }
+        }
+    }
+}
+
 /// Agents > "On this Mac": every agent configured on this computer as a readable row (name, device, status, base folder). A row
 /// opens that agent's own configuration. Rows are real per-agent records, not one shared host.
 struct MacLocalAgentsSection: View {
@@ -35,7 +57,10 @@ struct MacLocalAgentsSection: View {
                         if index > 0 { Divider().padding(.leading, 60) }
                         if ui.accountAgents.unbound.contains(row.id) {
                             HStack {
-                                Text(row.name)
+                                VStack(alignment: .leading) {
+                                    Text(row.name)
+                                    if let folder = row.baseFolder { AgentHomeLink(agentId: row.id, path: folder) }
+                                }
                                 Spacer()
                                 Button("Link to my account") { Task { await ui.accountAgents.link(row, model: model) } }
                             }.padding(12)
@@ -163,7 +188,7 @@ struct MacLocalAgentDetail: View {
                 if let row = agent.selectedAgent, row.id == agentId {
                     Section {
                         LabeledContent("Name", value: row.name)
-                        if let folder = row.baseFolder { LabeledContent("Base folder", value: tilde(folder)) }
+                        if let folder = row.baseFolder { LabeledContent("Agent home") { AgentHomeLink(agentId: row.id, path: folder) } }
                         LabeledContent("Runs on", value: row.deviceName)
                         MacAgentKeyRow(npub: row.agentNpub)
                     }
@@ -225,7 +250,7 @@ struct MacCreateAgentSheet: View {
                     Spacer()
                     Button("Choose…") { choose() }
                 }
-                Text("Creating an agent does not change existing files.")
+                Text("Existing files are preserved. The agent will read AGENTS.md and installed skills here.")
                     .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
             }
             LabeledContent("Runs on", value: agent.device.map { "\($0.name) (this computer)" } ?? "This computer")

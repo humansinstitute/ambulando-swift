@@ -40,6 +40,7 @@ public actor LocalAgentHostEngine {
 
     public init(
         privateRoot: URL,
+        protectedRoot: URL? = nil,
         secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
         agentKey: String = "primary",
         piPaths: PiDurablePaths? = nil,
@@ -70,13 +71,13 @@ public actor LocalAgentHostEngine {
             try localDB.preserveLegacyOpenRouterDefault()
         }
 
-        let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: privateRoot)
+        let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: protectedRoot ?? privateRoot)
         if let resolvedPaths {
             self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: secretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
         } else {
             self.piRunner = nil
         }
-        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: privateRoot)
+        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot)
         let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
         self.nstackClient = client
         self.activity = AgentActivityPublisher(db: localDB, client: client, agentNpub: localIdentity.npub, heartbeatInterval: activityHeartbeatInterval)
@@ -709,6 +710,35 @@ public actor LocalAgentHostEngine {
         }
     }
 
+    private var home: AgentHome?
+
+    func useHome(_ home: AgentHome) {
+        self.home = home
+    }
+
+    func openHome() throws {
+        guard let home, AgentHome.canOpen(home.path) else {
+            throw LocalAgentError.message("Agent home unavailable.")
+        }
+        // The sandboxed UI supplies only an agent ID. Always target Finder, even for a package.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-b", "com.apple.finder", home.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw LocalAgentError.message("Finder could not open this home.") }
+    }
+
+    func sessionContext(_ prompt: String, explicitWorkDir: String?, folders: [FolderGrant]) throws -> (String, String) {
+        let directory = explicitWorkDir ?? home?.path
+            ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
+            ?? folders.first?.canonicalPath
+            ?? FileManager.default.temporaryDirectory.path
+        let task = try configuredPrompt(prompt)
+        guard let home else { return (directory, task) }
+        return (directory, try home.instructions() + "\n\nTask:\n" + task)
+    }
+
     public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
         activeJobId = job.id
         let tracked = await beginActivity(for: job)
@@ -719,10 +749,7 @@ public actor LocalAgentHostEngine {
             let provider = try db.providerConfig()
             let folders = try db.folderGrants()
             let internet = try db.internetGrant()
-            let workDir = explicitWorkDir
-                ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
-                ?? folders.first?.canonicalPath
-                ?? FileManager.default.temporaryDirectory.path
+            let (workDir, prompt) = try sessionContext(job.prompt, explicitWorkDir: explicitWorkDir, folders: folders)
 
             var finalStatus: String
             var finalAnswer: String
@@ -736,7 +763,7 @@ public actor LocalAgentHostEngine {
                 let output = try await piRunner.run(
                     jobId: job.id,
                     bindingId: job.bindingId,
-                    prompt: try configuredPrompt(job.prompt),
+                    prompt: prompt,
                     workDir: workDir,
                     folders: folders,
                     internetGrant: internet,
@@ -754,7 +781,7 @@ public actor LocalAgentHostEngine {
                     jobId: job.id,
                     kind: cliKind,
                     executableOverride: provider.cliExecutablePath,
-                    prompt: try configuredPrompt(job.prompt),
+                    prompt: prompt,
                     workDir: workDir,
                     readOnlyFolders: roPaths,
                     progress: progress?.continuation

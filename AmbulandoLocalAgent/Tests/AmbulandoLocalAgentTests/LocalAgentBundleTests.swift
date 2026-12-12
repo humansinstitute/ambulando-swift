@@ -96,7 +96,7 @@ final class LocalAgentBundleTests: XCTestCase {
             secretStore: InMemorySecretStore(),
             deviceName: "Test Mac"
         )
-        try await registry.bootAll(installSystemObservers: false)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
         let descriptorURL = root.appendingPathComponent("control.json")
         let server = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
         let descriptor = try await server.start()

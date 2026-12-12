@@ -274,7 +274,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
 
         // 1. Fresh boot starts automatically (desired_state == enabled).
         let engine1 = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
-        await engine1.boot(installSystemObservers: false)
+        await engine1.boot(installSystemObservers: false, sweepOrphans: false)
         var snap = try await engine1.healthSnapshot()
         XCTAssertEqual(snap.desiredState, .enabled)
         XCTAssertNotEqual(snap.connectionState, .stopped)
@@ -298,7 +298,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
 
         // Simulate full process relaunch on the same durable SQLite database.
         let engine2 = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
-        await engine2.boot(installSystemObservers: false)
+        await engine2.boot(installSystemObservers: false, sweepOrphans: false)
         await engine2.handleSystemWake()
         await engine2.handleNetworkPathChange(satisfied: false)
         await engine2.handleNetworkPathChange(satisfied: true)
@@ -599,6 +599,10 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         ))
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let home = try AgentHome(root.appendingPathComponent("home").path)
+        try home.prepare(new: true)
+        try installHomeFixture(home)
+        await engine.useHome(home)
         let job = try await engine.runLocalFolderTask(prompt: "transport-canary", folderPath: work.path)
         XCTAssertNil(job.errorCode)
         XCTAssertTrue(job.result.contains("Authenticated reply"), job.result)
@@ -695,7 +699,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let secrets = InMemorySecretStore()
         let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
-        await engine.boot(installSystemObservers: false)
+        await engine.boot(installSystemObservers: false, sweepOrphans: false)
 
         let descriptorURL = root.appendingPathComponent("control-endpoint.json")
         let server = try HostControlServer(engine: engine, descriptorURL: descriptorURL)

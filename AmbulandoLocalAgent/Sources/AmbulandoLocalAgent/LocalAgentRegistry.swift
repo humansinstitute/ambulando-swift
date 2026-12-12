@@ -14,8 +14,9 @@ public struct LocalAgentRecord: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public var name: String
     public let slug: String
-    /// The agent's working folder (e.g. `~/.ambulando/socrates`). Nil for the original agent, whose folders are set in its grants.
+    /// The agent's working folder (e.g. `~/.ambulando/socrates`). Nil only before migration of the original agent.
     public var baseFolder: String?
+    var separateState: Bool? = nil
     public let deviceId: String
     public let createdAt: Date
 }
@@ -74,11 +75,14 @@ public actor LocalAgentRegistry {
             try encoder.encode(device).write(to: deviceURL, options: .atomic)
         }
         let registryURL = hostRoot.appendingPathComponent("agents.json")
-        var loaded = (try? Data(contentsOf: registryURL)).flatMap { try? decoder.decode([LocalAgentRecord].self, from: $0) } ?? []
+        var loaded = fm.fileExists(atPath: registryURL.path)
+            ? try decoder.decode([LocalAgentRecord].self, from: Data(contentsOf: registryURL)) : []
         if !loaded.contains(where: { $0.id == "primary" }) {
             loaded.insert(LocalAgentRecord(id: "primary", name: "Mac agent", slug: "primary", baseFolder: nil, deviceId: device.deviceId, createdAt: Date()), at: 0)
             try encoder.encode(loaded).write(to: registryURL, options: .atomic)
         }
+        guard loaded.allSatisfy({ $0.id == "primary" || UUID(uuidString: $0.id) != nil }),
+              Set(loaded.map(\.id)).count == loaded.count else { throw LocalAgentError.message("Invalid agent registry.") }
         records = loaded
     }
 
@@ -97,8 +101,29 @@ public actor LocalAgentRegistry {
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
     public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
         let swept = sweepOrphans ? ProcessScan.sweepOrphans(markerPrefix: "host-") : 0
-        for record in records {
-            let engine = try makeEngine(record)
+        for (index, record) in records.enumerated() {
+            let home: AgentHome
+            let engine: LocalAgentHostEngine
+            if let path = record.baseFolder {
+                home = try AgentHome(path)
+                try checkLocation(home, excluding: record.id)
+                if record.id != "primary" && record.separateState != true {
+                    try home.validateLegacyState()
+                }
+                try home.prepare()
+                engine = try makeEngine(record)
+            } else {
+                guard record.id == "primary" else { throw LocalAgentError.message("Missing agent home.") }
+                engine = try makeEngine(record)
+                let profile = try await engine.savedProfile()
+                let slug = [profile?.displayName, profile?.name, record.name]
+                    .compactMap { $0.map(Self.slug(from:)) }.first { !$0.isEmpty } ?? "mac-agent"
+                home = try allocateHome(slug)
+                try home.prepare(new: true)
+                records[index].baseFolder = home.path
+                try persist()
+            }
+            await engine.useHome(home)
             engines[record.id] = engine
             await engine.boot(installSystemObservers: installSystemObservers, sweepOrphans: false)
             if swept > 0 { engine.db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on host boot.") }
@@ -110,12 +135,43 @@ public actor LocalAgentRegistry {
         for engine in engines.values { await engine.shutdown() }
     }
 
-    private func engineRoot(_ record: LocalAgentRecord) -> URL {
-        record.id == "primary" ? hostRoot : URL(fileURLWithPath: record.baseFolder ?? "", isDirectory: true).appendingPathComponent(".ambulando-agent", isDirectory: true)
+    private func engineRoot(_ record: LocalAgentRecord) throws -> URL {
+        if record.id == "primary" { return hostRoot }
+        if record.separateState == true {
+            return hostRoot.appendingPathComponent("agents").appendingPathComponent(record.id)
+        }
+        // Installed agents keep the sandbox-protected database where it was created.
+        guard let path = record.baseFolder else { throw LocalAgentError.message("Missing agent home.") }
+        return URL(fileURLWithPath: path).appendingPathComponent(".ambulando-agent")
+    }
+
+    private func checkLocation(_ home: AgentHome, excluding id: String? = nil) throws {
+        let candidate = home.path.lowercased() + "/"
+        let root = canonicalFilesystemPath(hostRoot.path).lowercased() + "/"
+        guard !root.hasPrefix(candidate), !candidate.hasPrefix(root) else {
+            throw LocalAgentError.message("Choose a folder outside the helper's private data.")
+        }
+        for other in records where other.id != id {
+            guard let path = other.baseFolder else { continue }
+            let existing = try AgentHome(path).path.lowercased() + "/"
+            if candidate.hasPrefix(existing) || existing.hasPrefix(candidate) {
+                throw LocalAgentError.message("Agent homes cannot overlap.")
+            }
+        }
+    }
+
+    private func allocateHome(_ slug: String) throws -> AgentHome {
+        let parent = try AgentHome(baseParent.path)
+        let reserved = Set(records.compactMap { record -> String? in
+            guard let path = record.baseFolder, path.hasPrefix(parent.path + "/") else { return nil }
+            return path.dropFirst(parent.path.count + 1).split(separator: "/").first?.lowercased()
+        })
+        return try parent.allocate(slug: slug, reserved: reserved) { try checkLocation($0) }
     }
 
     private func makeEngine(_ record: LocalAgentRecord) throws -> LocalAgentHostEngine {
-        try LocalAgentHostEngine(privateRoot: engineRoot(record), secretStore: secretStore,
+        try LocalAgentHostEngine(privateRoot: engineRoot(record),
+                                 protectedRoot: record.separateState == true ? hostRoot : nil, secretStore: secretStore,
                                  agentKey: record.id == "primary" ? "primary" : record.id, urlSession: urlSession)
     }
 
@@ -146,7 +202,12 @@ public actor LocalAgentRegistry {
     public static func slug(from name: String) -> String {
         let lowered = name.lowercased().folding(options: .diacriticInsensitive, locale: .current)
         let mapped = lowered.map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
-        return mapped.split(separator: "-").joined(separator: "-")
+        var slug = ""
+        for character in mapped.split(separator: "-").joined(separator: "-") {
+            guard slug.utf8.count + character.utf8.count <= 180 else { break }
+            slug.append(character)
+        }
+        return slug.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
 
     /// Creates an agent with a new signing identity and base folder. `baseFolder` defaults to `<baseParent>/<slug>`. An existing
@@ -156,23 +217,31 @@ public actor LocalAgentRegistry {
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
         let slug = Self.slug(from: trimmed)
         guard !slug.isEmpty else { throw LocalAgentError.message("Agent name needs at least one letter or number.") }
-        let folderURL = baseFolder.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
-            ?? baseParent.appendingPathComponent(slug, isDirectory: true)
-        let canonical = canonicalFilesystemPath(folderURL.path)
         guard !records.contains(where: { $0.slug == slug }) else { throw LocalAgentError.message("An agent named \(slug) already exists on this device.") }
-        guard !records.contains(where: { $0.baseFolder.map(canonicalFilesystemPath) == canonical }) else {
-            throw LocalAgentError.message("That folder is already another agent's base folder.")
+        let home: AgentHome
+        if let baseFolder {
+            home = try AgentHome((baseFolder as NSString).expandingTildeInPath)
+            try checkLocation(home)
+        } else {
+            home = try allocateHome(slug)
         }
-        try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
-        let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: folderURL.path, deviceId: device.deviceId, createdAt: Date())
+        try home.prepare(new: true)
+        let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date())
         let engine = try makeEngine(record)
         // The base folder is the agent's first and only folder grant until its owner adds more.
-        try await engine.setFolderGrants([FolderGrant(path: folderURL.path, mode: .readWrite)])
+        try engine.db.setFolderGrants([FolderGrant(path: home.path, mode: .readWrite)])
         records.append(record)
+        do { try persist() } catch {
+            records.removeLast()
+            throw error
+        }
         engines[record.id] = engine
-        try persist()
+        await engine.useHome(home)
         await engine.boot(installSystemObservers: observersInstalled, sweepOrphans: false)
-        return try await list().first { $0.id == record.id }!
+        guard let row = try await list().first(where: { $0.id == record.id }) else {
+            throw LocalAgentError.message("Agent removed during setup.")
+        }
+        return row
     }
 
     /// Removes the agent: stops it and deletes its Keychain keys and registry entry. Its base folder and its state inside it are

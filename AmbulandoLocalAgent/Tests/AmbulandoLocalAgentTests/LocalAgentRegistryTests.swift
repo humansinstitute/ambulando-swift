@@ -13,7 +13,7 @@ final class LocalAgentRegistryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let secrets = InMemorySecretStore()
         let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("agents"), secretStore: secrets, deviceName: "Test Mac")
-        try await registry.bootAll(installSystemObservers: false)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
 
         let socrates = try await registry.create(name: "Socrates")
         let plato = try await registry.create(name: "Plato")
@@ -42,7 +42,7 @@ final class LocalAgentRegistryTests: XCTestCase {
         // Reopening the registry restores the same agents and identities.
         await registry.shutdownAll()
         let again = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("agents"), secretStore: secrets, deviceName: "Renamed")
-        try await again.bootAll(installSystemObservers: false)
+        try await again.bootAll(installSystemObservers: false, sweepOrphans: false)
         let restored = try await again.list()
         XCTAssertEqual(restored.map(\.agentNpub), all.map(\.agentNpub))
         XCTAssertEqual(restored.first?.deviceName, "Test Mac", "the device name is persisted, not re-read")
@@ -63,7 +63,7 @@ final class LocalAgentRegistryTests: XCTestCase {
         let root = try tempDir("ipc")
         defer { try? FileManager.default.removeItem(at: root) }
         let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("agents"), secretStore: InMemorySecretStore(), deviceName: "Test Mac")
-        try await registry.bootAll(installSystemObservers: false)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
         let descriptorURL = root.appendingPathComponent("control.json")
         let server = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
         _ = try await server.start()
@@ -88,5 +88,152 @@ final class LocalAgentRegistryTests: XCTestCase {
         let finalList = try await root0.agents()
         XCTAssertEqual(finalList.count, 1)
         await registry.shutdownAll()
+    }
+}
+
+func installHomeFixture(_ home: AgentHome) throws {
+    let root = URL(fileURLWithPath: home.path)
+    let skill = root.appendingPathComponent("skills/example")
+    try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
+    try "instructions-canary".write(to: root.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+    try "skill-canary".write(to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+}
+
+extension LocalAgentRegistryTests {
+    func testPrimaryMigrationAndSessionReload() async throws {
+        let root = try tempDir("migration")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("host")
+        let homes = root.appendingPathComponent("homes")
+        let secrets = InMemorySecretStore()
+        let old = try LocalAgentHostEngine(privateRoot: host, secretStore: secrets)
+        let event = try old.identity.signProfile(content: #"{"name":"fallback","display_name":"../Écho Mac"}"#, createdAt: 123)
+        try old.db.saveJSON(event, key: "nostr_profile_event")
+        try old.db.setFolderGrants([FolderGrant(path: root.path, mode: .readOnly)])
+        let grants = try old.db.folderGrants()
+        let occupied = homes.appendingPathComponent("echo-mac")
+        try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
+        for pass in 0...1 {
+            let registry = try LocalAgentRegistry(hostRoot: host, baseParent: homes, secretStore: secrets)
+            try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+            let rows = try await registry.list()
+            let home = try AgentHome(XCTUnwrap(rows.first?.baseFolder))
+            XCTAssertTrue(home.path.hasSuffix("/echo-mac-2"))
+            XCTAssertEqual(rows.first?.agentNpub, old.identity.npub)
+            let engine = try await registry.engine(id: nil)
+            XCTAssertEqual(try engine.db.folderGrants(), grants)
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: occupied.path).isEmpty)
+            for item in ["AGENTS.md", "personality.md", "goals.md", "skills", "notes", "memory", "workspace"] {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: home.path + "/" + item))
+            }
+            if pass == 0 { try installHomeFixture(home) }
+            let context = try await engine.sessionContext("work", explicitWorkDir: nil, folders: grants)
+            XCTAssertEqual(context.0, home.path)
+            XCTAssertTrue(context.1.contains("instructions-canary"))
+            XCTAssertTrue(context.1.contains("skill-canary"))
+            try "reloaded".write(toFile: home.path + "/AGENTS.md", atomically: true, encoding: .utf8)
+            let task = try await engine.sessionContext("work", explicitWorkDir: root.path, folders: grants)
+            XCTAssertEqual(task.0, root.path)
+            XCTAssertTrue(task.1.contains("reloaded"))
+            try installHomeFixture(home)
+            await registry.shutdownAll()
+        }
+    }
+
+    func testUnsafePathsAndSkillLinks() throws {
+        let root = try tempDir("links")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let home = try AgentHome(root.path)
+        XCTAssertThrowsError(try AgentHome(root.path + "/../escape"))
+        XCTAssertThrowsError(try AgentHome("relative"))
+        try home.prepare()
+        let external = root.appendingPathComponent("private")
+        try "secret-canary".write(to: external, atomically: true, encoding: .utf8)
+        let skill = root.appendingPathComponent("skills/bad")
+        try fm.createDirectory(at: skill, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: skill.appendingPathComponent("SKILL.md"), withDestinationURL: external)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("skills/link"), withDestinationURL: root)
+        XCTAssertFalse(try home.instructions().contains("secret-canary"))
+        XCTAssertFalse(AgentHome.canOpen(root.path + "/skills/link"))
+        XCTAssertThrowsError(try AgentHome(root.path + "/skills/link/sub").prepare(new: true))
+        let file = root.appendingPathComponent("AGENTS.md")
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: external)
+        XCTAssertThrowsError(try home.prepare())
+        XCTAssertThrowsError(try home.instructions())
+        XCTAssertEqual(try String(contentsOf: external, encoding: .utf8), "secret-canary")
+    }
+
+    func testCustomHomeCLI() async throws {
+        let root = try tempDir("cli")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let custom = try AgentHome(root.appendingPathComponent("Custom Folder").path)
+        try installHomeFixture(custom)
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"),
+            baseParent: root.appendingPathComponent("homes"), secretStore: InMemorySecretStore())
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let row = try await registry.create(name: "Custom", baseFolder: custom.path)
+        XCTAssertEqual(row.baseFolder, custom.path)
+        let engine = try await registry.engine(id: row.id)
+        XCTAssertFalse(engine.privateRoot.path.hasPrefix(custom.path))
+        let cli = root.appendingPathComponent("cli.sh")
+        try """
+        #!/bin/sh
+        test "$PWD" = "\(custom.path)" || exit 4
+        case "$2" in
+          *instructions-canary*skill-canary*hello*) echo '{"type":"result","result":"loaded"}' ;;
+          *) exit 5 ;;
+        esac
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "fixture",
+            cliKind: .claudeCode, cliExecutablePath: cli.path))
+        let id = try engine.db.createLocalJob(prompt: "hello")
+        try await engine.executeJob(XCTUnwrap(engine.db.getJob(id)))
+        XCTAssertEqual(try engine.db.getJob(id)?.result, "loaded")
+        await registry.shutdownAll()
+    }
+}
+
+extension LocalAgentRegistryTests {
+    func testLegacyCustomAgentKeepsItsDatabaseAndRejectsRedirection() async throws {
+        let root = try tempDir("legacy")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("host")
+        let homes = root.appendingPathComponent("homes")
+        let custom = root.appendingPathComponent("owner chosen")
+        let state = custom.appendingPathComponent(".ambulando-agent")
+        let secrets = InMemorySecretStore()
+        let id = UUID().uuidString.lowercased()
+        let original = try LocalAgentHostEngine(privateRoot: state, secretStore: secrets, agentKey: id)
+        try original.db.setSetting("preserve", value: "installed")
+        let file = custom.appendingPathComponent("personality.md")
+        try "owner text".write(to: file, atomically: true, encoding: .utf8)
+        let initial = try LocalAgentRegistry(hostRoot: host, baseParent: homes, secretStore: secrets)
+        let device = await initial.deviceIdentity()
+        let record = LocalAgentRecord(id: id, name: "Old", slug: "old", baseFolder: custom.path,
+                                      deviceId: device.deviceId, createdAt: Date())
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode([record]).write(to: host.appendingPathComponent("agents.json"))
+        let registry = try LocalAgentRegistry(hostRoot: host, baseParent: homes, secretStore: secrets)
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let rows = try await registry.list()
+        XCTAssertEqual(rows.first { $0.id == id }?.baseFolder, custom.path)
+        let reopened = try await registry.engine(id: id)
+        XCTAssertEqual(reopened.identity.npub, original.identity.npub)
+        XCTAssertEqual(try reopened.db.getSetting("preserve"), "installed")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "owner text")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: custom.appendingPathComponent("AGENTS.md").path))
+        do {
+            _ = try await registry.create(name: "Nested", baseFolder: custom.appendingPathComponent("notes").path)
+            XCTFail("Overlapping home accepted")
+        } catch {}
+        await registry.shutdownAll()
+        let bad = root.appendingPathComponent("redirect")
+        try FileManager.default.createDirectory(at: bad, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: bad.appendingPathComponent(".ambulando-agent"), withDestinationURL: state)
+        XCTAssertThrowsError(try AgentHome(bad.path).validateLegacyState())
     }
 }

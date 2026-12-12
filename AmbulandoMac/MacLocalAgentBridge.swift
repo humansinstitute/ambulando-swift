@@ -378,6 +378,11 @@ final class MacLocalAgentBridge {
         } catch { lastError = Self.describe(error); return false }
     }
 
+    func openHome(_ id: String) async throws {
+        guard let rootClient else { throw LocalAgentError.message("Start the local agent first.") }
+        try await rootClient.scoped(to: id).openHome()
+    }
+
     func removeAgent(_ id: String) async {
         guard let rootClient, id != "primary" else { return }
         do { try await rootClient.removeAgent(id: id); if selectedAgentId == id { selectedAgentId = nil; state = nil } }

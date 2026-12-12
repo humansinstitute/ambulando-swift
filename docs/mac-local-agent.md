@@ -1,4 +1,4 @@
-# Mac local agent setup (source builds 234–255)
+# Mac local agent setup (source builds 234–258)
 
 **Settings > Local agent** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
@@ -47,11 +47,23 @@ The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-end
 
 ## Agents on this Mac (source build 236)
 
-**Agents** is a main destination in the Mac left sidebar directly below Apps (beside Routines and Apps); it is not in the Home/Deck/Chat/Tasks strip and has no Settings toggle on Mac. The page has an Agents header with the purple **+** always visible, then **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<name>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
+**Agents** is a main destination in the Mac left sidebar directly below Apps (beside Routines and Apps); it is not in the Home/Deck/Chat/Tasks strip and has no Settings toggle on Mac. The page has an Agents header with the purple **+** always visible, then **On this Mac · <device name>**, lists every agent the helper has configured, each with its name, base folder (for example `~/.ambulando/socrates`), public key, device, status and enrolled-workspace count. The purple **+** creates an agent on this computer: name, base folder (default `~/.ambulando/<slug>`), then the same setup controls as Settings > Local agent, addressed to that agent. Settings > Local agent remains a secondary path and shows which agent it is editing.
+
+### Agent homes (Mac build 258)
+
+In **Agents → On this Mac**, select the agent and choose **Open in Finder**. The authenticated helper opens the registered directory on that Mac. The home path and files stay local to the host. Instruction text becomes part of the prompt sent to the configured provider.
+
+The helper assigns the original agent a home at first startup using the locally saved display name, then profile name, then registry name. New agents use their creation name. The helper creates `~/.ambulando/<slug>`, trying `-2`, `-3` and so on when a path is occupied. It saves the path in `agents.json`. Changing a profile later leaves the home in place. Existing custom paths remain in use.
+
+- Startup creates missing `AGENTS.md`, `personality.md`, `goals.md`, `skills/`, `memory/`, `notes/` and `workspace/` entries. Existing files keep their contents.
+- Jobs start in the home unless the task supplies a working directory. Managed, OpenRouter and CLI jobs reread `AGENTS.md` and installed `skills/<name>/SKILL.md` files alongside account instructions. Install only trusted skills. Keep credentials out of these files.
+- Use regular UTF-8 files up to 16 KiB each. An invalid or oversized `AGENTS.md` stops the job. The helper scans up to 1,024 visible skill entries and includes valid skills in name order within a 48 KiB home context budget. Linked, oversized and unreadable skills are skipped.
+- The helper refuses overlapping homes, traversal and linked home components. A missing registered folder or unsafe seed entry can block helper startup. Restore the original folder and regular files before restarting. Avoid pointing an agent at a folder shared with another agent.
+- The original database remains in the host root. Previously installed secondary agents keep their protected `.ambulando-agent` state. New secondary agents store private state under `agents/<id>` in the host root. Signing and provider keys stay in Keychain. Migration leaves folder grants, enrolments and account settings alone.
 
 ### What is genuinely per agent
 
-The helper now runs one `LocalAgentHostEngine` per agent (`LocalAgentRegistry`): its own Keychain signing key (`agent-<id>`) and provider key (`openrouter-<id>`), private state folder (`<base folder>/.ambulando-agent`), provider choice, folder grants, internet grant, enrolments and jobs. The agent that existed in builds 234–235 is kept as the original "Mac agent" (Keychain accounts `agent-primary` / `openrouter`, state in the host root), and the unscoped `/v1/...` routes still address it. New routes: `GET /v1/device`, `GET|POST /v1/agents`, `POST /v1/agents/<id>/remove` and `/v1/agents/<id>/<route>` for every existing route. Removing an agent unsubscribes it and deletes its keys; its base folder and files are left alone.
+The helper now runs one `LocalAgentHostEngine` per agent (`LocalAgentRegistry`): its own Keychain signing key (`agent-<id>`) and provider key (`openrouter-<id>`), private state folder (see below), provider choice, folder grants, internet grant, enrolments and jobs. The agent that existed in builds 234–235 is kept as the original "Mac agent" (Keychain accounts `agent-primary` / `openrouter`, state in the host root), and the unscoped `/v1/...` routes still address it. New routes: `GET /v1/device`, `GET|POST /v1/agents`, `POST /v1/agents/<id>/remove` and `/v1/agents/<id>/<route>` for every existing route. Removing an agent unsubscribes it and deletes its keys; its base folder and files are left alone.
 
 ### Device identity
 

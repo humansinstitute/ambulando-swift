@@ -236,6 +236,10 @@ public final class HostControlServer: @unchecked Sendable {
                 let snapshot = try await engine.healthSnapshot()
                 return (200, encodeJSON(snapshot))
 
+            case ("POST", "/v1/home/open"):
+                try await engine.openHome()
+                return (200, Data(#"{"ok":true}"#.utf8))
+
             case ("POST", "/v1/start"):
                 try await engine.start()
                 return (200, encodeJSON(try await engine.healthSnapshot()))
@@ -410,6 +414,11 @@ public actor LocalAgentHostClient {
     public func createAgent(name: String, baseFolder: String?) async throws -> LocalAgentSummary {
         struct Req: Encodable { let name: String; let baseFolder: String? }
         return try await send("POST", path: "/v1/agents", body: try JSONEncoder().encode(Req(name: name, baseFolder: baseFolder)), timeout: 60, as: LocalAgentSummary.self)
+    }
+
+    public func openHome() async throws {
+        struct Ack: Decodable { let ok: Bool }
+        _ = try await send("POST", path: "/v1/home/open", as: Ack.self)
     }
 
     public func removeAgent(id: String) async throws {

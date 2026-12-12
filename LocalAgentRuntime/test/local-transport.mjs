@@ -17,5 +17,7 @@ if (!process.argv[2]) {
   const { request, nonce, chunks } = await exchange(process.argv[2], readFileSync(0), answer);
   assert.equal(request.model, 'fixture-alternate-model');
   assert(JSON.stringify(request.messages).includes('transport-canary'));
+  assert(JSON.stringify(request.messages).includes("instructions-canary"));
+  assert(JSON.stringify(request.messages).includes("skill-canary"));
   process.stdout.write(Buffer.concat([nonce, ...chunks]));
 }

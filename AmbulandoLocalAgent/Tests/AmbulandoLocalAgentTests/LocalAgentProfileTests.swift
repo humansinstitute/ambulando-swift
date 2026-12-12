@@ -145,7 +145,7 @@ extension LocalAgentProfileTests {
     func testScopedAccountIPC() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let registry = try LocalAgentRegistry(hostRoot: root, baseParent: root, secretStore: InMemorySecretStore())
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("homes"), secretStore: InMemorySecretStore())
         try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
         let server = try HostControlServer(registry: registry, descriptorURL: root.appendingPathComponent("endpoint.json"))
         let client = try await LocalAgentHostClient(descriptor: server.start())
