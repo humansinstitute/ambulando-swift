@@ -1519,16 +1519,16 @@ final class LocalAgentActivityTests: XCTestCase {
             """, kind: .codex)
         defer { try? FileManager.default.removeItem(at: rig.root) }
         let cycle = Task { try await rig.engine.runSingleCycle() }
-        for _ in 0..<100 where rig.tower.allPuts().count < 5 { try await Task.sleep(for: .milliseconds(25)) }
+        for _ in 0..<100 where rig.tower.allPuts().count < 6 { try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(try rig.engine.db.listJobs(limit: 1).first?.status, "running")
         let live = rig.tower.allPuts()
         XCTAssertEqual(live.compactMap { $0["body"] as? String },
-                       ["Thinking…", "Checking the project list.", "Run command · started", "Run command · completed"])
+                       ["Starting Codex · waiting for the first turn…", "Thinking…", "Checking the project list.", "Run command · started", "Run command · completed"])
         XCTAssertTrue(live.allSatisfy { $0["state"] as? String == "working" && $0["thread_id"] as? String == rig.threadId })
         XCTAssertFalse(String(describing: live).contains("private"))
         _ = try await cycle.value
         let all = rig.tower.allPuts()
-        XCTAssertEqual(all.compactMap { $0["sequence"] as? Int }, Array(1...6))
+        XCTAssertEqual(all.compactMap { $0["sequence"] as? Int }, Array(1...7))
         XCTAssertEqual(Set(all.compactMap { $0["turn_id"] as? String }).count, 1)
         XCTAssertEqual(all.last?["state"] as? String, "completed")
         XCTAssertEqual(try rig.engine.db.listJobs(limit: 1).first?.result, "Folder summarised")

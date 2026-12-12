@@ -6,6 +6,7 @@ public struct LocalAgentProgress: Sendable, Equatable {
     let text: String
     private init(_ text: String) { self.text = text }
 
+    static let startingCodex = Self("Starting Codex · waiting for the first turn…")
     static let thinking = Self("Thinking…")
 
     static func tool(_ name: String, succeeded: Bool? = nil) -> Self {

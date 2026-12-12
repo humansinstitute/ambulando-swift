@@ -11,9 +11,11 @@ public struct CLISDKRunOutput: Sendable, Equatable {
 public actor CLISDKAdapter {
     private let db: LocalAgentDatabase
     private let hostPrivateRoot: URL
+    private let startupTimeout: Duration
     private var activeProcess: ManagedProcess?
 
-    public init(db: LocalAgentDatabase, hostPrivateRoot: URL) {
+    public init(db: LocalAgentDatabase, hostPrivateRoot: URL, startupTimeout: Duration = .seconds(90)) {
+        self.startupTimeout = startupTimeout
         self.db = db
         self.hostPrivateRoot = hostPrivateRoot
     }
@@ -58,7 +60,7 @@ public actor CLISDKAdapter {
         case .claudeCode:
             args = ["-p", prompt, "--output-format", "stream-json", "--verbose"]
         case .codex:
-            args = ["exec", "--json", prompt]
+            args = ["exec", "--json", "--skip-git-repo-check", "--", prompt]
         }
 
         // Preserve broad CLI execution & CLI's own auth, while protecting Keychain/human vault and read-only folders.
@@ -68,12 +70,17 @@ public actor CLISDKAdapter {
             hostPrivateRoot: hostPrivateRoot.path,
             realHome: home
         )
-        let env: [String: String] = [
+        var env: [String: String] = [
             "HOME": home,
             "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
         ]
+        // macOS trust services are blocked by the Keychain sandbox. Give Codex
+        // the system's public CA bundle so TLS validation still works.
+        if kind == .codex, FileManager.default.isReadableFile(atPath: "/etc/ssl/cert.pem") {
+            env["CODEX_CA_CERTIFICATE"] = "/etc/ssl/cert.pem"
+        }
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
             arguments: ["-p", profile, executable] + args,
@@ -81,13 +88,35 @@ public actor CLISDKAdapter {
             directory: canonicalFilesystemPath(workDir)
         )
         activeProcess = proc
-        defer { activeProcess = nil }
+        // Codex reads supplemental stdin even with an argv prompt. ManagedProcess
+        // uses POSIX_SPAWN_CLOEXEC_DEFAULT so only our writer keeps stdin open.
+        var startup: Task<Bool, Never>?
+        if kind == .codex {
+            proc.closeInput()
+            progress?.yield(.startingCodex)
+            startup = Task { [startupTimeout] in
+                do { try await Task.sleep(for: startupTimeout) }
+                catch { return false }
+                guard !Task.isCancelled, !proc.hasExited else { return false }
+                await proc.terminate()
+                return true
+            }
+        }
+        defer {
+            startup?.cancel()
+            if activeProcess === proc { activeProcess = nil }
+        }
 
         var finalText = ""
         for await line in proc.lines {
             try? db.appendTranscript(jobId: jobId, chunk: line + "\n")
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            // Session creation alone does not indicate that a turn has started.
+            if let type = obj["type"] as? String,
+               ["turn.started", "item.started", "item.completed", "event_msg"].contains(type) {
+                startup?.cancel()
+            }
             if let progress {
                 for update in LocalAgentProgress.cli(obj, kind: kind) { progress.yield(update) }
             }
@@ -103,6 +132,14 @@ public actor CLISDKAdapter {
             }
         }
         let code = await proc.wait()
+        startup?.cancel()
+        if await startup?.value == true {
+            return CLISDKRunOutput(
+                status: "failed",
+                text: "Codex timed out before starting a turn. Check the configured CLI, run codex login status on the Mac and check connectivity before retrying.",
+                exitCode: 124
+            )
+        }
         let status = code == 0 ? "completed" : "failed"
         let text = finalText.isEmpty ? (code == 0 ? "Completed." : "CLI exited with status \(code): \(proc.stderrDiagnostic)") : finalText
         return CLISDKRunOutput(status: status, text: text, exitCode: code)

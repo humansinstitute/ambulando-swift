@@ -1,4 +1,4 @@
-# Mac local agent setup (source builds 234–259)
+# Mac local agent setup (source builds 234–262)
 
 **Settings > Local agent** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
@@ -95,3 +95,11 @@ AMBULANDO_TEST_PUBLIC_ATTESTATION=1 swift test --package-path AmbulandoLocalAgen
 ```
 
 The offline round trip uses a test-only verifier and local HPKE peer. Neither ships in the app. Invalid documents exercise the real verifier. The optional network test retrieves a public router attestation, verifies it in the sandboxed worker and checks the signed ciphertext against a loopback relay that returns insufficient credit. It sends no inference to Tinfoil and needs no provider credential or funded grant.
+
+### Installed Codex startup (Mac build 262)
+
+Codex can run in an ordinary agent home without a Git repository. The adapter passes the prompt as one argument and immediately closes stdin. Keep the launcher's close-on-exec policy so a child cannot keep its own input writer open. The existing sandbox, folder restrictions and CLI-managed login still apply. Codex uses the public CA bundle at `/etc/ssl/cert.pem` when available so it can verify TLS certificates while Keychain access remains blocked.
+
+Activity shows when Codex launches. If no turn or work event arrives within 90 seconds, the helper stops that process family and returns a startup error. A thread ID alone does not start a turn. Once work begins, this timer no longer limits the job. For a startup failure, check the configured executable with `--version`, run `codex login status` with that same installation and check network access.
+
+Run `swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests` for local regression checks. To also send one arithmetic prompt using the signed-in CLI (normal provider usage applies), prefix the command with `AMBULANDO_TEST_CODEX="$(command -v codex)"`.
