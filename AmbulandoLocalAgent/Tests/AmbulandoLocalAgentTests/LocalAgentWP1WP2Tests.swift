@@ -1657,6 +1657,74 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         WorkspaceEnrollmentBinding(origin: origin, workspaceId: workspaceId, appNpub: "npub1app", agentNpub: agentNpub, trustedAuthors: trusted)
     }
 
+    func testOwnerSignedTrustIsScopedDurableAndRevocable() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let agent = engine.identity.npub
+        let server = try makeServer(agentNpub: { agent }, subs: FakeSubscriptions())
+        let ownerKey = Data(repeating: 7, count: 32), otherKey = Data(repeating: 8, count: 32)
+        func npub(_ key: Data) throws -> String {
+            NostrKeys.npub(publicKeyHex: Data(try P256K.Schnorr.PrivateKey(dataRepresentation: key).xonly.bytes).hexString)!
+        }
+        let owner = try npub(ownerKey), other = try npub(otherKey)
+        let ws = UUID().uuidString.lowercased()
+        let initial = request(server.baseURL, ws, agent, trusted: [owner])
+        let saved = try await engine.enrollWorkspace(initial)
+        let sibling = try await engine.enrollWorkspace(request(server.baseURL, UUID().uuidString.lowercased(), agent, trusted: [owner]))
+        let descriptor = root.appendingPathComponent("control-endpoint.json")
+        let control = try HostControlServer(engine: engine, descriptorURL: descriptor)
+        _ = try await control.start()
+        defer { control.stop() }
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptor))
+        let state = try await client.state()
+        let binding = try XCTUnwrap(state.bindings.first { $0.id == saved.id })
+        func change(_ b: WorkspaceEnrollmentBinding, _ key: Data, _ author: String, _ allow: Bool) throws -> AuthorChange {
+            let tags = AuthorChange.tags(b, nonce: try XCTUnwrap(b.authorNonce), author: author, allow: allow)
+            let event = try NostrSerialization.sign(template: .init(kind: AuthorChange.kind, tags: tags, content: ""), secretScalar: key)
+            return AuthorChange(bindingId: b.id, author: author, allow: allow, proof: event)
+        }
+        var wrongAgent = binding
+        wrongAgent.agentNpub = other
+        var wrongWorkspace = binding
+        wrongWorkspace.workspaceId = sibling.workspaceId
+        for bad in try [change(binding, otherKey, other, true), change(binding, ownerKey, owner, false),
+                        change(binding, ownerKey, agent, true), change(binding, ownerKey, "npub1bad", true),
+                        change(wrongAgent, ownerKey, other, true), change(wrongWorkspace, ownerKey, other, true)] {
+            do { _ = try await client.changeAuthor(bad); XCTFail("Invalid approval") } catch {}
+        }
+        let grant = try change(binding, ownerKey, other, true)
+        let allowed = try await client.changeAuthor(grant)
+        XCTAssertEqual(allowed.trustedAuthors, [owner, other])
+        XCTAssertEqual(try engine.db.listBindings().first { $0.id == sibling.id }, sibling)
+        let recovered = try await engine.enrollWorkspace(initial)
+        XCTAssertEqual(recovered.trustedAuthors, [owner, other])
+        XCTAssertEqual(recovered.consumerId, saved.consumerId)
+        let restarted = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let snapshot = try await restarted.stateSnapshot()
+        let persisted = try XCTUnwrap(snapshot.bindings.first { $0.id == saved.id })
+        XCTAssertEqual(persisted.trustedAuthors, [owner, other])
+        let revoked = try await restarted.changeAuthor(change(persisted, ownerKey, other, false))
+        XCTAssertEqual(revoked.trustedAuthors, [owner])
+        do { _ = try await restarted.changeAuthor(grant); XCTFail("Replayed grant") } catch {}
+        XCTAssertEqual(try restarted.db.listBindings().first { $0.id == saved.id }?.trustedAuthors, [owner])
+
+        func accepts(_ authors: [String], mention: Bool = true) throws -> Bool {
+            let raw = try makeSignedChatMessage(authorScalar: otherKey, workspaceId: ws, channelId: UUID().uuidString.lowercased(),
+                threadId: UUID().uuidString.lowercased(), body: "Run", mentionedAgentNpub: mention ? agent : nil)
+            let message = try JSONDecoder().decode(SignedTriggerMessage.self, from: JSONSerialization.data(withJSONObject: raw))
+            if case .success = InstructionVerifier.verifyChatTrigger(message: message, channel: nil, expectedWorkspaceId: ws,
+                agentNpub: agent, trustedAuthors: Set(authors), allowUnmentionedDirect: false) { return true }
+            return false
+        }
+        XCTAssertFalse(try accepts([]))
+        XCTAssertFalse(try accepts(saved.trustedAuthors))
+        XCTAssertTrue(try accepts(persisted.trustedAuthors))
+        XCTAssertFalse(try accepts(persisted.trustedAuthors, mention: false))
+        XCTAssertFalse(try accepts(revoked.trustedAuthors))
+    }
+
     func testTowerSubscriptionResponseDecodesCreatedRecoveredAndGap() throws {
         let created = try JSONSerialization.data(withJSONObject: towerSubscription(id: "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6", consumerId: "ambulando-mac-x",
                                                                                  recipient: "npub1agent", cursor: "4f7c0e0a-1b2c-4d5e-8f90-a1b2c3d4e5f6~t", created: true))
@@ -2077,6 +2145,13 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         guard case .failure = InstructionVerifier.verifyTaskTrigger(task: taskContext.trigger_task!, authorNpub: "npub1stranger",
                                                                      expectedWorkspaceId: ws, agentNpub: "npub1agent", trustedAuthors: ["npub1owner"]) else {
             return XCTFail("An assignment by an untrusted author is refused.")
+        }
+
+        for (author, trusted) in [("npub1owner", Set<String>()), ("npub1agent", ["npub1agent"])] {
+            guard case .failure = InstructionVerifier.verifyTaskTrigger(task: taskContext.trigger_task!, authorNpub: author,
+                expectedWorkspaceId: ws, agentNpub: "npub1agent", trustedAuthors: trusted) else {
+                return XCTFail("Empty trust and self instructions must fail closed.")
+            }
         }
 
         // Invocation triggers carry a reduced task; they decode without a task trigger instead of failing the whole context.

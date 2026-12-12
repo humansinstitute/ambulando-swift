@@ -420,7 +420,10 @@ final class MacLocalAgentBridge {
         do {
             let summary = selectedAgent
             let boundary = model.selectedWorkspaceBoundary
+            guard let owner = model.selectedWorkspace?.ownerNpub, owner == boundary?.signerNpub else { throw IdentityError.locked }
             let target = try await model.addLocalAgentMember(agentNpub: npub)
+            guard target.ownerNpub == owner, target.humanNpub == owner, model.isUnlocked,
+                  boundary == model.selectedWorkspaceBoundary, npub == agentNpub else { throw IdentityError.locked }
             _ = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub])
             notice = "Enrolled. Group membership is optional."
             // Check the existing directory name after enrolment. An actor may already have
@@ -561,5 +564,45 @@ final class MacLocalAgentBridge {
             return "This workspace's NStack does not offer the generic membership route the local agent needs (fresh_operation_unsupported)."
         }
         return text
+    }
+}
+
+extension MacLocalAgentBridge {
+    func changeAuthor(_ key: String, allow: Bool, binding: WorkspaceEnrollmentBinding,
+                      boundary: WorkspaceBoundary, model: AppModel) async {
+        guard !busy, let client, let sync = model.sync, let store = model.store,
+              let nonce = binding.authorNonce else { return }
+        busy = true
+        defer { busy = false }
+        lastError = nil
+        notice = nil
+        func current() -> Bool {
+            model.isUnlocked && model.selectedWorkspaceBoundary == boundary &&
+            model.selectedWorkspace?.ownerNpub == boundary.signerNpub &&
+            model.connection?.signerNpub == boundary.signerNpub &&
+            binding.trustedAuthors.first == boundary.signerNpub &&
+            binding.origin == boundary.origin && binding.workspaceId == boundary.workspaceId &&
+            binding.appNpub == boundary.appNpub && binding.agentNpub == agentNpub &&
+            selectedAgent?.agentNpub == binding.agentNpub && binding.enabled &&
+            state?.bindings.contains(where: { $0.id == binding.id && $0.authorNonce == nonce }) == true
+        }
+        do {
+            guard current() else { throw IdentityError.locked }
+            if allow {
+                let members = try await store.reader.members(workspaceId: boundary.workspaceId)
+                guard members.contains(where: { $0.npub == key }) else {
+                    throw LocalAgentError.message("This author is no longer in the workspace directory.")
+                }
+            }
+            try await sync.identity.requireSigner(npub: boundary.signerNpub)
+            guard current() else { throw IdentityError.locked }
+            let tags = AuthorChange.tags(binding, nonce: nonce, author: key, allow: allow)
+            let event = try await sync.identity.sign(AmbulandoCore.NostrEventTemplate(
+                kind: AuthorChange.kind, tags: tags, content: "", createdAt: Int(Date().timeIntervalSince1970)))
+            guard current() else { throw IdentityError.locked }
+            let proof = try JSONDecoder().decode(AmbulandoLocalAgent.NostrEvent.self, from: JSONEncoder().encode(event))
+            _ = try await client.changeAuthor(AuthorChange(bindingId: binding.id, author: key, allow: allow, proof: proof))
+        } catch { lastError = Self.describe(error) }
+        await refresh()
     }
 }

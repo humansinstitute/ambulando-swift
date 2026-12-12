@@ -263,7 +263,7 @@ public enum InstructionVerifier {
               message.created_by_actor_npub != agentNpub else {
             return .failure(.message("Chat trigger failed basic route/state checks."))
         }
-        if !trustedAuthors.isEmpty, !trustedAuthors.contains(message.created_by_actor_npub) {
+        if !trustedAuthors.contains(message.created_by_actor_npub) {
             return .failure(.message("Author \(message.created_by_actor_npub) is not in trusted authors allowlist."))
         }
         let body = message.body
@@ -345,10 +345,8 @@ public enum InstructionVerifier {
               task.assigned_to_npub == agentNpub else {
             return .failure(.message("Task trigger failed workspace/assignment verification."))
         }
-        if !trustedAuthors.isEmpty {
-            guard let author = authorNpub, trustedAuthors.contains(author) else {
-                return .failure(.message("Task author is not in trusted authors allowlist."))
-            }
+        guard let author = authorNpub, author != agentNpub, trustedAuthors.contains(author) else {
+            return .failure(.message("Task author is not in trusted authors allowlist."))
         }
         return .success(task.instructionDigest)
     }

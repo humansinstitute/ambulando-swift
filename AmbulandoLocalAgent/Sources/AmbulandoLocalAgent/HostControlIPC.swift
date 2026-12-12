@@ -258,9 +258,17 @@ public final class HostControlServer: @unchecked Sendable {
                 let profile = try decoder.decode(LocalAgentProfile.self, from: body)
                 return (200, encodeJSON(try await engine.saveProfile(profile)))
 
+            case ("POST", "/v1/enroll/author"):
+                let change = try decoder.decode(AuthorChange.self, from: body)
+                return (200, encodeJSON(try await engine.changeAuthor(change)))
+
             case ("POST", "/v1/enroll"):
                 struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
                 let req = try decoder.decode(Req.self, from: body)
+                guard req.trustedAuthors.count == 1, let owner = req.trustedAuthors.first,
+                      owner != engine.identity.npub, NostrKeys.isValidNpub(owner) else {
+                    throw LocalAgentError.message("Enrollment requires one owner.")
+                }
                 let binding = WorkspaceEnrollmentBinding(origin: req.origin, workspaceId: req.workspaceId, appNpub: req.appNpub,
                                                          agentNpub: engine.identity.npub, trustedAuthors: req.trustedAuthors)
                 return (200, encodeJSON(try await engine.enrollWorkspace(binding)))
@@ -466,6 +474,10 @@ public actor LocalAgentHostClient {
         struct Req: Encodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
         let body = try JSONEncoder().encode(Req(origin: origin, workspaceId: workspaceId, appNpub: appNpub, trustedAuthors: trustedAuthors))
         return try await send("POST", path: "/v1/enroll", body: body, timeout: 60, as: WorkspaceEnrollmentBinding.self)
+    }
+
+    public func changeAuthor(_ change: AuthorChange) async throws -> WorkspaceEnrollmentBinding {
+        try await send("POST", path: "/v1/enroll/author", body: JSONEncoder().encode(change), as: WorkspaceEnrollmentBinding.self)
     }
 
     public func revokeEnrollment(bindingId: String) async throws {

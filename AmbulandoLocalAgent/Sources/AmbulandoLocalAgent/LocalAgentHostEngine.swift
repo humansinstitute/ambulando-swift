@@ -369,6 +369,8 @@ public actor LocalAgentHostEngine {
         updated.subscriptionId = sub.subscription_id
         // Read the cursor at save time: a poll may have advanced it while this enrolment waited on the network.
         let current = try savedBinding(forKey: key)
+        guard current?.id == existing?.id else { throw LocalAgentError.message("Enrollment changed.") }
+        if let current { updated.trustedAuthors = current.trustedAuthors }
         updated.cursor = current?.cursor ?? existing?.cursor
         updated.cursorGap = current?.cursorGap ?? existing?.cursorGap
         if let gap = sub.gap {
@@ -395,6 +397,39 @@ public actor LocalAgentHostEngine {
         let consumerId: String
         var encoded: String { String(decoding: (try? JSONEncoder().encode(self)) ?? Data(), as: UTF8.self) }
         static func decode(_ raw: String) -> PendingEnrolment? { raw.isEmpty ? nil : try? JSONDecoder().decode(Self.self, from: Data(raw.utf8)) }
+    }
+
+    private var authorNonces: [String: String] = [:]
+
+    private func editableBinding(_ binding: WorkspaceEnrollmentBinding) -> WorkspaceEnrollmentBinding {
+        guard binding.enabled, let owner = binding.trustedAuthors.first, NostrKeys.isValidNpub(owner), owner != identity.npub else { return binding }
+        var result = binding
+        if authorNonces[binding.id] == nil { authorNonces[binding.id] = UUID().uuidString }
+        result.authorNonce = authorNonces[binding.id]
+        return result
+    }
+
+    public func changeAuthor(_ change: AuthorChange) throws -> WorkspaceEnrollmentBinding {
+        let proof = change.proof
+        guard var binding = try db.listBindings().first(where: { $0.id == change.bindingId }),
+              binding.enabled, binding.agentNpub == identity.npub,
+              let nonce = authorNonces[binding.id],
+              let owner = binding.trustedAuthors.first, owner != identity.npub,
+              NostrKeys.npub(publicKeyHex: proof.pubkey) == owner,
+              proof.kind == AuthorChange.kind, proof.content.isEmpty,
+              abs(Date().timeIntervalSince1970 - Double(proof.created_at)) <= 120,
+              proof.tags == AuthorChange.tags(binding, nonce: nonce, author: change.author, allow: change.allow),
+              NostrSerialization.verify(proof),
+              change.author != owner, change.author != identity.npub,
+              change.author == change.author.lowercased(), NostrKeys.isValidNpub(change.author),
+              binding.trustedAuthors.contains(change.author) != change.allow else {
+            throw LocalAgentError.message("Invalid or stale owner approval. Refresh the agent and try again.")
+        }
+        if change.allow { binding.trustedAuthors.append(change.author) }
+        else { binding.trustedAuthors.removeAll { $0 == change.author } }
+        try db.saveBinding(binding)
+        authorNonces[binding.id] = nil
+        return editableBinding(binding)
     }
 
     public func revokeWorkspaceEnrollment(bindingId: String) async throws {
@@ -454,6 +489,8 @@ public actor LocalAgentHostEngine {
         var binding = initialBinding
         if binding.subscriptionId == nil || binding.cursor == nil {
             let sub = try await nstackClient.createOrRecoverSubscription(binding: binding)
+            guard let latest = try savedBinding(forKey: Self.enrolmentKey(binding)), latest.id == binding.id, latest.enabled else { return 0 }
+            binding = latest
             binding.subscriptionId = sub.subscription_id
             binding.cursor = binding.cursor ?? sub.cursor
             try db.saveBinding(binding)
@@ -523,7 +560,10 @@ public actor LocalAgentHostEngine {
             return false
         }
 
-        let trusted = Set(binding.trustedAuthors)
+        // Re-read after network suspension so a revocation wins even during an in-flight poll.
+        guard let latest = try savedBinding(forKey: Self.enrolmentKey(binding)), latest.id == binding.id,
+              latest.agentNpub == identity.npub, latest.enabled else { return false }
+        let trusted = Set(latest.trustedAuthors)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
 
@@ -880,7 +920,7 @@ public actor LocalAgentHostEngine {
             internet: try db.internetGrant(),
             provider: try db.providerConfig(),
             openRouterKeyStored: ((try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) ?? nil) != nil,
-            bindings: try db.listBindings(),
+            bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.listJobs(limit: 10),
             piRuntimeAvailable: piRunner != nil,
             installedCLIs: [BYOCLIKind.claudeCode, .codex].filter { CLISDKAdapter.discoverExecutable(for: $0) != nil }

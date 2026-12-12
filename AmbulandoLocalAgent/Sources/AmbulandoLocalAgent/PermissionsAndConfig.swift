@@ -176,6 +176,7 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
     public var consumerId: String
     public var subscriptionId: String?
     public var trustedAuthors: [String]
+    public var authorNonce: String?
     public var cursor: String?
     public var cursorGap: String?
     public var enabled: Bool
@@ -290,4 +291,26 @@ public struct LocalAgentStateSnapshot: Codable, Sendable, Equatable {
     public var piRuntimeAvailable: Bool
     /// Installed agent CLIs the host found (Claude Code, Codex) that Installed CLI mode can use without any Ambulando account.
     public var installedCLIs: [BYOCLIKind]
+}
+
+/// Local-only, one-use owner authorization. The host reconstructs every scope tag from its own binding.
+public struct AuthorChange: Codable, Sendable {
+    public let bindingId: String
+    public let author: String
+    public let allow: Bool
+    public let proof: NostrEvent
+
+    public init(bindingId: String, author: String, allow: Bool, proof: NostrEvent) {
+        self.bindingId = bindingId
+        self.author = author
+        self.allow = allow
+        self.proof = proof
+    }
+
+    public static let kind = 27235
+    public static func tags(_ binding: WorkspaceEnrollmentBinding, nonce: String, author: String, allow: Bool) -> [[String]] {
+        [["protocol", "ambulando-local-author-v1"], ["binding", binding.id], ["origin", binding.origin],
+         ["workspace", binding.workspaceId], ["app", binding.appNpub], ["agent", binding.agentNpub],
+         ["nonce", nonce], [allow ? "allow" : "revoke", author]]
+    }
 }

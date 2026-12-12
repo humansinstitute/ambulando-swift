@@ -143,16 +143,20 @@ struct MacLocalAgentSettingsSection: View {
             }
             if let workspace = model.selectedWorkspace {
                 let boundary = model.selectedWorkspaceBoundary
-                let enrolled = state.bindings.contains {
+                let binding = state.bindings.first {
                     $0.workspaceId == workspace.id && $0.appNpub == workspace.appNpub &&
                     $0.origin == boundary?.origin && $0.agentNpub == state.health.agentNpub &&
-                    $0.trustedAuthors.contains(boundary?.signerNpub ?? "")
+                    $0.trustedAuthors.first == boundary?.signerNpub
                 }
-                Button(enrolled ? "Re-enrol in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
-                    .disabled(agent.busy || !model.isUnlocked || state.health.desiredState != .enabled)
+                Button(binding != nil ? "Re-enrol in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
+                    .disabled(agent.busy || !model.isUnlocked || workspace.ownerNpub == nil || workspace.ownerNpub != boundary?.signerNpub || state.health.desiredState != .enabled)
                     .accessibilityIdentifier("localAgent.enrol")
-                if enrolled, let boundary, let connection = model.connection, model.isUnlocked,
+                if let binding, let boundary, let connection = model.connection, model.isUnlocked,
                    let summary = agent.selectedAgent, summary.agentNpub == state.health.agentNpub {
+                    if workspace.ownerNpub == boundary.signerNpub, binding.enabled, let store = model.store {
+                        MacTrustedAuthors(agent: agent, store: store, binding: binding, boundary: boundary)
+                            .id(boundary.id + binding.id)
+                    }
                     MacAgentGroups(connection: connection, workspace: workspace, boundary: boundary,
                                    npub: summary.agentNpub, name: summary.name)
                         .id(boundary.id + summary.agentNpub)
@@ -160,7 +164,7 @@ struct MacLocalAgentSettingsSection: View {
                 if let failure = agent.enrolmentError, failure.workspaceId == workspace.id { errorRow(failure.message) }
             }
         } header: { Text("Workspace") } footer: {
-            Text("The agent only acts in workspaces you enrol it in, on requests signed by you.")
+            Text("Only you and the authors you trust in this workspace can instruct this agent. Existing folder, internet and model permissions still apply.")
         }
     }
 
@@ -590,5 +594,60 @@ private struct MacAgentGroups: View {
                 } catch { failure = (failure ?? "") + " Refresh to retry." }
             }
         }
+    }
+}
+
+private struct MacTrustedAuthors: View {
+    @Environment(AppModel.self) private var model
+    let agent: MacLocalAgentBridge
+    let store: LocalStore
+    let binding: WorkspaceEnrollmentBinding
+    let boundary: WorkspaceBoundary
+    @State private var names = LiveQuery<[String: String]>(initial: [:])
+    @State private var search = ""
+
+    private var choices: [String] {
+        Set(names.value.keys).union(binding.trustedAuthors).filter { key in
+            key != binding.agentNpub && key != boundary.signerNpub &&
+            (search.isEmpty || key.localizedCaseInsensitiveContains(search) ||
+                names.value[key]?.localizedCaseInsensitiveContains(search) == true)
+        }.sorted { (names.value[$0] ?? $0, $0) < (names.value[$1] ?? $1, $1) }
+    }
+
+    var body: some View {
+        DisclosureGroup("Trusted authors (\(binding.trustedAuthors.count))") {
+            Text("You · Always trusted").font(.headline)
+            Text(boundary.signerNpub).font(.caption.monospaced()).textSelection(.enabled)
+            Text("Trusted people and agents can send instructions and assign tasks. Changes apply to new requests immediately.")
+            TextField("Find a name or npub", text: $search)
+            if choices.isEmpty { Text("No other matching workspace members.") }
+            ForEach(choices, id: \.self) { key in
+                Toggle(isOn: Binding(get: { binding.trustedAuthors.contains(key) }, set: { allow in
+                    Task { await agent.changeAuthor(key, allow: allow, binding: binding, boundary: boundary, model: model) }
+                })) {
+                    VStack(alignment: .leading) {
+                        Text(names.value[key] ?? "Outside the cached directory")
+                        Text(key).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                .disabled(agent.busy || binding.authorNonce == nil)
+            }
+            if binding.authorNonce == nil { Text("Restart the updated helper to change trusted authors.") }
+        }
+        .onAppear {
+            let id = boundary.workspaceId, store = store
+            names.start(store: store, matches: {
+                $0.table == .profiles || ($0.workspaceId == id && [.members, .agents].contains($0.table))
+            }) {
+                let members = try await store.reader.directoryMembers(workspaceId: id)
+                var result = Dictionary(members.filter { AmbulandoLocalAgent.NostrKeys.isValidNpub($0.npub) }
+                    .map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
+                for agent in try await store.reader.workspaceAgents(workspaceId: id) where !agent.archived && result[agent.agentNpub] != nil {
+                    result[agent.agentNpub] = agent.displayName + " · Agent"
+                }
+                return result
+            }
+        }
+        .onDisappear { names.stop() }
     }
 }
