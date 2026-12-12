@@ -8,6 +8,7 @@ public enum LocalAgentError: LocalizedError, Sendable {
     case cursorGap(recoveryCursor: String?, message: String)
     case accessRevoked(code: String, message: String)
     case sourceGone(message: String)
+    case subscriptionRevoked(workspaceId: String)
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +19,8 @@ public enum LocalAgentError: LocalizedError, Sendable {
         case .cursorGap(_, let message): return message
         case .accessRevoked(_, let message): return message
         case .sourceGone(let message): return message
+        case .subscriptionRevoked:
+            return "This agent's notification subscription for the workspace was revoked (subscription_revoked). Remove the enrolment, then enrol again to start a new one."
         }
     }
 }

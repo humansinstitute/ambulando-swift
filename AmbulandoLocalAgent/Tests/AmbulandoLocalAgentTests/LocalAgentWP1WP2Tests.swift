@@ -1528,13 +1528,19 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         private var byConsumer: [String: (id: String, revoked: Bool)] = [:]
         private var posts: [String] = []
         var dropNextCreatedResponse = false
+        /// Set to answer recoveries with Tower's retention `gap` (cursor at the recovery position).
+        var recoveryGap: [String: Any]?
+        /// Runs while a recovery is being answered, e.g. a poll advancing the stored cursor meanwhile.
+        var duringRecovery: (@Sendable () -> Void)?
 
         func handle(consumerId: String, recipient: String) -> (status: Int, body: [String: Any]) {
             lock.lock(); defer { lock.unlock() }
             posts.append(consumerId)
             if let existing = byConsumer[consumerId] {
                 if existing.revoked { return (403, ["error": "subscription_revoked", "code": "subscription_revoked", "message": "This subscription was revoked"]) }
-                return (200, towerSubscription(id: existing.id, consumerId: consumerId, recipient: recipient, cursor: "\(existing.id)~recovered", created: false))
+                duringRecovery?()
+                return (200, towerSubscription(id: existing.id, consumerId: consumerId, recipient: recipient,
+                                               cursor: "\(existing.id)~\(recoveryGap == nil ? "recovered" : "recovery-floor")", created: false, gap: recoveryGap))
             }
             let id = UUID().uuidString.lowercased()
             byConsumer[consumerId] = (id, false)
@@ -1674,7 +1680,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         XCTAssertEqual(first.id, second.id)
         XCTAssertEqual(first.consumerId, second.consumerId)
         XCTAssertEqual(first.subscriptionId, second.subscriptionId)
-        XCTAssertEqual(Set(subs.postedConsumers).count, 1)
+        XCTAssertEqual(subs.postedConsumers.count, 1, "Overlapping enrolments run once; the second waits for the first.")
         XCTAssertEqual(subs.subscriptionCount, 1)
         XCTAssertEqual(try engine.db.listBindings().count, 1)
     }
@@ -1746,9 +1752,11 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         let health = try decoder.decode(AgentHealthSnapshot.self, from: Data(old.utf8))
         XCTAssertNil(health.build, "The app treats a helper that reports no build as stale and replaces it.")
         XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare(health.version, options: .numeric), .orderedDescending)
+        // Build 248's helper reported 1.2.0; this build's enrolment rules differ, so its version must replace that helper too.
+        XCTAssertEqual(LocalAgentHostEngine.hostVersion.compare("1.2.0", options: .numeric), .orderedDescending)
     }
 
-    func testRevokedConsumerIsReplacedOnEnrol() async throws {
+    func testRevokedConsumerFailsClosedUntilTheOwnerRemovesTheEnrolment() async throws {
         let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
         let agent = engine.identity.npub
         let subs = FakeSubscriptions()
@@ -1757,13 +1765,74 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
 
         let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
         subs.revoke(consumerId: first.consumerId)
-        let second = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        do {
+            _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+            XCTFail("A revoked consumer is never replaced silently.")
+        } catch LocalAgentError.subscriptionRevoked(let workspaceId) {
+            XCTAssertEqual(workspaceId, ws)
+        }
+        XCTAssertEqual(subs.subscriptionCount, 1, "No new consumer is minted.")
+        XCTAssertEqual(try engine.db.listBindings(), [first], "The saved binding is left exactly as it was.")
 
-        XCTAssertEqual(second.id, first.id)
-        XCTAssertNotEqual(second.consumerId, first.consumerId)
-        XCTAssertNotEqual(second.subscriptionId, first.subscriptionId)
-        XCTAssertEqual(second.cursor, "\(second.subscriptionId!)~fresh", "A new subscription never inherits the revoked one's cursor.")
-        XCTAssertEqual(try engine.db.listBindings().count, 1)
+        // The owner's explicit Remove forgets the consumer; enrolling again then starts a new one.
+        try await engine.revokeWorkspaceEnrollment(bindingId: first.id)
+        let fresh = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        XCTAssertNotEqual(fresh.consumerId, first.consumerId)
+        XCTAssertEqual(fresh.cursor, "\(fresh.subscriptionId!)~fresh")
+        XCTAssertEqual(subs.subscriptionCount, 2)
+    }
+
+    func testRecoveryWithRetentionGapResumesAtTowersRecoveryCursor() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        // Polling later found the stored cursor below the retention floor.
+        try engine.db.updateBindingCursor(id: first.id, cursor: "expired-cursor", gap: "recovery-from-409")
+        subs.recoveryGap = ["code": "cursor_gap", "from_seq": 3, "through_seq": 8, "recovery_seq": 8]
+        let recovered = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+
+        XCTAssertEqual(recovered.cursor, "\(first.subscriptionId!)~recovery-floor")
+        XCTAssertEqual(recovered.cursorGap, "notifications 3-8 expired before delivery", "The skipped range stays visible.")
+        XCTAssertEqual(recovered.subscriptionId, first.subscriptionId)
+        XCTAssertEqual(try engine.db.listBindings().first?.cursor, recovered.cursor)
+    }
+
+    func testReEnrolKeepsACursorAPollAdvancedMeanwhile() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let first = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        let db = engine.db, id = first.id
+        subs.duringRecovery = { try? db.updateBindingCursor(id: id, cursor: "advanced-by-poll") }
+        let again = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+
+        XCTAssertEqual(again.cursor, "advanced-by-poll", "Re-enrolling never rewinds a cursor that moved during the request.")
+        XCTAssertEqual(try engine.db.listBindings().first?.cursor, "advanced-by-poll")
+    }
+
+    func testBindingsAreKeyedByAppToo() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub
+        let subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+
+        let a = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        var other = request(server.baseURL, ws, agent, trusted: ["npub1owner"]); other.appNpub = "npub1otherapp"
+        let b = try await engine.enrollWorkspace(other)
+        let again = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+
+        XCTAssertNotEqual(a.id, b.id)
+        XCTAssertEqual(again.id, a.id)
+        XCTAssertEqual(again.consumerId, a.consumerId)
+        XCTAssertEqual(try engine.db.listBindings().count, 2)
     }
 
     func testTowerContextShapesHydrateMessageAndTaskTriggers() throws {

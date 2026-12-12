@@ -5,7 +5,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.2.0"
+    public static let hostVersion = "1.3.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -298,36 +298,55 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Enrollment & Revocation (WP2)
 
-    /// Enrolment is safe to repeat. Re-enrolling a workspace this agent already watches updates that binding (same id,
-    /// consumer, subscription, cursor and trusted authors) instead of adding a second consumer that would admit every
-    /// mention twice. A first enrolment that failed after Tower created the subscription is retried with the same pending
-    /// binding id and consumer id, which Tower recovers instead of creating another subscription. The pending pair is
-    /// recorded before the first suspension point, so overlapping enrolments of one workspace share it. Only a consumer
-    /// Tower reports as revoked is replaced.
+    /// Enrolment is safe to repeat, and fails closed.
+    ///
+    /// - One binding per (origin, workspace, app, agent). Re-enrolling keeps its id, consumer, subscription, cursor and
+    ///   trusted authors exactly; it never widens, narrows or replaces who may instruct the agent.
+    /// - A first enrolment that failed after Tower created its subscription is retried with the same pending binding id
+    ///   and consumer id (recorded before any network call), so Tower recovers that subscription instead of creating
+    ///   another. Only consumers recorded by this mechanism can be recovered.
+    /// - One enrolment per key runs at a time; overlapping requests wait for it and receive its result.
+    /// - `403 subscription_revoked` is final for that consumer. Nothing is replaced automatically: the owner removes the
+    ///   enrolment (which forgets the consumer) and enrols again.
+    /// - Tower's recovery cursor is adopted when it reports a retention gap, or when the binding already recorded one.
     public func enrollWorkspace(_ binding: WorkspaceEnrollmentBinding, setNotificationOnlyProfile: Bool = true) async throws -> WorkspaceEnrollmentBinding {
-        var updated = binding
-        updated.agentNpub = identity.npub
-        let pendingKey = "pending_consumer:\(updated.origin)|\(updated.workspaceId)|\(updated.agentNpub)"
-        if let existing = try db.listBindings().first(where: {
-            $0.origin == updated.origin && $0.workspaceId == updated.workspaceId && $0.agentNpub == updated.agentNpub
-        }) {
+        var request = binding
+        request.agentNpub = identity.npub
+        let key = Self.enrolmentKey(request)
+        if let running = enrolmentsInFlight[key] { return try await running.value }
+        let task = Task { try await self.performEnrolment(request, key: key, setNotificationOnlyProfile: setNotificationOnlyProfile) }
+        enrolmentsInFlight[key] = task
+        defer { enrolmentsInFlight[key] = nil }
+        return try await task.value
+    }
+
+    private var enrolmentsInFlight: [String: Task<WorkspaceEnrollmentBinding, Error>] = [:]
+
+    private static func enrolmentKey(_ b: WorkspaceEnrollmentBinding) -> String { "\(b.origin)|\(b.workspaceId)|\(b.appNpub)|\(b.agentNpub)" }
+
+    private func savedBinding(forKey key: String) throws -> WorkspaceEnrollmentBinding? {
+        try db.listBindings().first { Self.enrolmentKey($0) == key }
+    }
+
+    private func performEnrolment(_ request: WorkspaceEnrollmentBinding, key: String, setNotificationOnlyProfile: Bool) async throws -> WorkspaceEnrollmentBinding {
+        var updated = request
+        let pendingKey = "pending_consumer:" + key
+        let existing = try savedBinding(forKey: key)
+        if let existing {
             updated.id = existing.id
             updated.consumerId = existing.consumerId
             updated.subscriptionId = existing.subscriptionId
-            updated.cursor = existing.cursor
-            updated.cursorGap = existing.cursorGap
-            // Re-enrolling never widens or replaces who may instruct the agent; an unrestricted binding may only narrow.
-            if !existing.trustedAuthors.isEmpty {
-                if Set(updated.trustedAuthors) != Set(existing.trustedAuthors) {
-                    db.log("info", category: "enrollment", "Kept the existing trusted authors for workspace \(updated.workspaceId).")
-                }
-                updated.trustedAuthors = existing.trustedAuthors
+            updated.trustedAuthors = existing.trustedAuthors
+            if Set(request.trustedAuthors) != Set(existing.trustedAuthors) {
+                db.log("info", category: "enrollment", "Kept the existing trusted authors for workspace \(updated.workspaceId).")
             }
-        } else if let pending = try db.getSetting(pendingKey).flatMap(PendingEnrolment.decode) {
-            updated.id = pending.bindingId
-            updated.consumerId = pending.consumerId
+        } else {
+            if let pending = try db.getSetting(pendingKey).flatMap(PendingEnrolment.decode) {
+                updated.id = pending.bindingId
+                updated.consumerId = pending.consumerId
+            }
+            try db.setSetting(pendingKey, value: PendingEnrolment(bindingId: updated.id, consumerId: updated.consumerId).encoded)
         }
-        try db.setSetting(pendingKey, value: PendingEnrolment(bindingId: updated.id, consumerId: updated.consumerId).encoded)
         _ = try await nstackClient.verifyMembership(binding: updated)
         if setNotificationOnlyProfile {
             try? await nstackClient.setNotificationOnlyAccessProfile(binding: updated)
@@ -336,26 +355,29 @@ public actor LocalAgentHostEngine {
         do {
             sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
         } catch LocalAgentError.httpError(let status, let code, _) where status == 403 && code == "subscription_revoked" {
-            // Tower refuses to recover a revoked consumer; enrolment after revocation needs a new consumer id.
-            db.log("warn", category: "enrollment", "Consumer \(updated.consumerId) was revoked on workspace \(updated.workspaceId); enrolling a new consumer.")
-            updated.consumerId = WorkspaceEnrollmentBinding(origin: updated.origin, workspaceId: updated.workspaceId, appNpub: updated.appNpub, agentNpub: updated.agentNpub).consumerId
-            updated.subscriptionId = nil
-            updated.cursor = nil
-            updated.cursorGap = nil
-            try db.setSetting(pendingKey, value: PendingEnrolment(bindingId: updated.id, consumerId: updated.consumerId).encoded)
-            sub = try await nstackClient.createOrRecoverSubscription(binding: updated)
+            db.log("warn", category: "enrollment", "Consumer \(updated.consumerId) is revoked on workspace \(updated.workspaceId); enrolment refused.")
+            throw LocalAgentError.subscriptionRevoked(workspaceId: updated.workspaceId)
         }
-        if updated.subscriptionId != sub.subscription_id {
-            // A different subscription's cursor is never valid for this one.
-            updated.cursor = nil
-            updated.cursorGap = nil
+        if let known = updated.subscriptionId, known != sub.subscription_id {
+            throw LocalAgentError.message("Tower returned a different subscription (\(sub.subscription_id)) for this agent's consumer than the one it enrolled (\(known)); enrolment refused.")
+        }
+        guard sub.subscription.consumer_id == updated.consumerId else {
+            throw LocalAgentError.message("Tower returned a subscription for another consumer; enrolment refused.")
         }
         updated.subscriptionId = sub.subscription_id
-        if updated.cursor == nil || updated.cursor?.isEmpty == true {
-            updated.cursor = sub.cursor
-        }
+        // Read the cursor at save time: a poll may have advanced it while this enrolment waited on the network.
+        let current = try savedBinding(forKey: key)
+        updated.cursor = current?.cursor ?? existing?.cursor
+        updated.cursorGap = current?.cursorGap ?? existing?.cursorGap
         if let gap = sub.gap {
-            db.log("warn", category: "enrollment", "Recovered subscription on workspace \(updated.workspaceId) skips notifications \(gap.from_seq)-\(gap.through_seq) removed by retention.")
+            // Tower places a recovered cursor at the retention floor and names the removed range; nothing is silently skipped.
+            updated.cursor = sub.cursor
+            updated.cursorGap = "notifications \(gap.from_seq)-\(gap.through_seq) expired before delivery"
+            db.log("warn", category: "enrollment", "Recovered subscription on workspace \(updated.workspaceId): notifications \(gap.from_seq)-\(gap.through_seq) were removed by retention; resuming at the recovery cursor.")
+        } else if updated.cursor == nil || updated.cursor?.isEmpty == true || updated.cursorGap != nil {
+            // A new subscription, or an explicit re-enrol after polling reported a gap: Tower's cursor is the valid one.
+            updated.cursor = sub.cursor
+            updated.cursorGap = nil
         }
         updated.enabled = true
         try db.saveBinding(updated)
@@ -379,6 +401,7 @@ public actor LocalAgentHostEngine {
             try? await nstackClient.revokeSubscription(binding: binding, subscriptionId: subId)
         }
         try db.removeBinding(id: bindingId)
+        try db.setSetting("pending_consumer:" + Self.enrolmentKey(binding), value: "")
         db.log("info", category: "enrollment", "Revoked enrollment \(bindingId) for workspace \(binding.workspaceId).")
     }
 
