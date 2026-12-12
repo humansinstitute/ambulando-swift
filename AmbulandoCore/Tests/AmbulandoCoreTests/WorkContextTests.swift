@@ -147,6 +147,25 @@ final class WorkContextTests: XCTestCase {
         XCTAssertEqual(SidebarNavigation.unreadChannels(groups, unreadChannelIds: [Fixtures.channel2, Self.channel3]).map(\.name), ["mid", "alpha"])
     }
 
+    func testUnreadSidebarIncludesDMsIndependentlyOfRecencyAndTracksReadState() throws {
+        let dm = try channel(Self.dmChannel, scope: Self.dmScope, "DM", kind: "dm", participants: [TestKeys.npub, Self.other])
+        let general = try channel(Fixtures.channel1, scope: Fixtures.scopeA, "General")
+        let groups = SidebarNavigation.groups(
+            scopes: [try scope(Self.dmScope, "DMs", kind: "dm"), try scope(Fixtures.scopeA, "Project")],
+            channels: [dm, general], personalOrder: [])
+        var unread: Set<String> = [dm.id, general.id]
+        let mixed = SidebarNavigation.unreadChannels(groups + groups, unreadChannelIds: unread)
+        XCTAssertEqual(mixed.map(\.id), [dm.id, general.id])
+        unread.remove(general.id)
+        let only = try XCTUnwrap(SidebarNavigation.unreadChannels(groups, unreadChannelIds: unread).first)
+        XCTAssertEqual(only.scopeId, Self.dmScope)
+        XCTAssertEqual(SidebarNavigation.label(only, viewerNpub: TestKeys.npub, names: [Self.other: "Rick"]), "Rick")
+        XCTAssertTrue(SidebarNavigation.unreadChannels([], unreadChannelIds: unread).isEmpty)
+        unread.remove(dm.id)
+        XCTAssertTrue(SidebarNavigation.unreadChannels(groups, unreadChannelIds: unread).isEmpty)
+        XCTAssertEqual(groups.filter(\.isDirectMessages).flatMap(\.channels).map(\.id), [dm.id])
+    }
+
     func testDirectMessageLabelsUseParticipants() throws {
         let dm = try channel(Self.dmChannel, scope: Self.dmScope, "DM", kind: "dm", participants: [TestKeys.npub, Self.other])
         XCTAssertEqual(SidebarNavigation.label(dm, viewerNpub: TestKeys.npub, names: [Self.other: "Rick"]), "Rick")

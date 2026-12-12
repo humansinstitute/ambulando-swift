@@ -224,10 +224,41 @@ extension MacThreadRegression {
         try snapshot(window, model: model, name: "sidebar-short-large-text")
         TextScale.shared.reset(); window.setContentSize(NSSize(width: 280, height: 720)); await settle()
         try snapshot(window, model: model, name: "sidebar-short")
+        guard let store = model.store, let workspace = model.selectedWorkspace, let connection = model.connection else {
+            throw Failure(description: "Missing sidebar fixture workspace")
+        }
+        // An unread peer conversation with no recent message history must still be a shortcut.
+        let dm = try ChannelRecord(raw: JSONSerialization.data(withJSONObject: [
+            "id": UUID().uuidString.lowercased(), "workspace_id": workspace.id, "scope_id": FixtureTower.scopeDMs,
+            "kind": "dm", "name": "DM", "participant_npubs": [connection.signerNpub, FixtureTower.ana],
+            "row_version": 1, "updated_at": "2026-12-03T00:00:00Z"
+        ] as [String: Any]))
+        try await store.writer.upsertChannels(workspaceId: workspace.id, scopeId: dm.scopeId, [dm], complete: false)
+        let thread = UUID().uuidString.lowercased()
+        func setUnread(_ version: Int) async throws {
+            _ = try await store.writer.upsertViewStates(workspaceId: workspace.id, [
+                ViewStateRecord(workspaceId: workspace.id, resourceType: .thread, resourceId: thread,
+                                scopeId: dm.scopeId, channelId: dm.id, activityVersion: version,
+                                viewedActivityVersion: version - 1, rowVersion: version, updatedAt: "2026-12-03T00:00:00Z")
+            ])
+            await settle()
+        }
+        try await setUnread(1)
+        let shortcut = "sidebar.unread." + model.navigation.value.label(dm)
+        try await waitFor(window, shortcut, "Unread peer DM")
+        try press(window, shortcut); await settle()
+        try require(model.context == WorkContext(scopeId: dm.scopeId, channelId: dm.id), "Unread opens exact DM")
+        try await store.writer.markViewedLocally(workspaceId: workspace.id, [(.thread, thread, 1)])
+        await settle()
+        try require(find(window, shortcut) == nil && model.navigation.value.channel(dm.id) != nil, "Read clears only shortcut")
+        try await setUnread(2)
+        try await waitFor(window, shortcut, "New DM activity restores shortcut")
+        print("UNREAD_DM_PASS peer navigation, local read and renewed activity")
         if let original = model.workspaceEntries.first(where: { $0.boundary == model.selectedWorkspaceBoundary }),
            let other = model.workspaceEntries.first(where: { $0.workspace.id != original.workspace.id }) {
             if !other.enabled { model.setWorkspaceEnabled(other, true); await settle(); await settle() }
             await model.activateWorkspace(other); await settle(); await settle()
+            try require(find(window, shortcut) == nil, "Previous workspace DM shortcut is absent")
             try require(model.navigation.value.workspaceId == other.workspace.id, "Workspace observer changes source")
             for group in groups {
                 try require(find(window, "sidebar.collapse.\(group.scope.name)") == nil, "Previous workspace scope is absent")

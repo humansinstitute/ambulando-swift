@@ -324,8 +324,12 @@ struct SidebarContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     NavigationStatus(state: model.navigationState, compact: true)
+                    #if os(macOS)
+                    let unread = SidebarNavigation.unreadChannels(groups, unreadChannelIds: nav.unread)
+                    #else
                     SidebarHeading(text: "Scopes")
                     let unread = SidebarNavigation.unreadChannels(scopes, unreadChannelIds: nav.unread)
+                    #endif
                     if !unread.isEmpty {
                         SidebarHeading(text: "Unread & Active")
                         ForEach(unread, id: \.unreadRowId) { channel in
@@ -333,6 +337,9 @@ struct SidebarContent: View {
                                        active: context.channelId == channel.id, identifierPrefix: "sidebar.unread")
                         }
                     }
+                    #if os(macOS)
+                    SidebarHeading(text: "Scopes")
+                    #endif
                     ForEach(scopes) { group in
                         let collapsed = expandedScope != group.id
                         HStack(spacing: 2) {
