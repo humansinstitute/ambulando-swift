@@ -8,10 +8,12 @@
 #   scripts/build-local-agent-runtime.sh <path-to-Ambulando.app> [sign-identity] [archs]
 #
 # Optional environment variables:
-#   AMBULANDO_NODE_BIN             explicit path to Node >= 22.19.0
-#   AMBULANDO_SIGN_IDENTITY_NAME   signing certificate display name (used to enable --timestamp for Developer ID SHA-1 hashes)
-#   AMBULANDO_AGENT_ARCHS          space-separated architectures to build (default: host uname -m)
-#   AMBULANDO_APP_BUILD_VERSION    helper CFBundleVersion (default: the enclosing app's CFBundleVersion)
+#   AMBULANDO_NODE_BIN                       explicit path to Node >= 22.19.0
+#   AMBULANDO_SIGN_IDENTITY_NAME             signing certificate display name (used to enable --timestamp for Developer ID SHA-1 hashes)
+#   AMBULANDO_AGENT_ARCHS                    space-separated architectures to build (default: host uname -m)
+#   AMBULANDO_APP_BUILD_VERSION              helper CFBundleVersion (default: the enclosing app's CFBundleVersion)
+#   AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE optional path to macOS provisioning profile for studio.otherstuff.ambulando.mac.agent-host
+#   AMBULANDO_REQUIRE_DP_KEYCHAIN            set to 1 to fail if Data Protection Keychain signing prerequisites are missing
 set -euo pipefail
 unsetopt MONITOR 2>/dev/null || true
 trap '' TTIN TTOU
@@ -189,10 +191,26 @@ find "$RUNTIME_DST" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -
 done
 
 print "==> Signing companion AmbulandoAgentHost.app with $IDENTITY"
+source "$ROOT/scripts/mac-dp-keychain-sign.sh"
+dpk_prepare_bundle \
+    "$HELPER_APP" \
+    "studio.otherstuff.ambulando.mac.agent-host" \
+    "$ROOT/Config/LocalAgentHost.entitlements" \
+    "$IDENTITY" \
+    "$IDENTITY_NAME" \
+    "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" \
+    "${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}"
+if [[ $DPK_MODE == enabled ]]; then
+    print "    Data Protection Keychain enabled for helper (isolated access group: $DPK_ACCESS_GROUP)"
+else
+    print "    warning: Data Protection Keychain unavailable for helper: $DPK_REASON"
+    print "    The helper encrypted vault will fail closed (no plaintext or legacy fallback) until signed with a helper provisioning profile."
+fi
 codesign --force --options runtime $timestamp \
     --identifier "studio.otherstuff.ambulando.mac.agent-host" \
-    --entitlements "$ROOT/Config/LocalAgentHost.entitlements" \
+    --entitlements "$DPK_ENTITLEMENTS_FILE" \
     --sign "$IDENTITY" "$HELPER_APP"
+if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 
 codesign --verify --strict --verbose=1 "$HELPER_APP"
 codesign --verify --strict --verbose=1 "$RUNTIME_DST/node/bin/node"

@@ -106,7 +106,8 @@ extension AppModel {
                                                 build: info?["CFBundleVersion"] as? String ?? "Unknown",
                                                 platform: Device.name, system: system) ?? "No diagnostics recorded.\n"
         #if os(macOS)
-        return await workspaceStateText() + log + MacHangDiagnostics.shared.deckDiagnosticsText()
+        let vaultLine = macIdentityVault.map { $0.vault.diagnosticsSummary() + "\n\n" } ?? ""
+        return await workspaceStateText() + vaultLine + log + MacHangDiagnostics.shared.deckDiagnosticsText()
         #else
         return await workspaceStateText() + log
         #endif

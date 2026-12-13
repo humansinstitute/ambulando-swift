@@ -19,6 +19,12 @@ struct AmbulandoAgentHostMain {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
         do {
+            if args.contains("--vault-status") {
+                let store = EncryptedLocalAgentSecretStore(hostRoot: root)
+                print(store.diagnosticsSummary())
+                exit(store.signingStatus().isReady ? 0 : 1)
+            }
+
             if args.contains("--keychain-test-read") {
                 guard let idx = args.firstIndex(of: "--keychain-test-read"), args.count > idx + 2 else {
                     fputs("Usage: --keychain-test-read <service> <account>\n", stderr)
@@ -26,7 +32,7 @@ struct AmbulandoAgentHostMain {
                 }
                 let service = args[idx + 1]
                 let account = args[idx + 2]
-                let store = KeychainLocalAgentSecretStore()
+                let store = EncryptedLocalAgentSecretStore(hostRoot: root)
                 if let data = try store.read(service: service, account: account) {
                     print("FOUND \(data.count) bytes")
                     exit(0)
@@ -41,7 +47,7 @@ struct AmbulandoAgentHostMain {
                     fputs("Usage: --keychain-test-write <service> <account> <value>\n", stderr)
                     exit(2)
                 }
-                let store = KeychainLocalAgentSecretStore()
+                let store = EncryptedLocalAgentSecretStore(hostRoot: root)
                 try store.upsert(service: args[idx + 1], account: args[idx + 2], data: Data(args[idx + 3].utf8))
                 print("WRITTEN")
                 exit(0)
@@ -52,14 +58,21 @@ struct AmbulandoAgentHostMain {
                     fputs("Usage: --keychain-test-delete <service> <account>\n", stderr)
                     exit(2)
                 }
-                let store = KeychainLocalAgentSecretStore()
+                let store = EncryptedLocalAgentSecretStore(hostRoot: root)
                 try store.delete(service: args[idx + 1], account: args[idx + 2])
                 print("DELETED")
                 exit(0)
             }
 
             let diagnosticFlags: Set<String> = ["--probe", "--health"]
-            let engine = args.contains(where: diagnosticFlags.contains) ? try LocalAgentHostEngine(privateRoot: root) : nil
+            let secretStore = EncryptedLocalAgentSecretStore(hostRoot: root)
+            if args.contains(where: diagnosticFlags.contains) {
+                let migration = secretStore.migrateLegacyAgents(hostRoot: root)
+                if let paused = migration.pausedReason {
+                    throw LocalAgentError.message(paused)
+                }
+            }
+            let engine = args.contains(where: diagnosticFlags.contains) ? try LocalAgentHostEngine(privateRoot: root, secretStore: secretStore) : nil
 
             if args.contains("--probe") {
                 guard let runner = engine?.piRunner else {
@@ -83,7 +96,7 @@ struct AmbulandoAgentHostMain {
             let descriptorURL = root.appendingPathComponent("control-endpoint.json")
             // One engine per configured agent (own identity, base folder, provider and grants); the original agent keeps the host root.
             let baseParent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ambulando", isDirectory: true)
-            let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent)
+            let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent, secretStore: secretStore)
             try await registry.bootAll(installSystemObservers: true)
             let ipcServer = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
             let descriptor = try await ipcServer.start()

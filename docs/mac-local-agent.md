@@ -43,6 +43,16 @@ New local agent configurations start with **Managed Tinfoil (development preview
 
 The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-endpoint.json` (0600: loopback port, per-launch bearer token, pid). The sandboxed app reads it through a read-only temporary-exception entitlement limited to that folder (`Config/AmbulandoMac.entitlements`) and calls the `local_agent_ipc.v1` routes in `HostControlIPC.swift`: `GET /v1/state`, `POST /v1/start|stop|cancel`, enrol/revoke, folders, internet, provider, key set/clear and `POST /v1/jobs/run-local`. The app keeps no agent keys or provider secrets.
 
+### Agent host encrypted local vault (Mac build 266)
+
+The helper keeps agent signing keys (`identity.v1`), BYO OpenRouter provider keys (`providers.v1`), and per-agent settings receipt keys (`settings.v1`) inside its own encrypted local vault (`~/Library/Application Support/AmbulandoLocalAgent/vault/agent-secrets-vault.v1.json`, directory `0700`, file `0600`), wrapped by one device-only random key in the macOS Data Protection Keychain scoped exclusively to `<TeamID>.studio.otherstuff.ambulando.mac.agent-host`.
+
+- **Isolation:** The helper vault explicitly allows only agent-host credential services and rejects all human/personal services; its Data Protection Keychain access group is separate from `Ambulando.app`.
+- **Authenticated encryption:** Every entry derives a per-slot key via HKDF-SHA256 with a 32-byte random salt and seals plaintext with AES-256-GCM binding `(version, domain, service, account, metadata)`.
+- **Zero secret reads for status:** `GET /v1/state` (`openRouterKeyStored`) and startup legacy checks inspect only the vault's non-secret slot index (no Keychain reads or decryptions).
+- **Safe resumable migration:** Existing legacy agent login-keychain items are verified on read-back into the encrypted vault once Data Protection Keychain prerequisites succeed, and legacy items remain untouched for recovery. Deleting a key or removing an agent marks the slot cleared so preserved legacy items never resurrect.
+- **Explicit signing prerequisites:** Signing `AmbulandoAgentHost.app` without a stable identity and matching helper provisioning profile (`AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE`) fails closed on Data Protection Keychain access with no plaintext or insecure fallback. Run `AmbulandoAgentHost --vault-status` to inspect signing readiness without touching secrets.
+
 ## Checks
 
 - `swift test --package-path AmbulandoLocalAgent` (needs `npm ci --ignore-scripts` in `LocalAgentRuntime`): includes a real Pi Durable probe and the IPC state routes.

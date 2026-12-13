@@ -41,7 +41,7 @@ public actor LocalAgentHostEngine {
     public init(
         privateRoot: URL,
         protectedRoot: URL? = nil,
-        secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+        secretStore: LocalAgentSecretStore? = nil,
         agentKey: String = "primary",
         piPaths: PiDurablePaths? = nil,
         urlSession: URLSession? = nil,
@@ -56,10 +56,11 @@ public actor LocalAgentHostEngine {
         let dbPath = privateRoot.appendingPathComponent("local-agent.sqlite").path
         let localDB = try LocalAgentDatabase(path: dbPath)
         self.db = localDB
-        self.secretStore = secretStore
+        let resolvedSecretStore = secretStore ?? EncryptedLocalAgentSecretStore(hostRoot: protectedRoot ?? privateRoot)
+        self.secretStore = resolvedSecretStore
 
         let persistedNpub = try localDB.getSetting("agent_npub")
-        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: secretStore, account: identityAccount)
+        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: resolvedSecretStore, account: identityAccount)
         self.identity = localIdentity
         if persistedNpub != localIdentity.npub {
             try localDB.setSetting("agent_npub", value: localIdentity.npub)
@@ -67,13 +68,13 @@ public actor LocalAgentHostEngine {
 
         // Older builds let owners save an OpenRouter key without writing a provider configuration.
         if persistedNpub != nil,
-           (try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) != nil {
+           resolvedSecretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount) {
             try localDB.preserveLegacyOpenRouterDefault()
         }
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: protectedRoot ?? privateRoot)
         if let resolvedPaths {
-            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: secretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
+            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
         } else {
             self.piRunner = nil
         }
@@ -949,7 +950,7 @@ public actor LocalAgentHostEngine {
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
             provider: try db.providerConfig(),
-            openRouterKeyStored: ((try? secretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) ?? nil) != nil,
+            openRouterKeyStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount),
             bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.listJobs(limit: 10),
             piRuntimeAvailable: piRunner != nil,
@@ -1022,7 +1023,7 @@ private struct HostReceipt: Codable {
 extension LocalAgentHostEngine {
     private static let receiptKey = "account-settings-v1"
 
-    private static let receiptService = "studio.otherstuff.ambulando.mac.agent-host.settings.v1"
+    public static let receiptService = "studio.otherstuff.ambulando.mac.agent-host.settings.v1"
 
     // The helper must run tasks without the human signer. Protect its copy separately
     // with a device-only key, never the user's Nostr secret or a provider credential.

@@ -50,6 +50,15 @@ public protocol BackgroundCredentialStore: Sendable {
     func read() throws -> BackgroundReadCredential?
     func write(_ credential: BackgroundReadCredential) throws
     func delete() throws
+    /// Non-secret presence check (returns whether a credential is stored without decrypting secrets when supported).
+    func hasStoredCredential() -> Bool
+    /// Non-secret status check (returns the stored credential's public key hex without decrypting secrets when supported).
+    func storedPublicKeyHex() -> String?
+}
+
+public extension BackgroundCredentialStore {
+    func hasStoredCredential() -> Bool { (try? read()) != nil }
+    func storedPublicKeyHex() -> String? { (try? read())?.publicKeyHex }
 }
 
 /// Keychain item of this app's own service only; it is never shared, synchronised or backed up off the device.
@@ -120,6 +129,12 @@ public protocol SessionKeyStore: Sendable {
     func read() throws -> SessionKey?
     func write(_ key: SessionKey) throws
     func delete() throws
+    /// Non-secret presence check (returns whether a session entry is stored without decrypting secrets when supported).
+    func hasStoredSession() -> Bool
+}
+
+public extension SessionKeyStore {
+    func hasStoredSession() -> Bool { (try? read()) != nil }
 }
 
 /// Device-only Keychain item readable only while the iPhone is unlocked (`WhenUnlockedThisDeviceOnly`), never

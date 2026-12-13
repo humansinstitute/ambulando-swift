@@ -10,6 +10,8 @@ public enum ProductionStorage {
     public static let storeDirectoryName = "Store"
     public static let databaseFileName = "ambulando.sqlite"
     public static let vaultPath = "Identity/vault.json"
+    /// Mac-only encrypted local secret vault holding the human app's device-secret, session and background-read entries.
+    public static let macSecretsVaultPath = "Identity/mac-secrets-vault.v1.json"
     /// Keychain services (generic passwords, this app's default access group, device-only, not synchronized).
     public static let vaultSecretService = "studio.otherstuff.ambulando.native.identity-vault.v1"
     public static let backgroundReadService = "studio.otherstuff.ambulando.native.background-read.v1"
@@ -24,4 +26,5 @@ public enum ProductionStorage {
     }
     public static func storeDirectory(_ data: URL) -> URL { data.appendingPathComponent(storeDirectoryName, isDirectory: true) }
     public static func vaultURL(_ data: URL) -> URL { data.appendingPathComponent(vaultPath) }
+    public static func macSecretsVaultURL(_ data: URL) -> URL { data.appendingPathComponent(macSecretsVaultPath) }
 }

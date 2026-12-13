@@ -7,6 +7,14 @@ public protocol LocalAgentSecretStore: Sendable {
     func insert(service: String, account: String, data: Data) throws
     func upsert(service: String, account: String, data: Data) throws
     func delete(service: String, account: String) throws
+    /// Non-secret presence check for status reporting without decrypting secrets when supported.
+    func hasSecret(service: String, account: String) -> Bool
+}
+
+public extension LocalAgentSecretStore {
+    func hasSecret(service: String, account: String) -> Bool {
+        ((try? read(service: service, account: account)) ?? nil) != nil
+    }
 }
 
 /// Host-only macOS Keychain secret store. Never queries or touches human identity vault services.
@@ -97,6 +105,11 @@ public final class InMemorySecretStore: LocalAgentSecretStore, @unchecked Sendab
     public func delete(service: String, account: String) throws {
         lock.lock(); defer { lock.unlock() }
         storage.removeValue(forKey: key(service, account))
+    }
+
+    public func hasSecret(service: String, account: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return storage[key(service, account)] != nil
     }
 }
 

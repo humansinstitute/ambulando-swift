@@ -53,9 +53,10 @@ stamp=$({
         Config/LocalAgentHost.entitlements \
         Config/LocalAgentNode.entitlements \
         scripts/build-local-agent-runtime.sh \
+        scripts/mac-dp-keychain-sign.sh \
         scripts/local-agent-xcode.sh
     find AmbulandoLocalAgent/Sources -type f | LC_ALL=C sort | xargs cat
-    print -r -- "sign=$sign_id|name=$sign_name|archs=$target_archs|ver=$app_build_ver|node=${AMBULANDO_NODE_BIN:-}"
+    print -r -- "sign=$sign_id|name=$sign_name|archs=$target_archs|ver=$app_build_ver|node=${AMBULANDO_NODE_BIN:-}|profile=${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}"
 } | shasum -a 256 | cut -d' ' -f1)
 
 complete() {
@@ -84,6 +85,8 @@ env -i \
     ${AMBULANDO_NODE_BIN:+AMBULANDO_NODE_BIN=$AMBULANDO_NODE_BIN} \
     ${sign_name:+AMBULANDO_SIGN_IDENTITY_NAME=$sign_name} \
     ${app_build_ver:+AMBULANDO_APP_BUILD_VERSION=$app_build_ver} \
+    ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:+AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE} \
+    ${AMBULANDO_REQUIRE_DP_KEYCHAIN:+AMBULANDO_REQUIRE_DP_KEYCHAIN=$AMBULANDO_REQUIRE_DP_KEYCHAIN} \
     zsh "$root/scripts/build-local-agent-runtime.sh" "$app" "$sign_id" "$target_archs" </dev/null
 
 complete || { print -u2 "error: local agent staging finished but $app is still missing a helper, plist, or runtime piece"; exit 1; }

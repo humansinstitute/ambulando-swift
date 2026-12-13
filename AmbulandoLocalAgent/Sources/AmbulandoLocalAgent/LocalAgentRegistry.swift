@@ -57,13 +57,13 @@ public actor LocalAgentRegistry {
     /// - Parameters:
     ///   - hostRoot: the host's private folder (`~/Library/Application Support/AmbulandoLocalAgent`); the original agent lives here.
     ///   - baseParent: where new agents' base folders go by default (`~/.ambulando`).
-    public init(hostRoot: URL, baseParent: URL, secretStore: LocalAgentSecretStore = KeychainLocalAgentSecretStore(),
+    public init(hostRoot: URL, baseParent: URL, secretStore: LocalAgentSecretStore? = nil,
                 deviceName: String = Host.current().localizedName ?? "This Mac", urlSession: URLSession? = nil) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: hostRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         self.hostRoot = hostRoot
         self.baseParent = baseParent
-        self.secretStore = secretStore
+        self.secretStore = secretStore ?? EncryptedLocalAgentSecretStore(hostRoot: hostRoot)
         self.urlSession = urlSession
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -100,6 +100,15 @@ public actor LocalAgentRegistry {
 
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
     public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
+        if let encryptedVault = secretStore as? EncryptedLocalAgentSecretStore {
+            let migration = encryptedVault.migrateLegacyAgents(hostRoot: hostRoot)
+            if let paused = migration.pausedReason {
+                throw AgentVaultError.signingPrerequisitesMissing(paused)
+            }
+            if let firstFailure = migration.failedSlots.sorted(by: { $0.key < $1.key }).first {
+                throw LocalAgentError.message("Agent vault migration failed for \(firstFailure.key): \(firstFailure.value)")
+            }
+        }
         let swept = sweepOrphans ? ProcessScan.sweepOrphans(markerPrefix: "host-") : 0
         for (index, record) in records.enumerated() {
             let home: AgentHome

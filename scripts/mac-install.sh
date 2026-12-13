@@ -1,10 +1,11 @@
 #!/bin/zsh
 # Builds the native Mac app (Release, Apple Silicon + Intel), signs it, installs it and optionally packages a ZIP.
 #
-#   scripts/mac-install.sh                 build, sign, install to /Applications (or ~/Applications), open it
-#   scripts/mac-install.sh --package       also write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
-#   scripts/mac-install.sh --no-install    build (and package) only
-#   scripts/mac-install.sh --no-open       install without opening the app
+#   scripts/mac-install.sh                     build, sign, verify, install to /Applications (or ~/Applications), open it
+#   scripts/mac-install.sh --package           also write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
+#   scripts/mac-install.sh --no-install        development-only build without installing (unusable for real credentials if unsigned/unprofiled)
+#   scripts/mac-install.sh --no-open           install without opening the app
+#   scripts/mac-install.sh --require-dp-keychain enforce Data Protection Keychain prerequisites even with --no-install
 #
 # Needs Xcode (selected with xcode-select) and bun (https://bun.sh) for the embedded board editor; see docs/mac.md.
 # Every step says what it is doing; if one fails the script prints why, the relevant log lines and whether anything
@@ -12,11 +13,18 @@
 # installed app, lists other Ambulando copies on this Mac (which would open an older version) and, when it opens the
 # app, reports which copy is actually running.
 #
-# Signing: AMBULANDO_SIGN_IDENTITY if set, otherwise the first "Developer ID Application", then "Apple Development"
-# identity in your keychain, otherwise ad-hoc. Only the identity's name is read; nothing is exported. A stable identity
-# matters: macOS lets the app that created a Keychain item read it without asking, and "the same app" means the same
-# signer. With ad-hoc signing every rebuild is a new signer, so after an update macOS asks for your login password once
-# (choose Always Allow). The app is not notarized by this script.
+# Signing and Data Protection Keychain (ENFORCED by default for install and --package):
+#   AMBULANDO_SIGN_IDENTITY if set (display name or 40-char SHA-1), otherwise the first "Developer ID Application",
+#   then "Apple Development" identity in your keychain. Only the identity's public certificate metadata (name, SHA-1,
+#   and Subject OU Team ID) is read; no private keys are exported.
+#   Installing or packaging (--package) REQUIRES BOTH a stable signing identity (not ad-hoc) AND valid, unexpired,
+#   certificate-matching macOS provisioning profiles for BOTH Ambulando.app (studio.otherstuff.ambulando.mac) and
+#   AmbulandoAgentHost.app (studio.otherstuff.ambulando.mac.agent-host), passed via
+#   AMBULANDO_MAC_PROVISIONING_PROFILE / AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE or installed in Xcode's
+#   Provisioning Profiles directory. This prevents replacing a working app with a locked-out build.
+#   Only --no-install (without --package) permits ad-hoc or unprofiled builds for local development; those builds
+#   fail closed on Data Protection Keychain access and are unusable for real credentials.
+#   The app is not notarized by this script.
 #
 # AMBULANDO_INSTALL_DIR installs into that folder instead of /Applications.
 #
@@ -28,21 +36,29 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-package=0 install=1 open_app=1
+package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
         --package) package=1 ;;
         --no-install) install=0 ;;
         --no-open) open_app=0 ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        --require-dp-keychain) require_dp_keychain=1 ;;
+        -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
         *) print -u2 "Unknown option: $arg"; exit 2 ;;
     esac
 done
+
+# Never replace a working installed app or emit a distribution package without verified Data Protection Keychain signing.
+if (( install || package )); then
+    require_dp_keychain=1
+fi
 
 DERIVED=$ROOT/build/mac-release
 APP=$DERIVED/Build/Products/Release/Ambulando.app
 LOG=$ROOT/build/mac-release.log
 EDITOR_LOG=$ROOT/build/board-editor.log
+EXPECTED_APP_BUNDLE_ID="studio.otherstuff.ambulando.mac"
+EXPECTED_HELPER_BUNDLE_ID="studio.otherstuff.ambulando.mac.agent-host"
 
 # What the script is doing, for the message printed if it stops. installed is the app's path once it has been replaced.
 stage="checking prerequisites" installed=""
@@ -72,6 +88,17 @@ describe_app() {  # "0.1.0 (build 5)" for an Ambulando.app, or "unknown version"
     v=$(plist_value "$1" CFBundleShortVersionString) || v=""
     b=$(plist_value "$1" CFBundleVersion) || b=""
     if [[ -n $v ]]; then print -r -- "$v (build $b)"; else print -r -- "unknown version"; fi
+}
+print_dpk_setup_hint() {
+    print -u2 "    To install or package Ambulando for real credentials, you need:"
+    print -u2 "      1. A valid Developer ID Application or Apple Development signing certificate in your keychain"
+    print -u2 "         (inspect with: security find-identity -v -p codesigning)."
+    print -u2 "      2. Two unexpired macOS provisioning profiles that include that signing certificate:"
+    print -u2 "         - $EXPECTED_APP_BUNDLE_ID (AMBULANDO_MAC_PROVISIONING_PROFILE)"
+    print -u2 "         - $EXPECTED_HELPER_BUNDLE_ID (AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE)"
+    print -u2 "         or install both .provisionprofile files in ~/Library/Developer/Xcode/UserData/Provisioning Profiles."
+    print -u2 "    See docs/mac.md for step-by-step profile setup and failure recovery."
+    print -u2 "    For a development-only build without installing (UNUSABLE for real credentials): zsh scripts/mac-install.sh --no-install"
 }
 
 [[ $(uname -s) == Darwin ]] || fail "macOS is required."
@@ -116,6 +143,84 @@ if (( editor_rc )); then
 fi
 grep -E "^(Using bun|Board editor)" "$EDITOR_LOG" | sed 's/^/    /' || true
 
+stage="checking signing identity and Data Protection Keychain prerequisites"
+source "$ROOT/scripts/mac-dp-keychain-sign.sh"
+
+identity=${AMBULANDO_SIGN_IDENTITY:-}
+identity_name=""
+identity_sha1=""
+identity_team=""
+
+if [[ -z $identity ]]; then
+    identities=$(security find-identity -v -p codesigning 2>/dev/null) || identities=""
+    for kind in "Developer ID Application" "Apple Development"; do
+        for line in ${(f)identities}; do
+            if [[ $line =~ "\"($kind:[^\"]*)\"" ]]; then identity=$match[1]; break; fi
+        done
+        [[ -n $identity ]] && break
+    done
+fi
+if [[ $identity == - ]]; then
+    print "==> Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
+elif [[ -z $identity ]]; then
+    identity=-
+    print "==> Signing ad-hoc: no Developer ID Application or Apple Development identity found in your keychain."
+fi
+
+if [[ $identity == - ]]; then
+    if (( require_dp_keychain )); then
+        print_dpk_setup_hint
+        fail "Data Protection Keychain prerequisites require a stable signing identity (not ad-hoc); refusing to install or package a locked-out build."
+    fi
+    print "    warning: DEVELOPMENT-ONLY BUILD — ad-hoc signing cannot authorize macOS Data Protection Keychain wrapping keys."
+    print "    This build is UNUSABLE for real credentials (both app and helper encrypted vaults fail closed)."
+else
+    resolved_id=""
+    if ! resolved_id=$(dpk_resolve_identity "$identity" 2>&1); then
+        if (( require_dp_keychain )) || [[ -n ${AMBULANDO_MAC_PROVISIONING_PROFILE:-} || -n ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-} ]]; then
+            print -u2 "$resolved_id"
+            print_dpk_setup_hint
+            fail "signing identity validation failed."
+        fi
+        print "    warning: could not validate signing identity in keychain: $resolved_id"
+        identity_name=$identity
+    else
+        identity_sha1=${resolved_id%%|*}
+        resolved_rest=${resolved_id#*|}
+        identity_name=${resolved_rest%%|*}
+        identity_team=${resolved_rest#*|}
+        print "==> Signing with: $identity_name (team $identity_team)"
+    fi
+
+    if (( require_dp_keychain )); then
+        app_prof_out=""
+        if ! app_prof_out=$(dpk_find_profile "$EXPECTED_APP_BUNDLE_ID" "$identity_team" "$identity_sha1" "${AMBULANDO_MAC_PROVISIONING_PROFILE:-}" 2>&1); then
+            print -u2 "app provisioning profile check failed: $app_prof_out"
+            print_dpk_setup_hint
+            fail "Data Protection Keychain prerequisites failed for $EXPECTED_APP_BUNDLE_ID; refusing to install or package a locked-out build."
+        fi
+        helper_prof_out=""
+        if ! helper_prof_out=$(dpk_find_profile "$EXPECTED_HELPER_BUNDLE_ID" "$identity_team" "$identity_sha1" "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" 2>&1); then
+            print -u2 "helper provisioning profile check failed: $helper_prof_out"
+            print_dpk_setup_hint
+            fail "Data Protection Keychain prerequisites failed for $EXPECTED_HELPER_BUNDLE_ID; refusing to install or package a locked-out build."
+        fi
+        print "==> Verified provisioning profiles for $EXPECTED_APP_BUNDLE_ID and $EXPECTED_HELPER_BUNDLE_ID"
+    else
+        # Even in --no-install development mode, reject explicitly supplied invalid/mismatched profiles right away.
+        if [[ -n ${AMBULANDO_MAC_PROVISIONING_PROFILE:-} ]]; then
+            if ! app_prof_out=$(dpk_validate_profile "$AMBULANDO_MAC_PROVISIONING_PROFILE" "$EXPECTED_APP_BUNDLE_ID" "$identity_team" "$identity_sha1" 2>&1); then
+                fail "invalid provisioning profile for $EXPECTED_APP_BUNDLE_ID: $app_prof_out"
+            fi
+        fi
+        if [[ -n ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-} ]]; then
+            if ! helper_prof_out=$(dpk_validate_profile "$AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE" "$EXPECTED_HELPER_BUNDLE_ID" "$identity_team" "$identity_sha1" 2>&1); then
+                fail "invalid provisioning profile for $EXPECTED_HELPER_BUNDLE_ID: $helper_prof_out"
+            fi
+        fi
+    fi
+fi
+
 stage="building the app with xcodebuild"
 print "==> Building Ambulando for Mac (Release, arm64 + x86_64); log: $LOG"
 print "    This takes several minutes, longer the first time. To watch it: tail -f $LOG"
@@ -140,59 +245,80 @@ if (( build_rc )); then
 fi
 [[ -d $APP ]] || fail "xcodebuild reported success but $APP does not exist."
 
-stage="choosing a signing identity"
-identity=${AMBULANDO_SIGN_IDENTITY:-}
-if [[ -z $identity ]]; then
-    identities=$(security find-identity -v -p codesigning 2>/dev/null) || identities=""
-    for kind in "Developer ID Application" "Apple Development"; do
-        for line in ${(f)identities}; do
-            if [[ $line =~ "\"($kind:[^\"]*)\"" ]]; then identity=$match[1]; break; fi
-        done
-        [[ -n $identity ]] && break
-    done
-fi
-if [[ $identity == - ]]; then
-    print "==> Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
-elif [[ -z $identity ]]; then
-    identity=-
-    print "==> Signing ad-hoc: no Developer ID Application or Apple Development identity found in your keychain."
-fi
-if [[ $identity == - ]]; then
-    print "    After this update macOS asks once for your login password so Ambulando can read its Keychain item;"
-    print "    choose Always Allow."
-else
-    print "==> Signing with: $identity"
-fi
-
 stage="staging and signing local Pi Durable agent host"
 print "==> Staging companion AmbulandoAgentHost.app (arm64 + x86_64) and Pi Durable 1.5.0 runtime"
-AMBULANDO_SIGN_IDENTITY_NAME="$identity" "$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "arm64 x86_64"
+AMBULANDO_SIGN_IDENTITY_NAME="${identity_name:-$identity}" \
+AMBULANDO_REQUIRE_DP_KEYCHAIN="$require_dp_keychain" \
+"$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "arm64 x86_64"
 
 stage="signing the app"
+app_bundle_id=$(plist_value "$APP" CFBundleIdentifier) || app_bundle_id="$EXPECTED_APP_BUNDLE_ID"
+dpk_prepare_bundle \
+    "$APP" \
+    "$app_bundle_id" \
+    "$ROOT/Config/AmbulandoMac.entitlements" \
+    "$identity" \
+    "${identity_name:-$identity}" \
+    "${AMBULANDO_MAC_PROVISIONING_PROFILE:-}" \
+    "$require_dp_keychain" || fail "Data Protection Keychain signing prerequisites failed for $app_bundle_id."
+if [[ $DPK_MODE == enabled ]]; then
+    print "==> Data Protection Keychain enabled for app (isolated access group: $DPK_ACCESS_GROUP)"
+else
+    print "    warning: Data Protection Keychain unavailable for app: $DPK_REASON"
+    print "    Development-only build: the app encrypted vault will fail closed (UNUSABLE for real credentials)."
+fi
 # Developer ID signatures carry Apple's secure timestamp (needed for notarization); others do not need one.
 timestamp=--timestamp=none
-[[ $identity == "Developer ID Application"* ]] && timestamp=--timestamp
-sign_out=$(codesign --force --options runtime $timestamp --entitlements Config/AmbulandoMac.entitlements \
+if [[ $identity == "Developer ID Application"* || $identity_name == "Developer ID Application"* ]]; then
+    timestamp=--timestamp
+fi
+sign_out=$(codesign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" \
     --sign "$identity" "$APP" 2>&1) || {
+    if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
     print -u2 -r -- "$sign_out"
     if [[ $identity != - ]]; then
         print -u2 "codesign could not use \"$identity\". If the login keychain is locked or the certificate's private"
-        print -u2 "key is missing, unlock it in Keychain Access, or choose another identity, for example ad-hoc:"
-        print -u2 "  AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh"
+        print -u2 "key is missing, unlock it in Keychain Access, or choose another valid identity with AMBULANDO_SIGN_IDENTITY."
+        print -u2 "For a development-only build without installing (unusable for real credentials):"
+        print -u2 "  AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh --no-install"
         [[ $sign_out == *ambiguous* ]] && print -u2 "Several certificates share that name: set AMBULANDO_SIGN_IDENTITY to its SHA-1 hash (security find-identity -v -p codesigning)."
     fi
     fail "signing failed."
 }
+if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
+
+stage="verifying app and helper readiness"
 verify_out=$(codesign --verify --strict --deep "$APP" 2>&1) || { print -u2 -r -- "$verify_out"; fail "the signed app did not verify."; }
-for required_piece in \
+HELPER_APP="$APP/Contents/Helpers/AmbulandoAgentHost.app"
+for required_exec in \
     "Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
+    "Contents/Resources/LocalAgentRuntime/node/bin/node"; do
+    [[ -x "$APP/$required_exec" ]] || fail "the built app is missing executable local-agent piece: $required_exec"
+done
+for required_file in \
     "Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" \
-    "Contents/Resources/LocalAgentRuntime/node/bin/node" \
     "Contents/Resources/LocalAgentRuntime/worker.mjs" \
     "Contents/Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json"; do
-    [[ -e "$APP/$required_piece" ]] || fail "the built app is missing required local-agent piece: $required_piece"
+    [[ -f "$APP/$required_file" ]] || fail "the built app is missing required local-agent piece: $required_file"
 done
-codesign --verify --strict "$APP/Contents/Helpers/AmbulandoAgentHost.app" >/dev/null 2>&1 || fail "the bundled AmbulandoAgentHost.app signature did not verify."
+codesign --verify --strict "$HELPER_APP" >/dev/null 2>&1 || fail "the bundled AmbulandoAgentHost.app signature did not verify."
+codesign --verify --strict "$APP/Contents/Resources/LocalAgentRuntime/node/bin/node" >/dev/null 2>&1 || fail "the bundled Node runtime signature did not verify."
+
+helper_bundle_id=$(plist_value "$HELPER_APP" CFBundleIdentifier) || helper_bundle_id=""
+if [[ $helper_bundle_id != $EXPECTED_HELPER_BUNDLE_ID ]]; then
+    fail "the bundled AmbulandoAgentHost.app reports CFBundleIdentifier '$helper_bundle_id', expected '$EXPECTED_HELPER_BUNDLE_ID'."
+fi
+if [[ $app_bundle_id == $helper_bundle_id ]]; then
+    fail "app and helper must use distinct bundle identifiers (both are '$app_bundle_id')."
+fi
+
+if (( require_dp_keychain )); then
+    dpk_verify_signed_bundle "$APP" "$app_bundle_id" "$identity_team" "$identity_sha1" 1 \
+        || fail "independent Data Protection Keychain verification failed for $APP; refusing to package or install."
+    dpk_verify_signed_bundle "$HELPER_APP" "$helper_bundle_id" "$identity_team" "$identity_sha1" 0 \
+        || fail "independent Data Protection Keychain verification failed for $HELPER_APP; refusing to package or install."
+    print "==> Verified Data Protection Keychain readiness for app ($identity_team.$app_bundle_id) and helper ($identity_team.$helper_bundle_id)"
+fi
 
 stage="reading the built app's version"
 version=$(plist_value "$APP" CFBundleShortVersionString) || fail "cannot read the version from $APP."
@@ -211,7 +337,12 @@ if (( package )); then
     shasum -a 256 "$zip" | tee "$zip.sha256"
 fi
 
-(( install )) || exit 0
+if (( ! install )); then
+    if [[ $DPK_MODE != enabled || ! -f "$HELPER_APP/Contents/embedded.provisionprofile" ]]; then
+        print "==> Development-only build (NOT installed, UNUSABLE for real credentials: Data Protection Keychain prerequisites missing)."
+    fi
+    exit 0
+fi
 
 stage="checking this Mac can run the app"
 os_version=$(sw_vers -productVersion)

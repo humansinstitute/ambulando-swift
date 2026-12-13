@@ -16,12 +16,12 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (243) |
+| Version | 0.1.0 (266) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
 | Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed nested companion app `Contents/Helpers/AmbulandoAgentHost.app` (launched via LaunchServices and self-registered as a login item via `SMAppService.mainApp`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution. Bundled automatically by the Xcode `Local agent helper` build phase in Debug, Release, and Test builds as well as `scripts/mac-install.sh`. |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated); local agent host state under `~/Library/Application Support/AmbulandoLocalAgent/` |
-| Keychain | Login keychain, human services `studio.otherstuff.ambulando.mac.identity-vault.v1`, `….session.v1`; separate companion host services `studio.otherstuff.ambulando.mac.agent-host.identity.v1`, `….providers.v1` |
+| Keychain & encrypted vaults | Split encrypted local vaults (build 266): `Identity/mac-secrets-vault.v1.json` (human app) and `~/Library/Application Support/AmbulandoLocalAgent/vault/agent-secrets-vault.v1.json` (agent host), each encrypted with AES-256-GCM + HKDF-SHA256 binding `(domain, service, account, metadata)` under its own device-only random wrapping key in the macOS Data Protection Keychain (separate access groups per bundle). Legacy login-keychain items remain untouched for recovery after one-time verified migration. |
 
 Source build 232 adds the WP1–WP2 integrated local-agent foundation ([Local Agent Contracts v1](local-agent-contracts-v1.md)): reusable `AmbulandoLocalAgent` Swift package + separately signed companion host `AmbulandoAgentHost` bundling actual `@earendil-works/pi-durable@1.5.0` (`LocalAgentRuntime/`), automatic start/reconnect on launch, wake, and network return, durable explicit Stop, kernel-enforced internet-off (`off` / `always` / `24h` / `7d` with revocation) and read-only folder boundaries, account-free BYO OpenRouter and CLI SDK (Claude Code / Codex) adapters, frozen `ai-service-v1` managed Tinfoil relay seam, and strict NIP-98 `agent_notifications.v1` intake, kind-33358 verification, persist-before-ack dedupe, and durable outbox/reconciliation. Pete pulls GitHub `main` and builds locally; source delivery does not establish MacBook installation or live acceptance.
 
@@ -177,11 +177,76 @@ macOS older than the app's minimum, and only replaces the installed app once a c
 earlier run was interrupted after setting the old app aside, the next run puts it back before updating. A build made
 on the same Mac has no quarantine flag, so Gatekeeper does not ask.
 
-Signing: `AMBULANDO_SIGN_IDENTITY` if set, otherwise the first *Developer ID Application*, then *Apple Development*
-identity in the keychain, otherwise ad-hoc. Only the identity's name is read. Use the same kind of identity for every
-update on a Mac: macOS lets the signer that created a Keychain item read it silently. An ad-hoc build is a new signer
-each time, so after each rebuild macOS asks once for the login password to let Ambulando read its Keychain item
-(choose **Always Allow**); the installer preserves the app container; keep your normal backups.
+Signing: `AMBULANDO_SIGN_IDENTITY` if set (display name or 40-character SHA-1 hash), otherwise the first *Developer ID
+Application*, then *Apple Development* identity in the keychain. Only the identity's public certificate metadata (name,
+SHA-1 hash, and Subject `OU` Team ID) is read; no private keys are exported.
+
+**Data Protection Keychain signing prerequisites (Mac build 266 — enforced by default for install and `--package`):**
+to eliminate repeated startup Keychain prompts, both `Ambulando.app` and `AmbulandoAgentHost.app` store their secrets in
+separate AES-256-GCM encrypted local vaults wrapped by device-only random keys in the macOS Data Protection Keychain
+(`kSecUseDataProtectionKeychain: true`, `kSecAttrSynchronizable: false`, `WhenUnlockedThisDeviceOnly`). Because macOS
+refuses Data Protection Keychain access without a matching signing identity and embedded provisioning profile,
+`scripts/mac-install.sh` **enforces both prerequisites by default before replacing any installed app or writing a
+`--package` ZIP** (checking expiry, signing-certificate membership in `DeveloperCertificates`, Team ID, exact
+`application-identifier`, `keychain-access-groups`, macOS `OSX` platform, and independently verifying both signed
+bundles before install):
+
+- **Development-only builds (`--no-install` without `--package`):** still work without profiles or with ad-hoc signing
+  (`AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh --no-install`), but are **unusable for real credentials** — both
+  encrypted vaults fail closed with an explicit signing-prerequisite error and never fall back to plaintext or insecure
+  storage. Pass `--require-dp-keychain` to enforce the full check on `--no-install` builds too.
+
+#### Practical provisioning profile setup
+
+1. **Check your signing certificate:** run `security find-identity -v -p codesigning` and note the identity you want to
+   use (*Developer ID Application* for local release/ZIPs, or *Apple Development* for development-signed installs on
+   registered Macs). For *Apple Development* certificates, the parenthetical suffix in the display name is your user ID
+   rather than the Team ID; the installer derives the 10-character Team ID from the selected public certificate's
+   Subject `OU` field matched by SHA-1 fingerprint. If multiple certificates share a name or you want to pick a specific
+   one, set `AMBULANDO_SIGN_IDENTITY` to its 40-character SHA-1 hash.
+2. **Create or confirm two explicit macOS App IDs** under that same Team ID in the Apple Developer portal (Identifiers →
+   App IDs → macOS, explicit Bundle IDs — not wildcards):
+   - `studio.otherstuff.ambulando.mac` (main app)
+   - `studio.otherstuff.ambulando.mac.agent-host` (companion local-agent helper)
+3. **Create two matching macOS provisioning profiles** (Profiles → macOS):
+   - Use **Developer ID** profiles if signing with *Developer ID Application*, or **macOS App Development** profiles
+     (including this Mac's hardware UUID) if signing with *Apple Development*.
+   - Select the **exact signing certificate** from step 1 in both profiles so it appears in `DeveloperCertificates`.
+4. **Make both `.provisionprofile` files available to `scripts/mac-install.sh`**, either by copying/double-clicking them
+   into Xcode's Provisioning Profiles folder (`~/Library/Developer/Xcode/UserData/Provisioning Profiles/` or
+   `~/Library/MobileDevice/Provisioning Profiles/`) for automatic discovery, or by passing them explicitly:
+
+```sh
+AMBULANDO_MAC_PROVISIONING_PROFILE=~/Downloads/Ambulando_Mac.provisionprofile \
+AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=~/Downloads/Ambulando_AgentHost.provisionprofile \
+zsh scripts/mac-install.sh
+```
+
+#### Failure recovery
+
+- **Installer stopped during prerequisite or readiness checks:** your existing `/Applications/Ambulando.app`, sandbox
+  container (`~/Library/Containers/studio.otherstuff.ambulando.mac/`), local agent state, and legacy login-keychain
+  items are completely untouched. Nothing was replaced.
+- **Expired or missing profile:** download a fresh unexpired `.provisionprofile` for each bundle ID (`studio.otherstuff.ambulando.mac`
+  and `studio.otherstuff.ambulando.mac.agent-host`) and re-run the installer.
+- **`DeveloperCertificates does not include signing certificate <SHA1>`:** the profile was issued for a different
+  certificate (for example an *Apple Development* profile used with a *Developer ID Application* certificate, or a
+  rotated certificate). Either regenerate the profile with your current certificate selected, or select the certificate
+  that matches your profile via `AMBULANDO_SIGN_IDENTITY="<40-char-SHA1>"`.
+- **Bundle, Team ID, or access-group mismatch:** confirm `AMBULANDO_MAC_PROVISIONING_PROFILE` and
+  `AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE` were not swapped, both are macOS (`OSX`) profiles (not iOS
+  `.mobileprovision` files), and both use the same 10-character Team ID as your signing identity.
+- **Locked keychain or ambiguous identity:** unlock the login keychain in Keychain Access, or pass the exact 40-character
+  SHA-1 hash from `security find-identity -v -p codesigning` in `AMBULANDO_SIGN_IDENTITY`.
+- **Existing legacy login-keychain recovery:** legacy login-keychain items are migrated once with read-back verification
+  and left intact for legacy recovery; the installer preserves the app container across updates. To verify an installed
+  bundle's signature and isolated entitlements directly, run:
+
+```sh
+codesign --verify --strict --deep /Applications/Ambulando.app
+codesign -d --entitlements - --xml /Applications/Ambulando.app
+codesign -d --entitlements - --xml /Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app
+```
 
 `scripts/source-bundle.sh` writes `dist/ambulando-native-source-<commit>.zip` (the committed tree, via `git archive`).
 
@@ -257,12 +322,18 @@ The isolated Mac Test launcher check uses the actual AppKit/SwiftUI presentation
 - **Sections:** each section keeps its open record and path when you switch, but only the visible section is drawn, so
   a list's scroll position starts at the top again (on the iPhone it is kept). Drafts are kept either way.
 - **Keychain and staying unlocked:** as on the iPhone, after you enter your PIN the app stays unlocked across relaunch
-  by keeping the signing key in a Keychain item (`….session.v1`) until **Lock now**, removing the identity or
-  disconnecting. On the iPhone that item is private to the app and readable only while the phone is unlocked. On a Mac
-  it is in the login keychain, which is open whenever you are logged in; other apps cannot read it without macOS asking
-  you first. Use **Lock now** (⇧⌘L) when you step away if that matters to you; the PIN is then needed again.
-- **Not verified on the Mac:** an authenticated workspace session with a real member identity (live checks used the
-  public NIP-19 test key, which has no workspaces), Intel Macs, and external pointer automation on the release app. The Debug new-thread harness below runs in-process AppKit interactions on sample data; there is no Mac XCTest UI target.
+  by keeping the session key until **Lock now**, removing the identity or disconnecting. On the Mac (build 266), the
+  human app's `device-secret`, `session`, and `background-read` slots live inside its own encrypted local vault
+  (`Identity/mac-secrets-vault.v1.json`) wrapped by one device-only random key in the macOS Data Protection Keychain
+  (separate from the companion helper's vault and access group). Status checks inspect only non-secret vault metadata
+  without reading secrets. PIN protection, trusted-session resume, durable lock/revocation markers (`session.revoked`,
+  `background-read.revoked`), and background-reader policy rules remain unchanged. Use **Lock now** (⇧⌘L) when you
+  step away; the PIN is then needed again.
+- **Not verified on the Mac:** real-device signed/provisioned Data Protection Keychain round-trips and real-Mac legacy
+  login-keychain migration (verified locally with synthetic wrapping-key stores and synthetic legacy readers),
+  an authenticated workspace session with a real member identity (live checks used the public NIP-19 test key, which
+  has no workspaces), Intel Macs, and external pointer automation on the release app. The Debug new-thread harness
+  below runs in-process AppKit interactions on sample data; there is no Mac XCTest UI target.
 - Push notifications and FIPS transport are not part of either app.
 
 ## Sample data

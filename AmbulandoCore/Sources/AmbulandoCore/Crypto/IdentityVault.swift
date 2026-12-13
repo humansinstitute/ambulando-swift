@@ -336,9 +336,14 @@ public actor IdentityService: EventSigner {
     @discardableResult public func resumeSession() -> Bool {
         if vault.isUnlocked { return true }
         vault.reload()
-        guard let sessionStore, !sessionRevoked, let stored = try? sessionStore.read(), stored.publicKeyHex == vault.publicKeyHex,
+        guard let sessionStore else { return false }
+        if sessionRevoked {
+            if revocationIncomplete || sessionStore.hasStoredSession() { try? sessionStore.delete() }   // finish an earlier failed delete
+            return false
+        }
+        guard sessionStore.hasStoredSession(),
+              let stored = try? sessionStore.read(), stored.publicKeyHex == vault.publicKeyHex,
               (try? vault.unlock(secretKey: stored.secretKey)) != nil else {
-            if sessionRevoked, (try? sessionStore?.read()) != nil { try? sessionStore?.delete() }   // finish an earlier failed delete
             return false
         }
         return true
@@ -384,8 +389,8 @@ public actor IdentityService: EventSigner {
 
     /// Whether a usable background credential is stored for this identity (it may not be loaded yet).
     public var backgroundReadEnabled: Bool {
-        guard !revoked, let stored = try? backgroundStore?.read() else { return false }
-        return stored.publicKeyHex == vault.knownPublicKeyHex
+        guard !revoked, let storedPublicKey = backgroundStore?.storedPublicKeyHex() else { return false }
+        return storedPublicKey == vault.knownPublicKeyHex
     }
 
     /// Why the existing vault could not be read (nil when readable or absent).
@@ -584,7 +589,8 @@ public actor IdentityService: EventSigner {
 
     /// Updates the pinned workspaces (after discovery while unlocked). Only an existing credential is changed.
     public func updateBackgroundWorkspaces(origin: TowerOrigin, workspaceIds: [String]) throws {
-        guard vault.isUnlocked, !revoked, let backgroundStore, let stored = try backgroundStore.read(), stored.publicKeyHex == vault.publicKeyHex,
+        guard vault.isUnlocked, !revoked, let backgroundStore, backgroundStore.hasStoredCredential(),
+              let stored = try backgroundStore.read(), stored.publicKeyHex == vault.publicKeyHex,
               stored.origin == origin.description else { return }
         let ids = workspaceIds.compactMap(lowerUUID).sorted()
         guard ids != stored.workspaceIds else { return }
@@ -599,10 +605,11 @@ public actor IdentityService: EventSigner {
         if revoked {
             // Revoked earlier: never load, and finish deleting the Keychain item if that failed before.
             reader = nil
-            if revocationIncomplete || (try? backgroundStore?.read()) != nil { try? revokeBackgroundRead() }
+            if revocationIncomplete || backgroundStore?.hasStoredCredential() == true { try? revokeBackgroundRead() }
             return false
         }
         guard reader == nil else { return true }
+        guard backgroundStore?.hasStoredCredential() == true else { return false }
         // Matched against the vault's key, or (vault sealed while the iPhone is locked) the public-key hint. The state
         // stays locked/unavailable: this credential only signs the GETs its policy allows.
         guard let stored = try? backgroundStore?.read(), let known = vault.knownPublicKeyHex, stored.publicKeyHex == known else { return false }

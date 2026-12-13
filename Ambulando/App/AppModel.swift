@@ -65,6 +65,7 @@ enum WorkRoute: Hashable {
 final class AppModel {
     #if os(macOS)
     let dataRefresh = MacDataRefresh()
+    @ObservationIgnored var macIdentityVault: MacIdentityVaultStore?
     #endif
     enum Phase: Equatable { case starting, failed(String), ready }
 
@@ -444,12 +445,40 @@ final class AppModel {
                 ])
             }
             let directory = fixture?.directory ?? Self.dataDirectory
+            #if os(macOS)
+            let macVault: MacIdentityVaultStore? = fixture == nil
+                ? MacIdentityVaultStore(
+                    vaultURL: ProductionStorage.macSecretsVaultURL(directory),
+                    bundleIdentifier: Bundle.main.bundleIdentifier ?? "studio.otherstuff.ambulando.mac",
+                    vaultSecretService: KeychainServices.named(ProductionStorage.vaultSecretService),
+                    sessionService: KeychainServices.named(ProductionStorage.sessionService),
+                    backgroundReadService: KeychainServices.named(ProductionStorage.backgroundReadService)
+                )
+                : nil
+            self.macIdentityVault = macVault
+            let secrets: VaultSecretStore = fixture?.secrets ?? macVault!.vaultSecrets
+            let background: BackgroundCredentialStore = fixture?.backgroundCredentials ?? macVault!.backgroundCredentials
+            let session: SessionKeyStore = fixture?.sessionKeys ?? macVault!.sessionKeys
+            #else
             let secrets = fixture?.secrets ?? KeychainVaultSecretStore(service: KeychainServices.named(ProductionStorage.vaultSecretService))
             let background = fixture?.backgroundCredentials
                 ?? KeychainBackgroundCredentialStore(service: KeychainServices.named(ProductionStorage.backgroundReadService))
             let session = fixture?.sessionKeys ?? KeychainSessionKeyStore(service: KeychainServices.named(ProductionStorage.sessionService))
-            let (store, identity) = try await Task.detached(priority: .userInitiated) {
+            #endif
+            let (store, identity, macMigrationNotice) = try await Task.detached(priority: .userInitiated) {
                 let store = try LocalStore(directory: ProductionStorage.storeDirectory(directory))
+                var migrationNotice: String? = nil
+                #if os(macOS)
+                if let macVault {
+                    let identityDir = ProductionStorage.vaultURL(directory).deletingLastPathComponent()
+                    let report = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
+                    if let paused = report.pausedReason {
+                        migrationNotice = paused
+                    } else if let firstFailure = report.failedSlots.sorted(by: { $0.key < $1.key }).first?.value {
+                        migrationNotice = "Local secret vault migration needs attention: \(firstFailure)"
+                    }
+                }
+                #endif
                 // Nothing is in flight at launch; an interrupted send is queued again (Tower replays by client_request_id),
                 // and an interrupted write is reconciled before it is sent again.
                 // Interrupted work is reset only in its migrated boundary partition, never in the legacy source.
@@ -460,8 +489,11 @@ final class AppModel {
                 // locked and can read only with the user-enabled background credential.
                 await identity.resumeSession()
                 await identity.loadBackgroundRead()
-                return (store, identity)
+                return (store, identity, migrationNotice)
             }.value
+            if let macMigrationNotice, await identity.state != .none, case .locked = await identity.state {
+                self.notice = macMigrationNotice
+            }
             let diagnostics = DiagnosticsLog(fileURL: directory.appendingPathComponent("Diagnostics", isDirectory: true).appendingPathComponent("connection-log.json"))
             self.diagnostics = diagnostics
             #if os(macOS) || os(iOS)
@@ -746,6 +778,15 @@ final class AppModel {
     func unlock(pin: String) async {
         guard let sync else { return }
         do {
+            #if os(macOS)
+            if let macVault = macIdentityVault, macVault.vault.signingStatus().isReady, !macVault.vault.isMigrationComplete() {
+                let identityDir = ProductionStorage.vaultURL(fixture?.directory ?? Self.dataDirectory).deletingLastPathComponent()
+                await Task.detached(priority: .userInitiated) {
+                    macVault.vault.resetMigrationCircuitBreaker()
+                    _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
+                }.value
+            }
+            #endif
             identity = try await sync.identity.unlock(pin: pin)
             #if os(macOS) || os(iOS)
             fipsTransport.setUnlocked(true)
@@ -782,6 +823,9 @@ final class AppModel {
         await sync.engine.cancelAll()
         await saver?.forgetAll()
         identity = await sync.identity.lock()   // also revokes the background credential (fail-closed marker + Keychain delete)
+        #if os(macOS)
+        macIdentityVault?.vault.clearCachedWrappingKey()
+        #endif
         canReadWhileLocked = await sync.identity.canReadWhileLocked
         backgroundRevocationIncomplete = await sync.identity.revocationIncomplete
         boards.lock(canReadWhileLocked: canReadWhileLocked)
