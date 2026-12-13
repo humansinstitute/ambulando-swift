@@ -50,7 +50,7 @@ struct MacLocalAgentsSection: View {
         if agent.layoutSample { return agent.agents }
         #endif
         guard model.agentAccount != nil, ui.accountAgents.account == model.agentAccount else { return [] }
-        return agent.agents.filter { ui.accountAgents.linked.contains($0.id) || ui.accountAgents.unbound.contains($0.id) }
+        return agent.agents.filter { ui.accountAgents.linked[$0.id] == $0.agentNpub || ui.accountAgents.unbound[$0.id] == $0.agentNpub }
     }
     @Environment(MacUI.self) private var ui
     let query: String
@@ -64,15 +64,24 @@ struct MacLocalAgentsSection: View {
             Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
                 .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             if agent.reachability != .connected { helperCard }
-            else if visible.isEmpty { emptyCard }
-            if visible.isEmpty && agent.state == nil && (agent.optedIn || agent.registrationStatus == .enabled) {
+            else if ui.accountAgents.verification == .checking && visible.isEmpty {
+                Text("Checking local agents…").font(.caption)
+            } else if ui.accountAgents.verification == .unavailable {
+                Text("Waiting for the local helper.").font(.caption)
+                Button("Retry connection") { ui.accountAgents.requestRefresh() }
+            } else if ui.accountAgents.verification == .failed {
+                Text("Some local agents could not be verified for this account. Check the signed-in account and helper Keychain access.")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+                Button("Retry verification") { ui.accountAgents.requestRefresh() }
+            } else if visible.isEmpty { emptyCard }
+            if ui.accountAgents.verification == .verified && visible.isEmpty && agent.state == nil && (agent.optedIn || agent.registrationStatus == .enabled) {
                 Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
             }
             if !visible.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(visible.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.deviceName.localizedCaseInsensitiveContains(query) }.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Divider().padding(.leading, 60) }
-                        if ui.accountAgents.unbound.contains(row.id) {
+                        if ui.accountAgents.unbound[row.id] == row.agentNpub {
                             VStack(alignment: .leading, spacing: 6) {
                                 VStack(alignment: .leading) {
                                     Text(row.name)
@@ -93,7 +102,10 @@ struct MacLocalAgentsSection: View {
                 .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
             }
         }
-        .task { agent.observe(); await agent.refresh() }
+        .task { agent.observe(); await agent.refresh(coalescing: true); ui.accountAgents.requestRefresh() }
+        .onChange(of: agent.reachability) { _, value in
+            if value == .connected { ui.accountAgents.requestRefresh() }
+        }
         .onDisappear { if !agent.optedIn { agent.stopPolling() } }
     }
 
@@ -292,7 +304,7 @@ struct MacCreateAgentSheet: View {
                         if agent.reachability != .connected { await agent.turnOn() }
                         if await agent.createAgent(name: name, baseFolder: chosenFolder, cli: cli) {
                             if let id = agent.selectedAgentId {
-                                ui.accountAgents.refreshAfterCreation()
+                                ui.accountAgents.requestRefresh()
                                 created(id)
                             }
                             dismiss()

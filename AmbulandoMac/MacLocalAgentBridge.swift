@@ -58,6 +58,8 @@ final class MacLocalAgentBridge {
     private(set) var agents: [LocalAgentSummary] = []
     private(set) var device: LocalDeviceIdentity?
     private var client: LocalAgentHostClient? { rootClient?.scoped(to: selectedAgentId) }
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshGeneration = 0
     private var pollTask: Task<Void, Never>?
 
     init() {
@@ -200,6 +202,8 @@ final class MacLocalAgentBridge {
             try? await rootClient.quitHelper()
         }
         pollTask?.cancel(); pollTask = nil
+        refreshGeneration += 1
+        refreshTask?.cancel(); refreshTask = nil
         rootClient = nil; state = nil; agents = []; reachability = .notStarted; loginItem = nil
         refreshRegistrationStatus()
     }
@@ -246,7 +250,7 @@ final class MacLocalAgentBridge {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.refresh(coalescing: true)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -286,7 +290,22 @@ final class MacLocalAgentBridge {
     }
     #endif
 
-    func refresh() async {
+    // Polls and appearances share the current read. A mutation needs a subsequent
+    // read, even if the selection did not change during the first one.
+    func refresh(coalescing: Bool = false) async {
+        if let refreshTask {
+            await refreshTask.value
+            if coalescing || Task.isCancelled { return }
+        }
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let task = Task { await self.readHelper() }
+        refreshTask = task
+        await task.value
+        if generation == refreshGeneration { refreshTask = nil }
+    }
+
+    private func readHelper() async {
         #if DEBUG
         if layoutSample {
             if let agent = selectedAgent {
@@ -315,27 +334,38 @@ final class MacLocalAgentBridge {
             reachability = optedIn ? .unreachable("The agent helper is not running.") : .notStarted
             return
         }
-        if rootClient == nil || clientPort != descriptor.port {
-            rootClient = LocalAgentHostClient(descriptor: descriptor); clientPort = descriptor.port
-        }
+        await readEndpoint(descriptor)
+    }
+
+    func readEndpoint(_ descriptor: HostControlEndpointDescriptor) async {
+        let generation = refreshGeneration
+        let selected = selectedAgentId
+        let helper = LocalAgentHostClient(descriptor: descriptor)
         do {
-            if let rootClient {
-                agents = try await rootClient.agents()
-                device = try await rootClient.device()
-                loginItem = try? await rootClient.loginItemStatus()
-                if let selectedAgentId, !agents.contains(where: { $0.id == selectedAgentId }) { self.selectedAgentId = nil }
-            }
-            let requestedAgent = selectedAgentId
-            let snapshot = try await client?.state()
-            guard requestedAgent == selectedAgentId else { return }
-            state = snapshot
+            let rows = try await helper.agents()
+            let machine = try await helper.device()
+            let registration = try? await helper.loginItemStatus()
+            let requested = selected.flatMap { id in rows.contains { $0.id == id } ? id : nil }
+            let snapshot = try await helper.scoped(to: requested).state()
+            guard !Task.isCancelled, generation == refreshGeneration, selected == selectedAgentId else { return }
+            rootClient = helper
+            clientPort = descriptor.port
+            if agents != rows { agents = rows }
+            if device != machine { device = machine }
+            if loginItem != registration { loginItem = registration }
+            if selected != requested { selectedAgentId = requested }
+            // The helper timestamps every health read, including idle polls.
+            var previous = state
+            previous?.health.updatedAt = snapshot.health.updatedAt
+            if previous != snapshot { state = snapshot }
             if let failed = enrolmentError?.workspaceId,
                state?.bindings.contains(where: { $0.workspaceId == failed && $0.enabled && $0.subscriptionId != nil }) == true {
                 enrolmentError = nil
             }
-            connectedHelperBundlePath = descriptor.helperBundlePath
-            reachability = .connected
+            if connectedHelperBundlePath != descriptor.helperBundlePath { connectedHelperBundlePath = descriptor.helperBundlePath }
+            if reachability != .connected { reachability = .connected }
         } catch {
+            guard !Task.isCancelled, generation == refreshGeneration, selected == selectedAgentId else { return }
             rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil
             reachability = .unreachable("The agent helper is not answering (\(Self.describe(error))).")
         }

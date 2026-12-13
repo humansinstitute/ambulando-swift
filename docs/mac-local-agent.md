@@ -51,7 +51,7 @@ The helper keeps agent signing keys (`identity.v1`), BYO OpenRouter provider key
 - **Ordinary local ad-hoc / unprovisioned mode (build 267):** stored in the macOS login Keychain under `studio.otherstuff.ambulando.mac.agent-host.vault-wrapping-key.login.v1` (`"Ambulando Local Agent Vault Key"`, `kSecAttrSynchronizable: false`, `WhenUnlockedThisDeviceOnly`, default per-executable ACL — never plaintext and never an unrestricted Keychain ACL). Regardless of how many local agents or provider keys are configured, the helper uses at most one Keychain approval after an ad-hoc rebuild and zero on relaunch.
 - **Isolation:** The helper vault explicitly allows only agent-host credential services and rejects all human/personal services; its wrapping key and signing boundary are always separate from `Ambulando.app`.
 - **Authenticated encryption:** Every entry derives a per-slot key via HKDF-SHA256 with a 32-byte random salt and seals plaintext with AES-256-GCM binding `(version, domain, service, account, metadata)`.
-- **Zero secret reads for status:** `GET /v1/state` (`openRouterKeyStored`) and startup legacy checks inspect only the vault's non-secret slot index (no Keychain reads or decryptions).
+- **Zero secret reads for status:** `GET /v1/state` (`openRouterKeyStored`) and routine provider presence checks inspect only the vault's non-secret slot index (no Keychain reads or decryptions).
 - **Safe resumable migration & no silent downgrade:** Existing legacy agent login-keychain items are verified on read-back into the encrypted vault and left untouched for recovery. Deleting a key or removing an agent marks the slot cleared so preserved legacy items never resurrect. An ad-hoc/unprovisioned helper refuses to open or downgrade an existing Data Protection Keychain vault; a provisioned helper automatically upgrades an existing login-Keychain vault with verified byte-for-byte read-back. Run `AmbulandoAgentHost --vault-status` to inspect signing and vault compatibility without touching secrets.
 
 ## Checks
@@ -139,3 +139,11 @@ The working directory can be an ordinary agent home. The helper uses the install
 These three adapters stop the process family after 90 seconds without recognized activity. Stop also requests cancellation for an active ACP prompt. Activity uses fixed labels. Error replies omit raw provider diagnostics.
 
 For an opt-in arithmetic check, run `AMBULANDO_TEST_INSTALLED=claude_code swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests.installedProvider`. Substitute `opencode` or `antigravity` to check each account independently. This sends a no-tools arithmetic prompt from an empty temporary folder and can incur normal provider usage.
+
+## Helper vault recovery
+
+The Mac app and its helper have separate encrypted vaults. A healthy personal vault does not establish that the helper can open its own signing or settings keys. The helper’s read-only `--vault-status` reports backend compatibility. It cannot establish whether each encrypted receipt can be opened.
+
+At startup a saved public key or workspace binding requires a matching private key. The helper retries legacy lookups previously marked absent when the database still references the key. Explicitly cleared entries stay cleared. Missing or inconsistent credentials never authorize generating a new identity for that record.
+
+Build 267 could generate a replacement key after a missing legacy lookup. Recovery requires the saved replacement to match its directly written vault entry, all workspace bindings to agree on the original identity and owner, a matching original signing key, and an authenticated receipt for that agent, owner and service. The helper keeps both keys in separate encrypted slots and selects the original through a database transaction. It keeps the same agent ID, folders, access lists, provider settings and durable Stop preference. If the evidence disagrees, preserve the installation and investigate the original credentials. Creating another agent cannot restore those permissions.

@@ -604,3 +604,77 @@ final class EncryptedAgentVaultTests: XCTestCase {
         }
     }
 }
+
+extension EncryptedAgentVaultTests {
+    func testInstalledAgentRecovery() async throws {
+        let root = try makeTempDir("installed-recovery")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agent = try syntheticScalar(0x45)
+        let owner = try syntheticScalar(0x46)
+        let trusted = try syntheticScalar(0x47)
+        let secrets = InMemorySecretStore()
+        let service = KeychainLocalAgentSecretStore.identityService
+        try secrets.insert(service: service, account: "agent-primary", data: agent.scalar)
+        let old = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let binding = WorkspaceEnrollmentBinding(origin: "https://agents.invalid", workspaceId: "fixture",
+            appNpub: trusted.npub, agentNpub: agent.npub, trustedAuthors: [owner.npub, trusted.npub], enabled: false)
+        try old.db.saveBinding(binding)
+        try old.db.setDesiredState(.stopped)
+        let command = SettingsCommand(owner: owner.pubHex, origin: binding.origin, agent: agent.pubHex, link: false, edit: nil)
+        let before = try await old.accountSettings(command)
+        let receipt = try XCTUnwrap(secrets.read(service: LocalAgentHostEngine.receiptService, account: agent.pubHex))
+        let legacy = SyntheticAgentLegacyReader()
+        let wrapping = SyntheticAgentWrappingKeyStore(status: .loginKeychainOnly(
+            bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier, reason: "ad-hoc fixture"))
+        let vault = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: wrapping)
+        _ = vault.migrateLegacyAgents(hostRoot: root, reader: legacy)
+        XCTAssertThrowsError(try LocalAgentHostEngine(privateRoot: root, secretStore: vault))
+        XCTAssertEqual(try old.db.getSetting("agent_npub"), agent.npub)
+        guard !vault.hasSecret(service: service, account: "agent-primary") else { return XCTFail("Replacement identity generated") }
+        legacy.set(service, "agent-primary", data: agent.scalar)
+        _ = vault.migrateLegacyAgents(hostRoot: root, reader: legacy)
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: vault)
+        do {
+            _ = try await reopened.accountSettings(command)
+            XCTFail("Missing receipt key must fail closed")
+        } catch {}
+        legacy.set(LocalAgentHostEngine.receiptService, agent.pubHex, data: receipt)
+        XCTAssertTrue(vault.migrateLegacyAgents(hostRoot: root, reader: legacy).completed)
+        let after = try await reopened.accountSettings(command)
+        XCTAssertEqual(try XCTUnwrap(after).base, try XCTUnwrap(before).base)
+        XCTAssertEqual(try reopened.db.listBindings(), [binding])
+
+        // Recreate the 267 fallback after a failed lookup, retaining both scalars.
+        let replacement = try syntheticScalar(0x49)
+        try vault.upsert(service: service, account: "agent-primary", data: replacement.scalar)
+        try old.db.setSetting("agent_npub", value: replacement.npub)
+        XCTAssertThrowsError(try LocalAgentHostEngine(privateRoot: root, secretStore: vault))
+        legacy.set(service, "agent-primary", data: trusted.scalar)
+        XCTAssertFalse(vault.migrateLegacyAgents(hostRoot: root, reader: legacy).completed)
+        XCTAssertEqual(try old.db.getSetting("agent_npub"), replacement.npub)
+        legacy.set(service, "agent-primary", data: agent.scalar)
+        var conflicting = binding
+        conflicting.trustedAuthors = [trusted.npub, owner.npub]
+        try old.db.saveBinding(conflicting)
+        XCTAssertFalse(vault.migrateLegacyAgents(hostRoot: root, reader: legacy).completed)
+        XCTAssertEqual(try old.db.getSetting("agent_npub"), replacement.npub)
+        try old.db.saveBinding(binding)
+        XCTAssertTrue(vault.migrateLegacyAgents(hostRoot: root, reader: legacy).completed)
+        legacy.clearReadLog()
+        XCTAssertTrue(vault.migrateLegacyAgents(hostRoot: root, reader: legacy).completed)
+        XCTAssertTrue(legacy.readLog.isEmpty)
+        let relaunched = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: wrapping)
+        XCTAssertEqual(relaunched.storedBackend(), .loginKeychain)
+        let restored = try LocalAgentHostEngine(privateRoot: root, secretStore: relaunched)
+        await restored.boot(installSystemObservers: false, sweepOrphans: false)
+        let health = try await restored.healthSnapshot()
+        XCTAssertEqual(health.desiredState, .stopped)
+        XCTAssertEqual(health.connectionState, .stopped)
+        await restored.shutdown()
+        XCTAssertEqual(restored.identity.npub, agent.npub)
+        XCTAssertEqual(try vault.read(service: service, account: "agent-primary"), replacement.scalar)
+        XCTAssertEqual(try restored.db.listBindings(), [binding])
+        let recovered = try await restored.accountSettings(command)
+        XCTAssertEqual(recovered?.base, before?.base)
+    }
+}

@@ -21,6 +21,7 @@ struct AgentsView: View {
     #if os(macOS)
     @Environment(MacUI.self) private var ui
     @State private var query = ""
+    @State private var tick = Date()
     @State private var tab = MacAgentTab.overview
     #endif
     @State private var showingSetup = false
@@ -337,6 +338,33 @@ struct NStackAgentSetupView: View {
 }
 
 #if os(macOS)
+// Keep the roster and detail in one SwiftUI layout tree. Nesting an NSSplitView
+// inside the workspace split gives each pane a separate constraint hosting view.
+struct MacAgentsColumns<Roster: View, Detail: View>: View {
+    @ViewBuilder let roster: () -> Roster
+    @ViewBuilder let detail: () -> Detail
+    @State private var width: CGFloat = 220
+    @GestureState private var drag: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { bounds in
+            let maximum = max(180, min(268, bounds.size.width - 358))
+            HStack(spacing: 0) {
+                roster().frame(width: min(maximum, max(180, width + drag)))
+                Divider().frame(width: 8).contentShape(Rectangle())
+                    .gesture(DragGesture(coordinateSpace: .global)
+                        .updating($drag) { value, offset, _ in offset = value.translation.width }
+                        .onEnded { width = min(maximum, max(180, width + $0.translation.width)) })
+                    .accessibilityLabel("Agent list width")
+                    .accessibilityAdjustableAction { direction in
+                        width = min(maximum, max(180, width + (direction == .increment ? 10 : -10)))
+                    }
+                detail().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}
+
 extension AgentsView {
     private var selection: MacAgentSelection.Source? {
         guard let saved = ui.agentSelection, saved.workspace == workspace.id,
@@ -362,8 +390,8 @@ extension AgentsView {
     }
 
     var macPage: some View {
+        let now = ServerClock.shared.now(origin: model.connection.flatMap { try? TowerOrigin($0.origin).description })
         let value = snapshot.value
-        let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Agents").font(.amb(.title2).weight(.semibold)).accessibilityAddTraits(.isHeader).accessibilityIdentifier("agents.title")
@@ -377,29 +405,33 @@ extension AgentsView {
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
-            TimelineView(.periodic(from: .now, by: AgentLiveness.refreshInterval)) { _ in
-                let now = ServerClock.shared.now(origin: origin)
-                HSplitView {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            if accountReady || sample {
-                                MacLocalAgentsSection(query: query, selected: selection, select: select)
-                                if accountReady {
-                                    MacAccountAgentsSection(query: query, selected: selection, select: select)
-                                }
+            MacAgentsColumns {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if accountReady || sample {
+                            MacLocalAgentsSection(query: query, selected: selection, select: select)
+                            if accountReady {
+                                MacAccountAgentsSection(now: tick, query: query, selected: selection, select: select)
                             }
-                            workspaceAgents(value, now: now)
-                            Button("All activity") { select(.activity) }
-                                .accessibilityIdentifier("agents.allActivity")
-                        }.padding(12)
-                    }
-                    .frame(minWidth: 180, idealWidth: 220, maxWidth: 268)
-                    .disabled(ui.localAgent.busy || ui.localAgent.taskRunning)
-                    detail(value, now: now)
-                        .id(ui.agentSelection)
-                        .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Amb.canvas)
+                        }
+                        workspaceAgents(value, now: now)
+                        Button("All activity") { select(.activity) }
+                            .accessibilityIdentifier("agents.allActivity")
+                    }.padding(12)
                 }
+                .disabled(ui.localAgent.busy || ui.localAgent.taskRunning)
+            } detail: {
+                detail(value, now: now)
+                    .id(ui.agentSelection)
+                    .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Amb.canvas)
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(AgentLiveness.refreshInterval)) }
+                catch { return }
+                tick = Date()
             }
         }
         .background(Amb.background)
@@ -409,8 +441,9 @@ extension AgentsView {
 
     @ViewBuilder private func detail(_ value: AgentsSnapshot, now: Date) -> some View {
         switch selection {
-        case .local(let id) where sample || (accountReady && ui.accountAgents.linked.contains(id)):
-            if let row = ui.localAgent.agents.first(where: { $0.id == id }) {
+        case .local(let id) where sample || accountReady:
+            if let row = ui.localAgent.agents.first(where: { $0.id == id }),
+               sample || ui.accountAgents.linked[id] == row.agentNpub {
                 panel(row.name, npub: row.agentNpub, picture: row.picture, value: value, now: now, local: true) {
                     MacLocalAgentDetail(agentId: id, tab: tab)
                 }
@@ -418,7 +451,7 @@ extension AgentsView {
         case .account(let id) where accountReady:
             if let row = ui.accountAgents.snapshots.first(where: { $0.id == id }) {
                 panel(row.title, npub: NostrKeys.npub(publicKeyHex: row.agent), picture: nil, value: value, now: now) {
-                    if tab == .overview { MacAccountAgentDetail(value: row) }
+                    if tab == .overview { MacAccountAgentDetail(value: row, now: tick) }
                 }
             } else { placeholder }
         case .workspace(let id) where !id.isEmpty:

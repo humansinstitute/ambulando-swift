@@ -250,7 +250,10 @@ public final class LocalAgentIdentity: Sendable {
         service: String = KeychainLocalAgentSecretStore.identityService,
         account: String = "agent-primary"
     ) throws -> LocalAgentIdentity {
-        if let existingNpub, let hex = NostrKeys.publicKeyHex(npub: existingNpub) {
+        if let existingNpub {
+            guard let hex = NostrKeys.publicKeyHex(npub: existingNpub) else {
+                throw LocalAgentError.message("Invalid saved agent identity. Existing data preserved.")
+            }
             if let existingScalar = try secretStore.read(service: service, account: account) {
                 var scalar = existingScalar
                 defer { scalar.resetBytes(in: 0..<scalar.count) }
@@ -260,6 +263,7 @@ public final class LocalAgentIdentity: Sendable {
                 }
                 return LocalAgentIdentity(publicKeyHex: hex, secretStore: secretStore, service: service, account: account)
             }
+            throw LocalAgentError.message("Saved agent signing key unavailable. Unlock the original helper Keychain and retry.")
         } else if importNsec == nil, let existingScalar = try secretStore.read(service: service, account: account) {
             // Recover existing Keychain identity when local SQLite starts fresh (never overwrite an existing identity).
             var scalar = existingScalar

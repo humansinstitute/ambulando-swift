@@ -1,6 +1,9 @@
 import AmbulandoCore
 import AmbulandoLocalAgent
 import SwiftUI
+#if DEBUG
+import os
+#endif
 
 extension AppModel {
     var agentAccount: String? {
@@ -13,27 +16,36 @@ extension AppModel {
 final class MacAccountAgents {
     private(set) var account: String?
     private(set) var state = AgentMailbox.State()
-    private(set) var linked = Set<String>()
-    private(set) var unbound = Set<String>()
+    private(set) var linked = [String: String]()
+    private(set) var unbound = [String: String]()
     private(set) var unavailable = false
+    enum Verification: Equatable {
+        case checking, unavailable, failed, verified
+    }
+    private(set) var verification = Verification.checking
     private var mailbox: AgentMailbox?
     private var generation = UUID()
     private var refreshRequested = false
 
-    func refreshAfterCreation() { refreshRequested = true }
+    func requestRefresh() { refreshRequested = true }
 
     func run(_ model: AppModel) async {
         let token = UUID()
         generation = token
         account = model.agentAccount
         state = .init()
-        linked = []
-        unbound = []
+        linked = [:]
+        unbound = [:]
         mailbox = nil
         unavailable = false
-        guard let account, let connection = model.connection,
+        verification = .checking
+        guard let account else { return }
+        guard let connection = model.connection,
               let origin = try? TowerOrigin(connection.origin),
-              let owner = AmbulandoCore.NostrKeys.publicKeyHex(npub: connection.signerNpub) else { return }
+              let owner = AmbulandoCore.NostrKeys.publicKeyHex(npub: connection.signerNpub) else {
+            verification = .failed
+            return
+        }
         func active() -> Bool { !Task.isCancelled && generation == token && model.agentAccount == account }
         while model.sync == nil && active() { try? await Task.sleep(for: .seconds(1)) }
         guard active(), let sync = model.sync else { return }
@@ -58,29 +70,63 @@ final class MacAccountAgents {
     }
 
     private func poll(_ box: AgentMailbox, identity: IdentityService, owner: String, connection: ConnectionRecord,
-                      descriptor: HostControlEndpointDescriptor?, heartbeat: Bool, active: () -> Bool) async throws {
-        try await identity.requireSigner(npub: connection.signerNpub)
+                      descriptor: HostControlEndpointDescriptor?, heartbeat: Bool, active: () -> Bool,
+                      readRows: ((LocalAgentHostClient) async throws -> [LocalAgentSummary])? = nil) async throws {
+        do { try await identity.requireSigner(npub: connection.signerNpub) }
+        catch {
+            if active() {
+                linked = [:]
+                unbound = [:]
+                verification = .failed
+            }
+            throw error
+        }
+        var result = Verification.unavailable
         var locals = [(LocalAgentSummary, LocalAgentHostClient, String, AgentSettings)]()
-        var available = Set<String>()
+        var available = [String: String]()
         if let descriptor {
             let helper = LocalAgentHostClient(descriptor: descriptor)
-            for row in (try? await helper.agents()) ?? [] {
-                guard active(), let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: row.agentNpub) else { continue }
+            let rows: [LocalAgentSummary]
+            do {
+                if let readRows { rows = try await readRows(helper) }
+                else { rows = try await helper.agents() }
+                result = .verified
+            }
+            catch {
+                guard active() else { return }
+                rows = []
+            }
+            for row in rows {
+                guard active() else { return }
+                guard let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: row.agentNpub) else {
+                    result = .failed
+                    continue
+                }
                 let client = helper.scoped(to: row.id)
                 do {
                     if let settings = try await client.accountSettings(owner: owner, origin: connection.origin, agent: key) {
                         locals.append((row, client, key, settings))
-                    } else { available.insert(row.id) }
-                } catch { continue }
+                    } else { available[row.id] = row.agentNpub }
+                } catch { result = .failed }
             }
         }
         guard active() else { return }
-        linked = Set(locals.map { $0.0.id })
-        unbound = available
+        if verification != result { verification = result }
+        var verified = [String: String]()
+        for (row, _, _, _) in locals { verified[row.id] = row.agentNpub }
+        let previouslyLinked = linked
+        if linked != verified { linked = verified }
+        if unbound != available { unbound = available }
         let fresh = try await box.refresh()
         guard active() else { return }
-        state = fresh
-        unavailable = fresh.deliveryFailed
+        // Account records are immutable at a given server revision. Local drafts
+        // can share a revision, so include the request identifier as well.
+        if state.records.mapValues(\.revision) != fresh.records.mapValues(\.revision) ||
+            state.queued.mapValues(\.request) != fresh.queued.mapValues(\.request) ||
+            state.seen != fresh.seen || state.deliveryFailed != fresh.deliveryFailed {
+            state = fresh
+        }
+        if unavailable != fresh.deliveryFailed { unavailable = fresh.deliveryFailed }
         for (row, client, key, initial) in locals {
             guard active() else { return }
             let host = AmbulandoCore.SHA256Hex.of(row.deviceId)
@@ -97,7 +143,7 @@ final class MacAccountAgents {
                                                                              agent: key, edit: command) else { continue }
                 settings = result
             }
-            guard active(), heartbeat || previous?.base != settings.base || previous?.request != settings.request else { continue }
+            guard active(), heartbeat || previouslyLinked[row.id] != row.agentNpub || previous?.base != settings.base || previous?.request != settings.request else { continue }
             var snapshot = AccountAgent(owner: owner, host: host, agent: key, machine: row.deviceName,
                                         name: settings.name.isEmpty ? row.name : settings.name,
                                         displayName: settings.displayName, about: settings.about,
@@ -117,7 +163,7 @@ final class MacAccountAgents {
     }
 
     func link(_ row: LocalAgentSummary, model: AppModel) async {
-        guard let account, model.agentAccount == account, unbound.contains(row.id),
+        guard let account, model.agentAccount == account, unbound[row.id] == row.agentNpub,
               let connection = model.connection, let sync = model.sync,
               let owner = AmbulandoCore.NostrKeys.publicKeyHex(npub: connection.signerNpub),
               let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: row.agentNpub),
@@ -150,6 +196,7 @@ final class MacAccountAgents {
 
 struct MacAccountAgentsSection: View {
     @Environment(MacUI.self) private var ui
+    var now = Date()
     var query = ""
     var selected: MacAgentSelection.Source?
     var select: (MacAgentSelection.Source) -> Void = { _ in }
@@ -162,16 +209,14 @@ struct MacAccountAgentsSection: View {
                 Text("Sync unavailable. Saved changes stay on this Mac until reconnection.").foregroundStyle(.secondary)
             }
             ForEach(roster.snapshots.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.machine.localizedCaseInsensitiveContains(query) }) { item in
-                TimelineView(.periodic(from: .now, by: 15)) { context in
-                    Button { select(.account(item.id)) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.title).font(.headline)
-                            Text(item.machine + " · " + roster.presence(item, now: context.date)).font(.caption).foregroundStyle(.secondary)
-                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(selected == .account(item.id) ? Amb.selectedFill : Amb.card, in: RoundedRectangle(cornerRadius: 9))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }
+                Button { select(.account(item.id)) } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title).font(.headline)
+                        Text(item.machine + " · " + roster.presence(item, now: now)).font(.caption).foregroundStyle(.secondary)
+                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(selected == .account(item.id) ? Amb.selectedFill : Amb.card, in: RoundedRectangle(cornerRadius: 9))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
             }
         }
     }
@@ -195,6 +240,7 @@ struct MacAccountAgentDetail: View {
     @Environment(MacUI.self) private var ui
     @Environment(AppModel.self) private var model
     let value: AccountAgent
+    var now = Date()
     @State private var editing: AccountAgent?
     @State private var error = false
     private var roster: MacAccountAgents { ui.accountAgents }
@@ -203,9 +249,7 @@ struct MacAccountAgentDetail: View {
         if let editing {
             AccountAgentEditor(draft: editing, roster: roster, scope: model.agentAccount) { self.editing = nil }
         } else {
-            TimelineView(.periodic(from: .now, by: 15)) { context in
-                row(value, now: context.date)
-            }
+            row(value, now: now)
             if error { Text("Could not discard this edit.").foregroundStyle(.red) }
             if !value.about.isEmpty { Text(value.about) }
             if !value.instructions.isEmpty { Section("Instructions for new tasks") { Text(value.instructions) } }
@@ -353,6 +397,65 @@ extension MacAccountAgents {
         try await tick(true)
         try await tick(false)
         guard let snapshot = remote.state.records.values.first else { throw IdentityError.locked }
+        if offline {
+            // A stale descriptor must not authorize an empty account or suppress remote records.
+            let stale = HostControlEndpointDescriptor(version: descriptor.version, port: descriptor.port,
+                token: UUID().uuidString, pid: descriptor.pid, agentNpub: descriptor.agentNpub)
+            try await host.poll(hostBox, identity: identity, owner: owner, connection: connection,
+                                descriptor: stale, heartbeat: false, active: { true })
+            try MacThreadRegression.require(host.verification == .unavailable && host.linked.isEmpty && !host.snapshots.isEmpty,
+                                            "Distinguish failed verification from an empty helper")
+            try await host.poll(hostBox, identity: identity, owner: owner, connection: connection,
+                                descriptor: nil, heartbeat: false, active: { true })
+            try MacThreadRegression.require(host.verification == .unavailable, "Missing descriptor is not an empty roster")
+            try await host.poll(hostBox, identity: identity, owner: owner, connection: connection,
+                                descriptor: descriptor, heartbeat: false, active: { true }, readRows: { _ in [] })
+            try MacThreadRegression.require(host.verification == .verified && host.linked.isEmpty && host.unbound.isEmpty,
+                                            "Successful empty helper read")
+            try await host.poll(hostBox, identity: identity, owner: owner, connection: connection,
+                                descriptor: descriptor, heartbeat: false, active: { true }, readRows: { helper in
+                var rows = try await helper.agents()
+                rows[0].agentNpub = "invalid"
+                return rows
+            })
+            try MacThreadRegression.require(host.verification == .failed && host.linked.isEmpty && host.unbound.isEmpty,
+                                            "Invalid identity must not become linkable")
+            try await tick(true)
+            try MacThreadRegression.require(host.verification == .verified && host.linked["primary"] == descriptor.agentNpub,
+                                            "Reconnect the verified local identity")
+            try await tick(false)
+            let bridge = ui.localAgent
+            await bridge.readEndpoint(descriptor)
+            try MacThreadRegression.require(bridge.reachability == .connected && bridge.agents.count == 1,
+                                            "Read isolated helper")
+            let columns = MacAgentsColumns {
+                ScrollView { MacAccountAgentsSection() }
+            } detail: {
+                ScrollView { MacAccountAgentDetail(value: snapshot) }
+            }.environment(ui).environment(model)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
+                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let hosting = NSHostingView(rootView: columns)
+            window.contentView = hosting
+            let invalidated = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                _ = bridge.agents
+                _ = bridge.state
+                _ = remote.state
+            } onChange: { invalidated.withLock { $0 = true } }
+            for index in 0..<20 {
+                window.setContentSize(NSSize(width: index.isMultiple(of: 2) ? 580 : 1010, height: 500))
+                window.layoutIfNeeded()
+                await bridge.readEndpoint(descriptor)
+                try await tick(false)
+                window.layoutIfNeeded()
+                try MacThreadRegression.require(hosting.bounds.width >= 580, "Roster fits resized hosting view")
+            }
+            try MacThreadRegression.require(!invalidated.withLock { $0 },
+                                            "Unchanged polls must not invalidate the hosting graph")
+        }
         let view = NSHostingView(rootView: MacAccountAgentsSection().environment(ui).environment(model).frame(width: 640))
         try MacThreadRegression.require(view.fittingSize.height > 40, "Agent roster rendered")
         let detail = NSHostingView(rootView: MacAccountAgentDetail(value: snapshot).environment(ui).environment(model).frame(width: 390))

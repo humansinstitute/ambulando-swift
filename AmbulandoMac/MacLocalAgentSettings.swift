@@ -27,7 +27,7 @@ struct MacLocalAgentSettingsSection: View {
         #endif
         guard let account = model.agentAccount, ui.accountAgents.account == account else { return false }
         guard let row = agent.selectedAgent else { return agent.state == nil }
-        return ui.accountAgents.linked.contains(row.id) && agent.state?.health.agentNpub == row.agentNpub
+        return ui.accountAgents.linked[row.id] == row.agentNpub && agent.state?.health.agentNpub == row.agentNpub
     }
 
     var body: some View {

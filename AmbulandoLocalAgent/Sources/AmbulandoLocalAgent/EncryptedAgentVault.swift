@@ -408,11 +408,14 @@ public struct MacLegacyAgentKeychainReader: AgentLegacySecretReader {
 public struct AgentLegacyMigrationSlot: Sendable {
     public let service: String
     public let account: String
+    let required: Bool
+    var legacyAccount: String?
     public let validator: (@Sendable (Data) throws -> [String: String])?
 
-    public init(service: String, account: String, validator: (@Sendable (Data) throws -> [String: String])? = nil) {
+    public init(service: String, account: String, required: Bool = false, validator: (@Sendable (Data) throws -> [String: String])? = nil) {
         self.service = service
         self.account = account
+        self.required = required
         self.validator = validator
     }
 }
@@ -691,6 +694,12 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         _ slots: [AgentLegacyMigrationSlot],
         from reader: AgentLegacySecretReader = MacLegacyAgentKeychainReader()
     ) -> AgentLegacyMigrationReport {
+        // A previous "not found" is not final when SQLite still refers to the secret.
+        // Never resurrect an explicitly cleared slot.
+        func terminal(_ doc: VaultDocument, _ slot: AgentLegacyMigrationSlot, _ key: String) -> Bool {
+            guard let record = doc.migration.slots[key] else { return false }
+            return record.disposition != .absent || !slot.required || doc.entries[key] != nil
+        }
         var report = AgentLegacyMigrationReport()
         lock.lock()
         if let paused = migrationPausedReason {
@@ -721,7 +730,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 let allAlreadyTerminal = doc.migration.completedAt != nil && slots.allSatisfy { slot in
                     guard Self.allowedServices.contains(slot.service) else { return false }
                     let key = Self.slotKey(service: slot.service, account: slot.account)
-                    return doc.migration.slots[key] != nil
+                    return terminal(doc, slot, key)
                 }
                 if allAlreadyTerminal {
                     if var k = preloadedKey { k.resetBytes(in: 0..<k.count) }
@@ -775,7 +784,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 do {
                     return try withExclusiveFileLock {
                         let doc = try loadDocumentLocked()
-                        if doc.migration.slots[key] != nil {
+                        if terminal(doc, slot, key) {
                             return .alreadyDone
                         }
                         if let existing = doc.entries[key] {
@@ -816,7 +825,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 break
             }
 
-            switch reader.readLegacySecret(service: slot.service, account: slot.account) {
+            switch reader.readLegacySecret(service: slot.service, account: slot.legacyAccount ?? slot.account) {
             case .notFound:
                 do {
                     try withExclusiveFileLock {
@@ -962,25 +971,59 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
             return report
         }
 
+        do {
+            return try migrateInstalled(targets, reader: reader)
+        } catch {
+            var report = AgentLegacyMigrationReport()
+            report.pausedReason = "Cannot verify the saved agent identity and bindings. Existing data preserved."
+            report.pausedError = error as? AgentVaultError
+            return report
+        }
+    }
+
+    private func migrateInstalled(_ targets: [(agentKey: String, dbRoot: URL)],
+                                  reader: AgentLegacySecretReader) throws -> AgentLegacyMigrationReport {
         var slots: [AgentLegacyMigrationSlot] = []
+        var recoveries: [() throws -> Void] = []
+        let service = KeychainLocalAgentSecretStore.identityService
         for target in targets {
             let dbPath = target.dbRoot.appendingPathComponent("local-agent.sqlite").path
-            let persistedNpub: String?
-            let hasReceiptBlob: Bool
-            if fm.fileExists(atPath: dbPath), let db = try? LocalAgentDatabase(path: dbPath) {
-                persistedNpub = try? db.getSetting("agent_npub")
-                hasReceiptBlob = (try? db.getSetting("account-settings-v1")) != nil
-            } else {
-                persistedNpub = nil
-                hasReceiptBlob = false
+            let db = FileManager.default.fileExists(atPath: dbPath) ? try LocalAgentDatabase(path: dbPath) : nil
+            let saved = try db?.getSetting("agent_npub")
+            let hasReceiptBlob = try db?.getSetting("account-settings-v1") != nil
+            let bindings = Set(try db?.listBindings().map(\.agentNpub) ?? [])
+            let expected = bindings.first ?? saved
+            let expectedPubHex = expected.flatMap { NostrKeys.publicKeyHex(npub: $0) }
+            guard bindings.count <= 1, expected == nil || expectedPubHex != nil else {
+                throw LocalAgentError.message("Cannot verify saved agent identity.")
             }
-            let expectedPubHex = persistedNpub.flatMap { NostrKeys.publicKeyHex(npub: $0) }
-            let identityAccount = target.agentKey == "primary" ? "agent-primary" : "agent-\(target.agentKey)"
+            let original = "agent-" + target.agentKey
+            var identityAccount = try db.map { try LocalAgentHostEngine.identitySlot(db: $0, agentKey: target.agentKey) } ?? original
+            var recoveryDB: LocalAgentDatabase?
+            if let db, let saved, let expected, saved != expected, let hex = expectedPubHex {
+                let direct = try withExclusiveFileLock {
+                    try loadDocumentLocked().migration.slots[Self.slotKey(service: service, account: original)]?.disposition == .writtenDirect
+                }
+                guard hasReceiptBlob, direct, identityAccount == original else {
+                    throw LocalAgentError.message("Agent bindings disagree with the saved identity.")
+                }
+                _ = try LocalAgentIdentity.loadOrCreate(existingNpub: saved, secretStore: self, account: original)
+                let recovered = original + "-recovered-" + expected
+                identityAccount = recovered
+                recoveryDB = db
+                recoveries.append {
+                    _ = try LocalAgentIdentity.loadOrCreate(existingNpub: expected, secretStore: self, account: recovered)
+                    guard var key = try self.read(service: LocalAgentHostEngine.receiptService, account: hex) else {
+                        throw LocalAgentError.message("Original settings key unavailable.")
+                    }
+                    defer { key.resetBytes(in: 0..<key.count) }
+                    try LocalAgentHostEngine.selectRecovery(db: db, npub: expected, previous: saved, receiptKey: key)
+                }
+            }
             let providerAccount = target.agentKey == "primary" ? "openrouter" : "openrouter-\(target.agentKey)"
 
-            slots.append(AgentLegacyMigrationSlot(
-                service: KeychainLocalAgentSecretStore.identityService,
-                account: identityAccount
+            var identitySlot = AgentLegacyMigrationSlot(
+                service: service, account: identityAccount, required: expected != nil
             ) { data in
                 guard data.count == 32 else {
                     throw AgentVaultError.corruptedVault("legacy agent key length \(data.count) != 32")
@@ -991,7 +1034,9 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                     throw AgentVaultError.corruptedVault("legacy agent key does not match persisted agent_npub")
                 }
                 return ["publicKeyHex": pubHex]
-            })
+            }
+            if recoveryDB != nil { identitySlot.legacyAccount = original }
+            slots.append(identitySlot)
 
             slots.append(AgentLegacyMigrationSlot(
                 service: KeychainLocalAgentSecretStore.providerService,
@@ -1006,8 +1051,11 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
             if let expectedPubHex, hasReceiptBlob {
                 slots.append(AgentLegacyMigrationSlot(
                     service: LocalAgentHostEngine.receiptService,
-                    account: expectedPubHex
-                ) { data in
+                    account: expectedPubHex, required: true
+                ) { [recoveryDB] data in
+                    if let recoveryDB, let expected {
+                        try LocalAgentHostEngine.verifyRecovery(db: recoveryDB, npub: expected, receiptKey: data)
+                    }
                     guard data.count == 32 else {
                         throw AgentVaultError.corruptedVault("legacy agent settings key length \(data.count) != 32")
                     }
@@ -1015,7 +1063,11 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 })
             }
         }
-        return migrateLegacySlots(slots, from: reader)
+        let report = migrateLegacySlots(slots, from: reader)
+        if report.completed {
+            for recover in recoveries { try recover() }
+        }
+        return report
     }
 
     public func diagnosticsSummary() -> String {

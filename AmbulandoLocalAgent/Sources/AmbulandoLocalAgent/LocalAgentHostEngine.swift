@@ -49,8 +49,6 @@ public actor LocalAgentHostEngine {
     ) throws {
         self.privateRoot = privateRoot
         self.agentKey = agentKey
-        let identityAccount = agentKey == "primary" ? "agent-primary" : "agent-\(agentKey)"
-        self.identityAccount = identityAccount
         self.providerAccount = agentKey == "primary" ? "openrouter" : "openrouter-\(agentKey)"
         try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let dbPath = privateRoot.appendingPathComponent("local-agent.sqlite").path
@@ -60,7 +58,17 @@ public actor LocalAgentHostEngine {
         self.secretStore = resolvedSecretStore
 
         let persistedNpub = try localDB.getSetting("agent_npub")
-        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: persistedNpub, secretStore: resolvedSecretStore, account: identityAccount)
+        let bindingKeys = Set(try localDB.listBindings().map(\.agentNpub))
+        guard bindingKeys.count <= 1, bindingKeys.first.map({ persistedNpub == nil || $0 == persistedNpub }) ?? true else {
+            throw LocalAgentError.message("Agent identity and workspace bindings disagree. Existing keys preserved.")
+        }
+        let expected = persistedNpub ?? bindingKeys.first
+        if expected == nil, try localDB.getSetting(Self.receiptKey) != nil {
+            throw LocalAgentError.message("Cannot establish the saved identity for encrypted agent settings.")
+        }
+        let identityAccount = try Self.identitySlot(db: localDB, agentKey: agentKey)
+        self.identityAccount = identityAccount
+        let localIdentity = try LocalAgentIdentity.loadOrCreate(existingNpub: expected, secretStore: resolvedSecretStore, account: identityAccount)
         self.identity = localIdentity
         if persistedNpub != localIdentity.npub {
             try localDB.setSetting("agent_npub", value: localIdentity.npub)
@@ -1022,6 +1030,46 @@ private struct HostReceipt: Codable {
 
 extension LocalAgentHostEngine {
     private static let receiptKey = "account-settings-v1"
+    private static let recoveredKey = "recovered-agent-npub-v1"
+
+    static func identitySlot(db: LocalAgentDatabase, agentKey: String) throws -> String {
+        let slot = "agent-" + agentKey
+        guard let recovered = try db.getSetting(recoveredKey) else { return slot }
+        guard try db.getSetting("agent_npub") == recovered, NostrKeys.isValidNpub(recovered) else {
+            throw LocalAgentError.message("Inconsistent recovered identity.")
+        }
+        return slot + "-recovered-" + recovered
+    }
+
+    // A missing signing key in 267 could result in a new key and npub, leaving
+    // the original bindings and sealed account receipt behind. Require agreement
+    // between all three independent sources before selecting a recovered key.
+    static func verifyRecovery(db: LocalAgentDatabase, npub: String, receiptKey: Data) throws {
+        guard let hex = NostrKeys.publicKeyHex(npub: npub),
+              let data = try db.loadJSON(Data.self, key: Self.receiptKey) else {
+            throw LocalAgentError.message("Cannot verify original agent receipt.")
+        }
+        let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: SymmetricKey(data: receiptKey),
+                                     authenticating: Data(hex.utf8))
+        let receipt = try JSONDecoder().decode(HostReceipt.self, from: clear)
+        let bindings = try db.listBindings()
+        guard receipt.agent == hex, let owner = NostrKeys.npub(publicKeyHex: receipt.owner),
+              owner != npub, bindings.contains(where: { $0.origin == receipt.origin }),
+              bindings.allSatisfy({ $0.agentNpub == npub && $0.trustedAuthors.first == owner }) else {
+            throw LocalAgentError.message("Original account settings do not match the workspace bindings.")
+        }
+    }
+
+    static func selectRecovery(db: LocalAgentDatabase, npub: String, previous: String, receiptKey: Data) throws {
+        try db.transaction {
+            guard try db.getSetting("agent_npub") == previous, try db.getSetting(recoveredKey) == nil else {
+                throw LocalAgentError.message("Agent identity changed during recovery.")
+            }
+            try verifyRecovery(db: db, npub: npub, receiptKey: receiptKey)
+            try db.setSetting(recoveredKey, value: npub)
+            try db.setSetting("agent_npub", value: npub)
+        }
+    }
 
     public static let receiptService = "studio.otherstuff.ambulando.mac.agent-host.settings.v1"
 
