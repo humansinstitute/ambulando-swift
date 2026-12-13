@@ -22,7 +22,7 @@ struct AmbulandoAgentHostMain {
             if args.contains("--vault-status") {
                 let store = EncryptedLocalAgentSecretStore(hostRoot: root)
                 print(store.diagnosticsSummary())
-                exit(store.signingStatus().isReady ? 0 : 1)
+                exit(store.isReadyForVaultOperations() ? 0 : 1)
             }
 
             if args.contains("--keychain-test-read") {

@@ -6,21 +6,34 @@ import XCTest
 
 final class SyntheticAgentWrappingKeyStore: AgentVaultWrappingKeyStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var key: Data?
+    private var keys: [AgentVaultWrappingKeyBackend: Data] = [:]
     private var status: AgentVaultSigningStatus
     var failWithError: Error?
+    var failByBackend: [AgentVaultWrappingKeyBackend: Error] = [:]
+    private var denied = false
     private(set) var loadKeyCalls = 0
     private(set) var loadOrCreateCalls = 0
+    private(set) var loadKeyCallsByBackend: [AgentVaultWrappingKeyBackend: Int] = [:]
+    private(set) var loadOrCreateCallsByBackend: [AgentVaultWrappingKeyBackend: Int] = [:]
 
     init(
         key: Data? = nil,
+        loginKey: Data? = nil,
         status: AgentVaultSigningStatus = .ready(
             teamIdentifier: "TEAM123456",
             bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
             accessGroup: "TEAM123456.\(AgentDataProtectionWrappingKeyStore.helperBundleIdentifier)"
         )
     ) {
-        self.key = key
+        if let key {
+            self.keys[.dataProtectionKeychain] = key
+            if loginKey == nil, case .loginKeychainOnly = status {
+                self.keys[.loginKeychain] = key
+            }
+        }
+        if let loginKey {
+            self.keys[.loginKeychain] = loginKey
+        }
         self.status = status
     }
 
@@ -28,6 +41,8 @@ final class SyntheticAgentWrappingKeyStore: AgentVaultWrappingKeyStore, @uncheck
         lock.lock(); defer { lock.unlock() }
         loadKeyCalls = 0
         loadOrCreateCalls = 0
+        loadKeyCallsByBackend = [:]
+        loadOrCreateCallsByBackend = [:]
     }
 
     func signingStatus() -> AgentVaultSigningStatus {
@@ -35,30 +50,81 @@ final class SyntheticAgentWrappingKeyStore: AgentVaultWrappingKeyStore, @uncheck
         return status
     }
 
-    func loadKey() throws -> Data? {
+    func setSigningStatus(_ next: AgentVaultSigningStatus) {
         lock.lock(); defer { lock.unlock() }
-        loadKeyCalls += 1
-        if let failWithError { throw failWithError }
-        guard case .ready = status else {
-            if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
-            throw AgentVaultError.signingPrerequisitesMissing("unavailable")
-        }
-        return key
+        status = next
     }
 
-    func loadOrCreateKey() throws -> Data {
+    func storedKey(for backend: AgentVaultWrappingKeyBackend) -> Data? {
         lock.lock(); defer { lock.unlock() }
-        loadOrCreateCalls += 1
-        if let failWithError { throw failWithError }
-        guard case .ready = status else {
-            if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
-            throw AgentVaultError.signingPrerequisitesMissing("unavailable")
+        return keys[backend]
+    }
+
+    var isInteractionDenied: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return denied
+    }
+
+    func resetInteractionCircuitBreaker() {
+        lock.lock(); defer { lock.unlock() }
+        denied = false
+    }
+
+    func loadKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        if denied { throw AgentVaultError.keychainLocked }
+        loadKeyCalls += 1
+        loadKeyCallsByBackend[backend, default: 0] += 1
+        if let err = failByBackend[backend] ?? failWithError {
+            if case AgentVaultError.keychainLocked = err { denied = true }
+            throw err
         }
-        if let key { return key }
+        switch backend {
+        case .dataProtectionKeychain:
+            guard case .ready = status else {
+                if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                if case .loginKeychainOnly(_, let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                throw AgentVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        case .loginKeychain:
+            guard status.isReady else {
+                if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                throw AgentVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        }
+        return keys[backend]
+    }
+
+    func loadOrCreateKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        if denied { throw AgentVaultError.keychainLocked }
+        loadOrCreateCalls += 1
+        loadOrCreateCallsByBackend[backend, default: 0] += 1
+        if let err = failByBackend[backend] ?? failWithError {
+            if case AgentVaultError.keychainLocked = err { denied = true }
+            throw err
+        }
+        switch backend {
+        case .dataProtectionKeychain:
+            guard case .ready = status else {
+                if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                if case .loginKeychainOnly(_, let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                throw AgentVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        case .loginKeychain:
+            if status.isDataProtectionReady {
+                throw AgentVaultError.signingPrerequisitesMissing("provisioned helper must not create login Keychain keys")
+            }
+            guard status.isReady else {
+                if case .unavailable(let reason) = status { throw AgentVaultError.signingPrerequisitesMissing(reason) }
+                throw AgentVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        }
+        if let existing = keys[backend] { return existing }
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, 32, &bytes)
         let created = Data(bytes)
-        key = created
+        keys[backend] = created
         return created
     }
 
@@ -214,7 +280,7 @@ final class EncryptedAgentVaultTests: XCTestCase {
 
     // MARK: - Signing Prerequisites
 
-    func testAgentSigningPrerequisitesRejectAdHocAndPersonalAppAccessGroup() throws {
+    func testAgentSigningPrerequisitesSupportAdHocLoginKeychainAndRejectPersonalAppAccessGroup() throws {
         let adHoc = MacAgentSigningPrerequisiteChecker.evaluate(
             teamIdentifier: "",
             signingIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
@@ -223,7 +289,19 @@ final class EncryptedAgentVaultTests: XCTestCase {
             expectedBundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
             forbiddenAccessGroupSuffixes: AgentDataProtectionWrappingKeyStore.forbiddenHumanAccessGroupSuffixes
         )
-        XCTAssertFalse(adHoc.isReady)
+        XCTAssertFalse(adHoc.isDataProtectionReady)
+        XCTAssertTrue(adHoc.isReady, "ad-hoc helper with matching bundle ID uses isolated login-Keychain mode")
+        XCTAssertEqual(adHoc.preferredBackend, .loginKeychain)
+
+        let mismatchedBundle = MacAgentSigningPrerequisiteChecker.evaluate(
+            teamIdentifier: "",
+            signingIdentifier: "studio.otherstuff.ambulando.mac",
+            applicationIdentifier: nil,
+            keychainAccessGroups: [],
+            expectedBundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
+            forbiddenAccessGroupSuffixes: AgentDataProtectionWrappingKeyStore.forbiddenHumanAccessGroupSuffixes
+        )
+        XCTAssertFalse(mismatchedBundle.isReady, "helper must reject human app bundle identifier")
 
         // Helper MUST NOT be granted the human Mac app's keychain access group.
         let contaminated = MacAgentSigningPrerequisiteChecker.evaluate(
@@ -238,6 +316,7 @@ final class EncryptedAgentVaultTests: XCTestCase {
             forbiddenAccessGroupSuffixes: AgentDataProtectionWrappingKeyStore.forbiddenHumanAccessGroupSuffixes
         )
         XCTAssertFalse(contaminated.isReady, "helper must reject entitlements containing personal-app access groups")
+        XCTAssertFalse(contaminated.isDataProtectionReady)
 
         let ready = MacAgentSigningPrerequisiteChecker.evaluate(
             teamIdentifier: "TEAM123456",
@@ -252,11 +331,12 @@ final class EncryptedAgentVaultTests: XCTestCase {
             bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
             accessGroup: "TEAM123456.\(AgentDataProtectionWrappingKeyStore.helperBundleIdentifier)"
         ))
+        XCTAssertTrue(ready.isDataProtectionReady)
 
-        // Unsatisfied signing prerequisites fail closed with zero plaintext fallback and zero legacy reads.
+        // Unsatisfied signing boundary (.unavailable) fails closed with zero plaintext fallback and zero legacy reads.
         let root = try makeTempDir("unentitled-helper")
         defer { try? FileManager.default.removeItem(at: root) }
-        let unentitled = SyntheticAgentWrappingKeyStore(status: .unavailable(reason: "ad-hoc helper"))
+        let unentitled = SyntheticAgentWrappingKeyStore(status: .unavailable(reason: "cross-boundary group"))
         let store = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: unentitled)
         XCTAssertThrowsError(try store.insert(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary", data: Data(repeating: 7, count: 32))) { err in
             guard case .signingPrerequisitesMissing = err as? AgentVaultError else {
@@ -272,7 +352,7 @@ final class EncryptedAgentVaultTests: XCTestCase {
         legacy.set(KeychainLocalAgentSecretStore.identityService, "agent-primary", data: primary.scalar)
         let report = store.migrateLegacyAgents(hostRoot: root, reader: legacy)
         XCTAssertNotNil(report.pausedReason)
-        XCTAssertTrue(legacy.readLog.isEmpty, "must never read legacy Keychain when DP Keychain prerequisites fail")
+        XCTAssertTrue(legacy.readLog.isEmpty, "must never read legacy Keychain when signing boundary fails")
     }
 
     // MARK: - Multi-Agent Safe Resumable Verified Migration, Legacy Recovery & Zero Secret Reads for Status
@@ -441,5 +521,86 @@ final class EncryptedAgentVaultTests: XCTestCase {
         XCTAssertTrue(relaunched.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter-sec"))
         let attrs = try FileManager.default.attributesOfItem(atPath: relaunched.url.path)
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    // MARK: - Ad-Hoc Helper Mode, Anti-Downgrade & Verified Upgrade to DPK
+
+    func testAdHocHelperVaultRefusesDPKDowngradeAndSupportsVerifiedUpgrade() throws {
+        let root = try makeTempDir("agent-adhoc-upgrade")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let primary = try syntheticScalar(0x81)
+        let apiKey = Data("sk-or-v1-adhoc-agent-upgrade-key".utf8)
+
+        let adHocStatus: AgentVaultSigningStatus = .loginKeychainOnly(
+            bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
+            reason: "ad-hoc helper"
+        )
+        let sharedWrapping = SyntheticAgentWrappingKeyStore(status: adHocStatus)
+        let adHocStore = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: sharedWrapping)
+        XCTAssertTrue(adHocStore.isReadyForVaultOperations())
+
+        try adHocStore.insert(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary", data: primary.scalar)
+        try adHocStore.upsert(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter", data: apiKey)
+        XCTAssertEqual(adHocStore.storedBackend(), .loginKeychain)
+        XCTAssertEqual(try adHocStore.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary"), primary.scalar)
+        XCTAssertEqual(try adHocStore.read(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter"), apiKey)
+
+        let beforeUpgradeBytes = try Data(contentsOf: adHocStore.url)
+
+        // Provisioned helper build with denied login Keychain -> fails cleanly without modifying vault!
+        sharedWrapping.setSigningStatus(.ready(
+            teamIdentifier: "TEAM123456",
+            bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
+            accessGroup: "TEAM123456.\(AgentDataProtectionWrappingKeyStore.helperBundleIdentifier)"
+        ))
+        sharedWrapping.failByBackend[.loginKeychain] = AgentVaultError.keychainLocked
+        let provisionedStore = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: sharedWrapping)
+        XCTAssertThrowsError(try provisionedStore.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary")) { err in
+            XCTAssertEqual(err as? AgentVaultError, .keychainLocked)
+        }
+        XCTAssertEqual(try Data(contentsOf: provisionedStore.url), beforeUpgradeBytes)
+        XCTAssertEqual(provisionedStore.storedBackend(), .loginKeychain)
+
+        // Allow login Keychain -> safe verified upgrade to DPK succeeds!
+        sharedWrapping.failByBackend.removeAll()
+        sharedWrapping.resetInteractionCircuitBreaker()
+        XCTAssertEqual(try provisionedStore.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary"), primary.scalar)
+        XCTAssertEqual(try provisionedStore.read(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter"), apiKey)
+        XCTAssertEqual(provisionedStore.storedBackend(), .dataProtectionKeychain)
+        XCTAssertNotNil(sharedWrapping.storedKey(for: .dataProtectionKeychain))
+
+        // Ad-hoc helper MUST refuse to open or downgrade the DPK vault (and --vault-status reports not ready).
+        let afterUpgradeBytes = try Data(contentsOf: provisionedStore.url)
+        sharedWrapping.setSigningStatus(adHocStatus)
+        XCTAssertFalse(provisionedStore.isReadyForVaultOperations())
+        XCTAssertThrowsError(try provisionedStore.checkCompatibility()) { err in
+            guard case .downgradeRefused = err as? AgentVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try provisionedStore.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary")) { err in
+            guard case .downgradeRefused = err as? AgentVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try provisionedStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter")) { err in
+            guard case .downgradeRefused = err as? AgentVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: provisionedStore.url), afterUpgradeBytes, "DPK agent vault must stay untouched")
+
+        // Build-266 agent vault JSON (no `wrappingKeyBackend` key) is also treated as DPK and never downgraded.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: afterUpgradeBytes) as? [String: Any])
+        json.removeValue(forKey: "wrappingKeyBackend")
+        let build266Bytes = try JSONSerialization.data(withJSONObject: json)
+        try build266Bytes.write(to: provisionedStore.url)
+        XCTAssertEqual(provisionedStore.storedBackend(), .dataProtectionKeychain)
+        XCTAssertFalse(provisionedStore.isReadyForVaultOperations())
+        XCTAssertThrowsError(try provisionedStore.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-primary")) { err in
+            guard case .downgradeRefused = err as? AgentVaultError else {
+                return XCTFail("Expected downgradeRefused for build-266 agent vault, got \(err)")
+            }
+        }
     }
 }

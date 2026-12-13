@@ -3,9 +3,16 @@ import Darwin
 import Foundation
 import Security
 
+/// Storage backend protecting the vault's device-only 256-bit wrapping key.
+public enum VaultWrappingKeyBackend: String, Codable, Sendable, Equatable {
+    case dataProtectionKeychain = "data_protection_keychain"
+    case loginKeychain = "login_keychain"
+}
+
 /// Errors from the Mac encrypted local secret vault. Never falls back to plaintext or insecure storage.
 public enum LocalVaultError: LocalizedError, Equatable, Sendable {
     case signingPrerequisitesMissing(String)
+    case downgradeRefused(String)
     case serviceNotAllowed(service: String, domain: String)
     case wrappingKeyUnavailable(status: OSStatus)
     case keychainLocked
@@ -18,13 +25,15 @@ public enum LocalVaultError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .signingPrerequisitesMissing(let detail):
-            "Ambulando's encrypted local vault requires stable Mac code signing and Data Protection Keychain entitlements (\(detail)). Your identity and data have been kept untouched."
+            "Ambulando's encrypted local vault cannot verify its code-signing boundary (\(detail)). Your identity and data have been kept untouched."
+        case .downgradeRefused(let detail):
+            "This encrypted local vault is protected by the macOS Data Protection Keychain and cannot be opened or downgraded by an ad-hoc or unprovisioned build (\(detail)). Reinstall a provisioned build to unlock it; your existing identity and data have been left untouched."
         case .serviceNotAllowed(let service, let domain):
             "Credential service '\(service)' is not allowed in vault domain '\(domain)'."
         case .wrappingKeyUnavailable(let status):
-            "The Data Protection Keychain wrapping key is unavailable (OSStatus \(status)). Your identity has been kept."
+            "The Mac Keychain vault wrapping key is unavailable (OSStatus \(status)). Your identity has been kept."
         case .keychainLocked:
-            "The Mac Keychain is locked or interaction is not allowed right now. Your identity has been kept."
+            "The Mac Keychain is locked or access was denied right now. Your identity has been kept."
         case .corruptedVault(let detail):
             "The local encrypted secret vault could not be verified (\(detail)). It has been left untouched."
         case .authenticationFailed:
@@ -39,14 +48,38 @@ public enum LocalVaultError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Code-signing and entitlement readiness for macOS Data Protection Keychain wrapping keys.
+/// Code-signing and entitlement readiness for macOS encrypted local vault wrapping keys.
 public enum VaultSigningStatus: Sendable, Equatable {
+    /// Stable Apple signing identity + provisioning-backed Data Protection Keychain entitlements verified.
     case ready(teamIdentifier: String, bundleIdentifier: String, accessGroup: String)
+    /// Ad-hoc or unprovisioned local Mac build: Data Protection Keychain is unavailable, so the vault uses
+    /// one isolated per-bundle wrapping key in the macOS login Keychain (default per-executable ACL).
+    /// Never downgrades an existing Data Protection Keychain vault.
+    case loginKeychainOnly(bundleIdentifier: String, reason: String)
+    /// Cross-boundary entitlement/identifier violation or unreadable code signature; fails closed.
     case unavailable(reason: String)
 
-    public var isReady: Bool {
+    /// True only when macOS Data Protection Keychain prerequisites are fully satisfied.
+    public var isDataProtectionReady: Bool {
         if case .ready = self { return true }
         return false
+    }
+
+    /// True when the process can safely operate an encrypted local vault (either Data Protection Keychain
+    /// or isolated per-bundle login Keychain wrapping key).
+    public var isReady: Bool {
+        switch self {
+        case .ready, .loginKeychainOnly: true
+        case .unavailable: false
+        }
+    }
+
+    public var preferredBackend: VaultWrappingKeyBackend? {
+        switch self {
+        case .ready: .dataProtectionKeychain
+        case .loginKeychainOnly: .loginKeychain
+        case .unavailable: nil
+        }
     }
 }
 
@@ -105,23 +138,29 @@ public struct MacCodeSigningPrerequisiteChecker: VaultSigningPrerequisiteChecker
         forbiddenAccessGroupSuffixes: [String]
     ) -> VaultSigningStatus {
         let trimmedTeam = teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmedTeam.isEmpty else {
-            return .unavailable(reason: "ad-hoc or unsigned build (missing Apple Developer Team ID; sign with Apple Development or Developer ID Application plus a provisioning profile)")
-        }
         if let signingIdentifier, !signingIdentifier.isEmpty, signingIdentifier != expectedBundleIdentifier {
             return .unavailable(reason: "code signing identifier '\(signingIdentifier)' does not match expected bundle '\(expectedBundleIdentifier)'")
         }
-        let expectedGroup = "\(trimmedTeam).\(expectedBundleIdentifier)"
+        let expectedGroup = trimmedTeam.isEmpty ? nil : "\(trimmedTeam).\(expectedBundleIdentifier)"
         let normalizedGroups = keychainAccessGroups.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        for group in normalizedGroups {
+        for group in normalizedGroups where !group.isEmpty {
             for forbidden in forbiddenAccessGroupSuffixes where group.hasSuffix(forbidden) && group != expectedGroup {
                 return .unavailable(reason: "keychain-access-groups contains forbidden cross-boundary group '\(group)'")
             }
         }
+        guard let expectedGroup else {
+            return .loginKeychainOnly(
+                bundleIdentifier: expectedBundleIdentifier,
+                reason: "ad-hoc or unsigned local build (no Apple Developer Team ID); using isolated per-bundle login Keychain wrapping key"
+            )
+        }
         let authorizedByGroups = normalizedGroups.contains(expectedGroup)
         let authorizedByAppID = applicationIdentifier == expectedGroup
         guard authorizedByGroups || authorizedByAppID else {
-            return .unavailable(reason: "missing provisioning-backed entitlement for keychain access group '\(expectedGroup)' (requires com.apple.application-identifier or keychain-access-groups)")
+            return .loginKeychainOnly(
+                bundleIdentifier: expectedBundleIdentifier,
+                reason: "missing provisioning-backed entitlement for keychain access group '\(expectedGroup)'; using isolated per-bundle login Keychain wrapping key"
+            )
         }
         return .ready(teamIdentifier: trimmedTeam, bundleIdentifier: expectedBundleIdentifier, accessGroup: expectedGroup)
     }
@@ -130,31 +169,45 @@ public struct MacCodeSigningPrerequisiteChecker: VaultSigningPrerequisiteChecker
 /// Device-only 256-bit wrapping key storage backing an encrypted local vault.
 public protocol VaultWrappingKeyStore: Sendable {
     func signingStatus() -> VaultSigningStatus
-    func loadKey() throws -> Data?
-    func loadOrCreateKey() throws -> Data
+    func loadKey(for backend: VaultWrappingKeyBackend) throws -> Data?
+    func loadOrCreateKey(for backend: VaultWrappingKeyBackend) throws -> Data
     func clearCachedKey()
+    func resetInteractionCircuitBreaker()
+    var isInteractionDenied: Bool { get }
 }
 
-/// Stores one random 32-byte device-only wrapping key in the macOS Data Protection Keychain.
-/// Requires stable code signing and bundle-isolated keychain access group entitlements; never falls back to
-/// plaintext, disk-stored keys, or the legacy file-based login keychain.
+/// Stores one random 32-byte device-only wrapping key per bundle in either:
+/// - macOS Data Protection Keychain (`kSecUseDataProtectionKeychain: true`, bundle-isolated access group) when
+///   signed with a stable Apple identity and matching provisioning profile, OR
+/// - macOS login Keychain (`kSecAttrSynchronizable: false`, `WhenUnlockedThisDeviceOnly`, default per-executable ACL,
+///   NEVER unrestricted ACLs) for ordinary local ad-hoc / unprovisioned builds.
+///
+/// Never falls back to plaintext or disk-stored keys, and never creates a weaker login Keychain key from a
+/// provisioned build.
 public final class DataProtectionKeychainWrappingKeyStore: VaultWrappingKeyStore, @unchecked Sendable {
     public let service: String
+    public let loginKeychainService: String
+    public let loginKeychainLabel: String
     public let account: String
     public let bundleIdentifier: String
     public let forbiddenAccessGroupSuffixes: [String]
     private let prerequisiteChecker: VaultSigningPrerequisiteChecker
     private let lock = NSLock()
-    private var cachedKey: Data?
+    private var cachedKeys: [VaultWrappingKeyBackend: Data] = [:]
+    private var interactionDeniedBackend: VaultWrappingKeyBackend?
 
     public init(
         service: String,
+        loginKeychainService: String? = nil,
+        loginKeychainLabel: String = "Ambulando Personal Vault Key",
         account: String = "local-vault-wrapping-key",
         bundleIdentifier: String,
         forbiddenAccessGroupSuffixes: [String] = [".agent-host"],
         prerequisiteChecker: VaultSigningPrerequisiteChecker = MacCodeSigningPrerequisiteChecker()
     ) {
         self.service = service
+        self.loginKeychainService = loginKeychainService ?? "\(bundleIdentifier).vault-wrapping-key.login.v1"
+        self.loginKeychainLabel = loginKeychainLabel
         self.account = account
         self.bundleIdentifier = bundleIdentifier
         self.forbiddenAccessGroupSuffixes = forbiddenAccessGroupSuffixes
@@ -172,72 +225,116 @@ public final class DataProtectionKeychainWrappingKeyStore: VaultWrappingKeyStore
         )
     }
 
+    public var isInteractionDenied: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return interactionDeniedBackend != nil
+    }
+
+    public func resetInteractionCircuitBreaker() {
+        lock.lock()
+        defer { lock.unlock() }
+        interactionDeniedBackend = nil
+    }
+
     public func clearCachedKey() {
         lock.lock()
         defer { lock.unlock() }
-        if cachedKey != nil {
-            cachedKey!.resetBytes(in: 0..<cachedKey!.count)
-            cachedKey = nil
+        for key in Array(cachedKeys.keys) {
+            if var data = cachedKeys.removeValue(forKey: key) {
+                data.resetBytes(in: 0..<data.count)
+            }
         }
     }
 
-    private func requireAccessGroup() throws -> String {
+    private func requireDPKAccessGroup() throws -> String {
         switch signingStatus() {
         case .ready(_, _, let accessGroup):
             return accessGroup
+        case .loginKeychainOnly(_, let reason):
+            throw LocalVaultError.signingPrerequisitesMissing(reason)
         case .unavailable(let reason):
             throw LocalVaultError.signingPrerequisitesMissing(reason)
         }
     }
 
-    private func baseQuery(accessGroup: String) -> [String: Any] {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
-            kSecAttrSynchronizable as String: false,
-        ]
-        #if os(macOS)
-        query[kSecUseDataProtectionKeychain as String] = true
-        #endif
-        return query
+    private func requireLoginKeychainReadable() throws {
+        switch signingStatus() {
+        case .ready, .loginKeychainOnly:
+            return
+        case .unavailable(let reason):
+            throw LocalVaultError.signingPrerequisitesMissing(reason)
+        }
     }
 
-    public func loadKey() throws -> Data? {
+    private func baseQuery(for backend: VaultWrappingKeyBackend) throws -> [String: Any] {
+        switch backend {
+        case .dataProtectionKeychain:
+            let accessGroup = try requireDPKAccessGroup()
+            var query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: accessGroup,
+                kSecAttrSynchronizable as String: false,
+            ]
+            #if os(macOS)
+            query[kSecUseDataProtectionKeychain as String] = true
+            #endif
+            return query
+        case .loginKeychain:
+            try requireLoginKeychainReadable()
+            // Default macOS login Keychain ACL: restricts access strictly to the creating executable.
+            // Never sets a custom unrestricted SecAccess list.
+            return [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: loginKeychainService,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: false,
+            ]
+        }
+    }
+
+    public func loadKey(for backend: VaultWrappingKeyBackend) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedKey { return Data(cachedKey) }
-        return try loadKeyLocked()
+        if let cached = cachedKeys[backend] { return Data(cached) }
+        if interactionDeniedBackend == backend { throw LocalVaultError.keychainLocked }
+        return try loadKeyLocked(for: backend)
     }
 
-    private func loadKeyLocked() throws -> Data? {
-        let accessGroup = try requireAccessGroup()
-        var query = baseQuery(accessGroup: accessGroup)
+    private func loadKeyLocked(for backend: VaultWrappingKeyBackend) throws -> Data? {
+        var query = try baseQuery(for: backend)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         if status == errSecMissingEntitlement {
-            throw LocalVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected entitlements with errSecMissingEntitlement (-34018) for access group '\(accessGroup)'")
+            throw LocalVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected entitlements with errSecMissingEntitlement (-34018) for '\(bundleIdentifier)'")
         }
-        if status == errSecInteractionNotAllowed {
+        if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
+            interactionDeniedBackend = backend
             throw LocalVaultError.keychainLocked
         }
         guard status == errSecSuccess, let data = result as? Data, data.count == 32 else {
             throw LocalVaultError.wrappingKeyUnavailable(status: status)
         }
-        cachedKey = Data(data)
+        cachedKeys[backend] = Data(data)
         return data
     }
 
-    public func loadOrCreateKey() throws -> Data {
+    public func loadOrCreateKey(for backend: VaultWrappingKeyBackend) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedKey { return Data(cachedKey) }
-        if let existing = try loadKeyLocked() { return existing }
-        let accessGroup = try requireAccessGroup()
+        if let cached = cachedKeys[backend] { return Data(cached) }
+        if interactionDeniedBackend == backend { throw LocalVaultError.keychainLocked }
+        if backend == .loginKeychain, signingStatus().isDataProtectionReady {
+            throw LocalVaultError.signingPrerequisitesMissing("provisioned builds must create Data Protection Keychain wrapping keys rather than login Keychain keys")
+        }
+        if let existing = try loadKeyLocked(for: backend) { return existing }
+
+        var query = try baseQuery(for: backend)
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw LocalVaultError.randomUnavailable
@@ -246,24 +343,27 @@ public final class DataProtectionKeychainWrappingKeyStore: VaultWrappingKeyStore
         _ = bytes.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
         defer { created.resetBytes(in: 0..<created.count) }
 
-        var query = baseQuery(accessGroup: accessGroup)
         query[kSecValueData as String] = created
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        if backend == .loginKeychain {
+            query[kSecAttrLabel as String] = loginKeychainLabel
+        }
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
-            if let existing = try loadKeyLocked() { return existing }
+            if let existing = try loadKeyLocked(for: backend) { return existing }
             throw LocalVaultError.wrappingKeyUnavailable(status: status)
         }
         if status == errSecMissingEntitlement {
-            throw LocalVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected entitlements with errSecMissingEntitlement (-34018) for access group '\(accessGroup)'")
+            throw LocalVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected entitlements with errSecMissingEntitlement (-34018) for '\(bundleIdentifier)'")
         }
-        if status == errSecInteractionNotAllowed {
+        if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
+            interactionDeniedBackend = backend
             throw LocalVaultError.keychainLocked
         }
         guard status == errSecSuccess else {
             throw LocalVaultError.wrappingKeyUnavailable(status: status)
         }
-        cachedKey = Data(created)
+        cachedKeys[backend] = Data(created)
         return Data(created)
     }
 }
@@ -368,11 +468,21 @@ public final class EncryptedLocalVault: @unchecked Sendable {
     struct VaultDocument: Codable {
         var version: Int
         var domain: String
+        /// Wrapping key backend protecting all entries in this document.
+        /// Pre-267 (build 266) vault files omitted this key and were exclusively Data Protection Keychain backed;
+        /// existing files on disk with `nil` are therefore treated as `.dataProtectionKeychain` (never downgraded).
+        var wrappingKeyBackend: VaultWrappingKeyBackend?
         var migration: MigrationLedger
         var entries: [String: VaultEntry]
 
-        static func empty(domain: String) -> VaultDocument {
-            VaultDocument(version: EncryptedLocalVault.currentFormatVersion, domain: domain, migration: MigrationLedger(), entries: [:])
+        static func empty(domain: String, backend: VaultWrappingKeyBackend? = nil) -> VaultDocument {
+            VaultDocument(
+                version: EncryptedLocalVault.currentFormatVersion,
+                domain: domain,
+                wrappingKeyBackend: backend,
+                migration: MigrationLedger(),
+                entries: [:]
+            )
         }
     }
 
@@ -426,11 +536,36 @@ public final class EncryptedLocalVault: @unchecked Sendable {
         wrappingKeys.clearCachedKey()
     }
 
-    /// Resets the per-process migration circuit breaker (e.g. after an explicit user retry).
+    /// Resets per-process circuit breakers (migration and Keychain interaction denial) after an explicit user retry.
     public func resetMigrationCircuitBreaker() {
         lock.lock()
-        defer { lock.unlock() }
         migrationPausedReason = nil
+        lock.unlock()
+        wrappingKeys.resetInteractionCircuitBreaker()
+    }
+
+    public var isInteractionDenied: Bool {
+        wrappingKeys.isInteractionDenied
+    }
+
+    /// Non-secret compatibility check (0 Keychain calls, 0 decryptions).
+    /// Fails closed if the process violates signing boundaries, the vault is corrupted, or an ad-hoc/unprovisioned
+    /// build attempts to open an existing Data Protection Keychain vault (no silent downgrade).
+    public func checkCompatibility() throws {
+        try withExclusiveFileLock {
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
+            let doc = try loadDocumentLocked()
+            _ = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+        }
+    }
+
+    /// Non-secret inspection of the persisted vault's wrapping-key backend (`nil` if no vault file exists yet).
+    public func storedBackend() -> VaultWrappingKeyBackend? {
+        try? withExclusiveFileLock {
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let doc = try loadDocumentLocked()
+            return doc.wrappingKeyBackend ?? .dataProtectionKeychain
+        }
     }
 
     /// Non-secret presence check: inspects only the local vault index (0 Keychain calls, 0 decryptions).
@@ -462,17 +597,32 @@ public final class EncryptedLocalVault: @unchecked Sendable {
     }
 
     /// Reads and authenticates one secret entry. Returns `nil` without touching Keychain when the slot is absent.
+    /// Refuses silent downgrade if an existing Data Protection Keychain vault is opened by an unprovisioned build;
+    /// safely upgrades an existing login-Keychain vault when opened by a provisioned build.
     public func read(service: String, account: String) throws -> Data? {
         try validateService(service)
         return try withExclusiveFileLock {
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            let doc = try loadDocumentLocked()
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
+            var doc = try loadDocumentLocked()
+            var activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+            guard fileExists else { return nil }
+
             let key = Self.slotKey(service: service, account: account)
-            guard let entry = doc.entries[key] else { return nil }
-            guard var wrappingKey = try wrappingKeys.loadKey() else {
-                throw LocalVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+            guard doc.entries[key] != nil else { return nil }
+            var wrappingKey: Data
+            if activeBackend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                doc = upgraded
+                activeBackend = .dataProtectionKeychain
+                wrappingKey = dpkKey
+            } else {
+                guard let loaded = try wrappingKeys.loadKey(for: activeBackend) else {
+                    throw LocalVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+                }
+                wrappingKey = loaded
             }
             defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
+            guard let entry = doc.entries[key] else { return nil }
             return try open(entry: entry, expectedService: service, expectedAccount: account, wrappingKey: wrappingKey)
         }
     }
@@ -487,14 +637,25 @@ public final class EncryptedLocalVault: @unchecked Sendable {
     ) throws {
         try validateService(service)
         try withExclusiveFileLock {
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
             var doc = try loadDocumentLocked()
+            var activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
             let key = Self.slotKey(service: service, account: account)
             if !allowOverwrite, doc.entries[key] != nil {
                 throw LocalVaultError.entryAlreadyExists(service: service, account: account)
             }
-            var wrappingKey = try wrappingKeys.loadOrCreateKey()
+            var wrappingKey: Data
+            if fileExists, activeBackend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                doc = upgraded
+                activeBackend = .dataProtectionKeychain
+                wrappingKey = dpkKey
+            } else {
+                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
+            }
             defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
             let entry = try seal(plaintext: plaintext, service: service, account: account, metadata: metadata, wrappingKey: wrappingKey)
+            doc.wrappingKeyBackend = activeBackend
             doc.entries[key] = entry
             doc.migration.slots[key] = SlotRecord(disposition: .writtenDirect, updatedAt: Date())
             try saveDocumentLocked(doc)
@@ -507,10 +668,14 @@ public final class EncryptedLocalVault: @unchecked Sendable {
         try withExclusiveFileLock {
             let fileExists = FileManager.default.fileExists(atPath: url.path)
             var doc = try loadDocumentLocked()
+            let activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
             let key = Self.slotKey(service: service, account: account)
             let hadEntry = doc.entries.removeValue(forKey: key) != nil
             let hadCleared = doc.migration.slots[key]?.disposition == .cleared
             guard fileExists || hadEntry || !hadCleared else { return }
+            if doc.wrappingKeyBackend == nil {
+                doc.wrappingKeyBackend = activeBackend
+            }
             doc.migration.slots[key] = SlotRecord(disposition: .cleared, updatedAt: Date())
             try saveDocumentLocked(doc)
         }
@@ -519,10 +684,12 @@ public final class EncryptedLocalVault: @unchecked Sendable {
     /// Safe, resumable, verified one-time migration from legacy login Keychain slots into this encrypted vault.
     ///
     /// Guarantees:
-    /// - Never reads legacy Keychain unless Data Protection Keychain prerequisites and wrapping key succeed first.
+    /// - Refuses silent downgrade if an existing Data Protection Keychain vault is opened by an unprovisioned build.
+    /// - Safely upgrades an existing login-Keychain vault to Data Protection Keychain when opened by a provisioned build.
+    /// - Never reads legacy Keychain unless wrapping-key prerequisites succeed first.
     /// - Never deletes or mutates legacy Keychain items (preserves legacy recovery).
     /// - Verifies each written entry by re-reading from disk and decrypting back to exact byte equality before marking complete.
-    /// - Stops immediately and latches a per-process circuit breaker if legacy Keychain interaction is denied (no prompt loops).
+    /// - Stops immediately and latches a per-process circuit breaker if Keychain interaction is denied (no prompt loops).
     /// - Safe to call repeatedly; already-migrated, absent, cleared, or direct-written slots are skipped with 0 legacy reads.
     @discardableResult
     public func migrateLegacySlots(
@@ -538,10 +705,55 @@ public final class EncryptedLocalVault: @unchecked Sendable {
         }
         lock.unlock()
 
-        // Step 0: Ensure the Data Protection Keychain wrapping key is usable BEFORE touching legacy Keychain.
-        var wrappingKey: Data
+        // Step 0: Verify compatibility, safely upgrade login-Keychain vaults when provisioned,
+        // and short-circuit with 0 Keychain reads when all slots are already terminal.
+        var activeBackend: VaultWrappingKeyBackend
+        var wrappingKey: Data? = nil
         do {
-            wrappingKey = try wrappingKeys.loadOrCreateKey()
+            enum InitOutcome {
+                case alreadyComplete
+                case ready(VaultWrappingKeyBackend, Data?)
+            }
+            let outcome: InitOutcome = try withExclusiveFileLock {
+                let fileExists = FileManager.default.fileExists(atPath: url.path)
+                var doc = try loadDocumentLocked()
+                var backend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+                var preloadedKey: Data? = nil
+                if fileExists, backend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                    let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                    doc = upgraded
+                    backend = .dataProtectionKeychain
+                    preloadedKey = dpkKey
+                }
+                let allAlreadyTerminal = doc.migration.completedAt != nil && slots.allSatisfy { slot in
+                    guard allowedServices.contains(slot.service) else { return false }
+                    let key = Self.slotKey(service: slot.service, account: slot.account)
+                    guard let record = doc.migration.slots[key] else { return false }
+                    switch record.disposition {
+                    case .migrated, .absent, .preservedExisting, .writtenDirect, .cleared:
+                        return true
+                    case .skippedRevoked:
+                        return slot.skipIfRevoked
+                    }
+                }
+                if allAlreadyTerminal {
+                    if var k = preloadedKey { k.resetBytes(in: 0..<k.count) }
+                    return .alreadyComplete
+                }
+                return .ready(backend, preloadedKey)
+            }
+            switch outcome {
+            case .alreadyComplete:
+                report.skippedCount = slots.count
+                report.completed = true
+                return report
+            case .ready(let backend, let preloaded):
+                activeBackend = backend
+                wrappingKey = preloaded
+            }
+            if wrappingKey == nil {
+                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
+            }
         } catch {
             let reason = error.localizedDescription
             lock.lock()
@@ -550,7 +762,9 @@ public final class EncryptedLocalVault: @unchecked Sendable {
             report.pausedReason = reason
             return report
         }
-        defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
+        guard var unwrappedKey = wrappingKey else { return report }
+        defer { unwrappedKey.resetBytes(in: 0..<unwrappedKey.count) }
+        let keyMaterial = unwrappedKey
 
         var allTerminal = true
 
@@ -604,6 +818,7 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                 do {
                     try withExclusiveFileLock {
                         var doc = try loadDocumentLocked()
+                        if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                         doc.migration.slots[key] = SlotRecord(disposition: .skippedRevoked, updatedAt: Date())
                         try saveDocumentLocked(doc)
                     }
@@ -615,10 +830,11 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                 continue
             case .verifyExisting(let existing):
                 do {
-                    var opened = try open(entry: existing, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: wrappingKey)
+                    var opened = try open(entry: existing, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: keyMaterial)
                     defer { opened.resetBytes(in: 0..<opened.count) }
                     try withExclusiveFileLock {
                         var doc = try loadDocumentLocked()
+                        if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                         doc.migration.slots[key] = SlotRecord(disposition: .preservedExisting, updatedAt: Date())
                         try saveDocumentLocked(doc)
                     }
@@ -643,6 +859,7 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                     try withExclusiveFileLock {
                         var doc = try loadDocumentLocked()
                         if doc.entries[key] == nil {
+                            if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                             doc.migration.slots[key] = SlotRecord(disposition: .absent, updatedAt: Date())
                             try saveDocumentLocked(doc)
                         }
@@ -678,11 +895,13 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                             return
                         }
                         if doc.entries[key] != nil {
+                            if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                             doc.migration.slots[key] = SlotRecord(disposition: .preservedExisting, updatedAt: Date())
                             try saveDocumentLocked(doc)
                             return
                         }
-                        let entry = try seal(plaintext: legacyBytes, service: slot.service, account: slot.account, metadata: metadata, wrappingKey: wrappingKey)
+                        let entry = try seal(plaintext: legacyBytes, service: slot.service, account: slot.account, metadata: metadata, wrappingKey: keyMaterial)
+                        doc.wrappingKeyBackend = activeBackend
                         doc.entries[key] = entry
                         try saveDocumentLocked(doc)
 
@@ -691,7 +910,7 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                         guard let persisted = reloaded.entries[key] else {
                             throw LocalVaultError.ioFailed("migrated entry missing on read-back")
                         }
-                        var verified = try open(entry: persisted, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: wrappingKey)
+                        var verified = try open(entry: persisted, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: keyMaterial)
                         defer { verified.resetBytes(in: 0..<verified.count) }
                         guard verified == legacyBytes else {
                             var rollback = reloaded
@@ -700,6 +919,7 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                             throw LocalVaultError.authenticationFailed
                         }
                         var finalized = reloaded
+                        finalized.wrappingKeyBackend = activeBackend
                         finalized.migration.slots[key] = SlotRecord(disposition: .migrated, updatedAt: Date())
                         try saveDocumentLocked(finalized)
                     }
@@ -715,6 +935,7 @@ public final class EncryptedLocalVault: @unchecked Sendable {
             do {
                 try withExclusiveFileLock {
                     var doc = try loadDocumentLocked()
+                    if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                     if doc.migration.completedAt == nil {
                         doc.migration.completedAt = Date()
                         try saveDocumentLocked(doc)
@@ -732,7 +953,8 @@ public final class EncryptedLocalVault: @unchecked Sendable {
     /// Non-secret diagnostic summary (counts and status only; never includes secrets or account identifiers).
     public func diagnosticsSummary() -> String {
         let signing: String = switch signingStatus() {
-        case .ready: "ready"
+        case .ready(_, _, let group): "data_protection_ready(\(group))"
+        case .loginKeychainOnly(_, let reason): "login_keychain_only(\(reason))"
         case .unavailable(let reason): "unavailable(\(reason))"
         }
         lock.lock()
@@ -743,8 +965,15 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                 return "file=absent entries=0 migration=pending"
             }
             let doc = try loadDocumentLocked()
+            let backend = (doc.wrappingKeyBackend ?? .dataProtectionKeychain).rawValue
             let state = doc.migration.completedAt != nil ? "completed" : "partial(\(doc.migration.slots.count))"
-            return "file=present entries=\(doc.entries.count) migration=\(state)"
+            var compat = "ok"
+            do {
+                _ = try verifyCompatibilityLocked(doc: doc, fileExists: true)
+            } catch {
+                compat = "blocked(\(error.localizedDescription))"
+            }
+            return "file=present backend=\(backend) entries=\(doc.entries.count) migration=\(state) compatibility=\(compat)"
         }) ?? "file=corrupted"
         let pausedPart = paused.map { " paused=\($0)" } ?? ""
         return "Local vault: signing=\(signing) \(fileSummary)\(pausedPart)"
@@ -865,7 +1094,112 @@ public final class EncryptedLocalVault: @unchecked Sendable {
         }
     }
 
-    // MARK: - Persistence & Locking
+    // MARK: - Persistence, Compatibility & Locking
+
+    private func verifyCompatibilityLocked(doc: VaultDocument, fileExists: Bool) throws -> VaultWrappingKeyBackend {
+        let status = wrappingKeys.signingStatus()
+        guard let preferred = status.preferredBackend else {
+            if case .unavailable(let reason) = status {
+                throw LocalVaultError.signingPrerequisitesMissing(reason)
+            }
+            throw LocalVaultError.signingPrerequisitesMissing("signing status unavailable")
+        }
+        guard fileExists else {
+            return preferred
+        }
+        let existingBackend = doc.wrappingKeyBackend ?? .dataProtectionKeychain
+        if existingBackend == .dataProtectionKeychain && preferred != .dataProtectionKeychain {
+            let detail: String = if case .loginKeychainOnly(_, let reason) = status {
+                reason
+            } else {
+                "Data Protection Keychain entitlements are not present in this build"
+            }
+            throw LocalVaultError.downgradeRefused(detail)
+        }
+        return existingBackend
+    }
+
+    /// Atomically upgrades an existing login-Keychain-wrapped vault to Data Protection Keychain protection with
+    /// verified byte-for-byte read-back. Leaves the existing vault and old login-Keychain key untouched on any failure.
+    private func upgradeFromLoginKeychainToDPKLocked(doc: VaultDocument) throws -> (VaultDocument, Data) {
+        let dpkKey = try wrappingKeys.loadOrCreateKey(for: .dataProtectionKeychain)
+        if doc.entries.isEmpty {
+            var upgraded = doc
+            upgraded.wrappingKeyBackend = .dataProtectionKeychain
+            try saveDocumentLocked(upgraded)
+            return (upgraded, dpkKey)
+        }
+
+        let originalBytes: Data
+        do {
+            originalBytes = try Data(contentsOf: url)
+        } catch {
+            throw LocalVaultError.ioFailed(error.localizedDescription)
+        }
+
+        guard var loginKey = try wrappingKeys.loadKey(for: .loginKeychain) else {
+            throw LocalVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+        }
+        defer { loginKey.resetBytes(in: 0..<loginKey.count) }
+
+        var plaintexts: [String: Data] = [:]
+        defer {
+            for key in Array(plaintexts.keys) {
+                if var data = plaintexts.removeValue(forKey: key) {
+                    data.resetBytes(in: 0..<data.count)
+                }
+            }
+        }
+
+        var rewrappedEntries: [String: VaultEntry] = [:]
+        for (slotKey, entry) in doc.entries {
+            let expectedSlot = Self.slotKey(service: entry.service, account: entry.account)
+            guard expectedSlot == slotKey else {
+                throw LocalVaultError.authenticationFailed
+            }
+            let clear = try open(entry: entry, expectedService: entry.service, expectedAccount: entry.account, wrappingKey: loginKey)
+            plaintexts[slotKey] = clear
+            rewrappedEntries[slotKey] = try seal(
+                plaintext: clear,
+                service: entry.service,
+                account: entry.account,
+                metadata: entry.metadata,
+                wrappingKey: dpkKey
+            )
+        }
+
+        var upgraded = doc
+        upgraded.wrappingKeyBackend = .dataProtectionKeychain
+        upgraded.entries = rewrappedEntries
+        try saveDocumentLocked(upgraded)
+
+        do {
+            let reloaded = try loadDocumentLocked()
+            guard reloaded.wrappingKeyBackend == .dataProtectionKeychain,
+                  reloaded.entries.count == plaintexts.count else {
+                throw LocalVaultError.authenticationFailed
+            }
+            for (slotKey, expectedPlaintext) in plaintexts {
+                guard let persisted = reloaded.entries[slotKey] else {
+                    throw LocalVaultError.authenticationFailed
+                }
+                var verified = try open(
+                    entry: persisted,
+                    expectedService: persisted.service,
+                    expectedAccount: persisted.account,
+                    wrappingKey: dpkKey
+                )
+                defer { verified.resetBytes(in: 0..<verified.count) }
+                guard verified == expectedPlaintext else {
+                    throw LocalVaultError.authenticationFailed
+                }
+            }
+            return (reloaded, dpkKey)
+        } catch {
+            try? writeFileAtomicallyLocked(originalBytes)
+            throw error
+        }
+    }
 
     private func validateService(_ service: String) throws {
         guard allowedServices.contains(service) else {
@@ -1035,12 +1369,26 @@ public final class MacIdentityVaultStore: Sendable {
         let vaultFile = identityDirectory.appendingPathComponent("vault.json")
         guard FileManager.default.fileExists(atPath: vaultFile.path) else {
             var report = LegacyMigrationReport()
-            report.completed = true
+            do {
+                try vault.checkCompatibility()
+                report.completed = true
+            } catch {
+                report.pausedReason = error.localizedDescription
+            }
             return report
         }
         if vault.isMigrationComplete() {
             var report = LegacyMigrationReport()
-            report.completed = true
+            do {
+                try vault.checkCompatibility()
+                // If an existing login-Keychain vault is opened by a provisioned build, trigger safe verified upgrade.
+                if vault.storedBackend() == .loginKeychain, vault.signingStatus().isDataProtectionReady {
+                    return vault.migrateLegacySlots([], from: reader)
+                }
+                report.completed = true
+            } catch {
+                report.pausedReason = error.localizedDescription
+            }
             return report
         }
         let sessionRevoked = FileManager.default.fileExists(atPath: identityDirectory.appendingPathComponent("session.revoked").path)

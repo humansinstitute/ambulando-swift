@@ -101,9 +101,13 @@ public actor LocalAgentRegistry {
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
     public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
         if let encryptedVault = secretStore as? EncryptedLocalAgentSecretStore {
+            try encryptedVault.checkCompatibility()
             let migration = encryptedVault.migrateLegacyAgents(hostRoot: hostRoot)
+            if let pausedError = migration.pausedError {
+                throw pausedError
+            }
             if let paused = migration.pausedReason {
-                throw AgentVaultError.signingPrerequisitesMissing(paused)
+                throw LocalAgentError.message(paused)
             }
             if let firstFailure = migration.failedSlots.sorted(by: { $0.key < $1.key }).first {
                 throw LocalAgentError.message("Agent vault migration failed for \(firstFailure.key): \(firstFailure.value)")

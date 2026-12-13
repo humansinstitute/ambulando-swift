@@ -247,6 +247,10 @@ key=${target:t}
 
 # Handle codesign -d --entitlements ...
 if [[ $1 == -d && $* == *--entitlements* ]]; then
+    if [[ -f "$target/.stub-entitlements" ]]; then
+        cat "$target/.stub-entitlements"
+        exit 0
+    fi
     if [[ -f "$meta_dir/${key}.entitlements" ]]; then
         cat "$meta_dir/${key}.entitlements"
         exit 0
@@ -365,7 +369,7 @@ called() { grep -qF -- "$1" "$T/calls" }
 installed_build() { /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$T/Applications/Ambulando.app/Contents/Info.plist" 2>/dev/null }
 no_leftovers() { [[ ! -e $T/Applications/.Ambulando.app.installing && ! -e $T/Applications/.Ambulando.app.previous ]] }
 no_dpk_temp_leftovers() {
-    local -a leftover=("$T"/ambulando-profile.*(N) "$T"/ambulando-entitlements.*(N) "$T"/ambulando-verify-ent.*(N))
+    local -a leftover=("$T"/ambulando-profile.*(N) "$T"/ambulando-entitlements.*(N) "$T"/ambulando-verify-ent.*(N) "$T"/ambulando-check-dpk.*(N))
     (( ${#leftover} == 0 ))
 }
 start() { CASE=$1; STUB_ENV=("${@:2}"); setup "$CASE"; print -r -- "- $CASE" }
@@ -426,40 +430,59 @@ check "exits non-zero" [ $RC -ne 0 ]
 check "shows xcodebuild's message" has "You have not agreed to the Xcode license"
 check "explains how to accept it" has "accept it"
 
-# 6. Older Xcode warns but continues (development-only --no-install).
+# 6. Older Xcode warns but continues.
 start old-xcode-warning STUB_XCODE_VERSION=16.4
 run --no-install
 check "succeeds" [ $RC -eq 0 ]
 check "warns about Xcode 26" has "built and tested with Xcode 26"
-check "marks dev-only build unusable for real credentials" has "UNUSABLE for real credentials"
+check "uses ad-hoc local build mode" has "Signing mode: Ad-hoc local build"
 
-# 7a. CRITICAL: Default install without signing identity refuses and leaves working app untouched.
-start default-install-refuses-adhoc STUB_IDENTITIES=none
+# 7a. RESTORED: Ordinary local pull/build/install ad-hoc with NO Apple certificate and NO provisioning profiles succeeds!
+start default-install-adhoc-no-cert-no-profiles STUB_IDENTITIES=none
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
 run
-check "exits non-zero" [ $RC -ne 0 ]
-check "explains stable signing prerequisite" has "require a stable signing identity"
-check "refuses locked-out install" has "refusing to install or package a locked-out build"
-check "points at --no-install for dev only" has "scripts/mac-install.sh --no-install"
-check "does not build" not called "xcodebuild -skipPackagePluginValidation"
-check "does not sign" not called "codesign --force"
-check "existing working app untouched" [ "$(installed_build)" = 2 ]
+check "succeeds ad-hoc without cert or profiles" [ $RC -eq 0 ]
+check "reports ad-hoc signing" has "no Developer ID Application or Apple Development identity found"
+check "reports ad-hoc local vault mode" has "Signing mode: Ad-hoc local build (no Apple provisioning)"
+check "signs app ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app"
+check "signs helper ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app"
+check "app has no DPK keychain-access-groups" called "ENTITLEMENTS[Ambulando.app]=none"
+check "helper has no DPK keychain-access-groups" called "ENTITLEMENTS[AmbulandoAgentHost.app]=none"
+check "no app embedded profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
+check "no helper embedded profile" [ ! -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
+check "verifies ad-hoc bundles" has "Verified ad-hoc/unprovisioned app (studio.otherstuff.ambulando.mac) and helper (studio.otherstuff.ambulando.mac.agent-host)"
+check "installs build 5" [ "$(installed_build)" = 5 ]
+check "reports running copy" has "Running: $T/Applications/Ambulando.app, Ambulando 0.1.0 (build 5)"
+check "no temp leftovers" no_dpk_temp_leftovers
 
-# 7b. CRITICAL: Default install without provisioning profiles refuses and leaves working app untouched.
-start default-install-refuses-missing-profiles STUB_IDENTITIES=devid
+# 7b. Local signed build (cert present, no provisioning profiles) installs cleanly in login-Keychain vault mode.
+start default-install-signed-without-profiles STUB_IDENTITIES=devid
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
-run
-check "exits non-zero" [ $RC -ne 0 ]
-check "explains missing provisioning profile" has "no matching valid macOS provisioning profile found"
-check "refuses locked-out install" has "refusing to install or package a locked-out build"
-check "does not build" not called "xcodebuild -skipPackagePluginValidation"
-check "existing working app untouched" [ "$(installed_build)" = 2 ]
+run --no-open
+check "succeeds without profiles when --require-dp-keychain is not set" [ $RC -eq 0 ]
+check "uses Developer ID" has "Signing with: Developer ID Application: Tester (TEAM123456)"
+check "reports non-DPK local signed mode" has "Signing mode: Local signed build without Data Protection Keychain profiles"
+check "uses a secure timestamp" called "--timestamp --entitlements"
+check "app has no unprovisioned DPK access group" called "ENTITLEMENTS[Ambulando.app]=none"
+check "helper has no unprovisioned DPK access group" called "ENTITLEMENTS[AmbulandoAgentHost.app]=none"
+check "installs build 5" [ "$(installed_build)" = 5 ]
+check "no temp leftovers" no_dpk_temp_leftovers
 
-# 7c. CRITICAL: --no-install --package also enforces DPK prerequisites (no broken distribution ZIP).
-start package-refuses-missing-prerequisites STUB_IDENTITIES=devid
+# 7c. Isolated ad-hoc --no-install --package writes ZIP + SHA-256 into AMBULANDO_DIST_DIR without touching Applications or repo dist/.
+start adhoc-package-isolated-dist STUB_IDENTITIES=none
+STUB_ENV+=(AMBULANDO_DIST_DIR=$T/isolated-dist)
 run --no-install --package
+check "succeeds packaging ad-hoc" [ $RC -eq 0 ]
+check "writes ZIP to isolated dist dir" [ -f "$T/isolated-dist/Ambulando-mac-0.1.0-5.zip" ]
+check "writes SHA-256 to isolated dist dir" [ -f "$T/isolated-dist/Ambulando-mac-0.1.0-5.zip.sha256" ]
+check "repo dist untouched" [ ! -d "$ROOT/dist" ]
+check "Applications untouched" [ ! -e "$T/Applications/Ambulando.app" ]
+
+# 7c2. CRITICAL: --require-dp-keychain --no-install --package still refuses missing prerequisites.
+start package-require-dpk-refuses-missing-prerequisites STUB_IDENTITIES=devid
+run --no-install --package --require-dp-keychain
 check "exits non-zero" [ $RC -ne 0 ]
-check "refuses locked-out package" has "refusing to install or package a locked-out build"
+check "explains DPK prerequisite failure" has "Data Protection Keychain prerequisites failed"
 check "no dist ZIP created" [ ! -d "$ROOT/dist" ]
 
 # 7d. Full install with valid Developer ID + matching profiles: replace, readback, launch identity, stale copies.
@@ -483,42 +506,49 @@ check "no staging leftovers" no_leftovers
 check "no temp file leftovers" no_dpk_temp_leftovers
 check "stale copy left in place" [ -d "$T/home/Applications/Ambulando.app" ]
 
-# 8. Developer ID preferred; --no-install without profiles warns clearly that build is dev-only and unusable for real credentials.
-start developer-id-dev-only-no-profiles STUB_IDENTITIES=devid
+# 8. Developer ID preferred; --no-install without profiles builds cleanly in non-DPK login-Keychain mode.
+start developer-id-no-profiles-no-install STUB_IDENTITIES=devid
 run --no-install
-check "succeeds for --no-install dev only" [ $RC -eq 0 ]
+check "succeeds for --no-install" [ $RC -eq 0 ]
 check "uses Developer ID" has "Signing with: Developer ID Application: Tester (TEAM123456)"
 check "uses a secure timestamp" called "--timestamp --entitlements"
-check "warns about missing Data Protection Keychain profile" has "Data Protection Keychain unavailable for app"
-check "marks build unusable for real credentials" has "UNUSABLE for real credentials"
+check "reports non-DPK mode" has "Signing mode: Local signed build without Data Protection Keychain profiles"
+check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 
-# 9. Keychain error in identity lookup: refuses install, falls back to ad-hoc dev-only on --no-install.
-start identity-lookup-error-refuses-install STUB_IDENTITIES=broken
+# 9. Keychain error in identity lookup: falls back to ad-hoc normally, refuses with --require-dp-keychain.
+start identity-lookup-error-refuses-require-dpk STUB_IDENTITIES=broken
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
-run --no-open
-check "exits non-zero on install" [ $RC -ne 0 ]
+run --no-open --require-dp-keychain
+check "exits non-zero with --require-dp-keychain" [ $RC -ne 0 ]
 check "existing app untouched" [ "$(installed_build)" = 2 ]
 
-start identity-lookup-error-no-install STUB_IDENTITIES=broken
+start identity-lookup-error-falls-back-adhoc STUB_IDENTITIES=broken
 run --no-install
-check "succeeds on --no-install" [ $RC -eq 0 ]
+check "succeeds falling back to ad-hoc" [ $RC -eq 0 ]
 check "signs ad-hoc" called "--sign - "
-check "marks dev-only unusable" has "UNUSABLE for real credentials"
 
-# 9b. Explicit ad-hoc signing: refuses install, works for --no-install dev-only without claiming missing identity.
-start explicit-ad-hoc-refuses-install STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-
+# 9b. Explicit ad-hoc signing (AMBULANDO_SIGN_IDENTITY=-): works for install, fails with --require-dp-keychain or explicit profiles.
+start explicit-ad-hoc-install-succeeds STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
 run --no-open
-check "exits non-zero on install" [ $RC -ne 0 ]
-check "existing app untouched" [ "$(installed_build)" = 2 ]
-
-start explicit-ad-hoc-no-install STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-
-run --no-install
-check "succeeds on --no-install" [ $RC -eq 0 ]
+check "succeeds installing ad-hoc" [ $RC -eq 0 ]
 check "says ad-hoc was requested" has "Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)"
 check "does not claim no identity was found" not has "no Developer ID Application or Apple Development identity found"
 check "signs ad-hoc" called "--sign - "
-check "marks dev-only unusable" has "UNUSABLE for real credentials"
+check "installs build 5" [ "$(installed_build)" = 5 ]
+
+start explicit-ad-hoc-refuses-require-dpk STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-
+write_app "$T/Applications/Ambulando.app" 0.1.0 2
+run --no-open --require-dp-keychain
+check "exits non-zero with --require-dp-keychain" [ $RC -ne 0 ]
+check "existing app untouched" [ "$(installed_build)" = 2 ]
+
+start explicit-ad-hoc-refuses-explicit-profile STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-
+write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile)
+run --no-install
+check "exits non-zero when profiles passed with ad-hoc" [ $RC -ne 0 ]
+check "explains conflict" has "provisioning profiles were specified, but signing is ad-hoc"
 
 # 10. Signing failure: actionable, nothing installed.
 start signing-fails STUB_CODESIGN=fail
@@ -527,7 +557,7 @@ write_app "$T/Applications/Ambulando.app" 0.1.0 2
 run
 check "exits non-zero" [ $RC -ne 0 ]
 check "shows codesign's error" has "errSecInternalComponent"
-check "suggests dev-only --no-install for ad-hoc" has "AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh --no-install"
+check "suggests ad-hoc signing fallback" has "AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh"
 check "existing app untouched" [ "$(installed_build)" = 2 ]
 
 # 11. Copy failure: existing app unchanged, staging removed.
@@ -608,14 +638,14 @@ check "restores the set-aside app first" has "Restoring $T/Applications/Ambuland
 check "then installs build 5" [ "$(installed_build)" = 5 ]
 check "no staging leftovers" no_leftovers
 
-# 18. --no-install builds and signs only (development-only when unsigned/unprofiled).
+# 18. --no-install builds and signs only.
 start no-install
 run --no-install
 check "succeeds" [ $RC -eq 0 ]
 check "built line" has "Built Ambulando 0.1.0 (build 5)"
 check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 check "nothing opened" not called "open "
-check "clearly marked unusable for real credentials" has "UNUSABLE for real credentials"
+check "verifies ad-hoc bundles" has "Verified ad-hoc/unprovisioned app"
 
 # 19. build-board-editor.sh: bun install failure is explained (stub bun in a temporary HOME).
 CASE=board-editor-bun-install-failure; print -r -- "- $CASE"
@@ -847,6 +877,60 @@ run --no-open
 check "exits non-zero when signed bundle TeamIdentifier mismatches cert OU team" [ $RC -ne 0 ]
 check "reports signed TeamIdentifier mismatch" has "code signature TeamIdentifier 'USER999999' does not match expected 'TEAM123456'"
 check "existing working app untouched" [ "$(installed_build)" = 2 ]
+
+# 37. CRITICAL ANTI-DOWNGRADE: Refuses to replace an existing Data Protection Keychain installation with an ad-hoc build.
+start refuses-downgrade-existing-dpk-install-with-adhoc STUB_IDENTITIES=none
+write_app "$T/Applications/Ambulando.app" 0.1.0 2
+write_profile "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+run --no-open
+check "exits non-zero when replacing DPK install with ad-hoc" [ $RC -ne 0 ]
+check "explains DPK downgrade refusal" has "refusing to downgrade it with an ad-hoc or unprovisioned build"
+check "does not build" not called "xcodebuild -skipPackagePluginValidation"
+check "existing DPK app untouched" [ "$(installed_build)" = 2 ]
+check "no temp leftovers" no_dpk_temp_leftovers
+
+# 37b. Anti-downgrade also triggers when existing install carries signed DPK entitlements (even without embedded profile file).
+start refuses-downgrade-existing-dpk-entitlements STUB_IDENTITIES=none
+write_app "$T/Applications/Ambulando.app" 0.1.0 2
+cat > "$T/Applications/Ambulando.app/.stub-entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>com.apple.application-identifier</key><string>TEAM123456.studio.otherstuff.ambulando.mac</string>
+<key>keychain-access-groups</key><array><string>TEAM123456.studio.otherstuff.ambulando.mac</string></array>
+</dict></plist>
+PLIST
+run --no-open
+check "exits non-zero when existing install has DPK entitlements" [ $RC -ne 0 ]
+check "explains DPK downgrade refusal" has "refusing to downgrade it with an ad-hoc or unprovisioned build"
+check "existing DPK app untouched" [ "$(installed_build)" = 2 ]
+check "no temp leftovers" no_dpk_temp_leftovers
+
+# 38. Partial auto-discovered profiles (only 1 of 2 present in Xcode dir) stay consistent in non-DPK mode (no half-provisioned bundle).
+start partial-autodiscovered-profiles-stay-consistent STUB_IDENTITIES=devid
+prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
+write_profile "$prof_dir/01-only-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+run --no-open
+check "succeeds consistently in non-DPK mode" [ $RC -eq 0 ]
+check "notes missing helper profile" has "helper profile not found"
+check "does not embed stale app profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
+check "does not embed helper profile" [ ! -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
+check "app has no unprovisioned DPK entitlements" called "ENTITLEMENTS[Ambulando.app]=none"
+check "helper has no unprovisioned DPK entitlements" called "ENTITLEMENTS[AmbulandoAgentHost.app]=none"
+check "installs build 5" [ "$(installed_build)" = 5 ]
+
+# 39. Explicitly supplied single profile (missing the partner profile) fails closed rather than silently dropping it.
+start explicit-single-profile-fails-closed STUB_IDENTITIES=devid
+write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile)
+run --no-install
+check "exits non-zero when only one explicit profile is provided and partner is missing" [ $RC -ne 0 ]
+check "explains helper profile check failed" has "helper provisioning profile check failed"
+
+# 40. Explicitly requested missing signing identity fails closed (never silently downgrades to ad-hoc).
+start explicit-missing-identity-fails-closed STUB_IDENTITIES=none AMBULANDO_SIGN_IDENTITY="Developer ID Application: Missing (NOPE123456)"
+run --no-install
+check "exits non-zero when explicit identity is missing" [ $RC -ne 0 ]
+check "reports signing identity validation failed" has "signing identity validation failed"
 
 print "\n$passed passed, $failed failed"
 (( failed == 0 ))

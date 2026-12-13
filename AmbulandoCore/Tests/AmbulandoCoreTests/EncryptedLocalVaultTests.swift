@@ -3,24 +3,38 @@ import Security
 import XCTest
 @testable import AmbulandoCore
 
-/// Synthetic in-memory wrapping key store that simulates Data Protection Keychain behavior and counts every key access.
+/// Synthetic in-memory wrapping key store that simulates both Data Protection Keychain and login Keychain
+/// wrapping key behavior, counts every key access per backend, and simulates interaction denial.
 final class SyntheticWrappingKeyStore: VaultWrappingKeyStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var key: Data?
+    private var keys: [VaultWrappingKeyBackend: Data] = [:]
     private var status: VaultSigningStatus
     var failWithError: Error?
+    var failByBackend: [VaultWrappingKeyBackend: Error] = [:]
+    private var denied = false
     private(set) var loadKeyCalls = 0
     private(set) var loadOrCreateCalls = 0
+    private(set) var loadKeyCallsByBackend: [VaultWrappingKeyBackend: Int] = [:]
+    private(set) var loadOrCreateCallsByBackend: [VaultWrappingKeyBackend: Int] = [:]
 
     init(
         key: Data? = nil,
+        loginKey: Data? = nil,
         status: VaultSigningStatus = .ready(
             teamIdentifier: "TEAM123456",
             bundleIdentifier: "studio.otherstuff.ambulando.mac",
             accessGroup: "TEAM123456.studio.otherstuff.ambulando.mac"
         )
     ) {
-        self.key = key
+        if let key {
+            self.keys[.dataProtectionKeychain] = key
+            if loginKey == nil, case .loginKeychainOnly = status {
+                self.keys[.loginKeychain] = key
+            }
+        }
+        if let loginKey {
+            self.keys[.loginKeychain] = loginKey
+        }
         self.status = status
     }
 
@@ -28,6 +42,8 @@ final class SyntheticWrappingKeyStore: VaultWrappingKeyStore, @unchecked Sendabl
         lock.lock(); defer { lock.unlock() }
         loadKeyCalls = 0
         loadOrCreateCalls = 0
+        loadKeyCallsByBackend = [:]
+        loadOrCreateCallsByBackend = [:]
     }
 
     func signingStatus() -> VaultSigningStatus {
@@ -40,30 +56,81 @@ final class SyntheticWrappingKeyStore: VaultWrappingKeyStore, @unchecked Sendabl
         status = next
     }
 
-    func loadKey() throws -> Data? {
+    func setKey(_ data: Data?, for backend: VaultWrappingKeyBackend) {
         lock.lock(); defer { lock.unlock() }
-        loadKeyCalls += 1
-        if let failWithError { throw failWithError }
-        guard case .ready = status else {
-            if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
-            throw LocalVaultError.signingPrerequisitesMissing("unavailable")
-        }
-        return key
+        keys[backend] = data
     }
 
-    func loadOrCreateKey() throws -> Data {
+    func storedKey(for backend: VaultWrappingKeyBackend) -> Data? {
         lock.lock(); defer { lock.unlock() }
-        loadOrCreateCalls += 1
-        if let failWithError { throw failWithError }
-        guard case .ready = status else {
-            if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
-            throw LocalVaultError.signingPrerequisitesMissing("unavailable")
+        return keys[backend]
+    }
+
+    var isInteractionDenied: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return denied
+    }
+
+    func resetInteractionCircuitBreaker() {
+        lock.lock(); defer { lock.unlock() }
+        denied = false
+    }
+
+    func loadKey(for backend: VaultWrappingKeyBackend) throws -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        if denied { throw LocalVaultError.keychainLocked }
+        loadKeyCalls += 1
+        loadKeyCallsByBackend[backend, default: 0] += 1
+        if let err = failByBackend[backend] ?? failWithError {
+            if case LocalVaultError.keychainLocked = err { denied = true }
+            throw err
         }
-        if let key { return key }
+        switch backend {
+        case .dataProtectionKeychain:
+            guard case .ready = status else {
+                if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                if case .loginKeychainOnly(_, let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                throw LocalVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        case .loginKeychain:
+            guard status.isReady else {
+                if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                throw LocalVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        }
+        return keys[backend]
+    }
+
+    func loadOrCreateKey(for backend: VaultWrappingKeyBackend) throws -> Data {
+        lock.lock(); defer { lock.unlock() }
+        if denied { throw LocalVaultError.keychainLocked }
+        loadOrCreateCalls += 1
+        loadOrCreateCallsByBackend[backend, default: 0] += 1
+        if let err = failByBackend[backend] ?? failWithError {
+            if case LocalVaultError.keychainLocked = err { denied = true }
+            throw err
+        }
+        switch backend {
+        case .dataProtectionKeychain:
+            guard case .ready = status else {
+                if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                if case .loginKeychainOnly(_, let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                throw LocalVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        case .loginKeychain:
+            if status.isDataProtectionReady {
+                throw LocalVaultError.signingPrerequisitesMissing("provisioned builds must not create login Keychain wrapping keys")
+            }
+            guard status.isReady else {
+                if case .unavailable(let reason) = status { throw LocalVaultError.signingPrerequisitesMissing(reason) }
+                throw LocalVaultError.signingPrerequisitesMissing("unavailable")
+            }
+        }
+        if let existing = keys[backend] { return existing }
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, 32, &bytes)
         let created = Data(bytes)
-        key = created
+        keys[backend] = created
         return created
     }
 
@@ -266,7 +333,9 @@ final class EncryptedLocalVaultTests: XCTestCase {
             expectedBundleIdentifier: "studio.otherstuff.ambulando.mac",
             forbiddenAccessGroupSuffixes: [".agent-host"]
         )
-        XCTAssertFalse(adHoc.isReady)
+        XCTAssertFalse(adHoc.isDataProtectionReady)
+        XCTAssertTrue(adHoc.isReady, "ad-hoc build with matching bundle ID can use login-Keychain vault mode")
+        XCTAssertEqual(adHoc.preferredBackend, .loginKeychain)
 
         let missingEntitlement = MacCodeSigningPrerequisiteChecker.evaluate(
             teamIdentifier: "TEAM123456",
@@ -276,7 +345,19 @@ final class EncryptedLocalVaultTests: XCTestCase {
             expectedBundleIdentifier: "studio.otherstuff.ambulando.mac",
             forbiddenAccessGroupSuffixes: [".agent-host"]
         )
-        XCTAssertFalse(missingEntitlement.isReady)
+        XCTAssertFalse(missingEntitlement.isDataProtectionReady)
+        XCTAssertTrue(missingEntitlement.isReady, "signed build without provisioning profile uses login-Keychain vault mode")
+        XCTAssertEqual(missingEntitlement.preferredBackend, .loginKeychain)
+
+        let mismatchedBundle = MacCodeSigningPrerequisiteChecker.evaluate(
+            teamIdentifier: nil,
+            signingIdentifier: "studio.otherstuff.ambulando.mac.agent-host",
+            applicationIdentifier: nil,
+            keychainAccessGroups: [],
+            expectedBundleIdentifier: "studio.otherstuff.ambulando.mac",
+            forbiddenAccessGroupSuffixes: [".agent-host"]
+        )
+        XCTAssertFalse(mismatchedBundle.isReady, "ad-hoc build with mismatched bundle ID must fail closed")
 
         let crossBoundary = MacCodeSigningPrerequisiteChecker.evaluate(
             teamIdentifier: "TEAM123456",
@@ -290,6 +371,7 @@ final class EncryptedLocalVaultTests: XCTestCase {
             forbiddenAccessGroupSuffixes: [".agent-host"]
         )
         XCTAssertFalse(crossBoundary.isReady, "app must never share the helper's keychain access group")
+        XCTAssertFalse(crossBoundary.isDataProtectionReady)
 
         let ready = MacCodeSigningPrerequisiteChecker.evaluate(
             teamIdentifier: "TEAM123456",
@@ -304,9 +386,10 @@ final class EncryptedLocalVaultTests: XCTestCase {
             bundleIdentifier: "studio.otherstuff.ambulando.mac",
             accessGroup: "TEAM123456.studio.otherstuff.ambulando.mac"
         ))
+        XCTAssertTrue(ready.isDataProtectionReady)
 
-        // Unsatisfied signing prerequisites fail closed: no plaintext file, zero legacy Keychain reads.
-        let unentitledWrapping = SyntheticWrappingKeyStore(status: .unavailable(reason: "ad-hoc build"))
+        // Unsatisfied signing boundary (.unavailable) fails closed: no plaintext file, zero legacy Keychain reads.
+        let unentitledWrapping = SyntheticWrappingKeyStore(status: .unavailable(reason: "cross-boundary group"))
         let unentitledDir = temporaryDirectory("mac-vault-unentitled")
         let unentitledStore = makeVault(dir: unentitledDir, wrapping: unentitledWrapping)
         XCTAssertThrowsError(try unentitledStore.vault.write(service: macVaultSvc, account: "device-secret", plaintext: Data(repeating: 1, count: 32))) { err in
@@ -316,7 +399,7 @@ final class EncryptedLocalVaultTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: unentitledStore.vault.url.path), "no fallback file written")
 
-        // Create fake vault.json so migration would normally run, and verify 0 legacy reads happen when DP Keychain isn't ready.
+        // Create fake vault.json so migration would normally run, and verify 0 legacy reads happen when signing boundary fails.
         let identityDir = ProductionStorage.vaultURL(unentitledDir).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: identityDir, withIntermediateDirectories: true)
         try Data("{\"version\":1}".utf8).write(to: ProductionStorage.vaultURL(unentitledDir))
@@ -324,7 +407,7 @@ final class EncryptedLocalVaultTests: XCTestCase {
         legacy.set(macVaultSvc, "device-secret", data: Data(repeating: 0xAA, count: 32))
         let report = unentitledStore.migrateLegacyIfNeeded(identityDirectory: identityDir, reader: legacy)
         XCTAssertNotNil(report.pausedReason)
-        XCTAssertTrue(legacy.readLog.isEmpty, "must never touch legacy Keychain when DP Keychain prerequisites fail")
+        XCTAssertTrue(legacy.readLog.isEmpty, "must never touch legacy Keychain when signing boundary fails")
     }
 
     // MARK: - PIN, Trusted Session, Lock/Revocation, Background Reader & Zero Secret Reads for Status
@@ -623,5 +706,202 @@ final class EncryptedLocalVaultTests: XCTestCase {
         XCTAssertNotNil(try relaunched.vault.read(service: macBgSvc, account: "reader"))
         let attrs = try FileManager.default.attributesOfItem(atPath: relaunched.vault.url.path)
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    // MARK: - Ad-Hoc Login-Keychain Mode, Anti-Downgrade & Verified Upgrade to DPK
+
+    func testAdHocLoginKeychainVaultLifecycleMigrationAndCircuitBreaker() async throws {
+        let dir = temporaryDirectory("mac-vault-adhoc")
+        let identityDir = ProductionStorage.vaultURL(dir).deletingLastPathComponent()
+
+        // Seed legacy pre-266 identity + session.
+        let legacySecrets = MemorySecretStore()
+        let legacySession = MemorySessionStore()
+        do {
+            let legacyIdentity = IdentityService(
+                vaultURL: ProductionStorage.vaultURL(dir),
+                secrets: legacySecrets,
+                session: legacySession
+            )
+            try await legacyIdentity.importIdentity(nsec: TestKeys.nsec, pin: TestKeys.pin)
+        }
+        let legacyDeviceSecret = try XCTUnwrap(try legacySecrets.read())
+        let legacySessionData = try JSONEncoder().encode(try XCTUnwrap(try legacySession.read()))
+
+        let legacyReader = SyntheticLegacyKeychainReader()
+        legacyReader.set(macVaultSvc, "device-secret", data: legacyDeviceSecret)
+        legacyReader.set(macSessionSvc, "session", data: legacySessionData)
+
+        let adHocStatus: VaultSigningStatus = .loginKeychainOnly(
+            bundleIdentifier: "studio.otherstuff.ambulando.mac",
+            reason: "ad-hoc local build"
+        )
+        let wrapping = SyntheticWrappingKeyStore(status: adHocStatus)
+        let store = makeVault(dir: dir, wrapping: wrapping)
+
+        // Safe migration succeeds in ad-hoc mode using ONLY the loginKeychain backend.
+        let report = store.migrateLegacyIfNeeded(identityDirectory: identityDir, reader: legacyReader)
+        XCTAssertTrue(report.completed)
+        XCTAssertEqual(report.migratedCount, 2)
+        XCTAssertEqual(store.vault.storedBackend(), .loginKeychain)
+        XCTAssertEqual(wrapping.loadOrCreateCallsByBackend[.loginKeychain], 1)
+        XCTAssertNil(wrapping.loadOrCreateCallsByBackend[.dataProtectionKeychain])
+
+        // Verify zero plaintext on disk and 0600 permissions.
+        let rawText = String(decoding: try Data(contentsOf: store.vault.url), as: UTF8.self)
+        XCTAssertFalse(rawText.contains(legacyDeviceSecret.base64EncodedString()))
+        XCTAssertTrue(rawText.contains("\"login_keychain\""))
+
+        // Simulated relaunch of ad-hoc build: 0 legacy reads, session resumes cleanly.
+        legacyReader.clearReadLog()
+        wrapping.resetCounters()
+        let relaunched = makeVault(dir: dir, wrapping: wrapping)
+        let pass2 = relaunched.migrateLegacyIfNeeded(identityDirectory: identityDir, reader: legacyReader)
+        XCTAssertTrue(pass2.completed)
+        XCTAssertTrue(legacyReader.readLog.isEmpty)
+        XCTAssertEqual(wrapping.loadKeyCalls, 0, "completed migration must not touch Keychain")
+
+        let identity = IdentityService(
+            vaultURL: ProductionStorage.vaultURL(dir),
+            secrets: relaunched.vaultSecrets,
+            background: relaunched.backgroundCredentials,
+            session: relaunched.sessionKeys
+        )
+        let resumed = await identity.resumeSession()
+        XCTAssertTrue(resumed)
+        let state = await identity.state
+        XCTAssertEqual(state, .unlocked(npub: TestKeys.npub))
+
+        // Interaction denial circuit breaker: clicking Deny once prevents repeated prompts on subsequent reads.
+        wrapping.resetCounters()
+        wrapping.failByBackend[.loginKeychain] = LocalVaultError.keychainLocked
+        XCTAssertThrowsError(try relaunched.vault.read(service: macSessionSvc, account: "session")) { err in
+            XCTAssertEqual(err as? LocalVaultError, .keychainLocked)
+        }
+        XCTAssertEqual(wrapping.loadKeyCalls, 1)
+        XCTAssertTrue(relaunched.vault.isInteractionDenied)
+        XCTAssertThrowsError(try relaunched.vault.read(service: macVaultSvc, account: "device-secret")) { err in
+            XCTAssertEqual(err as? LocalVaultError, .keychainLocked)
+        }
+        XCTAssertEqual(wrapping.loadKeyCalls, 1, "circuit breaker must block repeated Keychain reads after denial")
+
+        // Resetting circuit breaker (e.g. explicit user PIN unlock) restores normal access.
+        wrapping.failByBackend.removeAll()
+        relaunched.vault.resetMigrationCircuitBreaker()
+        XCTAssertFalse(relaunched.vault.isInteractionDenied)
+        XCTAssertEqual(try relaunched.vault.read(service: macVaultSvc, account: "device-secret"), legacyDeviceSecret)
+    }
+
+    func testRefusesSilentDowngradeOfDPKVaultIncludingLegacyBuild266Format() throws {
+        let dir = temporaryDirectory("mac-vault-no-downgrade")
+        let dpkWrapping = SyntheticWrappingKeyStore()
+        let dpkStore = makeVault(dir: dir, wrapping: dpkWrapping)
+        let secret = Data(repeating: 0x5A, count: 32)
+        try dpkStore.vault.write(service: macVaultSvc, account: "device-secret", plaintext: secret)
+        XCTAssertEqual(dpkStore.vault.storedBackend(), .dataProtectionKeychain)
+
+        let originalBytes = try Data(contentsOf: dpkStore.vault.url)
+
+        // Opening a DPK vault with an ad-hoc build MUST fail closed on read, write, delete, checkCompatibility & migrate.
+        let adHocWrapping = SyntheticWrappingKeyStore(
+            status: .loginKeychainOnly(bundleIdentifier: "studio.otherstuff.ambulando.mac", reason: "ad-hoc build")
+        )
+        let adHocStore = makeVault(dir: dir, wrapping: adHocWrapping)
+
+        XCTAssertThrowsError(try adHocStore.vault.checkCompatibility()) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try adHocStore.vault.read(service: macVaultSvc, account: "device-secret")) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try adHocStore.vault.write(service: macSessionSvc, account: "session", plaintext: Data("x".utf8))) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try adHocStore.vault.delete(service: macVaultSvc, account: "device-secret")) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused, got \(err)")
+            }
+        }
+        let legacyReader = SyntheticLegacyKeychainReader()
+        let migReport = adHocStore.vault.migrateLegacySlots(
+            [LegacyMigrationSlot(service: macVaultSvc, account: "device-secret")],
+            from: legacyReader
+        )
+        XCTAssertNotNil(migReport.pausedReason)
+        XCTAssertTrue(legacyReader.readLog.isEmpty)
+        XCTAssertEqual(adHocWrapping.loadOrCreateCalls, 0, "must never create a login Keychain key for a DPK vault")
+        XCTAssertEqual(try Data(contentsOf: dpkStore.vault.url), originalBytes, "DPK vault bytes must remain completely untouched")
+
+        // Also verify pre-267 (build 266) vault JSON without `wrappingKeyBackend` key is treated as DPK and never downgraded.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: originalBytes) as? [String: Any])
+        json.removeValue(forKey: "wrappingKeyBackend")
+        let build266Bytes = try JSONSerialization.data(withJSONObject: json)
+        try build266Bytes.write(to: dpkStore.vault.url)
+
+        XCTAssertEqual(adHocStore.vault.storedBackend(), .dataProtectionKeychain)
+        XCTAssertThrowsError(try adHocStore.vault.read(service: macVaultSvc, account: "device-secret")) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused for build-266 vault without backend key, got \(err)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: dpkStore.vault.url), build266Bytes)
+        // Provisioned build still opens build-266 vault cleanly!
+        XCTAssertEqual(try dpkStore.vault.read(service: macVaultSvc, account: "device-secret"), secret)
+    }
+
+    func testSafeVerifiedUpgradeFromLoginKeychainToDPKAndRollbackOnFailure() throws {
+        let dir = temporaryDirectory("mac-vault-upgrade")
+        let secret = Data(repeating: 0x7B, count: 32)
+        let sessionData = Data("session-upgrade-payload".utf8)
+
+        // Create vault in ad-hoc login-Keychain mode.
+        let sharedWrapping = SyntheticWrappingKeyStore(
+            status: .loginKeychainOnly(bundleIdentifier: "studio.otherstuff.ambulando.mac", reason: "ad-hoc")
+        )
+        let adHocStore = makeVault(dir: dir, wrapping: sharedWrapping)
+        try adHocStore.vault.write(service: macVaultSvc, account: "device-secret", plaintext: secret)
+        try adHocStore.vault.write(service: macSessionSvc, account: "session", plaintext: sessionData, metadata: ["publicKeyHex": TestKeys.pubkeyHex])
+        XCTAssertEqual(adHocStore.vault.storedBackend(), .loginKeychain)
+        let beforeUpgradeBytes = try Data(contentsOf: adHocStore.vault.url)
+
+        // Switch to provisioned DPK build, but simulate user denying the old login Keychain key -> safe abort, zero data loss!
+        sharedWrapping.setSigningStatus(.ready(
+            teamIdentifier: "TEAM123456",
+            bundleIdentifier: "studio.otherstuff.ambulando.mac",
+            accessGroup: "TEAM123456.studio.otherstuff.ambulando.mac"
+        ))
+        sharedWrapping.failByBackend[.loginKeychain] = LocalVaultError.keychainLocked
+        let provisionedStore = makeVault(dir: dir, wrapping: sharedWrapping)
+        XCTAssertThrowsError(try provisionedStore.vault.read(service: macVaultSvc, account: "device-secret")) { err in
+            XCTAssertEqual(err as? LocalVaultError, .keychainLocked)
+        }
+        XCTAssertEqual(try Data(contentsOf: provisionedStore.vault.url), beforeUpgradeBytes, "failed upgrade must leave vault untouched")
+        XCTAssertEqual(provisionedStore.vault.storedBackend(), .loginKeychain)
+
+        // Allow login Keychain read -> safe verified upgrade to DPK succeeds!
+        sharedWrapping.failByBackend.removeAll()
+        sharedWrapping.resetInteractionCircuitBreaker()
+        XCTAssertEqual(try provisionedStore.vault.read(service: macVaultSvc, account: "device-secret"), secret)
+        XCTAssertEqual(try provisionedStore.vault.read(service: macSessionSvc, account: "session"), sessionData)
+        XCTAssertEqual(provisionedStore.vault.storedBackend(), .dataProtectionKeychain)
+        XCTAssertNotNil(sharedWrapping.storedKey(for: .dataProtectionKeychain))
+
+        // After upgrade, login Keychain is no longer read and ad-hoc downgrade is refused!
+        sharedWrapping.resetCounters()
+        XCTAssertEqual(try provisionedStore.vault.read(service: macSessionSvc, account: "session"), sessionData)
+        XCTAssertNil(sharedWrapping.loadKeyCallsByBackend[.loginKeychain])
+
+        sharedWrapping.setSigningStatus(.loginKeychainOnly(bundleIdentifier: "studio.otherstuff.ambulando.mac", reason: "ad-hoc"))
+        XCTAssertThrowsError(try provisionedStore.vault.read(service: macVaultSvc, account: "device-secret")) { err in
+            guard case .downgradeRefused = err as? LocalVaultError else {
+                return XCTFail("Expected downgradeRefused after upgrade, got \(err)")
+            }
+        }
     }
 }

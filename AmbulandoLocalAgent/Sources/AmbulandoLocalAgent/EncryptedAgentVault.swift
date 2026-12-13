@@ -4,9 +4,16 @@ import Foundation
 import P256K
 import Security
 
+/// Storage backend protecting the Agent Host vault's device-only 256-bit wrapping key.
+public enum AgentVaultWrappingKeyBackend: String, Codable, Sendable, Equatable {
+    case dataProtectionKeychain = "data_protection_keychain"
+    case loginKeychain = "login_keychain"
+}
+
 /// Explicit errors for the Agent Host encrypted local vault. Never falls back to plaintext or insecure storage.
 public enum AgentVaultError: LocalizedError, Equatable, Sendable {
     case signingPrerequisitesMissing(String)
+    case downgradeRefused(String)
     case serviceNotAllowed(service: String, domain: String)
     case wrappingKeyUnavailable(status: OSStatus)
     case keychainLocked
@@ -19,13 +26,15 @@ public enum AgentVaultError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .signingPrerequisitesMissing(let detail):
-            "Ambulando Agent Host's encrypted local vault requires stable Mac code signing and isolated Data Protection Keychain entitlements (\(detail)). Existing agent keys and state have been kept untouched."
+            "Ambulando Agent Host's encrypted local vault cannot verify its code-signing boundary (\(detail)). Existing agent keys and state have been kept untouched."
+        case .downgradeRefused(let detail):
+            "The Agent Host encrypted local vault is protected by the macOS Data Protection Keychain and cannot be opened or downgraded by an ad-hoc or unprovisioned helper build (\(detail)). Reinstall a provisioned build to unlock it; existing agent keys and state have been left untouched."
         case .serviceNotAllowed(let service, let domain):
             "Credential service '\(service)' is not allowed in agent host vault domain '\(domain)'."
         case .wrappingKeyUnavailable(let status):
-            "The Agent Host Data Protection Keychain wrapping key is unavailable (OSStatus \(status))."
+            "The Agent Host Mac Keychain wrapping key is unavailable (OSStatus \(status))."
         case .keychainLocked:
-            "The Mac Keychain is locked or interaction is not allowed right now."
+            "The Mac Keychain is locked or access was denied right now."
         case .corruptedVault(let detail):
             "The Agent Host encrypted local vault could not be verified (\(detail)). It has been left untouched."
         case .authenticationFailed:
@@ -42,11 +51,27 @@ public enum AgentVaultError: LocalizedError, Equatable, Sendable {
 
 public enum AgentVaultSigningStatus: Sendable, Equatable {
     case ready(teamIdentifier: String, bundleIdentifier: String, accessGroup: String)
+    case loginKeychainOnly(bundleIdentifier: String, reason: String)
     case unavailable(reason: String)
 
-    public var isReady: Bool {
+    public var isDataProtectionReady: Bool {
         if case .ready = self { return true }
         return false
+    }
+
+    public var isReady: Bool {
+        switch self {
+        case .ready, .loginKeychainOnly: true
+        case .unavailable: false
+        }
+    }
+
+    public var preferredBackend: AgentVaultWrappingKeyBackend? {
+        switch self {
+        case .ready: .dataProtectionKeychain
+        case .loginKeychainOnly: .loginKeychain
+        case .unavailable: nil
+        }
     }
 }
 
@@ -100,23 +125,29 @@ public struct MacAgentSigningPrerequisiteChecker: AgentVaultSigningPrerequisiteC
         forbiddenAccessGroupSuffixes: [String]
     ) -> AgentVaultSigningStatus {
         let trimmedTeam = teamIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmedTeam.isEmpty else {
-            return .unavailable(reason: "ad-hoc or unsigned helper build (missing Apple Developer Team ID; sign AmbulandoAgentHost.app with Apple Development or Developer ID Application plus its own provisioning profile)")
-        }
         if let signingIdentifier, !signingIdentifier.isEmpty, signingIdentifier != expectedBundleIdentifier {
             return .unavailable(reason: "helper code signing identifier '\(signingIdentifier)' does not match expected '\(expectedBundleIdentifier)'")
         }
-        let expectedGroup = "\(trimmedTeam).\(expectedBundleIdentifier)"
+        let expectedGroup = trimmedTeam.isEmpty ? nil : "\(trimmedTeam).\(expectedBundleIdentifier)"
         let normalizedGroups = keychainAccessGroups.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        for group in normalizedGroups {
+        for group in normalizedGroups where !group.isEmpty {
             for forbidden in forbiddenAccessGroupSuffixes where group.hasSuffix(forbidden) && group != expectedGroup {
                 return .unavailable(reason: "helper keychain-access-groups contains forbidden personal-app group '\(group)'")
             }
         }
+        guard let expectedGroup else {
+            return .loginKeychainOnly(
+                bundleIdentifier: expectedBundleIdentifier,
+                reason: "ad-hoc or unsigned helper build (no Apple Developer Team ID); using isolated helper login Keychain wrapping key"
+            )
+        }
         let authorizedByGroups = normalizedGroups.contains(expectedGroup)
         let authorizedByAppID = applicationIdentifier == expectedGroup
         guard authorizedByGroups || authorizedByAppID else {
-            return .unavailable(reason: "helper missing provisioning-backed entitlement for keychain access group '\(expectedGroup)'")
+            return .loginKeychainOnly(
+                bundleIdentifier: expectedBundleIdentifier,
+                reason: "helper missing provisioning-backed entitlement for '\(expectedGroup)'; using isolated helper login Keychain wrapping key"
+            )
         }
         return .ready(teamIdentifier: trimmedTeam, bundleIdentifier: expectedBundleIdentifier, accessGroup: expectedGroup)
     }
@@ -124,16 +155,24 @@ public struct MacAgentSigningPrerequisiteChecker: AgentVaultSigningPrerequisiteC
 
 public protocol AgentVaultWrappingKeyStore: Sendable {
     func signingStatus() -> AgentVaultSigningStatus
-    func loadKey() throws -> Data?
-    func loadOrCreateKey() throws -> Data
+    func loadKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data?
+    func loadOrCreateKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data
     func clearCachedKey()
+    func resetInteractionCircuitBreaker()
+    var isInteractionDenied: Bool { get }
 }
 
-/// Device-only random 256-bit wrapping key stored in the macOS Data Protection Keychain exclusively for
-/// `AmbulandoAgentHost.app` (`studio.otherstuff.ambulando.mac.agent-host`). Never accesses human app groups.
+/// Device-only random 256-bit wrapping key stored exclusively for `AmbulandoAgentHost.app`
+/// (`studio.otherstuff.ambulando.mac.agent-host`) in either:
+/// - macOS Data Protection Keychain (`<TeamID>.studio.otherstuff.ambulando.mac.agent-host`) when provisioned, OR
+/// - macOS login Keychain (isolated helper service, `WhenUnlockedThisDeviceOnly`, `Synchronizable: false`, default
+///   per-executable ACL, NEVER unrestricted ACLs) for ordinary local ad-hoc / unprovisioned builds.
+/// Never accesses human app groups or services.
 public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeyStore, @unchecked Sendable {
     public static let helperBundleIdentifier = "studio.otherstuff.ambulando.mac.agent-host"
     public static let defaultService = "studio.otherstuff.ambulando.mac.agent-host.vault-wrapping-key.v1"
+    public static let defaultLoginKeychainService = "studio.otherstuff.ambulando.mac.agent-host.vault-wrapping-key.login.v1"
+    public static let defaultLoginKeychainLabel = "Ambulando Local Agent Vault Key"
     public static let defaultAccount = "local-vault-wrapping-key"
     public static let forbiddenHumanAccessGroupSuffixes = [
         ".studio.otherstuff.ambulando.mac",
@@ -143,21 +182,28 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
     ]
 
     public let service: String
+    public let loginKeychainService: String
+    public let loginKeychainLabel: String
     public let account: String
     public let bundleIdentifier: String
     public let forbiddenAccessGroupSuffixes: [String]
     private let prerequisiteChecker: AgentVaultSigningPrerequisiteChecker
     private let lock = NSLock()
-    private var cachedKey: Data?
+    private var cachedKeys: [AgentVaultWrappingKeyBackend: Data] = [:]
+    private var interactionDeniedBackend: AgentVaultWrappingKeyBackend?
 
     public init(
         service: String = AgentDataProtectionWrappingKeyStore.defaultService,
+        loginKeychainService: String = AgentDataProtectionWrappingKeyStore.defaultLoginKeychainService,
+        loginKeychainLabel: String = AgentDataProtectionWrappingKeyStore.defaultLoginKeychainLabel,
         account: String = AgentDataProtectionWrappingKeyStore.defaultAccount,
         bundleIdentifier: String = AgentDataProtectionWrappingKeyStore.helperBundleIdentifier,
         forbiddenAccessGroupSuffixes: [String] = AgentDataProtectionWrappingKeyStore.forbiddenHumanAccessGroupSuffixes,
         prerequisiteChecker: AgentVaultSigningPrerequisiteChecker = MacAgentSigningPrerequisiteChecker()
     ) {
         self.service = service
+        self.loginKeychainService = loginKeychainService
+        self.loginKeychainLabel = loginKeychainLabel
         self.account = account
         self.bundleIdentifier = bundleIdentifier
         self.forbiddenAccessGroupSuffixes = forbiddenAccessGroupSuffixes
@@ -175,69 +221,113 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
         )
     }
 
+    public var isInteractionDenied: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return interactionDeniedBackend != nil
+    }
+
+    public func resetInteractionCircuitBreaker() {
+        lock.lock()
+        defer { lock.unlock() }
+        interactionDeniedBackend = nil
+    }
+
     public func clearCachedKey() {
         lock.lock()
         defer { lock.unlock() }
-        if cachedKey != nil {
-            cachedKey!.resetBytes(in: 0..<cachedKey!.count)
-            cachedKey = nil
+        for key in Array(cachedKeys.keys) {
+            if var data = cachedKeys.removeValue(forKey: key) {
+                data.resetBytes(in: 0..<data.count)
+            }
         }
     }
 
-    private func requireAccessGroup() throws -> String {
+    private func requireDPKAccessGroup() throws -> String {
         switch signingStatus() {
         case .ready(_, _, let accessGroup):
             return accessGroup
+        case .loginKeychainOnly(_, let reason):
+            throw AgentVaultError.signingPrerequisitesMissing(reason)
         case .unavailable(let reason):
             throw AgentVaultError.signingPrerequisitesMissing(reason)
         }
     }
 
-    private func baseQuery(accessGroup: String) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: accessGroup,
-            kSecAttrSynchronizable as String: false,
-            kSecUseDataProtectionKeychain as String: true,
-        ]
+    private func requireLoginKeychainReadable() throws {
+        switch signingStatus() {
+        case .ready, .loginKeychainOnly:
+            return
+        case .unavailable(let reason):
+            throw AgentVaultError.signingPrerequisitesMissing(reason)
+        }
     }
 
-    public func loadKey() throws -> Data? {
+    private func baseQuery(for backend: AgentVaultWrappingKeyBackend) throws -> [String: Any] {
+        switch backend {
+        case .dataProtectionKeychain:
+            let accessGroup = try requireDPKAccessGroup()
+            return [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: accessGroup,
+                kSecAttrSynchronizable as String: false,
+                kSecUseDataProtectionKeychain as String: true,
+            ]
+        case .loginKeychain:
+            try requireLoginKeychainReadable()
+            // Default macOS login Keychain ACL: restricts access strictly to the creating helper executable.
+            // Never sets a custom unrestricted SecAccess list.
+            return [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: loginKeychainService,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: false,
+            ]
+        }
+    }
+
+    public func loadKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedKey { return Data(cachedKey) }
-        return try loadKeyLocked()
+        if let cached = cachedKeys[backend] { return Data(cached) }
+        if interactionDeniedBackend == backend { throw AgentVaultError.keychainLocked }
+        return try loadKeyLocked(for: backend)
     }
 
-    private func loadKeyLocked() throws -> Data? {
-        let accessGroup = try requireAccessGroup()
-        var query = baseQuery(accessGroup: accessGroup)
+    private func loadKeyLocked(for backend: AgentVaultWrappingKeyBackend) throws -> Data? {
+        var query = try baseQuery(for: backend)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         if status == errSecMissingEntitlement {
-            throw AgentVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected helper entitlements with errSecMissingEntitlement (-34018) for '\(accessGroup)'")
+            throw AgentVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected helper entitlements with errSecMissingEntitlement (-34018) for '\(bundleIdentifier)'")
         }
-        if status == errSecInteractionNotAllowed {
+        if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
+            interactionDeniedBackend = backend
             throw AgentVaultError.keychainLocked
         }
         guard status == errSecSuccess, let data = result as? Data, data.count == 32 else {
             throw AgentVaultError.wrappingKeyUnavailable(status: status)
         }
-        cachedKey = Data(data)
+        cachedKeys[backend] = Data(data)
         return data
     }
 
-    public func loadOrCreateKey() throws -> Data {
+    public func loadOrCreateKey(for backend: AgentVaultWrappingKeyBackend) throws -> Data {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedKey { return Data(cachedKey) }
-        if let existing = try loadKeyLocked() { return existing }
-        let accessGroup = try requireAccessGroup()
+        if let cached = cachedKeys[backend] { return Data(cached) }
+        if interactionDeniedBackend == backend { throw AgentVaultError.keychainLocked }
+        if backend == .loginKeychain, signingStatus().isDataProtectionReady {
+            throw AgentVaultError.signingPrerequisitesMissing("provisioned helper builds must create Data Protection Keychain wrapping keys rather than login Keychain keys")
+        }
+        if let existing = try loadKeyLocked(for: backend) { return existing }
+
+        var query = try baseQuery(for: backend)
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw AgentVaultError.randomUnavailable
@@ -246,24 +336,27 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
         _ = bytes.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
         defer { created.resetBytes(in: 0..<created.count) }
 
-        var query = baseQuery(accessGroup: accessGroup)
         query[kSecValueData as String] = created
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        if backend == .loginKeychain {
+            query[kSecAttrLabel as String] = loginKeychainLabel
+        }
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
-            if let existing = try loadKeyLocked() { return existing }
+            if let existing = try loadKeyLocked(for: backend) { return existing }
             throw AgentVaultError.wrappingKeyUnavailable(status: status)
         }
         if status == errSecMissingEntitlement {
-            throw AgentVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected helper entitlements with errSecMissingEntitlement (-34018) for '\(accessGroup)'")
+            throw AgentVaultError.signingPrerequisitesMissing("Data Protection Keychain rejected helper entitlements with errSecMissingEntitlement (-34018) for '\(bundleIdentifier)'")
         }
-        if status == errSecInteractionNotAllowed {
+        if status == errSecInteractionNotAllowed || status == errSecUserCanceled || status == errSecAuthFailed {
+            interactionDeniedBackend = backend
             throw AgentVaultError.keychainLocked
         }
         guard status == errSecSuccess else {
             throw AgentVaultError.wrappingKeyUnavailable(status: status)
         }
-        cachedKey = Data(created)
+        cachedKeys[backend] = Data(created)
         return Data(created)
     }
 }
@@ -338,6 +431,7 @@ public struct AgentLegacyMigrationReport: Sendable, Equatable {
     public var skippedCount = 0
     public var failedSlots: [String: String] = [:]
     public var pausedReason: String?
+    public var pausedError: AgentVaultError?
     public var completed = false
 
     public init() {}
@@ -364,11 +458,21 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
     struct VaultDocument: Codable {
         var version: Int
         var domain: String
+        /// Wrapping key backend protecting all entries in this document.
+        /// Pre-267 (build 266) vault files omitted this key and were exclusively Data Protection Keychain backed;
+        /// existing files on disk with `nil` are therefore treated as `.dataProtectionKeychain` (never downgraded).
+        var wrappingKeyBackend: AgentVaultWrappingKeyBackend?
         var migration: MigrationLedger
         var entries: [String: VaultEntry]
 
-        static func empty(domain: String) -> VaultDocument {
-            VaultDocument(version: EncryptedLocalAgentSecretStore.currentFormatVersion, domain: domain, migration: MigrationLedger(), entries: [:])
+        static func empty(domain: String, backend: AgentVaultWrappingKeyBackend? = nil) -> VaultDocument {
+            VaultDocument(
+                version: EncryptedLocalAgentSecretStore.currentFormatVersion,
+                domain: domain,
+                wrappingKeyBackend: backend,
+                migration: MigrationLedger(),
+                entries: [:]
+            )
         }
     }
 
@@ -438,8 +542,36 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
 
     public func resetMigrationCircuitBreaker() {
         lock.lock()
-        defer { lock.unlock() }
         migrationPausedReason = nil
+        lock.unlock()
+        wrappingKeys.resetInteractionCircuitBreaker()
+    }
+
+    public var isInteractionDenied: Bool {
+        wrappingKeys.isInteractionDenied
+    }
+
+    /// Non-secret compatibility check (0 Keychain calls, 0 decryptions).
+    /// Fails closed on signing-boundary violations, vault corruption, or attempted downgrade from a Data Protection
+    /// Keychain vault to an ad-hoc/unprovisioned helper build.
+    public func checkCompatibility() throws {
+        try withExclusiveFileLock {
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
+            let doc = try loadDocumentLocked()
+            _ = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+        }
+    }
+
+    public func isReadyForVaultOperations() -> Bool {
+        (try? checkCompatibility()) != nil
+    }
+
+    public func storedBackend() -> AgentVaultWrappingKeyBackend? {
+        try? withExclusiveFileLock {
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            let doc = try loadDocumentLocked()
+            return doc.wrappingKeyBackend ?? .dataProtectionKeychain
+        }
     }
 
     /// Non-secret presence check (0 Keychain calls, 0 decryptions).
@@ -465,14 +597,27 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
     public func read(service: String, account: String) throws -> Data? {
         try validateService(service)
         return try withExclusiveFileLock {
-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-            let doc = try loadDocumentLocked()
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
+            var doc = try loadDocumentLocked()
+            var activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+            guard fileExists else { return nil }
+
             let key = Self.slotKey(service: service, account: account)
-            guard let entry = doc.entries[key] else { return nil }
-            guard var wrappingKey = try wrappingKeys.loadKey() else {
-                throw AgentVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+            guard doc.entries[key] != nil else { return nil }
+            var wrappingKey: Data
+            if activeBackend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                doc = upgraded
+                activeBackend = .dataProtectionKeychain
+                wrappingKey = dpkKey
+            } else {
+                guard let loaded = try wrappingKeys.loadKey(for: activeBackend) else {
+                    throw AgentVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+                }
+                wrappingKey = loaded
             }
             defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
+            guard let entry = doc.entries[key] else { return nil }
             return try open(entry: entry, expectedService: service, expectedAccount: account, wrappingKey: wrappingKey)
         }
     }
@@ -494,14 +639,25 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
     ) throws {
         try validateService(service)
         try withExclusiveFileLock {
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
             var doc = try loadDocumentLocked()
+            var activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
             let key = Self.slotKey(service: service, account: account)
             if !allowOverwrite, doc.entries[key] != nil {
                 throw AgentVaultError.entryAlreadyExists(service: service, account: account)
             }
-            var wrappingKey = try wrappingKeys.loadOrCreateKey()
+            var wrappingKey: Data
+            if fileExists, activeBackend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                doc = upgraded
+                activeBackend = .dataProtectionKeychain
+                wrappingKey = dpkKey
+            } else {
+                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
+            }
             defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
             let entry = try seal(plaintext: plaintext, service: service, account: account, metadata: metadata, wrappingKey: wrappingKey)
+            doc.wrappingKeyBackend = activeBackend
             doc.entries[key] = entry
             doc.migration.slots[key] = SlotRecord(disposition: .writtenDirect, updatedAt: Date())
             try saveDocumentLocked(doc)
@@ -513,19 +669,23 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         try withExclusiveFileLock {
             let fileExists = FileManager.default.fileExists(atPath: url.path)
             var doc = try loadDocumentLocked()
+            let activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
             let key = Self.slotKey(service: service, account: account)
             let hadEntry = doc.entries.removeValue(forKey: key) != nil
             let hadCleared = doc.migration.slots[key]?.disposition == .cleared
             guard fileExists || hadEntry || !hadCleared else { return }
+            if doc.wrappingKeyBackend == nil {
+                doc.wrappingKeyBackend = activeBackend
+            }
             doc.migration.slots[key] = SlotRecord(disposition: .cleared, updatedAt: Date())
             try saveDocumentLocked(doc)
         }
     }
 
     /// Safe, resumable, verified migration for explicit legacy agent-host slots.
-    /// Never touches legacy Keychain unless Data Protection Keychain prerequisites succeed first;
-    /// never deletes legacy Keychain items (preserving legacy recovery); trips a per-process circuit breaker
-    /// on interaction denial to avoid prompt loops.
+    /// Refuses silent downgrade from Data Protection Keychain; safely upgrades login-Keychain vaults when provisioned;
+    /// never touches legacy Keychain unless wrapping-key prerequisites succeed first; never deletes legacy items;
+    /// trips a per-process circuit breaker on interaction denial to avoid prompt loops.
     @discardableResult
     public func migrateLegacySlots(
         _ slots: [AgentLegacyMigrationSlot],
@@ -540,18 +700,59 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         }
         lock.unlock()
 
-        var wrappingKey: Data
+        var activeBackend: AgentVaultWrappingKeyBackend
+        var wrappingKey: Data? = nil
         do {
-            wrappingKey = try wrappingKeys.loadOrCreateKey()
+            enum InitOutcome {
+                case alreadyComplete
+                case ready(AgentVaultWrappingKeyBackend, Data?)
+            }
+            let outcome: InitOutcome = try withExclusiveFileLock {
+                let fileExists = FileManager.default.fileExists(atPath: url.path)
+                var doc = try loadDocumentLocked()
+                var backend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
+                var preloadedKey: Data? = nil
+                if fileExists, backend == .loginKeychain, wrappingKeys.signingStatus().isDataProtectionReady {
+                    let (upgraded, dpkKey) = try upgradeFromLoginKeychainToDPKLocked(doc: doc)
+                    doc = upgraded
+                    backend = .dataProtectionKeychain
+                    preloadedKey = dpkKey
+                }
+                let allAlreadyTerminal = doc.migration.completedAt != nil && slots.allSatisfy { slot in
+                    guard Self.allowedServices.contains(slot.service) else { return false }
+                    let key = Self.slotKey(service: slot.service, account: slot.account)
+                    return doc.migration.slots[key] != nil
+                }
+                if allAlreadyTerminal {
+                    if var k = preloadedKey { k.resetBytes(in: 0..<k.count) }
+                    return .alreadyComplete
+                }
+                return .ready(backend, preloadedKey)
+            }
+            switch outcome {
+            case .alreadyComplete:
+                report.skippedCount = slots.count
+                report.completed = true
+                return report
+            case .ready(let backend, let preloaded):
+                activeBackend = backend
+                wrappingKey = preloaded
+            }
+            if wrappingKey == nil {
+                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
+            }
         } catch {
             let reason = error.localizedDescription
             lock.lock()
             migrationPausedReason = reason
             lock.unlock()
             report.pausedReason = reason
+            report.pausedError = error as? AgentVaultError
             return report
         }
-        defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
+        guard var unwrappedKey = wrappingKey else { return report }
+        defer { unwrappedKey.resetBytes(in: 0..<unwrappedKey.count) }
+        let keyMaterial = unwrappedKey
 
         var allTerminal = true
 
@@ -593,10 +794,11 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 continue
             case .verifyExisting(let existing):
                 do {
-                    var opened = try open(entry: existing, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: wrappingKey)
+                    var opened = try open(entry: existing, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: keyMaterial)
                     defer { opened.resetBytes(in: 0..<opened.count) }
                     try withExclusiveFileLock {
                         var doc = try loadDocumentLocked()
+                        if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                         doc.migration.slots[key] = SlotRecord(disposition: .preservedExisting, updatedAt: Date())
                         try saveDocumentLocked(doc)
                     }
@@ -620,6 +822,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                     try withExclusiveFileLock {
                         var doc = try loadDocumentLocked()
                         if doc.entries[key] == nil {
+                            if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                             doc.migration.slots[key] = SlotRecord(disposition: .absent, updatedAt: Date())
                             try saveDocumentLocked(doc)
                         }
@@ -636,6 +839,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 migrationPausedReason = reason
                 lock.unlock()
                 report.pausedReason = reason
+                report.pausedError = .keychainLocked
                 allTerminal = false
                 return report
 
@@ -654,11 +858,13 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                             return
                         }
                         if doc.entries[key] != nil {
+                            if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                             doc.migration.slots[key] = SlotRecord(disposition: .preservedExisting, updatedAt: Date())
                             try saveDocumentLocked(doc)
                             return
                         }
-                        let entry = try seal(plaintext: legacyBytes, service: slot.service, account: slot.account, metadata: metadata, wrappingKey: wrappingKey)
+                        let entry = try seal(plaintext: legacyBytes, service: slot.service, account: slot.account, metadata: metadata, wrappingKey: keyMaterial)
+                        doc.wrappingKeyBackend = activeBackend
                         doc.entries[key] = entry
                         try saveDocumentLocked(doc)
 
@@ -667,7 +873,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                         guard let persisted = reloaded.entries[key] else {
                             throw AgentVaultError.ioFailed("migrated agent entry missing on read-back")
                         }
-                        var verified = try open(entry: persisted, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: wrappingKey)
+                        var verified = try open(entry: persisted, expectedService: slot.service, expectedAccount: slot.account, wrappingKey: keyMaterial)
                         defer { verified.resetBytes(in: 0..<verified.count) }
                         guard verified == legacyBytes else {
                             var rollback = reloaded
@@ -676,6 +882,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                             throw AgentVaultError.authenticationFailed
                         }
                         var finalized = reloaded
+                        finalized.wrappingKeyBackend = activeBackend
                         finalized.migration.slots[key] = SlotRecord(disposition: .migrated, updatedAt: Date())
                         try saveDocumentLocked(finalized)
                     }
@@ -691,6 +898,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
             do {
                 try withExclusiveFileLock {
                     var doc = try loadDocumentLocked()
+                    if doc.wrappingKeyBackend == nil { doc.wrappingKeyBackend = activeBackend }
                     if doc.migration.completedAt == nil {
                         doc.migration.completedAt = Date()
                         try saveDocumentLocked(doc)
@@ -741,7 +949,16 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         }
         guard !targets.isEmpty else {
             var report = AgentLegacyMigrationReport()
-            report.completed = true
+            do {
+                try checkCompatibility()
+                if storedBackend() == .loginKeychain, signingStatus().isDataProtectionReady {
+                    return migrateLegacySlots([], from: reader)
+                }
+                report.completed = true
+            } catch {
+                report.pausedReason = error.localizedDescription
+                report.pausedError = error as? AgentVaultError
+            }
             return report
         }
 
@@ -803,7 +1020,8 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
 
     public func diagnosticsSummary() -> String {
         let signing: String = switch signingStatus() {
-        case .ready: "ready"
+        case .ready(_, _, let group): "data_protection_ready(\(group))"
+        case .loginKeychainOnly(_, let reason): "login_keychain_only(\(reason))"
         case .unavailable(let reason): "unavailable(\(reason))"
         }
         lock.lock()
@@ -811,11 +1029,24 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         lock.unlock()
         let fileSummary: String = (try? withExclusiveFileLock {
             guard FileManager.default.fileExists(atPath: url.path) else {
-                return "file=absent entries=0 migration=pending"
+                var compat = "ok"
+                do {
+                    _ = try verifyCompatibilityLocked(doc: VaultDocument.empty(domain: domain), fileExists: false)
+                } catch {
+                    compat = "blocked(\(error.localizedDescription))"
+                }
+                return "file=absent entries=0 migration=pending compatibility=\(compat)"
             }
             let doc = try loadDocumentLocked()
+            let backend = (doc.wrappingKeyBackend ?? .dataProtectionKeychain).rawValue
             let state = doc.migration.completedAt != nil ? "completed" : "partial(\(doc.migration.slots.count))"
-            return "file=present entries=\(doc.entries.count) migration=\(state)"
+            var compat = "ok"
+            do {
+                _ = try verifyCompatibilityLocked(doc: doc, fileExists: true)
+            } catch {
+                compat = "blocked(\(error.localizedDescription))"
+            }
+            return "file=present backend=\(backend) entries=\(doc.entries.count) migration=\(state) compatibility=\(compat)"
         }) ?? "file=corrupted"
         let pausedPart = paused.map { " paused=\($0)" } ?? ""
         return "Agent vault: signing=\(signing) \(fileSummary)\(pausedPart)"
@@ -936,7 +1167,110 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         }
     }
 
-    // MARK: - Persistence & Locking
+    // MARK: - Persistence, Compatibility & Locking
+
+    private func verifyCompatibilityLocked(doc: VaultDocument, fileExists: Bool) throws -> AgentVaultWrappingKeyBackend {
+        let status = wrappingKeys.signingStatus()
+        guard let preferred = status.preferredBackend else {
+            if case .unavailable(let reason) = status {
+                throw AgentVaultError.signingPrerequisitesMissing(reason)
+            }
+            throw AgentVaultError.signingPrerequisitesMissing("helper signing status unavailable")
+        }
+        guard fileExists else {
+            return preferred
+        }
+        let existingBackend = doc.wrappingKeyBackend ?? .dataProtectionKeychain
+        if existingBackend == .dataProtectionKeychain && preferred != .dataProtectionKeychain {
+            let detail: String = if case .loginKeychainOnly(_, let reason) = status {
+                reason
+            } else {
+                "Data Protection Keychain entitlements are not present in this helper build"
+            }
+            throw AgentVaultError.downgradeRefused(detail)
+        }
+        return existingBackend
+    }
+
+    private func upgradeFromLoginKeychainToDPKLocked(doc: VaultDocument) throws -> (VaultDocument, Data) {
+        let dpkKey = try wrappingKeys.loadOrCreateKey(for: .dataProtectionKeychain)
+        if doc.entries.isEmpty {
+            var upgraded = doc
+            upgraded.wrappingKeyBackend = .dataProtectionKeychain
+            try saveDocumentLocked(upgraded)
+            return (upgraded, dpkKey)
+        }
+
+        let originalBytes: Data
+        do {
+            originalBytes = try Data(contentsOf: url)
+        } catch {
+            throw AgentVaultError.ioFailed(error.localizedDescription)
+        }
+
+        guard var loginKey = try wrappingKeys.loadKey(for: .loginKeychain) else {
+            throw AgentVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+        }
+        defer { loginKey.resetBytes(in: 0..<loginKey.count) }
+
+        var plaintexts: [String: Data] = [:]
+        defer {
+            for key in Array(plaintexts.keys) {
+                if var data = plaintexts.removeValue(forKey: key) {
+                    data.resetBytes(in: 0..<data.count)
+                }
+            }
+        }
+
+        var rewrappedEntries: [String: VaultEntry] = [:]
+        for (slotKey, entry) in doc.entries {
+            let expectedSlot = Self.slotKey(service: entry.service, account: entry.account)
+            guard expectedSlot == slotKey else {
+                throw AgentVaultError.authenticationFailed
+            }
+            let clear = try open(entry: entry, expectedService: entry.service, expectedAccount: entry.account, wrappingKey: loginKey)
+            plaintexts[slotKey] = clear
+            rewrappedEntries[slotKey] = try seal(
+                plaintext: clear,
+                service: entry.service,
+                account: entry.account,
+                metadata: entry.metadata,
+                wrappingKey: dpkKey
+            )
+        }
+
+        var upgraded = doc
+        upgraded.wrappingKeyBackend = .dataProtectionKeychain
+        upgraded.entries = rewrappedEntries
+        try saveDocumentLocked(upgraded)
+
+        do {
+            let reloaded = try loadDocumentLocked()
+            guard reloaded.wrappingKeyBackend == .dataProtectionKeychain,
+                  reloaded.entries.count == plaintexts.count else {
+                throw AgentVaultError.authenticationFailed
+            }
+            for (slotKey, expectedPlaintext) in plaintexts {
+                guard let persisted = reloaded.entries[slotKey] else {
+                    throw AgentVaultError.authenticationFailed
+                }
+                var verified = try open(
+                    entry: persisted,
+                    expectedService: persisted.service,
+                    expectedAccount: persisted.account,
+                    wrappingKey: dpkKey
+                )
+                defer { verified.resetBytes(in: 0..<verified.count) }
+                guard verified == expectedPlaintext else {
+                    throw AgentVaultError.authenticationFailed
+                }
+            }
+            return (reloaded, dpkKey)
+        } catch {
+            try? writeFileAtomicallyLocked(originalBytes)
+            throw error
+        }
+    }
 
     private func validateService(_ service: String) throws {
         guard Self.allowedServices.contains(service) else {

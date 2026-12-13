@@ -489,6 +489,18 @@ final class AppModel {
                 // locked and can read only with the user-enabled background credential.
                 await identity.resumeSession()
                 await identity.loadBackgroundRead()
+                #if os(macOS)
+                if migrationNotice == nil, let macVault {
+                    do {
+                        try macVault.vault.checkCompatibility()
+                        if macVault.vault.isInteractionDenied {
+                            migrationNotice = LocalVaultError.keychainLocked.localizedDescription
+                        }
+                    } catch {
+                        migrationNotice = error.localizedDescription
+                    }
+                }
+                #endif
                 return (store, identity, migrationNotice)
             }.value
             if let macMigrationNotice, await identity.state != .none, case .locked = await identity.state {
@@ -779,12 +791,17 @@ final class AppModel {
         guard let sync else { return }
         do {
             #if os(macOS)
-            if let macVault = macIdentityVault, macVault.vault.signingStatus().isReady, !macVault.vault.isMigrationComplete() {
-                let identityDir = ProductionStorage.vaultURL(fixture?.directory ?? Self.dataDirectory).deletingLastPathComponent()
-                await Task.detached(priority: .userInitiated) {
-                    macVault.vault.resetMigrationCircuitBreaker()
-                    _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
-                }.value
+            if let macVault = macIdentityVault {
+                try macVault.vault.checkCompatibility()
+                macVault.vault.resetMigrationCircuitBreaker()
+                if macVault.vault.signingStatus().isReady,
+                   (!macVault.vault.isMigrationComplete()
+                    || (macVault.vault.storedBackend() == .loginKeychain && macVault.vault.signingStatus().isDataProtectionReady)) {
+                    let identityDir = ProductionStorage.vaultURL(fixture?.directory ?? Self.dataDirectory).deletingLastPathComponent()
+                    await Task.detached(priority: .userInitiated) {
+                        _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
+                    }.value
+                }
             }
             #endif
             identity = try await sync.identity.unlock(pin: pin)

@@ -333,6 +333,11 @@ dpk_prepare_bundle() {
 
     rm -f "$app_bundle/Contents/embedded.provisionprofile"
 
+    if [[ ${AMBULANDO_DISABLE_DP_KEYCHAIN:-0} == 1 ]] && (( ! require_dpk )); then
+        DPK_REASON="Data Protection Keychain disabled for consistent non-provisioned build"
+        return 0
+    fi
+
     if [[ -z $identity || $identity == - ]]; then
         DPK_REASON="ad-hoc signing cannot authorize macOS Data Protection Keychain access groups for $bundle_id"
         if (( require_dpk )); then
@@ -495,6 +500,102 @@ dpk_verify_signed_bundle() {
         fi
         if [[ $ent_grp0 != $expected_app_id || -n $ent_grp1 ]]; then
             print -u2 "$app_bundle signed keychain-access-groups must be strictly isolated to ['$expected_app_id'] (got '$ent_grp0'${ent_grp1:+, '$ent_grp1'})"
+            return 1
+        fi
+    } always {
+        rm -f "$ent_tmp"
+    }
+
+    return 0
+}
+
+# Returns 0 if an existing .app bundle (or its nested AmbulandoAgentHost.app) uses Data Protection Keychain
+# provisioning/entitlements, or 1 if it is an ad-hoc / unprovisioned bundle.
+dpk_bundle_uses_dpk() {
+    local app_bundle=$1
+    [[ -d "$app_bundle" ]] || return 1
+
+    local helper_bundle="$app_bundle/Contents/Helpers/AmbulandoAgentHost.app"
+    if [[ -f "$app_bundle/Contents/embedded.provisionprofile" || -f "$helper_bundle/Contents/embedded.provisionprofile" ]]; then
+        return 0
+    fi
+
+    local target ent_tmp ent_app_id ent_grp0
+    for target in "$app_bundle" "$helper_bundle"; do
+        [[ -d "$target" ]] || continue
+        ent_tmp=$(dpk_mktemp "ambulando-check-dpk") || return 1
+        {
+            if codesign -d --entitlements - --xml "$target" >"$ent_tmp" 2>/dev/null; then
+                ent_app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$ent_tmp" 2>/dev/null || true)
+                ent_grp0=$(/usr/libexec/PlistBuddy -c "Print :keychain-access-groups:0" "$ent_tmp" 2>/dev/null || true)
+                if [[ -n $ent_app_id || -n $ent_grp0 ]]; then
+                    return 0
+                fi
+            fi
+        } always {
+            rm -f "$ent_tmp"
+        }
+    done
+    return 1
+}
+
+# Independently verifies an ad-hoc or unprovisioned .app bundle so no stale provisioning profile or
+# unprovisioned Data Protection Keychain entitlements (which would cause macOS AMFI to kill the process) remain.
+# Usage:
+#   dpk_verify_non_dpk_bundle <app_bundle> <expected_bundle_id> [deep]
+dpk_verify_non_dpk_bundle() {
+    local app_bundle=$1 expected_bundle_id=$2 deep=${3:-0}
+
+    [[ -d "$app_bundle" ]] || { print -u2 "bundle not found: $app_bundle"; return 1; }
+
+    local actual_bundle_id
+    actual_bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_bundle/Contents/Info.plist" 2>/dev/null || true)
+    if [[ $actual_bundle_id != $expected_bundle_id ]]; then
+        print -u2 "$app_bundle Info.plist CFBundleIdentifier '$actual_bundle_id' does not match expected '$expected_bundle_id'"
+        return 1
+    fi
+
+    if [[ -f "$app_bundle/Contents/embedded.provisionprofile" ]]; then
+        print -u2 "$app_bundle unexpectedly contains Contents/embedded.provisionprofile in non-provisioned mode"
+        return 1
+    fi
+
+    local -a verify_flags=(--verify --strict)
+    (( deep )) && verify_flags+=(--deep)
+    local verify_out
+    if ! verify_out=$(codesign "${verify_flags[@]}" "$app_bundle" 2>&1); then
+        print -u2 "$app_bundle failed codesign verification: $verify_out"
+        return 1
+    fi
+
+    local sig_info
+    if ! sig_info=$(codesign -dvv "$app_bundle" 2>&1); then
+        print -u2 "could not inspect code signature of $app_bundle: $sig_info"
+        return 1
+    fi
+    local sig_id="" line
+    for line in ${(f)sig_info}; do
+        case $line in
+            Identifier=*) sig_id=${line#Identifier=} ;;
+        esac
+    done
+    if [[ -n $sig_id && $sig_id != $expected_bundle_id ]]; then
+        print -u2 "$app_bundle code signature Identifier '$sig_id' does not match expected '$expected_bundle_id'"
+        return 1
+    fi
+
+    local ent_tmp
+    ent_tmp=$(dpk_mktemp "ambulando-verify-ent") || { print -u2 "could not create temporary file for entitlements verification"; return 1; }
+    {
+        if ! codesign -d --entitlements - --xml "$app_bundle" >"$ent_tmp" 2>/dev/null; then
+            print -u2 "could not read signed entitlements from $app_bundle"
+            return 1
+        fi
+        local ent_app_id ent_grp0
+        ent_app_id=$(/usr/libexec/PlistBuddy -c "Print :com.apple.application-identifier" "$ent_tmp" 2>/dev/null || true)
+        ent_grp0=$(/usr/libexec/PlistBuddy -c "Print :keychain-access-groups:0" "$ent_tmp" 2>/dev/null || true)
+        if [[ -n $ent_app_id || -n $ent_grp0 ]]; then
+            print -u2 "$app_bundle carries unprovisioned Data Protection Keychain entitlements (app-id='$ent_app_id', group='$ent_grp0')"
             return 1
         fi
     } always {
