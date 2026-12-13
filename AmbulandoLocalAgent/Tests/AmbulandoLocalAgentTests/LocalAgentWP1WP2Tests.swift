@@ -1186,7 +1186,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             await engine.executeJob(job, explicitWorkDir: root.path)
         }
         let updates = activity.allPuts()
-        XCTAssertEqual(updates.compactMap { $0["body"] as? String }, ["Thinking…", "Read file · started", "Tool · completed"])
+        XCTAssertEqual(updates.compactMap { $0["body"] as? String }, ["Starting Claude Code…", "Thinking…", "Read file · started", "Tool · completed"])
         XCTAssertTrue(updates.allSatisfy { $0["thread_id"] as? String == dmThreadId && $0["channel_id"] as? String == dmChannelId })
         XCTAssertEqual(updates.last?["state"] as? String, "completed")
         XCTAssertFalse(String(describing: updates).contains("private"))
@@ -1496,7 +1496,8 @@ final class LocalAgentActivityTests: XCTestCase {
         _ = try await rig.engine.runSingleCycle()   // admits both, runs the chat job (first queued)
         _ = try await rig.engine.runSingleCycle()   // runs the task job
         let puts = rig.tower.allPuts()
-        XCTAssertEqual(puts.map { $0["state"] as? String }, ["working", "completed"], "Exactly one lifecycle, for the chat job only.")
+        XCTAssertEqual(puts.map { $0["state"] as? String }, ["working", "working", "completed"], "Exactly one lifecycle, for the chat job only.")
+        XCTAssertEqual(puts.compactMap { $0["body"] as? String }, ["Starting Claude Code…"])
         let first = try XCTUnwrap(puts.first)
         XCTAssertEqual(first["channel_id"] as? String, rig.channelId)
         XCTAssertEqual(first["thread_id"] as? String, rig.threadId)

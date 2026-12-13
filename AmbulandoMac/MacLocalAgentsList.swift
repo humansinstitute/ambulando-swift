@@ -238,6 +238,7 @@ struct MacCreateAgentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reviewing = false
     @State private var name = ""
+    @State private var cli: BYOCLIKind?
     @State private var chosenFolder: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
     private var slug: String { LocalAgentRegistry.slug(from: name) }
@@ -250,6 +251,8 @@ struct MacCreateAgentSheet: View {
                 Text("Review access").font(.headline)
                 LabeledContent("Name", value: name)
                 LabeledContent("Base folder", value: folder)
+                LabeledContent("Model access", value: cli?.title ?? "Managed")
+                if cli != nil { Text("Uses the installed CLI’s sign-in and network access. Keychain access stays blocked.") }
                 Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
             } else {
                 VStack(alignment: .leading, spacing: 4) {
@@ -257,6 +260,13 @@ struct MacCreateAgentSheet: View {
                     TextField("Socrates", text: $name).textFieldStyle(.roundedBorder).accessibilityIdentifier("agents.new.name")
                 }
                 VStack(alignment: .leading, spacing: 4) {
+                    Picker("Model access", selection: $cli) {
+                        Text("Managed").tag(nil as BYOCLIKind?)
+                        ForEach(BYOCLIKind.allCases, id: \.self) { kind in
+                            Text(kind.title).tag(Optional(kind))
+                                .disabled(CLISDKAdapter.discoverExecutable(for: kind) == nil)
+                        }
+                    }
                     Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     HStack {
                         Text(folder).font(.amb(.body)).lineLimit(1).truncationMode(.middle)
@@ -280,7 +290,7 @@ struct MacCreateAgentSheet: View {
                 } else {
                     Button("Create agent") { Task {
                         if agent.reachability != .connected { await agent.turnOn() }
-                        if await agent.createAgent(name: name, baseFolder: chosenFolder) {
+                        if await agent.createAgent(name: name, baseFolder: chosenFolder, cli: cli) {
                             if let id = agent.selectedAgentId {
                                 ui.accountAgents.refreshAfterCreation()
                                 created(id)

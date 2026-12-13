@@ -322,14 +322,23 @@ public final class ManagedProcess: @unchecked Sendable {
     }
 
     @discardableResult
-    public func send(_ line: String) -> Bool {
+    public func send(_ line: String, bounded: Bool = false) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard inputOpen else { return false }
+        // A stalled ACP reader must not hold the process lock indefinitely during Stop.
+        let deadline = ContinuousClock.now + .seconds(2)
+        if bounded, fcntl(input, F_SETFL, O_NONBLOCK) < 0 { return false }
         let bytes = Array((line + "\n").utf8)
         var offset = 0
         while offset < bytes.count {
             let written = bytes.withUnsafeBytes { write(input, $0.baseAddress! + offset, bytes.count - offset) }
             if written < 0 {
+                if bounded && errno == EAGAIN {
+                    guard ContinuousClock.now < deadline else { return false }
+                    var fd = pollfd(fd: input, events: Int16(POLLOUT), revents: 0)
+                    _ = poll(&fd, 1, 50)
+                    continue
+                }
                 if errno == EINTR || errno == EAGAIN { continue }
                 return false
             }

@@ -477,7 +477,7 @@ public actor LocalAgentHostEngine {
         await activity.flushPending()
 
         // Run next queued job if available.
-        if let job = try db.nextQueuedJob() {
+        if activeJobId == nil, let job = try db.nextQueuedJob() {
             didWork = true
             await executeJob(job)
             _ = try? await reconcileAndFlushOutbox()
@@ -661,6 +661,7 @@ public actor LocalAgentHostEngine {
     // MARK: - Job Execution (Local folder task or NStack-dispatched job)
 
     public func runLocalFolderTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
+        guard activeJobId == nil else { throw LocalAgentError.message("This agent is already running a job.") }
         let jobId = try db.createLocalJob(prompt: prompt, kind: "local")
         var grants = try db.folderGrants()
         let canonical = canonicalFilesystemPath(folderPath)
@@ -952,7 +953,7 @@ public actor LocalAgentHostEngine {
             bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.listJobs(limit: 10),
             piRuntimeAvailable: piRunner != nil,
-            installedCLIs: [BYOCLIKind.claudeCode, .codex].filter { CLISDKAdapter.discoverExecutable(for: $0) != nil }
+            installedCLIs: BYOCLIKind.allCases.filter { CLISDKAdapter.discoverExecutable(for: $0) != nil }
         )
     }
 

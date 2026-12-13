@@ -7,6 +7,9 @@ public struct LocalAgentProgress: Sendable, Equatable {
     private init(_ text: String) { self.text = text }
 
     static let startingCodex = Self("Starting Codex · waiting for the first turn…")
+    static func starting(_ kind: BYOCLIKind) -> Self {
+        kind == .codex ? .startingCodex : Self("Starting \(kind.title)…")
+    }
     static let thinking = Self("Thinking…")
 
     static func tool(_ name: String, succeeded: Bool? = nil) -> Self {
@@ -50,6 +53,12 @@ public struct LocalAgentProgress: Sendable, Equatable {
     static func cli(_ obj: [String: Any], kind: BYOCLIKind) -> [Self] {
         guard let type = obj["type"] as? String else { return [] }
         switch kind {
+        case .antigravity: return [] // ACP updates are scoped to the active session.
+        case .openCode:
+            if type == "step_start" { return [.thinking] }
+            guard type == "tool_use", let part = obj["part"] as? [String: Any] else { return [] }
+            let status = (part["state"] as? [String: Any])?["status"] as? String
+            return [.tool(part["tool"] as? String ?? "", succeeded: status == "completed" ? true : status == "error" ? false : nil)]
         case .claudeCode:
             if type == "system", obj["subtype"] as? String == "init" { return [.thinking] }
             guard let message = obj["message"] as? [String: Any],

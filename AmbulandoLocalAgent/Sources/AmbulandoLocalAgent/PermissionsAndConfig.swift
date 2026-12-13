@@ -107,9 +107,28 @@ public enum ProviderMode: String, Codable, Sendable, Equatable {
     }
 }
 
-public enum BYOCLIKind: String, Codable, Sendable, Equatable {
+public enum BYOCLIKind: String, CaseIterable, Codable, Sendable, Equatable {
     case claudeCode = "claude_code"
     case codex = "codex"
+    case openCode = "opencode"
+    case antigravity
+
+    public var title: String {
+        switch self {
+        case .claudeCode: "Claude Code"
+        case .codex: "Codex"
+        case .openCode: "OpenCode"
+        case .antigravity: "Antigravity"
+        }
+    }
+
+    var binary: String {
+        switch self {
+        case .claudeCode: "claude"
+        case .antigravity: "agy"
+        default: rawValue
+        }
+    }
 }
 
 public struct ProviderConfiguration: Codable, Sendable, Equatable {
@@ -289,7 +308,7 @@ public struct LocalAgentStateSnapshot: Codable, Sendable, Equatable {
     public var bindings: [WorkspaceEnrollmentBinding]
     public var recentJobs: [LocalAgentJob]
     public var piRuntimeAvailable: Bool
-    /// Installed agent CLIs the host found (Claude Code, Codex) that Installed CLI mode can use without any Ambulando account.
+    /// Installed agent CLIs the host found that Installed CLI mode can use without any Ambulando account.
     public var installedCLIs: [BYOCLIKind]
 }
 

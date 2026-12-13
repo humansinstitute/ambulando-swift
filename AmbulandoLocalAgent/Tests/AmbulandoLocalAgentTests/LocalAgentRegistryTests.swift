@@ -76,10 +76,18 @@ final class LocalAgentRegistryTests: XCTestCase {
         let legacyState = try await root0.state()
         XCTAssertEqual(scopedState.health.agentNpub, created.agentNpub)
         XCTAssertNotEqual(legacyState.health.agentNpub, created.agentNpub)
+        for kind in BYOCLIKind.allCases {
+            var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
+            config.cliKind = kind
+            try await scoped.setProvider(config)
+            let saved = try await scoped.state()
+            XCTAssertEqual(saved.provider, config)
+        }
         try await scoped.setOpenRouterKey("sk-or-v1-abcdefghijklmnop")
         let scopedAfter = try await scoped.state(), legacyAfter = try await root0.state()
         XCTAssertTrue(scopedAfter.openRouterKeyStored)
         XCTAssertFalse(legacyAfter.openRouterKeyStored)
+        XCTAssertEqual(legacyAfter.provider, legacyState.provider)
         let listed = try await root0.agents()
         XCTAssertEqual(listed.count, 2)
         let device = try await root0.device()
@@ -181,7 +189,8 @@ extension LocalAgentRegistryTests {
         try """
         #!/bin/sh
         test "$PWD" = "\(custom.path)" || exit 4
-        case "$2" in
+        for prompt do :; done
+        case "$prompt" in
           *instructions-canary*skill-canary*hello*) echo '{"type":"result","result":"loaded"}' ;;
           *) exit 5 ;;
         esac
@@ -189,6 +198,8 @@ extension LocalAgentRegistryTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         try await engine.setProviderConfig(ProviderConfiguration(mode: .byoCLISDK, modelId: "fixture",
             cliKind: .claudeCode, cliExecutablePath: cli.path))
+        // Drive the job directly without racing the registry's background queue consumer.
+        try await engine.stop()
         let id = try engine.db.createLocalJob(prompt: "hello")
         try await engine.executeJob(XCTUnwrap(engine.db.getJob(id)))
         XCTAssertEqual(try engine.db.getJob(id)?.result, "loaded")

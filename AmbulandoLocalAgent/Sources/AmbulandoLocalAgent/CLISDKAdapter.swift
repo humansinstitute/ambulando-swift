@@ -6,12 +6,13 @@ public struct CLISDKRunOutput: Sendable, Equatable {
     public let exitCode: Int32
 }
 
-/// Account-free BYO adapter for installed local agent CLIs (Claude Code / Codex) using their own SDK JSON streams.
+/// Account-free BYO adapter for installed local agent CLIs using their own structured streams.
 /// Requires no Ambulando billing account; passes zero Ambulando Keychain keys into child env.
 public actor CLISDKAdapter {
     private let db: LocalAgentDatabase
     private let hostPrivateRoot: URL
     private let startupTimeout: Duration
+    private var acp: AntigravityTurn?
     private var activeProcess: ManagedProcess?
 
     public init(db: LocalAgentDatabase, hostPrivateRoot: URL, startupTimeout: Duration = .seconds(90)) {
@@ -22,24 +23,54 @@ public actor CLISDKAdapter {
 
     public static func discoverExecutable(for kind: BYOCLIKind, overridePath: String? = nil) -> String? {
         let fm = FileManager.default
-        if let overridePath, !overridePath.isEmpty, fm.isExecutableFile(atPath: overridePath) {
-            return overridePath
+        func isExecutable(_ path: String) -> Bool {
+            var directory: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue && fm.isExecutableFile(atPath: path)
         }
-        let binary = kind == .claudeCode ? "claude" : "codex"
+        if let overridePath, !overridePath.isEmpty {
+            return isExecutable(overridePath) ? overridePath : nil
+        }
+        let binary = kind.binary
         let home = fm.homeDirectoryForCurrentUser.path
-        let candidates = [
+        var candidates = [
             "\(home)/.local/bin/\(binary)",
             "/opt/homebrew/bin/\(binary)",
             "/usr/local/bin/\(binary)",
             "\(home)/.bun/bin/\(binary)",
         ]
-        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+        if kind == .openCode { candidates.append(home + "/.opencode/bin/opencode") }
+        return candidates.first(where: isExecutable)
+    }
+
+    // Only allow fixed categories into durable replies. Errors may contain tokens or private paths.
+    private static func failureCategory(_ diagnostic: String) -> String? {
+        let text = diagnostic.lowercased()
+        let auth = ["auth required", "auth_required", "auth expired", "api key", "not signed", "not logged",
+                    "sign in", "log in", "login", "authentication", "unauthorized", "credential"]
+        if text.contains("oauth") && text.contains("expired") { return "reported an expired OAuth session" }
+        if auth.contains(where: text.contains) || text.contains(#""statuscode":401"#) {
+            return "requires authentication"
+        }
+        if ["upgrade required", "upgrade_required", #""statuscode":426"#, "please upgrade"].contains(where: text.contains) {
+            return "reported that an upgrade is required"
+        }
+        if ["quota", "billing", "credit balance", "rate limit", #""statuscode":429"#].contains(where: text.contains) {
+            return "reported a usage or account limit"
+        }
+        if ["certificate", "tls", "ssl"].contains(where: text.contains) { return "reported a TLS error" }
+        if ["permission denied", "operation not permitted"].contains(where: text.contains) {
+            return "reported a permission error"
+        }
+        if ["network", "connection failed", "unable to connect", "fetch failed", "failed to fetch"].contains(where: text.contains) {
+            return "reported a connection error"
+        }
+        return nil
     }
 
     public func cancelActive() async {
         guard let proc = activeProcess else { return }
+        acp?.cancel()
         _ = await proc.terminate(grace: 2)
-        activeProcess = nil
     }
 
     public func run(
@@ -51,14 +82,20 @@ public actor CLISDKAdapter {
         readOnlyFolders: [String],
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
+        guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
         guard let executable = Self.discoverExecutable(for: kind, overridePath: executableOverride) else {
-            throw LocalAgentError.message("Installed CLI for \(kind.rawValue) was not found.")
+            throw LocalAgentError.message("Installed CLI for \(kind.title) was not found.")
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let args: [String]
         switch kind {
         case .claudeCode:
-            args = ["-p", prompt, "--output-format", "stream-json", "--verbose"]
+            args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
+                    "--strict-mcp-config", "--", prompt]
+        case .openCode:
+            args = ["run", "--format", "json", "--", prompt]
+        case .antigravity:
+            args = ["acp"]
         case .codex:
             args = ["exec", "--json", "--skip-git-repo-check", "--", prompt]
         }
@@ -76,10 +113,15 @@ public actor CLISDKAdapter {
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
         ]
-        // macOS trust services are blocked by the Keychain sandbox. Give Codex
-        // the system's public CA bundle so TLS validation still works.
-        if kind == .codex, FileManager.default.isReadableFile(atPath: "/etc/ssl/cert.pem") {
-            env["CODEX_CA_CERTIFICATE"] = "/etc/ssl/cert.pem"
+        // Use public roots for TLS while macOS Keychain services remain blocked.
+        let roots = "/etc/ssl/cert.pem"
+        if FileManager.default.isReadableFile(atPath: roots) {
+            if kind == .codex {
+                env["CODEX_CA_CERTIFICATE"] = roots
+            } else {
+                env["NODE_EXTRA_CA_CERTS"] = roots
+                env["SSL_CERT_FILE"] = roots
+            }
         }
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
@@ -88,13 +130,15 @@ public actor CLISDKAdapter {
             directory: canonicalFilesystemPath(workDir)
         )
         activeProcess = proc
-        // Codex reads supplemental stdin even with an argv prompt. ManagedProcess
-        // uses POSIX_SPAWN_CLOEXEC_DEFAULT so only our writer keeps stdin open.
-        var startup: Task<Bool, Never>?
-        if kind == .codex {
+        if kind == .antigravity {
+            acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt)
+        } else {
+            // Codex reads supplemental stdin even with an argv prompt.
             proc.closeInput()
-            progress?.yield(.startingCodex)
-            startup = Task { [startupTimeout] in
+        }
+        progress?.yield(.starting(kind))
+        func watchdog() -> Task<Bool, Never> {
+            Task { [startupTimeout] in
                 do { try await Task.sleep(for: startupTimeout) }
                 catch { return false }
                 guard !Task.isCancelled, !proc.hasExited else { return false }
@@ -102,46 +146,113 @@ public actor CLISDKAdapter {
                 return true
             }
         }
+        // Codex only bounds startup. For the other protocols, bound idle time
+        // throughout the turn, including login, incomplete output and shutdown.
+        var timer = watchdog()
         defer {
-            startup?.cancel()
+            timer.cancel()
             if activeProcess === proc { activeProcess = nil }
+            acp = nil
         }
-
         var finalText = ""
+        var failed = acp?.failed == true
+        var failure: String?
+        var openCodeFinished = false
+        var previousACPUpdate: LocalAgentProgress?
+        if failed { await proc.terminate() }
         for await line in proc.lines {
-            try? db.appendTranscript(jobId: jobId, chunk: line + "\n")
-            guard let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            // Session creation alone does not indicate that a turn has started.
-            if let type = obj["type"] as? String,
-               ["turn.started", "item.started", "item.completed", "event_msg"].contains(type) {
-                startup?.cancel()
+            if kind == .codex { try? db.appendTranscript(jobId: jobId, chunk: line + "\n") }
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            let type = obj["type"] as? String ?? ""
+            let updates = LocalAgentProgress.cli(obj, kind: kind)
+            for update in updates { progress?.yield(update) }
+            var activity = !updates.isEmpty
+            switch kind {
+            case .codex:
+                if ["turn.started", "item.started", "item.completed", "event_msg"].contains(type) {
+                    timer.cancel()
+                }
+                if type == "result", let result = obj["result"] as? String, !result.isEmpty {
+                    finalText = result
+                } else if type == "item.completed",
+                          let item = obj["item"] as? [String: Any], item["type"] as? String == "agent_message",
+                          item["phase"] == nil || item["phase"] as? String == "final_answer",
+                          let text = item["text"] as? String, !text.isEmpty {
+                    finalText = text
+                }
+            case .claudeCode:
+                if type == "error" || obj["is_error"] as? Bool == true { failed = true }
+                if type == "result" {
+                    failed = failed || (obj["subtype"] as? String ?? "success") != "success"
+                    finalText = obj["result"] as? String ?? ""
+                }
+            case .openCode:
+                let part = obj["part"] as? [String: Any]
+                switch type {
+                case "error": failed = true
+                case "step_start", "tool_use":
+                    finalText = ""
+                    openCodeFinished = false
+                case "text":
+                    if part?["ignored"] as? Bool != true, let text = part?["text"] as? String {
+                        finalText += text
+                        activity = true
+                    }
+                case "step_finish": openCodeFinished = part?["reason"] as? String == "stop"
+                default: break
+                }
+            case .antigravity:
+                if let update = acp?.receive(obj) {
+                    if update != .thinking || previousACPUpdate != update { progress?.yield(update) }
+                    previousACPUpdate = update
+                    activity = true
+                }
+                failed = acp?.failed == true
+                if acp?.finished == true {
+                    finalText = acp?.answer ?? ""
+                    proc.closeInput()
+                    break
+                }
             }
-            if let progress {
-                for update in LocalAgentProgress.cli(obj, kind: kind) { progress.yield(update) }
+            if failed {
+                failure = Self.failureCategory(obj["result"] as? String ?? line)
+                await proc.terminate()
+                break
             }
-            // Only final response shapes may feed the durable chat reply. In particular,
-            // a reasoning item or progress line must never become a fallback answer.
-            if obj["type"] as? String == "result", let result = obj["result"] as? String, !result.isEmpty {
-                finalText = result
-            } else if kind == .codex, obj["type"] as? String == "item.completed",
-                      let item = obj["item"] as? [String: Any], item["type"] as? String == "agent_message",
-                      item["phase"] == nil || item["phase"] as? String == "final_answer",
-                      let text = item["text"] as? String, !text.isEmpty {
-                finalText = text
+            if acp?.finished == true { break }
+            if kind != .codex && activity {
+                timer.cancel()
+                timer = watchdog()
             }
         }
+        if Task.isCancelled { await proc.terminate() }
         let code = await proc.wait()
-        startup?.cancel()
-        if await startup?.value == true {
-            return CLISDKRunOutput(
-                status: "failed",
-                text: "Codex timed out before starting a turn. Check the configured CLI, run codex login status on the Mac and check connectivity before retrying.",
-                exitCode: 124
-            )
+        timer.cancel()
+        let timedOut = await timer.value
+        if kind == .codex {
+            if timedOut {
+                return CLISDKRunOutput(
+                    status: "failed",
+                    text: "Codex timed out before starting a turn. Check the configured CLI, run codex login status on the Mac and check connectivity before retrying.",
+                    exitCode: 124
+                )
+            }
+            let status = code == 0 ? "completed" : "failed"
+            let text = finalText.isEmpty ? (code == 0 ? "Completed." : "CLI exited with status \(code): \(proc.stderrDiagnostic)") : finalText
+            return CLISDKRunOutput(status: status, text: text, exitCode: code)
         }
-        let status = code == 0 ? "completed" : "failed"
-        let text = finalText.isEmpty ? (code == 0 ? "Completed." : "CLI exited with status \(code): \(proc.stderrDiagnostic)") : finalText
-        return CLISDKRunOutput(status: status, text: text, exitCode: code)
+        let complete = switch kind {
+        case .openCode: openCodeFinished
+        case .antigravity: acp?.finished == true
+        default: true
+        }
+        guard !timedOut, !failed, complete, code == 0, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
+            let login = kind == .openCode ? "opencode auth login" : kind.binary
+            return CLISDKRunOutput(status: "failed",
+                text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity. Keychain access is blocked in the helper.",
+                exitCode: timedOut ? 124 : code == 0 ? 1 : code)
+        }
+        return CLISDKRunOutput(status: "completed", text: finalText, exitCode: 0)
     }
 }

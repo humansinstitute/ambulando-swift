@@ -367,12 +367,27 @@ final class MacLocalAgentBridge {
     }
 
     /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
-    func createAgent(name: String, baseFolder: String?) async -> Bool {
+    func createAgent(name: String, baseFolder: String?, cli: BYOCLIKind? = nil) async -> Bool {
         guard let rootClient, !busy else { return false }
         busy = true; defer { busy = false }
         do {
             let created = try await rootClient.createAgent(name: name, baseFolder: baseFolder)
             selectedAgentId = created.id; state = nil; lastError = nil; notice = nil
+            if let cli {
+                var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
+                config.cliKind = cli
+                let scoped = rootClient.scoped(to: created.id)
+                do {
+                    try await scoped.setProvider(config)
+                    guard try await scoped.state().provider == config else {
+                        throw LocalAgentError.message("Provider readback failed.")
+                    }
+                } catch {
+                    await refresh()
+                    lastError = "Agent created. Check model access before running it. Could not verify \(cli.title)."
+                    return true
+                }
+            }
             await refresh()
             return true
         } catch { lastError = Self.describe(error); return false }

@@ -252,7 +252,7 @@ struct MacLocalAgentSettingsSection: View {
         Section {
             Picker("Model access", selection: Binding(get: { provider.mode }, set: { mode in
                 var next = provider.switching(to: mode)
-                if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = state.installedCLIs.first }
+                if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = next.cliExecutablePath == nil ? state.installedCLIs.first : .claudeCode }
                 Task { await agent.setProvider(next, for: state.health.agentNpub) }
             })) {
                 Text("My OpenRouter key").tag(ProviderMode.byoOpenRouter)
@@ -273,16 +273,24 @@ struct MacLocalAgentSettingsSection: View {
                 }
                 Button("Use model") { saveModel(state) }.disabled(modelId.isEmpty || modelId == provider.modelId)
             case .byoCLISDK:
-                if state.installedCLIs.isEmpty {
-                    Text("No Claude Code or Codex command was found in ~/.local/bin, /opt/homebrew/bin, /usr/local/bin or ~/.bun/bin.")
-                        .font(.amb(.caption)).foregroundStyle(Amb.destructive)
-                } else {
-                    Picker("CLI", selection: Binding(get: { provider.cliKind ?? state.installedCLIs[0] }, set: { kind in
-                        var next = provider; next.cliKind = kind; Task { await agent.setProvider(next, for: state.health.agentNpub) }
-                    })) {
-                        ForEach(state.installedCLIs, id: \.self) { Text($0 == .claudeCode ? "Claude Code" : "Codex").tag($0) }
+                let selected = provider.cliKind ?? .claudeCode
+                Picker("CLI", selection: Binding(get: { selected }, set: { kind in
+                    guard kind != selected else { return }
+                    var next = provider
+                    next.cliKind = kind
+                    next.cliExecutablePath = nil
+                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
+                })) {
+                    ForEach(BYOCLIKind.allCases, id: \.self) { kind in
+                        Text(kind.title).tag(kind).disabled(kind != selected && !state.installedCLIs.contains(kind))
                     }
                 }
+                if CLISDKAdapter.discoverExecutable(for: selected, overridePath: provider.cliExecutablePath) == nil {
+                    Text("\(selected.title) is missing. Install it or choose another CLI.")
+                        .font(.amb(.caption)).foregroundStyle(Amb.destructive)
+                }
+                Text("Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access.")
+                    .font(.amb(.caption))
             case .managedTinfoil:
                 managedPreview(state)
             }

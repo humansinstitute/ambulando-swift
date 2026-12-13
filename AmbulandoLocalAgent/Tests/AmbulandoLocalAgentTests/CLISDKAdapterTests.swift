@@ -2,9 +2,10 @@ import Foundation
 import Testing
 @testable import AmbulandoLocalAgent
 
+@Suite(.serialized)
 struct CLISDKAdapterTests {
-    private func run(script: String? = nil, executable: String? = nil, prompt: String = "-test",
-                     timeout: Duration = .seconds(2)) async throws -> (CLISDKRunOutput, [String]) {
+    private func run(kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
+                     timeout: Duration = .seconds(3), cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let work = root.appendingPathComponent("agent home")
@@ -21,13 +22,20 @@ struct CLISDKAdapterTests {
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
         }
         let pair = AsyncStream.makeStream(of: LocalAgentProgress.self)
-        let result = try await adapter.run(jobId: UUID().uuidString, kind: .codex,
+        let consumer = Task {
+            var updates = [String]()
+            for await update in pair.stream {
+                updates.append(update.text)
+                if cancelWhenThinking && update == .thinking { await adapter.cancelActive() }
+            }
+            return updates
+        }
+        defer { pair.continuation.finish() }
+        let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
             executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: [], progress: pair.continuation)
         pair.continuation.finish()
-        var updates = [String]()
-        for await update in pair.stream { updates.append(update.text) }
-        return (result, updates)
+        return (result, await consumer.value)
     }
 
     @Test func stdinEOFAndActiveTurn() async throws {
@@ -68,5 +76,121 @@ struct CLISDKAdapterTests {
         #expect(result.exitCode == 0)
         #expect(result.text == "442")
         #expect(updates.first == LocalAgentProgress.startingCodex.text)
+    }
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AMBULANDO_TEST_INSTALLED"] != nil))
+    func installedProvider() async throws {
+        let name = try #require(ProcessInfo.processInfo.environment["AMBULANDO_TEST_INSTALLED"])
+        let kind = try #require(BYOCLIKind(rawValue: name))
+        let path = try #require(CLISDKAdapter.discoverExecutable(for: kind))
+        let (result, updates) = try await run(kind: kind, executable: path,
+            prompt: "Do not use tools or access files. Reply with exactly the digits of 173 plus 269.",
+            timeout: .seconds(90))
+        #expect(result.status == "completed", "\(result.status == "failed" ? result.text : "")")
+        #expect(result.text.trimmingCharacters(in: .whitespacesAndNewlines) == "442")
+        #expect(updates.first == LocalAgentProgress.starting(kind).text)
+        #expect(updates.dropFirst().allSatisfy { $0 == LocalAgentProgress.thinking.text })
+    }
+
+    @Test func claudeResultOnly() async throws {
+        let (result, updates) = try await run(kind: .claudeCode, script: """
+        [ "$*" = "-p --output-format stream-json --verbose --permission-mode dontAsk --strict-mcp-config -- -test" ] || exit 42
+        if read line; then exit 43; fi
+        echo '{"type":"system","subtype":"init"}'
+        echo '{"type":"assistant","message":{"content":[{"type":"thinking","text":"private"}]}}'
+        echo '{"type":"result","subtype":"success","is_error":false,"result":"442"}'
+        """)
+        #expect(result.text == "442")
+        #expect(updates == ["Starting Claude Code…", "Thinking…"])
+    }
+
+    @Test func openCodeLastStep() async throws {
+        let (result, updates) = try await run(kind: .openCode, script: """
+        [ "$*" = "run --format json -- -test" ] || exit 42
+        if read line; then exit 43; fi
+        echo '{"type":"step_start"}'
+        echo '{"type":"text","part":{"text":"working"}}'
+        echo '{"type":"tool_use","part":{"tool":"private","state":{"status":"completed"}}}'
+        echo '{"type":"step_finish","part":{"reason":"tool-calls"}}'
+        echo '{"type":"step_start"}'
+        echo '{"type":"reasoning","part":{"text":"private"}}'
+        echo '{"type":"text","part":{"text":"442"}}'
+        echo '{"type":"step_finish","part":{"reason":"stop"}}'
+        """)
+        #expect(result.text == "442")
+        #expect(updates.count == 4)
+        #expect(!updates.joined().contains("private"))
+    }
+
+    private let handshake = """
+        [ "$*" = acp ] || exit 41
+        read -r line; case "$line" in *initialize*) ;; *) exit 42;; esac
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+        read -r line; case "$line" in *new*) ;; *) exit 43;; esac
+        echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+        read -r line; case "$line" in *-test*) ;; *) exit 44;; esac
+
+        """
+
+    @Test func antigravityFinalMessageAndDeniedPermission() async throws {
+        let (result, updates) = try await run(kind: .antigravity, script: handshake + """
+        echo '{"id":9,"method":"session/request_permission","params":{"sessionId":"s"}}'
+        read -r line; case "$line" in *cancelled*) ;; *) exit 45;; esac
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"private"}}}}'
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"a","content":{"type":"text","text":"working"}}}}'
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"b","content":{"type":"text","text":"44"}}}}'
+        echo '{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"private"}}}}'
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"b","content":{"type":"text","text":"2"}}}}'
+        echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+        if read line; then exit 46; fi
+        """)
+        #expect(result.text == "442")
+        #expect(!updates.joined().contains("private"))
+    }
+
+    @Test(arguments: [BYOCLIKind.claudeCode, .openCode, .antigravity])
+    func errorAndTimeout(kind: BYOCLIKind) async throws {
+        let script = switch kind {
+        case .claudeCode: "echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"login private\"}'"
+        case .openCode: "echo '{\"type\":\"error\",\"error\":{\"message\":\"login private\"}}'"
+        default: "read -r line; echo '{\"id\":1,\"error\":{\"message\":\"login private\"}}'"
+        }
+        let (failure, _) = try await run(kind: kind, script: script)
+        #expect(failure.status == "failed")
+        #expect(failure.text.contains("authentication"))
+        #expect(!failure.text.contains("private"))
+        let (timeout, _) = try await run(kind: kind, script: "exec sleep 8", timeout: .milliseconds(500))
+        #expect(timeout.exitCode == 124)
+        #expect(CLISDKAdapter.discoverExecutable(for: kind, overridePath: "/missing/cli") == nil)
+    }
+
+    @Test(arguments: BYOCLIKind.allCases)
+    func savedSelection(kind: BYOCLIKind) throws {
+        let config = ProviderConfiguration(mode: .byoCLISDK, cliKind: kind)
+        let restored = try JSONDecoder().decode(ProviderConfiguration.self, from: JSONEncoder().encode(config))
+        #expect(restored.switching(to: .managedTinfoil).switching(to: .byoCLISDK).cliKind == kind)
+    }
+
+    @Test func cancelAntigravityDuringPrompt() async throws {
+        let (result, _) = try await run(kind: .antigravity, script: handshake + """
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk"}}}'
+        exec sleep 15
+        """, cancelWhenThinking: true)
+        #expect(result.status == "failed")
+        #expect(result.exitCode == 143 || result.exitCode == 137)
+    }
+
+    @Test func partialAnswersDoNotComplete() async throws {
+        let (open, _) = try await run(kind: .openCode, script: """
+        echo '{"type":"text","part":{"text":"partial"}}'
+        echo '{"type":"step_finish","part":{"reason":"length"}}'
+        """)
+        let (agy, _) = try await run(kind: .antigravity, script: handshake + """
+        echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}}}}'
+        echo '{"id":3,"result":{"stopReason":"cancelled"}}'
+        """)
+        for result in [open, agy] {
+            #expect(result.status == "failed")
+            #expect(!result.text.contains("partial"))
+        }
     }
 }
