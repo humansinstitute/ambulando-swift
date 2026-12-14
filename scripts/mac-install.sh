@@ -24,8 +24,8 @@
 #     to its own Data Protection Keychain access group (0 Keychain prompts across rebuilds).
 #   - Ordinary local ad-hoc / unprovisioned mode (default when no Apple certificate or profiles are present):
 #     builds, signs, verifies, and installs both Ambulando.app and AmbulandoAgentHost.app without provisioning.
-#     Each bundle uses its own encrypted local vault wrapped by one device-only login Keychain key (default
-#     per-executable ACL, never unrestricted, never plaintext). Refuses to overwrite an existing Data Protection
+#     The personal vault protects the distinct local agent key. Only the personal login Keychain key (default
+#     per-executable ACL) can request automatic approval. Refuses to overwrite an existing Data Protection
 #     Keychain installation so protected vaults are never silently downgraded.
 #   The app is not notarized by this script.
 #
@@ -194,8 +194,8 @@ if [[ $identity == - ]]; then
         fail "provisioning profiles were specified, but signing is ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
     fi
     print "==> Signing mode: Ad-hoc local build (no Apple provisioning)."
-    print "    Personal and local-agent vaults remain encrypted separately under per-bundle login Keychain wrapping keys"
-    print "    (at most one Keychain approval per bundle after an ad-hoc rebuild; zero on relaunch)."
+    print "    Separate encrypted vaults. Personal unlock authorizes in-memory local agent access."
+    print "    At most one automatic Keychain approval. Previous agent keys may require explicit import."
 else
     resolved_id=""
     if ! resolved_id=$(dpk_resolve_identity "$identity" 2>&1); then
@@ -233,7 +233,7 @@ else
                 print_dpk_setup_hint
                 fail "Data Protection Keychain prerequisites failed; refusing to continue."
             fi
-            print "==> Signing mode: Local signed build without Data Protection Keychain profiles (per-bundle login-Keychain vaults)."
+            print "==> Signing mode: Local signed build without Data Protection Keychain profiles (personal unlock for separate vaults)."
             (( ! app_prof_ok )) && print "    note: app profile not found ($app_prof_out)"
             (( ! helper_prof_ok )) && print "    note: helper profile not found ($helper_prof_out)"
         fi

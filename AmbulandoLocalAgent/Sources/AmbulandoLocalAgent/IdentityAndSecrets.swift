@@ -28,6 +28,7 @@ public struct KeychainLocalAgentSecretStore: LocalAgentSecretStore {
     private func baseQuery(service: String, account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,

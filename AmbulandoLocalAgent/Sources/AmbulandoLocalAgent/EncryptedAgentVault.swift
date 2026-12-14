@@ -138,7 +138,7 @@ public struct MacAgentSigningPrerequisiteChecker: AgentVaultSigningPrerequisiteC
         guard let expectedGroup else {
             return .loginKeychainOnly(
                 bundleIdentifier: expectedBundleIdentifier,
-                reason: "ad-hoc or unsigned helper build (no Apple Developer Team ID); using isolated helper login Keychain wrapping key"
+                reason: "ad-hoc or unsigned helper build (no Apple Developer Team ID); using separate agent key with personal unlock"
             )
         }
         let authorizedByGroups = normalizedGroups.contains(expectedGroup)
@@ -146,7 +146,7 @@ public struct MacAgentSigningPrerequisiteChecker: AgentVaultSigningPrerequisiteC
         guard authorizedByGroups || authorizedByAppID else {
             return .loginKeychainOnly(
                 bundleIdentifier: expectedBundleIdentifier,
-                reason: "helper missing provisioning-backed entitlement for '\(expectedGroup)'; using isolated helper login Keychain wrapping key"
+                reason: "helper missing provisioning-backed entitlement for '\(expectedGroup)'; using separate agent key with personal unlock"
             )
         }
         return .ready(teamIdentifier: trimmedTeam, bundleIdentifier: expectedBundleIdentifier, accessGroup: expectedGroup)
@@ -296,8 +296,29 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
         return try loadKeyLocked(for: backend)
     }
 
-    private func loadKeyLocked(for backend: AgentVaultWrappingKeyBackend) throws -> Data? {
+    func acceptAgentKey(_ key: Data) throws {
+        try lock.withLock {
+            guard key.count == 32, cachedKeys[.loginKeychain].map({ $0 == key }) ?? true else {
+                throw AgentVaultError.authenticationFailed
+            }
+            cachedKeys[.loginKeychain] = key
+            interactionDeniedBackend = nil
+        }
+    }
+
+    // Only the authenticated, explicit import command can enter this path, before boot.
+    func importIndependentKey() throws -> Data? {
+        try lock.withLock {
+            if let key = cachedKeys[.loginKeychain] { return key }
+            guard SecKeychainSetUserInteractionAllowed(true) == errSecSuccess else { throw AgentVaultError.keychainLocked }
+            defer { if SecKeychainSetUserInteractionAllowed(false) != errSecSuccess { exit(1) } }
+            return try loadKeyLocked(for: .loginKeychain, interactive: true)
+        }
+    }
+
+    private func loadKeyLocked(for backend: AgentVaultWrappingKeyBackend, interactive: Bool = false) throws -> Data? {
         var query = try baseQuery(for: backend)
+        if !interactive { query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -341,6 +362,7 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
         if backend == .loginKeychain {
             query[kSecAttrLabel as String] = loginKeychainLabel
         }
+        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
             if let existing = try loadKeyLocked(for: backend) { return existing }
@@ -386,6 +408,7 @@ public struct MacLegacyAgentKeychainReader: AgentLegacySecretReader {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -554,9 +577,23 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         wrappingKeys.isInteractionDenied
     }
 
-    /// Non-secret compatibility check (0 Keychain calls, 0 decryptions).
-    /// Fails closed on signing-boundary violations, vault corruption, or attempted downgrade from a Data Protection
-    /// Keychain vault to an ad-hoc/unprovisioned helper build.
+    /// Authenticate every installed slot before accepting or exporting a key.
+    func verifyAgentKey(_ key: Data) throws {
+        try withExclusiveFileLock {
+            let doc = try loadDocumentLocked()
+            guard key.count == 32,
+                  try verifyCompatibilityLocked(doc: doc, fileExists: FileManager.default.fileExists(atPath: url.path)) == .loginKeychain
+            else { throw AgentVaultError.authenticationFailed }
+            for (slot, entry) in doc.entries {
+                try validateService(entry.service)
+                guard slot == Self.slotKey(service: entry.service, account: entry.account) else {
+                    throw AgentVaultError.authenticationFailed
+                }
+                _ = try open(entry: entry, expectedService: entry.service, expectedAccount: entry.account, wrappingKey: key)
+            }
+        }
+    }
+
     public func checkCompatibility() throws {
         try withExclusiveFileLock {
             let fileExists = FileManager.default.fileExists(atPath: url.path)

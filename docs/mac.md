@@ -16,12 +16,12 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (267) |
+| Version | 0.1.0 (269) |
 | Minimum macOS | 15.0 |
 | CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
 | Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed nested companion app `Contents/Helpers/AmbulandoAgentHost.app` (launched via LaunchServices and self-registered as a login item via `SMAppService.mainApp`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution. Bundled automatically by the Xcode `Local agent helper` build phase in Debug, Release, and Test builds as well as `scripts/mac-install.sh`. |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated); local agent host state under `~/Library/Application Support/AmbulandoLocalAgent/` |
-| Keychain & encrypted vaults | Split encrypted local vaults (builds 266–267): `Identity/mac-secrets-vault.v1.json` (human app) and `~/Library/Application Support/AmbulandoLocalAgent/vault/agent-secrets-vault.v1.json` (agent host), each encrypted with AES-256-GCM + HKDF-SHA256 binding `(domain, service, account, metadata)` under its own device-only random wrapping key. Provisioned builds store the wrapping key in the macOS Data Protection Keychain (separate access groups per bundle, 0 prompts across rebuilds); ordinary local ad-hoc / unprovisioned builds store one wrapping key per bundle in the macOS login Keychain with default per-executable ACLs (no plaintext, no unrestricted ACLs, no silent downgrade of existing Data Protection Keychain vaults). Legacy login-keychain items remain untouched for recovery after one-time verified migration. |
+| Keychain & encrypted vaults | The personal and agent vaults use separate AES-256-GCM keys. On local ad-hoc builds, personal unlock grants the helper its own key in memory. Provisioned builds use separate Data Protection Keychain access groups. See [local agent recovery](mac-local-agent.md#helper-vault-recovery). |
 
 Source build 232 adds the WP1–WP2 integrated local-agent foundation ([Local Agent Contracts v1](local-agent-contracts-v1.md)): reusable `AmbulandoLocalAgent` Swift package + separately signed companion host `AmbulandoAgentHost` bundling actual `@earendil-works/pi-durable@1.5.0` (`LocalAgentRuntime/`), automatic start/reconnect on launch, wake, and network return, durable explicit Stop, kernel-enforced internet-off (`off` / `always` / `24h` / `7d` with revocation) and read-only folder boundaries, account-free BYO OpenRouter and CLI SDK (Claude Code / Codex) adapters, frozen `ai-service-v1` managed Tinfoil relay seam, and strict NIP-98 `agent_notifications.v1` intake, kind-33358 verification, persist-before-ack dedupe, and durable outbox/reconciliation. Pete pulls GitHub `main` and builds locally; source delivery does not establish MacBook installation or live acceptance.
 
@@ -182,21 +182,21 @@ Signing: `AMBULANDO_SIGN_IDENTITY` if set (display name, 40-character SHA-1 hash
 signing certificate is installed. Only the identity's public certificate metadata (name, SHA-1 hash, and Subject `OU` Team
 ID) is read; no private keys are exported.
 
-**Encrypted local vaults and signing modes (Mac build 267):**
+**Encrypted local vaults and signing modes (Mac build 269):**
 both `Ambulando.app` and `AmbulandoAgentHost.app` store their secrets in separate AES-256-GCM encrypted local vaults
 (`Identity/mac-secrets-vault.v1.json` and `~/Library/Application Support/AmbulandoLocalAgent/vault/agent-secrets-vault.v1.json`),
 each wrapped by a single device-only random 256-bit key:
 
 - **Ordinary local ad-hoc / unprovisioned install (default when no Apple certificate or profiles are present):**
   `zsh scripts/mac-install.sh` builds, signs (ad-hoc `-`, or local certificate without profiles), verifies, and installs
-  both `Ambulando.app` and `AmbulandoAgentHost.app` with **no Apple developer provisioning required**. Each bundle keeps
-  one device-only wrapping key in the macOS login Keychain (`kSecAttrSynchronizable: false`,
-  `WhenUnlockedThisDeviceOnly`, default per-executable macOS ACL — never plaintext and never an unrestricted Keychain ACL).
-  - **Prompt expectations (ad-hoc):** one final round of legacy Keychain approvals during first migration from build ≤265
-    (legacy items stay untouched for recovery); **0 prompts** on subsequent relaunches of the same build; **at most 1**
-    Keychain prompt for `Ambulando.app` (`"Ambulando Personal Vault Key"`) after an ad-hoc rebuild (when its CDHash
-    changes), and — only if local agents are enabled — **at most 1** separate prompt for `AmbulandoAgentHost.app`
-    (`"Ambulando Local Agent Vault Key"`) regardless of how many agents or API keys exist.
+  both `Ambulando.app` and `AmbulandoAgentHost.app` with **no Apple developer provisioning required**.
+  The personal vault uses a device-only login Keychain key with the default executable ACL. It stores the independent
+  agent key in an authenticated, insert-only slot. The app supplies only that key to its verified companion.
+  - **After an ad-hoc upgrade**, only the personal key can request automatic approval, once per app process.
+    Cancelling, polling or retrying the helper cannot cause a second automatic request. A deliberate PIN unlock can retry.
+  - If macOS requires permission to read the original agent key, choose **Agents → On this Mac → Import previous
+    local agent key…**. This separate action may request Keychain approval. Cancelling leaves the agent vault and
+    original Keychain items intact. Keep them for recovery. See [agent startup and migration](mac-local-agent.md#helper-vault-recovery).
 - **Provisioned Data Protection Keychain install (automatic when a stable signing identity AND both valid macOS
   provisioning profiles are present, or strictly enforced via `--require-dp-keychain`):**
   embeds separate `Contents/embedded.provisionprofile` files and isolates each bundle to its own Data Protection Keychain
@@ -337,10 +337,10 @@ The isolated Mac Test launcher check uses the actual AppKit/SwiftUI presentation
 - **Sections:** each section keeps its open record and path when you switch, but only the visible section is drawn, so
   a list's scroll position starts at the top again (on the iPhone it is kept). Drafts are kept either way.
 - **Keychain and staying unlocked:** as on the iPhone, after you enter your PIN the app stays unlocked across relaunch
-  by keeping the session key until **Lock now**, removing the identity or disconnecting. On the Mac (builds 266–267), the
+  by keeping the session key until **Lock now**, removing the identity or disconnecting. On the Mac, the
   human app's `device-secret`, `session`, and `background-read` slots live inside its own encrypted local vault
   (`Identity/mac-secrets-vault.v1.json`) wrapped by one device-only random key in the macOS Data Protection Keychain
-  (when provisioned) or one per-bundle login Keychain key with default per-executable ACLs (on ordinary local ad-hoc
+  (when provisioned) or a personal login Keychain key with default per-executable ACLs (on ordinary local ad-hoc
   builds), always separate from the companion helper's vault and key. Status checks inspect only non-secret vault metadata
   without reading secrets. PIN protection, trusted-session resume, durable lock/revocation markers (`session.revoked`,
   `background-read.revoked`), and background-reader policy rules remain unchanged. Use **Lock now** (⇧⌘L) when you

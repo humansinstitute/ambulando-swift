@@ -793,13 +793,16 @@ final class AppModel {
             #if os(macOS)
             if let macVault = macIdentityVault {
                 try macVault.vault.checkCompatibility()
+                try await Task.detached(priority: .userInitiated) {
+                    try macVault.vault.retryPersonalUnlock()
+                }.value
                 macVault.vault.resetMigrationCircuitBreaker()
                 if macVault.vault.signingStatus().isReady,
                    (!macVault.vault.isMigrationComplete()
                     || (macVault.vault.storedBackend() == .loginKeychain && macVault.vault.signingStatus().isDataProtectionReady)) {
                     let identityDir = ProductionStorage.vaultURL(fixture?.directory ?? Self.dataDirectory).deletingLastPathComponent()
                     await Task.detached(priority: .userInitiated) {
-                        _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
+                        _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir, reader: MacLegacyLoginKeychainReader(interactive: true))
                     }.value
                 }
             }

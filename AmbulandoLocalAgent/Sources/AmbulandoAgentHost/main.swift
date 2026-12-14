@@ -1,5 +1,6 @@
 import AmbulandoLocalAgent
 import Foundation
+import Security
 
 private func defaultPrivateRoot() -> URL {
     if let override = ProcessInfo.processInfo.environment["AMBULANDO_AGENT_HOME"], !override.isEmpty {
@@ -12,6 +13,7 @@ private func defaultPrivateRoot() -> URL {
 @main
 struct AmbulandoAgentHostMain {
     static func main() async {
+        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { exit(1) }
         let args = Array(CommandLine.arguments.dropFirst())
         let root = defaultPrivateRoot()
         let encoder = JSONEncoder()
@@ -42,17 +44,6 @@ struct AmbulandoAgentHostMain {
                 }
             }
 
-            if args.contains("--keychain-test-write") {
-                guard let idx = args.firstIndex(of: "--keychain-test-write"), args.count > idx + 3 else {
-                    fputs("Usage: --keychain-test-write <service> <account> <value>\n", stderr)
-                    exit(2)
-                }
-                let store = EncryptedLocalAgentSecretStore(hostRoot: root)
-                try store.upsert(service: args[idx + 1], account: args[idx + 2], data: Data(args[idx + 3].utf8))
-                print("WRITTEN")
-                exit(0)
-            }
-
             if args.contains("--keychain-test-delete") {
                 guard let idx = args.firstIndex(of: "--keychain-test-delete"), args.count > idx + 2 else {
                     fputs("Usage: --keychain-test-delete <service> <account>\n", stderr)
@@ -65,7 +56,8 @@ struct AmbulandoAgentHostMain {
             }
 
             let diagnosticFlags: Set<String> = ["--probe", "--health"]
-            let secretStore = EncryptedLocalAgentSecretStore(hostRoot: root)
+            let keys = AgentDataProtectionWrappingKeyStore()
+            let secretStore = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: keys)
             if args.contains(where: diagnosticFlags.contains) {
                 let migration = secretStore.migrateLegacyAgents(hostRoot: root)
                 if let paused = migration.pausedReason {
@@ -93,6 +85,10 @@ struct AmbulandoAgentHostMain {
             }
 
             // Default / --daemon mode: boot engine, start authenticated IPC control server, run until SIGTERM/SIGINT.
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let lease = open(root.appendingPathComponent("host.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard lease >= 0, flock(lease, LOCK_EX | LOCK_NB) == 0 else { exit(1) }
+            try AgentKeyChannel.prepare(root: root, store: secretStore, keys: keys)
             let descriptorURL = root.appendingPathComponent("control-endpoint.json")
             // One engine per configured agent (own identity, base folder, provider and grants); the original agent keeps the host root.
             let baseParent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ambulando", isDirectory: true)

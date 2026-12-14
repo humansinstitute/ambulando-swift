@@ -204,7 +204,7 @@ if [[ $DPK_MODE == enabled ]]; then
     print "    Data Protection Keychain enabled for helper (isolated access group: $DPK_ACCESS_GROUP)"
 else
     print "    Ad-hoc/unprovisioned helper signing ($DPK_REASON)."
-    print "    Helper uses its own encrypted local vault wrapped by one per-bundle login Keychain key (never downgrades existing Data Protection Keychain vaults)."
+    print "    Personal unlock supplies the separate agent vault key in memory. Existing Data Protection Keychain vaults cannot be downgraded."
 fi
 codesign --force --options runtime $timestamp \
     --identifier "studio.otherstuff.ambulando.mac.agent-host" \

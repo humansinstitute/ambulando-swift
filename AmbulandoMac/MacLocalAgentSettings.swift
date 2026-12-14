@@ -80,6 +80,11 @@ struct MacLocalAgentSettingsSection: View {
                 LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
             }
+            if agent.needsAgentImport {
+                Text("The previous agent key needs separate Keychain approval. Import it once to keep your existing agents and credentials.")
+                Button("Import previous local agent key…") { Task { await agent.exchangeAgentKey(userImport: true) } }
+                    .disabled(!model.isUnlocked || agent.exchangingKey || agent.busy)
+            }
             if let error = agent.lastError { errorRow(error) }
             if let notice = agent.notice { Text(notice).font(.amb(.caption)).foregroundStyle(.secondary) }
             HStack {

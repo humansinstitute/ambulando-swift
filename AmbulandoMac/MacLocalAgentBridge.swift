@@ -7,7 +7,7 @@ import ServiceManagement
 /// WP1 -> WP6 bridge inside the sandboxed Mac app: launches the bundled companion helper app through LaunchServices (a sandboxed
 /// app cannot register an unsandboxed LaunchAgent), has the helper register itself as a login item, finds its authenticated
 /// loopback endpoint, and mirrors its persisted state (connection, grants, provider, enrolments, jobs) for the
-/// Settings "Local agent" section. The app holds no agent keys, provider secrets or run state of its own; it only asks the host.
+/// Settings "Local agent" section. The personal vault protects only the separate agent wrapping key.
 @MainActor
 @Observable
 final class MacLocalAgentBridge {
@@ -52,7 +52,7 @@ final class MacLocalAgentBridge {
     private(set) var connectedHelperBundlePath: String?
     private var rootClient: LocalAgentHostClient?
     private var clientPort: UInt16 = 0
-    private var replacedStaleHelper = false
+    private var replacingStaleHelper = false
     /// Every agent-scoped action addresses the selected agent; nil is the original Mac agent (Settings > Local agent).
     private(set) var selectedAgentId: String?
     private(set) var agents: [LocalAgentSummary] = []
@@ -113,9 +113,29 @@ final class MacLocalAgentBridge {
         return false
     }
 
+    // Only on a version/path mismatch. A background job may belong to an
+    // agent other than the one selected in the current window.
+    private func helperHasRunningWork(_ helper: LocalAgentHostClient) async -> Bool {
+        if taskRunning || state?.recentJobs.contains(where: { $0.status == "running" }) == true { return true }
+        for row in agents where row.id != selectedAgentId {
+            let snapshot = try? await helper.scoped(to: row.id).state()
+            if snapshot?.recentJobs.contains(where: { $0.status == "running" }) == true { return true }
+        }
+        return false
+    }
+
     private func replaceStaleHelperIfNeeded() async {
-        guard needsStaleHelperReplacement, let staleClient = rootClient else { return }
-        replacedStaleHelper = true
+        guard !replacingStaleHelper, needsStaleHelperReplacement, let staleClient = rootClient else { return }
+        replacingStaleHelper = true
+        defer { replacingStaleHelper = false }
+        let originalPort = clientPort
+        while await helperHasRunningWork(staleClient) {
+            guard optedIn, !Task.isCancelled, clientPort == originalPort, needsStaleHelperReplacement else { return }
+            try? await Task.sleep(for: .seconds(2))
+            await refresh()
+        }
+        guard optedIn, !Task.isCancelled, clientPort == originalPort, needsStaleHelperReplacement,
+              personalModel?.isUnlocked != false else { return }
         let stalePort = clientPort
         try? await staleClient.quitHelper()
         // Wait briefly for the previous helper process to release control-endpoint.json before launching this bundle's helper.
@@ -155,7 +175,7 @@ final class MacLocalAgentBridge {
 
     /// Opt in: start the helper, wait for it to publish its endpoint, ask it to start at login, then clear any earlier Stop.
     func turnOn() async {
-        guard !busy else { return }
+        guard !busy, !replacingStaleHelper else { return }
         busy = true; defer { busy = false }
         UserDefaults.standard.set(true, forKey: Self.optedInKey)
         lastError = nil; notice = nil
@@ -167,6 +187,7 @@ final class MacLocalAgentBridge {
             await launchHelper()
             await waitForHost(seconds: 20)
         }
+        if needsAgentImport { startPolling(); return }
         guard let rootClient else {
             if lastError == nil { lastError = "The agent helper did not start within 20 seconds. Check that it can run (Node 22.19+ is bundled; see Console for AmbulandoAgentHost)." }
             startPolling(); return
@@ -195,6 +216,7 @@ final class MacLocalAgentBridge {
 
     /// Stop the helper, remove it from Login Items and forget the opt-in. Agent data and Keychain items remain on this Mac.
     func removeHelper() async {
+        needsAgentImport = false
         UserDefaults.standard.set(false, forKey: Self.optedInKey)
         if let rootClient {
             if let client { _ = try? await client.stop() }
@@ -212,6 +234,45 @@ final class MacLocalAgentBridge {
 
     // MARK: Observation
 
+    @ObservationIgnored private weak var personalModel: AppModel?
+    private(set) var needsAgentImport = false
+    private(set) var exchangingKey = false
+    private var activating = false
+
+    func bindPersonalUnlock(_ model: AppModel) {
+        personalModel = model
+        if model.isUnlocked { activate() }
+        else { observe() }
+    }
+
+    func exchangeAgentKey(userImport: Bool = false) async {
+        guard !exchangingKey, optedIn, userImport || !needsAgentImport,
+              personalModel?.isUnlocked == true, let personal = personalModel?.macIdentityVault,
+              let root = Self.hostRoot(), FileManager.default.fileExists(atPath: root.appendingPathComponent("key.sock").path)
+        else { return }
+        exchangingKey = true
+        defer { exchangingKey = false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try AgentKeyChannel.unlock(root: root, helper: Self.helperAppURL, userImport: userImport,
+                                           read: personal.agentKey, save: personal.preserveAgentKey)
+            }.value
+            needsAgentImport = false
+            lastError = nil
+            if userImport {
+                await waitForHost(seconds: 20)
+                if optedIn, let rootClient { loginItem = try? await rootClient.setLoginItem(enabled: true) }
+            }
+        } catch AgentKeyChannel.Failure.needsImport {
+            needsAgentImport = true
+            if userImport { lastError = "The previous key could not be imported. Your credentials are unchanged." }
+        } catch AgentKeyChannel.Failure.unavailable {
+            // The host may still be binding or may already have finished booting.
+        } catch {
+            lastError = "Could not verify the local agent or unlock its vault. Your credentials have been kept."
+        }
+    }
+
     /// Called when the app launches or Settings opens. Reconnects to an already-running helper and, if the owner opted in,
     /// starts this bundle's helper when none is answering (including after a stale control-endpoint.json or app upgrade).
     func activate() {
@@ -221,14 +282,16 @@ final class MacLocalAgentBridge {
         refreshRegistrationStatus()
         guard optedIn else { reachability = Self.loadDescriptor() == nil ? .notStarted : .unknown; if Self.loadDescriptor() != nil { startPolling() }; return }
         startPolling()
-        guard bundleProblem == nil, !busy else { return }
+        guard bundleProblem == nil, !busy, !activating else { return }
+        activating = true
         Task {
+            defer { activating = false }
             await refresh()
             guard optedIn, bundleProblem == nil, !busy else { return }
             if reachability != .connected {
                 await launchHelper()
                 await waitForHost(seconds: 20)
-            } else if !replacedStaleHelper, needsStaleHelperReplacement {
+            } else if needsStaleHelperReplacement {
                 await replaceStaleHelperIfNeeded()
                 if let rootClient { loginItem = try? await rootClient.setLoginItem(enabled: true) }
                 await refresh()
@@ -250,6 +313,7 @@ final class MacLocalAgentBridge {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
+                await self?.exchangeAgentKey()
                 await self?.refresh(coalescing: true)
                 try? await Task.sleep(for: .seconds(2))
             }
@@ -260,6 +324,8 @@ final class MacLocalAgentBridge {
 
     private func waitForHost(seconds: Int) async {
         for _ in 0..<(seconds * 4) {
+            await exchangeAgentKey()
+            if needsAgentImport { return }
             await refresh()
             if reachability == .connected { return }
             try? await Task.sleep(for: .milliseconds(250))

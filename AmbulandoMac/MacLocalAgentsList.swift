@@ -150,7 +150,11 @@ struct MacLocalAgentsSection: View {
             Text(helperTitle).font(.amb(.subheadline).weight(.semibold))
             if let detailText = helperDetail { Text(detailText).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).fixedSize(horizontal: false, vertical: true) }
             if let error = agent.lastError { Text(error).font(.amb(.footnote)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
-            if agent.bundleProblem == nil {
+            if agent.needsAgentImport {
+                Button("Import previous local agent key…") { Task { await agent.exchangeAgentKey(userImport: true) } }
+                    .disabled(!model.isUnlocked || agent.exchangingKey || agent.busy)
+                    .accessibilityIdentifier("agents.local.importKey")
+            } else if agent.bundleProblem == nil {
                 HStack {
                     if agent.registrationStatus == .requiresApproval { Button("Open Login Items") { agent.openLoginItems() } }
                     Button(agent.optedIn ? "Try again" : "Turn on agents") { Task { await agent.turnOn() } }
@@ -165,11 +169,15 @@ struct MacLocalAgentsSection: View {
 
     private var helperTitle: String {
         if agent.bundleProblem != nil { return "Agents can't run in this build" }
+        if agent.needsAgentImport { return "Import your previous agent key" }
         return agent.optedIn ? "Starting agents…" : "Agents are off"
     }
 
     private var helperDetail: String? {
         if let problem = agent.bundleProblem { return problem }
+        if agent.needsAgentImport {
+            return "Your previous key needs separate Keychain approval. Import it once to keep your agents and credentials."
+        }
         if agent.registrationStatus == .requiresApproval { return "Allow Ambulando Agent in System Settings > General > Login Items & Extensions to start agents at login." }
         return agent.optedIn ? nil : "Turn on agents to run them on this Mac."
     }

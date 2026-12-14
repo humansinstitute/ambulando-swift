@@ -18,5 +18,10 @@
 	<array>
 		<string>/Library/Application Support/AmbulandoLocalAgent/</string>
 	</array>
+	<!-- Connect only to the authenticated bootstrap socket. No host file write access. -->
+	<key>com.apple.security.temporary-exception.sbpl</key>
+	<array>
+		<string>(allow network-outbound (home-literal "/Library/Application Support/AmbulandoLocalAgent/key.sock"))</string>
+	</array>
 </dict>
 </plist>

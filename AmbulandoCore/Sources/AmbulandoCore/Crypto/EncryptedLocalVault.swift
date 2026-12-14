@@ -166,6 +166,20 @@ public struct MacCodeSigningPrerequisiteChecker: VaultSigningPrerequisiteChecker
     }
 }
 
+/// Process-wide, including replacement stores, duplicate-item races and cache eviction.
+final class PersonalPromptBudget: @unchecked Sendable {
+    static let shared = PersonalPromptBudget()
+    private let lock = NSLock()
+    private var available = true
+
+    func claim() -> Bool {
+        lock.withLock {
+            defer { available = false }
+            return available
+        }
+    }
+}
+
 /// Device-only 256-bit wrapping key storage backing an encrypted local vault.
 public protocol VaultWrappingKeyStore: Sendable {
     func signingStatus() -> VaultSigningStatus
@@ -303,8 +317,26 @@ public final class DataProtectionKeychainWrappingKeyStore: VaultWrappingKeyStore
         return try loadKeyLocked(for: backend)
     }
 
-    private func loadKeyLocked(for backend: VaultWrappingKeyBackend) throws -> Data? {
+    // A PIN action retries here, synchronously under the store lock. Never leave
+    // an interactive grant for a background reader to claim later.
+    fileprivate func retryPersonalUnlock() throws {
+        try lock.withLock {
+            guard cachedKeys[.loginKeychain] == nil else { return }
+            guard try loadKeyLocked(for: .loginKeychain, explicit: true) != nil else {
+                throw LocalVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+            }
+            interactionDeniedBackend = nil
+        }
+    }
+
+    private func loadKeyLocked(for backend: VaultWrappingKeyBackend, explicit: Bool = false) throws -> Data? {
         var query = try baseQuery(for: backend)
+        #if os(macOS)
+        if backend == .loginKeychain {
+            let first = PersonalPromptBudget.shared.claim()
+            if !first && !explicit { throw LocalVaultError.keychainLocked }
+        }
+        #endif
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -348,6 +380,9 @@ public final class DataProtectionKeychainWrappingKeyStore: VaultWrappingKeyStore
         if backend == .loginKeychain {
             query[kSecAttrLabel as String] = loginKeychainLabel
         }
+        #if os(macOS)
+        if backend == .loginKeychain { query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+        #endif
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
             if let existing = try loadKeyLocked(for: backend) { return existing }
@@ -384,10 +419,11 @@ public protocol LegacyKeychainSecretReader: Sendable {
 
 /// Reads legacy file-based login Keychain generic passwords (without `kSecUseDataProtectionKeychain`).
 public struct MacLegacyLoginKeychainReader: LegacyKeychainSecretReader {
-    public init() {}
+    private let interactive: Bool
+    public init(interactive: Bool = false) { self.interactive = interactive }
 
     public func readLegacySecret(service: String, account: String) -> LegacySecretReadResult {
-        let query: [String: Any] = [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
@@ -395,6 +431,9 @@ public struct MacLegacyLoginKeychainReader: LegacyKeychainSecretReader {
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
+        #if os(macOS)
+        if !interactive { query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+        #endif
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         switch status {
@@ -530,6 +569,12 @@ public final class EncryptedLocalVault: @unchecked Sendable {
 
     public func signingStatus() -> VaultSigningStatus {
         wrappingKeys.signingStatus()
+    }
+
+    public func retryPersonalUnlock() throws {
+        if storedBackend() == .loginKeychain {
+            try (wrappingKeys as? DataProtectionKeychainWrappingKeyStore)?.retryPersonalUnlock()
+        }
     }
 
     public func clearCachedWrappingKey() {
@@ -1317,6 +1362,17 @@ public final class EncryptedLocalVault: @unchecked Sendable {
 /// Factory and migration coordinator for the Mac app's human-identity encrypted local vault.
 /// Strictly isolated from `studio.otherstuff.ambulando.mac.agent-host.*` services.
 public final class MacIdentityVaultStore: Sendable {
+    private static let agentService = "studio.otherstuff.ambulando.mac.personal.agent-envelope.v1"
+    public func agentKey() throws -> Data? {
+        try vault.read(service: Self.agentService, account: "agent-host")
+    }
+
+    public func preserveAgentKey(_ key: Data) throws {
+        guard key.count == 32 else { throw LocalVaultError.authenticationFailed }
+        try vault.write(service: Self.agentService, account: "agent-host", plaintext: key, allowOverwrite: false)
+        guard try agentKey() == key else { throw LocalVaultError.authenticationFailed }
+    }
+
     public let vault: EncryptedLocalVault
     public let vaultSecretService: String
     public let sessionService: String
@@ -1342,7 +1398,7 @@ public final class MacIdentityVaultStore: Sendable {
         self.vault = EncryptedLocalVault(
             url: vaultURL,
             domain: "ambulando.mac-app.v1:\(bundleIdentifier)",
-            allowedServices: [vaultSecretService, sessionService, backgroundReadService],
+            allowedServices: [vaultSecretService, sessionService, backgroundReadService, Self.agentService],
             wrappingKeys: wrapping
         )
     }

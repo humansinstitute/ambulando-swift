@@ -43,7 +43,9 @@ struct AmbulandoMacApp: App {
                 delegate.model.markFirstFrame()
                 delegate.model.sceneDidBecomeActive()
             }
-            .task { delegate.ui.localAgent.activate() }
+            .task(id: delegate.model.isUnlocked) {
+                delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
+            }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
             .task { await delegate.model.start() }
     }

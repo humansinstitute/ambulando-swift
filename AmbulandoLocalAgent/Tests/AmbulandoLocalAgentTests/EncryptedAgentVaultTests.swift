@@ -525,6 +525,47 @@ final class EncryptedAgentVaultTests: XCTestCase {
 
     // MARK: - Ad-Hoc Helper Mode, Anti-Downgrade & Verified Upgrade to DPK
 
+    func testAgentBootstrapPromptCountsAndCommitBarrier() throws {
+        let old = Data(repeating: 13, count: 32)
+        var prompts = 0
+        var reads = 0
+        func exchange(_ bytes: Data, existing: Bool = true, denied: Bool = false) throws -> Data {
+            var pair: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw AgentKeyChannel.Failure.unavailable }
+            defer { pair.forEach { close($0) } }
+            _ = bytes.withUnsafeBytes { send(pair[0], $0.baseAddress, $0.count, 0) }
+            shutdown(pair[0], SHUT_WR)
+            return try AgentKeyChannel.exchange(pair[1], existing: existing, silent: {
+                reads += 1
+                if denied { throw AgentVaultError.keychainLocked }
+                return existing ? old : nil
+            }, interactive: {
+                prompts += 1
+                if denied { throw AgentVaultError.keychainLocked }
+                return old
+            }, verify: { key in
+                if existing && key != old { throw AgentVaultError.authenticationFailed }
+            })
+        }
+
+        // Automatic export waits for a verified personal-vault write before boot.
+        for _ in 0..<8 { XCTAssertThrowsError(try exchange(Data([2]), denied: true)) }
+        XCTAssertThrowsError(try exchange(Data([2]))) // disconnected before commit
+        XCTAssertEqual(try exchange(Data([2, 5])), old)
+        XCTAssertEqual(try exchange(Data([2, 5]), existing: false).count, 32)
+        XCTAssertEqual(prompts, 0)
+        XCTAssertThrowsError(try exchange(Data([3]), denied: true))
+        XCTAssertEqual(prompts, 1)
+        XCTAssertEqual(try exchange(Data([3, 5])), old)
+        XCTAssertEqual(prompts, 2)
+        let before = reads
+        XCTAssertEqual(try exchange(Data([1]) + old), old)
+        XCTAssertThrowsError(try exchange(Data([1]) + Data(repeating: 14, count: 32)))
+        XCTAssertThrowsError(try exchange(Data([1, 2])))
+        XCTAssertEqual(reads, before)
+        XCTAssertEqual(prompts, 2)
+    }
+
     func testAdHocHelperVaultRefusesDPKDowngradeAndSupportsVerifiedUpgrade() throws {
         let root = try makeTempDir("agent-adhoc-upgrade")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -546,6 +587,11 @@ final class EncryptedAgentVaultTests: XCTestCase {
         XCTAssertEqual(try adHocStore.read(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter"), apiKey)
 
         let beforeUpgradeBytes = try Data(contentsOf: adHocStore.url)
+
+        let migratedKey = try XCTUnwrap(sharedWrapping.storedKey(for: .loginKeychain))
+        try adHocStore.verifyAgentKey(migratedKey)
+        XCTAssertThrowsError(try adHocStore.verifyAgentKey(Data(repeating: 0, count: 32)))
+        XCTAssertEqual(try Data(contentsOf: adHocStore.url), beforeUpgradeBytes)
 
         // Provisioned helper build with denied login Keychain -> fails cleanly without modifying vault!
         sharedWrapping.setSigningStatus(.ready(

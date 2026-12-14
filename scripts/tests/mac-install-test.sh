@@ -444,6 +444,8 @@ run
 check "succeeds ad-hoc without cert or profiles" [ $RC -eq 0 ]
 check "reports ad-hoc signing" has "no Developer ID Application or Apple Development identity found"
 check "reports ad-hoc local vault mode" has "Signing mode: Ad-hoc local build (no Apple provisioning)"
+check "one automatic approval across app and helper" has "At most one automatic Keychain approval"
+check "separate import is explicit" has "Previous agent keys may require explicit import"
 check "signs app ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app"
 check "signs helper ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app"
 check "app has no DPK keychain-access-groups" called "ENTITLEMENTS[Ambulando.app]=none"

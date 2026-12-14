@@ -194,6 +194,39 @@ final class EncryptedLocalVaultTests: XCTestCase {
         )
     }
 
+    func testOneAutomaticPromptAcrossRacesFailuresAndRetries() {
+        let budget = PersonalPromptBudget()
+        let approvals = DispatchSemaphore(value: 0)
+        DispatchQueue.concurrentPerform(iterations: 128) { _ in
+            if budget.claim() { approvals.signal() } // simulate cancellation before caching
+        }
+        XCTAssertEqual(approvals.wait(timeout: .now()), .success)
+        XCTAssertEqual(approvals.wait(timeout: .now()), .timedOut)
+        XCTAssertFalse(budget.claim())
+    }
+
+    func testSeparateAgentEnvelopeIsInsertOnlyAndCannotUnlockPersonalData() throws {
+        let dir = temporaryDirectory("agent-envelope")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let status = VaultSigningStatus.loginKeychainOnly(bundleIdentifier: "studio.otherstuff.ambulando.mac", reason: "test")
+        let keys = SyntheticWrappingKeyStore(loginKey: Data(repeating: 81, count: 32), status: status)
+        let personal = makeVault(dir: dir, wrapping: keys)
+        let agent = Data(repeating: 82, count: 32)
+        try personal.vaultSecrets.write(Data(repeating: 83, count: 32))
+        XCTAssertNil(try personal.agentKey())
+        XCTAssertThrowsError(try personal.preserveAgentKey(Data()))
+        try personal.preserveAgentKey(agent)
+        XCTAssertThrowsError(try personal.preserveAgentKey(Data(repeating: 84, count: 32)))
+        XCTAssertEqual(try makeVault(dir: dir, wrapping: keys).agentKey(), agent)
+        let bytes = try Data(contentsOf: ProductionStorage.macSecretsVaultURL(dir))
+        XCTAssertNil(bytes.range(of: agent))
+        XCTAssertNil(bytes.range(of: agent.base64EncodedData()))
+        let wrong = makeVault(dir: dir, wrapping: SyntheticWrappingKeyStore(loginKey: agent, status: status))
+        XCTAssertThrowsError(try wrong.vaultSecrets.read())
+        XCTAssertThrowsError(try wrong.agentKey())
+        XCTAssertEqual(try personal.vaultSecrets.read(), Data(repeating: 83, count: 32))
+    }
+
     // MARK: - Authenticated Encryption, AAD Binding & Isolation
 
     func testAuthenticatedEncryptionBindsDomainServiceAccountAndMetadata() throws {
