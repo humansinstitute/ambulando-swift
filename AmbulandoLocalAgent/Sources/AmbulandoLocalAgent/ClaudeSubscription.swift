@@ -1,0 +1,36 @@
+import Foundation
+import Security
+
+enum ClaudeSubscription {
+    static let key = "CLAUDE_CODE_OAUTH_TOKEN"
+
+    static func token(saved: String?, managed: @autoclosure () -> String?) -> String? {
+        func clean(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+        return clean(saved) ?? clean(managed())
+    }
+
+    static func official(_ url: URL) -> Bool {
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        let rule = #"anchor apple generic and identifier "com.anthropic.claude-code" and certificate leaf[subject.OU] = "Q6L2SF6YDW" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#
+        let flags = SecCSFlags(rawValue: 0)
+        guard SecStaticCodeCreateWithPath(url as CFURL, flags, &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement) == errSecSuccess
+    }
+
+    static func environment(home: String, token: String) -> [String: String] {
+        ["HOME": home, "TMPDIR": home, "CLAUDE_CONFIG_DIR": home + "/.claude",
+         "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "TERM": "dumb",
+         "ANTHROPIC_BASE_URL": "https://api.anthropic.com", "DISABLE_AUTOUPDATER": "1",
+         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", key: token]
+    }
+
+    static func redact(_ text: String, token: String?) -> String {
+        guard let token else { return text }
+        return text.replacingOccurrences(of: token, with: "[redacted]")
+    }
+}

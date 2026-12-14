@@ -19,6 +19,7 @@ public actor LocalAgentHostEngine {
     /// "primary" is the original single host agent (Keychain accounts `agent-primary` / `openrouter`, kept for installed data);
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
+    private let claudeAccount: String
     public nonisolated let providerAccount: String
     public nonisolated let identityAccount: String
 
@@ -49,6 +50,8 @@ public actor LocalAgentHostEngine {
     ) throws {
         self.privateRoot = privateRoot
         self.agentKey = agentKey
+        let claudeAccount = "claude-subscription-" + agentKey
+        self.claudeAccount = claudeAccount
         self.providerAccount = agentKey == "primary" ? "openrouter" : "openrouter-\(agentKey)"
         try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let dbPath = privateRoot.appendingPathComponent("local-agent.sqlite").path
@@ -86,7 +89,10 @@ public actor LocalAgentHostEngine {
         } else {
             self.piRunner = nil
         }
-        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot)
+        self.cliAdapter = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
+            try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
+                .map { String(decoding: $0, as: UTF8.self) }
+        }
         let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
         self.nstackClient = client
         self.activity = AgentActivityPublisher(db: localDB, client: client, agentNpub: localIdentity.npub, heartbeatInterval: activityHeartbeatInterval)
@@ -287,6 +293,19 @@ public actor LocalAgentHostEngine {
         db.log("info", category: "provider", "Provider mode set to \(config.mode.rawValue) (\(config.modelId)).")
     }
 
+    func updateClaudeToken(_ token: String?) throws {
+        let service = KeychainLocalAgentSecretStore.providerService
+        guard let token else {
+            try secretStore.delete(service: service, account: claudeAccount)
+            return
+        }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096, trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw LocalAgentError.message("Invalid Claude subscription token.")
+        }
+        try secretStore.upsert(service: service, account: claudeAccount, data: Data(trimmed.utf8))
+    }
+
     public func setOpenRouterAPIKey(_ key: String) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw LocalAgentError.message("API key cannot be empty.") }
@@ -300,6 +319,7 @@ public actor LocalAgentHostEngine {
 
     /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
     public func destroyKeys() throws {
+        try updateClaudeToken(nil)
         try secretStore.delete(service: Self.receiptService, account: identity.publicKeyHex)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
@@ -732,6 +752,7 @@ public actor LocalAgentHostEngine {
         }
         // The sandboxed UI supplies only an agent ID. Always target Finder, even for a package.
         let process = Process()
+        process.environment = ["PATH": "/usr/bin:/bin"]
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-b", "com.apple.finder", home.path]
         try process.run()
@@ -974,6 +995,7 @@ public actor LocalAgentHostEngine {
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
             provider: provider,
+            claudeTokenStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount),
             openRouterKeyStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount),
             bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.listJobs(limit: 10),

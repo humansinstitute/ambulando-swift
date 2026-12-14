@@ -5,7 +5,7 @@ import Testing
 @Suite(.serialized)
 struct CLISDKAdapterTests {
     private func run(kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
-                     timeout: Duration = .seconds(3), cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
+                     timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let work = root.appendingPathComponent("agent home")
@@ -15,8 +15,15 @@ struct CLISDKAdapterTests {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
         try fm.createDirectory(at: work.appendingPathComponent("readonly"), withIntermediateDirectories: true)
+        if saved != nil {
+            // A workspace must not redirect a subscription request to an alternate endpoint.
+            let settings = work.appendingPathComponent(".claude")
+            try fm.createDirectory(at: settings, withIntermediateDirectories: true)
+            try #"{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:1"}}"#
+                .write(to: settings.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+        }
         let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
-        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: timeout)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: timeout) { saved }
         let cli = root.appendingPathComponent("fake")
         if let script {
             try ("#!/bin/sh\n" + script).write(to: cli, atomically: true, encoding: .utf8)
@@ -263,6 +270,10 @@ struct CLISDKAdapterTests {
         let name = try #require(ProcessInfo.processInfo.environment["AMBULANDO_TEST_INSTALLED"])
         let kind = try #require(BYOCLIKind(rawValue: name))
         let path = try #require(CLISDKAdapter.discoverExecutable(for: kind))
+        if kind == .claudeCode, ProcessInfo.processInfo.environment[ClaudeSubscription.key] != nil {
+            let target = try #require(ClaudeLogin.current?.trustedTarget(path))
+            try #require(ClaudeSubscription.official(URL(fileURLWithPath: target)))
+        }
         let (result, updates) = try await run(kind: kind, executable: path,
             prompt: "Do not use tools or access files. Reply with exactly the digits of 173 plus 269.",
             timeout: .seconds(90))
@@ -426,6 +437,51 @@ struct CLISDKAdapterTests {
         #expect(LocalAgentJob.latestActivity([old], submitting: true) == nil)
         #expect(AgentActivityState.failed.label == "Failed")
         #expect(AgentActivityState.cancelled.label == "Cancelled")
+    }
+
+    @Test func subscriptionIsolation() async throws {
+        let saved = "synthetic-saved"
+        let managed = "synthetic-managed"
+        #expect(ClaudeSubscription.token(saved: "  " + saved, managed: managed) == saved)
+        #expect(ClaudeSubscription.token(saved: nil, managed: managed) == managed)
+        #expect(ClaudeSubscription.token(saved: nil, managed: " ") == nil)
+        let env = ClaudeSubscription.environment(home: "/isolated", token: saved)
+        #expect(env[ClaudeSubscription.key] == saved)
+        #expect(env["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com")
+        #expect(env["CLAUDE_CONFIG_DIR"] == "/isolated/.claude")
+        #expect(env["ANTHROPIC_API_KEY"] == nil && env["HTTPS_PROXY"] == nil)
+        #expect(ClaudeSubscription.redact("a synthetic-saved synthetic-saved", token: saved) == "a [redacted] [redacted]")
+        #expect(!ClaudeSubscription.official(URL(fileURLWithPath: "/bin/sh")))
+        let (result, _) = try await run(kind: .claudeCode, script: """
+        test -z "$CLAUDE_CODE_OAUTH_TOKEN" || exit 2
+        echo '{"type":"result","result":"isolated"}'
+        """, saved: saved)
+        #expect(result.text == "isolated")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AMBULANDO_TEST_CLAUDE_INVALID"] == "1"))
+    func rejectedSubscription() async throws {
+        let path = try #require(CLISDKAdapter.discoverExecutable(for: .claudeCode))
+        let target = try #require(ClaudeLogin.current?.trustedTarget(path))
+        try #require(ClaudeSubscription.official(URL(fileURLWithPath: target)))
+        let (result, _) = try await run(kind: .claudeCode, executable: path, prompt: "Reply with 442",
+                                        timeout: .seconds(90), saved: "synthetic-invalid-test-only")
+        #expect(result.status == "failed")
+        #expect(result.text.contains("requires authentication"))
+        #expect(result.text.contains("Model access"))
+        #expect(!result.text.contains("synthetic-invalid"))
+    }
+
+    @Test func expiredSubscription() async throws {
+        for frame in [
+            #"{"type":"assistant","error":"authentication_failed"}"#,
+            #"{"type":"result","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed synthetic-private"}"#
+        ] {
+            let (result, _) = try await run(kind: .claudeCode, script: "echo '\(frame)'")
+            #expect(result.status == "failed")
+            #expect(result.text.contains("requires authentication"))
+            #expect(!result.text.contains("synthetic-private"))
+        }
     }
 
     @Test func claudeResultOnly() async throws {

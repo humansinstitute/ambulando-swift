@@ -605,6 +605,19 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
+    func updateClaudeToken(_ token: String?, for npub: String) async {
+        guard !busy, let client, agentNpub == npub, selectedAgent?.agentNpub == npub else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await client.updateClaudeToken(token)
+            lastError = nil
+        } catch {
+            lastError = "Could not update the Claude subscription token. Check the token and helper version."
+        }
+        await refresh()
+    }
+
     func saveOpenRouterKey(_ key: String) async {
         guard let client else { return }
         do { try await client.setOpenRouterKey(key); lastError = nil } catch { lastError = Self.describe(error) }

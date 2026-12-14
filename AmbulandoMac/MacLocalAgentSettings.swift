@@ -290,6 +290,11 @@ struct MacLocalAgentSettingsSection: View {
                         Text(kind.title).tag(kind)
                     }
                 }
+                if selected == .claudeCode {
+                    ClaudeSubscriptionSettings(stored: state.claudeTokenStored == true) { token in
+                        await agent.updateClaudeToken(token, for: state.health.agentNpub)
+                    }.id(state.health.agentNpub).disabled(agent.busy)
+                }
                 LabeledContent("Executable", value: provider.cliExecutablePath ?? "Automatic")
                 HStack {
                     Button("Choose executable…") {
@@ -579,6 +584,30 @@ private struct MacLocalAgentProfileSection: View {
     }
 }
 
+private struct ClaudeSubscriptionSettings: View {
+    let stored: Bool
+    let update: (String?) async -> Void
+    @State private var draft = ""
+
+    var body: some View {
+        LabeledContent("Subscription token", value: stored ? "Saved for this agent" : "None saved")
+        SecureField("Token from claude setup-token", text: $draft)
+        Button(stored ? "Replace token" : "Save token") {
+            let token = draft
+            draft = ""
+            Task { await update(token) }
+        }.disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if stored {
+            Button("Clear saved token", role: .destructive) {
+                draft = ""
+                Task { await update(nil) }
+            }
+        }
+        Text("The helper stores this token in its Keychain-protected vault. Signed native Claude uses the saved token first, then a managed launch token. Token sessions allow built-in file tools only and skip shell settings. Otherwise Claude uses its own sign-in.")
+            .font(.caption)
+    }
+}
+
 struct MacAgentKeyRow: View {
     let npub: String
     @State private var feedback: String?
@@ -810,7 +839,7 @@ private struct MacTrustedAuthors: View {
 extension BYOCLIKind {
     var accessNotice: String {
         if self == .claudeCode {
-            return "Claude and its subprocesses have network access. Recognized installs run your login shell startup files. Claude and its descendants can use Keychain services beyond sign-in under macOS permissions. Only /usr/bin/security in that process tree can read the encrypted login.keychain-db file. Direct Keychain file writes stay blocked. Unrecognized paths get no Keychain exception."
+            return "Claude has network access. With ordinary CLI sign-in, recognized installs run your login shell startup files. In that mode Claude and its descendants can use Keychain services beyond sign-in under macOS permissions. Only /usr/bin/security in that process tree can read the encrypted login.keychain-db file. Direct Keychain file writes stay blocked. Unrecognized paths get no Keychain exception."
         }
         return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
     }

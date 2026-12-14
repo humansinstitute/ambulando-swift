@@ -7,25 +7,29 @@ public struct CLISDKRunOutput: Sendable, Equatable {
 }
 
 /// Account-free BYO adapter for installed local agent CLIs using their own structured streams.
-/// Requires no Ambulando billing account; passes zero Ambulando Keychain keys into child env.
+/// Requires no Ambulando billing account; only signed Claude can receive subscription credentials.
 public actor CLISDKAdapter {
     private let db: LocalAgentDatabase
     private let hostPrivateRoot: URL
     private let startupTimeout: Duration
     private let login: ClaudeLogin?
+    private let savedToken: @Sendable () throws -> String?
     private var cancelled = false
 
     init(db: LocalAgentDatabase, hostPrivateRoot: URL, login: ClaudeLogin) {
         self.db = db
         self.hostPrivateRoot = hostPrivateRoot
         self.startupTimeout = .seconds(90)
+        self.savedToken = { nil }
         self.login = login
     }
 
     private var acp: AntigravityTurn?
     private var activeProcess: ManagedProcess?
 
-    public init(db: LocalAgentDatabase, hostPrivateRoot: URL, startupTimeout: Duration = .seconds(90)) {
+    public init(db: LocalAgentDatabase, hostPrivateRoot: URL, startupTimeout: Duration = .seconds(90),
+                savedToken: @escaping @Sendable () throws -> String? = { nil }) {
+        self.savedToken = savedToken
         self.login = .current
         self.startupTimeout = startupTimeout
         self.db = db
@@ -86,7 +90,7 @@ public actor CLISDKAdapter {
 
     private static func claudeIssue(tag: String?, message: String) -> RuntimeEvent.Reason? {
         switch tag {
-        case "authentication_error", "auth_error", "oauth_token_expired": return .authentication
+        case "authentication_failed", "authentication_error", "auth_error", "oauth_token_expired": return .authentication
         case "permission_error": return .permission
         case "rate_limit_error", "rate_limit", "billing_error": return .rate_limited
         default: break
@@ -97,7 +101,7 @@ public actor CLISDKAdapter {
             return .node_runtime
         }
         if text == "auth_error" || ["auth_error ", "not logged in", "please run /login", "invalid api key", "api error: 401",
-            "oauth token has expired", "authentication failed"].contains(where: text.hasPrefix) { return .authentication }
+            "failed to authenticate: oauth session expired", "oauth token has expired", "authentication failed"].contains(where: text.hasPrefix) { return .authentication }
         if text.contains("operation not permitted") || text.contains("permission denied") { return .permission }
         if text.hasPrefix("api error: 429") { return .rate_limited }
         if text.hasPrefix("unable to connect") { return .network }
@@ -132,11 +136,36 @@ public actor CLISDKAdapter {
         // the CLI's extra Seatbelt profile. Do not bypass tool permission prompts.
         var writeRoots: [String]?
         var protected = readOnlyFolders
+        var isolated: URL?
+        defer { if let isolated { try? FileManager.default.removeItem(at: isolated) } }
+        var subscription: String?
+        if kind == .claudeCode, let path = login?.trustedTarget(executable),
+           ClaudeSubscription.official(URL(fileURLWithPath: path)),
+           let token = ClaudeSubscription.token(saved: try savedToken(), managed: ProcessInfo.processInfo.environment[ClaudeSubscription.key]) {
+            // Verify a private snapshot again so an installer swapping the original cannot redirect the launch.
+            let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            isolated = root
+            let binary = root.appendingPathComponent("claude")
+            try FileManager.default.copyItem(atPath: path, toPath: binary.path)
+            guard (try binary.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true,
+                  ClaudeSubscription.official(binary) else { throw LocalAgentError.message("Claude signature check failed.") }
+            executable = binary.path
+            protected.append(binary.path)
+            subscription = token
+            writeRoots = [root.path, canonicalFilesystemPath(workDir)] + readWriteFolders
+        }
         let args: [String]
         switch kind {
         case .claudeCode:
-            args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
-                    "--strict-mcp-config", "--settings", #"{"sandbox":{"enabled":false}}"#, "--", prompt]
+            let isolation = subscription == nil ? [] : [
+                "--setting-sources", "", "--tools", "Read,Edit,Write",
+                "--no-session-persistence", "--disable-slash-commands"
+            ]
+            let settings = subscription == nil ? #"{"sandbox":{"enabled":false}}"#
+                : #"{"sandbox":{"enabled":false},"disableAllHooks":true,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#
+            args = isolation + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
+                    "--strict-mcp-config", "--settings", settings, "--", prompt]
         case .openCode:
             args = ["run", "--format", "json", "--", prompt]
         case .antigravity:
@@ -168,7 +197,9 @@ public actor CLISDKAdapter {
             "LANG": "en_US.UTF-8",
         ]
         var loginLoaded: Bool?
-        if kind == .claudeCode, let login, login.installed(executable) {
+        if let isolated, let subscription {
+            env = ClaudeSubscription.environment(home: isolated.path, token: subscription)
+        } else if kind == .claudeCode, let login, login.installed(executable) {
             env["USER"] = login.user
             env["LOGNAME"] = login.user
             env["SHELL"] = login.shell
@@ -196,7 +227,11 @@ public actor CLISDKAdapter {
         let bin = (executable as NSString).deletingLastPathComponent
         // Revalidate after startup files and active NVM selection. Launch the checked target.
         let target = kind == .claudeCode ? login?.trustedTarget(executable) : nil
-        let profile = policy(trustedClaude: target != nil)
+        var profile = policy(trustedClaude: target != nil)
+        if isolated != nil {
+            // Only sandbox-exec's initial exec is needed. Never pass OAuth to child tools.
+            profile += "(deny process-fork)\n(deny process-exec (require-not (literal \"\(executable)\")))\n"
+        }
         let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
         if kind == .claudeCode {
             let source: RuntimeEvent.Reason = loginLoaded.map { $0 ? .login_shell : .login_fallback } ?? .limited_environment
@@ -394,7 +429,9 @@ public actor CLISDKAdapter {
         guard !timedOut, !failed, complete, code == 0, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
             if kind == .claudeCode {
-                let hint = claudeReason == .authentication ? " Check claude auth status with this installation." : ""
+                let advice = subscription == nil ? " Check claude auth status with this installation."
+                    : " Check the saved Claude subscription token in Model access or the managed launch token."
+                let hint = claudeReason == .authentication ? advice : ""
                 return .init(status: "failed", text: "Claude Code \(issue).\(hint)", exitCode: timedOut ? 124 : code)
             }
             let login = kind == .openCode ? "opencode auth login" : kind.binary
@@ -402,6 +439,6 @@ public actor CLISDKAdapter {
                 text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity.",
                 exitCode: timedOut ? 124 : code == 0 ? 1 : code)
         }
-        return CLISDKRunOutput(status: "completed", text: finalText, exitCode: 0)
+        return CLISDKRunOutput(status: "completed", text: ClaudeSubscription.redact(finalText, token: subscription), exitCode: 0)
     }
 }

@@ -317,6 +317,7 @@ public struct LocalAgentStateSnapshot: Codable, Sendable, Equatable {
     public var folders: [FolderGrant]
     public var internet: InternetPermissionGrant
     public var provider: ProviderConfiguration
+    public var claudeTokenStored: Bool? = nil
     public var openRouterKeyStored: Bool
     public var bindings: [WorkspaceEnrollmentBinding]
     public var recentJobs: [LocalAgentJob]

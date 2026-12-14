@@ -326,6 +326,15 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.setProviderConfig(cfg)
                 return (200, encodeJSON(cfg))
 
+            case ("POST", "/v1/provider/claude-token"):
+                struct Req: Decodable { let token: String }
+                try await engine.updateClaudeToken(decoder.decode(Req.self, from: body).token)
+                return (200, Data("{\"ok\":true}".utf8))
+
+            case ("POST", "/v1/provider/claude-token/clear"):
+                try await engine.updateClaudeToken(nil)
+                return (200, Data("{\"ok\":true}".utf8))
+
             case ("POST", "/v1/provider/openrouter-key"):
                 struct Req: Decodable { let apiKey: String }
                 let req = try decoder.decode(Req.self, from: body)
@@ -348,6 +357,13 @@ public final class HostControlServer: @unchecked Sendable {
     }
 }
 
+private final class LoopbackOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 private struct HostErrorBody: Decodable { let error: String }
 
 /// Typed client used by `AmbulandoMac` (WP6 UI) to control `AmbulandoAgentHost`.
@@ -362,7 +378,8 @@ public actor LocalAgentHostClient {
         self.descriptor = descriptor
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
-        self.session = URLSession(configuration: cfg)
+        cfg.connectionProxyDictionary = [:]
+        self.session = URLSession(configuration: cfg, delegate: LoopbackOnly(), delegateQueue: nil)
     }
 
     public static func loadDescriptor(from url: URL) throws -> HostControlEndpointDescriptor {
@@ -507,6 +524,13 @@ public actor LocalAgentHostClient {
 
     public func setProvider(_ config: ProviderConfiguration) async throws {
         _ = try await send("POST", path: "/v1/provider", body: try JSONEncoder().encode(config), as: ProviderConfiguration.self)
+    }
+
+    public func updateClaudeToken(_ token: String?) async throws {
+        struct Ack: Decodable { let ok: Bool }
+        let path = "/v1/provider/claude-token" + (token == nil ? "/clear" : "")
+        let body = try token.map { try JSONEncoder().encode(["token": $0]) }
+        _ = try await send("POST", path: path, body: body, as: Ack.self)
     }
 
     public func setOpenRouterKey(_ apiKey: String) async throws {
