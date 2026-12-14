@@ -15,6 +15,7 @@ def ratio(a, b):
 # (light, dark) tokens
 T = dict(
     background=(0xFFFFFF, 0x0F1011), card=(0xFFFFFF, 0x141516), canvas=(0xF7F7F8, 0x08090A), raised=(0xFFFFFF, 0x1C1C1F),
+    deckPage=(0xFAFAFB, 0x0E0E10), deckBriefing=(0xF2F2F5, 0x1D1D20),
     muted=(0xF0F0F2, 0x191A1B), selectedFill=(0xE9E9ED, 0x232326), hoverFill=(0xF5F5F6, 0x1B1C1D),
     foreground=(0x1B1C1F, 0xF7F8F8), secondary=(0x45474D, 0xD0D6E0), mutedFg=(0x6B6E75, 0x8A8F98), faint=(0x72757C, 0x7A7F88),
     primaryButton=(0x6E56CF, 0x6E5BDC), white=(0xFFFFFF, 0xFFFFFF), primaryText=(0x6E56CF, 0xC6BBFF),
@@ -26,6 +27,8 @@ T = dict(
 # (text, surface, minimum)
 PAIRS = [
     ("foreground", "background", 4.5), ("foreground", "card", 4.5), ("foreground", "selectedFill", 4.5), ("foreground", "muted", 4.5),
+    ("foreground", "deckPage", 4.5), ("secondary", "deckPage", 4.5), ("mutedFg", "deckPage", 4.5), ("primaryText", "deckPage", 4.5), ("warning", "deckPage", 4.5),
+    ("foreground", "deckBriefing", 4.5), ("secondary", "deckBriefing", 4.5), ("mutedFg", "deckBriefing", 4.5), ("primaryText", "deckBriefing", 4.5),
     ("secondary", "background", 4.5), ("secondary", "selectedFill", 4.5), ("secondary", "canvas", 4.5), ("secondary", "raised", 4.5),
     ("mutedFg", "background", 4.5), ("mutedFg", "card", 4.5), ("mutedFg", "canvas", 4.5),
     ("faint", "background", 4.5), ("faint", "card", 4.5),

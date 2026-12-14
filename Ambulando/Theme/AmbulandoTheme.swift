@@ -10,6 +10,10 @@ enum Amb {
     /// Page surface and cards: white in light, near-black in dark.
     static let background = dynamic(0xFFFFFF, 0x0F1011)
     static let card = dynamic(0xFFFFFF, 0x141516)
+    /// Unified Deck surfaces: soft white / near-black page, raised neutral briefing card, and subtle hairlines.
+    static let deckPage = dynamic(0xFAFAFB, 0x0E0E10)
+    static let deckBriefing = dynamic(0xF2F2F5, 0x1D1D20)
+    static let deckDivider = dynamic(0xE6E6EA, 0x242427)
     /// Recessed chrome: the sidebar, nested grouping.
     static let canvas = dynamic(0xF7F7F8, 0x08090A)
     static let sidebar = canvas

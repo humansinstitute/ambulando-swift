@@ -9,6 +9,7 @@ import Foundation
 /// activity that has not ended. It is not the unread-only list the build 3–8 Inbox tab showed.
 public enum DeckActivity {
     public enum Kind: String, Sendable, CaseIterable, Codable { case chat, task, document, file }
+    public enum ScopeFilter: String, Sendable, CaseIterable, Codable { case all = "All", unread = "Unread", mine = "Mine" }
 
     public struct Item: Sendable, Equatable, Identifiable {
         public let kind: Kind
@@ -31,10 +32,44 @@ public enum DeckActivity {
         /// The viewer's personal "done with this" for Home and Deck. Never touches the record, anyone else's inbox, chat or
         /// channel badges, Activity or notifications.
         public var isDismissed = false
+        /// Assigned to, created by, participated in, or mentioning the current viewer (for the Mine filter).
+        public var isMine = false
+        /// Chat: reply count (messages after the root post).
+        public var replyCount = 0
+        /// Agent npub actively working on this record, when `workingUntil` is set.
+        public var workingAgentNpub: String? = nil
+        /// Task assignee npub, when set.
+        public var assigneeNpub: String? = nil
+        /// Chat: sender npub of the latest message, when known.
+        public var latestSenderNpub: String? = nil
         /// Lower-cased text searched by the Inbox search field.
         public let searchText: String
         public var id: String { "\(kind.rawValue):\(recordId)" }
         public func isWorking(at serverNow: Date) -> Bool { workingUntil.map { serverNow < $0 } ?? false }
+    }
+
+    /// One task currently in `in_progress` state for the Deck supporting column (independent of the 5-day activity filter).
+    public struct InProgressTask: Sendable, Equatable, Identifiable {
+        public let id: String
+        public let channelId: String
+        public let scopeId: String?
+        public let title: String
+        public let activityAt: String
+        public let assigneeNpub: String?
+        /// Non-nil when a live agent lifecycle is actively working on this task's linked thread.
+        public let workingUntil: Date?
+        public let workingAgentNpub: String?
+        public func isAgentWorking(at serverNow: Date) -> Bool { workingUntil.map { serverNow < $0 } ?? false }
+    }
+
+    /// Bounded summary of strictly `in_progress` tasks in the current context.
+    public struct InProgressSummary: Sendable, Equatable {
+        public var totalCount: Int = 0
+        public var visible: [InProgressTask] = []
+        public init(totalCount: Int = 0, visible: [InProgressTask] = []) {
+            self.totalCount = totalCount
+            self.visible = visible
+        }
     }
 
     /// One conversation with its latest stored message (a Deck chat card or a Recent channel row).
@@ -48,10 +83,13 @@ public enum DeckActivity {
         public let latestBody: String
         public let latestAt: String
         public let messageCount: Int
+        public let latestSenderNpub: String?
+        public let viewerParticipated: Bool
         public init(threadId: String, channelId: String, isThread: Bool, title: String?, rootBody: String?, latestBody: String,
-                    latestAt: String, messageCount: Int) {
+                    latestAt: String, messageCount: Int, latestSenderNpub: String? = nil, viewerParticipated: Bool = false) {
             self.threadId = threadId; self.channelId = channelId; self.isThread = isThread; self.title = title; self.rootBody = rootBody
             self.latestBody = latestBody; self.latestAt = latestAt; self.messageCount = messageCount
+            self.latestSenderNpub = latestSenderNpub; self.viewerParticipated = viewerParticipated
         }
     }
 
@@ -75,6 +113,8 @@ public enum DeckActivity {
         public var now = Date()
         /// Channel → scope, for records stored without a scope id.
         public var channelScopes: [String: String] = [:]
+        /// Current viewer's npub, used to evaluate `isMine` without network calls.
+        public var viewerNpub: String? = nil
         public init() {}
     }
 
@@ -123,10 +163,18 @@ public enum DeckActivity {
         // Unread as Home and Deck show it: new activity, or marked unread by the viewer (the override Tower keeps for them).
         let unread = Dictionary(sources.viewStates.map { ("\($0.resourceType.rawValue):\($0.resourceId)", $0.unread || $0.inboxMarkedUnread) }, uniquingKeysWith: { a, b in a || b })
         let dismissed = Dictionary(sources.viewStates.map { ("\($0.resourceType.rawValue):\($0.resourceId)", $0.isInboxDismissed) }, uniquingKeysWith: { a, b in a || b })
+        let mentionedOrAttention = Dictionary(sources.viewStates.map {
+            ("\($0.resourceType.rawValue):\($0.resourceId)", ($0.mentionActivityVersion ?? 0) > 0 || $0.needsAttention)
+        }, uniquingKeysWith: { a, b in a || b })
         let mutedChannels = Set(sources.viewStates.filter(\.channelMentionsOnly).compactMap(\.channelId))
-        let working = workingKeys(sources.activities, now: sources.now)
-        func showsWorking(_ key: String, _ channelId: String?) -> Date? {
+        let working = workingAgents(sources.activities, now: sources.now)
+        let viewer = sources.viewerNpub.flatMap { $0.isEmpty ? nil : $0 }
+        func showsWorking(_ key: String, _ channelId: String?) -> (until: Date, agentNpub: String)? {
             channelId.map { mutedChannels.contains($0) } ?? false ? nil : working[key]
+        }
+        func rawCreator(_ raw: Data) -> String? {
+            guard !raw.isEmpty, let o = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return nil }
+            return (o["created_by_actor_npub"] as? String) ?? (o["uploaded_by_npub"] as? String) ?? (o["sender_npub"] as? String)
         }
         func scope(_ scopeId: String?, _ channelId: String?) -> String? { scopeId ?? channelId.flatMap { sources.channelScopes[$0] } }
         func matches(_ scopeId: String?, _ channelId: String?) -> Bool {
@@ -137,11 +185,15 @@ public enum DeckActivity {
         var items: [Item] = []
         for thread in sources.threads where matches(nil, thread.channelId) {
             let title = threadTitle(thread)
+            let work = showsWorking("thread:\(thread.threadId)", thread.channelId)
+            let mine = viewer != nil && (thread.viewerParticipated || thread.latestSenderNpub == viewer || mentionedOrAttention["thread:\(thread.threadId)"] == true)
             items.append(Item(kind: .chat, recordId: thread.threadId, channelId: thread.channelId, scopeId: scope(nil, thread.channelId),
                               title: title, subtitle: MentionCodec.plain(thread.latestBody), reason: thread.messageCount == 0 ? "Conversation updated" : thread.messageCount == 1 ? "1 message" : "\(thread.messageCount) messages",
                               activityAt: thread.latestAt, isUnread: unread["thread:\(thread.threadId)"] == true,
-                              workingUntil: showsWorking("thread:\(thread.threadId)", thread.channelId), taskState: nil, isThread: thread.isThread,
+                              workingUntil: work?.until, taskState: nil, isThread: thread.isThread,
                               isDismissed: dismissed["thread:\(thread.threadId)"] == true,
+                              isMine: mine, replyCount: max(0, thread.messageCount - 1),
+                              workingAgentNpub: work?.agentNpub, latestSenderNpub: thread.latestSenderNpub,
                               searchText: [title, thread.latestBody, thread.rootBody ?? ""].joined(separator: " ").lowercased()))
         }
         for task in sources.tasks where matches(task.scopeId, task.channelId) {
@@ -154,12 +206,15 @@ public enum DeckActivity {
             let activity = max(updated, comments?.latestAt ?? "")
             guard !activity.isEmpty else { continue }
             let label = task.taskState?.label ?? task.state.capitalized
+            let work = showsWorking("task:\(task.id)", task.channelId) ?? task.threadId.flatMap { showsWorking("thread:\($0)", task.channelId) }
+            let mine = viewer != nil && (task.assignedToNpub == viewer || task.createdByNpub == viewer || mentionedOrAttention["task:\(task.id)"] == true)
             items.append(Item(kind: .task, recordId: task.id, channelId: task.channelId, scopeId: scope(task.scopeId, task.channelId),
                               title: task.title.isEmpty ? "Untitled task" : task.title, subtitle: label,
                               reason: commentDrove ? "\(comments!.count) recent \(comments!.count == 1 ? "comment" : "comments")"
                                                    : (task.updatedAt.isEmpty ? "Task created" : "Task updated"),
-                              activityAt: activity, isUnread: isUnread, workingUntil: showsWorking("task:\(task.id)", task.channelId), taskState: task.state,
+                              activityAt: activity, isUnread: isUnread, workingUntil: work?.until, taskState: task.state,
                               isDismissed: dismissed["task:\(task.id)"] == true,
+                              isMine: mine, workingAgentNpub: work?.agentNpub, assigneeNpub: task.assignedToNpub,
                               searchText: [task.title, task.description ?? "", task.state, label].joined(separator: " ").lowercased()))
         }
         for doc in sources.docs where !doc.archived && matches(doc.scopeId, doc.channelId) {
@@ -168,24 +223,79 @@ public enum DeckActivity {
             let activity = max(updated, comments?.latestAt ?? "")
             guard !activity.isEmpty else { continue }
             let open = comments?.count ?? 0
+            let work = showsWorking("document:\(doc.id)", doc.channelId)
+            let mine = viewer != nil && (mentionedOrAttention["document:\(doc.id)"] == true || rawCreator(doc.raw) == viewer)
             items.append(Item(kind: .document, recordId: doc.id, channelId: doc.channelId, scopeId: scope(doc.scopeId, doc.channelId),
                               title: doc.title.isEmpty ? "Untitled document" : doc.title, subtitle: doc.summary ?? "Document",
                               reason: open > 0 ? "\(open) unresolved \(open == 1 ? "comment" : "comments")" : (doc.updatedAt.isEmpty ? "Document created" : "Document updated"),
-                              activityAt: activity, isUnread: unread["document:\(doc.id)"] == true, workingUntil: showsWorking("document:\(doc.id)", doc.channelId), taskState: nil,
+                              activityAt: activity, isUnread: unread["document:\(doc.id)"] == true, workingUntil: work?.until, taskState: nil,
                               isDismissed: dismissed["document:\(doc.id)"] == true,
+                              isMine: mine, workingAgentNpub: work?.agentNpub,
                               searchText: [doc.title, doc.summary ?? ""].joined(separator: " ").lowercased()))
         }
         for file in sources.files where !file.archived && matches(file.scopeId, file.channelId) {
             let activity = file.updatedAt.isEmpty ? file.createdAt : file.updatedAt
+            let mine = viewer != nil && (mentionedOrAttention["file:\(file.id)"] == true || rawCreator(file.raw) == viewer)
             items.append(Item(kind: .file, recordId: file.id, channelId: file.channelId, scopeId: scope(file.scopeId, file.channelId),
                               title: file.displayName, subtitle: file.description ?? file.contentType ?? "File",
                               reason: file.updatedAt.isEmpty || file.updatedAt == file.createdAt ? "Uploaded file" : "Edited file",
                               activityAt: activity, isUnread: unread["file:\(file.id)"] == true, workingUntil: nil, taskState: nil,
-                              isDismissed: dismissed["file:\(file.id)"] == true,
+                              isDismissed: dismissed["file:\(file.id)"] == true, isMine: mine,
                               searchText: [file.displayName, file.description ?? "", file.contentType ?? ""].joined(separator: " ").lowercased()))
         }
         return items.filter { !windowed || withinWindow($0.activityAt, now: sources.now) }
             .sorted { a, b in a.activityAt != b.activityAt ? a.activityAt > b.activityAt : a.id < b.id }
+    }
+
+    /// Strictly `in_progress` tasks in `context`, ordered by most recent meaningful activity, independent of the 5-day window.
+    public static func inProgressTasks(_ sources: Sources, context: WorkContext, limit: Int = 5) -> InProgressSummary {
+        let working = workingAgents(sources.activities, now: sources.now)
+        let workingUpdated: [String: String] = {
+            var map: [String: String] = [:]
+            for a in sources.activities where AgentLiveness.isWorking(a, now: sources.now) {
+                guard let thread = a.threadId else { continue }
+                let key = "thread:\(thread)"
+                let at = a.updatedAt.isEmpty ? a.createdAt : a.updatedAt
+                if at > (map[key] ?? "") { map[key] = at }
+            }
+            return map
+        }()
+        func scope(_ scopeId: String?, _ channelId: String?) -> String? { scopeId ?? channelId.flatMap { sources.channelScopes[$0] } }
+        func matches(_ scopeId: String?, _ channelId: String?) -> Bool {
+            guard let wanted = context.scopeId else { return true }
+            if let channel = context.channelId { return channelId == channel }
+            return scope(scopeId, channelId) == wanted
+        }
+        var rows: [InProgressTask] = []
+        for task in sources.tasks where task.state.lowercased() == TaskState.inProgress.rawValue && matches(task.scopeId, task.channelId) {
+            let updated = task.updatedAt.isEmpty ? task.createdAt : task.updatedAt
+            let commentAt = sources.taskComments[task.id]?.latestAt ?? ""
+            let work = task.threadId.flatMap { working["thread:\($0)"] }
+            let liveAt = task.threadId.flatMap { workingUpdated["thread:\($0)"] } ?? ""
+            let activity = max(max(updated, commentAt), liveAt)
+            rows.append(InProgressTask(id: task.id, channelId: task.channelId, scopeId: scope(task.scopeId, task.channelId),
+                                       title: task.title.isEmpty ? "Untitled task" : task.title,
+                                       activityAt: activity, assigneeNpub: task.assignedToNpub,
+                                       workingUntil: work?.until, workingAgentNpub: work?.agentNpub))
+        }
+        rows.sort { a, b in a.activityAt != b.activityAt ? a.activityAt > b.activityAt : a.id < b.id }
+        return InProgressSummary(totalCount: rows.count, visible: Array(rows.prefix(max(0, limit))))
+    }
+
+    /// Human date-section heading for chronological activity lists ("Today", "Yesterday", weekday, or short date).
+    public static func daySection(_ activityAt: String, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard let date = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return "Earlier" }
+        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
+        let startNow = calendar.startOfDay(for: now)
+        let startDate = calendar.startOfDay(for: date)
+        if let days = calendar.dateComponents([.day], from: startDate, to: startNow).day, days > 1, days < 7 {
+            let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone; f.dateFormat = "EEEE"
+            return f.string(from: date)
+        }
+        let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone
+        f.setLocalizedDateFormatFromTemplate(calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "d MMM" : "d MMM yyyy")
+        return f.string(from: date)
     }
 
     /// Shown where a record's channel cannot be named (not synced yet, or no longer visible to this person).
@@ -216,10 +326,19 @@ public enum DeckActivity {
         }
     }
 
-    /// The web's type toggles and search: any combination of kinds, then a case-insensitive substring match.
-    public static func filter(_ items: [Item], kinds: Set<Kind>, query: String) -> [Item] {
+    /// The web's type toggles, scope shortcut (All / Unread / Mine) and search: any combination of kinds, then a
+    /// case-insensitive substring match.
+    public static func filter(_ items: [Item], kinds: Set<Kind>, scope: ScopeFilter = .all, query: String) -> [Item] {
         let needle = query.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return items.filter { kinds.contains($0.kind) && (needle.isEmpty || $0.searchText.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(needle)) }
+        return items.filter { item in
+            guard kinds.contains(item.kind) else { return false }
+            switch scope {
+            case .all: break
+            case .unread: if !item.isUnread { return false }
+            case .mine: if !item.isMine { return false }
+            }
+            return needle.isEmpty || item.searchText.split(whereSeparator: \.isWhitespace).joined(separator: " ").contains(needle)
+        }
     }
 
     /// Recent channels: each channel's newest conversation in the scope (the channel choice is ignored, as on the web),
@@ -247,10 +366,16 @@ public enum DeckActivity {
     /// Records an agent is working on now (`thread:<id>`), with the server time each stops counting as worked on: the
     /// latest clear point of its live lifecycles. A lifecycle whose lease (plus grace) already passed is not working.
     static func workingKeys(_ activities: [AgentActivityRecord], now: Date) -> [String: Date] {
-        var keys: [String: Date] = [:]
+        workingAgents(activities, now: now).mapValues(\.until)
+    }
+
+    static func workingAgents(_ activities: [AgentActivityRecord], now: Date) -> [String: (until: Date, agentNpub: String)] {
+        var keys: [String: (until: Date, agentNpub: String)] = [:]
         for a in activities where AgentLiveness.isWorking(a, now: now) {
             guard let thread = a.threadId, let until = AgentLiveness.clearsAt(a) else { continue }
-            keys["thread:\(thread)"] = max(keys["thread:\(thread)"] ?? until, until)
+            let key = "thread:\(thread)"
+            if let existing = keys[key], existing.until >= until { continue }
+            keys[key] = (until, a.agentNpub)
         }
         return keys
     }
@@ -258,9 +383,9 @@ public enum DeckActivity {
 
 extension StoreReader {
     /// Newest `limit` conversations with their latest stored message, optionally limited to `channelIds`.
-    public func deckThreads(workspaceId: String, channelIds: [String]?, limit: Int = 300) throws -> [DeckActivity.ThreadActivity] {
+    public func deckThreads(workspaceId: String, channelIds: [String]?, limit: Int = 300, viewerNpub: String? = nil) throws -> [DeckActivity.ThreadActivity] {
         if let channelIds, channelIds.isEmpty { return [] }
-        let filter = channelIds.map { "AND m.channel_id IN (\($0.indices.map { "?\($0 + 2)" }.joined(separator: ",")))" } ?? ""
+        let filter = channelIds.map { "AND m.channel_id IN (\($0.indices.map { "?\($0 + 4)" }.joined(separator: ",")))" } ?? ""
         // Group lightweight identities once, then fetch bodies through the existing message indexes.
         // Looking up each card in a materialized workspace-wide conversations CTE makes
         // the 300-card feed quadratic and holds the same reader needed by thread opens.
@@ -273,45 +398,56 @@ extension StoreReader {
           FROM threads WHERE workspace_id = ?1 AND source_message_id IS NOT NULL
           GROUP BY source_message_id HAVING COUNT(*) = 1
         ), conversations AS (
-          SELECT m.id, m.channel_id, m.created_at, COALESCE(m.thread_id, t.thread_id) AS canonical_thread_id,
+          SELECT m.id, m.channel_id, m.created_at, m.sender_npub, COALESCE(m.thread_id, t.thread_id) AS canonical_thread_id,
             CASE WHEN m.thread_id IS NULL OR m.thread_id = t.thread_id THEN t.source_message_id END AS canonical_source_id
           FROM messages m
           LEFT JOIN source_threads t ON t.channel_id = m.channel_id AND t.source_message_id = m.id
           WHERE m.workspace_id = ?1 AND m.deleted = 0 \(filter)
         ), latest AS (
           SELECT COALESCE(canonical_thread_id, id) AS tid, MIN(channel_id) AS channel, MAX(created_at) AS at, COUNT(*) AS n,
-                 MAX(canonical_thread_id IS NOT NULL) AS threaded, MIN(canonical_source_id) AS source_id
-          FROM conversations GROUP BY tid ORDER BY at DESC, tid LIMIT ?)
-        SELECT latest.tid, latest.channel, latest.at, latest.n, latest.threaded,
-          (SELECT t.title FROM threads t WHERE t.workspace_id = ?1 AND t.id = latest.tid AND t.deleted = 0),
-          (SELECT r.body FROM (
-            SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid AND thread_source_id = id AND deleted = 0
-            UNION SELECT latest.source_id) ids
-            CROSS JOIN messages r ON r.workspace_id = ?1 AND r.id = ids.id
-            WHERE r.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "r.channel_id")) LIMIT 1),
-          CASE WHEN latest.threaded THEN
-            (SELECT l.body FROM (
-              SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid
-              UNION SELECT latest.source_id) ids
-              CROSS JOIN messages l ON l.workspace_id = ?1 AND l.id = ids.id
-              WHERE l.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "l.channel_id")) ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
-          ELSE (SELECT l.body FROM messages l WHERE l.workspace_id = ?1 AND l.id = latest.tid) END
-        FROM latest
-        WHERE NOT EXISTS (SELECT 1 FROM threads x WHERE x.workspace_id = ?1 AND x.id = latest.tid AND (x.deleted = 1 OR x.archived = 1))
-        ORDER BY latest.at DESC, latest.tid
+                 MAX(canonical_thread_id IS NOT NULL) AS threaded, MIN(canonical_source_id) AS source_id,
+                 MAX(CASE WHEN ?2 <> '' AND sender_npub = ?2 THEN 1 ELSE 0 END) AS viewer_in
+          FROM conversations GROUP BY tid ORDER BY at DESC, tid LIMIT ?3
+        ), resolved AS (
+          SELECT latest.tid, latest.channel, latest.at, latest.n, latest.threaded, latest.source_id, latest.viewer_in,
+            CASE WHEN latest.threaded THEN
+              (SELECT l.id FROM (
+                SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = latest.tid
+                UNION SELECT latest.source_id) ids
+                CROSS JOIN messages l ON l.workspace_id = ?1 AND l.id = ids.id
+                WHERE l.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "l.channel_id")) ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+            ELSE latest.tid END AS latest_msg_id
+          FROM latest
+          WHERE NOT EXISTS (SELECT 1 FROM threads x WHERE x.workspace_id = ?1 AND x.id = latest.tid AND (x.deleted = 1 OR x.archived = 1))
+        )
+        SELECT r.tid, r.channel, r.at, r.n, r.threaded,
+          (SELECT t.title FROM threads t WHERE t.workspace_id = ?1 AND t.id = r.tid AND t.deleted = 0),
+          (SELECT root.body FROM (
+            SELECT id FROM messages WHERE workspace_id = ?1 AND thread_id = r.tid AND thread_source_id = id AND deleted = 0
+            UNION SELECT r.source_id) ids
+            CROSS JOIN messages root ON root.workspace_id = ?1 AND root.id = ids.id
+            WHERE root.deleted = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "root.channel_id")) LIMIT 1),
+          lm.body,
+          lm.sender_npub,
+          r.viewer_in
+        FROM resolved r
+        LEFT JOIN messages lm ON lm.workspace_id = ?1 AND lm.id = r.latest_msg_id
+        ORDER BY r.at DESC, r.tid
         """)
-        try s.bind([.text(workspaceId)] + (channelIds ?? []).map { .text($0) } + [.int(Int64(limit))])
+        try s.bind([.text(workspaceId), .text(viewerNpub ?? ""), .int(Int64(limit))] + (channelIds ?? []).map { .text($0) })
         var rows: [DeckActivity.ThreadActivity] = []
         while try s.step() {
             rows.append(.init(threadId: s.text(0)!, channelId: s.text(1)!, isThread: s.int(4) != 0, title: s.text(5), rootBody: s.text(6),
-                              latestBody: s.text(7) ?? "", latestAt: s.text(2) ?? "", messageCount: Int(s.int(3))))
+                              latestBody: s.text(7) ?? "", latestAt: s.text(2) ?? "", messageCount: Int(s.int(3)),
+                              latestSenderNpub: s.text(8), viewerParticipated: s.int(9) != 0))
         }
         // Inbox hydration and live events fetch canonical thread metadata before its
         // transcript. A message-only projection hides that conversation until opened,
         // and an old cached message can incorrectly date it below newer documents.
+        let summaryFilter = channelIds.map { "AND t.channel_id IN (\($0.indices.map { "?\($0 + 2)" }.joined(separator: ",")))" } ?? ""
         let summaries = try db.prepare("""
         SELECT t.id, t.channel_id, t.title, t.latest, t.updated_at FROM threads t
-        WHERE t.workspace_id = ? AND t.deleted = 0 AND t.archived = 0 \(filter.replacingOccurrences(of: "m.channel_id", with: "t.channel_id"))
+        WHERE t.workspace_id = ?1 AND t.deleted = 0 AND t.archived = 0 \(summaryFilter)
         ORDER BY t.updated_at DESC, t.id LIMIT ?
         """)
         try summaries.bind([.text(workspaceId)] + (channelIds ?? []).map { .text($0) } + [.int(Int64(limit))])
@@ -326,7 +462,8 @@ extension StoreReader {
             merged[id] = .init(threadId: id, channelId: summaries.text(1)!, isThread: true,
                                title: summaries.text(2) ?? cached?.title, rootBody: cached?.rootBody,
                                latestBody: body,
-                               latestAt: max(updated, cached?.latestAt ?? ""), messageCount: cached?.messageCount ?? 0)
+                               latestAt: max(updated, cached?.latestAt ?? ""), messageCount: cached?.messageCount ?? 0,
+                               latestSenderNpub: cached?.latestSenderNpub, viewerParticipated: cached?.viewerParticipated ?? false)
         }
         return Array(merged.values.sorted { $0.latestAt != $1.latestAt ? $0.latestAt > $1.latestAt : $0.threadId < $1.threadId }.prefix(max(0, limit)))
     }

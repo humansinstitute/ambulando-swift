@@ -48,6 +48,20 @@ public struct WorkspaceRecord: Sendable, Equatable, Identifiable {
         return (object["metadata"] as? [String: Any]) ?? ((object["descriptor"] as? [String: Any])?["metadata"] as? [String: Any]) ?? [:]
     }
 
+    /// Configured workspace avatar address (`avatar_url` at the top level or inside the descriptor), if any.
+    public var avatarURL: String? {
+        guard let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return nil }
+        let value = (object["avatar_url"] as? String) ?? ((object["descriptor"] as? [String: Any])?["avatar_url"] as? String)
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Validated local/public avatar sources (`storage://` or HTTPS) for rendering the workspace avatar.
+    public var logoSources: [LauncherLogoSource] {
+        guard let avatarURL, let source = LauncherLogoSource(avatarURL) else { return [] }
+        return [source]
+    }
+
     /// `metadata.feature_flags[feature] === true` (sol `isWorkspaceFeatureEnabled`); absent means off.
     public func isFeatureEnabled(_ feature: String) -> Bool {
         ((metadata["feature_flags"] as? [String: Any])?[feature] as? Bool) == true

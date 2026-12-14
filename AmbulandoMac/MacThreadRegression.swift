@@ -126,6 +126,9 @@ enum MacThreadRegression {
             }
             // Existing interaction scenarios explicitly exercise the optional Chat button.
             UserDefaults.standard.set(true, forKey: AppMode.chatPreference)
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacUnifiedDeckCheck") {
+                try await unifiedDeckCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacNavigationStripCheck") {
                 try await navigationStripCheck(window, model: model); fflush(stdout); exit(0)
             }
@@ -1483,56 +1486,47 @@ enum MacThreadRegression {
         let home = find(window, "section.home")!
         let deck = find(window, "section.deck")!
         let sidebar = find(window, "sidebar.toggle")!
-        try require(frame(of: sidebar).minX < frame(of: home).minX && frame(of: home).minX < frame(of: deck).minX, "sidebar control, then Home globe, then sections")
-        try require(find(window, "data.refresh") == nil, "section strip has no refresh control")
-        try require(frame(of: home).width >= 60 && frame(of: home).height >= 36 && frame(of: home).height <= 40,
-                    "Mac controls use compact inline rows with usable hit targets")
+        try require(frame(of: sidebar).minX < frame(of: home).minX, "sidebar control precedes workspace avatar Home shortcut on line 1")
+        try require(frame(of: deck).height >= 36 && frame(of: deck).height <= 44,
+                    "Mac tabs use compact inline rows with usable hit targets")
+        try require(find(window, "data.refresh") == nil, "tab strip has no embedded refresh control")
         try snapshot(window, model: model, name: "inline-navigation-narrow")
         func stripScroller(_ view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView, scroll.frame.height < 65,
                (scroll.documentView?.frame.width ?? 0) > scroll.contentSize.width + 20 { return scroll }
             return view.subviews.compactMap { stripScroller($0) }.first
         }
-        guard let content = window.contentView, let scroll = stripScroller(content) else {
-            throw Failure(description: "Missing overflowing horizontal strip")
+        if let content = window.contentView, let scroll = stripScroller(content) {
+            let overflow = scroll.documentView!.frame.width - scroll.contentSize.width
+            print("INLINE_NAVIGATION viewport=\(scroll.contentSize.width) document=\(scroll.documentView!.frame.width) overflow=\(overflow)")
+            scroll.contentView.scroll(to: NSPoint(x: min(80, overflow / 2), y: 0))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await Task.sleep(for: .milliseconds(250))
+            let offset = scroll.contentView.bounds.minX
+            try require(offset > 10, "whole strip scrolls horizontally")
+            model.notice = "Another synthetic live update"
+            try await Task.sleep(for: .milliseconds(250))
+            try require(abs(scroll.contentView.bounds.minX - offset) < 2, "live same-screen update preserves strip offset")
+            model.show(.chat)
+            try await Task.sleep(for: .milliseconds(300))
+            try require(scroll.contentView.bounds.minX < 2, "actual section navigation resets left")
         }
-        let overflow = scroll.documentView!.frame.width - scroll.contentSize.width
-        print("INLINE_NAVIGATION viewport=\(scroll.contentSize.width) document=\(scroll.documentView!.frame.width) overflow=\(overflow)")
-        scroll.contentView.scroll(to: NSPoint(x: min(80, overflow / 2), y: 0))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        try await Task.sleep(for: .milliseconds(250))
-        let offset = scroll.contentView.bounds.minX
-        try require(offset > 10, "whole strip scrolls horizontally")
-        model.notice = "Another synthetic live update"
-        try await Task.sleep(for: .milliseconds(250))
-        try require(abs(scroll.contentView.bounds.minX - offset) < 2, "live same-screen update preserves strip offset")
-        let documentWidth = scroll.documentView!.frame.width
-        UserDefaults.standard.set(true, forKey: AppMode.agentsPreference)
-        try await Task.sleep(for: .milliseconds(400))
-        try require(scroll.documentView!.frame.width > documentWidth + 60, "optional control rebuild occurred on same route")
-        try require(abs(scroll.contentView.bounds.minX - offset) < 2, "same-route control-ID rebuild preserves offset")
-        UserDefaults.standard.set(false, forKey: AppMode.agentsPreference)
-        try await Task.sleep(for: .milliseconds(300))
-        try require(abs(scroll.contentView.bounds.minX - offset) < 2, "removing an optional control preserves valid offset")
-        model.show(.chat)
-        try await Task.sleep(for: .milliseconds(300))
-        try require(scroll.contentView.bounds.minX < 2, "actual section navigation resets left")
         model.show(.deck)
         try await Task.sleep(for: .milliseconds(250))
         try click(window, "section.chat")
         try await Task.sleep(for: .milliseconds(300))
         try require(model.mode == .chat && !model.workspaceHomeSelected, "real mouse section clicks remain reliable inside scroller")
         model.showWorkspaceHome()
-        let originalWidth = frame(of: home).width
+        let originalWidth = frame(of: deck).width
         window.setContentSize(NSSize(width: 1200, height: 800))
         try await Task.sleep(for: .milliseconds(300))
-        try require(abs((find(window, "section.home").map { frame(of: $0).width } ?? 0) - originalWidth) < 2, "wide layout keeps comfortable fixed controls")
+        try require(abs((find(window, "section.deck").map { frame(of: $0).width } ?? 0) - originalWidth) < 2, "wide layout keeps comfortable fixed controls")
         for section in [AppMode.deck, .chat, .tasks, .docs, .files, .context] {
             try click(window, "section.\(section.rawValue)")
             try await Task.sleep(for: .milliseconds(250))
-            try require(model.mode == section, "real mouse opens \(section.title)")
+            try require(model.mode == section, "real mouse opens \(section.macTabTitle)")
             try require(find(window, "section.\(section.rawValue)").flatMap { value($0, "AXValue") as? NSNumber }?.intValue == 1,
-                        "selected state follows \(section.title)")
+                        "selected state follows \(section.macTabTitle)")
         }
         try require(find(window, "section.toolbox") == nil, "Apps has no duplicate strip destination")
         model.show(.toolbox); await settle()

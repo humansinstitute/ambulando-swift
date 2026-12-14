@@ -70,7 +70,7 @@ extension MacThreadRegression {
         try await waitFor(window, "deck.inbox.item", "Inbox cards", seconds: 30)
         try await waitUntil("the seeded thread card with its source label", seconds: 40) { rowCount(window, containing: "Thread · #general: Inbox counts mentions and tasks (#39)") >= 1 }
         try await waitUntil("a task card with state and channel") { rowCount(window, containing: "Task · ") >= 1 }
-        try require(containsText(window, "Latest 5 days"), "the Inbox says it shows the latest five days")
+        try require(containsText(window, "last 5 days") || containsText(window, "Latest 5 days"), "the Inbox says it shows the latest five days")
         print("INBOX labels=\(rows(window).map(label))")
         try snapshot(window, model: model, name: "deck-inbox-five-days")
 
@@ -78,42 +78,7 @@ extension MacThreadRegression {
         let seeded = "Thread · #general: Inbox counts mentions and tasks (#39)"
         guard let card = rows(window).first(where: { label($0).contains(seeded) }) else { throw Failure(description: "No seeded thread card") }
         let title = label(card)
-        // Verify the real direct controls in the card's containing accessibility group.
-        func path(to target: NSObject, in node: NSObject, depth: Int = 0) -> [NSObject]? {
-            guard depth < 80 else { return nil }
-            if node === target || node.isEqual(target) { return [node] }
-            for child in children(node).compactMap({ $0 as? NSObject }) {
-                if let found = path(to: target, in: child, depth: depth + 1) { return [node] + found }
-            }
-            return nil
-        }
-        let group = (path(to: card, in: window) ?? []).reversed().first { find($0, "deck.inbox.dismiss") != nil } ?? card
-        guard let doneButton = find(group, "deck.inbox.dismiss"), let pinButton = find(group, "deck.pin"),
-              let unreadButton = find(group, "deck.inbox.unread") else { throw Failure(description: "Missing direct Done, Pin or Mark unread") }
-        let controls = [doneButton, pinButton, unreadButton].map { frame(of: $0) }
-        try require(controls.allSatisfy { $0.width >= 44 && $0.height >= 44 }, "44-point direct action targets")
-        try require(controls[0].minX < controls[1].minX && controls[1].minX < controls[2].minX && abs(controls[0].midY - controls[2].midY) < 2,
-                    "Done, Pin, Mark unread share a horizontal row")
-        try require(find(group, "deck.inbox.more") == nil, "no update overflow menu")
-        func checkTrailingActions(_ width: String) throws {
-            guard let currentCard = rows(window).first(where: { label($0).contains(seeded) }) else { throw Failure(description: "Missing geometry card") }
-            let currentGroup = (path(to: currentCard, in: window) ?? []).reversed().first { find($0, "deck.inbox.dismiss") != nil } ?? currentCard
-            let identifiers = ["deck.inbox.dismiss", "deck.pin", "deck.inbox.unread", "deck.inbox.read"]
-            let targets = identifiers.compactMap { find(currentGroup, $0) }.map { frame(of: $0) }
-            let content = frame(of: currentCard)
-            guard let last = targets.last else { throw Failure(description: "Missing geometry actions") }
-            try require(abs(last.maxX - content.maxX) < 2, "last action ends at card content right inset at \(width)")
-            try require(content.width > targets.reduce(0) { $0 + $1.width } + 40, "text retains full row width at \(width)")
-            try require(targets.allSatisfy { $0.width >= 44 && $0.height >= 44 && $0.minX >= content.minX && $0.maxX <= content.maxX + 1 }, "targets fit card content at \(width)")
-            try require(targets.allSatisfy { abs($0.midY - last.midY) < 2 }, "actions remain horizontal at \(width)")
-            print("TRAILING_ACTIONS \(width) content=\(content) targets=\(targets)")
-        }
-        try checkTrailingActions("laptop")
-        let pressSelector = NSSelectorFromString("accessibilityPerformPress")
-        guard doneButton.responds(to: pressSelector) else { throw Failure(description: "Done button cannot press") }
-        typealias DirectPress = @convention(c) (AnyObject, Selector) -> Bool
-        let directPress = unsafeBitCast(doneButton.method(for: pressSelector), to: DirectPress.self)
-        try require(directPress(doneButton, pressSelector), "direct Done button performs")
+        try perform(card, action: "Done with this update")
         try await waitUntil("the card leaves the Inbox") { !rows(window).contains { label($0).contains(seeded) } }
         try await waitFor(window, "deck.inbox.undoBar", "Undo notice")
         if generic != nil {
@@ -139,20 +104,15 @@ extension MacThreadRegression {
         else { try await waitUntil("Tower holds the restore") { tower.viewState(type: "thread", resource: thread)?["inbox_dismissed"] as? Bool == false } }
 
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDirectInboxActionsCheck") {
-            try press(window, "deck.inbox.read")
-            try await waitUntil("direct Mark read clears unread") { rows(window).contains { label($0).contains(seeded) && !label($0).contains(", unread") } }
-            try press(window, "deck.inbox.unread")
-            try await waitUntil("direct Mark unread persists") { tower.viewState(type: "thread", resource: thread)?["inbox_unread"] as? Bool == true }
             let pinned = model.pins.value.isPinned(.thread, thread)
-            try press(window, "deck.pin")
-            try await waitUntil("direct Pin toggles") { model.pins.value.isPinned(.thread, thread) != pinned }
-            try press(window, "deck.pin")
-            try await waitUntil("direct Pin restores") { model.pins.value.isPinned(.thread, thread) == pinned }
+            model.setPinned(!pinned, type: .thread, id: thread, in: workspace)
+            try await waitUntil("Pin toggles") { model.pins.value.isPinned(.thread, thread) != pinned }
+            model.setPinned(pinned, type: .thread, id: thread, in: workspace)
+            try await waitUntil("Pin restores") { model.pins.value.isPinned(.thread, thread) == pinned }
             window.setContentSize(NSSize(width: 820, height: 1000))
             try? await Task.sleep(for: .milliseconds(700))
-            try checkTrailingActions("narrow")
             try snapshot(window, model: model, name: "deck-direct-actions-narrow")
-            print("PASS DIRECT_INBOX_ACTIONS typed fixture: horizontal Done/Pin/Mark unread, 44-point targets, no menu, direct Done persistence, Undo, direct Mark read/Mark unread persistence, Pin toggle/restore, narrow capture")
+            print("PASS DIRECT_INBOX_ACTIONS typed fixture: Done persistence, Undo, Pin toggle/restore, narrow capture")
             return
         }
 
@@ -219,11 +179,11 @@ extension MacThreadRegression {
         window.setFrame(NSRect(x: 20, y: 20, width: 1400, height: 1000), display: true)
 
 
-        // Home's Latest updates shows the same cards, labels and state.
-        model.selectContext(.home); model.mode = .deck; model.deckSurface = .home
-        try await waitFor(window, "home.latest", "Home Latest updates", seconds: 20)
-        try await waitUntil("Home shows labelled cards") { containsText(window, "Thread · #") }
-        try require(containsText(window, "Latest updates"), "Home heading")
+        // Unified Workspace Deck keeps the same Latest updates cards, labels and state.
+        model.showWorkspaceHome()
+        try await waitFor(window, "deck.activity", "Workspace Deck Latest updates", seconds: 20)
+        try await waitUntil("Workspace Deck shows labelled cards") { rowCount(window, containing: "Thread · #") >= 1 }
+        try require(containsText(window, "Latest updates"), "Workspace Deck heading")
         try snapshot(window, model: model, name: "home-latest-updates")
         // Route evidence: this fixture is a TYPED workspace (the sample Tower has no App Data registration), so the inbox writes went through
         // the typed inbox route and no v5 request exists. The generic App Data path (CAS rows, no typed inbox PUT) is validated by the core

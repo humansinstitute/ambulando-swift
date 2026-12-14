@@ -269,4 +269,128 @@ final class DeckActivityTests: XCTestCase {
         held.inboxVersion = 3; s.viewStates = [held]
         XCTAssertTrue(DeckActivity.inbox(s, context: .home, windowed: false).first { $0.recordId == "f1" }!.isDismissed, "with a live capture the stored dismissal applies again")
     }
+
+    // MARK: Unified Deck (in_progress limit, All/Unread/Mine, avatar, overdue, day sections)
+
+    func testInProgressCountsStrictlyInProgressOnlyAndCapsAtFiveIndependentOfWindow() {
+        var s = DeckActivity.Sources()
+        s.now = ISO8601DateFormatter.tower.date(from: "2026-10-25T12:00:00.000Z")!
+        s.channelScopes = [Fixtures.channel1: Fixtures.scopeA, Fixtures.channel2: Fixtures.scopeA, otherChannel: Fixtures.scopeB]
+        // 7 in_progress tasks across channels (including one older than 5 days!) plus non-in_progress states.
+        let liveThreadId = UUID().uuidString.lowercased()
+        s.tasks = [
+            TaskRecord(workspaceId: w, id: "ip-1", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, threadId: liveThreadId,
+                       title: "Agent task", description: nil, state: "in_progress", priority: "rock", assignedToNpub: "npub1rick",
+                       rowVersion: 1, createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-10T09:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-2", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Old in progress", description: nil, state: "in_progress", priority: "pebble", assignedToNpub: "npub1ana",
+                       rowVersion: 1, createdAt: "2026-09-01T00:00:00.000Z", updatedAt: "2026-10-02T09:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-3", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Comment bumped", description: nil, state: "in_progress", priority: "sand", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-12T09:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-4", scopeId: Fixtures.scopeA, channelId: Fixtures.channel2,
+                       title: "Channel 2 work", description: nil, state: "in_progress", priority: "sand", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-24T08:00:00.000Z", updatedAt: "2026-10-24T08:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-5", scopeId: Fixtures.scopeB, channelId: otherChannel,
+                       title: "Other scope work", description: nil, state: "in_progress", priority: "sand", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-24T10:00:00.000Z", updatedAt: "2026-10-24T10:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-6", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Sixth in progress", description: nil, state: "in_progress", priority: "sand", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-23T10:00:00.000Z", updatedAt: "2026-10-23T10:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "ip-7", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Seventh in progress", description: nil, state: "in_progress", priority: "sand", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-22T10:00:00.000Z", updatedAt: "2026-10-22T10:00:00.000Z"),
+            // Non-in_progress states must NEVER be counted!
+            TaskRecord(workspaceId: w, id: "not-ip-ready", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Ready task", description: nil, state: "ready", priority: "rock", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-25T11:00:00.000Z", updatedAt: "2026-10-25T11:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "not-ip-review", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Review task", description: nil, state: "review", priority: "rock", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-25T11:30:00.000Z", updatedAt: "2026-10-25T11:30:00.000Z"),
+            TaskRecord(workspaceId: w, id: "not-ip-today", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Today task", description: nil, state: "today", priority: "rock", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-25T11:45:00.000Z", updatedAt: "2026-10-25T11:45:00.000Z"),
+            TaskRecord(workspaceId: w, id: "not-ip-done", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                       title: "Done task", description: nil, state: "done", priority: "rock", assignedToNpub: nil,
+                       rowVersion: 1, createdAt: "2026-10-25T11:50:00.000Z", updatedAt: "2026-10-25T11:50:00.000Z"),
+        ]
+        // Comment bumps ip-3 to the top!
+        s.taskComments = ["ip-3": .init(count: 1, latestAt: "2026-10-25T10:00:00.000Z")]
+        // Live agent activity on ip-1's linked thread bumps ip-1 to #1 and marks it actively worked on!
+        let activityRaw = try! JSONSerialization.data(withJSONObject: [
+            "id": UUID().uuidString.lowercased(), "workspace_id": w, "channel_id": Fixtures.channel1,
+            "thread_id": liveThreadId, "activity_id": "act-1", "visibility": "user_visible", "sequence": 1,
+            "agent_npub": "npub1rick", "state": "working", "lease_health": "live",
+            "lease_expires_at": "2026-10-25T12:15:00.000Z", "updated_at": "2026-10-25T11:55:00.000Z"
+        ])
+        s.activities = [try! AgentActivityRecord(raw: activityRaw)]
+
+        let workspaceSummary = DeckActivity.inProgressTasks(s, context: .home, limit: 5)
+        XCTAssertEqual(workspaceSummary.totalCount, 7, "strictly counts in_progress tasks only, ignoring ready/review/today/done")
+        XCTAssertEqual(workspaceSummary.visible.count, 5, "caps visible rows at 5")
+        XCTAssertEqual(workspaceSummary.visible.map(\.id), ["ip-1", "ip-3", "ip-5", "ip-4", "ip-6"], "ordered by most recent meaningful activity")
+        XCTAssertTrue(workspaceSummary.visible[0].isAgentWorking(at: s.now), "distinguishes genuinely active agent work")
+        XCTAssertEqual(workspaceSummary.visible[0].workingAgentNpub, "npub1rick")
+        XCTAssertFalse(workspaceSummary.visible[1].isAgentWorking(at: s.now))
+
+        let channelSummary = DeckActivity.inProgressTasks(s, context: WorkContext(scopeId: Fixtures.scopeA, channelId: Fixtures.channel1), limit: 5)
+        XCTAssertEqual(channelSummary.totalCount, 5)
+        XCTAssertTrue(channelSummary.visible.contains(where: { $0.id == "ip-2" }), "older than 5 days remains discoverable in In progress")
+        XCTAssertFalse(channelSummary.visible.contains(where: { $0.id == "ip-4" || $0.id == "ip-5" }), "channel-scoped only")
+    }
+
+    func testScopeFilterAllUnreadMineAndWorkspaceAvatarAndOverdue() throws {
+        var s = sources()
+        s.viewerNpub = TestKeys.npub
+        s.threads = [
+            .init(threadId: "t-mine", channelId: Fixtures.channel1, isThread: true, title: "My thread", rootBody: nil, latestBody: "hi",
+                  latestAt: "2026-10-24T12:00:00.000Z", messageCount: 3, latestSenderNpub: TestKeys.npub, viewerParticipated: true),
+            .init(threadId: "t-other", channelId: Fixtures.channel1, isThread: true, title: "Other thread", rootBody: nil, latestBody: "yo",
+                  latestAt: "2026-10-24T11:00:00.000Z", messageCount: 2, latestSenderNpub: "npub1other", viewerParticipated: false),
+        ]
+        s.tasks = [
+            TaskRecord(workspaceId: w, id: "k-assigned", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, title: "Assigned to me",
+                       description: nil, state: "in_progress", priority: "rock", assignedToNpub: TestKeys.npub, rowVersion: 1,
+                       createdAt: "2026-10-24T09:00:00.000Z", updatedAt: "2026-10-24T09:00:00.000Z"),
+            TaskRecord(workspaceId: w, id: "k-other", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, title: "Someone else",
+                       description: nil, state: "ready", priority: "sand", assignedToNpub: "npub1other", rowVersion: 1,
+                       createdAt: "2026-10-24T08:00:00.000Z", updatedAt: "2026-10-24T08:00:00.000Z"),
+        ]
+        s.viewStates = [
+            ViewStateRecord(workspaceId: w, resourceType: .thread, resourceId: "t-other", scopeId: nil, channelId: nil, activityVersion: 3,
+                            viewedActivityVersion: 1, updatedAt: ""),
+            ViewStateRecord(workspaceId: w, resourceType: .document, resourceId: "d1", scopeId: nil, channelId: nil, activityVersion: 2,
+                            viewedActivityVersion: 2, attentionActivityVersion: nil, mentionActivityVersion: 2, updatedAt: ""),
+        ]
+        let items = DeckActivity.inbox(s, context: .home)
+        XCTAssertEqual(Set(DeckActivity.filter(items, kinds: Set(DeckActivity.Kind.allCases), scope: .unread, query: "").map(\.recordId)), ["t-other"])
+        XCTAssertEqual(Set(DeckActivity.filter(items, kinds: Set(DeckActivity.Kind.allCases), scope: .mine, query: "").map(\.recordId)), ["t-mine", "k-assigned", "d1"])
+        XCTAssertEqual(items.first { $0.recordId == "t-mine" }?.replyCount, 2)
+
+        // WorkspaceRecord real avatar URL parsing
+        let wsRaw = try JSONSerialization.data(withJSONObject: [
+            "identity": ["workspace_id": w, "app_npub": TestKeys.npub],
+            "label": "Studio",
+            "avatar_url": "https://cdn.example.com/studio.png"
+        ])
+        let ws = try WorkspaceRecord(raw: wsRaw)
+        XCTAssertEqual(ws.avatarURL, "https://cdn.example.com/studio.png")
+        XCTAssertEqual(ws.logoSources.count, 1)
+
+        let noAvatarRaw = try JSONSerialization.data(withJSONObject: [
+            "identity": ["workspace_id": w, "app_npub": TestKeys.npub],
+            "label": "Plain"
+        ])
+        XCTAssertTrue(try WorkspaceRecord(raw: noAvatarRaw).logoSources.isEmpty)
+
+        // GoalFormat overdue & compact progress + daySection
+        let today = ISO8601DateFormatter.tower.date(from: "2026-12-14T12:00:00.000Z")!
+        var utc = Calendar(identifier: .gregorian); utc.timeZone = TimeZone(identifier: "UTC")!
+        XCTAssertTrue(GoalFormat.isOverdue("2026-12-13", today: today, calendar: utc))
+        XCTAssertFalse(GoalFormat.isOverdue("2026-12-14", today: today, calendar: utc))
+        XCTAssertFalse(GoalFormat.isOverdue("2026-12-18", today: today, calendar: utc))
+        XCTAssertEqual(DeckActivity.daySection("2026-12-14T08:00:00.000Z", now: today, calendar: utc), "Today")
+        XCTAssertEqual(DeckActivity.daySection("2026-12-13T08:00:00.000Z", now: today, calendar: utc), "Yesterday")
+        XCTAssertEqual(DeckActivity.daySection("2026-12-11T08:00:00.000Z", now: today, calendar: utc), "Friday")
+    }
 }

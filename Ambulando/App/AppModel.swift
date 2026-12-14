@@ -194,6 +194,10 @@ final class AppModel {
     }
     // Mac recreates the section view after a deliberate tab switch.
     var taskListFilter = ""
+    /// Per-location Unified Deck filters and scroll position, restored when returning from a pushed record or tab switch.
+    var deckMemories: [String: DeckViewMemory] = [:]
+    /// Set when "View all →" opens the scoped Kanban board in Tasks; consumed once by TasksView.
+    var pendingTasksBoard = false
     /// The sidebar drawer (workspace, scopes and channels), reachable from every mode.
     var sidebarOpen = false
     /// Navigation inside each section other than Chat (Chat keeps `chatPath`). Kept while the app runs, so switching
@@ -861,6 +865,7 @@ final class AppModel {
         canReadWhileLocked = await sync.identity.canReadWhileLocked
         backgroundRevocationIncomplete = await sync.identity.revocationIncomplete
         boards.lock(canReadWhileLocked: canReadWhileLocked)
+        deckMemories = [:]
     }
 
     /// Removes only this app's sealed identity and cancels sync. Cached workspace data stays until disconnect.
@@ -1013,6 +1018,7 @@ final class AppModel {
             await persistWorkspacePreferences()
             boards.removeAll(deletingDraftsOf: connection.id)
             goalModels = [:]
+            deckMemories = [:]
             chiefOfStaffModels.values.forEach { $0.clearDerivedState() }
             chiefOfStaffModels = [:]
             clearWorkspaceContent()

@@ -42,7 +42,7 @@ struct ContextBar: View {
         let context = model.context
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button { model.selectContext(.home) } label: { WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", size: 26) }
+                Button { model.selectContext(.home) } label: { WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", workspace: model.selectedWorkspace, size: 26) }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Show all in \(model.selectedWorkspace?.label ?? "workspace")")
                     .accessibilityIdentifier("context.home")
@@ -143,13 +143,21 @@ extension View {
 
 struct WorkspaceAvatar: View {
     let label: String
+    var workspace: WorkspaceRecord? = nil
     var size: CGFloat = 28
     var body: some View {
-        // sol `.sidebar-workspace-avatar-fallback`: solid primary with its foreground.
-        Text(initials).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(Amb.primaryForeground)
-            .frame(width: size, height: size)
-            .background(Amb.primaryButton, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-            .accessibilityHidden(true)
+        let sources = workspace?.logoSources ?? []
+        if let workspace, !sources.isEmpty {
+            LauncherLogoView(sources: sources, initials: initials, workspace: workspace, size: size)
+                .clipShape(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+                .accessibilityHidden(true)
+        } else {
+            // sol `.sidebar-workspace-avatar-fallback`: solid primary with its foreground.
+            Text(initials).font(.system(size: size * 0.42, weight: .semibold)).foregroundStyle(Amb.primaryForeground)
+                .frame(width: size, height: size)
+                .background(Amb.primaryButton, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+                .accessibilityHidden(true)
+        }
     }
     private var initials: String {
         let words = label.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -603,7 +611,7 @@ struct WorkspaceFooter: View {
 
     private var footerLabel: some View {
         HStack(spacing: 10) {
-            WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", size: 32)
+            WorkspaceAvatar(label: model.selectedWorkspace?.label ?? "A", workspace: model.selectedWorkspace, size: 32)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Workspace").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
                 Text(model.selectedWorkspace?.label ?? "Ambulando").font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)

@@ -7,6 +7,18 @@ import Foundation
 /// See `AppModel.deckSurface`.
 enum DeckSurface: Equatable { case home, dashboard }
 
+/// Preserved Unified Deck filters and scroll anchor per workspace/location so opening a record and going back restores state.
+struct DeckViewMemory: Equatable {
+    var scope: DeckActivity.ScopeFilter = .all
+    var kinds = Set(DeckActivity.Kind.allCases)
+    var history = false
+    var query = ""
+    var visible = 50
+    var showDismissed = false
+    var scrollAnchor: String? = nil
+    var briefingCollapsed = false
+}
+
 enum AppMode: String, CaseIterable, Codable {
     case deck, chat, tasks, docs, files, agents, context, toolbox
 
@@ -27,6 +39,9 @@ enum AppMode: String, CaseIterable, Codable {
         case .toolbox: "Apps"
         }
     }
+
+    /// Unified Deck header tab label on Mac ("Docs" instead of "Artefacts"); iOS keeps `title`.
+    var macTabTitle: String { self == .docs ? "Docs" : title }
 
     var systemImage: String {
         switch self {
@@ -133,19 +148,47 @@ extension AppModel {
     }
 
     var workspaceHomeSelected: Bool {
+        #if os(macOS)
+        mode == .deck && context == .home && deckPath.isEmpty && focusedThread == nil
+        #else
         mode == .deck && deckSurface == .home && context == .home && deckPath.isEmpty && focusedThread == nil
+        #endif
     }
 
-    /// Whether the Deck section (the dashboard, not Home) is showing.
-    var deckDashboardSelected: Bool { mode == .deck && !workspaceHomeSelected }
+    /// Whether the Deck section (the dashboard, not Home on iOS; any Deck on Mac) is showing.
+    var deckDashboardSelected: Bool {
+        #if os(macOS)
+        mode == .deck
+        #else
+        mode == .deck && !workspaceHomeSelected
+        #endif
+    }
 
-    /// The Deck section button: the dashboard for the current context; again while showing it returns to its root.
+    /// The Deck section button: on Mac opens Unified Deck for the current context (popping to root if already shown);
+    /// on iOS keeps the dashboard split until phone parity.
     func showDeckDashboard() {
         if fileNappletNavigation?({ self.showDeckDashboard() }) == true { return }
+        #if os(macOS)
+        if mode == .deck { popToRoot(.deck); return }
+        deckSurface = context == .home ? .home : .dashboard
+        show(.deck)
+        #else
         if deckDashboardSelected { popToRoot(.deck); return }
         if mode == .deck { deckPath = [] }
         deckSurface = .dashboard
         show(.deck)
+        #endif
+    }
+
+    /// Opens the full Kanban board at the corresponding workspace, scope or channel level.
+    func openTasksBoard(in next: WorkContext) {
+        if fileNappletNavigation?({ self.openTasksBoard(in: next) }) == true { return }
+        sidebarOpen = false
+        focusedThread = nil
+        selectContext(next)
+        tasksPath = []
+        pendingTasksBoard = true
+        mode = .tasks
     }
 
     /// Only visible navigation participates: live query/profile/data changes must retain strip position.

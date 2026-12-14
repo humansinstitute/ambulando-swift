@@ -115,9 +115,8 @@ extension MacThreadRegression {
         } else {
             do { try await wait("Home goals") { all(window, "home.goal").count == 4 } }
             catch { goalsState("timeout"); throw error }
-            try require(model.workspaceHomeSelected && !model.deckDashboardSelected, "globe selects Home, not the Deck section")
-            try require(find(window, "deck.card.inbox") == nil && find(window, "deck.desktop") == nil, "Home does not show the Deck dashboard")
-            try require(find(window, "home.briefing") != nil && find(window, "home.latest") != nil, "Home shows Daily Briefing and Latest")
+            try require(model.workspaceHomeSelected && model.deckDashboardSelected, "Workspace Deck is active on Home")
+            try require(find(window, "home.briefing") != nil && find(window, "deck.activity") != nil, "Workspace Deck shows Daily Briefing and Latest updates")
             try require(find(window, "home.goals.showAll").map(label) == "Show all 5 goals", "goal area is bounded: three in focus, one peeking, then Show all")
             try await capture(window, "home-wide")
             window.setContentSize(NSSize(width: 820, height: 1000))
@@ -139,8 +138,10 @@ extension MacThreadRegression {
                         "unranked goals after, by target date, marked out of focus")
             try require(all(window, "home.briefing.fact").isEmpty, "briefing does not duplicate goal facts")
             try require(find(window, "home.briefing.source") == nil, "normal briefing omits schedule metadata")
-            try await wait("latest chats") { !all(window, "home.latest.chat").isEmpty }
-            try require(all(window, "home.latest.chat").count <= 10, "at most ten latest updates")
+            if find(window, "deck.empty.showAll") != nil {
+                try press(window, "deck.empty.showAll")
+            }
+            try await wait("latest updates") { !all(window, "deck.inbox.item").isEmpty }
             try snapshot(window, model: model, name: "home-all-goals")
             try await capture(window, "home-all-goals")
 
@@ -159,13 +160,14 @@ extension MacThreadRegression {
             print("HOME_ORDER_AFTER \(all(window, "home.goal").map(label))")
             try await capture(window, "home-reordered")
 
-            // The Deck section is still the dashboard.
-            try click(window, "section.deck")
-            try await wait("Deck dashboard") { find(window, "deck.desktop") != nil }
-            try require(model.deckDashboardSelected && !model.workspaceHomeSelected && find(window, "home") == nil, "Deck tab shows the dashboard")
+            // Channel Deck opens when selecting a channel; Workspace Avatar returns to Workspace Deck.
+            if let channel = model.navigation.value.channels(in: .home).first {
+                model.chooseInSidebar(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+                try await wait("Channel Deck") { find(window, "deck.desktop") != nil && find(window, "home") == nil }
+            }
             try click(window, "section.home")
-            try await wait("Home again") { find(window, "home") != nil }
-            try require(model.workspaceHomeSelected, "globe returns to Home")
+            try await wait("Workspace Deck again") { find(window, "home") != nil }
+            try require(model.workspaceHomeSelected, "workspace avatar returns to Workspace Deck")
 
             // A goal card opens the existing goal detail on top of Home.
             try press(window, "home.goal")

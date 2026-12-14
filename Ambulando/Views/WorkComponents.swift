@@ -212,7 +212,9 @@ struct WorkStack<Root: View, Banner: View>: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 banner()
+                #if os(iOS)
                 if contextBar { ContextBar() }
+                #endif
                 root()
             }
             .background(Amb.background)

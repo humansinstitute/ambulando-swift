@@ -28,6 +28,19 @@ public enum GoalFormat {
         return "\(goal.reachedCount) of \(count) checkpoint\(count == 1 ? "" : "s") reached"
     }
 
+    /// Compact progress text for supporting summaries (e.g. "2 of 5 checkpoints").
+    public static func compactProgress(_ goal: Goal) -> String {
+        let count = goal.checkpoints.count
+        guard count > 0 else { return "No checkpoints yet" }
+        return "\(goal.reachedCount) of \(count) checkpoint\(count == 1 ? "" : "s")"
+    }
+
+    /// True when the goal has a valid target date strictly before `today`'s calendar day.
+    public static func isOverdue(_ targetDate: String?, today: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard let targetDate, Goal.parseDate(targetDate) != nil else { return false }
+        return targetDate < string(from: today, calendar: calendar)
+    }
+
     /// The `yyyy-MM-dd` for a day picked in a date control (its calendar day in the user's own time zone).
     public static func string(from date: Date, calendar: Calendar = .current) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)

@@ -17,7 +17,9 @@ struct ChatStack<Banner: View>: View {
         NavigationStack(path: $model.chatPath) {
             VStack(spacing: 0) {
                 banner()
+                #if os(iOS)
                 ContextBar()
+                #endif
                 ZStack {
                     ChatContextRoot(active: !showingInboxThread) { model.openChatInboxConversation($0) }
                         .opacity(showingInboxThread ? 0 : 1)

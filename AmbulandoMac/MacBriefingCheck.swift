@@ -45,9 +45,8 @@ extension MacThreadRegression {
             }
         }
         print("BRIEFING_FIXTURE_DIRECTORY \(fixture.directory.path)"); fflush(stdout)
-        // Initial fixture hydration invalidates private-content epochs. The original Home also reports
-        // an interrupted read in that race; exercise this layout after setup, without retrying a failed load.
-        model.showDeckDashboard()
+        // Initial fixture hydration invalidates private-content epochs. Move off Deck briefly while setup settles.
+        model.show(.tasks)
         guard let store = model.store else { throw Failure(description: "Missing fixture store") }
         var epoch = try await store.reader.state("local-content.epoch")
         var stableSince = Date()
@@ -60,20 +59,22 @@ extension MacThreadRegression {
         }
         window.setContentSize(NSSize(width: 1320, height: 1000)); model.showWorkspaceHome()
         try await wait("published paragraphs") { find(window, "home.briefing.paragraph") != nil }
-        try await wait("saved goals preserved") { find(window, "home.goal") != nil && find(window, "home.latest") != nil }
-        for id in ["author", "source", "coverage", "link", "fact"] {
+        try await wait("saved goals preserved") { find(window, "home.goal") != nil && find(window, "deck.activity") != nil }
+        for id in ["source", "coverage", "link", "fact"] {
             try require(find(window, "home.briefing.\(id)") == nil, "normal briefing excludes \(id)")
         }
+        try require(find(window, "home.briefing.privacy") != nil, "briefing displays discreet Only you indicator")
         func paragraphs(_ object: Any, depth: Int = 0) -> Int {
             guard depth < 60 else { return 0 }
             return (value(object, "AXIdentifier") as? String == "home.briefing.paragraph" ? 1 : 0)
                 + children(object).reduce(0) { $0 + paragraphs($1, depth: depth + 1) }
         }
         try require(paragraphs(window) == 2, "saved two-paragraph briefing is complete")
-        try require(try above(window, "home.briefing", "home.goals"), "wide briefing precedes goals")
-        let briefingFrame = frame(of: find(window, "home.briefing")!)
-        let updatesFrame = frame(of: find(window, "home.latest")!)
-        try require(updatesFrame.minX > briefingFrame.minX && abs(updatesFrame.maxY - briefingFrame.maxY) < 3, "wide updates start alongside briefing")
+        try require(try above(window, "home.briefing", "home.goals"), "wide briefing sits above goals")
+        try require(try above(window, "home.briefing", "deck.activity"), "wide briefing sits above latest updates")
+        let activityFrame = frame(of: find(window, "deck.activity")!)
+        let goalsFrame = frame(of: find(window, "home.goals")!)
+        try require(goalsFrame.minX > activityFrame.minX, "wide goals sit beside latest updates in supporting column")
         try capture("wide")
         let next = find(window, "home.briefing.next")!
         let enabledSelector = NSSelectorFromString("isAccessibilityEnabled")
@@ -108,7 +109,7 @@ extension MacThreadRegression {
         try await Task.sleep(for: .milliseconds(500))
         try require(find(window, "home.briefing.paragraph") != nil && find(window, "home.briefing.refresh") != nil, "narrow Home keeps writing and refresh accessible")
         try await wait("narrow refresh settled") { enabled("home.briefing.refresh") && find(window, "home.briefing.cached") == nil }
-        try require(try above(window, "home.briefing", "home.goals") && above(window, "home.goals", "home.latest"), "narrow order is briefing, goals, updates")
+        try require(try above(window, "home.briefing", "deck.activity"), "narrow order places briefing above activity")
         try capture("narrow")
         model.selectWorkspace(FixtureTower.lab); model.showWorkspaceHome()
         try await wait("other workspace isolation") { model.selectedWorkspace?.id == FixtureTower.lab && find(window, "home.briefing.paragraph") == nil }

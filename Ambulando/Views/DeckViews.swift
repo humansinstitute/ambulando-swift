@@ -33,15 +33,16 @@ struct DeckView: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        MacUnifiedDeckView(workspace: workspace, store: store)
+            .navigationTitle(model.context == .home ? "Home" : "Deck")
+        #else
         if model.deckSurface == .home && model.context == .home {
             HomeView(workspace: workspace, store: store).navigationTitle("Home")
         } else {
-            #if os(macOS)
-            MacDeckDashboard(workspace: workspace, store: store).navigationTitle("Deck")
-            #else
             pagingDashboard
-            #endif
         }
+        #endif
     }
 
     #if os(iOS)

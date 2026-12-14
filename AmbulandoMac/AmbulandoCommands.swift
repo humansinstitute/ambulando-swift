@@ -42,8 +42,10 @@ struct AmbulandoCommands: Commands {
                 .disabled(textScale.isDefault)
         }
         CommandMenu("Go") {
-            ForEach(Array(AppMode.visible(chat: showChat, agents: false, context: showContext).enumerated()), id: \.element) { index, section in
-                Button(section.title) { model.show(section) }
+            ForEach(Array(AppMode.visible(chat: showChat, agents: false, context: showContext).filter { $0 != .toolbox }.enumerated()), id: \.element) { index, section in
+                Button(section.macTabTitle) {
+                    if section == .deck { model.showDeckDashboard() } else { model.show(section) }
+                }
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
                     .disabled(!ready)
             }

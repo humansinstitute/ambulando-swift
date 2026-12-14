@@ -10,6 +10,7 @@ struct MacNavigationControl {
     var enabled = true
     var busy = false
     var width: CGFloat = 44
+    var underline = false
     let action: () -> Void
 }
 
@@ -18,22 +19,39 @@ struct MacNavigationStrip: NSViewRepresentable {
     let controls: [MacNavigationControl]
     let route: SectionStripRoute
     var font: NSFont = .preferredFont(forTextStyle: .body)
+    var leadingInset: CGFloat = 0
 
     static func height(for font: NSFont = .preferredFont(forTextStyle: .body)) -> CGFloat {
-        max(36, ceil(font.ascender - font.descender) + 12)
+        max(36, ceil(font.ascender - font.descender) + 14)
     }
     var rowHeight: CGFloat { Self.height(for: font) }
     private func width(for control: MacNavigationControl) -> CGFloat {
-        max(control.width, control.title.isEmpty ? 36 : ceil((control.title as NSString).size(withAttributes: [.font: font]).width) + 42)
+        if control.title.isEmpty { return max(control.width, 36) }
+        let measureFont = control.underline ? NSFont.systemFont(ofSize: font.pointSize, weight: .semibold) : font
+        let textWidth = ceil((control.title as NSString).size(withAttributes: [.font: measureFont]).width)
+        if control.image.isEmpty { return max(control.width, textWidth + 24) }
+        return max(control.width, textWidth + 42)
     }
 
     final class Button: NSButton {
         var invoke: (() -> Void)?
+        var usesUnderline = false
+        var isHovered = false
         let spinner = NSProgressIndicator()
+        private var tracking: NSTrackingArea?
         // NSButton's symbol-dependent alignment insets make equal Auto Layout heights
         // produce unequal physical frames, extending beyond the strip's clip view.
         override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(area)
+            tracking = area
+        }
+        override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+        override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
         @objc func press() { invoke?() }
     }
     final class Cell: NSButtonCell {
@@ -47,21 +65,45 @@ struct MacNavigationStrip: NSViewRepresentable {
         override func titleRect(forBounds rect: NSRect) -> NSRect {
             let textFont = font ?? .preferredFont(forTextStyle: .body)
             let height = ceil(textFont.ascender - textFont.descender)
+            if image == nil {
+                return NSRect(x: rect.minX + 12, y: rect.midY - height / 2,
+                              width: max(0, rect.width - 24), height: height)
+            }
             return NSRect(x: rect.minX + 32, y: rect.midY - height / 2,
                           width: max(0, rect.width - 42), height: height)
         }
         override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
-            let colour = (controlView as? NSButton)?.contentTintColor ?? .secondaryLabelColor
+            let button = controlView as? Button
+            let usesUnderline = button?.usesUnderline == true
+            let selected = state == .on
+            let baseFont = font ?? NSFont.preferredFont(forTextStyle: .body)
+            let drawFont = usesUnderline
+                ? NSFont.systemFont(ofSize: baseFont.pointSize, weight: selected ? .semibold : .regular)
+                : baseFont
+            let colour: NSColor = if usesUnderline {
+                selected || button?.isHovered == true ? .labelColor : .secondaryLabelColor
+            } else {
+                (controlView as? NSButton)?.contentTintColor ?? .secondaryLabelColor
+            }
             let tint = isEnabled ? colour : colour.withAlphaComponent(0.4)
             image?.withSymbolConfiguration(.init(paletteColors: [tint]))?
                 .draw(in: imageRect(forBounds: cellFrame), from: .zero, operation: .sourceOver,
                       fraction: isHighlighted ? 0.65 : 1, respectFlipped: true, hints: nil)
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .left
-            (title as NSString).draw(in: titleRect(forBounds: cellFrame), withAttributes: [
-                .font: font ?? NSFont.preferredFont(forTextStyle: .body),
-                .foregroundColor: tint, .paragraphStyle: paragraph
-            ])
+            let titleFrame = titleRect(forBounds: cellFrame)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: drawFont,
+                .foregroundColor: tint,
+                .paragraphStyle: paragraph
+            ]
+            (title as NSString).draw(in: titleFrame, withAttributes: attrs)
+            if usesUnderline && selected && !title.isEmpty {
+                let textWidth = min(titleFrame.width, ceil((title as NSString).size(withAttributes: [.font: drawFont]).width))
+                let bar = NSRect(x: titleFrame.minX, y: cellFrame.maxY - 2, width: textWidth, height: 2)
+                NSColor.labelColor.setFill()
+                NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
+            }
         }
     }
     final class Coordinator {
@@ -86,6 +128,7 @@ struct MacNavigationStrip: NSViewRepresentable {
         stack.alignment = .centerY
         stack.spacing = 0
         stack.distribution = .fill
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: leadingInset, bottom: 0, right: 12)
         stack.setAccessibilityElement(true)
         stack.setAccessibilityRole(.group)
         scroll.documentView = stack
@@ -95,6 +138,7 @@ struct MacNavigationStrip: NSViewRepresentable {
         guard let stack = scroll.documentView as? NSStackView else { return }
         let previousOffset = scroll.contentView.bounds.origin
         let routeChanged = context.coordinator.route != route
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: leadingInset, bottom: 0, right: 12)
         let ids = controls.map(\.id)
         if stack.arrangedSubviews.compactMap({ $0.identifier?.rawValue }) != ids {
             for view in stack.arrangedSubviews { stack.removeArrangedSubview(view); view.removeFromSuperview() }
@@ -106,7 +150,7 @@ struct MacNavigationStrip: NSViewRepresentable {
                 button.action = #selector(Button.press)
                 button.setButtonType(.momentaryChange)
                 button.isBordered = false
-                button.imagePosition = control.title.isEmpty ? .imageOnly : .imageLeft
+                button.imagePosition = control.title.isEmpty ? .imageOnly : control.image.isEmpty ? .noImage : .imageLeft
                 button.font = font
                 button.identifier = NSUserInterfaceItemIdentifier(control.id)
                 button.translatesAutoresizingMaskIntoConstraints = false
@@ -124,6 +168,8 @@ struct MacNavigationStrip: NSViewRepresentable {
         for control in controls {
             guard let button = context.coordinator.buttons[control.id] else { continue }
             button.font = font
+            button.usesUnderline = control.underline
+            button.imagePosition = control.title.isEmpty ? .imageOnly : control.image.isEmpty ? .noImage : .imageLeft
             for constraint in button.constraints {
                 if constraint.firstAttribute == .width { constraint.constant = width(for: control) }
                 if constraint.firstAttribute == .height { constraint.constant = rowHeight }
@@ -132,7 +178,7 @@ struct MacNavigationStrip: NSViewRepresentable {
                                           y: (rowHeight - 16) / 2, width: 16, height: 16)
             button.invoke = control.action
             button.title = control.title
-            button.image = control.busy ? nil : NSImage(systemSymbolName: control.image, accessibilityDescription: nil)?
+            button.image = (control.busy || control.image.isEmpty) ? nil : NSImage(systemSymbolName: control.image, accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 14, weight: control.selected ? .semibold : .regular))
             button.contentTintColor = control.selected ? .controlAccentColor : .secondaryLabelColor
             button.state = control.selected ? .on : .off
@@ -143,8 +189,10 @@ struct MacNavigationStrip: NSViewRepresentable {
             button.setAccessibilityValue(control.selected ? 1 : 0)
             button.spinner.isHidden = !control.busy
             if control.busy { button.spinner.startAnimation(nil) } else { button.spinner.stopAnimation(nil) }
+            button.needsDisplay = true
         }
-        stack.frame = NSRect(x: 0, y: 0, width: controls.reduce(0) { $0 + width(for: $1) }, height: rowHeight)
+        let contentWidth = leadingInset + 12 + controls.reduce(0) { $0 + width(for: $1) }
+        stack.frame = NSRect(x: 0, y: 0, width: contentWidth, height: rowHeight)
         stack.layoutSubtreeIfNeeded()
         stack.setAccessibilityChildren(stack.arrangedSubviews)
         context.coordinator.route = route

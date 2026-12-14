@@ -46,6 +46,7 @@ struct AccountProfile: Sendable, Equatable {
     var publicName: String?
     var profileCheckedAt: Date?
     var savedProfiles: Int
+    var directory = PeopleDirectory()
 }
 
 /// Profile and avatar sources that are never reachable (debug test runs that must not touch the public network).
@@ -66,8 +67,10 @@ extension AppModel {
             async let people = store.reader.people(connectionId: connectionId, workspaceId: workspaceId)
             let profiles = try await store.reader.profiles(connectionId: connectionId)
             let own = profiles.first { $0.npub == signer }
-            return AccountProfile(person: try await people.person(signer), publicName: own?.preferredName,
-                                  profileCheckedAt: own?.checkedAt, savedProfiles: profiles.filter { $0.status == .found }.count)
+            let directory = try await people
+            return AccountProfile(person: directory.person(signer), publicName: own?.preferredName,
+                                  profileCheckedAt: own?.checkedAt, savedProfiles: profiles.filter { $0.status == .found }.count,
+                                  directory: directory)
         }
         lastProfilePeople = nil
         profilePeople.onLoad = { [weak self] people in

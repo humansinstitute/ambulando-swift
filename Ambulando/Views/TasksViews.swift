@@ -117,6 +117,17 @@ struct TasksView: View {
             Button("Archive selected", role: .destructive) { apply(.archive) }
         }
 
+        .onAppear {
+            if model.pendingTasksBoard {
+                model.pendingTasksBoard = false
+                board = true
+            }
+        }
+        .onChange(of: model.pendingTasksBoard) { _, requested in
+            guard requested else { return }
+            model.pendingTasksBoard = false
+            board = true
+        }
         .onChange(of: preferenceKey) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: model.context) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: board) { _, _ in selected.removeAll(); selecting = false }

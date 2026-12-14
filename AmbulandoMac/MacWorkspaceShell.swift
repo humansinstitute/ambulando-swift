@@ -31,8 +31,8 @@ struct MacWorkspaceShell: View {
                 .background(MacSidebarSizing(visible: ui.sidebarVisible))
             VStack(spacing: 0) {
                 if !model.macFocusedArtefact {
-                MacSectionBar(sections: AppMode.visible(chat: showChat, agents: false, context: showContext))
-                Divider()
+                    MacSectionBar(sections: AppMode.visible(chat: showChat, agents: false, context: showContext))
+                    Rectangle().fill(Amb.deckDivider).frame(height: 1)
                 }
                 sectionView(model.mode)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -146,30 +146,213 @@ struct MacSidebar: View {
     var body: some View { SidebarContent().background(Amb.card) }
 }
 
-/// AppKit owns the entire Mac strip so native hit testing and scrolling share one coordinate space.
+/// Two-line unified Mac header:
+/// Line 1: sidebar toggle, permanent workspace-avatar Home shortcut, unmistakable location breadcrumb, and trailing actions.
+/// Line 2: AppKit-backed underlined text tabs (Deck, Chat, Tasks, Docs, Files) sharing one coordinate space for hit testing.
 struct MacSectionBar: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
     let sections: [AppMode]
+    @State private var channelOptions: ChannelOptionsPresentation?
+
     var body: some View {
-        MacNavigationStrip(controls: controls, route: model.sectionStripRoute)
-            .frame(maxWidth: .infinity)
-            .frame(height: MacNavigationStrip.height())
-            .background(Amb.card)
+        let nav = model.navigation.value
+        let context = model.context
+        let workspace = model.selectedWorkspace
+        let scope = nav.scope(context.scopeId)
+        let channel = nav.channel(context.channelId)
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button { ui.sidebarVisible.toggle() } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(Amb.mutedForeground)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(ui.sidebarVisible ? "Hide Sidebar (⌃⌘S)" : "Show Sidebar (⌃⌘S)")
+                .accessibilityLabel(ui.sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+                .accessibilityIdentifier("sidebar.toggle")
+
+                Button { model.showWorkspaceHome() } label: {
+                    WorkspaceAvatar(label: workspace?.label ?? "A", workspace: workspace, size: 22)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Home — Workspace Deck (⇧⌘H)")
+                .accessibilityLabel("Home")
+                .accessibilityValue(model.workspaceHomeSelected ? "1" : "0")
+                .accessibilityAddTraits(model.workspaceHomeSelected ? .isSelected : [])
+                .accessibilityIdentifier("section.home")
+
+                breadcrumb(workspace: workspace, scope: scope, channel: channel, nav: nav)
+
+                Spacer(minLength: 8)
+
+                // Verified DM participants only — never guess channel members for ordinary channels.
+                if let channel, SidebarNavigation.isDirectMessageChannel(channel) {
+                    dmParticipants(channel: channel)
+                }
+
+                if model.isCurrentViewLocked {
+                    Button { model.toggleCurrentViewLock() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill").font(.system(size: 11))
+                            Text("Locked").font(.amb(.caption))
+                        }
+                        .foregroundStyle(Amb.primaryText)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Amb.accent, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Unlock \(model.mode.macTabTitle) view")
+                    .accessibilityLabel("Unlock \(model.mode.macTabTitle) view")
+                    .accessibilityIdentifier("header.lock")
+                }
+
+                Button { model.dataRefresh.start(model) } label: {
+                    Group {
+                        if model.dataRefresh.running {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .regular))
+                                .foregroundStyle(Amb.mutedForeground)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.dataRefresh.available(model))
+                .help("Refresh data (⌘R)")
+                .accessibilityLabel("Refresh data")
+                .accessibilityIdentifier("header.refresh")
+
+                if let channel, let workspace {
+                    NativeMessageActions(items: channelHeaderActions(channel: channel, workspace: workspace, nav: nav),
+                                         identifier: "header.channelMenu", label: "Channel actions", help: "Channel actions")
+                        .frame(width: 28, height: 28)
+                        .accessibilityLabel("Channel actions")
+                        .accessibilityIdentifier("header.channelMenu")
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+
+            MacNavigationStrip(controls: tabControls, route: model.sectionStripRoute,
+                               font: .systemFont(ofSize: 13 * TextScale.shared.factor), leadingInset: 38)
+                .frame(maxWidth: .infinity)
+                .frame(height: MacNavigationStrip.height(for: .systemFont(ofSize: 13 * TextScale.shared.factor)))
+        }
+        .background(Amb.deckPage)
+        .channelOptionsSheet(channelId: context.channelId, selection: $channelOptions)
     }
-    private var controls: [MacNavigationControl] {
-        var items = [MacNavigationControl(id: "sidebar.toggle", title: "", image: "sidebar.left",
-                                          label: ui.sidebarVisible ? "Hide Sidebar" : "Show Sidebar", width: 44) { ui.sidebarVisible.toggle() },
-                     MacNavigationControl(id: "section.home", title: "Home", image: "globe",
-                                          selected: model.workspaceHomeSelected) { model.showWorkspaceHome() }]
-        items += sections.filter { $0 != .toolbox }.map { section in
-            MacNavigationControl(id: "section.\(section.rawValue)", title: section.title, image: section.systemImage,
-                                 selected: section == .deck ? model.deckDashboardSelected : model.mode == section) {
-                if section == .deck { model.showDeckDashboard() }
-                else if model.mode == section { model.popToRoot(section) } else { model.show(section) }
+
+    @ViewBuilder private func breadcrumb(workspace: WorkspaceRecord?, scope: ScopeRecord?, channel: ChannelRecord?, nav: NavigationSnapshot) -> some View {
+        HStack(spacing: 6) {
+            if let channel {
+                let parent = scope?.name ?? workspace?.label ?? "Workspace"
+                Button {
+                    if let scope { model.chooseInSidebar(WorkContext(scopeId: scope.id)) }
+                    else { model.showWorkspaceHome() }
+                } label: {
+                    Text(parent)
+                        .font(.amb(.subheadline))
+                        .foregroundStyle(Amb.mutedForeground)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                Text("›").font(.amb(.subheadline)).foregroundStyle(Amb.faint).accessibilityHidden(true)
+                let label = nav.label(channel)
+                let title = SidebarNavigation.isDirectMessageChannel(channel) ? label : "# \(label)"
+                Text(title)
+                    .font(.amb(.subheadline).weight(.semibold))
+                    .foregroundStyle(Amb.foreground)
+                    .lineLimit(1)
+            } else if let scope {
+                Button { model.showWorkspaceHome() } label: {
+                    Text(workspace?.label ?? "Workspace")
+                        .font(.amb(.subheadline))
+                        .foregroundStyle(Amb.mutedForeground)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                Text("›").font(.amb(.subheadline)).foregroundStyle(Amb.faint).accessibilityHidden(true)
+                Text(scope.name)
+                    .font(.amb(.subheadline).weight(.semibold))
+                    .foregroundStyle(Amb.foreground)
+                    .lineLimit(1)
+            } else {
+                Button { model.showWorkspaceHome() } label: {
+                    Text("Home")
+                        .font(.amb(.subheadline).weight(.semibold))
+                        .foregroundStyle(Amb.foreground)
+                }
+                .buttonStyle(.plain)
+                if let workspace {
+                    Text("›").font(.amb(.subheadline)).foregroundStyle(Amb.faint).accessibilityHidden(true)
+                    Text(workspace.label)
+                        .font(.amb(.subheadline))
+                        .foregroundStyle(Amb.mutedForeground)
+                        .lineLimit(1)
+                }
             }
         }
-        return items
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("header.location")
+    }
+
+    @ViewBuilder private func dmParticipants(channel: ChannelRecord) -> some View {
+        let participants = SidebarNavigation.participants(channel)
+        if !participants.isEmpty {
+            HStack(spacing: -5) {
+                ForEach(Array(participants.prefix(3)), id: \.self) { npub in
+                    let person = model.me.value?.directory.person(npub) ?? PersonDisplay.unknown(npub)
+                    PersonAvatar(person: person, size: 20)
+                        .overlay(Circle().stroke(Amb.deckPage, lineWidth: 1.5))
+                }
+            }
+            .accessibilityLabel("\(participants.count) conversation participants")
+            .accessibilityIdentifier("header.dmParticipants")
+        }
+    }
+
+    private func channelHeaderActions(channel: ChannelRecord, workspace: WorkspaceRecord, nav: NavigationSnapshot) -> [NativeMessageAction] {
+        let pinned = model.pins.value.isPinned(.channel, channel.id)
+        var actions: [NativeMessageAction] = [
+            NativeMessageAction(pinned ? "Unpin channel" : "Pin channel", pinned ? "pin.slash" : "pin") {
+                model.setPinned(!pinned, type: .channel, id: channel.id, in: workspace)
+            }
+        ]
+        if model.canLockCurrentView {
+            let locked = model.isCurrentViewLocked
+            actions.append(NativeMessageAction(locked ? "Unlock \(model.mode.macTabTitle) view" : "Keep \(model.mode.macTabTitle) when changing channels",
+                                               locked ? "lock.open" : "lock") {
+                model.toggleCurrentViewLock()
+            })
+        }
+        actions.append(NativeMessageAction("Channel options", "gearshape") {
+            channelOptions = ChannelOptionsPresentation(id: ChannelOptionsPresentation.key(model, channelId: channel.id), channelId: channel.id)
+        })
+        return actions
+    }
+
+    private var tabControls: [MacNavigationControl] {
+        sections.filter { $0 != .toolbox }.map { section in
+            MacNavigationControl(id: "section.\(section.rawValue)",
+                                 title: section.macTabTitle,
+                                 image: "",
+                                 label: section.macTabTitle,
+                                 selected: model.mode == section,
+                                 underline: true) {
+                if section == .deck { model.showDeckDashboard() }
+                else if model.mode == section { model.popToRoot(section) }
+                else { model.show(section) }
+            }
+        }
     }
 }
 
