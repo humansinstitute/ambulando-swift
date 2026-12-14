@@ -208,6 +208,8 @@ public final class HostControlServer: @unchecked Sendable {
                     struct Req: Decodable { let name: String }
                     try await registry.renameDevice(try decoder.decode(Req.self, from: body).name)
                     return (200, encodeJSON(await registry.deviceIdentity()))
+                case ("GET", "/v1/runtime-diagnostics"):
+                    return (200, encodeJSON(await registry.runtimeDiagnostics()))
                 case ("GET", "/v1/agents"):
                     return (200, encodeJSON(try await registry.list()))
                 case ("POST", "/v1/agents"):
@@ -297,6 +299,9 @@ public final class HostControlServer: @unchecked Sendable {
 
             case ("GET", "/v1/jobs"):
                 return (200, encodeJSON(try engine.db.listJobs(limit: 50)))
+
+            case ("GET", "/v1/runtime-diagnostics"):
+                return (200, encodeJSON([try await engine.runtimeDiagnostics()]))
 
             case ("GET", "/v1/logs"):
                 return (200, encodeJSON(try engine.db.recentLogs(limit: 100)))
@@ -449,6 +454,10 @@ public actor LocalAgentHostClient {
 
     public func revokeInternet() async throws -> InternetPermissionGrant {
         try await send("POST", path: "/v1/permissions/internet/revoke", as: InternetPermissionGrant.self)
+    }
+
+    public func runtimeDiagnostics() async throws -> [RuntimeDiagnostics?] {
+        try await send("GET", path: "/v1/runtime-diagnostics", timeout: 2, as: [RuntimeDiagnostics?].self)
     }
 
     public func recentLogs() async throws -> [LocalAgentLogEntry] {

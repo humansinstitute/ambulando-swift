@@ -126,6 +126,20 @@ Activity shows when Codex launches. If no turn or work event arrives within 90 s
 
 Run `swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests` for local regression checks. To also send one arithmetic prompt using the signed-in CLI (normal provider usage applies), prefix the command with `AMBULANDO_TEST_CODEX="$(command -v codex)"`.
 
+### CLI sandbox and diagnostics (Mac build 270)
+
+The helper launches installed CLIs through one macOS Seatbelt policy. The policy applies to subprocesses and denies access to Keychains, the helper’s private root and the protected personal vault paths. Read-only grants remain protected. There is no retry outside Seatbelt. Use trusted CLIs and trusted agent authors. Installed CLIs have direct network access for model calls and their subprocesses inherit it. Pi’s Internet grant controls Pi tools separately.
+
+- Codex runs with `--sandbox danger-full-access` **inside the helper policy only** to avoid a second Seatbelt sandbox. The helper restricts writes to the workspace, read-write grants, the user’s Codex state directory and temporary storage. It also protects each workspace root’s `.git`, `.agents`, `.codex` and `.aws` directories. Reads elsewhere remain broad except for protected paths. Codex approval settings are separate.
+- Claude Code receives session-only `sandbox.enabled=false` and retains `dontAsk` and strict MCP configuration.
+- Antigravity uses `agy acp --sandbox=false` and still declines ACP approval requests. OpenCode uses its regular permission rules without requesting another sandbox.
+
+After reproducing a problem, export diagnostics from Settings while unlocked. The Mac local agent runtime section includes helper build, current provider or CLI, connection, activity and Pi availability. Each of the first 12 agents has up to 12 recent timestamped events. Agent numbers follow registry order. Names, keys, IDs, paths, raw logs, messages, prompts and command output are excluded from this section. The app reads the running helper’s authenticated loopback `GET /v1/runtime-diagnostics` endpoint with a two-second request timeout. A missing or older helper is reported as unavailable. Export does not start it.
+
+Managed failures distinguish setup, attestation, inference and response processing. The agent reply and export can show an HTTP status and a known reason such as insufficient credit, DNS resolution, TLS, timeout, failed verification or missing response nonce. Unknown provider text is withheld. A failed request is never replayed by the diagnostic path.
+
+For an offline real Codex shell check, run `AMBULANDO_TEST_CODEX_LOOPBACK="$(command -v codex)" swift test --package-path AmbulandoLocalAgent --filter testInstalledCodexShellWithLoopbackModel`. A loopback model fixture requests a working-directory check in a temporary home. The test requires a functioning installed Codex CLI and no provider account.
+
 ### Installed CLI selection (Mac build 265)
 
 Choose a CLI under **Model access** when creating an agent, or choose **Installed CLI** in the agent’s settings. Each agent saves its own choice. Discovery checks `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.bun/bin`, plus `~/.opencode/bin` for OpenCode. A missing saved command or explicit executable path fails the job. Changing the CLI clears the previous executable override.

@@ -615,6 +615,41 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testManagedHTTPFailureSurvivesSDKWrapperWithoutRelayText() async throws {
+        let root = try makeTempDir("managed-failure")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("private")
+        let runtime = try XCTUnwrap(PiDurablePaths.locateDefault(hostPrivateRoot: host))
+        let fixture = runtime.workerScript.deletingLastPathComponent().appendingPathComponent("test/local-transport.mjs")
+        let relay = try LocalHTTPTestServer { req in
+            if req.method == "GET" {
+                return .init(status: 200, contentType: "application/octet-stream", body: Data([1]),
+                             routerHost: "router-0.tinfoil.sh")
+            }
+            return .json(402, ["error": "insufficient_credit", "message": "FAKE-SECRET /Users/private"])
+        }
+        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
+        let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
+            tinfoilGrantId: UUID().uuidString.lowercased()
+        ))
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let job = try await engine.runLocalFolderTask(prompt: "test-private-prompt", folderPath: work.path)
+        XCTAssertEqual(job.status, "failed")
+        XCTAssertEqual(job.errorCode, "insufficient_credit")
+        XCTAssertEqual(relay.requests.filter { $0.method == "POST" }.count, 1)
+        let snapshot = try await engine.runtimeDiagnostics()
+        for text in [job.result, snapshot.text] {
+            XCTAssertTrue(text.contains("HTTP 402"))
+            XCTAssertTrue(text.contains("insufficient credit"))
+            XCTAssertFalse(text.contains("FAKE-SECRET"))
+            XCTAssertFalse(text.contains("test-private-prompt"))
+        }
+        await engine.shutdown()
+    }
+
     func testManagedTinfoilRelayHeadersSigningAndInsufficientCreditHandling() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["AMBULANDO_TEST_PUBLIC_ATTESTATION"] == "1")
         try await exerciseManagedRelay(publicAttestation: true)
@@ -679,6 +714,12 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         if !publicAttestation {
             XCTAssertTrue(mockRelay.requests.allSatisfy { $0.method == "GET" })
             XCTAssertEqual(job.errorCode, "managed_attestation_failed")
+            XCTAssertEqual(job.status, "failed")
+            XCTAssertTrue(job.result.contains("attestation"))
+            XCTAssertTrue(job.result.contains("verification"))
+            let snapshot = try await engine.runtimeDiagnostics()
+            XCTAssertTrue(snapshot.text.contains("attestation · verification"))
+            XCTAssertFalse(snapshot.text.contains("Hello managed Tinfoil"))
             await engine.shutdown()
             return
         }
@@ -693,6 +734,86 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
     }
 
     // MARK: WP1 — Authenticated Host Control IPC (WP6 Seam)
+
+    /// Exercise the real CLI against a loopback Responses fixture. No account or hosted model required.
+    func testInstalledCodexShellWithLoopbackModel() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["AMBULANDO_TEST_CODEX_LOOPBACK"] else {
+            throw XCTSkip("Set AMBULANDO_TEST_CODEX_LOOPBACK to the Codex executable")
+        }
+        let root = try makeTempDir("codex-loopback")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("work")
+        let state = root.appendingPathComponent("state")
+        let host = root.appendingPathComponent("private")
+        for dir in [work, state, host] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let fixture = try LocalHTTPTestServer { request in
+            guard request.pathAndQuery.hasSuffix("/responses") else { return .json(404, [:]) }
+            let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+            let tools = (body?["tools"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+            let done = ((body?["input"] as? [[String: Any]]) ?? []).contains { $0["type"] as? String == "function_call_output" }
+            let unified = tools.contains("exec_command")
+            let item: [String: Any] = done
+                ? ["type": "message", "id": "msg_1", "role": "assistant", "content": [["type": "output_text", "text": "finished"]]]
+                : ["type": "function_call", "name": unified ? "exec_command" : "shell_command", "call_id": "call_1",
+                   "arguments": unified ? #"{"cmd":"pwd > proof.txt","login":false}"# : #"{"command":"pwd > proof.txt","login":false}"#]
+            return .sse([
+                ["type": "response.created", "response": ["id": done ? "resp_2" : "resp_1"]],
+                ["type": "response.output_item.done", "item": item],
+                ["type": "response.completed", "response": ["id": done ? "resp_2" : "resp_1"]]
+            ])
+        }
+        let launcher = root.appendingPathComponent("fixture.sh")
+        try """
+        #!/bin/sh
+        export HOME="\(state.path)" CODEX_HOME="\(state.path)"
+        exec "\(binary)" -c 'model_provider="localfixture"' -c 'model_providers.localfixture={name="Fixture",base_url="\(fixture.baseURL)/v1",wire_api="responses"}' -c 'model="gpt-5.4"' "$@"
+        """.write(to: launcher, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let db = try LocalAgentDatabase(path: host.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: host, startupTimeout: .seconds(15))
+        let output = try await adapter.run(jobId: "test", kind: .codex, executableOverride: launcher.path,
+            prompt: "Run pwd", workDir: work.path, readOnlyFolders: [])
+        XCTAssertEqual(output.text, "finished")
+        XCTAssertEqual(try String(contentsOf: work.appendingPathComponent("proof.txt"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), canonicalFilesystemPath(work.path))
+    }
+
+    func testBoundedRuntimeDiagnosticsAndSanitizedRelayFailure() async throws {
+        let root = try makeTempDir("runtime-diagnostics")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
+        let server = try HostControlServer(engine: engine, descriptorURL: root.appendingPathComponent("endpoint.json"))
+        let descriptor = try await server.start()
+        defer { server.stop() }
+        let client = LocalAgentHostClient(descriptor: descriptor)
+        let url = URL(string: "http://127.0.0.1:\(descriptor.port)/v1/runtime-diagnostics")!
+        let (_, response) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
+
+        let sensitive = "FAKE-SECRET /Users/private agent@example.com"
+        let job = try engine.db.createLocalJob(prompt: sensitive)
+        _ = try engine.db.finishJobAndEnqueueReply(jobId: job, status: "failed", result: sensitive,
+            bindingId: "binding", targetKind: "chat", channelId: nil, threadId: nil, taskId: nil,
+            originNotificationId: nil, replyBody: sensitive, errorCode: "insufficient_credit")
+        XCTAssertEqual(try engine.db.getJob(job)?.errorCode, "insufficient_credit")
+        engine.db.log("error", category: "runtime.v1", sensitive)
+        XCTAssertTrue(try engine.db.runtimeEntries().isEmpty)
+        for _ in 0..<20 { engine.db.recordRuntime(.init(stage: .inference, reason: .insufficient_credit, http: 402)) }
+        engine.db.log("error", category: "execution", sensitive)
+        let diagnostics = try await client.runtimeDiagnostics()
+        let row = try XCTUnwrap(diagnostics[0])
+        XCTAssertEqual(row.events.count, 12)
+        XCTAssertTrue(row.text.contains("HTTP 402 · insufficient credit"))
+        XCTAssertFalse(row.text.contains("FAKE-SECRET"))
+        XCTAssertFalse(row.text.contains(job))
+        XCTAssertFalse(row.text.contains(descriptor.token))
+        XCTAssertEqual(RuntimeEvent.relay(sensitive), .http)
+        XCTAssertEqual(RuntimeEvent.transport(URLError(.timedOut)), .timeout)
+        XCTAssertEqual(RuntimeEvent.transport(URLError(.serverCertificateUntrusted)), .tls)
+        await engine.shutdown()
+    }
 
     func testAuthenticatedHostControlIPCRejectsUnauthorizedAndControlsLifecycle() async throws {
         let root = try makeTempDir("wp1-ipc")

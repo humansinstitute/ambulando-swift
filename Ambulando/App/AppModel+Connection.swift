@@ -1,4 +1,7 @@
 import AmbulandoCore
+#if os(macOS)
+import AmbulandoLocalAgent
+#endif
 import Foundation
 
 /// What Settings shows instead of raw transport errors.
@@ -98,6 +101,21 @@ extension AppModel {
         return lines.joined(separator: "\n") + "\n\n"
     }
 
+    #if os(macOS)
+    /// Read the existing helper only on export. Never start or unlock an agent here.
+    private nonisolated static func localRuntimeText() async -> String {
+        let header = "\n\nMac local agent runtime (up to 12 agents, newest 12 events per agent)\n"
+        guard let descriptor = MacLocalAgentBridge.loadDescriptor() else { return header + "Helper not running.\n" }
+        let client = LocalAgentHostClient(descriptor: descriptor)
+        guard let snapshots = try? await client.runtimeDiagnostics() else {
+            return header + "Helper diagnostics unavailable.\n"
+        }
+        return header + snapshots.prefix(12).enumerated().map { index, row in
+            "#\(index + 1) " + (row?.text ?? "Unavailable")
+        }.joined(separator: "\n") + "\n"
+    }
+    #endif
+
     /// Plain-text export for the share sheet, built only when the user asks.
     func diagnosticsText() async -> String {
         let info = Bundle.main.infoDictionary
@@ -107,7 +125,8 @@ extension AppModel {
                                                 platform: Device.name, system: system) ?? "No diagnostics recorded.\n"
         #if os(macOS)
         let vaultLine = macIdentityVault.map { $0.vault.diagnosticsSummary() + "\n\n" } ?? ""
-        return await workspaceStateText() + vaultLine + log + MacHangDiagnostics.shared.deckDiagnosticsText()
+        let runtime = isUnlocked ? await Self.localRuntimeText() : "\nMac local agent runtime unavailable while locked.\n"
+        return await workspaceStateText() + vaultLine + log + MacHangDiagnostics.shared.deckDiagnosticsText() + runtime
         #else
         return await workspaceStateText() + log
         #endif

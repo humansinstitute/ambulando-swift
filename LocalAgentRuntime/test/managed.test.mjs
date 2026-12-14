@@ -13,7 +13,7 @@ for (const variant of ['success', 'corrupt', 'missing nonce', 'bad attestation']
     let id = 0, posts = 0, gets = 0, output = '', failure, verified;
     const bridge = managedBridge(async frame => {
       if (frame.t === 'managed_verified') { verified = frame.id; return; }
-      if (frame.t === 'managed_error') { failure = frame.code; return; }
+      if (frame.t === 'managed_error') { failure = frame; return; }
       const reply = (t, fields) => bridge.handle({ t, id: frame.id, ...fields });
       const chunk = data => reply('gw_chunk', { b64: data.toString('base64') });
       if (frame.method === 'GET') {
@@ -43,5 +43,9 @@ for (const variant of ['success', 'corrupt', 'missing nonce', 'bad attestation']
     assert.equal(output, variant === 'success' ? answer : '');
     assert.equal(verified, variant === 'success' ? id : undefined);
     assert.equal(Boolean(failure), variant !== 'success');
+    if (failure) {
+      assert.equal(failure.reason, { corrupt: 'authentication', 'missing nonce': 'missing_nonce', 'bad attestation': 'verification' }[variant]);
+      assert(!JSON.stringify(failure).includes('plaintext-canary'));
+    }
   });
 }

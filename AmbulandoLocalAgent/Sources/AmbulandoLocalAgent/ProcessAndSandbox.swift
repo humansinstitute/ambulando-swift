@@ -412,12 +412,23 @@ public enum MinimalKernelPolicy {
         internetAllowed: Bool,
         readOnlyFolders: [String],
         hostPrivateRoot: String,
+        writeRoots: [String]? = nil,
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         var lines: [String] = [
             "(version 1)",
             "(allow default)",
         ]
+
+        // When replacing a CLI's own workspace sandbox, constrain writes here first.
+        // The protected-path and read-only denials below always take precedence.
+        if let writeRoots {
+            lines.append("(deny file-write*)")
+            for path in writeRoots {
+                lines.append("(allow file-write* (subpath \(quote(path))))")
+            }
+            lines.append(##"(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/[0-9]+$"))"##)
+        }
 
         // Protect macOS Keychains, Ambulando's human identity vault, and host private DB/secrets.
         let protectedPaths = [

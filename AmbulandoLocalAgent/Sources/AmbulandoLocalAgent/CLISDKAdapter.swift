@@ -80,31 +80,43 @@ public actor CLISDKAdapter {
         prompt: String,
         workDir: String,
         readOnlyFolders: [String],
+        readWriteFolders: [String] = [],
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
         guard let executable = Self.discoverExecutable(for: kind, overridePath: executableOverride) else {
+            db.recordRuntime(.init(stage: .setup, reason: .unavailable, cli: kind))
             throw LocalAgentError.message("Installed CLI for \(kind.title) was not found.")
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        // Every child must be launched through the host sandbox below. Disable only
+        // the CLI's extra Seatbelt profile. Do not bypass tool permission prompts.
+        var writeRoots: [String]?
+        var protected = readOnlyFolders
         let args: [String]
         switch kind {
         case .claudeCode:
             args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
-                    "--strict-mcp-config", "--", prompt]
+                    "--strict-mcp-config", "--settings", #"{"sandbox":{"enabled":false}}"#, "--", prompt]
         case .openCode:
             args = ["run", "--format", "json", "--", prompt]
         case .antigravity:
-            args = ["acp"]
+            args = ["acp", "--sandbox=false"]
         case .codex:
-            args = ["exec", "--json", "--skip-git-repo-check", "--", prompt]
+            args = ["exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--", prompt]
+            let workspaces = [canonicalFilesystemPath(workDir)] + readWriteFolders
+            writeRoots = workspaces + [home + "/.codex", FileManager.default.temporaryDirectory.path, "/private/tmp"]
+            for root in workspaces {
+                protected += [".git", ".agents", ".codex", ".aws"].map { root + "/" + $0 }
+            }
         }
 
         // Preserve broad CLI execution & CLI's own auth, while protecting Keychain/human vault and read-only folders.
         let profile = MinimalKernelPolicy.seatbeltProfile(
             internetAllowed: true,
-            readOnlyFolders: readOnlyFolders,
+            readOnlyFolders: protected,
             hostPrivateRoot: hostPrivateRoot.path,
+            writeRoots: writeRoots,
             realHome: home
         )
         var env: [String: String] = [
@@ -158,12 +170,20 @@ public actor CLISDKAdapter {
         var failed = acp?.failed == true
         var failure: String?
         var openCodeFinished = false
+        var sandboxFailure = false
         var previousACPUpdate: LocalAgentProgress?
         if failed { await proc.terminate() }
         for await line in proc.lines {
             if kind == .codex { try? db.appendTranscript(jobId: jobId, chunk: line + "\n") }
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
             let type = obj["type"] as? String ?? ""
+            if !sandboxFailure,
+               let item = obj["item"] as? [String: Any], item["type"] as? String == "command_execution",
+               let output = item["aggregated_output"] as? String,
+               output.contains("sandbox_apply: Operation not permitted") {
+                sandboxFailure = true
+                db.recordRuntime(.init(stage: .shell, reason: .sandbox, cli: kind))
+            }
             let updates = LocalAgentProgress.cli(obj, kind: kind)
             for update in updates { progress?.yield(update) }
             var activity = !updates.isEmpty
@@ -229,6 +249,14 @@ public actor CLISDKAdapter {
         let code = await proc.wait()
         timer.cancel()
         let timedOut = await timer.value
+        if timedOut || code != 0 || failed {
+            let reason: RuntimeEvent.Reason
+            if timedOut { reason = .timeout }
+            else if proc.stderrDiagnostic.contains("sandbox-exec:") { reason = .sandbox }
+            else if proc.stderrDiagnostic.contains("Operation not permitted") { reason = .permission }
+            else { reason = .failed }
+            db.recordRuntime(.init(stage: .shell, reason: reason, exit: code, cli: kind))
+        }
         if kind == .codex {
             if timedOut {
                 return CLISDKRunOutput(
@@ -238,7 +266,8 @@ public actor CLISDKAdapter {
                 )
             }
             let status = code == 0 ? "completed" : "failed"
-            let text = finalText.isEmpty ? (code == 0 ? "Completed." : "CLI exited with status \(code): \(proc.stderrDiagnostic)") : finalText
+            let issue = Self.failureCategory(proc.stderrDiagnostic) ?? "failed"
+            let text = code == 0 ? (finalText.isEmpty ? "Completed." : finalText) : "Codex \(issue) (exit \(code))."
             return CLISDKRunOutput(status: status, text: text, exitCode: code)
         }
         let complete = switch kind {

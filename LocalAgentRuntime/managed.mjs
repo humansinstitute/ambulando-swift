@@ -55,7 +55,7 @@ export function managedBridge(send, nextId) {
   }
 
   async function complete(body, model, res) {
-    let router, postId;
+    let router, postId, stage = 'setup';
     const controller = new AbortController();
     res.once('close', () => controller.abort());
     const { signal } = controller;
@@ -66,6 +66,7 @@ export function managedBridge(send, nextId) {
     try {
       if (JSON.parse(body).model !== model) throw new Error('Model mismatch');
       const { RouterHTTPClient, attestationRelay, routerAttestationRelay } = await import('tinfoil');
+      stage = 'attestation';
       router = await RouterHTTPClient.create({
         signal,
         transport: { kind: 'ehbp', proxyURL: relay + '/', fetch: sealedFetch },
@@ -73,23 +74,47 @@ export function managedBridge(send, nextId) {
         fetchRouterAttestation: routerAttestationRelay(relay, { fetch: hostFetch }),
       });
       await router.ensureVerified({ signal });
+      stage = 'inference';
       const response = await router.fetch(router.baseURL + 'v1/chat/completions', {
         method: 'POST', body, signal,
         headers: { 'content-type': 'application/json', 'x-tinfoil-model': model },
       });
+      stage = 'response';
+      if (!response.ok) {
+        send({ t: 'managed_error', id: postId, stage, reason: 'http', status: response.status });
+      }
       res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'text/event-stream' });
       for await (const chunk of response.body) res.write(chunk);
       if (response.ok) send({ t: 'managed_verified', id: postId });
       res.end();
-    } catch {
-      const code = router ? 'managed_transport_failed' : 'managed_attestation_failed';
-      send({ t: 'managed_error', id: postId, code });
+    } catch (error) {
+      // No provider text, request URLs, or stack traces cross the worker boundary.
+      const reason = failureReason(error, stage);
+      const code = stage === 'attestation' ? 'managed_attestation_failed' : 'managed_transport_failed';
+      send({ t: 'managed_error', id: postId, code, stage, reason });
       if (res.destroyed) return;
       if (res.headersSent) res.destroy();
-      else res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code, message: code } }));
+      else res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code, message: `Managed inference failed during ${stage} (${reason}).` } }));
     } finally {
       await router?.close();
     }
   }
   return { complete, handle: frame => pending.get(frame.id)?.(frame) };
+}
+
+// SDKs can wrap an EHBP error in a higher-level transport exception.
+function failureReason(error, stage) {
+  for (let i = 0; error && i < 5; error = error.cause, i++) {
+    switch (error.name) {
+      case 'MissingResponseNonceError': return 'missing_nonce';
+      case 'InvalidResponseNonceError': return 'invalid_response';
+      case 'AeadDecryptFailedError': return 'authentication';
+      case 'FramingTruncatedError': return 'interrupted';
+      case 'AbortError': return 'cancelled';
+      case 'TimeoutError': return 'timeout';
+    }
+    if (error.message === 'Model mismatch') return 'model_mismatch';
+    if (error.message === 'Missing EHBP headers') return 'missing_headers';
+  }
+  return stage === 'attestation' ? 'verification' : 'managed_transport_failed';
 }

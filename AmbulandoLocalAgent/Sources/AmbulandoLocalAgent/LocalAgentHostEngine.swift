@@ -761,6 +761,8 @@ public actor LocalAgentHostEngine {
             let internet = try db.internetGrant()
             let (workDir, prompt) = try sessionContext(job.prompt, explicitWorkDir: explicitWorkDir, folders: folders)
 
+            let cli: BYOCLIKind? = provider.mode == .byoCLISDK ? provider.cliKind ?? .claudeCode : nil
+            db.recordRuntime(.init(stage: .job, reason: .started, provider: provider.mode, cli: cli))
             var finalStatus: String
             var finalAnswer: String
             var errorCode: String?
@@ -794,6 +796,7 @@ public actor LocalAgentHostEngine {
                     prompt: prompt,
                     workDir: workDir,
                     readOnlyFolders: roPaths,
+                    readWriteFolders: folders.filter { $0.mode == .readWrite }.map(\.canonicalPath),
                     progress: progress?.continuation
                 )
                 finalStatus = output.status
@@ -821,12 +824,16 @@ public actor LocalAgentHostEngine {
                     threadId: trigger["thread_id"],
                     taskId: trigger["task_id"],
                     originNotificationId: trigger["origin_notification_id"],
-                    replyBody: finalAnswer
+                    replyBody: finalAnswer,
+                    errorCode: errorCode
                 )
             } else {
                 try db.updateJobStatus(id: job.id, status: finalStatus, result: finalAnswer, errorCode: errorCode)
             }
+            let outcome: RuntimeEvent.Reason = finalStatus == "completed" ? .completed : finalStatus == "cancelled" ? .cancelled : .failed
+            db.recordRuntime(.init(stage: .job, reason: outcome, provider: provider.mode, cli: cli))
         } catch {
+            db.recordRuntime(.init(stage: .job, reason: .failed))
             let safe = SecretRedactor.redact(error.localizedDescription)
             if (try? db.getJob(job.id))?.status != "cancelled" {
                 try? db.updateJobStatus(id: job.id, status: "failed", result: safe, errorCode: "execution_error")
@@ -951,6 +958,14 @@ public actor LocalAgentHostEngine {
     }
 
     // MARK: - Health & Diagnostics Snapshot (WP1 -> WP6 Seam)
+
+    func runtimeDiagnostics() throws -> RuntimeDiagnostics {
+        let health = try healthSnapshot()
+        let cli: BYOCLIKind? = health.providerMode == .byoCLISDK ? try db.providerConfig().cliKind ?? .claudeCode : nil
+        return try .init(provider: health.providerMode, cli: cli, connection: health.connectionState,
+                         active: activeJobId != nil, piAvailable: piRunner != nil,
+                         helperBuild: health.build.flatMap(Int.init), events: db.runtimeEntries())
+    }
 
     public func stateSnapshot() throws -> LocalAgentStateSnapshot {
         LocalAgentStateSnapshot(

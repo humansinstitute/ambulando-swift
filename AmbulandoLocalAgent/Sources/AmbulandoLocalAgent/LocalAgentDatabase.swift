@@ -586,7 +586,8 @@ public final class LocalAgentDatabase: @unchecked Sendable {
         threadId: String?,
         taskId: String?,
         originNotificationId: String?,
-        replyBody: String
+        replyBody: String,
+        errorCode: String? = nil
     ) throws -> String {
         let deliveryId = UUID().uuidString.lowercased()
         let now = String(Date().timeIntervalSince1970)
@@ -595,8 +596,8 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             try executeUnlocked("BEGIN IMMEDIATE")
             do {
                 try executeUnlocked(
-                    "UPDATE jobs SET status=?, result=?, updated_at=? WHERE id=?",
-                    [status, result, now, jobId]
+                    "UPDATE jobs SET status=?, result=?, error_code=?, updated_at=? WHERE id=?",
+                    [status, result, errorCode ?? "", now, jobId]
                 )
                 try executeUnlocked("""
                     INSERT INTO outbox(id, binding_id, job_id, target_kind, channel_id, thread_id, task_id, origin_notification_id, body, status, attempts, last_error, created_at, updated_at)
@@ -772,6 +773,17 @@ public final class LocalAgentDatabase: @unchecked Sendable {
             try executeUnlocked(
                 "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 2000)"
             )
+        }
+    }
+
+    func runtimeEntries() throws -> [RuntimeDiagnostics.Entry] {
+        try withLock {
+            try rowsUnlocked("SELECT message, created_at FROM logs WHERE category='runtime.v1' ORDER BY id DESC LIMIT 12")
+                .compactMap { row in
+                    guard let message = row["message"], let timestamp = Double(row["created_at"] ?? ""),
+                          let event = try? JSONDecoder().decode(RuntimeEvent.self, from: Data(message.utf8)) else { return nil }
+                    return .init(time: Date(timeIntervalSince1970: timestamp), event: event)
+                }
         }
     }
 

@@ -196,6 +196,14 @@ public actor LocalAgentRegistry {
         return engine
     }
 
+    func runtimeDiagnostics() async -> [RuntimeDiagnostics?] {
+        var output: [RuntimeDiagnostics?] = []
+        for record in records.prefix(12) {
+            output.append(try? await engines[record.id]?.runtimeDiagnostics())
+        }
+        return output
+    }
+
     public func list() async throws -> [LocalAgentSummary] {
         var rows: [LocalAgentSummary] = []
         for record in records {

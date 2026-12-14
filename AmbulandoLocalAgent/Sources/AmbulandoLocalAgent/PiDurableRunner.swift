@@ -308,6 +308,7 @@ public actor PiDurableRunner {
 
         var terminalOutput: PiDurableRunOutput?
         var lastGatewayErrorCode: String?
+        var managedFailure: RuntimeEvent?
         var pendingVerification: [Int: String] = [:]
 
         for await line in proc.lines {
@@ -326,16 +327,22 @@ public actor PiDurableRunner {
                 if let id = frame["id"] as? Int, let call = pendingVerification.removeValue(forKey: id) {
                     try db.updateSideEffect(id: call, status: "completed", result: "Authenticated EHBP response")
                     lastGatewayErrorCode = nil
+                    managedFailure = nil
                 }
             case "managed_error":
-                if lastGatewayErrorCode == nil {
-                    lastGatewayErrorCode = frame["code"] as? String
+                // A concrete host error (e.g. HTTP 402) outranks the SDK's wrapper.
+                if provider.mode == .managedTinfoil, managedFailure == nil {
+                    let stage = RuntimeEvent.Stage(rawValue: frame["stage"] as? String ?? "") ?? .inference
+                    let reason = RuntimeEvent.Reason(rawValue: frame["reason"] as? String ?? "") ?? .managed_transport_failed
+                    managedFailure = RuntimeEvent(stage: stage, reason: reason, http: frame["status"] as? Int)
+                    lastGatewayErrorCode = stage == .attestation ? "managed_attestation_failed" : reason.rawValue
                 }
             case "gw_req":
                 let reqId = frame["id"] as? Int ?? 0
                 let gatewayOutcome = await handleGatewayRequest(
                     reqId: reqId,
                     pendingVerification: &pendingVerification,
+                    managedFailure: &managedFailure,
                     frame: frame.compactMapValues { $0 as? String },
                     jobId: jobId,
                     bindingId: bindingId,
@@ -428,6 +435,15 @@ public actor PiDurableRunner {
         _ = await proc.wait()
         _ = await proc.terminate(grace: 1)
 
+        if let managedFailure, terminalOutput?.status != "cancelled" {
+            db.recordRuntime(managedFailure)
+            return PiDurableRunOutput(
+                status: "failed", answerText: managedFailure.managedMessage,
+                piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
+                gatewayRequests: terminalOutput?.gatewayRequests ?? 0,
+                toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
+                errorCode: lastGatewayErrorCode ?? managedFailure.reason.rawValue, rawResultJSON: "{}")
+        }
         if let terminalOutput {
             return terminalOutput
         }
@@ -453,6 +469,7 @@ public actor PiDurableRunner {
     private func handleGatewayRequest(
         reqId: Int,
         pendingVerification: inout [Int: String],
+        managedFailure: inout RuntimeEvent?,
         frame: [String: String],
         jobId: String,
         bindingId: String,
@@ -460,6 +477,9 @@ public actor PiDurableRunner {
         proc: ManagedProcess
     ) async -> String? {
         var journalId: String?
+        let managed = provider.mode == .managedTinfoil
+        let stage: RuntimeEvent.Stage = frame["method"] == "GET" ? .attestation : .inference
+        var localReason: RuntimeEvent.Reason? = .invalid_request
         do {
             var request: URLRequest
 
@@ -492,6 +512,7 @@ public actor PiDurableRunner {
                       let url = URL(string: relayOrigin + "/v1/relay" + path) else {
                     sendFrame(["t": "gw_error", "id": reqId, "status": 400, "code": "managed_tinfoil_unconfigured",
                                "message": "Managed relay origin and grant are required."], to: proc)
+                    managedFailure = .init(stage: .setup, reason: .managed_tinfoil_unconfigured)
                     return "managed_tinfoil_unconfigured"
                 }
                 let policy = AgentSigningPolicy(allowedRelayOrigin: try AgentSigningPolicy.normalizedOrigin(origin))
@@ -499,6 +520,7 @@ public actor PiDurableRunner {
                 request.httpShouldHandleCookies = false
                 if frame["method"] == "GET",
                    path.hasPrefix("/router-attestation?") || path.hasPrefix("/.well-known/tinfoil-attestation?") {
+                    localReason = .signing
                     let auth = try identity.managedRelayAuthorization(url: url, method: "GET", ciphertextBody: nil, policy: policy)
                     request.setValue(auth, forHTTPHeaderField: "Authorization")
                     break
@@ -518,6 +540,7 @@ public actor PiDurableRunner {
                 let callId = UUID().uuidString.lowercased()
                 let bodyDigest = SHA256Hex.of(bodyData)
                 // Persist dispatch intent BEFORE sending upstream (ai-service-v1.md §5).
+                localReason = .unavailable
                 journalId = try db.recordSideEffectIntent(
                     id: callId,
                     jobId: jobId,
@@ -525,6 +548,7 @@ public actor PiDurableRunner {
                     operationKey: "managed_tinfoil:\(provider.modelId):\(grantId)",
                     digest: bodyDigest
                 )
+                localReason = .signing
                 let auth = try identity.managedRelayAuthorization(url: url, method: "POST", ciphertextBody: bodyData, policy: policy)
                 request.httpMethod = "POST"
                 request.httpBody = bodyData
@@ -539,10 +563,12 @@ public actor PiDurableRunner {
                 return "wrong_runner"
             }
 
+            localReason = nil
             let (bytes, response) = try await session.bytes(for: request, delegate: provider.mode == .managedTinfoil ? RelayNoRedirect() : nil)
             guard let http = response as? HTTPURLResponse else {
                 if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "non-http response") }
                 sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "bad_gateway", "message": "Invalid upstream response."], to: proc)
+                if managed { managedFailure = .init(stage: stage, reason: .invalid_response) }
                 return "bad_gateway"
             }
 
@@ -554,8 +580,18 @@ public actor PiDurableRunner {
                     if errorData.count > 16_384 { break }
                 }
                 let parsed = try? JSONDecoder().decode(ManagedRelayErrorDetail.self, from: errorData)
-                let code = parsed?.error ?? "upstream_http_\(http.statusCode)"
-                let message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
+                let code: String
+                let message: String
+                if managed {
+                    let reason = RuntimeEvent.relay(parsed?.error)
+                    let event = RuntimeEvent(stage: stage, reason: reason, http: http.statusCode)
+                    managedFailure = event
+                    code = reason == .http ? "upstream_http_\(http.statusCode)" : reason.rawValue
+                    message = event.managedMessage
+                } else {
+                    code = parsed?.error ?? "upstream_http_\(http.statusCode)"
+                    message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
+                }
                 if let journalId {
                     let state = (http.statusCode == 402 || http.statusCode == 403 || http.statusCode == 400) ? "rejected" : "uncertain"
                     try? db.updateSideEffect(id: journalId, status: state, result: "\(http.statusCode) \(code)")
@@ -594,9 +630,11 @@ public actor PiDurableRunner {
             return nil
         } catch {
             if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "transport error") }
-            let safe = SecretRedactor.redact(error.localizedDescription)
-            sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "gateway_transport_error", "message": safe], to: proc)
-            return "gateway_transport_error"
+            if managed { managedFailure = .init(stage: stage, reason: localReason ?? RuntimeEvent.transport(error)) }
+            let safe = managedFailure?.managedMessage ?? SecretRedactor.redact(error.localizedDescription)
+            let code = managedFailure?.reason.rawValue ?? "gateway_transport_error"
+            sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": code, "message": safe], to: proc)
+            return code
         }
     }
 }

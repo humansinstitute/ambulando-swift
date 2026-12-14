@@ -14,6 +14,7 @@ struct CLISDKAdapterTests {
         for folder in [work, privateRoot] {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
+        try fm.createDirectory(at: work.appendingPathComponent("readonly"), withIntermediateDirectories: true)
         let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
         let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: timeout)
         let cli = root.appendingPathComponent("fake")
@@ -33,14 +34,38 @@ struct CLISDKAdapterTests {
         defer { pair.continuation.finish() }
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
             executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
-            readOnlyFolders: [], progress: pair.continuation)
+            readOnlyFolders: [work.appendingPathComponent("readonly").path], progress: pair.continuation)
         pair.continuation.finish()
         return (result, await consumer.value)
     }
 
+    @Test func codexExitOmitsRawStderr() async throws {
+        let (result, _) = try await run(script: """
+        echo 'sandbox-exec: Operation not permitted FAKE-SECRET /Users/private' >&2
+        exit 1
+        """)
+        #expect(result.status == "failed")
+        #expect(!result.text.contains("FAKE-SECRET"))
+        #expect(!result.text.contains("/Users/private"))
+    }
+
+    @Test func shellUnderHostSandbox() async throws {
+        let (result, _) = try await run(script: """
+        /bin/sh -c '/bin/pwd >/dev/null && echo ok > allowed && [ -s allowed ]' || exit 41
+        for path in .git .agents .codex .aws readonly ../private; do
+          /usr/bin/touch "$path/probe" 2>/dev/null && exit 42
+          if [ ! -d "$path" ]; then /bin/mkdir "$path" 2>/dev/null && exit 43; fi
+        done
+        /bin/cat ../private/test.sqlite >/dev/null 2>&1 && exit 44
+        echo '{"type":"result","result":"ok"}'
+        """)
+        #expect(result.exitCode == 0)
+        #expect(result.text == "ok")
+    }
+
     @Test func stdinEOFAndActiveTurn() async throws {
         let (result, updates) = try await run(script: """
-        [ "$*" = "exec --json --skip-git-repo-check -- -test" ] || exit 42
+        [ "$*" = "exec --json --skip-git-repo-check --sandbox danger-full-access -- -test" ] || exit 42
         if read line; then exit 43; fi
         echo '{"type":"turn.started"}'
         sleep 2
@@ -93,7 +118,7 @@ struct CLISDKAdapterTests {
 
     @Test func claudeResultOnly() async throws {
         let (result, updates) = try await run(kind: .claudeCode, script: """
-        [ "$*" = "-p --output-format stream-json --verbose --permission-mode dontAsk --strict-mcp-config -- -test" ] || exit 42
+        [ "$*" = "-p --output-format stream-json --verbose --permission-mode dontAsk --strict-mcp-config --settings {\\\"sandbox\\\":{\\\"enabled\\\":false}} -- -test" ] || exit 42
         if read line; then exit 43; fi
         echo '{"type":"system","subtype":"init"}'
         echo '{"type":"assistant","message":{"content":[{"type":"thinking","text":"private"}]}}'
@@ -122,7 +147,7 @@ struct CLISDKAdapterTests {
     }
 
     private let handshake = """
-        [ "$*" = acp ] || exit 41
+        [ "$*" = "acp --sandbox=false" ] || exit 41
         read -r line; case "$line" in *initialize*) ;; *) exit 42;; esac
         echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
         read -r line; case "$line" in *new*) ;; *) exit 43;; esac
