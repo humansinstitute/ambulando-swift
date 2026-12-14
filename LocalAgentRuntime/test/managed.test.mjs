@@ -49,3 +49,32 @@ for (const variant of ['success', 'corrupt', 'missing nonce', 'bad attestation']
     }
   });
 }
+
+for (const requested of [512, 8192]) {
+  test('managed output ceiling matches encrypted request for ' + requested, async t => {
+    useLocalVerifier(t.mock);
+    let id = 0, verified = false, observed;
+    const bridge = managedBridge(async frame => {
+      if (frame.t === 'managed_verified') { verified = true; return; }
+      if (frame.t !== 'gw_req') return;
+      const reply = (t, fields) => bridge.handle({ t, id: frame.id, ...fields });
+      const chunk = data => reply('gw_chunk', { b64: data.toString('base64') });
+      if (frame.method === 'GET') {
+        reply('gw_head', { status: 200, headers: { 'tinfoil-router-host': 'router-0.tinfoil.sh' } });
+        chunk(Buffer.from('fixture'));
+      } else {
+        const { request, nonce, chunks } = await exchange(frame.key, Buffer.from(frame.ciphertext, 'base64'), answer);
+        observed = [request.max_completion_tokens, frame.maxOutputTokens];
+        reply('gw_head', { status: 200, headers: { 'ehbp-response-nonce': nonce.toString('hex') } });
+        chunks.forEach(chunk);
+      }
+      reply('gw_end');
+    }, () => ++id);
+    await bridge.complete(JSON.stringify({ ...JSON.parse(prompt), max_completion_tokens: requested }), model, {
+      once() {}, writeHead() { return this; }, write() {}, end() {}, destroy() {},
+    }, 4096);
+    assert.ok(verified);
+    const cap = Math.min(requested, 4096);
+    assert.deepEqual(observed, [cap, String(cap)]);
+  });
+}

@@ -12,6 +12,10 @@ final class ManagedRelayModelsTests: XCTestCase {
         let db = try LocalAgentDatabase(path: path)
         let other = try LocalAgentDatabase(path: ":memory:")
         var config = try db.providerConfig()
+        XCTAssertEqual(config.managedCallLimit, 12)
+        config.managedCallLimit = 500
+        XCTAssertEqual(config.managedCallLimit, 64)
+        config.managedCallLimit = 4
         config.modelId = "selected-model"
         config.tinfoilGrantId = "original"
         config.tinfoilPayerAccountId = "payer"
@@ -27,6 +31,7 @@ final class ManagedRelayModelsTests: XCTestCase {
         var restored = try db.providerConfig().switching(to: .managedTinfoil)
         XCTAssertEqual(restored.modelId, "selected-model")
         XCTAssertEqual(restored.tinfoilGrantId, "original")
+        XCTAssertEqual(restored.managedCallLimit, 4)
         restored = restored.switching(to: .managedTinfoil)
         restored.tinfoilGrantId = "renewed"
         XCTAssertEqual(restored.modelId, "selected-model")
@@ -43,6 +48,9 @@ final class ManagedRelayModelsTests: XCTestCase {
          "topup_options_usd_cents":[2500,5000],"as_of":"2026-12-11T00:00:00Z"}
         """
         let account = try ManagedRelayAccount.parse(Data(json.utf8))
+        XCTAssertFalse(account.unlimited)
+        let admin = json.replacingOccurrences(of: #""version":1"#, with: #""version":1,"unlimited":true"#)
+        XCTAssertTrue(try ManagedRelayAccount.parse(Data(admin.utf8)).unlimited)
         XCTAssertEqual(account.availableDisplay, "USD 0.21")
         XCTAssertEqual(account.admissionState, "ok")
         XCTAssertEqual(account.minimumDisplay, "USD 0.21")

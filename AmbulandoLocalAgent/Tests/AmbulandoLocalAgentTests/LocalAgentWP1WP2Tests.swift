@@ -558,6 +558,14 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
     // MARK: WP1 — Managed Tinfoil Relay Seam (Aligned with ai-service-v1.md)
 
     func testManagedTinfoilAuthenticatedStreamingRoundTrip() async throws {
+        try await exerciseAuthenticatedTurn(capped: false)
+    }
+
+    func testManagedTurnLimitStopsBeforeSecondPOST() async throws {
+        try await exerciseAuthenticatedTurn(capped: true)
+    }
+
+    private func exerciseAuthenticatedTurn(capped: Bool) async throws {
         let root = try makeTempDir("managed-round-trip")
         defer { try? FileManager.default.removeItem(at: root) }
         let host = root.appendingPathComponent("host-private")
@@ -573,7 +581,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             guard let key = req.headers["ehbp-encapsulated-key"] else { return .json(400, [:]) }
             let peer = Process()
             peer.executableURL = node
-            peer.arguments = [fixture.path, key]
+            peer.arguments = [fixture.path, key, capped ? "cap" : "normal"]
             let input = Pipe(), output = Pipe()
             peer.standardInput = input
             peer.standardOutput = output
@@ -593,21 +601,38 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         }
         let paths = PiDurablePaths(nodeExecutable: node, workerScript: fixture, hostPrivateRoot: host)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
-        try await engine.setProviderConfig(ProviderConfiguration(
+        var config = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
             tinfoilGrantId: UUID().uuidString.lowercased()
-        ))
+        )
+        config.managedCallLimit = capped ? 1 : 12
+        try await engine.setProviderConfig(config)
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try "canary-note".write(to: work.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
         let home = try AgentHome(root.appendingPathComponent("home").path)
         try home.prepare(new: true)
         try installHomeFixture(home)
         await engine.useHome(home)
         let job = try await engine.runLocalFolderTask(prompt: "transport-canary", folderPath: work.path)
-        XCTAssertNil(job.errorCode)
-        XCTAssertTrue(job.result.contains("Authenticated reply"), job.result)
+        let snapshot = try await engine.runtimeDiagnostics()
+        XCTAssertEqual(relay.requests.filter { $0.method == "POST" }.count, 1)
+        XCTAssertFalse(snapshot.text.contains("notes.txt"))
+        XCTAssertFalse(snapshot.text.contains("canary"))
+        if capped {
+            XCTAssertEqual(job.status, "failed")
+            XCTAssertEqual(job.errorCode, "call_limit")
+            XCTAssertTrue(job.result.contains("Model calls 1/1"), job.result)
+            XCTAssertTrue(snapshot.text.contains("tool requests 1"))
+            XCTAssertTrue(snapshot.text.contains("limit was reached"))
+        } else {
+            XCTAssertNil(job.errorCode)
+            XCTAssertTrue(job.result.contains("Authenticated reply"), job.result)
+            XCTAssertTrue(snapshot.text.contains("Model calls 1/12"))
+        }
         let post = try XCTUnwrap(relay.requests.first { $0.method == "POST" })
         XCTAssertEqual(post.headers["x-tinfoil-model"], "fixture-alternate-model")
+        XCTAssertEqual(post.headers["x-tinfoil-max-output-tokens"], "4096")
         let effects = try engine.db.listSideEffects(status: "completed")
         XCTAssertEqual(effects.count, 1)
         XCTAssertEqual(effects.first?.digest, SHA256Hex.of(post.body))
@@ -642,6 +667,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(relay.requests.filter { $0.method == "POST" }.count, 1)
         let snapshot = try await engine.runtimeDiagnostics()
         for text in [job.result, snapshot.text] {
+            XCTAssertTrue(text.contains("Model calls 1/12, reported tokens unknown, tool requests 0, retries 0."), text)
             XCTAssertTrue(text.contains("HTTP 402"))
             XCTAssertTrue(text.contains("insufficient credit"))
             XCTAssertFalse(text.contains("FAKE-SECRET"))

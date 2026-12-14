@@ -5,6 +5,7 @@ import Foundation
 public struct ManagedRelayAccount: Sendable, Equatable {
     public var accountId: String
     public var availableDisplay: String
+    public var unlimited = false
     public var availablePicoUSD: String
     public var admissionState: String
     public var minimumDisplay: String?
@@ -16,13 +17,14 @@ public struct ManagedRelayAccount: Sendable, Equatable {
         struct Body: Decodable {
             let account_id: String
             let available: Money
+            let unlimited: Bool?
             let admission: Admission
             let topup_options_usd_cents: [Int]?
         }
         let body: Body
         do { body = try JSONDecoder().decode(Body.self, from: data) }
         catch { throw LocalAgentError.message("The relay's account response did not match the v1 contract (\(error.localizedDescription)).") }
-        return ManagedRelayAccount(accountId: body.account_id, availableDisplay: body.available.display, availablePicoUSD: body.available.pico_usd,
+        return ManagedRelayAccount(accountId: body.account_id, availableDisplay: body.available.display, unlimited: body.unlimited == true, availablePicoUSD: body.available.pico_usd,
                                    admissionState: body.admission.state, minimumDisplay: body.admission.minimum?.display,
                                    topupOptionsUSDCents: body.topup_options_usd_cents ?? [])
     }

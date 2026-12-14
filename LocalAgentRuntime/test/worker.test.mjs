@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WORKER = join(HERE, '..', 'worker.mjs');
 
-function spawnWorker(extraEnv = {}) {
-  const child = spawn(process.execPath, [WORKER], {
+function spawnWorker(extraEnv = {}, entry = WORKER) {
+  const child = spawn(process.execPath, [entry], {
     env: {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
@@ -288,3 +288,57 @@ test('cancel frame aborts an in-flight Pi Durable turn cleanly', async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const [scenario, limit, expectedPosts, stop] of [
+  ['cap', 2, 2, 'call_limit'],
+  ['loop', 12, 4, 'tool_loop'],
+  ['errors', 12, 3, 'tool_failures'],
+  ['transport', 12, 1, null],
+]) {
+  test('managed Pi execution ' + scenario, async t => {
+    const { exchange } = await import('./peer.mjs');
+    const root = mkdtempSync(join(tmpdir(), 'managed-turn-'));
+    const w = spawnWorker({}, join(HERE, 'local-transport.mjs'));
+    t.after(() => { w.child.kill(); rmSync(root, { recursive: true, force: true }); });
+    writeFileSync(join(root, 'private-canary'), 'hello');
+    await w.waitFor(f => f.t === 'hello');
+    let posts = 0;
+    w.onFrame(async f => {
+      if (f.t !== 'gw_req') return;
+      const reply = (t, fields = {}) => w.send({ t, id: f.id, ...fields });
+      const chunk = data => reply('gw_chunk', { b64: data.toString('base64') });
+      if (f.method === 'GET') {
+        reply('gw_head', { status: 200, headers: { 'tinfoil-router-host': 'router-0.tinfoil.sh' } });
+        chunk(Buffer.from('invalid document'));
+      } else {
+        posts++;
+        if (scenario === 'transport') return reply('gw_error', { status: 503, code: 'network' });
+        const path = scenario === 'errors' ? 'missing-' + posts : 'private-canary';
+        const call = { index: 0, id: 'call_' + posts, type: 'function',
+          function: { name: 'read', arguments: JSON.stringify({ path }) } };
+        const event = (delta, finish_reason, usage) => ({
+          id: 'chatcmpl-' + posts, object: 'chat.completion.chunk', model: 'fixture-alternate-model',
+          choices: [{ index: 0, delta, finish_reason }], usage,
+        });
+        const answer = sseChunks([event({ role: 'assistant', tool_calls: [call] }, null),
+          event({}, 'tool_calls', { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })]);
+        const { nonce, chunks } = await exchange(f.key, Buffer.from(f.ciphertext, 'base64'), answer);
+        reply('gw_head', { status: 200, headers: { 'content-type': 'text/event-stream', 'ehbp-response-nonce': nonce.toString('hex') } });
+        chunks.forEach(chunk);
+      }
+      reply('gw_end');
+    });
+    w.send({ t: 'start', run: {
+      managedTinfoil: true, managedCallLimit: limit, model: { id: 'fixture-alternate-model' },
+      prompt: 'private-canary', workDir: root, sessionDb: join(root, 'session.sqlite'),
+    } });
+    const result = (await w.waitFor(f => f.t === 'result' || f.t === 'fatal')).result;
+    assert.equal(posts, expectedPosts);
+    assert.equal(result.metrics.stop, stop);
+    assert.equal(result.metrics.calls, posts);
+    assert.equal(result.metrics.retries, 0);
+    assert.equal(result.metrics.tools, scenario === 'loop' ? 3 : scenario === 'transport' ? 0 : posts);
+    assert.equal(result.metrics.tokens, scenario === 'transport' ? null : posts * 20);
+    assert.ok(!JSON.stringify(result.metrics).includes('private-canary'));
+  });
+}

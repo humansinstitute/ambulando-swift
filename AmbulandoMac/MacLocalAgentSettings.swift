@@ -367,12 +367,20 @@ struct MacLocalAgentSettingsSection: View {
             Button("Refresh models") { catalogueRefresh += 1 }
                 .disabled(managedModels == nil && catalogueError == nil)
         }
-        Text("Development preview: no checkout. You sign a spending grant for this agent; usage is metered against test credit on your account.")
+        Picker("Model calls per request", selection: Binding(get: { state.provider.managedCallLimit }, set: { limit in
+            var next = state.provider
+            next.managedCallLimit = limit
+            Task { await agent.setProvider(next, for: state.health.agentNpub) }
+        })) {
+            ForEach([1, 4, 8, 12, 24, 32, 64], id: \.self) { count in Text(String(count)).tag(count) }
+        }
+        .accessibilityIdentifier("localAgent.managedCallLimit")
+        Text("Tool rounds and context summaries can each use another call. Changes apply to the next request. Usage is metered even with unlimited credit.")
             .font(.amb(.caption)).foregroundStyle(.secondary)
         LabeledContent("Relay", value: agent.relayOrigin)
         if let status = agent.relayStatus { Text(status).font(.amb(.caption)) }
         if let account = agent.relayAccount {
-            LabeledContent("Available credit", value: account.availableDisplay)
+            LabeledContent("Available credit", value: account.unlimited ? "Unlimited" : account.availableDisplay)
             LabeledContent("Relay admission", value: account.admissionState)
             if account.admissionState != "ok" {
                 errorRow("The relay will refuse requests (\(account.admissionState)); it needs at least \(account.minimumDisplay ?? "its minimum") available. Test credit has to be allocated to your account; this build does not purchase credit.")

@@ -39,6 +39,14 @@ Under **Model access → Managed Tinfoil**, choose **Tinfoil model** to change t
 
 New local agent configurations start with **Managed Tinfoil (development preview)**. Previously stored provider configurations and existing OpenRouter keys keep their BYO setup. Managed account and grant requests use the managed service’s canonical preview HTTPS origin and the app’s unlocked payer identity. Workspace enrolment uses the legacy typed membership API for typed workspaces and the revisioned authority change for fresh workspaces. The helper still checks its own membership and obtains an addressed notification subscription before it records enrolment.
 
+### Managed Tinfoil execution limits (Mac build 275)
+
+Under **Model access → Managed Tinfoil → Model calls per request**, choose a limit for the next job on this agent. The default is 12. Available limits range from 1 to 64. Each generation, including context compaction, consumes one attempt before the encrypted request starts. The relay receives the same output ceiling as the encrypted payload, up to 4,096 tokens. An unlimited payer must still grant the agent access, and the local job limit still applies.
+
+The worker disables automatic model retries for managed requests. It stops before a fourth identical tool request within the previous six, after three consecutive tool failures, or before exceeding four tool requests per allowed model call. Check partial effects before retrying. A legitimate poll or repeated read can also trigger the repetition limit. OpenRouter and installed CLIs retain their existing behavior.
+
+The local job transcript and **Settings → Export diagnostics** include a numeric summary when the worker returns. It shows model POST attempts sent to the helper, reported tokens across model generations, tool requests including denials, and retries detected by consecutive byte-identical model requests. The token count may be partial or unknown if the provider omits usage. Billing remains authoritative at the relay. The summary excludes prompts, arguments, paths and response content. The worker keeps transient comparison hashes in memory and discards them at job end. A killed worker may leave no terminal summary.
+
 ## How the app reaches the helper
 
 The helper writes `~/Library/Application Support/AmbulandoLocalAgent/control-endpoint.json` (0600: loopback port, per-launch bearer token, pid). The sandboxed app reads it through a read-only temporary-exception entitlement limited to that folder (`Config/AmbulandoMac.entitlements`) and calls the `local_agent_ipc.v1` routes in `HostControlIPC.swift`: `GET /v1/state`, `POST /v1/start|stop|cancel`, enrol/revoke, folders, internet, provider, key set/clear and `POST /v1/jobs/run-local`. The app keeps no agent keys or provider secrets.

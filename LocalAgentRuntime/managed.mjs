@@ -10,7 +10,8 @@ export function managedBridge(send, nextId) {
     const id = nextId();
     const frame = { t: 'gw_req', id, method: request.method, path: request.url.slice(relay.length) };
     if (request.method === 'POST') {
-      onPost(id);
+      const cap = onPost(id);
+      if (cap !== undefined) frame.maxOutputTokens = String(cap);
       frame.key = request.headers.get('ehbp-encapsulated-key');
       frame.enclave = request.headers.get('x-tinfoil-enclave-url');
       if (!frame.key || !frame.enclave) throw new Error('Missing EHBP headers');
@@ -54,7 +55,8 @@ export function managedBridge(send, nextId) {
     });
   }
 
-  async function complete(body, model, res) {
+  async function complete(body, model, res, limit) {
+    let cap;
     let router, postId, stage = 'setup';
     const controller = new AbortController();
     res.once('close', () => controller.abort());
@@ -62,9 +64,20 @@ export function managedBridge(send, nextId) {
     const sealedFetch = (input, init) => hostFetch(input, init, id => {
       if (postId !== undefined) throw new Error('Refusing inference replay');
       postId = id;
+      return cap;
     });
     try {
-      if (JSON.parse(body).model !== model) throw new Error('Model mismatch');
+      const payload = JSON.parse(body);
+      if (payload.model !== model) throw new Error('Model mismatch');
+      if (Number.isSafeInteger(limit) && limit > 0) {
+        // Match the relay's enforceable output limit to the encrypted request.
+        // Pi can request a smaller completion, including for compaction.
+        const field = 'max_completion_tokens' in payload ? 'max_completion_tokens' : 'max_tokens';
+        const requested = payload[field];
+        cap = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, limit) : limit;
+        payload[field] = cap;
+        body = JSON.stringify(payload);
+      }
       const { RouterHTTPClient, attestationRelay, routerAttestationRelay } = await import('tinfoil');
       stage = 'attestation';
       router = await RouterHTTPClient.create({

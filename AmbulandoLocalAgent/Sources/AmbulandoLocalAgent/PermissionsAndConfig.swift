@@ -162,6 +162,12 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var tinfoilGrantId: String?
     public var tinfoilPayerAccountId: String?
     public var unrestrictedLocalExecution: Bool
+    // Optional storage keeps older local configurations decodable.
+    private var configuredManagedCallLimit: Int?
+    public var managedCallLimit: Int {
+        get { min(64, max(1, configuredManagedCallLimit ?? 12)) }
+        set { configuredManagedCallLimit = min(64, max(1, newValue)) }
+    }
 
     public init(
         mode: ProviderMode = .byoOpenRouter,

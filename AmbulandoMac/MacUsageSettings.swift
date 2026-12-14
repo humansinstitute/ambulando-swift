@@ -84,7 +84,7 @@ private struct MacUsageSheet: View {
     private func balances(_ report: MacUsageReport) -> some View {
         GroupBox("Credit") {
             VStack {
-                LabeledContent("Available", value: report.available.label).font(.headline)
+                LabeledContent("Available", value: report.unlimited == true ? "Unlimited" : report.available.label).font(.headline)
                 LabeledContent("Held", value: report.held.label)
                 LabeledContent("Monthly credit", value: report.monthly.label)
                 LabeledContent("Purchased credit", value: report.purchased.label)

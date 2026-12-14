@@ -38,6 +38,7 @@ struct MacUsageReport: Decodable, Sendable {
 
     struct Owner: Decodable, Sendable { let kind, npub: String }
     let owner: Owner
+    let unlimited: Bool?
     let trial, available, held, monthly, purchased, adopted, debt: PicoUSD
     let daily, monthlySpend, agents, models: [Bucket]
     let history: [Entry]

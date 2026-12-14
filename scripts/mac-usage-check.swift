@@ -4,7 +4,7 @@ import Foundation
 @main
 struct MacUsageCheck {
     static func sample(owner: String = "A", expected: String = "A", empty: Bool = false,
-                       next: String = "null", modelSpend: String = "123") throws -> MacUsageReport {
+                       next: String = "null", unlimited: Bool = false, modelSpend: String = "123") throws -> MacUsageReport {
         let bucket = #"{"key":"2026-12-12","spend":"123","tokens":null}"#
         let row = empty ? "" : bucket
         let models = row.replacingOccurrences(of: "123", with: modelSpend)
@@ -14,7 +14,7 @@ struct MacUsageCheck {
         let json = """
         {"owner":{"kind":"person","npub":"\(owner)"},"trial":"0","available":"0","held":"0","monthly":"0","purchased":"0","adopted":"0","debt":"0",
          "daily":[\(row)],"monthly_spend":[\(row)],"agents":[\(row)],"models":[\(models)],
-         "history":[\(history)],"next_before":\(next),"unknown":true}
+         "history":[\(history)],"next_before":\(next),"unlimited":\(unlimited),"unknown":true}
         """
         return try MacUsageReport.decode(Data(json.utf8), owner: expected)
     }
@@ -22,6 +22,8 @@ struct MacUsageCheck {
     @MainActor static func main() async throws {
         let first = try sample(next: #""99""#)
         let last = try sample()
+        let admin = try sample(unlimited: true)
+        precondition(admin.unlimited == true && last.unlimited == false)
         let empty = try sample(owner: "B", expected: "B", empty: true)
         precondition((try? sample(owner: "B")) == nil)
         precondition((try? sample(owner: "B", empty: true)) == nil)

@@ -286,6 +286,7 @@ public actor PiDurableRunner {
         let iso = ISO8601DateFormatter()
         let runSpec: [String: Any] = [
             "managedTinfoil": provider.mode == .managedTinfoil,
+            "managedCallLimit": provider.managedCallLimit,
             "model": [
                 "id": provider.modelId,
                 "contextWindow": 128_000,
@@ -309,6 +310,7 @@ public actor PiDurableRunner {
         var terminalOutput: PiDurableRunOutput?
         var lastGatewayErrorCode: String?
         var managedFailure: RuntimeEvent?
+        var metrics: ManagedTurnMetrics?
         var pendingVerification: [Int: String] = [:]
 
         for await line in proc.lines {
@@ -317,6 +319,14 @@ public actor PiDurableRunner {
                   let type = frame["t"] as? String else { continue }
 
             if let progress, let update = LocalAgentProgress.pi(frame) { progress.yield(update) }
+            if provider.mode == .managedTinfoil, ["result", "fatal", "cancelled"].contains(type),
+               let row = (frame["result"] as? [String: Any] ?? frame)["metrics"] as? [String: Any],
+               let payload = try? JSONSerialization.data(withJSONObject: row),
+               let report = try? JSONDecoder().decode(ManagedTurnMetrics.self, from: payload) {
+                metrics = report
+                try? db.appendTranscript(jobId: jobId, chunk: report.summary + "\n")
+                db.recordRuntime(.init(stage: .job, reason: .turn_summary, provider: provider.mode, metrics: report))
+            }
             switch type {
             case "hello":
                 let startFrame: [String: Any] = ["t": "start", "run": runSpec]
@@ -435,16 +445,30 @@ public actor PiDurableRunner {
         _ = await proc.wait()
         _ = await proc.terminate(grace: 1)
 
+        if let report = metrics, let stop = report.stop, terminalOutput?.status != "cancelled" {
+            return PiDurableRunOutput(
+                status: "failed", answerText: stop.message + " " + report.summary,
+                piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
+                gatewayRequests: report.calls, toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
+                errorCode: stop.rawValue, rawResultJSON: "{}")
+        }
         if let managedFailure, terminalOutput?.status != "cancelled" {
             db.recordRuntime(managedFailure)
             return PiDurableRunOutput(
-                status: "failed", answerText: managedFailure.managedMessage,
+                status: "failed", answerText: managedFailure.managedMessage + (metrics.map { " " + $0.summary } ?? ""),
                 piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
                 gatewayRequests: terminalOutput?.gatewayRequests ?? 0,
                 toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
                 errorCode: lastGatewayErrorCode ?? managedFailure.reason.rawValue, rawResultJSON: "{}")
         }
         if let terminalOutput {
+            if provider.mode == .managedTinfoil, !["done", "cancelled"].contains(terminalOutput.status) {
+                return PiDurableRunOutput(
+                    status: "failed", answerText: "The managed agent stopped without a final answer. Check the latest job and partial work before retrying." + (metrics.map { " " + $0.summary } ?? ""),
+                    piDurableVersion: terminalOutput.piDurableVersion, nodeVersion: terminalOutput.nodeVersion,
+                    gatewayRequests: terminalOutput.gatewayRequests, toolBlockedCount: terminalOutput.toolBlockedCount,
+                    errorCode: terminalOutput.errorCode ?? "managed_incomplete", rawResultJSON: "{}")
+            }
             return terminalOutput
         }
         return PiDurableRunOutput(
@@ -556,6 +580,9 @@ public actor PiDurableRunner {
                 request.setValue(callId, forHTTPHeaderField: "X-Ambulando-Call-Id")
                 request.setValue(grantId, forHTTPHeaderField: "X-Ambulando-Grant-Id")
                 request.setValue(provider.modelId, forHTTPHeaderField: "X-Tinfoil-Model")
+                if let value = frame["maxOutputTokens"], let limit = Int(value), (1...4096).contains(limit) {
+                    request.setValue(String(limit), forHTTPHeaderField: "X-Tinfoil-Max-Output-Tokens")
+                }
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             case .byoCLISDK:
@@ -583,7 +610,7 @@ public actor PiDurableRunner {
                 let code: String
                 let message: String
                 if managed {
-                    let reason = RuntimeEvent.relay(parsed?.error)
+                    let reason = RuntimeEvent.relay(parsed?.error ?? (http.statusCode == 402 ? "insufficient_credit" : nil))
                     let event = RuntimeEvent(stage: stage, reason: reason, http: http.statusCode)
                     managedFailure = event
                     code = reason == .http ? "upstream_http_\(http.statusCode)" : reason.rawValue

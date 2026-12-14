@@ -12,10 +12,14 @@ if (!process.argv[2]) {
     id: 'cmpl-test', object: 'chat.completion.chunk', model: 'fixture-alternate-model',
     choices: [{ index: 0, delta, finish_reason }],
   }) + '\n\n';
-  const answer = event({ role: 'assistant', content: 'Authenticated reply' }, null)
-    + event({}, 'stop') + 'data: [DONE]\n\n';
+  const tool = { index: 0, id: 'call_fixture', type: 'function',
+    function: { name: 'read', arguments: JSON.stringify({ path: 'notes.txt' }) } };
+  const capped = process.argv[3] === 'cap';
+  const answer = event({ role: 'assistant', ...(capped ? { tool_calls: [tool] } : { content: 'Authenticated reply' }) }, null)
+    + event({}, capped ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n';
   const { request, nonce, chunks } = await exchange(process.argv[2], readFileSync(0), answer);
   assert.equal(request.model, 'fixture-alternate-model');
+  assert.equal(request.max_completion_tokens ?? request.max_tokens, 4096);
   assert(JSON.stringify(request.messages).includes('transport-canary'));
   assert(JSON.stringify(request.messages).includes("instructions-canary"));
   assert(JSON.stringify(request.messages).includes("skill-canary"));

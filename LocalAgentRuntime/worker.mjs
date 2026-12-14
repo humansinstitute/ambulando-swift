@@ -15,7 +15,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'no
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
@@ -79,9 +79,50 @@ function probeInfo(gatewayPort) {
 // Loopback inference gateway (pi-ai -> 127.0.0.1 -> stdio -> Swift host)
 const pendingGateway = new Map(); // id -> { res }
 let nextGatewayId = 1;
-const managed = managedBridge(frame => send(frame), () => nextGatewayId++);
-let managedModel;
+const managed = managedBridge(frame => {
+  if (frame.t === 'gw_req' && frame.method === 'POST') turn.posts++;
+  send(frame);
+}, () => nextGatewayId++);
+let managedModel, managedMaxTokens;
 let gatewayRequests = 0;
+
+// One worker process per submission. Fingerprints never leave memory. Count all
+// gateway attempts, including compaction, before any attestation or paid request.
+let turn;
+function managedTurn(limit) {
+  const recent = [];
+  let previousBody;
+  return {
+    limit: Number.isSafeInteger(limit) ? Math.min(64, Math.max(1, limit)) : 12,
+    posts: 0, tools: 0, failures: 0, retries: 0, stop: null,
+    admit(body) {
+      if (gatewayRequests >= this.limit) this.stop ??= 'call_limit';
+      if (this.stop) return false;
+      const hash = createHash('sha256').update(body).digest('hex');
+      if (previousBody === hash) this.retries++;
+      previousBody = hash;
+      return true;
+    },
+    beforeTool(call) {
+      const hash = createHash('sha256').update(JSON.stringify([call.name, call.arguments])).digest('hex');
+      if (recent.filter(item => item === hash).length >= 3) this.stop ??= 'tool_loop';
+      if (this.tools >= this.limit * 4) this.stop ??= 'tool_limit';
+      if (this.stop) return { block: 'Stopped by local agent execution limits.' };
+      recent.push(hash);
+      if (recent.length > 6) recent.shift();
+      this.tools++;
+    },
+    outcome(ok) {
+      this.failures = ok ? 0 : this.failures + 1;
+      if (this.failures >= 3) this.stop ??= 'tool_failures';
+    },
+    summary(usage) {
+      const tokens = Object.values(usage?.models ?? {}).reduce((n, row) => n + (row.totalTokens ?? 0), 0);
+      return { calls: this.posts, limit: this.limit, tools: this.tools, retries: this.retries,
+        tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null, stop: this.stop };
+    },
+  };
+}
 
 function startGateway() {
   const server = createServer((req, res) => {
@@ -106,9 +147,13 @@ function startGateway() {
     });
     req.on('end', () => {
       if (rejected) return;
+      if (turn && !turn.admit(Buffer.concat(chunks))) {
+        res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"Local execution limit reached."}}');
+        return;
+      }
       gatewayRequests += 1;
       if (managedModel !== undefined) {
-        void managed.complete(Buffer.concat(chunks).toString('utf8'), managedModel, res);
+        void managed.complete(Buffer.concat(chunks).toString('utf8'), managedModel, res, managedMaxTokens);
         return;
       }
       const id = nextGatewayId++;
@@ -490,9 +535,12 @@ async function executeRun(spec, gatewayPort) {
     }))],
     hooks: [hook(ToolTask, {
       beforeTool: (call) => {
+        const block = turn?.beforeTool(call);
+        if (block) return block;
         if (call.name === 'write' || call.name === 'edit') {
           const denied = folderPolicy.checkWrite(call.arguments?.path);
           if (denied) {
+            turn?.outcome(false);
             toolStats.blocked += 1;
             send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
             return { block: denied };
@@ -500,6 +548,7 @@ async function executeRun(spec, gatewayPort) {
         } else if (call.name === 'read') {
           const denied = folderPolicy.checkRead(call.arguments?.path);
           if (denied) {
+            turn?.outcome(false);
             toolStats.blocked += 1;
             send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
             return { block: denied };
@@ -507,6 +556,7 @@ async function executeRun(spec, gatewayPort) {
         } else if (call.name === 'web_fetch') {
           if (!isInternetCurrentlyAllowed()) {
             const denied = 'Direct internet access is off, expired, or revoked. Ask the user to approve Always, 24 hours, or 7 days in Settings.';
+            turn?.outcome(false);
             toolStats.blocked += 1;
             send({ t: 'tool_event', tool: call.name, ok: false, summary: denied });
             return { block: denied };
@@ -517,6 +567,7 @@ async function executeRun(spec, gatewayPort) {
       },
       afterTool: (call, result) => {
         const ok = !result.isError;
+        turn?.outcome(ok);
         if (ok && call.name in toolStats) toolStats[call.name] += 1;
         if (!ok) toolStats.errors += 1;
         send({
@@ -556,7 +607,7 @@ async function executeRun(spec, gatewayPort) {
       registry,
       env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workDir, shellEnv }),
       settings: {
-        retry: { enabled: true, maxRetries: spec.maxRetries ?? 1, baseDelayMs: 500, maxAgentDelayMs: 4000 },
+        retry: { enabled: !turn, maxRetries: turn ? 0 : (spec.maxRetries ?? 1), baseDelayMs: 500, maxAgentDelayMs: 4000 },
         compaction: { enabled: true, reserveTokens: Math.min(model.maxTokens + 2048, Math.floor(model.contextWindow / 3)), keepRecentTokens: Math.min(16384, Math.floor(model.contextWindow / 4)), backgroundTokens: 0 },
         stream: { timeoutMs: spec.timeoutMs || 180_000, maxRetries: 0 },
       },
@@ -641,7 +692,8 @@ async function executeRun(spec, gatewayPort) {
 
     const usage = await harness.usage(context).catch(() => null);
     return {
-      status: cancelRequested ? 'cancelled' : settled.status,
+      status: cancelRequested ? 'cancelled' : turn?.stop ? 'failed' : settled.status,
+      ...(turn ? { metrics: turn.summary(usage) } : {}),
       reason: settled.reason ?? null,
       detail: settled.detail ?? null,
       answer,
@@ -697,14 +749,19 @@ rl.on('line', (line) => {
     setTimeout(() => process.exit(0), 20);
   } else if (frame.t === 'start' && !started) {
     started = true;
-    if (frame.run?.managedTinfoil) managedModel = frame.run.model.id;
+    if (frame.run?.managedTinfoil) {
+      managedModel = frame.run.model.id;
+      managedMaxTokens = frame.run.model.maxTokens;
+      turn = managedTurn(frame.run.managedCallLimit);
+    }
     executeRun(frame.run || {}, port).then(
       (result) => {
         if (result.status === 'cancelled') send({ t: 'cancelled', result });
         else send({ t: 'result', result });
       },
       (error) => {
-        send({ t: 'fatal', message: clip(String(error?.message ?? error), 500) });
+        send({ t: 'fatal', message: turn ? 'Managed runner stopped.' : clip(String(error?.message ?? error), 500),
+          ...(turn ? { metrics: turn.summary(null) } : {}) });
       },
     ).finally(() => {
       gateway.close();
