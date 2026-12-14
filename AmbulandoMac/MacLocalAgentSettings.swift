@@ -395,7 +395,7 @@ struct MacLocalAgentSettingsSection: View {
         if state.provider.mode == .managedTinfoil, let grant = state.provider.tinfoilGrantId {
             LabeledContent("Spending grant", value: shortNpub(grant))
         } else {
-            errorRow("No spending grant yet.")
+            Text("Unlimited access is checked automatically on selection and before each job. Prepaid access needs your approval.").font(.caption)
         }
         HStack {
             Button("Check relay and balance") { Task { await agent.checkRelay(model: model) } }

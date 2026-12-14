@@ -258,6 +258,12 @@ public final class HostControlServer: @unchecked Sendable {
                 await engine.cancelActiveJob()
                 return (200, encodeJSON(try await engine.healthSnapshot()))
 
+            case ("GET", "/v1/managed-access"):
+                return (200, encodeJSON(await engine.managedChallenge))
+            case ("POST", "/v1/managed-access"):
+                try await engine.answerManaged(decoder.decode(ManagedAnswer.self, from: body))
+                return (200, encodeJSON(true))
+
             case ("GET", "/v1/state"):
                 return (200, encodeJSON(try await engine.stateSnapshot()))
 
@@ -517,6 +523,15 @@ public actor LocalAgentHostClient {
 
     public func saveProfile(_ profile: LocalAgentProfile) async throws -> LocalAgentProfileSave {
         try await send("POST", path: "/v1/profile", body: JSONEncoder().encode(profile), as: LocalAgentProfileSave.self)
+    }
+
+    public func challenge() async throws -> ManagedChallenge? {
+        try await send("GET", path: "/v1/managed-access", as: ManagedChallenge?.self)
+    }
+
+    public func answer(_ challenge: ManagedChallenge, provider: ProviderConfiguration?, failure: String?) async throws {
+        let reply = ManagedAnswer(nonce: challenge.nonce, provider: provider, failure: failure)
+        _ = try await send("POST", path: "/v1/managed-access", body: JSONEncoder().encode(reply), as: Bool.self)
     }
 
     public func state() async throws -> LocalAgentStateSnapshot {

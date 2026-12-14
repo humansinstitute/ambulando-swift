@@ -366,6 +366,7 @@ struct MacCreateAgentButton: View {
 }
 
 struct MacCreateAgentSheet: View {
+    @Environment(AppModel.self) private var model
     let created: (String) -> Void
     @Environment(MacUI.self) private var ui
     @Environment(\.dismiss) private var dismiss
@@ -436,8 +437,9 @@ struct MacCreateAgentSheet: View {
                         .disabled(slug.isEmpty).accessibilityIdentifier("agents.new.review")
                 } else {
                     Button("Create agent") { Task {
+                        let scope = model.selectedWorkspaceBoundary
                         if agent.reachability != .connected { await agent.turnOn() }
-                        if await agent.createAgent(name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription) {
+                        if await agent.createAgent(model: model, scope: scope, name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription) {
                             claudeToken = ""
                             if let id = agent.selectedAgentId {
                                 ui.accountAgents.requestRefresh()

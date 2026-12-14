@@ -767,14 +767,55 @@ public actor LocalAgentHostEngine {
         return (directory, try home.instructions() + "\n\nTask:\n" + task)
     }
 
+    private(set) var managedChallenge: ManagedChallenge?
+    private var managedAnswer: ManagedAnswer?
+
+    func answerManaged(_ answer: ManagedAnswer) throws {
+        guard managedChallenge?.nonce == answer.nonce, managedAnswer == nil else {
+            throw LocalAgentError.message("This managed request has ended.")
+        }
+        managedAnswer = answer
+    }
+
+    private func authorize(_ job: LocalAgentJob, _ config: ProviderConfiguration) async throws -> ProviderConfiguration {
+        let binding = try db.listBindings().first { $0.id == job.bindingId && $0.enabled }
+        guard job.bindingId.isEmpty || binding != nil else { throw LocalAgentError.message("Workspace access unavailable.") }
+        let request = ManagedChallenge(nonce: UUID(), agent: identity.npub, binding: binding, provider: config)
+        managedAnswer = nil
+        managedChallenge = request
+        defer {
+            if managedChallenge == request { managedChallenge = nil; managedAnswer = nil }
+        }
+        for tick in 0..<450 {
+            guard activeJobId == job.id, managedChallenge == request else { throw CancellationError() }
+            if let answer = managedAnswer, answer.nonce == request.nonce {
+                if let failure = answer.failure { throw LocalAgentError.message(failure) }
+                guard let next = answer.provider, next.mode == .managedTinfoil,
+                      next.modelId == config.modelId, next.tinfoilGrantId != nil,
+                      try db.providerConfig() == config,
+                      try binding.map({ try db.listBindings().contains($0) }) ?? true else {
+                    throw LocalAgentError.message("Agent settings changed. Try again.")
+                }
+                if next != config { try setProviderConfig(next) }
+                return next
+            }
+            if tick % 30 == 0 {
+                DistributedNotificationCenter.default().postNotificationName(ManagedChallenge.wake, object: agentKey,
+                                                                            userInfo: nil, deliverImmediately: true)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw LocalAgentError.message("Open and unlock Ambulando in the linked workspace, then retry managed access.")
+    }
+
     public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
         activeJobId = job.id
         let tracked = await beginActivity(for: job)
         let progress = tracked ? LocalAgentProgressStream(jobId: job.id, publisher: activity) : nil
-        defer { activeJobId = nil }
+        defer { if activeJobId == job.id { activeJobId = nil } }
         do {
             try db.updateJobStatus(id: job.id, status: "running")
-            let provider = try db.providerConfig()
+            var provider = try db.providerConfig()
             let folders = try db.folderGrants()
             let internet = try db.internetGrant()
             let (workDir, prompt) = try sessionContext(job.prompt, explicitWorkDir: explicitWorkDir, folders: folders)
@@ -787,6 +828,18 @@ public actor LocalAgentHostEngine {
 
             switch provider.mode {
             case .byoOpenRouter, .managedTinfoil:
+                // Offline SDK fixtures use ephemeral identities and a loopback relay.
+                let fixture = secretStore is InMemorySecretStore &&
+                    URL(string: provider.tinfoilRelayOrigin ?? "")?.host == "127.0.0.1"
+                if provider.mode == .managedTinfoil && !fixture {
+                    do { provider = try await authorize(job, provider) }
+                    catch {
+                        finalStatus = "failed"
+                        finalAnswer = SecretRedactor.redact(error.localizedDescription)
+                        errorCode = "managed_access"
+                        break
+                    }
+                }
                 guard let piRunner else {
                     throw LocalAgentError.message("Pi Durable runtime is not installed or located.")
                 }

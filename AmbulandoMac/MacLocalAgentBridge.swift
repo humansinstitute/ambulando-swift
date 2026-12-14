@@ -238,7 +238,34 @@ final class MacLocalAgentBridge {
     private(set) var exchangingKey = false
     private var activating = false
 
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var authorizing = Set<String>()
+
+    private func handleAccess(_ id: String) async {
+        guard let model = personalModel, let descriptor = Self.loadDescriptor(),
+              authorizing.insert(id).inserted else { return }
+        defer { authorizing.remove(id) }
+        let root = LocalAgentHostClient(descriptor: descriptor)
+        guard let row = try? await root.agents().first(where: { $0.id == id }) else { return }
+        let client = root.scoped(to: id)
+        guard let request = try? await client.challenge(), request.agent == row.agentNpub else { return }
+        do {
+            guard let scope = model.selectedWorkspaceBoundary else { throw IdentityError.locked }
+            let next = try await model.managedAccess(client, npub: row.agentNpub, scope: scope,
+                                                     provider: request.provider, challenge: request)
+            try await client.answer(request, provider: next, failure: nil)
+        } catch {
+            try? await client.answer(request, provider: nil, failure: "Managed access failed. " + error.localizedDescription)
+        }
+    }
+
     func bindPersonalUnlock(_ model: AppModel) {
+        if wakeObserver == nil {
+            wakeObserver = DistributedNotificationCenter.default().addObserver(forName: ManagedChallenge.wake, object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? String else { return }
+                Task { @MainActor in await self?.handleAccess(id) }
+            }
+        }
         personalModel = model
         if model.isUnlocked { activate() }
         else { observe() }
@@ -462,27 +489,35 @@ final class MacLocalAgentBridge {
     }
 
     /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
-    func createAgent(name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil) async -> Bool {
+    func createAgent(model: AppModel, scope: WorkspaceBoundary?, name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil) async -> Bool {
         guard let rootClient, !busy else { return false }
         busy = true; defer { busy = false }
         do {
+            guard let scope, model.agentAccount != nil, scope == model.selectedWorkspaceBoundary else {
+                throw LocalAgentError.message("Unlock your account and select a workspace before creating an agent.")
+            }
             let token = cli == .claudeCode ? claudeToken : nil
             let created = try await rootClient.createAgent(name: name, baseFolder: baseFolder, claudeToken: token)
             selectedAgentId = created.id; state = nil; lastError = nil; notice = nil
-            if let cli, token == nil {
-                var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
-                config.cliKind = cli
-                let scoped = rootClient.scoped(to: created.id)
-                do {
-                    try await scoped.setProvider(config)
-                    guard try await scoped.state().provider == config else {
-                        throw LocalAgentError.message("Provider readback failed.")
-                    }
-                } catch {
-                    await refresh()
-                    lastError = "Agent created. Check model access before running it. Could not verify \(cli.title)."
-                    return true
+            let host = rootClient.scoped(to: created.id)
+            do {
+                var config = try await host.state().provider
+                if let cli, token == nil {
+                    config = config.switching(to: .byoCLISDK)
+                    config.cliKind = cli
                 }
+                config.managedBoundary = scope.id
+                config.managedWorkspace = scope.workspaceId
+                try await host.setProvider(config)
+                guard try await host.state().provider == config else {
+                    throw LocalAgentError.message("Provider readback failed.")
+                }
+                try await model.verifyAgent(host, npub: created.agentNpub, scope: scope, link: true)
+                if config.mode == .managedTinfoil {
+                    try await provision(host, model: model, scope: scope, npub: created.agentNpub, config: config)
+                }
+            } catch {
+                lastError = "Agent created. Check account linking and Model access. " + error.localizedDescription
             }
             await refresh()
             return true
@@ -602,7 +637,14 @@ final class MacLocalAgentBridge {
         guard !busy, let client, agentNpub == npub, selectedAgent?.agentNpub == npub else { return }
         busy = true
         defer { busy = false }
-        do { try await client.setProvider(config); lastError = nil } catch { lastError = Self.describe(error) }
+        do {
+            let scope = personalModel?.selectedWorkspaceBoundary
+            try await client.setProvider(config)
+            lastError = nil
+            if config.mode == .managedTinfoil, let model = personalModel, let scope {
+                try await provision(client, model: model, scope: scope, npub: npub, config: config)
+            }
+        } catch { lastError = Self.describe(error) }
         await refresh()
     }
 
@@ -668,21 +710,29 @@ final class MacLocalAgentBridge {
         catch { relayAccount = nil; relayError = "Account check failed: \(Self.describe(error))" }
     }
 
-    /// Signs a bounded spending grant for this agent key, then points the host at the relay and that grant.
-    func setUpManagedPreview(model: AppModel, days: Int) async {
-        guard let client, let npub = agentNpub, let provider = state?.provider else { lastError = "Start the local agent first."; return }
-        guard !busy else { return }
-        busy = true; defer { busy = false }
+    private func provision(_ client: LocalAgentHostClient, model: AppModel, scope: WorkspaceBoundary,
+                           npub: String, config: ProviderConfiguration, days: Int? = nil) async throws {
+        let id = await client.agentId ?? "primary"
+        guard authorizing.insert(id).inserted else {
+            throw LocalAgentError.message("This agent is already checking managed access.")
+        }
+        defer { authorizing.remove(id) }
         relayError = nil
         do {
-            let account = try await model.managedRelayAccount(relayOrigin: relayOrigin)
-            relayAccount = account
-            let grant = try await model.createManagedRelayGrant(relayOrigin: relayOrigin, agentNpub: npub, days: days)
-            var next = provider.switching(to: .managedTinfoil)
-            next.tinfoilRelayOrigin = relayOrigin
-            next.tinfoilGrantId = grant.grantId
-            next.tinfoilPayerAccountId = grant.accountId
-            try await client.setProvider(next)
+            let next = try await model.managedAccess(client, npub: npub, scope: scope, provider: config, days: days)
+            if next != config { try await client.setProvider(next) }
+        } catch {
+            relayError = error.localizedDescription
+            throw error
+        }
+    }
+
+    func setUpManagedPreview(model: AppModel, days: Int) async {
+        guard let client, let npub = agentNpub, let provider = state?.provider,
+              let scope = model.selectedWorkspaceBoundary, !busy else { return }
+        busy = true; defer { busy = false }
+        do {
+            try await provision(client, model: model, scope: scope, npub: npub, config: provider, days: days)
             notice = "Managed preview grant created for \(days) days."
         } catch { relayError = "Managed setup failed: \(Self.describe(error))" }
         await refresh()

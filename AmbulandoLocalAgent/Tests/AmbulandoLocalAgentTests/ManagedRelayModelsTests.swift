@@ -88,3 +88,89 @@ final class ManagedRelayModelsTests: XCTestCase {
         XCTAssertEqual(Set(object.keys), ["grant_id", "agent_npub", "workspace_id", "expires_at"])
     }
 }
+
+extension ManagedRelayModelsTests {
+    func testPersonalEntitlementRequiresMatchingOwner() throws {
+        let data = Data(#"{"version":1,"account_id":"test","owner":{"kind":"person","npub":"payer"},"unlimited":true,"available":{"pico_usd":"0","display":"0"},"admission":{"state":"ok"}}"#.utf8)
+        XCTAssertTrue(try ManagedRelayAccount.parse(data, payer: "payer").unlimited)
+        XCTAssertThrowsError(try ManagedRelayAccount.parse(data, payer: "another"))
+    }
+
+    func testUnlimitedAndPrepaidGrantDecisions() throws {
+        let accountID = UUID().uuidString.lowercased()
+        let id = UUID().uuidString.lowercased()
+        var account = ManagedRelayAccount(accountId: accountID, availableDisplay: "", unlimited: true,
+                                          availablePicoUSD: "0", admissionState: "ok", topupOptionsUSDCents: [])
+        var provider = ProviderConfiguration.managedDefault
+        var record = ["grant_id": id, "account_id": accountID, "agent_npub": "agent", "payer_npub": "payer",
+                      "workspace_id": "here", "state": "active", "expires_at": "2026-01-01T00:00:00Z"]
+        func resolve(_ count: Int = 1) throws -> String? {
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "grants": Array(repeating: record, count: count)])
+            return try RelayGrantRecord.resolve(data, account: account, payer: "payer", agent: "agent",
+                                                workspace: "here", config: provider)
+        }
+        XCTAssertNil(try resolve(0))
+        XCTAssertEqual(try resolve(), id)
+        XCTAssertThrowsError(try resolve(200))
+        provider.tinfoilGrantId = id
+        XCTAssertThrowsError(try resolve(0))
+        record["state"] = "expired"
+        XCTAssertNil(try resolve())
+        record["state"] = "revoked"
+        XCTAssertThrowsError(try resolve())
+        record["state"] = "expired"
+        record["revoked_at"] = "2026-01-02"
+        XCTAssertThrowsError(try resolve())
+        record["revoked_at"] = nil
+        for field in ["workspace_id", "payer_npub", "account_id", "agent_npub"] {
+            let value = record[field]
+            record[field] = "another"
+            XCTAssertThrowsError(try resolve())
+            record[field] = value
+        }
+        account.unlimited = false
+        XCTAssertThrowsError(try resolve())
+        record["state"] = "active"
+        provider.automaticGrant = true
+        XCTAssertThrowsError(try resolve())
+        provider.automaticGrant = false
+        XCTAssertEqual(try resolve(), id)
+        record["state"] = "expired"
+        XCTAssertThrowsError(try resolve())
+    }
+
+    func testManagedJobRequiresScopedAnswerAndRejectsReplay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"),
+                                              baseParent: root.appendingPathComponent("agents"),
+                                              secretStore: InMemorySecretStore(), deviceName: "Test")
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let url = root.appendingPathComponent("endpoint.json")
+        let server = try HostControlServer(registry: registry, descriptorURL: url)
+        _ = try await server.start()
+        defer { server.stop() }
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: url))
+        let row = try await client.createAgent(name: "Kimi", baseFolder: nil)
+        let scoped = client.scoped(to: row.id)
+        async let job = scoped.runLocalTask(prompt: "test", folderPath: root.path)
+        var pending: ManagedChallenge?
+        for _ in 0..<50 {
+            pending = try await scoped.challenge()
+            if pending != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let request = try XCTUnwrap(pending)
+        XCTAssertEqual(request.agent, row.agentNpub)
+        let other = try await client.challenge()
+        XCTAssertNil(other)
+        try await scoped.answer(request, provider: nil, failure: "Access revoked")
+        let finished = try await job
+        XCTAssertEqual(finished.errorCode, "managed_access")
+        XCTAssertEqual(finished.result, "Access revoked")
+        do {
+            try await scoped.answer(request, provider: nil, failure: "replay")
+            XCTFail("Accepted a stale answer")
+        } catch {}
+    }
+}

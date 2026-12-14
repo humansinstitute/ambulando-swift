@@ -1,6 +1,6 @@
 import Foundation
 
-/// The two payer operations used by native preview setup. The Tower API allowlist is independent.
+/// Payer operations used by native preview setup. The Tower API allowlist is independent.
 public struct ManagedRelayPayerClient: Sendable {
     public static let origin = "https://ambulando-ai.a.otherstuff.ai"
 
@@ -53,13 +53,29 @@ public struct ManagedRelayPayerClient: Sendable {
         try await request(origin: origin, grantBody: body)
     }
 
-    private func request(origin: String, grantBody: Data?) async throws -> Data {
+    public func grants(origin: String) async throws -> Data {
+        try await request(origin: origin, grantBody: nil, listing: true)
+    }
+
+    /// Compensate only a new issuance whose postcondition could not be verified.
+    public func revokeGrant(origin: String, id: UUID) async throws {
+        _ = try await request(origin: origin, grantBody: nil, revoke: id)
+    }
+
+    private func request(origin: String, grantBody: Data?, listing: Bool = false, revoke: UUID? = nil) async throws -> Data {
         let relay = try TowerOrigin(origin)
         guard relay.url.scheme == "https", relay.description == Self.origin else {
             throw TowerError.unsafeOrigin
         }
-        let method = grantBody == nil ? "GET" : "POST"
-        let url = relay.url.appending(path: grantBody == nil ? "v1/account" : "v1/grants")
+        let method: String
+        let url: URL
+        if let revoke {
+            method = "DELETE"
+            url = relay.url.appending(path: "v1/grants/" + revoke.uuidString.lowercased())
+        } else {
+            method = grantBody == nil ? "GET" : "POST"
+            url = relay.url.appending(path: !listing && grantBody == nil ? "v1/account" : "v1/grants")
+        }
         let tags = NIP98.tags(url: url, method: method, body: grantBody)
             + [["nonce", UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()]]
         guard let expectedHex = NostrKeys.publicKeyHex(npub: expectedNpub),
@@ -67,6 +83,7 @@ public struct ManagedRelayPayerClient: Sendable {
         let event = try await signer.sign(.init(kind: NIP98.kind, tags: tags, content: ""))
         guard event.pubkey == expectedHex else { throw IdentityError.locked }
         var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.httpMethod = method
         request.httpBody = grantBody
         request.setValue("Nostr " + (try JSONEncoder().encode(event)).base64EncodedString(), forHTTPHeaderField: "Authorization")

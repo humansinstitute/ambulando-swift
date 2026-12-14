@@ -80,13 +80,17 @@ final class LocalAgentTransportTests: XCTestCase {
         let body = Data(#"{"grant_id":"example"}"#.utf8)
         _ = try await client.account(origin: origin)
         _ = try await client.createGrant(origin: origin, body: body)
+        _ = try await client.grants(origin: origin)
+        let id = UUID()
+        try await client.revokeGrant(origin: origin, id: id)
         let requests = transport.recorded
-        XCTAssertEqual(requests.compactMap { $0.url?.absoluteString }, [origin + "/v1/account", origin + "/v1/grants"])
-        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST"])
+        XCTAssertEqual(requests.compactMap { $0.url?.absoluteString }, [origin + "/v1/account", origin + "/v1/grants",
+            origin + "/v1/grants", origin + "/v1/grants/" + id.uuidString.lowercased()])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST", "GET", "DELETE"])
         for (index, request) in requests.enumerated() {
             let event = try decodeAuthorization(request)
-            let expectedTags = NIP98.tags(url: try XCTUnwrap(request.url), method: index == 0 ? "GET" : "POST",
-                                         body: index == 0 ? nil : body)
+            let expectedTags = NIP98.tags(url: try XCTUnwrap(request.url), method: try XCTUnwrap(request.httpMethod),
+                                         body: index != 1 ? nil : body)
             XCTAssertEqual(Array(event.tags.dropLast()), expectedTags)
             XCTAssertEqual(event.tags.last?.first, "nonce")
             XCTAssertEqual(event.tags.last?.last?.count, 32)
@@ -100,7 +104,7 @@ final class LocalAgentTransportTests: XCTestCase {
         let wrongPayer = ManagedRelayPayerClient(signer: identity, expectedNpub: "different-payer", transport: transport)
         do { _ = try await wrongPayer.account(origin: origin); XCTFail("sent a different payer signature") }
         catch { XCTAssertEqual(error as? IdentityError, .locked) }
-        XCTAssertEqual(transport.recorded.count, 2)
+        XCTAssertEqual(transport.recorded.count, 4)
         XCTAssertThrowsError(try TowerOrigin(origin).url(path: "/v1/account"))
     }
 }

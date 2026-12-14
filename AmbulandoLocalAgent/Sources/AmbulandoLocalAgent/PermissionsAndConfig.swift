@@ -148,7 +148,9 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
         if mode == .byoOpenRouter { next.previousOpenRouterModel = modelId }
         next.mode = target
         switch target {
-        case .managedTinfoil: next.modelId = next.previousTinfoilModel ?? Self.managedDefault.modelId
+        case .managedTinfoil:
+            next.modelId = next.previousTinfoilModel ?? Self.managedDefault.modelId
+            next.tinfoilRelayOrigin = Self.managedDefault.tinfoilRelayOrigin
         case .byoOpenRouter: next.modelId = next.previousOpenRouterModel ?? Self().modelId
         case .byoCLISDK: break
         }
@@ -159,6 +161,9 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var cliKind: BYOCLIKind?
     public var cliExecutablePath: String?
     public var tinfoilRelayOrigin: String?
+    public var managedWorkspace: String?
+    public var managedBoundary: String?
+    public var automaticGrant: Bool?
     public var tinfoilGrantId: String?
     public var tinfoilPayerAccountId: String?
     public var unrestrictedLocalExecution: Bool
