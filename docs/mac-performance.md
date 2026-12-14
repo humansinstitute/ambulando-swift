@@ -217,3 +217,51 @@ Opening Topics renders the index stored on this device, then updates it by `chan
 | Search "reason 42" (core test) | 43 ms | 14 ms |
 
 Network (live NStack, one agent identity): a 200-row page is 0.37 s; build 225 made about 60 serial requests per open. Build 226: warm open 0 requests before anything is shown; update is capabilities, status, one query per table in parallel, status (about 6 requests, 4 of them concurrent); a cold first load is the 21 pages read 4 tables wide with topics shown first. Not measured: a cold first load against the live index from the Mac app (no Pete identity here).
+
+## Mac Deck during sync (source build 286)
+
+Home and channel Deck retain one projection of search, filters, dismissed rows and visible day groups per view.
+A change to the items, filters, history mode, visible limit, local calendar or day replaces it. Day and time zone
+notifications and app activation cover an open window and a Mac waking after midnight. The five-day activity
+window still uses server time. Day headings use local time.
+
+Member and profile batches refresh display names, avatars and channel labels from SQLite. The Mac snapshot
+keeps only senders and working agents used by activity, assignees and agents in the visible In progress summary,
+and labels of referenced channels. Access changes and mixed batches take the full read path. The briefing author
+and DM avatars observe their own display values within the selected workspace boundary. The section strip retains
+its native buttons on unchanged updates, refreshes their actions, and resets its scroll position on a new route.
+
+Run the isolated Test bundle with these arguments on an otherwise idle host.
+
+```sh
+'<derived>/Build/Products/Test/Ambulando Test.app/Contents/MacOS/Ambulando Test' \
+  -AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoUITestFixture \
+  -AmbulandoFixtureInbox -AmbulandoMacDeckSyncCheck
+```
+
+The check seeds 60 tasks across five days and issues 40 rounds of message, task, workspace agent and profile
+writes while scrolling and navigating from Home to a channel and back. It requires the final changes in the
+active window's accepted query. Compare the PERF deckSync line across builds with the same fixture and
+accessibility settings. Draw samples measure synchronous layout and display. Navigation includes waiting for
+the target query. Main-thread CPU and the independent main-actor probe include intervening SwiftUI work.
+
+The fixture transport is offline during the writes so a complete channel refresh cannot prune the synthetic
+rows. The simulated sync uses the normal SQLite writer and observation path. The comparison below uses the
+same test code on 282 and the updated Deck on the 284 source base, before the separate 285 recording update.
+Each value is the median of three runs on the shared build Mac with accessibility enabled, in milliseconds.
+
+| Measurement | 282 | Updated Deck |
+| --- | ---: | ---: |
+| Main-thread CPU for the run | 2,647 | 1,973 |
+| Home to channel | 323 | 275 |
+| Channel to Home | 261 | 179 |
+| Main-actor probe p99 | 94.9 | 83.3 |
+| Synchronous scroll draw p95 | 3.7 | 3.5 |
+
+Scroll draw timings overlapped. The largest consistent change was lower total main-thread CPU.
+
+On the combined 286 Test build, the same continuous-sync check passed with 1,751 ms main-thread CPU and
+263/151 ms channel/Home navigation. A separate cached-loading check with the default 150 ms investigation
+budget still failed on both builds. Across the 18 Deck samples, 282 exceeded budget seven times and 286 four
+times, with both medians near 138 ms. Thread loads also exceeded budget. The broader Chat check could not
+locate the `thread.focus` accessibility container on either version, although its child controls were present.

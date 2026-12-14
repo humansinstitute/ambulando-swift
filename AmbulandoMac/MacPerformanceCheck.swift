@@ -21,6 +21,106 @@ enum MacDeckNavigationProbe {
 /// build can be compared with another on the same machine and scenario. These are fixture timings on the build host,
 /// not input latency on another Mac.
 extension MacThreadRegression {
+    static func deckSyncCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let fixture = model.fixture,
+              let store = model.store, let w = model.selectedWorkspace?.id, let connection = model.connection?.id else {
+            throw Failure(description: "Deck sync requires isolated fixtures")
+        }
+        // Only the simulated sync below owns these rows. A complete fixture refresh removes local seeds.
+        let wasOffline = fixture.offline
+        fixture.offline = true
+        defer { fixture.offline = wasOffline }
+        model.showWorkspaceHome()
+        await settle()
+        MacDeckNavigationProbe.enabled = true
+        defer { MacDeckNavigationProbe.enabled = false }
+        let channel = FixtureTower.generalChannel, scope = FixtureTower.scopeAmbulando
+        let actor = Bech32.encode(hrp: "npub", data: Data(repeating: 0x81, count: 32))
+        let profile = Bech32.encode(hrp: "npub", data: Data(repeating: 0x82, count: 32))
+        let origin = FixtureEnvironment.origin
+        let startTime = ServerClock.shared.now(origin: origin)
+        let stamp = startTime.ISO8601Format()
+        let rows = (0..<60).map { index in
+            TaskRecord(workspaceId: w, id: "seed-\(index)", scopeId: scope, channelId: channel,
+                       title: "Deck scroll \(index)", description: nil, state: "ready", priority: "rock",
+                       assignedToNpub: nil, rowVersion: 1, createdAt: stamp,
+                       updatedAt: startTime.addingTimeInterval(-Double(index % 5) * 86400).ISO8601Format())
+        }
+        try await store.writer.upsertTasks(workspaceId: w, rows)
+        await settle()
+        func deckScroll(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > 450,
+               let height = scroll.documentView?.bounds.height, height > scroll.bounds.height + 100 { return scroll }
+            return view.subviews.lazy.compactMap { deckScroll($0) }.first
+        }
+        let before = counts(), cpu = mainCPU(), probe = PhaseProbe()
+        // Pace the writer from scroll progress so both navigations overlap writes on slower hosts too.
+        let (ticks, feed) = AsyncStream<Int>.makeStream()
+        let writer = Task.detached {
+            for await tick in ticks {
+                try await Task.sleep(for: .milliseconds(80))
+                let now = ServerClock.shared.now(origin: origin).ISO8601Format()
+                let task = TaskRecord(workspaceId: w, id: "storm", scopeId: scope, channelId: channel,
+                    title: "Live task \(tick)", description: nil, state: "in_progress", priority: "rock",
+                    assignedToNpub: actor, rowVersion: tick, createdAt: stamp, updatedAt: now,
+                    raw: Data("{\"row_version\":\(tick)}".utf8))
+                try await store.writer.upsertTasks(workspaceId: w, [task])
+                try await store.writer.upsertMessages([MessageRecord(workspaceId: w, id: String(format: "sync-%02d", tick), channelId: channel,
+                    threadId: "sync-review", body: "Live reply \(tick)", senderNpub: profile, createdAt: now)])
+                let raw = try JSONSerialization.data(withJSONObject: ["workspace_id": w, "id": FixtureTower.uuid(901, "f1c7dddd"),
+                    "agent_npub": actor, "display_name": "Live agent \(tick)", "row_version": tick])
+                try await store.writer.replaceWorkspaceAgents(workspaceId: w, [WorkspaceAgentRecord(raw: raw)])
+                let key = String(repeating: "82", count: 32)
+                let person = ProfileRecord(pubkey: key, npub: profile, displayName: "Live profile \(tick)",
+                                           eventId: String(tick), eventCreatedAt: tick, status: .found, checkedAt: Date())
+                try await store.writer.recordProfileCheck(connectionId: connection, found: [person], checked: [key: profile], at: Date())
+            }
+        }
+        defer { writer.cancel() }
+        var steps: [Double] = [], navigation: [Double] = []
+        for index in 0..<100 {
+            try await Task.sleep(for: .milliseconds(24))
+            if index % 5 == 0 { feed.yield(index / 5 * 2 + 1) }
+            if index % 5 == 2 { feed.yield(index / 5 * 2 + 2) }
+            if index == 25 || index == 65 {
+                let start = ContinuousClock.now
+                let target = index == 25 ? WorkContext(scopeId: scope, channelId: channel) : .home
+                model.selectContext(target)
+                model.mode = .deck
+                while MacDeckNavigationProbe.last?.context != target && ContinuousClock.now - start < .seconds(4) {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                try require(MacDeckNavigationProbe.last?.context == target, "Deck navigation completed during sync")
+                _ = render(window)
+                navigation.append(ms(ContinuousClock.now - start))
+            }
+            if let root = window.contentView, let scroll = deckScroll(root) {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(index % 20) * 28))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                steps.append(render(window))
+            }
+        }
+        feed.finish()
+        try await writer.value
+        let stalls = await probe.stop()
+        print("PERF deckSync draw[\(summary(steps))] nav=\(navigation) cpu=\(mainCPU() - cpu) bodies=\(delta(before, "deck.inbox.body")) \(stalls)")
+        try require(steps.count >= 80, "scrolled real Deck")
+        let deadline = ContinuousClock.now + .seconds(4)
+        while ContinuousClock.now < deadline {
+            if let snapshot = MacDeckNavigationProbe.last?.snapshot,
+               snapshot.items.filter({ $0.recordId.hasPrefix("seed-") }).count == 60,
+               snapshot.inProgress.visible.contains(where: { $0.title == "Live task 40" }),
+               snapshot.people.person(actor).name == "Live agent 40",
+               snapshot.people.person(profile).name == "Live profile 40",
+               snapshot.items.contains(where: { $0.latestSenderNpub == profile && $0.subtitle == "Live reply 40" }) {
+                print("PASS continuous Deck sync")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw Failure(description: "Deck missed a live task, message, agent or profile")
+    }
+
     private static func counts() -> [String: Int] { MacHangDiagnostics.shared.snapshot() }
     private static func delta(_ before: [String: Int], _ key: String) -> Int { (counts()[key] ?? 0) - (before[key] ?? 0) }
     private static func ms(_ d: Duration) -> Double { Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15 }

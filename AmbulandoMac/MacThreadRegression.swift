@@ -126,6 +126,9 @@ enum MacThreadRegression {
             }
             // Existing interaction scenarios explicitly exercise the optional Chat button.
             UserDefaults.standard.set(true, forKey: AppMode.chatPreference)
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDeckSyncCheck") {
+                try await deckSyncCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacUnifiedDeckCheck") {
                 try await unifiedDeckCheck(window, model: model); fflush(stdout); exit(0)
             }

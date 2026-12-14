@@ -19,7 +19,7 @@ public struct DeckInboxSnapshot: Sendable, Equatable {
 public enum DeckInboxLoader {
     public static func load(store: LocalStore, workspaceId w: String, context: WorkContext,
                             viewer: String?, origin: String?, windowed: Bool = true,
-                            inProgressLimit: Int = 5) async throws -> DeckInboxSnapshot {
+                            inProgressLimit: Int = 5, scopedDisplays: Bool = false) async throws -> DeckInboxSnapshot {
         var sources = DeckActivity.Sources()
         // The channel filter is read from the store on every load. A filter captured when the query started would be
         // empty for a context restored before its workspace's channels synced, and no later change could correct it.
@@ -36,7 +36,6 @@ public enum DeckInboxLoader {
         async let docComments = store.reader.deckCommentActivity(workspaceId: w, parent: .doc, viewerNpub: viewer)
         async let activities = store.reader.agentActivities(workspaceId: w, channelIds: channelIds)
         let people = try await store.reader.people(workspaceId: w)
-        let names = people.names
         sources.channelScopes = Dictionary(channelRows.map { ($0.id, $0.scopeId) }, uniquingKeysWith: { a, _ in a })
         sources.threads = try await threads.filter { !inboxChannels.contains($0.channelId) }
         sources.tasks = try await tasks.filter { !inboxChannels.contains($0.channelId ?? "") }
@@ -53,12 +52,47 @@ public enum DeckInboxLoader {
         let inProgress = DeckActivity.inProgressTasks(sources, context: context, limit: inProgressLimit)
         var counts: [DeckActivity.Kind: Int] = [:]
         for item in items where !windowed || !item.isDismissed { counts[item.kind, default: 0] += 1 }
-        return DeckInboxSnapshot(items: items,
-                                 viewStates: Dictionary(sources.viewStates.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
-                                 channelLabels: Dictionary(channelRows.map { ($0.id, SidebarNavigation.label($0, viewerNpub: viewer, names: names)) }, uniquingKeysWith: { a, _ in a }),
-                                 inProgress: inProgress,
-                                 people: people,
-                                 kindCounts: counts)
+        var result = DeckInboxSnapshot(items: items,
+            viewStates: Dictionary(sources.viewStates.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
+            inProgress: inProgress, kindCounts: counts)
+        applyDisplays(to: &result, people: people, channels: channelRows, viewer: viewer, scoped: scopedDisplays)
+        return result
+    }
+
+    /// Only for member/profile-only batches. Access, channel and activity changes require a fresh load.
+    public static func refreshingDisplays(_ previous: DeckInboxSnapshot, store: LocalStore, workspaceId: String,
+                                          viewer: String?) async throws -> DeckInboxSnapshot {
+        var result = previous
+        let people = try await store.reader.people(workspaceId: workspaceId)
+        let channels = try await store.reader.channels(workspaceId: workspaceId)
+        applyDisplays(to: &result, people: people, channels: channels, viewer: viewer, scoped: true)
+        return result
+    }
+
+    private static func applyDisplays(to result: inout DeckInboxSnapshot, people: PeopleDirectory,
+                                      channels: [ChannelRecord], viewer: String?, scoped: Bool) {
+        let names = people.names
+        var ids = Set<String>()
+        if scoped {
+            var keys = Set<String>()
+            for item in result.items {
+                if let id = item.channelId { ids.insert(id) }
+                if let sender = item.latestSenderNpub { keys.insert(sender) }
+                if let agent = item.workingAgentNpub { keys.insert(agent) }
+            }
+            for task in result.inProgress.visible {
+                ids.insert(task.channelId)
+                if let person = task.assigneeNpub { keys.insert(person) }
+                if let agent = task.workingAgentNpub { keys.insert(agent) }
+            }
+            result.people = people.displays(for: keys)
+        } else {
+            result.people = people
+        }
+        result.channelLabels = [:]
+        for channel in channels where !scoped || ids.contains(channel.id) {
+            result.channelLabels[channel.id] = SidebarNavigation.label(channel, viewerNpub: viewer, names: names)
+        }
     }
 
     /// Channels whose activity the context shows; nil is every channel (Home). A named channel needs no list at all.

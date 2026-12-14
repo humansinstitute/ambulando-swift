@@ -12,6 +12,18 @@ struct MacNavigationControl {
     var width: CGFloat = 44
     var underline = false
     let action: () -> Void
+
+    struct Appearance: Equatable {
+        let id, title, image: String
+        let label: String?
+        let selected, enabled, busy, underline: Bool
+        let width: CGFloat
+    }
+
+    var appearance: Appearance {
+        Appearance(id: id, title: title, image: image, label: label, selected: selected,
+                   enabled: enabled, busy: busy, underline: underline, width: width)
+    }
 }
 
 /// Keep both scrolling and button hit testing in AppKit, rather than crossing a SwiftUI scroll host.
@@ -107,6 +119,9 @@ struct MacNavigationStrip: NSViewRepresentable {
         }
     }
     final class Coordinator {
+        var appearances: [MacNavigationControl.Appearance] = []
+        var font: NSFont?
+        var inset: CGFloat?
         var route: SectionStripRoute?
         var buttons: [String: Button] = [:]
     }
@@ -138,6 +153,20 @@ struct MacNavigationStrip: NSViewRepresentable {
         guard let stack = scroll.documentView as? NSStackView else { return }
         let previousOffset = scroll.contentView.bounds.origin
         let routeChanged = context.coordinator.route != route
+        let coordinator = context.coordinator
+        let appearances = controls.map(\.appearance)
+        if coordinator.appearances == appearances, coordinator.font == font, coordinator.inset == leadingInset {
+            for control in controls { coordinator.buttons[control.id]?.invoke = control.action }
+            if routeChanged {
+                coordinator.route = route
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            return
+        }
+        coordinator.appearances = appearances
+        coordinator.font = font
+        coordinator.inset = leadingInset
         stack.edgeInsets = NSEdgeInsets(top: 0, left: leadingInset, bottom: 0, right: 12)
         let ids = controls.map(\.id)
         if stack.arrangedSubviews.compactMap({ $0.identifier?.rawValue }) != ids {

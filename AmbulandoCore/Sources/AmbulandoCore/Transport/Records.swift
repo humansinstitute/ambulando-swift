@@ -35,11 +35,13 @@ public struct WorkspaceRecord: Sendable, Equatable, Identifiable {
         role = dto.membership?.role
         ownerNpub = dto.identity.workspace_owner_npub
         self.raw = raw
+        (avatarURL, logoSources, enabledFeatures) = Self.presentation(raw)
     }
 
     public init(id: String, appNpub: String, label: String, slug: String?, towerBaseURL: String?, role: String?, ownerNpub: String?, raw: Data) {
         self.id = id; self.appNpub = appNpub; self.label = label; self.slug = slug
         self.towerBaseURL = towerBaseURL; self.role = role; self.ownerNpub = ownerNpub; self.raw = raw
+        (avatarURL, logoSources, enabledFeatures) = Self.presentation(raw)
     }
 
     /// Workspace metadata, as the web reads it: the top-level `metadata`, else the descriptor's.
@@ -48,24 +50,24 @@ public struct WorkspaceRecord: Sendable, Equatable, Identifiable {
         return (object["metadata"] as? [String: Any]) ?? ((object["descriptor"] as? [String: Any])?["metadata"] as? [String: Any]) ?? [:]
     }
 
-    /// Configured workspace avatar address (`avatar_url` at the top level or inside the descriptor), if any.
-    public var avatarURL: String? {
-        guard let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else { return nil }
-        let value = (object["avatar_url"] as? String) ?? ((object["descriptor"] as? [String: Any])?["avatar_url"] as? String)
+    public let avatarURL: String?
+    public let logoSources: [LauncherLogoSource]
+    private let enabledFeatures: Set<String>
+
+    // Decode once for both initializers. Keep raw as the source for lossless metadata edits.
+    private static func presentation(_ raw: Data) -> (String?, [LauncherLogoSource], Set<String>) {
+        let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] ?? [:]
+        let descriptor = object["descriptor"] as? [String: Any]
+        let value = (object["avatar_url"] as? String) ?? (descriptor?["avatar_url"] as? String)
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed
+        let avatar = trimmed.isEmpty ? nil : trimmed
+        let metadata = (object["metadata"] as? [String: Any]) ?? (descriptor?["metadata"] as? [String: Any])
+        let flags = metadata?["feature_flags"] as? [String: Any] ?? [:]
+        return (avatar, avatar.flatMap { LauncherLogoSource($0) }.map { [$0] } ?? [],
+                Set(flags.compactMap { ($0.value as? Bool) == true ? $0.key : nil }))
     }
 
-    /// Validated local/public avatar sources (`storage://` or HTTPS) for rendering the workspace avatar.
-    public var logoSources: [LauncherLogoSource] {
-        guard let avatarURL, let source = LauncherLogoSource(avatarURL) else { return [] }
-        return [source]
-    }
-
-    /// `metadata.feature_flags[feature] === true` (sol `isWorkspaceFeatureEnabled`); absent means off.
-    public func isFeatureEnabled(_ feature: String) -> Bool {
-        ((metadata["feature_flags"] as? [String: Any])?[feature] as? Bool) == true
-    }
+    public func isFeatureEnabled(_ feature: String) -> Bool { enabledFeatures.contains(feature) }
 
     /// The full metadata with one flag set, other keys and flags preserved (sol `withWorkspaceFeatureFlag`), as JSON.
     public func metadata(setting feature: String, enabled: Bool) -> Data? {

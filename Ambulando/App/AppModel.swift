@@ -144,7 +144,10 @@ final class AppModel {
     @ObservationIgnored private(set) var wikiContextEpoch = 0 {
         didSet { linkRevision &+= 1 }
     }
-    private(set) var syncStatus = SyncSnapshot()
+    private(set) var syncStatus = SyncSnapshot() {
+        didSet { if oldValue.errors != syncStatus.errors { syncErrors = syncStatus.errors } }
+    }
+    private var syncErrors: [String: String] = [:]
     /// Invalidates pending link resolutions even after a round trip to the same screen.
     @ObservationIgnored var linkRevision: UInt64 = 0
     var searchPath: [WorkRoute]? { didSet { linkRevision &+= 1 } }
@@ -1492,7 +1495,7 @@ final class AppModel {
         Task { await sync.refreshDirectory(connection, workspace, priority: .visible) }
     }
 
-    func syncError(forKey key: String) -> String? { syncStatus.errors[key] }
+    func syncError(forKey key: String) -> String? { syncErrors[key] }
     func isSyncing(_ key: String) -> Bool { syncStatus.running.contains(key) || syncStatus.queued.contains(key) }
 
     private var chatPathKey: String? {

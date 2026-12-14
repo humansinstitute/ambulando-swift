@@ -62,6 +62,30 @@ struct SectionStripRoute: Equatable { }
                             try! data.write(to: URL(fileURLWithPath: output).appendingPathComponent("navigation-\(Int(width))-\(Int(fontSize))-\(dark ? "dark" : "light").png"))
                         }
                     }
+                    // Reuse the same AppKit buttons across an action-only update and a state update.
+                    var replacements = 0
+                    var next = controls
+                    next[0] = MacNavigationControl(id: "section.deck", title: "Deck", image: "",
+                                                   selected: true, underline: true, action: { replacements += 1 })
+                    func update() {
+                        let updated = MacNavigationStrip(controls: next, route: SectionStripRoute(),
+                                                         font: .systemFont(ofSize: fontSize), leadingInset: 38)
+                        host.rootView = updated.frame(width: width, height: height)
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                        host.layoutSubtreeIfNeeded()
+                    }
+                    update()
+                    buttons[0].performClick(nil)
+                    precondition(replacements == 1, "Action changed without a layout change")
+                    next[0].label = "Refresh Deck"
+                    next[0].selected = false
+                    next[0].busy = true
+                    next[0].enabled = false
+                    next[1].selected = true
+                    update()
+                    precondition(buttons[0].accessibilityLabel() == "Refresh Deck")
+                    precondition(!buttons[0].isEnabled && buttons[0].state == .off && buttons[1].state == .on)
+                    precondition((buttons[0] as? MacNavigationStrip.Button)?.spinner.isHidden == false)
                     window.orderOut(nil)
                 }
             }

@@ -153,7 +153,7 @@ public enum DeckActivity {
     /// (`ambulando-inbox-source-join` v1): a time that cannot be read, or that lies after Tower's `now`, is not shown in the five-day
     /// views (Activity, which is unwindowed, still lists it), so a malformed or forged stamp can neither pin nor hide a card.
     public static func withinWindow(_ activityAt: String, now: Date) -> Bool {
-        guard let at = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return false }
+        guard let at = activityDate(activityAt) else { return false }
         return at >= now.addingTimeInterval(-Double(windowDays) * 24 * 60 * 60) && at <= now
     }
 
@@ -284,18 +284,45 @@ public enum DeckActivity {
 
     /// Human date-section heading for chronological activity lists ("Today", "Yesterday", weekday, or short date).
     public static func daySection(_ activityAt: String, now: Date = Date(), calendar: Calendar = .current) -> String {
-        guard let date = ISO8601DateFormatter.tower.date(from: activityAt) ?? ISO8601DateFormatter().date(from: activityAt) else { return "Earlier" }
-        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
-        let startNow = calendar.startOfDay(for: now)
-        let startDate = calendar.startOfDay(for: date)
-        if let days = calendar.dateComponents([.day], from: startDate, to: startNow).day, days > 1, days < 7 {
-            let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone; f.dateFormat = "EEEE"
-            return f.string(from: date)
+        guard let date = activityDate(activityAt) else { return "Earlier" }
+        return heading(date, now: now, calendar: calendar)
+    }
+
+    private static func activityDate(_ text: String) -> Date? {
+        // FormatStyle reuses Foundation's parser. Preserve legacy Tower spellings on the slow path.
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: text.contains(".")).parse(text))
+            ?? ISO8601DateFormatter.tower.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+    }
+
+    private static func heading(_ date: Date, now: Date, calendar: Calendar) -> String {
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date),
+                                           to: calendar.startOfDay(for: now)).day
+        if days == 0 { return "Today" }
+        if days == 1 { return "Yesterday" }
+        // Calendar(identifier:) can carry an empty ICU locale that abbreviates even wide weekdays.
+        let locale = calendar.locale.flatMap { $0.identifier.isEmpty ? nil : $0 } ?? .current
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        if let days, (2..<7).contains(days) { return date.formatted(style.weekday(.wide)) }
+        let short = style.day().month(.abbreviated)
+        return date.formatted(calendar.component(.year, from: date) == calendar.component(.year, from: now) ? short : short.year())
+    }
+
+    public static func groupedByDay(_ items: ArraySlice<Item>, now: Date = Date(), calendar: Calendar = .current)
+        -> [(day: String, items: [Item])] {
+        var headings: [Date: String] = [:]
+        var order: [String] = []
+        var groups: [String: [Item]] = [:]
+        for item in items {
+            var label = "Earlier"
+            if let date = activityDate(item.activityAt) {
+                let start = calendar.startOfDay(for: date)
+                if headings[start] == nil { headings[start] = heading(date, now: now, calendar: calendar) }
+                label = headings[start] ?? label
+            }
+            if groups[label] == nil { order.append(label) }
+            groups[label, default: []].append(item)
         }
-        let f = DateFormatter(); f.calendar = calendar; f.timeZone = calendar.timeZone
-        f.setLocalizedDateFormatFromTemplate(calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "d MMM" : "d MMM yyyy")
-        return f.string(from: date)
+        return order.map { ($0, groups[$0] ?? []) }
     }
 
     /// Shown where a record's channel cannot be named (not synced yet, or no longer visible to this person).

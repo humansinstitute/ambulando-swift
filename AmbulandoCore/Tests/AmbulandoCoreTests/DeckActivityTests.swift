@@ -393,4 +393,53 @@ final class DeckActivityTests: XCTestCase {
         XCTAssertEqual(DeckActivity.daySection("2026-12-13T08:00:00.000Z", now: today, calendar: utc), "Yesterday")
         XCTAssertEqual(DeckActivity.daySection("2026-12-11T08:00:00.000Z", now: today, calendar: utc), "Friday")
     }
+
+    func testLocalDayGroupsRollOverAndFollowLocaleAndZone() throws {
+        let now = try Date.ISO8601FormatStyle().parse("2026-12-14T00:30:00Z")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        calendar.locale = Locale(identifier: "fr_FR")
+        let stamp = "2026-12-13T23:30:00.123Z"
+        XCTAssertEqual(DeckActivity.daySection(stamp, now: now, calendar: calendar), "Yesterday")
+        XCTAssertEqual(DeckActivity.daySection("2026-12-11T08:00:00Z", now: now, calendar: calendar), "vendredi")
+        XCTAssertEqual(DeckActivity.daySection("bad", now: now, calendar: calendar), "Earlier")
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Australia/Perth"))
+        XCTAssertEqual(DeckActivity.daySection(stamp, now: now, calendar: calendar), "Today")
+        XCTAssertEqual(DeckActivity.daySection(stamp, now: now.addingTimeInterval(86400), calendar: calendar), "Yesterday")
+
+        for (count, span) in [(50, 5), (200, 5), (50, 1)] {
+            let items = (0..<count).map { index in
+                DeckActivity.Item(kind: .chat, recordId: "\(index)", channelId: nil, scopeId: nil,
+                    title: "", subtitle: "", reason: "",
+                    activityAt: "2026-12-\(span == 1 ? 11 : 14 - index % span)T00:00:00.000Z",
+                    isUnread: false, workingUntil: nil, taskState: nil, searchText: "")
+            }
+            var samples: [Duration] = []
+            for _ in 0..<21 {
+                let start = ContinuousClock.now
+                let groups = DeckActivity.groupedByDay(items[...], now: now, calendar: calendar)
+                samples.append(ContinuousClock.now - start)
+                XCTAssertEqual(groups.count, span)
+                XCTAssertEqual(groups.first?.items.map(\.recordId), stride(from: 0, to: count, by: span).map(String.init))
+            }
+            print("Deck \(count) rows across \(span) days median \(samples.sorted()[10])")
+        }
+    }
+
+    func testDescriptorAvatarAndFeatureFallbackInBothInitializers() throws {
+        let raw = try JSONSerialization.data(withJSONObject: [
+            "identity": ["workspace_id": w, "app_npub": TestKeys.npub],
+            "descriptor": ["avatar_url": " https://cdn.example.com/logo.png ",
+                           "metadata": ["feature_flags": ["enabled": true, "disabled": false]]]
+        ])
+        let decoded = try WorkspaceRecord(raw: raw)
+        let direct = WorkspaceRecord(id: w, appNpub: TestKeys.npub, label: "Studio", slug: nil,
+                                     towerBaseURL: nil, role: nil, ownerNpub: nil, raw: raw)
+        for record in [decoded, direct] {
+            XCTAssertEqual(record.avatarURL, "https://cdn.example.com/logo.png")
+            XCTAssertEqual(record.logoSources.count, 1)
+            XCTAssertTrue(record.isFeatureEnabled("enabled"))
+            XCTAssertFalse(record.isFeatureEnabled("disabled"))
+        }
+    }
 }

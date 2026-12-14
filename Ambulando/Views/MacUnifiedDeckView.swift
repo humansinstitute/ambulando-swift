@@ -3,6 +3,39 @@ import AmbulandoCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// One entry per retained Deck. Array equality is constant time for unchanged copy-on-write storage.
+private final class DeckProjectionCache {
+    struct Input: Equatable {
+        let items: [DeckActivity.Item]
+        let kinds: Set<DeckActivity.Kind>
+        let scope: DeckActivity.ScopeFilter
+        let query: String
+        let history: Bool
+        let visible: Int
+        let calendar: Calendar
+        let day: Date
+    }
+
+    struct Projection {
+        let filtered, dismissed: [DeckActivity.Item]
+        let dismissedIDs: Set<String>
+        let groups: [(day: String, items: [DeckActivity.Item])]
+    }
+
+    private var entry: (Input, Projection)?
+
+    func projection(_ input: Input) -> Projection {
+        if let entry, entry.0 == input { return entry.1 }
+        let matching = DeckActivity.filter(input.items, kinds: input.kinds, scope: input.scope, query: input.query)
+        let filtered = input.history ? matching : matching.filter { !$0.isDismissed }
+        let result = Projection(filtered: filtered, dismissed: input.history ? [] : matching.filter(\.isDismissed),
+            dismissedIDs: Set(input.items.lazy.filter(\.isDismissed).map(\.id)),
+            groups: DeckActivity.groupedByDay(filtered.prefix(input.visible), now: input.day, calendar: input.calendar))
+        entry = (input, result)
+        return result
+    }
+}
+
 /// Unified Mac Deck: one experience across Workspace (`context == .home`) and Channel/Scope contexts.
 /// Preserves local-first reads (`SyncEngine → SQLite → LiveQuery → SwiftUI`), personal briefing ACL isolation,
 /// strict `in_progress` 5-task summary with scoped Kanban handoff, and filter/scroll restoration across navigation.
@@ -12,6 +45,8 @@ struct MacUnifiedDeckView: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
 
+    @State private var projections = DeckProjectionCache()
+    @State private var clockRevision = 0
     @State private var snapshot = LiveQuery<DeckInboxSnapshot>(initial: DeckInboxSnapshot())
     @State private var scopeFilter: DeckActivity.ScopeFilter = .all
     @State private var kinds = Set(DeckActivity.Kind.allCases)
@@ -47,12 +82,16 @@ struct MacUnifiedDeckView: View {
                 MacHangDiagnostics.shared.deckSelection(AnyHashable(queryId), owner: ObjectIdentifier(snapshot), loaded: snapshot.loaded)
             }
         }()
-        let matching = DeckActivity.filter(snapshot.value.items, kinds: kinds, scope: scopeFilter, query: query)
-        let filtered = history ? matching : matching.filter { !$0.isDismissed }
-        let dismissedRows = history ? [] : matching.filter(\.isDismissed)
+        let _ = clockRevision
+        let calendar: Calendar = {
+            var current = Calendar.current
+            current.locale = .current
+            return current
+        }()
+        let projection = projections.projection(.init(items: snapshot.value.items, kinds: kinds, scope: scopeFilter,
+            query: query, history: history, visible: visible, calendar: calendar, day: calendar.startOfDay(for: Date())))
         let actions = InboxCardActions(workspace: workspace, viewStates: snapshot.value.viewStates, model: model,
                                        offersInbox: !history, onDismissed: { undo = $0 })
-        let groups = groupedByDay(Array(filtered.prefix(visible)))
 
         GeometryReader { geometry in
             let wide = geometry.size.width >= 860
@@ -64,12 +103,13 @@ struct MacUnifiedDeckView: View {
                         if isWorkspaceDeck {
                             UnifiedGreetingHeader(workspace: workspace, store: store)
                             UnifiedBriefingCard(workspace: workspace, collapsed: $briefingCollapsed)
+                                .id(model.selectedWorkspaceBoundary?.id)
                                 .onChange(of: briefingCollapsed) { _, _ in saveMemory() }
                         }
 
                         if wide {
                             HStack(alignment: .top, spacing: 36) {
-                                activityColumn(filtered: filtered, dismissedRows: dismissedRows, groups: groups,
+                                activityColumn(filtered: projection.filtered, dismissedRows: projection.dismissed, groups: projection.groups,
                                                actions: actions, wide: true)
                                     .frame(maxWidth: .infinity, alignment: .topLeading)
                                 supportingColumn(wide: true)
@@ -79,7 +119,7 @@ struct MacUnifiedDeckView: View {
                             if isWorkspaceDeck {
                                 compactSummaryStrip(proxy: proxy)
                             }
-                            activityColumn(filtered: filtered, dismissedRows: dismissedRows, groups: groups,
+                            activityColumn(filtered: projection.filtered, dismissedRows: projection.dismissed, groups: projection.groups,
                                            actions: actions, wide: false)
                             Rectangle().fill(Amb.deckDivider).frame(height: 1).padding(.vertical, 4)
                             supportingColumn(wide: false)
@@ -101,7 +141,11 @@ struct MacUnifiedDeckView: View {
         .background(Amb.deckPage)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(isWorkspaceDeck ? "home" : "deck.desktop")
-        .retiresStaleUndo($undo, dismissed: Set(snapshot.value.items.filter(\.isDismissed).map(\.id)))
+        .retiresStaleUndo($undo, dismissed: projection.dismissedIDs)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in clockRevision += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in clockRevision += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in clockRevision += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in clockRevision += 1 }
         .newDirectMessageSheet(scope: $newDirectScope)
         .task(id: queryId) {
             if model.mode == .deck {
@@ -565,18 +609,6 @@ struct MacUnifiedDeckView: View {
         model.composingThread = true
     }
 
-    private func groupedByDay(_ items: [DeckActivity.Item]) -> [(day: String, items: [DeckActivity.Item])] {
-        let now = Date()
-        var order: [String] = []
-        var map: [String: [DeckActivity.Item]] = [:]
-        for item in items {
-            let day = DeckActivity.daySection(item.activityAt, now: now)
-            if map[day] == nil { order.append(day) }
-            map[day, default: []].append(item)
-        }
-        return order.map { ($0, map[$0] ?? []) }
-    }
-
     private func restoreMemoryIfNeeded(for key: String) {
         if let saved = model.deckMemories[key] {
             scopeFilter = saved.scope
@@ -660,7 +692,7 @@ struct MacUnifiedDeckView: View {
         snapshot.start(store: store, keepingValue: resuming, matches: { change in
             (change.workspaceId == w || change.workspaceId == nil) &&
                 (change.table == .access || (liveInbox && [.threads, .messages, .tasks, .docs, .files, .viewStates, .comments, .channels, .agents, .members, .profiles, .attentionPreferences].contains(change.table)))
-        }) {
+        }) { changes, previous in
             MacHangDiagnostics.shared.deckEvent(.readBegan, generation: diagnosticGeneration)
             #if DEBUG
             if navigationDelay > 0 {
@@ -668,7 +700,13 @@ struct MacUnifiedDeckView: View {
             }
             #endif
             do {
-                let value = try await DeckInboxLoader.load(store: store, workspaceId: w, context: context, viewer: viewer, origin: origin, windowed: windowed)
+                let value: DeckInboxSnapshot
+                if let previous, let changes, changes.allSatisfy({ $0.table == .profiles || $0.table == .members }) {
+                    value = try await DeckInboxLoader.refreshingDisplays(previous, store: store, workspaceId: w, viewer: viewer)
+                } else {
+                    value = try await DeckInboxLoader.load(store: store, workspaceId: w, context: context,
+                        viewer: viewer, origin: origin, windowed: windowed, scopedDisplays: true)
+                }
                 MacHangDiagnostics.shared.deckEvent(.readFinished, generation: diagnosticGeneration)
                 return value
             } catch {
@@ -748,6 +786,7 @@ private struct UnifiedBriefingCard: View {
     @Binding var collapsed: Bool
     @State private var selectedDay: String?
     @State private var briefing: BriefingModel?
+    @State private var authors = LiveQuery<[String: PersonDisplay]>(initial: [:])
     @State private var accessChanges = LiveQuery<String?>(initial: nil)
 
     private var current: BriefingModel? {
@@ -763,8 +802,10 @@ private struct UnifiedBriefingCard: View {
             let due = (parts.hour ?? 0) * 60 + (parts.minute ?? 0) >= 330
             let saved = current?.snapshot
             let entry = saved?.journal.entries[day]
+            let authorKey = MacDisplayKey(boundary: model.selectedWorkspaceBoundary?.id,
+                                          npubs: saved.map { [$0.journal.authorNpub] } ?? [])
             let authorDisplay: PersonDisplay? = saved.map { snap in
-                model.me.value?.directory.person(snap.journal.authorNpub)
+                authors.value[snap.journal.authorNpub]
                     ?? PersonDisplay(npub: snap.journal.authorNpub, name: "Rick", avatarURL: nil, nameSource: .agent)
             }
 
@@ -899,6 +940,7 @@ private struct UnifiedBriefingCard: View {
             .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel, style: .continuous).stroke(Amb.deckDivider, lineWidth: 1))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home.briefing")
+            .task(id: authorKey) { authors.observeDisplays(authorKey, model: model) }
             .task(id: "\(model.selectedWorkspaceBoundary?.id ?? "locked"):\(today):\(due)") {
                 guard model.isUnlocked, let boundary = model.selectedWorkspaceBoundary, let sync = model.sync,
                       let connection = model.connection, workspace.id == model.selectedWorkspace?.id,
@@ -914,7 +956,7 @@ private struct UnifiedBriefingCard: View {
                 await state.refresh()
             }
             .onChange(of: accessChanges.value) { _, _ in Task { await current?.reconcileLocalRemovals() } }
-            .onDisappear { accessChanges.stop() }
+            .onDisappear { accessChanges.stop(); authors.stop() }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await current?.refresh() } }
             }

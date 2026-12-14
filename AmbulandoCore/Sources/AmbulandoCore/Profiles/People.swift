@@ -224,6 +224,13 @@ public struct PeopleDirectory: Sendable, Equatable {
 
     /// The person for `npub`. `senderLabel` is the name Tower attached to a message (`created_by_actor_label`); it is
     /// used only when neither the public profile nor the workspace directory names the person.
+    /// A display-only directory for views that never look up membership or actor IDs.
+    func displays(for keys: Set<String>) -> PeopleDirectory {
+        var result = PeopleDirectory()
+        for key in keys { result.resolved[key] = resolved[key] }
+        return result
+    }
+
     public func person(_ npub: String?, senderLabel: String? = nil) -> PersonDisplay {
         guard let npub, !npub.isEmpty else {
             return PersonDisplay(npub: "", name: PersonNamePolicy.usable(senderLabel) ?? "Unknown", avatarURL: nil, nameSource: .message)

@@ -46,7 +46,6 @@ struct AccountProfile: Sendable, Equatable {
     var publicName: String?
     var profileCheckedAt: Date?
     var savedProfiles: Int
-    var directory = PeopleDirectory()
 }
 
 /// Profile and avatar sources that are never reachable (debug test runs that must not touch the public network).
@@ -69,8 +68,7 @@ extension AppModel {
             let own = profiles.first { $0.npub == signer }
             let directory = try await people
             return AccountProfile(person: directory.person(signer), publicName: own?.preferredName,
-                                  profileCheckedAt: own?.checkedAt, savedProfiles: profiles.filter { $0.status == .found }.count,
-                                  directory: directory)
+                                  profileCheckedAt: own?.checkedAt, savedProfiles: profiles.filter { $0.status == .found }.count)
         }
         lastProfilePeople = nil
         profilePeople.onLoad = { [weak self] people in
@@ -275,3 +273,25 @@ struct LauncherLogoView: View {
         }
     }
 }
+
+#if os(macOS)
+/// Identity includes the full partition so a retained view never uses another workspace's display.
+struct MacDisplayKey: Hashable {
+    let boundary: String?
+    let npubs: [String]
+}
+
+extension LiveQuery where Value == [String: PersonDisplay] {
+    func observeDisplays(_ key: MacDisplayKey, model: AppModel) {
+        guard !key.npubs.isEmpty, let store = model.store, let w = model.selectedWorkspaceId,
+              let boundary = key.boundary, boundary == model.selectedWorkspaceBoundary?.id else { stop(); return }
+        start(store: store, matches: { change in
+            (change.workspaceId == nil || change.workspaceId == w) &&
+                [.profiles, .members, .agents, .access].contains(change.table)
+        }) {
+            let people = try await store.reader.people(workspaceId: w)
+            return Dictionary(uniqueKeysWithValues: Set(key.npubs).map { ($0, people.person($0)) })
+        }
+    }
+}
+#endif

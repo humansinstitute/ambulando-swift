@@ -66,4 +66,32 @@ final class DeckInboxFirstSelectionTests: XCTestCase {
         XCTAssertFalse(query.value.items.contains { $0.recordId == old }, "old workspace rows must not leak")
         XCTAssertEqual(query.value.items.count, 1)
     }
+
+    func testScopedDeckOnlyChangesForReferencedDisplays() async throws {
+        let h = try await ChatHarness.make()
+        defer { try? FileManager.default.removeItem(at: h.directory) }
+        let w = h.workspace.id, stamp = Date().ISO8601Format()
+        let key = String(repeating: "51", count: 32)
+        let assigned = Bech32.encode(hrp: "npub", data: Data(repeating: 0x51, count: 32))
+        let task = TaskRecord(workspaceId: w, id: "a", scopeId: Fixtures.scopeA, channelId: Fixtures.channel1,
+                              title: "Active", description: nil, state: "in_progress", priority: "rock",
+                              assignedToNpub: assigned, rowVersion: 1, createdAt: stamp, updatedAt: stamp)
+        try await h.store.writer.upsertTasks(workspaceId: w, [task])
+        let first = try await DeckInboxLoader.load(store: h.store, workspaceId: w, context: .home,
+                                                    viewer: nil, origin: nil, scopedDisplays: true)
+        XCTAssertEqual(first.inProgress.visible.first?.assigneeNpub, assigned)
+        func refresh(_ pubkey: String, _ npub: String, _ name: String) async throws -> DeckInboxSnapshot {
+            let profile = ProfileRecord(pubkey: pubkey, npub: npub, displayName: name, status: .found, checkedAt: Date())
+            try await h.store.writer.recordProfileCheck(connectionId: h.connection.id, found: [profile],
+                                                       checked: [pubkey: npub], at: Date())
+            return try await DeckInboxLoader.refreshingDisplays(first, store: h.store, workspaceId: w, viewer: nil)
+        }
+        let unrelated = try await refresh(String(repeating: "52", count: 32), TestKeys.npub, "Unrelated")
+        XCTAssertEqual(unrelated, first)
+        let changed = try await refresh(key, assigned, "New assignee")
+        XCTAssertEqual(changed.people.person(assigned).name, "New assignee")
+        let full = try await DeckInboxLoader.load(store: h.store, workspaceId: w, context: .home,
+                                                  viewer: nil, origin: nil, scopedDisplays: true)
+        XCTAssertEqual(changed, full)
+    }
 }
