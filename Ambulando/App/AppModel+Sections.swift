@@ -40,8 +40,7 @@ enum AppMode: String, CaseIterable, Codable {
         }
     }
 
-    /// Unified Deck header tab label on Mac ("Docs" instead of "Artefacts"); iOS keeps `title`.
-    var macTabTitle: String { self == .docs ? "Docs" : title }
+    var macTabTitle: String { title }
 
     var systemImage: String {
         switch self {

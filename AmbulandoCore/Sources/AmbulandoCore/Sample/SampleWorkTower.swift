@@ -532,6 +532,16 @@ public final class SampleWorkTower: @unchecked Sendable {
             if released { put("leases", p[1], nil) }
             return (200, ["released": released])
 
+        case ("GET", 2, "files"):
+            guard let row = table("files")[p[1]] else { return error(404, "file_not_found") }
+            return (200, ["file": row])
+        case ("PATCH", 2, "files"):
+            guard var row = table("files")[p[1]] else { return error(404, "file_not_found") }
+            guard object["row_version"] as? Int == row["row_version"] as? Int else { return error(409, "stale_row_version") }
+            guard let name = object["display_name"] as? String, object.count == 2 else { return error(400, "validation_error") }
+            row["display_name"] = name
+            bump(&row); put("files", p[1], row)
+            return (200, ["file": ["id": p[1], "display_name": name]])
         case ("GET", 3, "channels") where p[2] == "files":
             return (200, ["files": table("files").values.filter { $0["channel_id"] as? String == p[1] && $0["deleted_at"] is NSNull }, "next_cursor": NSNull()])
         case ("GET", 3, "channels") where p[2] == "file-folders":
@@ -744,7 +754,13 @@ public final class SampleWorkTower: @unchecked Sendable {
     private func patchDoc(_ id: String, _ o: [String: Any]) -> (Int, Any) {
         guard var row = table("docs")[id] else { return error(404, "doc_not_found") }
         guard let objectId = o["storage_object_id"] as? String else {
-            if let t = o["title"] as? String { row["title"] = t }
+            if let t = o["title"] as? String {
+                guard o["row_version"] as? Int == row["row_version"] as? Int else { return error(409, "stale_row_version") }
+                guard table("leases").values.contains(where: { $0["entity_id"] as? String == id && $0["token"] as? String == o["lease_token"] as? String }) else {
+                    return error(409, "lease_required")
+                }
+                row["title"] = t
+            }
             bump(&row); put("docs", id, row)
             return (200, ["doc": docOut(row)])
         }

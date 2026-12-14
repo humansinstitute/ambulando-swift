@@ -18,6 +18,7 @@ struct MacDocList: View {
     let grouping: MacDocGrouping
     @Binding var sortBinding: MacDocSort
     @AppStorage("docs.list.collapsed.v1") private var collapsedList = ""
+    @State private var rename: ArtefactRename?
     @State private var width: CGFloat = 0
 
     private var showsChannel: Bool { model.context.channelId == nil }
@@ -76,6 +77,9 @@ struct MacDocList: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .clipped()
+        .sheet(item: $rename) { target in
+            MacRenameArtefact(workspace: workspace, target: target)
+        }
     }
 
     // MARK: Columns
@@ -167,13 +171,79 @@ struct MacDocList: View {
     private func actions(_ row: MacDocRow) -> [NativeMessageAction] {
         let pinType: PinRecord.ResourceType = row.kind == .document ? .document : .file
         let pinned = model.pins.value.isPinned(pinType, row.id)
-        return [
+        var items = [
             NativeMessageAction("Open", "arrow.up.right.square") { pushRoute(row.route(workspace.id)) },
             NativeMessageAction("Copy reference", "link") { Pasteboard.copy(row.reference) },
             NativeMessageAction(pinned ? "Unpin" : "Pin", pinned ? "pin.slash" : "pin") {
                 model.setPinned(!pinned, type: pinType, id: row.id, in: workspace)
             },
         ]
+        let target: ArtefactRename = switch row {
+        case .document(let doc): .document(doc)
+        case .file(let file, _): .file(file)
+        }
+        if model.isUnlocked && target.editable(core: model.isFreshWorkspace) {
+            items.insert(NativeMessageAction("Rename", "pencil") { rename = target }, at: 1)
+        }
+        return items
+    }
+}
+
+private struct MacRenameArtefact: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let workspace: WorkspaceRecord
+    let target: ArtefactRename
+    @State private var title: String
+    @State private var saving = false
+    @State private var failure: String?
+
+    init(workspace: WorkspaceRecord, target: ArtefactRename) {
+        self.workspace = workspace
+        self.target = target
+        _title = State(initialValue: target.title)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename artefact").font(.headline)
+            TextField("Title", text: $title).disabled(saving)
+            if let failure { Text(failure).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Spacer()
+                if saving { ProgressView().controlSize(.small) }
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button("Save") {
+                    saving = true
+                    Task { await save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(saving || target.changedTitle(title) == nil)
+            }
+        }
+        .padding(20).frame(width: 400).interactiveDismissDisabled(saving)
+    }
+
+    private func save() async {
+        defer { saving = false }
+        guard model.selectedWorkspaceId == workspace.id, model.isUnlocked,
+              let sync = model.sync, let connection = model.connection else {
+            failure = "Unlock and reopen this workspace to rename."
+            return
+        }
+        failure = nil
+        do {
+            try await sync.renameArtefact(connection, workspace, target: target, title: title)
+            dismiss()
+        } catch {
+            let conflict: Bool = switch error {
+            case TowerError.http(409, _, _): true
+            case let e as FreshCoreError: e.status == 409
+            default: false
+            }
+            failure = conflict ? "This item changed or is being edited. Cancel and reopen Rename after refreshing." :
+                "Couldn’t confirm the rename. " + error.localizedDescription
+        }
     }
 }
 

@@ -11,8 +11,8 @@ struct SectionStripRoute: Equatable { }
     @MainActor static func main() {
         NSApplication.shared.setActivationPolicy(.accessory)
         var clicks = 0
-        // Unified Deck underlined text tabs (Deck, Chat, Tasks, Docs, Files).
-        let tabs = ["Deck", "Chat", "Tasks", "Docs", "Files"]
+        // Unified Deck underlined text tabs (Deck, Chat, Tasks, Artefacts, Files).
+        let tabs = ["Deck", "Chat", "Tasks", "Artefacts", "Files"]
         for fontSize in [13.0, 22.0] {
             for width in [390.0, 1200.0] {
                 for dark in [false, true] {

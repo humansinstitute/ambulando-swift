@@ -508,8 +508,13 @@ struct FileArtefactView: View {
             } else if let error { EmptyNote(title: "Artefact unavailable", systemImage: "lock", detail: error) }
             else { ProgressView("Loading artefact…").frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
+        .onChange(of: file.displayName, initial: true) { _, name in
+            threadTab?.title = name
+            #if os(macOS)
+            macSession?.window?.title = "\(name) — \(workspace.label)"
+            #endif
+        }
         .onChange(of: session?.key, initial: true) { _, _ in
-            threadTab?.title = file.displayName
             threadTab?.icon = type.icon
             if let session {
                 threadTab?.checkpoint = { await session.controller.checkpoint() }
