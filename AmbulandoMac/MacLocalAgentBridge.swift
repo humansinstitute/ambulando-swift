@@ -462,13 +462,14 @@ final class MacLocalAgentBridge {
     }
 
     /// Creates an agent with its own identity and base folder on this computer (the host does the work), then selects it.
-    func createAgent(name: String, baseFolder: String?, cli: BYOCLIKind? = nil) async -> Bool {
+    func createAgent(name: String, baseFolder: String?, cli: BYOCLIKind? = nil, claudeToken: String? = nil) async -> Bool {
         guard let rootClient, !busy else { return false }
         busy = true; defer { busy = false }
         do {
-            let created = try await rootClient.createAgent(name: name, baseFolder: baseFolder)
+            let token = cli == .claudeCode ? claudeToken : nil
+            let created = try await rootClient.createAgent(name: name, baseFolder: baseFolder, claudeToken: token)
             selectedAgentId = created.id; state = nil; lastError = nil; notice = nil
-            if let cli {
+            if let cli, token == nil {
                 var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
                 config.cliKind = cli
                 let scoped = rootClient.scoped(to: created.id)

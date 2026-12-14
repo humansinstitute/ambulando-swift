@@ -584,6 +584,24 @@ private struct MacLocalAgentProfileSection: View {
     }
 }
 
+struct ClaudeSubscriptionField: View {
+    @Binding var draft: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Run `claude setup-token` in Terminal, then paste the token here.")
+                .textSelection(.enabled)
+            Link("How to generate a Claude token ↗", destination: URL(string: "https://code.claude.com/docs/en/authentication#generate-a-long-lived-token")!)
+            SecureField("Claude subscription token", text: $draft)
+                .font(.body).textFieldStyle(.roundedBorder).accessibilityIdentifier("localAgent.claudeToken")
+            Text("Saved for this agent in the Keychain-protected vault on this Mac. Requires Anthropic’s signed native Claude CLI. Token sessions use built-in file tools only.")
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct ClaudeSubscriptionSettings: View {
     let stored: Bool
     let update: (String?) async -> Void
@@ -591,7 +609,7 @@ private struct ClaudeSubscriptionSettings: View {
 
     var body: some View {
         LabeledContent("Subscription token", value: stored ? "Saved for this agent" : "None saved")
-        SecureField("Token from claude setup-token", text: $draft)
+        ClaudeSubscriptionField(draft: $draft)
         Button(stored ? "Replace token" : "Save token") {
             let token = draft
             draft = ""
@@ -603,7 +621,7 @@ private struct ClaudeSubscriptionSettings: View {
                 Task { await update(nil) }
             }
         }
-        Text("The helper stores this token in its Keychain-protected vault. Signed native Claude uses the saved token first, then a managed launch token. Token sessions allow built-in file tools only and skip shell settings. Otherwise Claude uses its own sign-in.")
+        Text("Claude uses the saved token first, then a managed launch token if available. Otherwise it uses its own sign-in.")
             .font(.caption)
     }
 }

@@ -233,7 +233,8 @@ public actor LocalAgentRegistry {
 
     /// Creates an agent with a new signing identity and base folder. `baseFolder` defaults to `<baseParent>/<slug>`. An existing
     /// folder is reused (its files are never touched); a folder already belonging to another agent is refused.
-    public func create(name: String, baseFolder: String? = nil) async throws -> LocalAgentSummary {
+    public func create(name: String, baseFolder: String? = nil, claudeToken: String? = nil) async throws -> LocalAgentSummary {
+        let token = try claudeToken.map(ClaudeSubscription.validated)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
         let slug = Self.slug(from: trimmed)
@@ -249,11 +250,22 @@ public actor LocalAgentRegistry {
         try home.prepare(new: true)
         let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date())
         let engine = try makeEngine(record)
-        // The base folder is the agent's first and only folder grant until its owner adds more.
-        try engine.db.setFolderGrants([FolderGrant(path: home.path, mode: .readWrite)])
-        records.append(record)
-        do { try persist() } catch {
-            records.removeLast()
+        // Configure the new engine before publishing it. Keep this synchronous until
+        // persist succeeds so another request cannot race the slug and folder checks.
+        do {
+            try engine.db.setFolderGrants([FolderGrant(path: home.path, mode: .readWrite)])
+            if let token {
+                var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
+                config.cliKind = .claudeCode
+                try engine.db.setProviderConfig(config)
+                try secretStore.insert(service: KeychainLocalAgentSecretStore.providerService,
+                                       account: ClaudeSubscription.account(record.id), data: Data(token.utf8))
+            }
+            records.append(record)
+            try persist()
+        } catch {
+            records.removeAll { $0.id == record.id }
+            try? await engine.destroyKeys()
             throw error
         }
         engines[record.id] = engine

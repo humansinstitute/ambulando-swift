@@ -4,6 +4,16 @@ import Security
 enum ClaudeSubscription {
     static let key = "CLAUDE_CODE_OAUTH_TOKEN"
 
+    static func account(_ agentKey: String) -> String { "claude-subscription-" + agentKey }
+
+    static func validated(_ token: String) throws -> String {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096, trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw LocalAgentError.message("Invalid Claude subscription token.")
+        }
+        return trimmed
+    }
+
     static func token(saved: String?, managed: @autoclosure () -> String?) -> String? {
         func clean(_ value: String?) -> String? {
             guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }

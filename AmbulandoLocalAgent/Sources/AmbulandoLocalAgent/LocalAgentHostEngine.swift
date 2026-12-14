@@ -50,7 +50,7 @@ public actor LocalAgentHostEngine {
     ) throws {
         self.privateRoot = privateRoot
         self.agentKey = agentKey
-        let claudeAccount = "claude-subscription-" + agentKey
+        let claudeAccount = ClaudeSubscription.account(agentKey)
         self.claudeAccount = claudeAccount
         self.providerAccount = agentKey == "primary" ? "openrouter" : "openrouter-\(agentKey)"
         try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -299,10 +299,7 @@ public actor LocalAgentHostEngine {
             try secretStore.delete(service: service, account: claudeAccount)
             return
         }
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096, trimmed.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw LocalAgentError.message("Invalid Claude subscription token.")
-        }
+        let trimmed = try ClaudeSubscription.validated(token)
         try secretStore.upsert(service: service, account: claudeAccount, data: Data(trimmed.utf8))
     }
 

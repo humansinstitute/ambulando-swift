@@ -484,6 +484,26 @@ final class EncryptedAgentVaultTests: XCTestCase {
 
     // MARK: - Concurrency & Relaunch
 
+    func testClaudeSetupUsesEncryptedAgentSlot() async throws {
+        let root = try makeTempDir("claude-setup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("host")
+        let wrapping = SyntheticAgentWrappingKeyStore()
+        let store = EncryptedLocalAgentSecretStore(hostRoot: host, wrappingKeys: wrapping)
+        let registry = try LocalAgentRegistry(hostRoot: host, baseParent: root.appendingPathComponent("homes"),
+                                              secretStore: store, deviceName: "Test Mac")
+        let token = "synthetic-claude-subscription"
+        let created = try await registry.create(name: "Test Claude", claudeToken: token)
+        await registry.shutdownAll()
+        let reopened = EncryptedLocalAgentSecretStore(hostRoot: host, wrappingKeys: wrapping)
+        let service = KeychainLocalAgentSecretStore.providerService
+        XCTAssertEqual(try reopened.read(service: service, account: ClaudeSubscription.account(created.id)), Data(token.utf8))
+        XCTAssertNil(try reopened.read(service: service, account: ClaudeSubscription.account("primary")))
+        for url in [store.url, host.appendingPathComponent("agents.json")] {
+            XCTAssertNil(try Data(contentsOf: url).range(of: Data(token.utf8)))
+        }
+    }
+
     func testConcurrentMultiAgentOperationsAndRelaunch() async throws {
         let root = try makeTempDir("agent-concurrency")
         defer { try? FileManager.default.removeItem(at: root) }

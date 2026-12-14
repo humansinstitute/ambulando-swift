@@ -16,7 +16,7 @@ final class LocalAgentRegistryTests: XCTestCase {
         try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
 
         let socrates = try await registry.create(name: "Socrates")
-        let plato = try await registry.create(name: "Plato")
+        let plato = try await registry.create(name: "Plato", claudeToken: " synthetic-plato ")
         let all = try await registry.list()
         XCTAssertEqual(all.map(\.slug), ["primary", "socrates", "plato"])
         XCTAssertEqual(Set(all.map(\.agentNpub)).count, 3, "every agent has a distinct signing identity")
@@ -47,16 +47,50 @@ final class LocalAgentRegistryTests: XCTestCase {
         XCTAssertEqual(restored.map(\.agentNpub), all.map(\.agentNpub))
         XCTAssertEqual(restored.first?.deviceName, "Test Mac", "the device name is persisted, not re-read")
 
+        let reopened = try await again.engine(id: plato.id)
+        let reopenedState = try await reopened.stateSnapshot()
+        XCTAssertEqual(reopenedState.provider.cliKind, .claudeCode)
+        XCTAssertEqual(reopenedState.claudeTokenStored, true)
+        let account = ClaudeSubscription.account(plato.id)
+        XCTAssertEqual(try secrets.read(service: KeychainLocalAgentSecretStore.providerService, account: account), Data("synthetic-plato".utf8))
+
         // Removal deletes keys and the entry but keeps the folder and its files.
         let marker = URL(fileURLWithPath: plato.baseFolder!).appendingPathComponent("notes.txt")
         try "keep me".write(to: marker, atomically: true, encoding: .utf8)
         try await again.remove(id: plato.id)
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
         XCTAssertNil(try secrets.read(service: KeychainLocalAgentSecretStore.identityService, account: "agent-\(plato.id)"))
+        XCTAssertNil(try secrets.read(service: KeychainLocalAgentSecretStore.providerService, account: account))
         let left = try await again.list()
         XCTAssertEqual(left.map(\.slug), ["primary", "socrates"])
         do { try await again.remove(id: "primary"); XCTFail("original agent is not removable") } catch {}
         await again.shutdownAll()
+    }
+
+    func testFailedRegistrySaveRollsBackClaudeSetup() async throws {
+        let root = try tempDir("failed-setup")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("host")
+        let secrets = InMemorySecretStore()
+        let registry = try LocalAgentRegistry(hostRoot: host, baseParent: root.appendingPathComponent("agents"),
+                                              secretStore: secrets, deviceName: "Test Mac")
+        // Block the final atomic registry write after the new identity and token have been stored.
+        let registryFile = host.appendingPathComponent("agents.json")
+        let fm = FileManager.default
+        try fm.removeItem(at: registryFile)
+        try fm.createDirectory(at: registryFile, withIntermediateDirectories: false)
+        do {
+            _ = try await registry.create(name: "Claude", claudeToken: "synthetic-first")
+            XCTFail("Creation should fail when the registry cannot be saved")
+        } catch {}
+        let ids = try fm.contentsOfDirectory(atPath: host.appendingPathComponent("agents").path)
+        let id = try XCTUnwrap(ids.first)
+        XCTAssertFalse(secrets.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: ClaudeSubscription.account(id)))
+        XCTAssertFalse(secrets.hasSecret(service: KeychainLocalAgentSecretStore.identityService, account: "agent-\(id)"))
+        try fm.removeItem(at: registryFile)
+        let retry = try await registry.create(name: "Claude", claudeToken: "synthetic-second")
+        XCTAssertNotEqual(retry.id, id)
+        await registry.shutdownAll()
     }
 
     func testScopedIPCAddressesTheChosenAgentAndLegacyRoutesTheOriginal() async throws {
@@ -70,10 +104,20 @@ final class LocalAgentRegistryTests: XCTestCase {
         defer { server.stop() }
         let root0 = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptorURL))
 
-        let created = try await root0.createAgent(name: "Socrates", baseFolder: nil)
+        do {
+            _ = try await root0.createAgent(name: "Socrates", baseFolder: nil, claudeToken: "invalid token")
+            XCTFail("Invalid token must not create a partial agent")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.contains("invalid token"))
+        }
+        let created = try await root0.createAgent(name: "Socrates", baseFolder: nil, claudeToken: "synthetic-initial")
         let scoped = root0.scoped(to: created.id)
         let scopedState = try await scoped.state()
         let legacyState = try await root0.state()
+        XCTAssertEqual(scopedState.provider.mode, .byoCLISDK)
+        XCTAssertEqual(scopedState.provider.cliKind, .claudeCode)
+        XCTAssertEqual(scopedState.claudeTokenStored, true)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(scopedState), as: UTF8.self).contains("synthetic-initial"))
         XCTAssertEqual(scopedState.health.agentNpub, created.agentNpub)
         XCTAssertNotEqual(legacyState.health.agentNpub, created.agentNpub)
         for kind in BYOCLIKind.allCases {

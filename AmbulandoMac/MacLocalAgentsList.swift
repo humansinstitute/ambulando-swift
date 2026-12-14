@@ -372,6 +372,11 @@ struct MacCreateAgentSheet: View {
     @State private var reviewing = false
     @State private var name = ""
     @State private var cli: BYOCLIKind?
+    @State private var claudeToken = ""
+    private var subscription: String? {
+        let token = claudeToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cli == .claudeCode && !token.isEmpty ? token : nil
+    }
     @State private var chosenFolder: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
     private var slug: String { LocalAgentRegistry.slug(from: name) }
@@ -385,6 +390,9 @@ struct MacCreateAgentSheet: View {
                 LabeledContent("Name", value: name)
                 LabeledContent("Base folder", value: folder)
                 LabeledContent("Model access", value: cli?.title ?? "Managed")
+                if cli == .claudeCode {
+                    LabeledContent("Subscription token", value: subscription == nil ? "None entered" : "Save for this agent")
+                }
                 if let cli { Text(cli.accessNotice) }
                 Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
             } else {
@@ -399,6 +407,11 @@ struct MacCreateAgentSheet: View {
                             Text(kind.title).tag(Optional(kind))
 
                         }
+                    }
+                    .onChange(of: cli) { if cli != .claudeCode { claudeToken = "" } }
+                    if cli == .claudeCode {
+                        ClaudeSubscriptionField(draft: $claudeToken)
+                        Text("Leave blank to keep using your existing Claude sign-in.").font(.caption)
                     }
                     if cli != nil { Text("You can choose a custom executable in Model access after creation.").font(.amb(.caption)) }
                     Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
@@ -416,7 +429,7 @@ struct MacCreateAgentSheet: View {
             if let error = agent.lastError { Text(error).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("agents.new.cancel")
+                Button("Cancel") { claudeToken = ""; dismiss() }.keyboardShortcut(.cancelAction).disabled(agent.busy).accessibilityIdentifier("agents.new.cancel")
                 if reviewing { Button("Back") { reviewing = false }.disabled(agent.busy) }
                 if !reviewing {
                     Button("Review access") { reviewing = true }.keyboardShortcut(.defaultAction)
@@ -424,7 +437,8 @@ struct MacCreateAgentSheet: View {
                 } else {
                     Button("Create agent") { Task {
                         if agent.reachability != .connected { await agent.turnOn() }
-                        if await agent.createAgent(name: name, baseFolder: chosenFolder, cli: cli) {
+                        if await agent.createAgent(name: name, baseFolder: chosenFolder, cli: cli, claudeToken: subscription) {
+                            claudeToken = ""
                             if let id = agent.selectedAgentId {
                                 ui.accountAgents.requestRefresh()
                                 created(id)

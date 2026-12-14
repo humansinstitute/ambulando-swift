@@ -140,7 +140,7 @@ In **Model access**, select a CLI and use **Choose executable…** to pin a trus
 
 The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.bun/bin` and the OpenCode-specific location before checking `~/.nvm/versions/node/vMAJOR.MINOR.PATCH/bin` in descending numeric order. It puts the launcher directory first on its restricted PATH when it contains an executable Node runtime. It does not load shell profiles.
 
-An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. macOS may prompt for approval or deny a request under the item’s access controls. Never paste credentials into agent settings or messages.
+An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. macOS may prompt for approval or deny a request under the item’s access controls. Only enter tokens in their dedicated secure fields. Keep them out of messages.
 
 ### CLI sandbox and diagnostics (Mac build 273)
 
@@ -157,9 +157,11 @@ Managed failures distinguish setup, attestation, inference and response processi
 
 For an offline real Codex shell check, run `AMBULANDO_TEST_CODEX_LOOPBACK="$(command -v codex)" swift test --package-path AmbulandoLocalAgent --filter testInstalledCodexShellWithLoopbackModel`. A loopback model fixture requests a working-directory check in a temporary home. The test requires a functioning installed Codex CLI and no provider account.
 
-### Claude subscription access (Mac build 277)
+### Claude subscription access (Mac build 278)
 
-In **Model access → Installed CLI → Claude Code**, enter the setup token from `claude setup-token` in the secure field. Choose **Save token**. The app shows only whether a token is saved for this agent. Replace or clear it here. Removal of the agent also clears its token. The helper uses a separate entry in its existing Keychain-protected encrypted vault. No token goes into provider settings, workspace records, command arguments or diagnostics.
+In **New agent on this Mac**, select **Claude Code** under **Model access**. Run `claude setup-token` in Terminal and follow [Claude’s instructions for generating a long-lived token](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token). Paste it into **Claude subscription token** or leave that field blank to keep your existing sign-in. **Review access** shows whether you chose to save a token. **Create agent** saves the token and sets Claude as this agent’s provider before the agent starts. The helper checks token formatting locally. Only a successful Claude request confirms the login.
+
+For an existing agent, open **Model access → Installed CLI → Claude Code** and enter the setup token from `claude setup-token` in the secure field. Choose **Save token**. The app shows only whether a token is saved for this agent. Replace or clear it here. Removal of the agent also clears its token. The helper uses a separate entry in its existing Keychain-protected encrypted vault. No token goes into provider settings, workspace records, command arguments or diagnostics.
 
 For a recognized native Claude installation signed by Anthropic, a saved token takes precedence over `CLAUDE_CODE_OAUTH_TOKEN` already present in the helper process. The latter applies across agents launched by that helper. Clearing a saved token leaves that environment unchanged. A rejected credential requires correction. The helper never retries a task under another identity. With neither credential, or for a launcher that fails the native signature and installation checks, ordinary CLI sign-in applies.
 

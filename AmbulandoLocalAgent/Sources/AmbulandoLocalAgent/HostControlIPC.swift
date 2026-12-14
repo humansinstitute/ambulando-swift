@@ -212,6 +212,10 @@ public final class HostControlServer: @unchecked Sendable {
                     return (200, encodeJSON(await registry.runtimeDiagnostics()))
                 case ("GET", "/v1/agents"):
                     return (200, encodeJSON(try await registry.list()))
+                case ("POST", "/v1/agents/claude"):
+                    struct Req: Decodable { let name: String; let baseFolder: String?; let claudeToken: String }
+                    let req = try decoder.decode(Req.self, from: body)
+                    return (200, encodeJSON(try await registry.create(name: req.name, baseFolder: req.baseFolder, claudeToken: req.claudeToken)))
                 case ("POST", "/v1/agents"):
                     struct Req: Decodable { let name: String; let baseFolder: String? }
                     let req = try decoder.decode(Req.self, from: body)
@@ -437,9 +441,12 @@ public actor LocalAgentHostClient {
         try await send("GET", path: "/v1/agents", as: [LocalAgentSummary].self)
     }
 
-    public func createAgent(name: String, baseFolder: String?) async throws -> LocalAgentSummary {
-        struct Req: Encodable { let name: String; let baseFolder: String? }
-        return try await send("POST", path: "/v1/agents", body: try JSONEncoder().encode(Req(name: name, baseFolder: baseFolder)), timeout: 60, as: LocalAgentSummary.self)
+    public func createAgent(name: String, baseFolder: String?, claudeToken: String? = nil) async throws -> LocalAgentSummary {
+        struct Req: Encodable { let name: String; let baseFolder: String?; let claudeToken: String? }
+        // Older helpers ignore unknown fields on /v1/agents. Require explicit support for token setup.
+        let path = claudeToken == nil ? "/v1/agents" : "/v1/agents/claude"
+        let body = try JSONEncoder().encode(Req(name: name, baseFolder: baseFolder, claudeToken: claudeToken))
+        return try await send("POST", path: path, body: body, timeout: 60, as: LocalAgentSummary.self)
     }
 
     public func openHome() async throws {
