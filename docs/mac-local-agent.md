@@ -132,13 +132,14 @@ In **Model access**, select a CLI and use **Choose executable…** to pin a trus
 
 The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.bun/bin` and the OpenCode-specific location before checking `~/.nvm/versions/node/vMAJOR.MINOR.PATCH/bin` in descending numeric order. It puts the launcher directory first on its restricted PATH when it contains an executable Node runtime. It does not load shell profiles.
 
-An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. A Terminal login that relies on Keychain may remain unavailable to the helper. Never paste credentials into agent settings or messages.
+An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. macOS may prompt for approval or deny a request under the item’s access controls. Never paste credentials into agent settings or messages.
 
-### CLI sandbox and diagnostics (Mac build 270)
+### CLI sandbox and diagnostics (Mac build 273)
 
-The helper launches installed CLIs through one macOS Seatbelt policy. The policy applies to subprocesses and denies access to Keychains, the helper’s private root and the protected personal vault paths. Read-only grants remain protected. There is no retry outside Seatbelt. Use trusted CLIs and trusted agent authors. Installed CLIs have direct network access for model calls and their subprocesses inherit it. Pi’s Internet grant controls Pi tools separately.
+The helper launches installed CLIs through one macOS Seatbelt policy. The policy applies to subprocesses and denies direct file access to Keychain directories, the helper’s private root and the protected personal vault paths. Read-only grants remain protected. There is no retry outside Seatbelt. Use trusted CLIs and trusted agent authors. Installed CLIs have direct network access for model calls and their subprocesses inherit it. Pi’s Internet grant controls Pi tools separately.
 
 - Codex runs with `--sandbox danger-full-access` **inside the helper policy only** to avoid a second Seatbelt sandbox. The helper restricts writes to the workspace, read-write grants, the user’s Codex state directory and temporary storage. It also protects each workspace root’s `.git`, `.agents`, `.codex` and `.aws` directories. Reads elsewhere remain broad except for protected paths. Codex approval settings are separate.
+- **Installed CLI → Claude Code** runs with your real home directory and can use macOS Security and Keychain services under your user permissions. This applies to the selected executable (including a manual override) and all its subprocesses. They can request access to other items beyond Claude’s login, subject to macOS access controls. Only select a launcher and tools you trust. Ambulando does not retrieve or forward Claude credentials. Other installed CLIs and Pi retain the service lookup block.
 - Claude Code receives session-only `sandbox.enabled=false` and retains `dontAsk` and strict MCP configuration.
 - Antigravity uses `agy acp --sandbox=false` and still declines ACP approval requests. OpenCode uses its regular permission rules without requesting another sandbox.
 
@@ -152,7 +153,7 @@ For an offline real Codex shell check, run `AMBULANDO_TEST_CODEX_LOOPBACK="$(com
 
 Choose a CLI under **Model access** when creating an agent, or choose **Installed CLI** in the agent’s settings. Each agent saves its own choice. Discovery checks `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.bun/bin`, plus `~/.opencode/bin` for OpenCode. A missing saved command or explicit executable path fails the job. Changing the CLI clears the previous executable override.
 
-The working directory can be an ordinary agent home. The helper uses the installed CLI’s account and model settings with a limited environment, direct network access and the existing file and Keychain restrictions. A working Terminal login may depend on Keychain access unavailable to the helper. Never copy tokens into agent instructions or configuration. Check sign-in in Terminal with the same installation and verify account and model access. A reported upgrade requirement needs attention to the installed CLI or its configured service.
+The working directory can be an ordinary agent home. The helper uses the installed CLI’s account and model settings with a limited environment, direct network access and the file and service restrictions described above. Never copy tokens into agent instructions or configuration. Check sign-in in Terminal with the same installation and verify account and model access. A reported upgrade requirement needs attention to the installed CLI or its configured service.
 
 | CLI | Command | Reply and permission handling |
 | --- | --- | --- |

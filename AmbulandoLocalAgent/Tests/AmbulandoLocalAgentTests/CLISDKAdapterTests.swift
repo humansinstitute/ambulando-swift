@@ -39,6 +39,62 @@ struct CLISDKAdapterTests {
         return (result, await consumer.value)
     }
 
+    @Test func onlyInstalledClaudeCanLookUpSecurityServer() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let files = ["Library/Keychains", "private", "readonly",
+                     "Library/Containers/studio.otherstuff.ambulando.mac/Data/Library/Application Support/AmbulandoNative/Identity",
+                     "Library/Containers/studio.otherstuff.ambulando.mac.debug/Data/Library/Application Support/AmbulandoNative/Identity"]
+        for folder in files {
+            let dir = home.appendingPathComponent(folder)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: dir.appendingPathComponent("probe"))
+        }
+        func execute(_ path: String, _ args: [String]) throws -> Int32 {
+            let process = Process()
+            process.currentDirectoryURL = home
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        // Look up a Mach port only. Never send a request or touch any Keychain item.
+        try """
+        #include <servers/bootstrap.h>
+        int main(void) {
+            mach_port_t port;
+            int result = bootstrap_look_up(bootstrap_port, "com.apple.SecurityServer", &port);
+            return result == 0 ? 0 : result == BOOTSTRAP_NOT_PRIVILEGED ? 1 : 2;
+        }
+        """.write(to: home.appendingPathComponent("lookup.c"), atomically: true, encoding: .utf8)
+        try #require(try execute("/usr/bin/clang", ["lookup.c", "-o", "lookup"]) == 0)
+        let (result, _) = try await run(kind: .claudeCode, script: """
+        "\(home.path)/lookup" || exit 42
+        echo '{"type":"result","result":"service reachable"}'
+        """)
+        #expect(result.text == "service reachable")
+
+        for kind in [nil] + BYOCLIKind.allCases.map(Optional.some) {
+            let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true,
+                readOnlyFolders: [home.appendingPathComponent("readonly").path],
+                hostPrivateRoot: home.appendingPathComponent("private").path,
+                installedCLI: kind, realHome: home.path)
+            let script = """
+            for dir in "$@"; do
+                if [ "$dir" != readonly ] && cat "$dir/probe" >/dev/null 2>&1; then exit 3; fi
+                if (echo change > "$dir/probe") 2>/dev/null; then exit 4; fi
+            done
+            ./lookup
+            status=$?
+            exit "$status"
+            """
+            let status = try execute("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script, "probe"] + files)
+            #expect(status == (kind == .claudeCode ? 0 : 1))
+        }
+    }
+
     @Test func nvmDiscoveryLaunchAndManualReset() async throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent("NVM test " + UUID().uuidString)
@@ -63,6 +119,7 @@ struct CLISDKAdapterTests {
         let script = try install("package/cli.js", "#!/usr/bin/env node\n")
         _ = try install(bin + "node", """
         #!/bin/sh
+        [ "$HOME" = "\(fm.homeDirectoryForCurrentUser.path)" ] || exit 40
         [ "$2" = "-p" ] || exit 41
         echo '{"type":"result","result":"matched node"}'
         """)

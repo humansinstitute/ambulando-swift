@@ -385,7 +385,7 @@ struct MacCreateAgentSheet: View {
                 LabeledContent("Name", value: name)
                 LabeledContent("Base folder", value: folder)
                 LabeledContent("Model access", value: cli?.title ?? "Managed")
-                if cli != nil { Text("Uses the installed CLI’s sign-in and network access. Keychain access stays blocked.") }
+                if let cli { Text(cli.accessNotice) }
                 Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
             } else {
                 VStack(alignment: .leading, spacing: 4) {

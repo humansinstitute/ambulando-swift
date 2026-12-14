@@ -313,7 +313,7 @@ struct MacLocalAgentSettingsSection: View {
                     Text("\(selected.title) executable unavailable. Choose an executable or check the installation.")
                         .font(.amb(.caption)).foregroundStyle(Amb.destructive)
                 }
-                Text("Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access.")
+                Text(selected.accessNotice)
                     .font(.amb(.caption))
             case .managedTinfoil:
                 managedPreview(state)
@@ -796,5 +796,14 @@ private struct MacTrustedAuthors: View {
             }
         }
         .onDisappear { names.stop() }
+    }
+}
+
+extension BYOCLIKind {
+    var accessNotice: String {
+        if self == .claudeCode {
+            return "Claude and its subprocesses have network access and can use your Mac’s Keychain services under normal macOS permissions. Access can extend beyond Claude’s sign-in. Choose only a trusted executable."
+        }
+        return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
     }
 }

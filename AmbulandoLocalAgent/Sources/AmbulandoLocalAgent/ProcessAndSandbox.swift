@@ -398,7 +398,7 @@ public final class ManagedProcess: @unchecked Sendable {
 
 /// Minimal kernel enforcement policy for broad local Pi Durable execution.
 /// Preserves `(allow default)` for local work (not over-sandboxed) while genuinely enforcing:
-/// 1. Credential isolation (Keychains + Ambulando human identity vault + host private DB)
+/// 1. File isolation (Keychains + Ambulando human identity vault + host private DB)
 /// 2. Kernel-level outbound network denial when direct internet permission is OFF/expired/revoked (loopback gateway stays open)
 /// 3. Kernel-level write denial for folders granted as `read_only`
 public enum MinimalKernelPolicy {
@@ -413,6 +413,7 @@ public enum MinimalKernelPolicy {
         readOnlyFolders: [String],
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
+        installedCLI: BYOCLIKind? = nil,
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         var lines: [String] = [
@@ -441,7 +442,11 @@ public enum MinimalKernelPolicy {
         for path in protectedPaths {
             lines.append("(deny file-read* file-write* (subpath \(quote(path))))")
         }
-        lines.append("(deny mach-lookup (global-name-regex #\".*[Ss]ecurity.*\") (global-name-regex #\".*[Kk]eychain.*\"))")
+        // Claude and its descendants use the login session's normal service ACLs.
+        // Direct file access stays denied above for every provider.
+        if installedCLI != .claudeCode {
+            lines.append("(deny mach-lookup (global-name-regex #\".*[Ss]ecurity.*\") (global-name-regex #\".*[Kk]eychain.*\"))")
+        }
 
         // Kernel-level read-only folder enforcement (protects against bash/subprocesses too).
         for folder in readOnlyFolders {

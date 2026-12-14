@@ -117,12 +117,13 @@ public actor CLISDKAdapter {
             }
         }
 
-        // Preserve broad CLI execution & CLI's own auth, while protecting Keychain/human vault and read-only folders.
+        // Preserve broad CLI execution & CLI's own auth, while protecting Keychain files/human vault and read-only folders.
         let profile = MinimalKernelPolicy.seatbeltProfile(
             internetAllowed: true,
             readOnlyFolders: protected,
             hostPrivateRoot: hostPrivateRoot.path,
             writeRoots: writeRoots,
+            installedCLI: kind,
             realHome: home
         )
         var env: [String: String] = [
@@ -136,7 +137,7 @@ public actor CLISDKAdapter {
         if !bin.contains(":"), FileManager.default.isExecutableFile(atPath: bin + "/node") {
             env["PATH"] = bin + ":" + (env["PATH"] ?? "/usr/bin:/bin")
         }
-        // Use public roots for TLS while macOS Keychain services remain blocked.
+        // Use public roots for TLS independently of Keychain service access.
         let roots = "/etc/ssl/cert.pem"
         if FileManager.default.isReadableFile(atPath: roots) {
             if kind == .codex {
@@ -290,7 +291,7 @@ public actor CLISDKAdapter {
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
             let login = kind == .claudeCode ? "claude auth status" : kind == .openCode ? "opencode auth login" : kind.binary
             return CLISDKRunOutput(status: "failed",
-                text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity. Keychain access is blocked in the helper.",
+                text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity.",
                 exitCode: timedOut ? 124 : code == 0 ? 1 : code)
         }
         return CLISDKRunOutput(status: "completed", text: finalText, exitCode: 0)
