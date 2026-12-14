@@ -56,6 +56,10 @@ extension MacThreadRegression {
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .workspaceReport), "direct native report host")
             model.toolboxPath = []
             await settle()
+            try press(window, "apps.screening-room")
+            try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .screeningRoom), "direct Screening Room route")
+            model.toolboxPath = []
+            await settle()
             try press(window, "apps.daily-tracker")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .dailyMetrics), "direct native metrics host")
             model.toolboxPath = []

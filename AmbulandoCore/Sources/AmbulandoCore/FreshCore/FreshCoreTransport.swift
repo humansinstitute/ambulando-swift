@@ -164,7 +164,10 @@ public struct FreshCoreTransport: HTTPTransport {
             let directory = try await app.authority()["members"]?.values ?? []
             let projected = try versions.map { entry -> CoreJSON in
                 let metadata = try entry.row["metadata_json"]?.text.map { try CoreJSON.parse(Data($0.utf8)) } ?? .object([:])
-                return .object(["id": .string(entry.id), "version_number": entry.row["saved_row_version"] ?? .null, "created_at": entry.row["created_at"] ?? .null,
+                return .object(["id": .string(entry.id), "workspace_id": .string(app.boundary.workspaceId),
+                    "file_id": entry.row["file_id"] ?? .null, "storage_object_id": entry.row["storage_object_id"] ?? .null,
+                    "content_type": entry.row["content_type"] ?? .null, "size_bytes": entry.row["size_bytes"] ?? .null,
+                    "version_number": entry.row["saved_row_version"] ?? .null, "created_at": entry.row["created_at"] ?? .null,
                     "created_by_actor_npub": directory.first { $0["actor_id"] == entry.row["created_by_actor_id"] }?["npub"] ?? .null,
                     "summary": metadata["summary"] ?? .string(""), "sha256_hex": entry.row["sha256_hex"] ?? .null])
             }

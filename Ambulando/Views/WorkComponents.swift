@@ -181,7 +181,7 @@ struct WorkDestination: View {
             case .personalInbox: PersonalInboxView(workspace: workspace, store: store).id(model.selectedWorkspaceBoundary?.id)
             case .webContent(_, let source):
                 #if os(macOS)
-                if source == .dailyMetrics || source == .workspaceReport {
+                if source == .dailyMetrics || source == .workspaceReport || source == .screeningRoom {
                     WebContentView(source: source, workspace: workspace, store: store)
                 } else {
                     MacArtefactSurface(route: route, workspace: workspace, store: store) {

@@ -110,7 +110,10 @@ struct WebContentView: View {
 
     var body: some View {
         Group {
-            if case .workspaceReport = source {
+            if case .screeningRoom = source {
+                ScreeningRoomView(workspace: workspace, store: store)
+                    .id(model.selectedWorkspaceBoundary?.id)
+            } else if case .workspaceReport = source {
                 WorkspaceReportAppView(workspace: workspace)
             } else if case .dailyMetrics = source {
                 DailyMetricsAppView(workspace: workspace)
@@ -135,7 +138,7 @@ struct WebContentView: View {
 
     private func resolve() async {
         switch source {
-        case .installedNapplet, .dailyMetrics, .workspaceReport, .runtimeApp: return
+        case .installedNapplet, .dailyMetrics, .workspaceReport, .runtimeApp, .screeningRoom: return
         case .htmlNaplet(let canvas, let naplet, let title):
             guard let sync = model.sync, let connection = model.connection, model.canRead else { failure = "Unlock to open this HTML artefact."; return }
             do {
@@ -311,6 +314,9 @@ struct AppsView: View {
                     Button { if canLaunch { model.openWorkspaceReport(in: workspace) } } label: {
                         AppCard(title: "Workspace Report", subtitle: "Workspace activity at a glance", symbol: "chart.bar.doc.horizontal")
                     }.accessibilityIdentifier("apps.workspace-report")
+                    Button { if canLaunch { model.openScreeningRoom(in: workspace) } } label: {
+                        AppCard(title: "Screening Room", subtitle: "Review films and revisions", symbol: "film.stack")
+                    }.accessibilityIdentifier("apps.screening-room")
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     ForEach(snapshot.apps) { app in
                         Button { if canLaunch, let url = app.safeLaunchURL { model.browser.launch(url) } } label: {

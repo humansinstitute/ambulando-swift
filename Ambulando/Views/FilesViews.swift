@@ -750,14 +750,14 @@ private struct TransferPanel: View {
 
 import AVKit
 
-/// AVFoundation sees only a synthetic address. Each seek is authorized against the original row.
-@MainActor private final class MediaLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
-    let resource: TransferResource
+/// AVFoundation sees only a synthetic address. Streamed ranges require authorization on each read.
+@MainActor final class MediaLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
+    let resource: ScreeningMedia
     let type: String
     private var requests = [ObjectIdentifier: Task<Void, Never>]()
     private(set) var player: AVPlayer!
 
-    init(resource: TransferResource, type: String) {
+    init(resource: ScreeningMedia, type: String) {
         self.resource = resource
         self.type = UTType(mimeType: type)?.identifier ?? UTType.data.identifier
         super.init()
@@ -818,7 +818,7 @@ struct TransferPlayer: View {
             } else {
                 Button("Stream media", systemImage: "play.circle") {
                     if let resource = try? model.transferQueue?.media(file) {
-                        loader = MediaLoader(resource: resource, type: file.contentType ?? "")
+                        loader = MediaLoader(resource: .stream(resource), type: file.contentType ?? "")
                         loader?.player.play()
                     }
                 }
