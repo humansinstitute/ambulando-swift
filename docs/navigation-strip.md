@@ -85,3 +85,39 @@ Mac Apps lives in the sidebar below Routines and above Solo. The strip omits the
 Toolbox button; the `toolbox` route and native direct links remain supported.
 The strip regression checks the remaining visible buttons and opens the retained
 route programmatically to verify Apps. Phone strip layout is unchanged.
+
+## Following links and returning with Back
+
+A link inside a section pushes a workspace-qualified record onto that section's
+native navigation path. The sidebar scope and channel stay at the source. The
+Chat stack accepts the same work destinations as Tasks and Deck. Its saved
+conversation format stays compatible with older clients. A linked task or file
+does not become a new launch preference.
+
+Focused chat and Search own temporary paths while presented. Returning to the
+root of Search keeps the query, filters and results. Following a message link
+does not attach the referenced file to the conversation. Use the explicit
+attachment controls to change thread membership. An external notification with
+no in-app origin uses the destination section. Explicit sidebar changes and
+reselecting a section retain their existing reset semantics.
+
+SwiftUI owns native interactive pops. Mac Command-[ and horizontal Back gestures
+use the current presentation's path. A cancelled gesture does not change the
+path. A delayed link or editor confirmation must still match the navigation
+revision and workspace before it takes effect.
+
+### Regression checks
+
+Launch the Debug Mac executable with
+`-AmbulandoUITestFixture -AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoMacLinkBackCheck -AmbulandoFixtureWiki`.
+This uses the disposable local fixture. It exercises task table navigation,
+nested records, the focused conversation, Back after a section change, retained
+filtering, workspace rejection and deferred confirmation. The gesture check
+feeds AppKit phases to the recognizer. Also verify a physical trackpad and
+Command-[ with an editor focused.
+
+On iPhone, run `ThreadFocusUITests.testSearchFromAnotherChannelReturnsToTheSameDeck`.
+Check interactive cancellation on device by partially dragging from the left
+edge, reversing and releasing. The linked screen should remain visible. Complete
+the gesture and verify the same result, query and source channel. Repeat from a
+scrolled thread with an unsent draft.

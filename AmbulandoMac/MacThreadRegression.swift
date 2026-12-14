@@ -82,6 +82,11 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacLinkBackCheck") {
+                try await linkBackCheck(window, model: model)
+                print("PASS link Back: real task list, nested records, chat, search, Deck, stale guard and gesture")
+                fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSelfDeckCheck") {
                 model.sidebarOpen = true; await settle()
                 try await selfDeckCheck(window, appWindow: window, model: model); fflush(stdout); exit(0)
@@ -447,7 +452,7 @@ enum MacThreadRegression {
         try await homeSidebarCheck(window, model: model)
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacStartupThreadClosed") {
             try require(model.focusedThread == nil && model.restoredThread == nil, "closed conversation stays closed after process relaunch")
-            model.openRecord(kind: "channel", id: FixtureTower.generalChannel)
+            model.openExternalRecord(kind: "channel", id: FixtureTower.generalChannel)
             await settle()
             try require(model.mode == .chat && model.context.channelId == FixtureTower.generalChannel, "explicit channel reference opens after cold Home launch")
             try await homeExplicitRouteCheck(model: model)
@@ -1345,6 +1350,101 @@ enum MacThreadRegression {
         defaults.synchronize()
         settings.orderOut(nil)
         print("PASS Chat visibility: explicit saved hidden, actual Settings switch, narrow/wide mouse clicks, current channel draft, explicit thread entry and retained reply; ON saved for relaunch")
+    }
+
+    static func linkBackCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard let workspace = model.selectedWorkspace, let fixture = model.fixture else {
+            throw Failure(description: "Missing isolated workspace")
+        }
+        let w = workspace.id
+        let second = fixture.tower.work.seedTask(scope: FixtureTower.scopeAmbulando, channel: FixtureTower.generalChannel,
+                                                title: "Linked task", state: "new", creator: FixtureTower.ana)
+        let linked = WorkRoute.task(workspaceId: w, taskId: second)
+        let doc = WorkRoute.doc(workspaceId: w, docId: FixtureTower.wikiHub)
+        let originalContext = model.context
+        try press(window, "section.tasks")
+        try await waitFor(window, "task.Review the native inbox", "task list")
+        model.taskListFilter = "native inbox"
+        await settle()
+        try require(find(window, "task.Write release notes for build 3") == nil, "filter hides unrelated row")
+        try press(window, "task.Review the native inbox")
+        try await waitFor(window, "task.title", "first task")
+        let first = model.tasksPath
+        try require(first.count == 1, "row pushes exactly one task")
+        model.openRecord(kind: "task", id: second)
+        await settle()
+        model.openRecord(kind: "doc", id: FixtureTower.wikiHub)
+        try await waitFor(window, "doc.body", "linked document")
+        try require(model.tasksPath == first + [linked, doc] && model.docsPath.isEmpty, "nested pushes stay in Tasks")
+        await settle()
+        try click(window, "chevron.backward")
+        try await waitFor(window, "task.title", "return to second task")
+        try require(model.tasksPath == first + [linked], "single pop")
+        await settle()
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                           context: nil, characters: "[", charactersIgnoringModifiers: "[", isARepeat: false, keyCode: 33) else {
+            throw Failure(description: "Could not create Command-[ event")
+        }
+        print("KEY window=\(window.isKeyWindow) event=\(event.window === window) active=\(NSApp.isActive) path=\(model.tasksPath.count)")
+        NSApp.sendEvent(event)
+        await settle()
+        print("KEY result path=\(model.tasksPath.count) scope=\(model.context == originalContext)")
+        try require(model.tasksPath == first && model.context == originalContext, "Command-[ restored first task and scope")
+        model.show(.deck)
+        let deck = model.deckPath
+        model.openRecord(kind: "channel", id: FixtureTower.generalChannel)
+        try require(model.deckPath == deck + [.channel(workspaceId: w, channelId: FixtureTower.generalChannel)], "channel pushed over Deck")
+        model.navigateBack()
+        model.show(.chat)
+        let chat = model.chatPath
+        model.openRecord(kind: "task", id: second)
+        try await waitFor(window, "task.title", "task on Chat stack")
+        model.followLink(.file(workspaceId: FixtureTower.lab, fileId: "foreign"))
+        try require(model.chatPath == chat + [linked] && model.tasksPath == first, "foreign target rejected and inactive tab preserved")
+        var gesture = MacBackGesture()
+        let revision = model.linkRevision
+        try require(!gesture.update(.began, dx: 120, dy: 0, revision: revision), "no early swipe")
+        try require(!gesture.update(.cancelled, dx: 0, dy: 0, revision: revision), "cancel keeps task")
+        _ = gesture.update(.began, dx: 120, dy: 1, revision: revision)
+        try require(gesture.update(.ended, dx: 0, dy: 0, revision: revision), "completed swipe")
+        try require(!gesture.update(.ended, dx: 0, dy: 0, revision: revision), "no double pop")
+        var deferred: (() -> Void)?
+        model.fileNappletNavigation = { deferred = $0; return true }
+        model.navigateBack()
+        try require(deferred != nil && model.chatPath == chat + [linked], "editor blocks Back")
+        model.fileNappletNavigation = nil
+        model.show(.tasks)
+        model.show(.chat)
+        deferred?()
+        try require(model.chatPath == chat + [linked], "late approval cannot pop after tab round trip")
+        model.navigateBack()
+        try require(model.chatPath == chat, "chat restored")
+        let focus = ThreadFocus(workspaceId: w, channelId: FixtureTower.generalChannel,
+                                threadId: "f1c7bbbb-0000-4000-8000-000000009999")
+        model.focusThread(focus)
+        try await waitFor(window, "thread.focus.close", "focused chat")
+        model.openRecord(kind: "task", id: second)
+        try await waitFor(window, "task.title", "task over focused chat")
+        try require(model.focusedThread == focus && model.threadPath == [linked], "focused chat retained")
+        model.navigateBack()
+        try await waitFor(window, "thread.focus.close", "same focused chat")
+        try require(model.focusedThread == focus && model.threadPath.isEmpty, "return to original thread")
+        model.navigateBack()
+        await settle()
+        try require(model.focusedThread == nil, "back closes focused root")
+        model.searchPath = [linked]
+        model.openRecord(kind: "doc", id: FixtureTower.wikiHub)
+        try require(model.searchPath == [linked, doc], "nested link above search")
+        model.navigateBack()
+        model.navigateBack()
+        try require(model.searchPath == [] && model.context == originalContext, "search root retained")
+        model.searchPath = nil
+        model.show(.tasks)
+        await settle()
+        model.navigateBack()
+        try await waitFor(window, "task.Review the native inbox", "original list after tab change")
+        try require(model.taskListFilter == "native inbox" && find(window, "task.Write release notes for build 3") == nil, "filter restored")
     }
 
     static func navigationStripCheck(_ window: NSWindow, model: AppModel) async throws {

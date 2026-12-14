@@ -275,9 +275,10 @@ final class DocEditorModel: UploadTokenHost {
     }
 
     func pageRecordLink(_ message: [String: Any]) {
+        let revision = app?.linkRevision
         let kind = message["kind"] as? String, id = message["id"] as? String, link = message["url"] as? String
         Task { [weak self] in
-            guard let self, wiki?.isVisible == true, await checkpoint(), wiki?.isVisible == true, app?.selectedWorkspaceId == workspace.id else { return }
+            guard let self, wiki?.isVisible == true, await checkpoint(), wiki?.isVisible == true, revision == app?.linkRevision, app?.selectedWorkspaceId == workspace.id else { return }
             if let kind, let id, !id.isEmpty {
                 if kind == "agent" || kind == "person" {
                     pageError("This identity link is saved. Open People to view this person or agent.")
@@ -290,6 +291,7 @@ final class DocEditorModel: UploadTokenHost {
                 guard (try? await store.reader.canvas(workspaceId: workspace.id, id: target)) != nil else {
                     pageError("This canvas is unavailable or is not saved on this device. Your link and draft are unchanged."); return
                 }
+                guard revision == app?.linkRevision, wiki?.isVisible == true else { return }
                 app?.openRecord(kind: "canvas", id: target)
             } else if url.scheme == nil && url.host == nil && url.path == "/canvas.html" {
                 pageError("This canvas link belongs to another workspace or is invalid. Switch workspace to open it.")

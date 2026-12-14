@@ -48,7 +48,7 @@ struct AmbulandoCommands: Commands {
                     .disabled(!ready)
             }
             Divider()
-            Button("Back") { back() }
+            Button("Back") { model.navigateBack() }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(!ready)
             Button("Home") { model.chooseInSidebar(.home) }
@@ -77,16 +77,6 @@ struct AmbulandoCommands: Commands {
                     .keyboardShortcut("l", modifiers: [.command, .shift])
                     .disabled(!ready)
             }
-        }
-    }
-
-    /// Back one screen in the current section (the navigation stack's Back button).
-    private func back() {
-        if model.mode == .chat {
-            if !model.chatPath.isEmpty { model.chatPath.removeLast() }
-            else if model.chatInboxRoute != nil { model.chatInboxRoute = nil }
-        } else if let key = AppModel.pathKey(model.mode), !model[keyPath: key].isEmpty {
-            model[keyPath: key].removeLast()
         }
     }
 }

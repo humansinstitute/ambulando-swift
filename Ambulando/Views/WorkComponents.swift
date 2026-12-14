@@ -134,13 +134,7 @@ struct WriteStatusLine: View {
 struct WorkDestination: View {
     @Environment(AppModel.self) private var model
     let route: WorkRoute
-    /// Opened from a workspace-wide list (Inbox, Search): the shared context follows the record.
-    var adoptsContext = false
-
-    var body: some View {
-        Group { destination }
-            .task(id: route) { if adoptsContext { model.adoptContext(for: route) } }
-    }
+    var body: some View { destination }
 
     @ViewBuilder private var destination: some View {
         if let workspace = model.selectedWorkspace, route.workspaceId == workspace.id, let store = model.store, let connection = model.connection {
@@ -224,7 +218,7 @@ struct WorkStack<Root: View, Banner: View>: View {
             .background(Amb.background)
             .toolbarItems(showSettings: $showSettings)
             .navigationDestination(for: WorkRoute.self) { route in
-                WorkDestination(route: route, adoptsContext: !contextBar)
+                WorkDestination(route: route)
                     .toolbarItems(showSettings: $showSettings, pin: ToolbarPin.work(route, workspace: model.selectedWorkspace),
                                   goal: GoalSource.work(route, workspace: model.selectedWorkspace), showsSidebar: false)
             }

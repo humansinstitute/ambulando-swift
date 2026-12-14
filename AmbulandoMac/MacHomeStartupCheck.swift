@@ -78,7 +78,7 @@ extension MacThreadRegression {
             try await Task.sleep(for: .milliseconds(10))
         }
         try require(model.selectedWorkspaceBoundary == studio.boundary, "target workspace selected before delayed restore completes")
-        model.openRecord(kind: "channel", id: FixtureTower.generalChannel)
+        model.openExternalRecord(kind: "channel", id: FixtureTower.generalChannel)
         let focusId = "f1c7bbbb-0000-4000-8000-000000009999"
         guard let notification = NotificationItem(json: ["id": "f1c7bbbb-0000-4000-8000-000000009998",
             "workspace_id": FixtureTower.studio, "change_seq": 1, "row_version": 1, "state": ["read": true],

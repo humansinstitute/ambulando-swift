@@ -8,14 +8,15 @@ extension AppModel {
             notice = "Unlock this workspace to open the conversation."
             return
         }
-        let epoch = wikiContextEpoch
+        linkRevision &+= 1
+        let epoch = wikiContextEpoch, revision = linkRevision
         Task {
             do {
                 let thread = try await sync.adoptThread(connection, workspace, messageId: messageId, channelId: channelId)
-                guard epoch == wikiContextEpoch, selectedWorkspaceId == workspace.id, self.connection?.id == connection.id else { return }
-                openInChat(channelId: channelId, threadId: thread.id)
+                guard revision == linkRevision, canRead, epoch == wikiContextEpoch, selectedWorkspaceId == workspace.id, self.connection?.id == connection.id else { return }
+                followLink(.thread(workspaceId: workspace.id, channelId: channelId, threadId: thread.id))
             } catch {
-                guard epoch == wikiContextEpoch else { return }
+                guard revision == linkRevision, canRead, epoch == wikiContextEpoch else { return }
                 notice = error.localizedDescription
             }
         }

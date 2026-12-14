@@ -178,7 +178,7 @@ extension MacThreadRegression {
             // A mention of a goal File (as an agent writes it) opens the goal, not its JSON.
             model.openRecord(kind: "file", id: FixtureTower.uuid(11, "f1c7a0a1"))
             try await wait("goal detail from a file mention", seconds: 10) { find(window, "goal.detail") != nil }
-            try require(model.mode == .files, "the mention opened in Files")
+            try require(model.mode == .deck && model.deckPath.last == .file(workspaceId: FixtureTower.studio, fileId: FixtureTower.uuid(11, "f1c7a0a1")), "the mention opened above Home")
             try await capture(window, "goal-from-file-mention")
             // A deleted goal File and a File this identity cannot read never open as a goal.
             for (name, id) in [("deleted", FixtureTower.uuid(16, "f1c7a0a1")), ("unreadable", FixtureTower.uuid(99, "f1c7a0a1"))] {

@@ -131,8 +131,9 @@ final class InstalledNappletHost {
 struct InstalledNappletView: View {
     #if os(macOS)
     @Environment(\.macArtefactSession) private var macSession
-    @State private var deferredClose: (() -> Void)?
     #endif
+    @State private var deferredClose: (() -> Void)?
+    @State private var navigationOwner = UUID()
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -162,7 +163,7 @@ struct InstalledNappletView: View {
         .navigationBarBackButtonHidden(host?.dirty == true || host?.writing == true)
         .confirmationDialog("Discard unsaved changes?", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }), titleVisibility: .visible) {
             Button("Discard changes", role: .destructive) { let action = confirmation; confirmation = nil; perform(action ?? "close") }
-            Button("Keep editing", role: .cancel) { confirmation = nil }
+            Button("Keep editing", role: .cancel) { confirmation = nil; deferredClose = nil }
         }
         .task(id: hostContext) { await runHost() }
         .onChange(of: discovery.value) { _, _ in host?.refresh(background: true) }
@@ -171,7 +172,24 @@ struct InstalledNappletView: View {
             if phase == .active { host?.refresh(background: true) }
             else { host?.page?.visible = false }
         }
-        .onDisappear { host?.close() }
+        .onAppear {
+            #if os(macOS)
+            if macSession?.detached == true { return }
+            #endif
+            model.fileNappletNavigationOwner = navigationOwner
+            model.fileNappletNavigation = { action in
+                guard host?.writing != true else { return true }
+                guard host?.dirty == true else { return false }
+                deferredClose = action
+                confirmation = "navigation"
+                return true
+            }
+            model.fileNappletContextLost = { deferredClose = nil; confirmation = nil; host?.close() }
+        }
+        .onDisappear {
+            if model.fileNappletNavigationOwner == navigationOwner { model.clearFileNappletForContextLoss() }
+            host?.close()
+        }
         #if os(macOS)
         .onChange(of: host?.dirty, initial: true) { _, _ in updateWindowGuard() }
         .onChange(of: host?.writing) { _, _ in updateWindowGuard() }
@@ -233,6 +251,14 @@ struct InstalledNappletView: View {
     }
     private func perform(_ action: String) {
         if action == "refresh" { host?.refresh() } else {
+            guard host?.writing != true else { return }
+            if action == "navigation" {
+                let next = deferredClose
+                deferredClose = nil
+                if model.fileNappletNavigationOwner == navigationOwner { model.clearFileNappletForContextLoss() }
+                next?()
+                return
+            }
             host?.close()
             #if os(macOS)
             if action == "window" { let next = deferredClose; deferredClose = nil; next?() }

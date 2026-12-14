@@ -164,12 +164,15 @@ extension AppModel {
             await activateWorkspace(entry)
             guard entry.enabled, selectedWorkspaceBoundary == entry.boundary else { return }
         }
+        let revision = linkRevision
         let (snapshot, listed) = await pushTapSnapshot()
+        guard revision == linkRevision else { return }
         let sync = sync, connection = connection
         let resolution = await PushTapResolver.resolve(payload, snapshot: snapshot) { workspaceId, notificationId in
             guard let sync, let connection, let workspace = listed.first(where: { $0.id.lowercased() == workspaceId }) else { throw TowerError.unsafePath }
             return try await sync.notificationForTap(connection, workspace, id: notificationId)
         }
+        guard revision == linkRevision else { return }
         switch resolution {
         case .hold(let held):
             pendingPushTap = PendingPushTap(payload: held, receivedAt: Date())
@@ -192,11 +195,11 @@ extension AppModel {
     private func openPushDestination(_ payload: PushPayload) {
         guard let destination = PushRouter.destination(for: payload) else { return }
         switch destination {
-        case .task(_, let id): openRecord(kind: "task", id: id)
-        case .doc(_, let id): openRecord(kind: "doc", id: id)
+        case .task(_, let id): openExternalRecord(kind: "task", id: id)
+        case .doc(_, let id): openExternalRecord(kind: "doc", id: id)
         case .thread(_, let channel, let thread): openInChat(channelId: channel, threadId: thread)
-        case .threadById(_, let id): openRecord(kind: "thread", id: id)
-        case .channel(_, let id): openRecord(kind: "channel", id: id)
+        case .threadById(_, let id): openExternalRecord(kind: "thread", id: id)
+        case .channel(_, let id): openExternalRecord(kind: "channel", id: id)
         case .notification: break   // handled by the fresh item read
         }
     }

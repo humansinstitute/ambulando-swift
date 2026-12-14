@@ -754,7 +754,7 @@ struct DeckPinnedCard: View {
         let w = workspace.id, id = item.pin.resourceId
         switch item.pin.resourceType {
         case .file: WorkRecordLink(route: WorkRoute.file(workspaceId: w, fileId: id)) { label() }.buttonStyle(.plain)
-        case .channel: Button { model.openInChat(channelId: id) } label: { label() }.buttonStyle(.plain)
+        case .channel: Button { model.openRecord(kind: "channel", id: id) } label: { label() }.buttonStyle(.plain)
         case .thread: ThreadRouteLink(route: WorkRoute.threadById(workspaceId: w, threadId: id)) { label() }.buttonStyle(.plain)
         case .task: NavigationLink(value: WorkRoute.task(workspaceId: w, taskId: id)) { label() }.buttonStyle(.plain)
         case .document: NavigationLink(value: WorkRoute.doc(workspaceId: w, docId: id)) { label() }.buttonStyle(.plain)
@@ -926,7 +926,7 @@ struct DeckRecentCard: View {
             ForEach(rows.value, id: \.channelId) { thread in
                 let label = nav.channel(thread.channelId).map(nav.label) ?? "channel"
                 Button {
-                    if thread.isThread { model.openInChat(channelId: thread.channelId, threadId: thread.threadId) }
+                    if thread.isThread { model.followLink(.thread(workspaceId: workspace.id, channelId: thread.channelId, threadId: thread.threadId)) }
                     else { model.openLegacyConversation(messageId: thread.threadId, channelId: thread.channelId, in: workspace) }
                 } label: {
                     VStack(alignment: .leading, spacing: 3) {

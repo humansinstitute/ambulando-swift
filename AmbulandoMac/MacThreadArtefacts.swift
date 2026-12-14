@@ -40,9 +40,7 @@ struct MacThreadArtefactLayout<Content: View>: View {
                     .accessibilityHidden(state.expanded && state.shown)
                     .environment(\.macThreadArtefacts, state)
                     .environment(\.openMention, OpenMentionAction { kind, id in
-                        if ["file", "doc", "document"].contains(kind.lowercased()) {
-                            state.open(kind: kind.lowercased(), id: id.lowercased())
-                        } else { inheritedOpen(kind: kind, id: id) }
+                        state.followMention(kind, id: id, model: model, open: inheritedOpen)
                     })
                 Rectangle().fill(Amb.border).frame(width: state.shown ? 6 : 0)
                     .contentShape(Rectangle())

@@ -49,25 +49,12 @@ struct ChatStack<Banner: View>: View {
                 }
             }
 
-            .navigationDestination(for: ChatRoute.self) { route in
-                Group {
-                if let workspace = model.selectedWorkspace, route.workspaceId == workspace.id, let store = model.store, let connection = model.connection {
-                    switch route {
-                    case .channel(_, let channelId):
-                        ChannelView(target: ChatTarget(connectionId: connection.id, workspaceId: workspace.id, channelId: channelId),
-                                    workspace: workspace, store: store)
-                    case .thread(_, let channelId, let threadId):
-                        ThreadView(target: ChatTarget(connectionId: connection.id, workspaceId: workspace.id, channelId: channelId, threadId: threadId),
-                                   workspace: workspace, store: store)
-                    }
-                } else {
-                    ContentUnavailableView("Not in this workspace", systemImage: "arrow.uturn.backward",
-                                           description: Text("This conversation belongs to another workspace."))
-                }
-                }
-                .toolbarItems(showSettings: $showSettings, pin: ToolbarPin.chat(route, channel: nil, workspace: model.selectedWorkspace), showsSidebar: false)
+            .navigationDestination(for: WorkRoute.self) { route in
+                WorkDestination(route: route)
+                    .toolbarItems(showSettings: $showSettings, pin: ToolbarPin.work(route, workspace: model.selectedWorkspace), showsSidebar: false)
             }
         }
+        .environment(\.pushRoute, PushRouteAction { model.followLink($0) })
         .onChange(of: model.chatCreatedThread) { _, focus in
             guard let focus, focus.workspaceId == model.selectedWorkspace?.id, let route = focus.chatRoute else { return }
             model.chatCreatedThread = nil

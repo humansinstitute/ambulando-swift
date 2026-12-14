@@ -62,7 +62,6 @@ struct TasksView: View {
     @State private var feedback: String?
     @State private var archiveConfirmation = false
     @State private var targeted: TaskState?
-    @State private var search = ""
     @State private var newTaskState: TaskState?
     @State private var editingRow: TaskRow?
     @State private var subtaskParent: TaskRow?
@@ -87,7 +86,8 @@ struct TasksView: View {
             ListHeaderBar {
                 #if os(macOS)
                 if !board {
-                    MacTaskListControls(search: $search, sort: sortBinding, grouping: groupBinding)
+                    @Bindable var model = model
+                    MacTaskListControls(search: $model.taskListFilter, sort: sortBinding, grouping: groupBinding)
                 }
                 #endif
                 if board {
@@ -182,7 +182,7 @@ struct TasksView: View {
     }
 
     private var macTable: some View {
-        MacTaskList(workspace: workspace, snapshot: snapshot.value, search: search, sort: sortBinding.wrappedValue, grouping: groupBinding.wrappedValue,
+        MacTaskList(workspace: workspace, snapshot: snapshot.value, search: model.taskListFilter, sort: sortBinding.wrappedValue, grouping: groupBinding.wrappedValue,
                     me: model.identity.npub, sortBinding: sortBinding, selected: $selected, canChange: canChange, canEdit: canEdit, busy: busy, canWrite: canWrite,
                     defaultAgent: defaultAgent,
                     newTask: { newTaskState = $0; creating = true },

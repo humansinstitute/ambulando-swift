@@ -226,6 +226,7 @@ struct ChannelView: View {
     /// The sample-data label of a pushed screen; the Chat root shows the shell's banner instead.
     var pushed = true
     @State private var snapshot = LiveQuery<ChannelSnapshot>(initial: ChannelSnapshot())
+    @State private var visibleRows = VisibleRows()
     @State private var limit = 150
     @State private var atNewest = true
     @State private var messageEdit: ChatMessageEdit?
@@ -280,6 +281,7 @@ struct ChannelView: View {
                             .equatable()
                             .conversationCard()
                     }
+                    .onScrollVisibilityChange(threshold: 0.3) { [visibleRows] in visibleRows.set(post.id, $0) }
                 }
                 ForEach(snapshot.value.pending) { item in
                     VStack(spacing: 0) {
@@ -311,7 +313,11 @@ struct ChannelView: View {
             else { model.notice = "Save or cancel the current edit first." }
         })
         .task(id: limit) { start() }
-        .onDisappear { snapshot.pause() }
+        .onDisappear {
+            let first = atNewest ? nil : snapshot.value.posts.first { visibleRows.ids.contains($0.id) }?.id
+            ReadingPositions.shared.record(target, firstVisible: first)
+            snapshot.pause()
+        }
         .onChange(of: snapshot.value.posts.map(\.id)) { _, ids in model.refreshReactions(workspace, scope: target.channelId, messageIds: ids) }
     }
 

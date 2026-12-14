@@ -77,7 +77,7 @@ extension MacThreadRegression {
         let rendered = InlineText.attributed(MarkdownBlocks.inline(token)).runs.compactMap { $0.link }.compactMap(RichLinks.mentionTarget)
         try require(rendered.first?.id == f.board && rendered.first?.kind == "file", "rendered mention retains same File target")
         model.openRecord(kind: "file", id: f.board); await settle(); await settle()
-        try require(model.filesPath.last == .file(workspaceId: workspace.id, fileId: f.board), "open follows same File record in workspace")
+        try require((model.focusedThread == nil ? model.chatPath : model.threadPath).last == .file(workspaceId: workspace.id, fileId: f.board), "open follows same File record in workspace")
         try await waitFor(window, "board.editor", "same File opens Excalidraw editor", seconds: 25)
         let opened = try await store.reader.file(workspaceId: workspace.id, id: f.board)
         try require(opened?.id == f.board, "authorized File was read")

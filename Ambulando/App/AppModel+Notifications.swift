@@ -70,15 +70,15 @@ extension AppModel {
         guard item.accessOK, let target = item.target else { return .detail }
         switch target {
         case .thread(let channelId, let threadId, _):
-            if let channelId { openInChat(channelId: channelId, threadId: threadId) } else { openRecord(kind: "thread", id: threadId) }
+            if let channelId { openInChat(channelId: channelId, threadId: threadId) } else { openExternalRecord(kind: "thread", id: threadId) }
         case .channel(let channelId):
-            openRecord(kind: "channel", id: channelId)
+            openExternalRecord(kind: "channel", id: channelId)
         case .task(let taskId):
-            openRecord(kind: "task", id: taskId)
+            openExternalRecord(kind: "task", id: taskId)
         case .doc(let docId):
-            openRecord(kind: "doc", id: docId)
+            openExternalRecord(kind: "doc", id: docId)
         case .file(let fileId):
-            openRecord(kind: "file", id: fileId)
+            openExternalRecord(kind: "file", id: fileId)
         case .generic:
             return .detail
         }

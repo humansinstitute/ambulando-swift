@@ -5,13 +5,11 @@ import SwiftUI
 struct SearchView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.focusThread) private var focusThread
     let workspace: WorkspaceRecord
     let store: LocalStore
     @State private var query = ""
     @State private var hits: [SearchHit] = []
     @State private var searched = ""
-    @State private var path: [WorkRoute] = []
     @State private var generation = 0
     @State private var artefactType: ArtefactType?
     @State private var currentChannelOnly = false
@@ -23,18 +21,25 @@ struct SearchView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        let path = Binding(get: { model.searchPath ?? [] }, set: { model.searchPath = $0 })
+        NavigationStack(path: path) {
             List {
                 ForEach(groups, id: \.0) { title, rows in
                     Section(title) {
                         ForEach(rows) { hit in
-                            if let route = route(hit), let focus = ThreadFocus(route) {
-                                // Conversations open focused over the app, as from every other place.
-                                Button { open(focus) } label: { row(hit).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()) }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("search.hit")
-                            } else if let route = route(hit) {
-                                NavigationLink(value: route) { row(hit) }.accessibilityIdentifier("search.hit")
+                            if let route = route(hit) {
+                                Button {
+                                    if hit.kind == .message, let channel = hit.channelId, let connection = model.connection {
+                                        let target = ChatTarget(connectionId: connection.id, workspaceId: workspace.id,
+                                                                channelId: channel, threadId: hit.threadId)
+                                        ReadingPositions.shared.record(target, firstVisible: hit.recordId)
+                                    }
+                                    model.followLink(route)
+                                } label: {
+                                    row(hit).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("search.hit")
                             } else {
                                 row(hit)
                             }
@@ -65,9 +70,16 @@ struct SearchView: View {
             .navigationTitle("Search")
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
-            .navigationDestination(for: WorkRoute.self) { WorkDestination(route: $0, adoptsContext: true) }
-            .task(id: query) { await run() }
+            .navigationDestination(for: WorkRoute.self) { WorkDestination(route: $0) }
         }
+        #if os(macOS)
+        .background(MacBackMonitor(model: model))
+        #endif
+        .onAppear { model.searchPath = [] }
+        .onDisappear { model.searchPath = nil }
+        .environment(\.openMention, OpenMentionAction { model.openRecord(kind: $0, id: $1) })
+        .environment(\.pushRoute, PushRouteAction { model.followLink($0) })
+        .task(id: query) { await run() }
     }
 
     private var groups: [(String, [SearchHit])] {
@@ -88,7 +100,7 @@ struct SearchView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(hit.title).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
             if !hit.snippet.isEmpty { Text(hit.snippet).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(2) }
-            // Search spans the workspace; each result says where it lives, and opening it follows that context.
+            // Search spans the workspace; each result says where it lives, without changing the source context.
             if let place = place(hit) { Text(place).font(.amb(.caption2).weight(.semibold)).foregroundStyle(Amb.primaryText).lineLimit(1) }
         }
     }
@@ -104,10 +116,6 @@ struct SearchView: View {
         }
     }
 
-    private func open(_ focus: ThreadFocus) {
-        if let focusThread { focusThread(focus) } else { model.focusThread(focus); dismiss() }
-    }
-
     /// Debounced; a slower earlier query never replaces a newer one.
     private func run() async {
         generation += 1
@@ -115,7 +123,7 @@ struct SearchView: View {
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled else { return }
         let found = (try? await store.reader.search(workspaceId: w, text: text)) ?? []
-        guard current == generation else { return }
+        guard !Task.isCancelled, current == generation, query == text else { return }
         hits = found
         searched = text
     }

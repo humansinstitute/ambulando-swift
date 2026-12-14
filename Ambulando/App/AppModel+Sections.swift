@@ -163,55 +163,102 @@ extension AppModel {
         mode = next
     }
 
-    /// Opens a record in its own section and follows its context (mentions, Search, sidebar). Channels and
-    /// conversations open in Chat.
-    func openRecord(kind: String, id: String) {
-        if fileNappletNavigation?({ self.openRecord(kind: kind, id: id) }) == true { return }
-        guard let workspace = selectedWorkspace?.id else { return }
-        let record = id.lowercased()
+    /// The visible presentation owns each hop. Keep the sidebar context and inactive paths intact.
+    func followLink(_ route: WorkRoute) {
+        guard route.workspaceId == selectedWorkspace?.id, canRead else { return }
+        let revision = linkRevision
+        let boundary = selectedWorkspaceBoundary
+        let apply = { [self] in
+            guard linkRevision == revision, boundary == selectedWorkspaceBoundary, canRead else { return }
+            sidebarOpen = false
+            if searchPath != nil { searchPath?.append(route) }
+            else if focusedThread != nil { threadPath.append(route) }
+            else if mode == .chat { chatPath.append(route) }
+            else if let key = Self.pathKey(mode) { self[keyPath: key].append(route) }
+        }
+        if fileNappletNavigation?(apply) != true { apply() }
+    }
+
+    func navigateBack() {
+        let revision = linkRevision
+        let apply = { [self] in
+            guard revision == linkRevision else { return }
+            if let path = searchPath {
+                if !path.isEmpty { searchPath?.removeLast() }
+            } else if focusedThread != nil {
+                if !threadPath.isEmpty { threadPath.removeLast() }
+                else if let focusedEditor {
+                    Task { @MainActor in
+                        guard await focusedEditor.checkpointAll(), revision == linkRevision else { return }
+                        focusedThread = nil
+                    }
+                } else { focusedThread = nil }
+            } else if mode == .chat {
+                if !chatPath.isEmpty { chatPath.removeLast() }
+                else { chatInboxRoute = nil }
+            } else if let key = Self.pathKey(mode), !self[keyPath: key].isEmpty {
+                self[keyPath: key].removeLast()
+            }
+        }
+        if fileNappletNavigation?(apply) != true { apply() }
+    }
+
+    /// External notifications have no in-app source. Use their normal section as the fallback.
+    func openExternalRecord(kind: String, id: String) {
+        guard let workspace = selectedWorkspace?.id, canRead else { return }
+        let revision = linkRevision
+        if fileNappletNavigation?({ [self] in
+            if revision == linkRevision { openExternalRecord(kind: kind, id: id) }
+        }) == true { return }
         sidebarOpen = false
+        switch kind {
+        case "channel": openInChat(channelId: id)
+        case "thread": focusThread(ThreadFocus(workspaceId: workspace, channelId: nil, threadId: id))
+        case "task": mode = .tasks; tasksPath.append(.task(workspaceId: workspace, taskId: id))
+        case "doc": mode = .docs; docsPath.append(.doc(workspaceId: workspace, docId: id))
+        case "file": mode = .files; filesPath.append(.file(workspaceId: workspace, fileId: id))
+        default: break
+        }
+    }
+
+    func openRecord(kind: String, id: String) {
+        guard let workspace = selectedWorkspace?.id, canRead else { return }
+        linkRevision &+= 1
+        let record = id.lowercased()
         switch kind.lowercased() {
-        case "task":
-            mode = .tasks; tasksPath.append(.task(workspaceId: workspace, taskId: record))
-            adoptContext(for: .task(workspaceId: workspace, taskId: record))
-        case "doc", "document":
-            mode = .docs; docsPath.append(.doc(workspaceId: workspace, docId: record))
-            adoptContext(for: .doc(workspaceId: workspace, docId: record))
-        case "canvas":
-            mode = .docs; docsPath.append(.canvas(workspaceId: workspace, canvasId: record))
-        case "file":
-            mode = .files; filesPath.append(.file(workspaceId: workspace, fileId: record))
-            adoptContext(for: .file(workspaceId: workspace, fileId: record))
-        case "channel":
-            adoptContext(for: .channel(workspaceId: workspace, channelId: record)); mode = .chat
+        case "task": followLink(.task(workspaceId: workspace, taskId: record))
+        case "doc", "document": followLink(.doc(workspaceId: workspace, docId: record))
+        case "canvas": followLink(.canvas(workspaceId: workspace, canvasId: record))
+        case "file": followLink(.file(workspaceId: workspace, fileId: record))
+        case "channel": followLink(.channel(workspaceId: workspace, channelId: record))
         case "scope":
             // A scope mention makes that scope the context (as choosing it in the sidebar does).
             if navigation.value.scope(record) != nil { selectContext(WorkContext(scopeId: record, channelId: nil)) }
         case "thread":
-            // Focused over the current screen; the view fetches the conversation when it is not stored yet.
-            focusThread(ThreadFocus(workspaceId: workspace, channelId: nil, threadId: record))
+            followLink(.threadById(workspaceId: workspace, threadId: record))
         case "chat", "message":
             // The web's "FD Ref" for a message: `<channel>#<message>` (or just the message). Its conversation opens when
             // it has one; otherwise the channel does.
             let parts = record.split(separator: "#", maxSplits: 1).map(String.init)
             let channelId = parts.count == 2 ? parts[0] : nil, messageId = parts.last ?? record
             guard let sync, let connection, let selected = selectedWorkspace else { return }
-            let epoch = wikiContextEpoch
+            let epoch = wikiContextEpoch, revision = linkRevision
+            let boundary = selectedWorkspaceBoundary
             Task { @MainActor in
                 do {
                     // Resolve even cold references through the original message ACL, rather than guessing a thread
                     // from the message UUID or silently opening only its channel. Revocation is an explicit refusal.
                     let source = try await sync.linkedChatMessage(connection, selected, messageId: messageId, channelId: channelId)
-                    guard epoch == wikiContextEpoch else { return }
+                    guard epoch == wikiContextEpoch, revision == linkRevision, boundary == selectedWorkspaceBoundary, canRead else { return }
                     let target = ChatTarget(connectionId: connection.id, workspaceId: workspace, channelId: source.channelId, threadId: source.threadId)
                     ReadingPositions.shared.record(target, firstVisible: source.id)
                     if let thread = source.threadId {
-                        focusThread(ThreadFocus(workspaceId: workspace, channelId: source.channelId, threadId: thread))
+                        followLink(.thread(workspaceId: workspace, channelId: source.channelId, threadId: thread))
                     } else {
-                        openInChat(channelId: source.channelId)
+                        followLink(.channel(workspaceId: workspace, channelId: source.channelId))
                     }
                 } catch {
-                    guard epoch == wikiContextEpoch else { return }
+                    guard epoch == wikiContextEpoch, revision == linkRevision, boundary == selectedWorkspaceBoundary, canRead else { return }
                     notice = "Could not open the original message: " + error.localizedDescription
                 }
             }
@@ -225,7 +272,12 @@ extension AppModel {
     func openInChat(channelId: String, threadId: String? = nil) {
         guard let workspace = selectedWorkspaceId else { return }
         let scope = navigation.value.channel(channelId)?.scopeId
-        guard let scope else { openRecord(kind: "channel", id: channelId); return }
+        guard let scope else {
+            mode = .chat
+            chatPath.append(.channel(workspaceId: workspace, channelId: channelId))
+            if let threadId { focusThread(ThreadFocus(workspaceId: workspace, channelId: channelId, threadId: threadId)) }
+            return
+        }
         selectContext(WorkContext(scopeId: scope, channelId: channelId))
         mode = .chat
         if let threadId { focusThread(ThreadFocus(workspaceId: workspace, channelId: channelId, threadId: threadId)) }
@@ -269,6 +321,6 @@ struct SectionStripRoute: Equatable {
     let mode: AppMode
     let context: WorkContext
     let path: [WorkRoute]
-    let chatPath: [ChatRoute]
+    let chatPath: [WorkRoute]
     let focus: ThreadFocus?
 }

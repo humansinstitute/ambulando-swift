@@ -48,20 +48,20 @@ extension AppModel {
         restoredThread = nil
         focusedThread = focus
     }
+}
 
-    /// A section's navigation path with any conversation taken out and opened in the focused thread view instead: every
-    /// push (a link, a Deck row, a mention, a canvas naplet) shows threads the same way.
-    func absorbingThreads(_ path: [WorkRoute]) -> [WorkRoute] {
-        #if os(macOS)
-        // On the Mac a canvas just pushed opens in its own window instead, so it can sit beside the app (or full screen).
-        if case .canvas(let workspace, let canvas)? = path.last {
-            canvasWindowRequest = CanvasWindowRoute(workspaceId: workspace, canvasId: canvas)
-            return absorbingThreads(Array(path.dropLast()))
+extension MacThreadArtefacts {
+    /// A link in a message is a navigation action. Only explicit attachment controls
+    /// should add an artefact to shared thread membership.
+    func followMention(_ kind: String, id: String, model: AppModel, open: OpenMentionAction) {
+        guard !busy else { return }
+        if tabs.isEmpty { open(kind: kind, id: id); return }
+        model.linkRevision &+= 1
+        let revision = model.linkRevision
+        Task { @MainActor in
+            guard await checkpointAll(), revision == model.linkRevision else { return }
+            open(kind: kind, id: id)
         }
-        #endif
-        guard let focus = path.lazy.compactMap(ThreadFocus.init).last else { return path }
-        focusThread(focus)
-        return path.filter { ThreadFocus($0) == nil }
     }
 }
 
@@ -118,15 +118,7 @@ extension ThreadRouteLink where Route == ChatRoute {
     }
 }
 
-/// Opens a conversation in the focused thread view. Search's sheet overrides it on the iPhone and iPad so the thread is
-/// presented once the sheet has gone.
-struct FocusThreadAction: Sendable {
-    let handler: @MainActor @Sendable (ThreadFocus) -> Void
-    @MainActor func callAsFunction(_ focus: ThreadFocus) { handler(focus) }
-}
-
 extension EnvironmentValues {
-    @Entry var focusThread: FocusThreadAction? = nil
     /// The view is behind the focused thread on the Mac. AppKit views (the composer) read it to leave accessibility too,
     /// since SwiftUI's `accessibilityHidden` does not reach into them.
     @Entry var behindModal = false
@@ -276,6 +268,7 @@ private struct ThreadFocusContainer: View {
                     #if os(macOS)
                     .background(ThreadFocusBackdrop {
                         Task { @MainActor in
+                            if !model.threadPath.isEmpty { model.navigateBack(); return }
                             if let artefactOwner, !(await artefactOwner.checkpointAll()) { return }
                             model.focusedThread = nil
                         }
@@ -297,6 +290,7 @@ private struct ThreadFocusContainer: View {
             if card {
                 ThreadFocusBackdrop {
                     Task { @MainActor in
+                        if !model.threadPath.isEmpty { model.navigateBack(); return }
                         if let artefactOwner, !(await artefactOwner.checkpointAll()) { return }
                         model.focusedThread = nil
                     }
@@ -389,14 +383,22 @@ private struct ThreadFocusPanel: View {
     @State private var lifetime = LiveInstance(.panel)
     #endif
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+        @Bindable var model = model
+        NavigationStack(path: $model.threadPath) {
+            VStack(spacing: 0) {
+                header
+                Divider()
+                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .navigationDestination(for: WorkRoute.self) { WorkDestination(route: $0) }
         }
+        .environment(\.pushRoute, PushRouteAction { model.followLink($0) })
         .background(Amb.background)
         .environment(\.macThreadArtefactsInParentHeader, true)
-        .onPreferenceChange(MacThreadArtefactOwnerKey.self) { artefactOwner = $0 }
+        .onPreferenceChange(MacThreadArtefactOwnerKey.self) {
+            artefactOwner = $0
+            if model.focusedThread == focus { model.focusedEditor = $0 }
+        }
         #if os(macOS)
         .onPreferenceChange(MacThreadArtefactExpandedKey.self) { shown in
             if shown {
@@ -419,18 +421,10 @@ private struct ThreadFocusPanel: View {
             #endif
             menu = $0
         }
-        // A mentioned conversation replaces this one; any other record closes the thread and opens in its section.
-        .environment(\.openMention, OpenMentionAction { [model] kind, id in
-            if kind.lowercased() == "thread" {
-                model.focusThread(ThreadFocus(workspaceId: focus.workspaceId, channelId: nil, threadId: id.lowercased()))
-            } else {
-                model.focusedThread = nil
-                model.openRecord(kind: kind, id: id)
-            }
-        })
+        .environment(\.openMention, OpenMentionAction { model.openRecord(kind: $0, id: $1) })
         // Typing must go to this thread, not to a composer left focused behind it.
         #if os(macOS)
-        .onExitCommand { close() }
+        .onExitCommand { model.navigateBack() }
         .onAppear { NSApp.keyWindow?.makeFirstResponder(nil) }
         #else
         .onAppear { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
@@ -504,12 +498,7 @@ private struct ThreadFocusPanel: View {
         }
     }
 
-    private func close() {
-        Task { @MainActor in
-            if let artefactOwner, !(await artefactOwner.checkpointAll()) { return }
-            model.focusedThread = nil
-        }
-    }
+    private func close() { model.navigateBack() }
 }
 
 /// The web's thread menu (sol `.thread-title-menu`) beside pin, full screen and close: Get it done and Copy message for

@@ -227,7 +227,7 @@ extension AppModel {
         case .agents: path = agentsPath
         case .context: path = contextPath
         case .toolbox: path = toolboxPath
-        case .chat: return false
+        case .chat: path = chatPath
         }
         switch path.last {
         case .doc, .board, .webContent: return true

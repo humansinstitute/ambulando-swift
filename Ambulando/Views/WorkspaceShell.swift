@@ -213,10 +213,7 @@ struct SectionHost<Content: View>: UIViewControllerRepresentable {
 
 #endif
 
-/// A section's navigation stack. Records opened inside Deck, Agents, Context and Toolbox (and mentions inside them)
-/// are pushed here, so Back returns to the same card, outline or board position; the record still follows its own
-/// context only when opened from a workspace-wide list. Conversations never join the path: they open in the focused
-/// thread view over the section (see `ThreadFocus`).
+/// Native pushes and interactive pops share this section's path.
 struct SectionStack<Root: View, Banner: View>: View {
     @Environment(AppModel.self) private var model
     let section: AppMode
@@ -227,35 +224,8 @@ struct SectionStack<Root: View, Banner: View>: View {
     @ViewBuilder let root: () -> Root
 
     var body: some View {
-        let routed = Binding(get: { path }, set: { path = model.absorbingThreads($0) })
-        WorkStack(showSettings: $showSettings, path: routed, contextBar: contextBar, banner: banner, root: root)
-            .environment(\.pushRoute, PushRouteAction { routed.wrappedValue.append($0) })
-            .modifier(LocalMentions(enabled: [.deck, .agents, .context, .toolbox].contains(section), path: routed))
-    }
-}
-
-/// In the workspace sections, a mention opens on top of the current screen (Back returns), as the build 7 surfaces did.
-private struct LocalMentions: ViewModifier {
-    @Environment(AppModel.self) private var model
-    let enabled: Bool
-    @Binding var path: [WorkRoute]
-    func body(content: Content) -> some View {
-        if enabled {
-            content.environment(\.openMention, OpenMentionAction { kind, id in
-                guard let workspace = model.selectedWorkspace?.id else { return }
-                let record = id.lowercased()
-                switch kind.lowercased() {
-                case "task": path.append(.task(workspaceId: workspace, taskId: record))
-                case "doc", "document": path.append(.doc(workspaceId: workspace, docId: record))
-                case "file": path.append(.file(workspaceId: workspace, fileId: record))
-                case "thread": path.append(.threadById(workspaceId: workspace, threadId: record))
-                case "channel": path.append(.channel(workspaceId: workspace, channelId: record))
-                default: model.openRecord(kind: kind, id: id)
-                }
-            })
-        } else {
-            content
-        }
+        WorkStack(showSettings: $showSettings, path: $path, contextBar: contextBar, banner: banner, root: root)
+            .environment(\.pushRoute, PushRouteAction { model.followLink($0) })
     }
 }
 
@@ -331,8 +301,6 @@ private struct ShellToolbar: ViewModifier {
     var pin: ToolbarPin? = nil
     var goal: GoalSource? = nil
     var showsSidebar = true
-    /// A conversation chosen in Search, focused once the sheet has gone (one presentation at a time on iOS).
-    @State private var searchedThread: ThreadFocus?
     private var toolbarSpacing: CGFloat {
         #if os(iOS)
         0
@@ -342,12 +310,10 @@ private struct ShellToolbar: ViewModifier {
     }
     func body(content: Content) -> some View {
         content
-            .sheet(isPresented: $searching, onDismiss: {
-                if let focus = searchedThread { searchedThread = nil; model.focusThread(focus) }
-            }) {
+            .sheet(isPresented: $searching) {
                 if let workspace = model.selectedWorkspace, let store = model.store {
                     SearchView(workspace: workspace, store: store)
-                        .environment(\.focusThread, FocusThreadAction { searchedThread = $0; searching = false })
+                        .id(model.selectedWorkspaceBoundary?.id)
                 }
             }
             .sheet(item: Binding(get: { model.tapDetail }, set: { model.tapDetail = $0 })) { item in NotificationDetailView(item: item) }

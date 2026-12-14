@@ -94,8 +94,7 @@ final class ThreadFocusUITests: XCTestCase {
         XCTAssertFalse(focus(again).waitForExistence(timeout: 3), "a closed thread stays closed after relaunch")
     }
 
-    /// A conversation found in Search while another channel's Deck is open: it opens focused over Deck, and closing returns
-    /// to the same Deck card and context.
+    /// Back from a cross-channel message restores the query before returning to Deck.
     func testSearchFromAnotherChannelReturnsToTheSameDeck() {
         let app = launch(reset: true)
         XCTAssertTrue(app.buttons["channel.general"].waitForExistence(timeout: 15))
@@ -110,10 +109,11 @@ final class ThreadFocusUITests: XCTestCase {
         let hit = app.buttons.matching(NSPredicate(format: "identifier == 'search.hit' AND label CONTAINS 'Ship it' AND label CONTAINS '#general'")).firstMatch
         XCTAssertTrue(hit.waitForExistence(timeout: 10))
         hit.tap()
-        XCTAssertTrue(focus(app).waitForExistence(timeout: 10), "a conversation from Search opens focused")
-        XCTAssertTrue(focus(app).staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Ship it")).firstMatch.waitForExistence(timeout: 10))
-        capture(app, "thread-focus-from-search")
-        close(app)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Ship it")).firstMatch.waitForExistence(timeout: 10))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(hit.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, "Ship it")
+        app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Channel activity: #deploys"].waitForExistence(timeout: 5), "Deck and its context are unchanged behind the thread")
         XCTAssertTrue(app.buttons["section.deck"].isSelected)
     }

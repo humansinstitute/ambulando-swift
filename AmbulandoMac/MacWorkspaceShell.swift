@@ -40,7 +40,7 @@ struct MacWorkspaceShell: View {
             .frame(minWidth: 580, maxWidth: .infinity, maxHeight: .infinity)
             .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         }
-        // HTTPS links open as tabs in the browser window; record mentions open the record in its section.
+        .background(MacBackMonitor(model: model))
         .environment(\.openURL, OpenURLAction { model.handleAppLink($0) })
         .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         .onChange(of: model.browser.presentationRequest) { _, _ in openWindow(id: MacWindow.browser) }
@@ -66,7 +66,7 @@ struct MacWorkspaceShell: View {
         }
         .sheet(isPresented: $ui.showSearch) {
             if let workspace = model.selectedWorkspace, let store = model.store {
-                SearchView(workspace: workspace, store: store).frame(minWidth: 620, idealWidth: 720, minHeight: 520, idealHeight: 680)
+                SearchView(workspace: workspace, store: store).id(model.selectedWorkspaceBoundary?.id).frame(minWidth: 620, idealWidth: 720, minHeight: 520, idealHeight: 680)
             }
         }
         .sheet(isPresented: $ui.showNotifications) {
@@ -248,6 +248,82 @@ struct MacSidebarSizing: NSViewRepresentable {
                   width >= MacSidebarSizing.minimum, width <= MacSidebarSizing.maximum else { return }
             remembered = width
             UserDefaults.standard.set(Double(width), forKey: MacSidebarSizing.preference)
+        }
+    }
+}
+
+/// Only commit a horizontal gesture on lift. A cancelled gesture, momentum, or a
+/// change of destination during tracking must never pop a new screen.
+struct MacBackGesture {
+    private var revision: UInt64?
+    private var distance: CGFloat = 0
+    private var vertical: CGFloat = 0
+
+    mutating func update(_ phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, revision current: UInt64) -> Bool {
+        if phase.contains(.began) {
+            revision = current
+            distance = 0
+            vertical = 0
+        }
+        guard revision == current, !phase.contains(.cancelled) else { revision = nil; return false }
+        distance += dx
+        vertical += abs(dy)
+        guard phase.contains(.ended) else { return false }
+        revision = nil
+        return distance >= 90 && distance > 2 * vertical
+    }
+}
+
+struct MacBackMonitor: NSViewRepresentable {
+    let model: AppModel
+    func makeNSView(context: Context) -> Monitor {
+        let view = Monitor()
+        view.start(model)
+        return view
+    }
+    func updateNSView(_ nsView: Monitor, context: Context) {}
+    static func dismantleNSView(_ view: Monitor, coordinator: ()) { view.stop() }
+
+    final class Monitor: NSView {
+        private var token: Any?
+        private var gesture = MacBackGesture()
+        func start(_ model: AppModel) {
+            token = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .swipe, .scrollWheel]) { [weak self, weak model] event in
+                guard let self, let model, let window, (event.window ?? NSApp.keyWindow) === window,
+                      window.attachedSheet == nil, !model.composingThread else { return event }
+                if event.type == .keyDown {
+                    // A first responder can otherwise consume Command-[ before the Go menu.
+                    guard event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+                          event.charactersIgnoringModifiers == "[" else { return event }
+                    if !event.isARepeat { model.navigateBack() }
+                    return nil
+                }
+                if event.type == .swipe {
+                    guard event.deltaX > 0, !event.phase.contains(.cancelled) else { return event }
+                } else {
+                    guard event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty else { return event }
+                    if event.phase.contains(.began) {
+                        gesture = MacBackGesture()
+                        // Leave horizontal controls, boards and embedded browsers in charge of their gestures.
+                        var view = window.contentView?.hitTest(event.locationInWindow)
+                        while let current = view {
+                            if let scroll = current as? NSScrollView,
+                               scroll.hasHorizontalScroller || (scroll.documentView?.bounds.width ?? 0) > scroll.contentSize.width + 1 {
+                                return event
+                            }
+                            view = current.superview
+                        }
+                    }
+                    guard gesture.update(event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                                         revision: model.linkRevision) else { return event }
+                }
+                model.navigateBack()
+                return nil
+            }
+        }
+        func stop() {
+            if let token { NSEvent.removeMonitor(token) }
+            token = nil
         }
     }
 }
