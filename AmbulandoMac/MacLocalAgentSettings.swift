@@ -372,14 +372,12 @@ struct MacLocalAgentSettingsSection: View {
             Button("Refresh models") { catalogueRefresh += 1 }
                 .disabled(managedModels == nil && catalogueError == nil)
         }
-        Picker("Model calls per request", selection: Binding(get: { state.provider.managedCallLimit }, set: { limit in
+        ManagedCallEditor(value: state.provider.managedCallLimit) { limit in
             var next = state.provider
             next.managedCallLimit = limit
             Task { await agent.setProvider(next, for: state.health.agentNpub) }
-        })) {
-            ForEach([1, 4, 8, 12, 24, 32, 64], id: \.self) { count in Text(String(count)).tag(count) }
         }
-        .accessibilityIdentifier("localAgent.managedCallLimit")
+        .id("\(state.health.agentNpub)-\(state.provider.managedCallLimit)")
         Text("Tool rounds and context summaries can each use another call. Changes apply to the next request. Usage is metered even with unlimited credit.")
             .font(.amb(.caption)).foregroundStyle(.secondary)
         LabeledContent("Relay", value: agent.relayOrigin)
@@ -860,5 +858,29 @@ extension BYOCLIKind {
             return "Claude has network access. With ordinary CLI sign-in, recognized installs run your login shell startup files. In that mode Claude and its descendants can use Keychain services beyond sign-in under macOS permissions. Only /usr/bin/security in that process tree can read the encrypted login.keychain-db file. Direct Keychain file writes stay blocked. Unrecognized paths get no Keychain exception."
         }
         return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
+    }
+}
+
+private struct ManagedCallEditor: View {
+    let value: Int
+    let save: (Int) -> Void
+    @State private var draft: String?
+
+    var body: some View {
+        let text = draft ?? String(value)
+        let parsed = ProviderConfiguration.parseManagedCalls(text)
+        LabeledContent("Model calls per request") {
+            TextField("12", text: Binding(get: { text }, set: { draft = $0 }))
+                .accessibilityLabel("Model calls per request")
+                .accessibilityIdentifier("localAgent.managedCallLimit")
+                .frame(width: 164)
+                .onSubmit { if let parsed, parsed != value { save(parsed) } }
+            Button("Apply") { if let parsed { save(parsed) } }
+                .disabled(parsed == nil || parsed == value)
+        }
+        if parsed == nil {
+            Text("Enter a positive whole number up to 9007199254740991. Current limit is \(String(value)).")
+                .foregroundStyle(Amb.destructive)
+        }
     }
 }

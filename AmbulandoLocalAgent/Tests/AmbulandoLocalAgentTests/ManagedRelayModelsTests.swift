@@ -13,9 +13,14 @@ final class ManagedRelayModelsTests: XCTestCase {
         let other = try LocalAgentDatabase(path: ":memory:")
         var config = try db.providerConfig()
         XCTAssertEqual(config.managedCallLimit, 12)
-        config.managedCallLimit = 500
-        XCTAssertEqual(config.managedCallLimit, 64)
-        config.managedCallLimit = 4
+        for value in [1, 4, 12, 64, 65, 9007199254740991, 5000] {
+            XCTAssertEqual(ProviderConfiguration.parseManagedCalls(String(value)), value)
+            config.managedCallLimit = value
+            XCTAssertEqual(config.managedCallLimit, value)
+        }
+        for invalid in ["", "-1", "0", "1.2", "+2", "1e3", "9007199254740992", "99999999999999999999"] {
+            XCTAssertNil(ProviderConfiguration.parseManagedCalls(invalid))
+        }
         config.modelId = "selected-model"
         config.tinfoilGrantId = "original"
         config.tinfoilPayerAccountId = "payer"
@@ -31,7 +36,7 @@ final class ManagedRelayModelsTests: XCTestCase {
         var restored = try db.providerConfig().switching(to: .managedTinfoil)
         XCTAssertEqual(restored.modelId, "selected-model")
         XCTAssertEqual(restored.tinfoilGrantId, "original")
-        XCTAssertEqual(restored.managedCallLimit, 4)
+        XCTAssertEqual(restored.managedCallLimit, 5000)
         restored = restored.switching(to: .managedTinfoil)
         restored.tinfoilGrantId = "renewed"
         XCTAssertEqual(restored.modelId, "selected-model")

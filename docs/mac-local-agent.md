@@ -49,9 +49,11 @@ Under **Model access → Managed Tinfoil**, choose **Tinfoil model** to change t
 
 New local agent configurations start with **Managed Tinfoil (development preview)**. Previously stored provider configurations and existing OpenRouter keys keep their BYO setup. Managed account and grant requests use the managed service’s canonical preview HTTPS origin and the app’s unlocked payer identity. Workspace enrolment uses the legacy typed membership API for typed workspaces and the revisioned authority change for fresh workspaces. The helper still checks its own membership and obtains an addressed notification subscription before it records enrolment.
 
-### Managed Tinfoil execution limits (Mac build 275)
+### Managed Tinfoil execution limits (Mac build 280)
 
-Under **Model access → Managed Tinfoil → Model calls per request**, choose a limit for the next job on this agent. The default is 12. Available limits range from 1 to 64. Each generation, including context compaction, consumes one attempt before the encrypted request starts. The relay receives the same output ceiling as the encrypted payload, up to 4,096 tokens. The local job limit also applies to unlimited payers.
+Under **Model access → Managed Tinfoil → Model calls per request**, enter a positive whole number such as 5000 and press Return or click **Apply**. The next job uses the saved value. Existing selections remain in effect and the default is 12. The largest exact worker value is 9,007,199,254,740,991. Higher limits can increase charges. Job timeouts and cancellation still apply. Each generation, including context compaction, consumes one attempt before the encrypted request starts. The relay receives the same output ceiling as the encrypted payload, up to 4,096 tokens. The local job limit also applies to unlimited payers.
+
+After tool work, the last available model turn with tools becomes a tool-free request for findings, pending work and a next step. A one-call job can still use tools on its first turn. If the report is unavailable, check the operation counts and review local changes before resuming. A limit stop remains a failed job even when it includes a partial report.
 
 The worker disables automatic model retries for managed requests. It stops before a fourth identical tool request within the previous six, after three consecutive tool failures, or before exceeding four tool requests per allowed model call. Check partial effects before retrying. A legitimate poll or repeated read can also trigger the repetition limit. OpenRouter and installed CLIs retain their existing behavior.
 

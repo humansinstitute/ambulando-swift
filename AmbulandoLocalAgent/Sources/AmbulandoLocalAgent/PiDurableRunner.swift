@@ -310,6 +310,7 @@ public actor PiDurableRunner {
         var terminalOutput: PiDurableRunOutput?
         var lastGatewayErrorCode: String?
         var managedFailure: RuntimeEvent?
+        var partialReport: String?
         var metrics: ManagedTurnMetrics?
         var pendingVerification: [Int: String] = [:]
 
@@ -400,6 +401,9 @@ public actor PiDurableRunner {
                 let status = res["status"] as? String ?? "done"
                 let answerObj = res["answer"] as? [String: Any]
                 let answerText = answerObj?["text"] as? String ?? (res["detail"] as? String ?? "")
+                if metrics?.stop == .call_limit, let text = answerObj?["text"] as? String, !text.isEmpty {
+                    partialReport = SecretRedactor.redact(String(text.prefix(4000)))
+                }
                 let stats = res["toolStats"] as? [String: Any]
                 terminalOutput = PiDurableRunOutput(
                     status: status,
@@ -446,8 +450,11 @@ public actor PiDurableRunner {
         _ = await proc.terminate(grace: 1)
 
         if let report = metrics, let stop = report.stop, terminalOutput?.status != "cancelled" {
+            let partial = stop == .call_limit
+                ? (partialReport ?? "Results remain unverified. Check local changes before resuming unfinished work.") + "\n\n"
+                : ""
             return PiDurableRunOutput(
-                status: "failed", answerText: stop.message + " " + report.summary,
+                status: "failed", answerText: partial + stop.message + " " + report.summary,
                 piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
                 gatewayRequests: report.calls, toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
                 errorCode: stop.rawValue, rawResultJSON: "{}")

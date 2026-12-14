@@ -290,6 +290,15 @@ test('cancel frame aborts an in-flight Pi Durable turn cleanly', async () => {
 });
 
 for (const [scenario, limit, expectedPosts, stop] of [
+  ['default', 12, 12, 'call_limit'],
+  ['one', 1, 1, 'call_limit'],
+  ['summary', 2, 2, 'call_limit'],
+  ['cancelSummary', 2, 2, 'call_limit'],
+  ['echo', 2, 2, 'call_limit'],
+  ['unsafe', 2, 2, 'call_limit'],
+  ['failedSummary', 2, 2, 'call_limit'],
+  ['past64', 65, 65, 'call_limit'],
+  ['large', 5000, 4, 'tool_loop'],
   ['cap', 2, 2, 'call_limit'],
   ['loop', 12, 4, 'tool_loop'],
   ['errors', 12, 3, 'tool_failures'],
@@ -312,33 +321,60 @@ for (const [scenario, limit, expectedPosts, stop] of [
         chunk(Buffer.from('invalid document'));
       } else {
         posts++;
-        if (scenario === 'transport') return reply('gw_error', { status: 503, code: 'network' });
+        if (scenario === 'cancelSummary' && posts === 2) return w.send({ t: 'cancel' });
+        if (scenario === 'transport' || (scenario === 'failedSummary' && posts === 2)) return reply('gw_error', { status: 503, code: 'network' });
         const path = scenario === 'errors' ? 'missing-' + posts : 'private-canary';
-        const call = { index: 0, id: 'call_' + posts, type: 'function',
-          function: { name: 'read', arguments: JSON.stringify({ path }) } };
+        // Eight pairs followed by three single reads reproduce 19 tools before call 12.
+        const calls = Array.from({ length: scenario === 'default' && posts <= 8 ? 2 : 1 }, (_, index) => {
+          const distinct = scenario === 'default' || scenario === 'past64';
+          const file = distinct ? path + posts + '-' + index : path;
+          if (distinct) writeFileSync(join(root, file), 'hello');
+          return { index, id: 'call_' + posts + '_' + index, type: 'function',
+            function: { name: 'read', arguments: JSON.stringify({ path: file }) } };
+        });
         const event = (delta, finish_reason, usage) => ({
           id: 'chatcmpl-' + posts, object: 'chat.completion.chunk', model: 'fixture-alternate-model',
           choices: [{ index: 0, delta, finish_reason }], usage,
         });
-        const answer = sseChunks([event({ role: 'assistant', tool_calls: [call] }, null),
-          event({}, 'tool_calls', { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })]);
-        const { nonce, chunks } = await exchange(f.key, Buffer.from(f.ciphertext, 'base64'), answer);
+        const reporting = posts === limit && limit > 1;
+        const content = scenario === 'echo' ? 'hello' : scenario === 'unsafe' ? '<think>private-canary</think>' : 'Found a note. Pending review. Check the note next.';
+        const summarize = reporting && scenario !== 'cap';
+        const answer = sseChunks([event({ role: 'assistant', ...(summarize ?
+          { content, reasoning_content: 'private-canary' } : { tool_calls: calls }) }, null),
+          event({}, summarize ? 'stop' : 'tool_calls', { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })]);
+        const { request, nonce, chunks } = await exchange(f.key, Buffer.from(f.ciphertext, 'base64'), answer);
+        if (reporting) {
+          assert.equal(request.tools, undefined);
+          assert.match(request.messages.at(-1).content, /verified findings/);
+        }
         reply('gw_head', { status: 200, headers: { 'content-type': 'text/event-stream', 'ehbp-response-nonce': nonce.toString('hex') } });
         chunks.forEach(chunk);
       }
       reply('gw_end');
     });
     w.send({ t: 'start', run: {
-      managedTinfoil: true, managedCallLimit: limit, model: { id: 'fixture-alternate-model' },
+      managedTinfoil: true, managedCallLimit: scenario === 'default' ? undefined : limit, model: { id: 'fixture-alternate-model' },
       prompt: 'private-canary', workDir: root, sessionDb: join(root, 'session.sqlite'),
     } });
-    const result = (await w.waitFor(f => f.t === 'result' || f.t === 'fatal')).result;
+    const frame = await w.waitFor(f => ['cancelled', 'result', 'fatal'].includes(f.t), 30000);
     assert.equal(posts, expectedPosts);
+    if (scenario === 'cancelSummary') {
+      assert.equal(frame.t, 'cancelled');
+      return;
+    }
+    const result = frame.result;
     assert.equal(result.metrics.stop, stop);
+    assert.equal(result.metrics.limit, limit);
+    if (stop === 'call_limit') {
+      assert.equal(result.status, 'failed');
+      assert.match(result.answer.text, ['default', 'summary', 'past64'].includes(scenario) ? /Found a note/ : /read × 1/);
+      assert.ok(!JSON.stringify(result).includes('private-canary'));
+    }
     assert.equal(result.metrics.calls, posts);
     assert.equal(result.metrics.retries, 0);
-    assert.equal(result.metrics.tools, scenario === 'loop' ? 3 : scenario === 'transport' ? 0 : posts);
-    assert.equal(result.metrics.tokens, scenario === 'transport' ? null : posts * 20);
+    const expectedTools = { default: 19, past64: 64, large: 3, loop: 3, transport: 0, errors: 3 };
+    assert.equal(result.metrics.tools, expectedTools[scenario] ?? 1);
+    assert.equal(result.metrics.tokens, scenario === 'transport' ? null : scenario === 'failedSummary' ? 20 : posts * 20);
     assert.ok(!JSON.stringify(result.metrics).includes('private-canary'));
   });
 }

@@ -623,6 +623,9 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             XCTAssertEqual(job.status, "failed")
             XCTAssertEqual(job.errorCode, "call_limit")
             XCTAssertTrue(job.result.contains("Model calls 1/1"), job.result)
+            XCTAssertTrue(job.result.contains("Next step"), job.result)
+            XCTAssertFalse(job.result.contains("canary"))
+            XCTAssertFalse(job.result.contains("notes.txt"))
             XCTAssertTrue(snapshot.text.contains("tool requests 1"))
             XCTAssertTrue(snapshot.text.contains("limit was reached"))
         } else {
