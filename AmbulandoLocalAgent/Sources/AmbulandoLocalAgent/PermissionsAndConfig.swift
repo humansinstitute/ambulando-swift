@@ -227,6 +227,13 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
     }
 }
 
+extension LocalAgentJob {
+    /// The helper returns newest first. Hide a previous result while the local request is in flight.
+    public static func latestActivity(_ recent: [Self], submitting: Bool) -> Self? {
+        submitting ? nil : recent.first
+    }
+}
+
 public struct LocalAgentJob: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var bindingId: String

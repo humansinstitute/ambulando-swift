@@ -183,6 +183,7 @@ public final class ManagedProcess: @unchecked Sendable {
     private var exitStatus: Int32?
     private var waiters: [CheckedContinuation<Int32, Never>] = []
     private var inputOpen = true
+    private var diagnosticsFinished = false
     private var _stderrTail = ""
     private let family: FamilyTracker
     private let continuation: AsyncStream<String>.Continuation
@@ -308,6 +309,15 @@ public final class ManagedProcess: @unchecked Sendable {
                 }
             }
             close(errors)
+            lock.withLock { diagnosticsFinished = true }
+        }
+    }
+
+    // waitpid may win the race with the last stderr read. A descendant can keep the pipe open.
+    func finishDiagnostics() async {
+        for _ in 0..<25 {
+            if lock.withLock({ diagnosticsFinished }) || Task.isCancelled { break }
+            try? await Task.sleep(for: .milliseconds(10))
         }
     }
 

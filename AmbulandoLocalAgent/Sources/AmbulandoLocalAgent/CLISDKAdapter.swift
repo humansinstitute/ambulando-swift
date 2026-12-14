@@ -12,17 +12,28 @@ public actor CLISDKAdapter {
     private let db: LocalAgentDatabase
     private let hostPrivateRoot: URL
     private let startupTimeout: Duration
+    private let login: ClaudeLogin?
+    private var cancelled = false
+
+    init(db: LocalAgentDatabase, hostPrivateRoot: URL, login: ClaudeLogin) {
+        self.db = db
+        self.hostPrivateRoot = hostPrivateRoot
+        self.startupTimeout = .seconds(90)
+        self.login = login
+    }
+
     private var acp: AntigravityTurn?
     private var activeProcess: ManagedProcess?
 
     public init(db: LocalAgentDatabase, hostPrivateRoot: URL, startupTimeout: Duration = .seconds(90)) {
+        self.login = .current
         self.startupTimeout = startupTimeout
         self.db = db
         self.hostPrivateRoot = hostPrivateRoot
     }
 
     public static func discoverExecutable(for kind: BYOCLIKind, overridePath: String? = nil) -> String? {
-        discoverExecutable(for: kind, overridePath: overridePath, home: FileManager.default.homeDirectoryForCurrentUser.path)
+        discoverExecutable(for: kind, overridePath: overridePath, home: ClaudeLogin.current?.home ?? FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
     static func discoverExecutable(for kind: BYOCLIKind, overridePath: String? = nil, home: String,
@@ -51,8 +62,8 @@ public actor CLISDKAdapter {
     // Only allow fixed categories into durable replies. Errors may contain tokens or private paths.
     private static func failureCategory(_ diagnostic: String) -> String? {
         let text = diagnostic.lowercased()
-        let auth = ["auth required", "auth_required", "auth expired", "api key", "not signed", "not logged",
-                    "sign in", "log in", "login", "authentication", "unauthorized", "credential", "invalid bearer", "auth_error", "invalid api token"]
+        let auth = ["auth required", "auth_required", "auth expired", "invalid api key", "not signed in",
+                    "not logged in", "authentication failed", "authentication_error", "invalid bearer", "auth_error", "invalid api token"]
         if text.contains("oauth") && text.contains("expired") { return "reported an expired OAuth session" }
         if auth.contains(where: text.contains) || text.contains(#""statuscode":401"#) {
             return "requires authentication"
@@ -73,8 +84,29 @@ public actor CLISDKAdapter {
         return nil
     }
 
+    private static func claudeIssue(tag: String?, message: String) -> RuntimeEvent.Reason? {
+        switch tag {
+        case "authentication_error", "auth_error", "oauth_token_expired": return .authentication
+        case "permission_error": return .permission
+        case "rate_limit_error", "rate_limit", "billing_error": return .rate_limited
+        default: break
+        }
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if text.hasPrefix("sandbox-exec:") { return .sandbox }
+        if text.hasPrefix("env: node:") || text.hasPrefix("node:internal/") || text.hasPrefix("node: bad option") {
+            return .node_runtime
+        }
+        if text == "auth_error" || ["auth_error ", "not logged in", "please run /login", "invalid api key", "api error: 401",
+            "oauth token has expired", "authentication failed"].contains(where: text.hasPrefix) { return .authentication }
+        if text.contains("operation not permitted") || text.contains("permission denied") { return .permission }
+        if text.hasPrefix("api error: 429") { return .rate_limited }
+        if text.hasPrefix("unable to connect") { return .network }
+        return nil
+    }
+
     public func cancelActive() async {
         guard let proc = activeProcess else { return }
+        cancelled = true
         acp?.cancel()
         _ = await proc.terminate(grace: 2)
     }
@@ -90,11 +122,12 @@ public actor CLISDKAdapter {
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
-        guard let executable = Self.discoverExecutable(for: kind, overridePath: executableOverride) else {
+        cancelled = false
+        let home = login?.home ?? FileManager.default.homeDirectoryForCurrentUser.path
+        guard var executable = Self.discoverExecutable(for: kind, overridePath: executableOverride, home: home) else {
             db.recordRuntime(.init(stage: .setup, reason: .unavailable, cli: kind))
             throw LocalAgentError.message("Installed CLI for \(kind.title) was not found.")
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
         // Every child must be launched through the host sandbox below. Disable only
         // the CLI's extra Seatbelt profile. Do not bypass tool permission prompts.
         var writeRoots: [String]?
@@ -132,9 +165,40 @@ public actor CLISDKAdapter {
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
         ]
+        var loginLoaded: Bool?
+        if kind == .claudeCode, let login, login.installed(executable) {
+            env["USER"] = login.user
+            env["LOGNAME"] = login.user
+            env["SHELL"] = login.shell
+            env["TMPDIR"] = FileManager.default.temporaryDirectory.path
+            for key in ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"] {
+                if let value = ProcessInfo.processInfo.environment[key], value.hasPrefix("/") { env[key] = value }
+            }
+            loginLoaded = false
+            if let probe = try? login.probe(profile: profile, base: env) {
+                activeProcess = probe
+                let values = await login.read(probe)
+                activeProcess = nil
+                guard !cancelled, !Task.isCancelled else { throw CancellationError() }
+                if let values {
+                    env.merge(values) { _, new in new }
+                    loginLoaded = true
+                    if (executableOverride ?? "").isEmpty, executable.hasPrefix(home + "/.nvm/versions/node/"),
+                       let path = values["PATH"], let active = login.activeNVM(on: path) {
+                        executable = active
+                    }
+                }
+            }
+        }
         // Keep the launcher symlink's directory so npm shebangs use the same Node installation.
         let bin = (executable as NSString).deletingLastPathComponent
-        if !bin.contains(":"), FileManager.default.isExecutableFile(atPath: bin + "/node") {
+        let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
+        if kind == .claudeCode {
+            let source: RuntimeEvent.Reason = loginLoaded.map { $0 ? .login_shell : .login_fallback } ?? .limited_environment
+            db.recordRuntime(.init(stage: .setup, reason: source, cli: kind,
+                                   pairedNode: pairedNode, customConfig: env["CLAUDE_CONFIG_DIR"] != nil))
+        }
+        if pairedNode {
             env["PATH"] = bin + ":" + (env["PATH"] ?? "/usr/bin:/bin")
         }
         // Use public roots for TLS independently of Keychain service access.
@@ -161,9 +225,9 @@ public actor CLISDKAdapter {
             proc.closeInput()
         }
         progress?.yield(.starting(kind))
-        func watchdog() -> Task<Bool, Never> {
+        func watchdog(finishing: Bool = false) -> Task<Bool, Never> {
             Task { [startupTimeout] in
-                do { try await Task.sleep(for: startupTimeout) }
+                do { try await Task.sleep(for: finishing ? min(startupTimeout, .seconds(5)) : startupTimeout) }
                 catch { return false }
                 guard !Task.isCancelled, !proc.hasExited else { return false }
                 await proc.terminate()
@@ -181,6 +245,9 @@ public actor CLISDKAdapter {
         var finalText = ""
         var failed = acp?.failed == true
         var failure: String?
+        var finishing = false
+        var frame: RuntimeEvent.ClaudeFrame?
+        var claudeReason: RuntimeEvent.Reason?
         var openCodeFinished = false
         var sandboxFailure = false
         var previousACPUpdate: LocalAgentProgress?
@@ -213,11 +280,29 @@ public actor CLISDKAdapter {
                     finalText = text
                 }
             case .claudeCode:
-                if type == "error" || obj["is_error"] as? Bool == true { failed = true }
+                let error = obj["error"] as? [String: Any]
+                let tag = error?["type"] as? String ?? obj["error"] as? String
+                if type == "error" || obj["is_error"] as? Bool == true || (type == "assistant" && tag != nil) {
+                    failed = true
+                }
                 if type == "result" {
                     failed = failed || (obj["subtype"] as? String ?? "success") != "success"
                     finalText = obj["result"] as? String ?? ""
                 }
+                if failed || type == "result" {
+                    frame = frame ?? RuntimeEvent.ClaudeFrame(rawValue: type)
+                }
+                if failed && ["assistant", "error", "result"].contains(type), claudeReason == nil {
+                    let message = error?["message"] as? String ?? obj["result"] as? String
+                        ?? (obj["errors"] as? [String])?.first ?? obj["message"] as? String ?? ""
+                    if let reason = Self.claudeIssue(tag: tag, message: message) { claudeReason = reason }
+                }
+                if !finishing && (failed || type == "result") {
+                    finishing = true
+                    timer.cancel()
+                    timer = watchdog(finishing: true)
+                }
+                if finishing { continue }
             case .openCode:
                 let part = obj["part"] as? [String: Any]
                 switch type {
@@ -261,13 +346,27 @@ public actor CLISDKAdapter {
         let code = await proc.wait()
         timer.cancel()
         let timedOut = await timer.value
-        if timedOut || code != 0 || failed {
+        if kind == .claudeCode {
+            await proc.finishDiagnostics()
+            claudeReason = claudeReason ?? Self.claudeIssue(tag: nil, message: proc.stderrDiagnostic)
+            switch claudeReason {
+            case .node_runtime: failure = "could not start its Node runtime"
+            case .sandbox: failure = "could not start in the helper sandbox"
+            case .authentication: failure = "requires authentication"
+            case .permission: failure = "reported a permission error"
+            case .rate_limited: failure = "reported a usage or account limit"
+            case .network: failure = "reported a connection error"
+            default: failure = "failed without a complete reply"
+            }
+        }
+        if timedOut || code != 0 || failed || kind == .claudeCode {
             let reason: RuntimeEvent.Reason
             if timedOut { reason = .timeout }
+            else if kind == .claudeCode && !failed && code == 0 && !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { reason = .completed }
             else if proc.stderrDiagnostic.contains("sandbox-exec:") { reason = .sandbox }
             else if proc.stderrDiagnostic.contains("Operation not permitted") { reason = .permission }
-            else { reason = .failed }
-            db.recordRuntime(.init(stage: .shell, reason: reason, exit: code, cli: kind))
+            else { reason = claudeReason ?? .failed }
+            db.recordRuntime(.init(stage: .shell, reason: reason, exit: code, cli: kind, frame: frame))
         }
         if kind == .codex {
             if timedOut {
@@ -289,7 +388,11 @@ public actor CLISDKAdapter {
         }
         guard !timedOut, !failed, complete, code == 0, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
-            let login = kind == .claudeCode ? "claude auth status" : kind == .openCode ? "opencode auth login" : kind.binary
+            if kind == .claudeCode {
+                let hint = claudeReason == .authentication ? " Check claude auth status with this installation." : ""
+                return .init(status: "failed", text: "Claude Code \(issue).\(hint)", exitCode: timedOut ? 124 : code)
+            }
+            let login = kind == .openCode ? "opencode auth login" : kind.binary
             return CLISDKRunOutput(status: "failed",
                 text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity.",
                 exitCode: timedOut ? 124 : code == 0 ? 1 : code)

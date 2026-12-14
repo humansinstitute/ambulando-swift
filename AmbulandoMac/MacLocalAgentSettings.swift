@@ -124,7 +124,7 @@ struct MacLocalAgentSettingsSection: View {
             case (_, .reconnecting): return "Reconnecting…"
             case (_, .offline): return "Offline, waiting for network"
             case (_, .error): return "Error"
-            case (_, .stopped): return "Stopped"
+            case (_, .stopped): return "Helper not running"
             }
         }
         switch agent.registrationStatus {
@@ -396,7 +396,7 @@ struct MacLocalAgentSettingsSection: View {
         Task { await agent.setProvider(next, for: state.health.agentNpub) }
     }
 
-    // MARK: First task
+    // MARK: Activity
 
     @ViewBuilder private func taskSection(_ state: LocalAgentStateSnapshot) -> some View {
         Section {
@@ -415,15 +415,15 @@ struct MacLocalAgentSettingsSection: View {
                     if agent.taskRunning { Button("Cancel") { Task { await agent.cancelTask() } } }
                 }
             }
-            if let job = agent.lastTask ?? state.recentJobs.first(where: { $0.kind == "local" }) {
+            if let job = LocalAgentJob.latestActivity(state.recentJobs, submitting: agent.taskRunning) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(job.status.capitalized).font(.amb(.caption).weight(.semibold))
+                    Text("Latest \(job.kind == "local" ? "local task" : "workspace job") · \(job.status.capitalized)").font(.amb(.caption).weight(.semibold))
                     if let code = job.errorCode { Text(code).font(.amb(.caption)).foregroundStyle(Amb.destructive) }
-                    Text(job.result.isEmpty ? job.transcript.suffix(600).description : job.result).font(.amb(.caption)).textSelection(.enabled)
+                    Text(job.result.isEmpty && job.kind == "local" ? job.transcript.suffix(600).description : job.result).font(.amb(.caption)).textSelection(.enabled)
                 }
                 .accessibilityIdentifier("localAgent.taskResult")
             }
-        } header: { Text("First task") } footer: {
+        } header: { Text("Activity") } footer: {
             Text("Runs with the model selected in Advanced.")
                 .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -802,7 +802,7 @@ private struct MacTrustedAuthors: View {
 extension BYOCLIKind {
     var accessNotice: String {
         if self == .claudeCode {
-            return "Claude and its subprocesses have network access and can use your Mac’s Keychain services under normal macOS permissions. Access can extend beyond Claude’s sign-in. Choose only a trusted executable."
+            return "Claude and its subprocesses have network access and can use your Mac’s Keychain services under normal macOS permissions. Access can extend beyond Claude’s sign-in. Standard installs also run your login shell startup files. Choose only a trusted executable."
         }
         return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
     }

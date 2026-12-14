@@ -201,7 +201,7 @@ extension LocalAgentSummary {
         case .reconnecting: return "Reconnecting"
         case .offline: return "Offline"
         case .error: return "Error"
-        case .stopped: return "Stopped"
+        case .stopped: return "Helper not running"
         }
     }
 }

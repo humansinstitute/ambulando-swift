@@ -498,7 +498,7 @@ public final class LocalAgentDatabase: @unchecked Sendable {
 
     public func listJobs(limit: Int = 50) throws -> [LocalAgentJob] {
         try withLock {
-            try rowsUnlocked("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", [String(limit)]).map(Self.decodeJob)
+            try rowsUnlocked("SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", [String(limit)]).map(Self.decodeJob)
         }
     }
 

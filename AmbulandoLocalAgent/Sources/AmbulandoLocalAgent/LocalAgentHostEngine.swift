@@ -716,7 +716,7 @@ public actor LocalAgentHostEngine {
         switch status {
         case "completed": await activity.transition(jobId: job.id, to: .completed)
         case "cancelled": await activity.transition(jobId: job.id, to: .cancelled)
-        default: await activity.transition(jobId: job.id, to: .failed, summary: "Stopped: the request could not be completed.")
+        default: await activity.transition(jobId: job.id, to: .failed, summary: "Failed to complete the request.")
         }
     }
 

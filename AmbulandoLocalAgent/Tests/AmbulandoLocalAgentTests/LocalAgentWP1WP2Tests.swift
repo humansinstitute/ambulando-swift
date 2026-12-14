@@ -1611,6 +1611,35 @@ final class LocalAgentActivityTests: XCTestCase {
         return EngineRig(engine: engine, tower: tower, server: server, root: root, channelId: channelId, threadId: threadId, messageId: messageId)
     }
 
+    func testClaudeFailureReplacesOldLocalResultAndExportsSafeHelperDiagnostics() async throws {
+        let rig = try await engineRig(cliSeconds: 0, events: """
+            echo '{"type":"error","error":{"type":"authentication_error","message":"private-canary"}}'
+            sleep 0.2
+            echo '{"type":"result","is_error":true,"result":"private-canary"}'
+            exit 19
+            """)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let old = try rig.engine.db.createLocalJob(prompt: "first", kind: "local")
+        try rig.engine.db.updateJobStatus(id: old, status: "failed", result: "CLI missing", errorCode: "execution_error")
+        _ = try await rig.engine.runSingleCycle()
+        let state = try await rig.engine.stateSnapshot()
+        let latest = try XCTUnwrap(LocalAgentJob.latestActivity(state.recentJobs, submitting: false))
+        XCTAssertEqual(latest.kind, "chat")
+        XCTAssertEqual(latest.status, "failed")
+        XCTAssertEqual(latest.errorCode, "cli_exit_19")
+        XCTAssertEqual(rig.tower.allPuts().last?["state"] as? String, "failed")
+        XCTAssertEqual(rig.tower.allPuts().last?["summary"] as? String, "Failed to complete the request.")
+        let diagnostics = try await rig.engine.runtimeDiagnostics().text
+        XCTAssertTrue(diagnostics.contains("authentication exit=19 frame=error"))
+        XCTAssertTrue(diagnostics.contains("limited environment"))
+        for text in [diagnostics, latest.result] {
+            XCTAssertFalse(text.contains("private-canary"))
+            XCTAssertFalse(text.contains("CLI missing"))
+            XCTAssertFalse(text.contains(rig.root.path))
+        }
+        await rig.engine.shutdown()
+    }
+
     func testChatJobPublishesWorkingWithLeaseRenewalsThenCompletedAndTaskJobsPublishNone() async throws {
         let rig = try await engineRig(cliSeconds: 0.6, includeTask: true)
         defer { try? FileManager.default.removeItem(at: rig.root) }

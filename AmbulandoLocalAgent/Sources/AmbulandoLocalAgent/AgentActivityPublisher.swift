@@ -25,7 +25,7 @@ public enum AgentActivityState: String, Sendable, Codable {
         case .working: return "Working on your request"
         case .waiting: return "Waiting for you"
         case .completed: return "Finished"
-        case .failed: return "Stopped"
+        case .failed: return "Failed"
         case .cancelled: return "Cancelled"
         }
     }

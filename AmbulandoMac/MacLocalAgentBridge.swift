@@ -37,7 +37,6 @@ final class MacLocalAgentBridge {
     private(set) var notice: String?
     private(set) var busy = false
     private(set) var taskRunning = false
-    private(set) var lastTask: LocalAgentJob?
 
     /// Development preview relay (no checkout, no hosted subscription): the live managed relay in test billing mode.
     static let previewRelayDefault = ManagedRelayPayerClient.origin
@@ -458,7 +457,7 @@ final class MacLocalAgentBridge {
 
     func select(agentId: String?) async {
         selectedAgentId = agentId == "primary" ? nil : agentId
-        state = nil; lastTask = nil; lastError = nil; enrolmentError = nil; notice = nil
+        state = nil; lastError = nil; enrolmentError = nil; notice = nil
         await refresh()
     }
 
@@ -622,10 +621,11 @@ final class MacLocalAgentBridge {
     /// host's recorded job status and result, including its exact error when inference is not configured.
     func runTask(prompt: String, folder: String) async {
         guard let client, !taskRunning else { return }
-        taskRunning = true; lastTask = nil; lastError = nil
+        taskRunning = true; lastError = nil
         defer { taskRunning = false }
-        do { lastTask = try await client.runLocalTask(prompt: prompt, folderPath: folder) }
-        catch { lastError = Self.describe(error) }
+        let selected = selectedAgentId
+        do { _ = try await client.runLocalTask(prompt: prompt, folderPath: folder) }
+        catch { if selected == selectedAgentId { lastError = Self.describe(error) } }
         await refresh()
     }
 

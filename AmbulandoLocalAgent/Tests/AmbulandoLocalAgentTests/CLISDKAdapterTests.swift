@@ -242,6 +242,134 @@ struct CLISDKAdapterTests {
         #expect(updates.dropFirst().allSatisfy { $0 == LocalAgentProgress.thinking.text })
     }
 
+    @Test func missingKeychainItemUnderClaudePolicy() async throws {
+        // No password request, no item created, only the exit status crosses the test boundary.
+        let name = "ambulando-negative-" + UUID().uuidString
+        let command = "/usr/bin/security find-generic-password -s " + name + " -a " + name + " >/dev/null 2>&1"
+        let plain = try ManagedProcess.launch(executable: "/bin/sh", arguments: ["-c", command],
+            environment: ["PATH": "/usr/bin:/bin"], directory: "/")
+        plain.closeInput()
+        let expected = await plain.wait()
+        #expect(expected == 44) // errSecItemNotFound
+        let (result, _) = try await run(kind: .claudeCode, script: command)
+        #expect(result.exitCode == expected)
+    }
+
+    @Test func emptyLoginConfigWithStartupChatter() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        try "echo noise; echo warning >&2; unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME".write(
+            to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let login = ClaudeLogin(home: home.path, user: "fixture", shell: "/bin/zsh")
+        let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true, readOnlyFolders: [],
+            hostPrivateRoot: home.path + "/vault", installedCLI: .claudeCode, realHome: home.path)
+        let probe = try #require(try login.probe(profile: profile, base: ["HOME": home.path, "PATH": "/bin:/usr/bin"]))
+        let values = await login.read(probe)
+        #expect(values?.keys.sorted() == ["PATH"])
+    }
+
+    @Test func nodeFailureIsNotLoginFailure() async throws {
+        let (result, _) = try await run(kind: .claudeCode, script: """
+        echo 'env: node: No such file or directory' >&2
+        exit 127
+        """)
+        #expect(result.text.contains("Node"))
+        #expect(result.exitCode == 127)
+    }
+
+    @Test func interactiveClaudeLoginFromGUI() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("Synthetic user " + UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let bin = home.appendingPathComponent(".nvm/versions/node/v22.1.0/bin")
+        let vault = home.appendingPathComponent("vault")
+        for directory in [bin, vault] { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
+        let login = ClaudeLogin(home: home.path, user: "fixture", shell: "/bin/zsh")
+        try """
+        export FIXTURE_LOGIN=yes
+        export PATH="$HOME/profile-bin:$PATH"
+        """.write(to: home.appendingPathComponent(".zprofile"), atomically: true, encoding: .utf8)
+        try """
+        echo startup-noise
+        [[ $FIXTURE_LOGIN = yes && -o interactive ]] || exit 42
+        export CLAUDE_CONFIG_DIR="$HOME/custom config"
+        export ANTHROPIC_API_KEY=synthetic CLAUDE_CODE_OAUTH_TOKEN=synthetic OTHER_SECRET=synthetic
+        export PATH="$HOME/other-node:$PATH"
+        """.write(to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let cli = bin.appendingPathComponent("claude")
+        try """
+        #!/bin/sh
+        [ "$USER/$LOGNAME/$SHELL" = "fixture/fixture//bin/zsh" ] || exit 50
+        [ "$CLAUDE_CONFIG_DIR" = "$HOME/custom config" ] || exit 51
+        [ "$(command -v node)" = "$HOME/.nvm/versions/node/v22.1.0/bin/node" ] || exit 52
+        [ -z "$ANTHROPIC_API_KEY$CLAUDE_CODE_OAUTH_TOKEN$OTHER_SECRET$FIXTURE_LOGIN" ] || exit 53
+        case "$PATH" in *profile-bin*) ;; *) exit 54;; esac
+        echo '{"type":"error","error":{"type":"authentication_error","message":"synthetic"}}'
+        sleep 0.2
+        echo '{"type":"result","is_error":true,"result":"synthetic"}'
+        sleep 0.2
+        exit 17
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        try fm.createSymbolicLink(atPath: bin.appendingPathComponent("node").path, withDestinationPath: "/usr/bin/true")
+        let workspace = home.appendingPathComponent("work")
+        try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let untrusted = workspace.appendingPathComponent("claude")
+        try fm.copyItem(at: cli, to: untrusted)
+        #expect(!login.installed(untrusted.path))
+        #expect(login.activeNVM(on: workspace.path + ":" + bin.path) == cli.path)
+        let escaped = home.appendingPathComponent(".local/bin/claude")
+        try fm.createDirectory(at: escaped.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: escaped, withDestinationURL: untrusted)
+        #expect(!login.installed(escaped.path))
+        let db = try LocalAgentDatabase(path: vault.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: vault, login: login)
+        let result = try await adapter.run(jobId: "fixture", kind: .claudeCode, executableOverride: cli.path,
+                                           prompt: "fixture", workDir: home.path, readOnlyFolders: [])
+        #expect(result.exitCode == 17)
+        #expect(result.text.contains("requires authentication"))
+        let entries = try db.runtimeEntries()
+        #expect(entries.first?.event.exit == 17)
+        #expect(entries.first?.event.frame == .error)
+        #expect(entries.last?.event.pairedNode == true)
+        #expect(entries.first?.event.reason == .authentication)
+        #expect(entries.last?.event.reason == .login_shell)
+        #expect(entries.last?.event.customConfig == true)
+        let logs = String(describing: try db.recentLogs())
+        #expect(!logs.contains("synthetic") && !logs.contains(home.path))
+    }
+
+    @Test func claudeIncidentalLoginAndBoundedFinish() async throws {
+        let (failure, _) = try await run(kind: .claudeCode, script: """
+        echo '{"type":"result","is_error":true,"result":"login documentation mentions authentication and credentials"}'
+        sleep 0.2
+        exit 0
+        """)
+        #expect(failure.status == "failed" && failure.exitCode == 0)
+        #expect(!failure.text.contains("auth"))
+        let (hung, _) = try await run(kind: .claudeCode, script: """
+        echo '{"type":"result","result":"done"}'
+        exec sleep 10
+        """, timeout: .milliseconds(400))
+        #expect(hung.exitCode == 124)
+    }
+
+    @Test func latestActivityReplacesStaleLocalFailure() {
+        let old = LocalAgentJob(id: "1", bindingId: "", kind: "local", prompt: "", status: "failed",
+            result: "CLI missing", transcript: "", errorCode: nil, createdAt: 1, updatedAt: 1)
+        var new = old
+        new.id = "2"
+        new.kind = "chat"
+        new.result = "Failed"
+        new.createdAt = 2
+        #expect(LocalAgentJob.latestActivity([new, old], submitting: false) == new)
+        #expect(LocalAgentJob.latestActivity([old], submitting: true) == nil)
+        #expect(AgentActivityState.failed.label == "Failed")
+        #expect(AgentActivityState.cancelled.label == "Cancelled")
+    }
+
     @Test func claudeResultOnly() async throws {
         let (result, updates) = try await run(kind: .claudeCode, script: """
         [ "$*" = "-p --output-format stream-json --verbose --permission-mode dontAsk --strict-mcp-config --settings {\\\"sandbox\\\":{\\\"enabled\\\":false}} -- -test" ] || exit 42
@@ -301,9 +429,9 @@ struct CLISDKAdapterTests {
     @Test(arguments: [BYOCLIKind.claudeCode, .openCode, .antigravity])
     func errorAndTimeout(kind: BYOCLIKind) async throws {
         let script = switch kind {
-        case .claudeCode: "echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"login private\"}'"
-        case .openCode: "echo '{\"type\":\"error\",\"error\":{\"message\":\"login private\"}}'"
-        default: "read -r line; echo '{\"id\":1,\"error\":{\"message\":\"login private\"}}'"
+        case .claudeCode: "echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"auth_error private\"}'"
+        case .openCode: "echo '{\"type\":\"error\",\"error\":{\"message\":\"auth_error private\"}}'"
+        default: "read -r line; echo '{\"id\":1,\"error\":{\"message\":\"auth_error private\"}}'"
         }
         let (failure, _) = try await run(kind: kind, script: script)
         #expect(failure.status == "failed")
