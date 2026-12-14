@@ -1,6 +1,6 @@
 # Native Transfers
 
-Mac 283 and iPhone 122 share the queue in AmbulandoCore. Open Transfers from the Mac workspace header or the phone sidebar. Pick multiple files in Files or chat, or drop files on the Mac. Chat keeps attachments in the original channel or thread draft until Send. A pending placeholder blocks Send.
+Mac 285 and iPhone 123 add optional private backup during recording to the shared Transfers queue introduced in Mac 283 and iPhone 122. Open Transfers from the Mac workspace header or the phone sidebar. Pick multiple files in Files or chat, or drop files on the Mac. Chat keeps attachments in the original channel or thread draft until Send. A pending placeholder blocks Send.
 
 ## What persists
 
@@ -14,12 +14,20 @@ Authenticated range downloads resume from disk and verify the digest before cach
 
 ## Audio
 
-Recording and review stay local. Attach adds a clip to chat. The separate audio-note action publishes to a supported PG channel and requests transcription. The client displays server status and retains a local recording copy after publication until explicitly removed. Cancelling an upload can remove its staging copy. Keep a separate copy before cancelling if needed.
+Ordinary M4A recording and review stay local. Attach adds a clip to chat. The separate audio-note action publishes to a supported PG channel and requests transcription. The client displays server status and retains a local recording copy after publication until explicitly removed. Cancelling an upload can remove its staging copy. Keep a separate copy before cancelling if needed.
 
-The M4A writer may change earlier bytes at stop. An unknown final length alone cannot make those parts immutable. Growing upload needs an opt-in capture format with verified append-only boundaries, crash recovery and downstream playback and transcription support.
+### Private backup during recording
+
+In a typed PG conversation, open the microphone and choose **Record with private backup**, then **Start recording with private backup**. This choice applies to one recording. It uses a separate mono AAC ADTS writer on the current system input. Before capture, the client tests the local encoder at 44.1 or 48 kHz, checks an unchanged prefix after close and decodes both the finished tone and a recovered prefix. Unsupported routes stop here. M4A can rewrite earlier bytes at stop and stays on the existing path.
+
+Keep the recorder visible. On iPhone, leaving the active app stops this capture. The first private upload needs a full 8 MiB plus one frame of safety margin, roughly 18 minutes at 64 kbit/s. The client checks the channel multipart capability before opening an unknown-length session. NStack must enforce unencrypted PG access. No Fresh Core or E1 fallback is attempted. Parts upload sequentially. Temporary parts cannot restore a lost device.
+
+Stop, or reopen the microphone in the original conversation after interruption. Review the local draft and choose **Publish audio note** to trim a partial final frame, reconcile received parts, finish the upload and request transcription. A stopped draft stays private across restarts. Transfers offers a local copy. Discard requests abort for a known session. Offline or revoked sessions can require server expiry. A failed publication keeps the local file. Retry after expiry starts another session from that copy. A successful transcription depends on server support for AAC.
 
 ## Reproduction
 
-From AmbulandoCore run `swift test --filter 'Multipart|ComposerUpload|BackgroundTransfer|Outbox|WorkTests'`. Fixtures use injected transports and temporary data. The 700 MiB test exercises disk hashing and session reconstruction. Run `zsh scripts/tests/transfer-playback.sh` from the repository root on Mac to exercise the app loader with a generated WAV and AVPlayer.
+From AmbulandoCore run `swift test --filter 'Multipart|ComposerUpload|BackgroundTransfer|Outbox|WorkTests'`. Fixtures use injected transports and temporary data. The 700 MiB test exercises disk hashing and session reconstruction. Run `zsh scripts/tests/transfer-playback.sh` from the repository root on Mac to exercise the app loader with generated WAV and ADTS files in AVPlayer.
 
 For device acceptance use an isolated workspace. Interrupt ten transfers, relaunch, switch accounts and verify confirmed bytes against the server. Test cellular restrictions and background callbacks on iPhone. Check expiry, revocation, damaged data and repeated completion. Verify a single published record, an intact downloaded digest, retained recording audio and independent transcription status. Check small legacy and encrypted attachments separately.
+
+For private backup acceptance, check a physical input change, interruption during a frame, a restart after one confirmed part, expiry, discard and a subsequent ordinary recording. Verify that no note appears before confirmation and that another channel cannot resume the draft. Check AAC playback and transcription with an authorized test channel.

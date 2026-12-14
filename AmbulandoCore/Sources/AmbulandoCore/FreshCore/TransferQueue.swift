@@ -8,8 +8,13 @@ public struct TransferItem: Codable, Identifiable, Sendable {
     let channel: String
     public let name: String
     let type: String
-    let hash: String
-    public let size: Int
+    var hash: String
+    public internal(set) var size: Int
+    var growingTarget: ChatTarget?
+    var attempt: String?
+    public var discardingBackup: Bool { growingTarget != nil && abort }
+    public var isDraft: Bool { growingTarget != nil && hash.isEmpty }
+    var suffix: String { growingTarget != nil ? ".aac" : recordingSeconds == nil ? "" : ".m4a" }
     let chat: Bool
     var table: String { chat ? "private_message_uploads" : "private_document_uploads" }
     var prefix: String { "part-" + WorkspaceBoundary.digest([boundary, id]) + "-" }
@@ -46,6 +51,7 @@ public struct TransferItem: Codable, Identifiable, Sendable {
     @ObservationIgnored private var waiting = Set<String>()
     public func useCache(_ cache: FileCache) { self.cache = cache }
 
+    public private(set) var activeRecording: String?
     private var journal: URL { directory.appendingPathComponent("queue.json") }
 
     public convenience init(app: CoreApplicationClient, store: LocalStore, background: BackgroundTransfers, staging: URL,
@@ -72,6 +78,8 @@ public struct TransferItem: Codable, Identifiable, Sendable {
             }
             for i in items.indices {
                 items[i].speed = 0
+                if items[i].discardingBackup { removeSource(items[i]) }
+                if items[i].isDraft && !items[i].abort { items[i].state = .paused }
                 if ![.paused, .failed, .completed].contains(items[i].state) { items[i].state = .queued }
                 if items[i].state == .completed && items[i].recordingSeconds == nil { removeSource(items[i]) }
             }
@@ -82,10 +90,10 @@ public struct TransferItem: Codable, Identifiable, Sendable {
         try JSONEncoder().encode(items).write(to: journal, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
     private func source(_ id: String) -> URL {
-        directory.appendingPathComponent(id + (items.first(where: { $0.id == id })?.recordingSeconds == nil ? "" : ".m4a"))
+        directory.appendingPathComponent(id + (items.first(where: { $0.id == id })?.suffix ?? ""))
     }
     private func removeSource(_ job: TransferItem) {
-        let path = directory.appendingPathComponent(job.id + (job.recordingSeconds == nil ? "" : ".m4a"))
+        let path = directory.appendingPathComponent(job.id + job.suffix)
         try? FileManager.default.removeItem(at: path)
     }
     private func index(_ id: String) -> Int? { items.firstIndex { $0.id == id } }
@@ -94,6 +102,63 @@ public struct TransferItem: Codable, Identifiable, Sendable {
         if case .channel = service.endpoint { return true }
         return false
     }
+    public func liveDraft(for target: ChatTarget) -> TransferItem? {
+        items.first { $0.isDraft && !$0.abort && $0.growingTarget == target }
+    }
+
+    /// The only entry point for capture with pre-send network consent.
+    public func beginBackup(target: ChatTarget) throws -> URL {
+        try gate.check()
+        guard supportsAudioNotes, target.workspaceId == service.boundary.workspaceId,
+              activeRecording == nil, liveDraft(for: target) == nil else { throw Multipart.invalid }
+        _ = try CoreValidation.uuid(target.channelId)
+        if let thread = target.threadId { _ = try CoreValidation.uuid(thread) }
+        let id = UUID().uuidString.lowercased()
+        items.append(TransferItem(id: id, boundary: service.boundary.id, channel: target.channelId,
+            name: "Recording.aac", type: "audio/aac", hash: "", size: 0, growingTarget: target,
+            chat: false, recordingSeconds: 0, thread: target.threadId, state: .paused))
+        do { try save() } catch { items.removeLast(); throw error }
+        activeRecording = id
+        return source(id)
+    }
+
+    public func checkpoint(_ id: String) {
+        guard activeRecording == id, let i = index(id), gate.isEnabled,
+              let length = try? source(id).resourceValues(forKeys: [.fileSizeKey]).fileSize else { return }
+        let safe = max(0, length - 8192) / Multipart.part * Multipart.part
+        guard safe > items[i].confirmed, items[i].state == .paused, running[id] == nil else { return }
+        items[i].size = safe
+        items[i].state = .queued
+        start()
+    }
+
+    public func endBackup(_ id: String) {
+        guard activeRecording == id else { return }
+        activeRecording = nil
+        pause(id)
+    }
+
+    public func confirmBackup(_ id: String, target: ChatTarget) async throws {
+        try gate.check()
+        guard liveDraft(for: target)?.id == id, activeRecording != id else { throw Multipart.invalid }
+        let url = source(id)
+        let (info, digest) = try await Task.detached(priority: .utility) {
+            let info = try RecordingADTS.recover(url)
+            return (info, try SHA256Hex.ofFile(url))
+        }.value
+        try Task.checkCancellation()
+        try gate.check()
+        guard liveDraft(for: target)?.id == id, let i = index(id) else { throw Multipart.invalid }
+        let draft = items[i]
+        items[i].size = info.size
+        items[i].recordingSeconds = info.seconds
+        items[i].hash = digest
+        items[i].state = .queued
+        items[i].issue = nil
+        do { try save() } catch { items[i] = draft; throw error }
+        start()
+    }
+
     public func publishRecording(_ url: URL, target: ChatTarget, duration: Double) async throws {
         guard supportsAudioNotes, target.workspaceId == service.boundary.workspaceId,
               duration.isFinite, (0...86400).contains(duration), url.pathExtension.lowercased() == "m4a" else { throw Multipart.invalid }
@@ -103,7 +168,7 @@ public struct TransferItem: Codable, Identifiable, Sendable {
     }
 
     public func recordingCopy(_ item: TransferItem) -> URL? {
-        guard item.recordingSeconds != nil, item.boundary == service.boundary.id, index(item.id) != nil else { return nil }
+        guard !item.discardingBackup, item.recordingSeconds != nil, item.boundary == service.boundary.id, index(item.id) != nil else { return nil }
         return source(item.id)
     }
     public func removeRecordingCopy(_ id: String) {
@@ -227,7 +292,7 @@ public struct TransferItem: Codable, Identifiable, Sendable {
         try? save()
     }
     public func resume(_ id: String) {
-        guard let i = index(id), [.paused, .failed, .retrying].contains(items[i].state) else { return }
+        guard let i = index(id), (!items[i].isDraft || items[i].abort || activeRecording == id), [.paused, .failed, .retrying].contains(items[i].state) else { return }
         delays.removeValue(forKey: id)?.cancel()
         items[i].state = .queued
         items[i].issue = nil
@@ -235,11 +300,21 @@ public struct TransferItem: Codable, Identifiable, Sendable {
         start()
     }
     public func cancel(_ id: String) {
+        guard activeRecording != id else { return }
         guard let i = index(id), items[i].canStop else { return }
         pause(id)
         items[i].abort = true
         items[i].state = .queued
-        try? save()
+        if items[i].discardingBackup {
+            // Persist the abort intent before removing audio, even when offline.
+            do { try save() } catch {
+                items[i].abort = false
+                items[i].state = .paused
+                items[i].issue = "Could not save discard. Recording retained."
+                return
+            }
+            removeSource(items[i])
+        } else { try? save() }
         start()
     }
     private func chatPending(_ id: String) -> Bool {
@@ -305,6 +380,13 @@ public struct TransferItem: Codable, Identifiable, Sendable {
                     await self.update(id, bytes: bytes, since: began, baseline: job.confirmed)
                 }, publishing: { try await self.publish(id) })
                 guard let slot = index(id) else { return }
+                if job.isDraft {
+                    guard !Task.isCancelled, items[slot].isDraft, !items[slot].abort else { return }
+                    items[slot].state = .paused
+                    items[slot].speed = 0
+                    try save()
+                    return
+                }
                 if job.recordingSeconds != nil {
                     items[slot].note = result
                     items[slot].transcription = "pending"
@@ -333,6 +415,12 @@ public struct TransferItem: Codable, Identifiable, Sendable {
                 items[slot].issue = retry ? "Waiting to retry" : e?.code == "publication_uncertain" ? "Check Files before trying again" : status == 422 ? "Integrity check failed" :
                     status == 410 ? "Expired. Cancel and select again." : [401,403,404].contains(status) ? "Access unavailable" :
                     status == 413 ? "Storage limit reached" : "Transfer unavailable"
+                if status == 410, job.growingTarget != nil, !job.committed, !job.abort {
+                    items[slot].object = nil
+                    items[slot].attempt = UUID().uuidString.lowercased()
+                    items[slot].confirmed = 0
+                    items[slot].issue = "Backup expired. Retry from the local recording."
+                }
                 if job.downloadId != nil, [401,403,404,410,422].contains(status) {
                     removeSource(job)
                     items[slot].confirmed = 0

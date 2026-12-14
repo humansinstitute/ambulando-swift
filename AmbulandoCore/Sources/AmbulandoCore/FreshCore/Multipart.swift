@@ -14,12 +14,17 @@ enum Multipart {
     }
 
     /// Only reconciled parts and successful checksum-bound PUTs count toward progress.
-    static func run(source: URL, size: Int, hash: String, object: String, session: CoreJSON,
+    static func run(source: URL, size: Int, hash: String, object: String, session: CoreJSON, growing: Bool = false, draft: Bool = false,
                     put: @escaping @Sendable (Int, Data, String, String) async throws -> Void,
                     complete: @Sendable () async throws -> CoreJSON,
                     progress: @Sendable (Int) async -> Void) async throws {
-        guard session["object_id"]?.text == object, session["part_bytes"]?.number == Int64(part),
-              session["size_bytes"]?.number == Int64(size), session["sha256_hex"]?.text == hash else { throw invalid }
+        guard session["object_id"]?.text == object, session["part_bytes"]?.number == Int64(part) else { throw invalid }
+        if session["state"]?.text == "expired" { throw FreshCoreError("expired", status: 410) }
+        let open = growing && session["state"]?.text == "uploading"
+        guard !draft || (open && size > 0 && size % part == 0),
+              !growing || size <= (session["max_bytes"]?.number ?? 0),
+              open || (session["size_bytes"]?.number == Int64(size) &&
+                       session["sha256_hex"]?.text == hash) else { throw invalid }
         switch session["state"]?.text {
         case "completed": await progress(size); return
         case "verifying": break
@@ -38,7 +43,7 @@ enum Multipart {
                 var active = 0
                 for n in 1...count {
                     try Task.checkCancellation()
-                    if active == 3, let bytes = try await group.next() {
+                    if active == (growing ? 1 : 3), let bytes = try await group.next() {
                         active -= 1
                         confirmed += bytes
                         await progress(confirmed)
@@ -60,10 +65,10 @@ enum Multipart {
                 }
                 for try await length in group { confirmed += length; await progress(confirmed) }
             }
-        case "expired": throw FreshCoreError("expired", status: 410)
         default: throw invalid
         }
         try Task.checkCancellation()
+        if draft { return }
         let result = try await complete()
         if result["state"]?.text == "verifying" { throw FreshCoreError("verifying", status: 503) }
         guard result["object_id"]?.text == object, result["state"]?.text == "completed",
@@ -129,6 +134,8 @@ struct MultipartService: Sendable {
               opened: @Sendable (String) async throws -> Void,
               progress: @Sendable (Int) async -> Void,
               publishing: @Sendable () async throws -> Void) async throws -> String {
+        let growing = job.growingTarget != nil
+        if growing { guard case .channel = endpoint, job.type == "audio/aac", job.recordingSeconds != nil else { throw Multipart.invalid } }
         let feature = "app-resource-multipart.v1"
         let caps: CoreJSON
         switch endpoint {
@@ -139,10 +146,10 @@ struct MultipartService: Sendable {
             caps = try await endpoint.request("GET", endpoint.channelPath(job.channel) + "/objects/capabilities")
         }
         try Multipart.check(caps["features"]?.values?.first { $0["id"]?.text == feature }, size: job.size)
-        guard try SHA256Hex.ofFile(source) == job.hash else { throw Multipart.invalid }
+        guard try job.isDraft || SHA256Hex.ofFile(source) == job.hash else { throw Multipart.invalid }
         let file = key("transfer-file:" + job.id)
         let upload = key("transfer-upload:" + job.id)
-        let mutation = key("transfer-object:" + job.id)
+        let mutation = key("transfer-object:" + (job.attempt ?? job.id))
         let intent = "transfer-publish:" + job.id
         let name: String
         if case .application(let app) = endpoint {
@@ -160,13 +167,14 @@ struct MultipartService: Sendable {
         if let saved = job.object { object = try CoreValidation.uuid(saved) }
         else {
             let created = try await endpoint.request("POST", base, .object(["client_mutation_id": .string(mutation),
-                "file_name": .string(name), "content_type": .string(job.type), "size_bytes": .integer(Int64(job.size)), "sha256_hex": .string(job.hash)]))
+                "file_name": .string(name), "content_type": .string(job.type), "size_bytes": growing ? .null : .integer(Int64(job.size)),
+                "sha256_hex": growing ? .null : .string(job.hash)]))
             object = try CoreValidation.uuid(created["object_id"]?.text ?? "")
             try await opened(object)
         }
         let path = base + "/" + object
         let session = try await endpoint.request("GET", path)
-        try await Multipart.run(source: source, size: job.size, hash: job.hash, object: object, session: session, put: { n, bytes, hash, checksum in
+        try await Multipart.run(source: source, size: job.size, hash: job.hash, object: object, session: session, growing: growing, draft: job.isDraft, put: { n, bytes, hash, checksum in
             let signed = try await endpoint.request("POST", path + "/parts", .object(["part_number": .integer(Int64(n)),
                 "size_bytes": .integer(Int64(bytes.count)), "sha256_hex": .string(hash)]))
             guard let text = signed["url"]?.text, let url = URL(string: text),
@@ -178,6 +186,7 @@ struct MultipartService: Sendable {
             try await endpoint.request("POST", path + "/complete", .object(["size_bytes": .integer(Int64(job.size)), "sha256_hex": .string(job.hash)]))
         }, progress: progress)
         try Task.checkCancellation()
+        if job.isDraft { return object }
         try await publishing()
         if job.chat {
             let attachment = MessageAttachment(kind: "file", storageObjectId: object, filename: job.name, mimeType: job.type,

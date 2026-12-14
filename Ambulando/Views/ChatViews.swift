@@ -1,5 +1,6 @@
 import AmbulandoCore
 import PhotosUI
+import AVFoundation
 import SwiftUI
 
 /// Scoped to the visible conversation so a focused thread never edits the background channel's composer.
@@ -1250,6 +1251,7 @@ struct Composer: View {
     /// Escape closes the list for the text as it stands; typing more opens it again.
     @State private var dismissedAt: String?
     @State private var attachingFiles = false
+    @State private var backupMode = false
     @State private var publishingAudio = false
     #if os(macOS)
     @State private var showingVoice = false
@@ -1369,26 +1371,41 @@ struct Composer: View {
             Divider().overlay(Amb.border)
             if showingVoice, editing == nil {
                 Group {
-                    #if os(macOS)
-                    MacVoiceRecorderView(recorder: voice, attach: attachVoice)
-                    #else
-                    PhoneVoiceRecorderView(recorder: voice, attach: attachVoice)
-                    #endif
-                    if voice.phase == .review, let clip = voice.clip, let queue = model.transferQueue, queue.supportsAudioNotes {
-                        Button("Publish audio note and request transcription") {
-                            guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target else { return }
-                            publishingAudio = true
-                            Task {
-                                defer { publishingAudio = false }
-                                do {
-                                    try await queue.publishRecording(clip, target: target, duration: voice.elapsed)
-                                    if voice.clip == clip { voice.discard(); showingVoice = false }
-                                } catch { voice.notice = "Could not save the audio note. Your recording is still here." }
+                    if backupMode, let queue = model.transferQueue, queue.supportsAudioNotes,
+                       voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target {
+                        BackupRecordingView(queue: queue, target: target) {
+                            backupMode = false
+                        }.id(target)
+                    } else {
+                        if voice.phase == .idle, let queue = model.transferQueue, queue.supportsAudioNotes {
+                            Button(queue.liveDraft(for: target) == nil ? "Record with private backup…" : "Review private recording…") {
+                                #if os(iOS)
+                                voice.suspend()
+                                #endif
+                                backupMode = true
                             }
                         }
-                        Text("Publishes directly to this conversation. Check upload and transcription in Transfers.").font(.caption)
+                        #if os(macOS)
+                        MacVoiceRecorderView(recorder: voice, attach: attachVoice)
+                        #else
+                        PhoneVoiceRecorderView(recorder: voice, attach: attachVoice)
+                        #endif
+                        if voice.phase == .review, let clip = voice.clip, let queue = model.transferQueue, queue.supportsAudioNotes {
+                            Button("Publish audio note and request transcription") {
+                                guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target else { return }
+                                publishingAudio = true
+                                Task {
+                                    defer { publishingAudio = false }
+                                    do {
+                                        try await queue.publishRecording(clip, target: target, duration: voice.elapsed)
+                                        if voice.clip == clip { voice.discard(); showingVoice = false }
+                                    } catch { voice.notice = "Could not save the audio note. Your recording is still here." }
+                                }
+                            }
+                            Text("Publishes directly to this conversation. Check upload and transcription in Transfers.").font(.caption)
+                        }
+                        Button("Cancel recording") { voice.discard(); showingVoice = false }.padding(.bottom, 8)
                     }
-                    Button("Cancel recording") { voice.discard(); showingVoice = false }.padding(.bottom, 8)
                 }.disabled(publishingAudio)
             }
             if let composer, editing == nil {
@@ -1626,7 +1643,7 @@ struct Composer: View {
         #if os(iOS)
         Button {
             showingVoice.toggle()
-            if showingVoice { voiceOrigin = voiceAuthority; voiceTarget = target }
+            if showingVoice { backupMode = false; voiceOrigin = voiceAuthority; voiceTarget = target }
             else { voice.suspend() }
         } label: {
             Image(systemName: "mic").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
@@ -1639,7 +1656,7 @@ struct Composer: View {
         #if os(macOS)
         Button {
             showingVoice.toggle()
-            if showingVoice { voiceOrigin = voiceAuthority; voiceTarget = target }
+            if showingVoice { backupMode = false; voiceOrigin = voiceAuthority; voiceTarget = target }
             else { voice.discard() }
         } label: {
             Image(systemName: "mic").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
@@ -1972,5 +1989,108 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+private struct BackupRecordingView: View {
+    let queue: TransferQueue
+    let target: ChatTarget
+    let close: () -> Void
+    @Environment(\.scenePhase) private var scene
+    @State private var capture: BackupCapture?
+    @State private var player: AVAudioPlayer?
+    @State private var notice: String?
+    @State private var saving = false
+    @State private var started: Date?
+    @State private var localBytes = 0
+    @State private var discard = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let capture {
+                if let started {
+                    Text("Recording · \(started, style: .timer)")
+                    if let item = queue.liveDraft(for: target) {
+                        Text("\(localBytes / 1048576) MiB local · \(item.confirmed / 1048576) MiB backed up")
+                        if let issue = item.issue { Text(issue).font(.caption) }
+                        if item.state == .failed { Button("Retry backup") { queue.resume(item.id) } }
+                    }
+                } else { Text("Checking microphone and recording format…") }
+                Button("Stop and keep locally") { stop() }
+                    .task {
+                        do {
+                            #if os(iOS)
+                            guard await PhoneAudioCapture.permission() else { throw CocoaError(.userCancelled) }
+                            #else
+                            guard await AVCaptureDevice.requestAccess(for: .audio) else { throw CocoaError(.userCancelled) }
+                            #endif
+                            try Task.checkCancellation()
+                            guard self.capture === capture else { return }
+                            try await capture.start(target: target)
+                            #if os(iOS)
+                            guard scene == .active else { stop(); return }
+                            #endif
+                            started = Date()
+                            while !Task.isCancelled {
+                                try await Task.sleep(for: .seconds(2))
+                                try capture.checkpoint()
+                                if let item = queue.liveDraft(for: target), let url = queue.recordingCopy(item) {
+                                    localBytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? localBytes
+                                }
+                            }
+                        } catch {
+                            if self.capture === capture {
+                                notice = "Recording stopped. Check microphone access and use a 44.1 or 48 kHz input. Any saved audio stays here."
+                                stop()
+                            }
+                        }
+                    }
+            } else if let item = queue.liveDraft(for: target), let url = queue.recordingCopy(item) {
+                Text("Private recording · \(item.confirmed / 1048576) MiB backed up")
+                Text("Publishing shares the recording with this conversation and requests transcription.").font(.caption)
+                HStack {
+                    Button("Play") {
+                        do {
+                            player = try AVAudioPlayer(contentsOf: url)
+                            if player?.play() != true { throw CocoaError(.fileReadCorruptFile) }
+                        } catch { notice = "Could not play the local recording." }
+                    }
+                    Button("Publish audio note") {
+                        player?.stop()
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            do { try await queue.confirmBackup(item.id, target: target); close() }
+                            catch { notice = "Could not prepare this recording. The local file is still in Transfers." }
+                        }
+                    }
+                    Button("Discard", role: .destructive) { discard = true }
+                        .confirmationDialog("Delete this recording and cancel its private backup?", isPresented: $discard) {
+                            Button("Delete recording", role: .destructive) { player?.stop(); queue.cancel(item.id); close() }
+                        }
+                }.disabled(saving || queue.activeRecording == item.id)
+            } else {
+                Text("Use the current system input. Full 8 MiB parts can upload privately before you publish. Keep the local copy. Leaving this view stops recording.")
+                Button("Start recording with private backup") {
+                    notice = nil
+                    localBytes = 0
+                    capture = BackupCapture(queue: queue)
+                }.disabled(queue.activeRecording != nil)
+            }
+            if let notice { Text(notice).font(.caption) }
+            if capture == nil { Button("Back") { close() }.disabled(saving) }
+        }
+        .padding(10)
+        .onDisappear { stop() }
+        #if os(iOS)
+        .onChange(of: scene) { _, phase in if phase != .active, started != nil { stop() } }
+        #endif
+    }
+
+    private func stop() {
+        player?.stop()
+        capture?.stop()
+        capture = nil
+        started = nil
     }
 }

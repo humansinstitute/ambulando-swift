@@ -4,11 +4,12 @@ cd "$(dirname "$0")/../.."
 dir=$(mktemp -d)
 trap 'rm -r -- "$dir"' EXIT
 python3 - "$dir/sample.wav" <<'PYTHON'
-import wave, sys
+import math, struct, wave, sys
 with wave.open(sys.argv[1], 'wb') as stream:
     stream.setparams((1, 2, 44100, 0, 'NONE', 'NONE'))
+    tone = b''.join(struct.pack('<h', int(10000 * math.sin(i * 2 * math.pi * 440 / 44100))) for i in range(44100))
     for _ in range(120):
-        stream.writeframes(bytes(88200))
+        stream.writeframes(tone)
 PYTHON
 cat > "$dir/check.swift" <<'SWIFT'
 import Foundation
@@ -29,7 +30,7 @@ cat >> "$dir/check.swift" <<'SWIFT'
 @main struct Check {
     @MainActor static func main() async throws {
         let resource = try TransferResource(bytes: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]), options: .mappedIfSafe))
-        let loader = MediaLoader(resource: resource, type: "audio/wav")
+        let loader = MediaLoader(resource: resource, type: CommandLine.arguments[2])
         defer { loader.stop() }
         let player = loader.player!
         player.isMuted = true
@@ -48,4 +49,6 @@ cat >> "$dir/check.swift" <<'SWIFT'
 }
 SWIFT
 swiftc -swift-version 6 -parse-as-library "$dir/check.swift" -o "$dir/check"
-"$dir/check" "$dir/sample.wav"
+"$dir/check" "$dir/sample.wav" audio/wav
+afconvert -f adts -d aac -b 64000 "$dir/sample.wav" "$dir/sample.aac"
+"$dir/check" "$dir/sample.aac" audio/aac

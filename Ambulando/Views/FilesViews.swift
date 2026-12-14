@@ -693,7 +693,7 @@ private struct TransferPanel: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(item.name, systemImage: item.downloadId == nil ? "arrow.up.circle" : "arrow.down.circle").lineLimit(2)
                         meter([item])
-                        if let copy = queue.recordingCopy(item) {
+                        if queue.activeRecording != item.id, let copy = queue.recordingCopy(item) {
                             ShareLink(item: copy) { Label("Save recording copy", systemImage: "square.and.arrow.up") }
                             if let status = item.transcription {
                                 Text("Transcription · " + status).font(.caption)
@@ -703,16 +703,22 @@ private struct TransferPanel: View {
                                 }.buttonStyle(.bordered)
                             }
                         }
-                        HStack {
-                            Text(item.issue ?? item.state.rawValue.capitalized).font(.caption)
-                            Spacer()
-                            if item.state == .paused || item.state == .failed || item.state == .retrying {
-                                Button(item.state == .paused ? "Resume" : "Retry") { queue.resume(item.id) }
-                            } else if item.canStop {
-                                Button("Pause") { queue.pause(item.id) }
-                            }
-                            if item.canStop { Button("Cancel", role: .destructive) { queue.cancel(item.id) } }
-                        }.buttonStyle(.bordered)
+                        if item.discardingBackup {
+                            Text(item.issue ?? "Cancelling private backup…").font(.caption)
+                        } else if item.isDraft {
+                            Text(item.issue ?? "Private draft · Open the original conversation’s microphone to review or discard.").font(.caption)
+                        } else {
+                            HStack {
+                                Text(item.issue ?? item.state.rawValue.capitalized).font(.caption)
+                                Spacer()
+                                if item.state == .paused || item.state == .failed || item.state == .retrying {
+                                    Button(item.state == .paused ? "Resume" : "Retry") { queue.resume(item.id) }
+                                } else if item.canStop {
+                                    Button("Pause") { queue.pause(item.id) }
+                                }
+                                if item.canStop { Button("Cancel", role: .destructive) { queue.cancel(item.id) } }
+                            }.buttonStyle(.bordered)
+                        }
                     }.padding(.vertical, 5)
                 }
             }
