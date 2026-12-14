@@ -412,8 +412,10 @@ public final class ManagedProcess: @unchecked Sendable {
 /// 2. Kernel-level outbound network denial when direct internet permission is OFF/expired/revoked (loopback gateway stays open)
 /// 3. Kernel-level write denial for folders granted as `read_only`
 public enum MinimalKernelPolicy {
-    private static func quote(_ path: String) -> String {
-        "\"" + canonicalFilesystemPath(path)
+    private static func quote(_ path: String) -> String { literal(canonicalFilesystemPath(path)) }
+
+    private static func literal(_ path: String) -> String {
+        "\"" + path
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
@@ -423,7 +425,7 @@ public enum MinimalKernelPolicy {
         readOnlyFolders: [String],
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
-        installedCLI: BYOCLIKind? = nil,
+        trustedClaude: Bool = false,
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
         var lines: [String] = [
@@ -452,9 +454,12 @@ public enum MinimalKernelPolicy {
         for path in protectedPaths {
             lines.append("(deny file-read* file-write* (subpath \(quote(path))))")
         }
-        // Claude and its descendants use the login session's normal service ACLs.
-        // Direct file access stays denied above for every provider.
-        if installedCLI != .claudeCode {
+        // Only Apple's security tool in the trusted process tree needs this file.
+        // Never follow a redirected login database into a different protected path.
+        let database = canonicalFilesystemPath(realHome) + "/Library/Keychains/login.keychain-db"
+        if trustedClaude && canonicalFilesystemPath(database) == database {
+            lines.append(#"(allow file-read-data file-read-metadata (require-all (literal \#(literal(database))) (process-path "/usr/bin/security")))"#)
+        } else {
             lines.append("(deny mach-lookup (global-name-regex #\".*[Ss]ecurity.*\") (global-name-regex #\".*[Kk]eychain.*\"))")
         }
 

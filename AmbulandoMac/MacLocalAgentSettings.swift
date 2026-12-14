@@ -810,7 +810,7 @@ private struct MacTrustedAuthors: View {
 extension BYOCLIKind {
     var accessNotice: String {
         if self == .claudeCode {
-            return "Claude and its subprocesses have network access and can use your Mac’s Keychain services under normal macOS permissions. Access can extend beyond Claude’s sign-in. Standard installs also run your login shell startup files. Choose only a trusted executable."
+            return "Claude and its subprocesses have network access. Recognized installs run your login shell startup files. Claude and its descendants can use Keychain services beyond sign-in under macOS permissions. Only /usr/bin/security in that process tree can read the encrypted login.keychain-db file. Direct Keychain file writes stay blocked. Unrecognized paths get no Keychain exception."
         }
         return "Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access."
     }

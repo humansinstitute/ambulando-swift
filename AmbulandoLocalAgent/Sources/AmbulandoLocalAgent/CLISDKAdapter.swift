@@ -151,14 +151,16 @@ public actor CLISDKAdapter {
         }
 
         // Preserve broad CLI execution & CLI's own auth, while protecting Keychain files/human vault and read-only folders.
-        let profile = MinimalKernelPolicy.seatbeltProfile(
-            internetAllowed: true,
-            readOnlyFolders: protected,
-            hostPrivateRoot: hostPrivateRoot.path,
-            writeRoots: writeRoots,
-            installedCLI: kind,
-            realHome: home
-        )
+        func policy(trustedClaude: Bool) -> String {
+            MinimalKernelPolicy.seatbeltProfile(
+                internetAllowed: true,
+                readOnlyFolders: protected,
+                hostPrivateRoot: hostPrivateRoot.path,
+                writeRoots: writeRoots,
+                trustedClaude: trustedClaude,
+                realHome: home
+            )
+        }
         var env: [String: String] = [
             "HOME": home,
             "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -175,7 +177,7 @@ public actor CLISDKAdapter {
                 if let value = ProcessInfo.processInfo.environment[key], value.hasPrefix("/") { env[key] = value }
             }
             loginLoaded = false
-            if let probe = try? login.probe(profile: profile, base: env) {
+            if let probe = try? login.probe(profile: policy(trustedClaude: false), base: env) {
                 activeProcess = probe
                 let values = await login.read(probe)
                 activeProcess = nil
@@ -192,6 +194,9 @@ public actor CLISDKAdapter {
         }
         // Keep the launcher symlink's directory so npm shebangs use the same Node installation.
         let bin = (executable as NSString).deletingLastPathComponent
+        // Revalidate after startup files and active NVM selection. Launch the checked target.
+        let target = kind == .claudeCode ? login?.trustedTarget(executable) : nil
+        let profile = policy(trustedClaude: target != nil)
         let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
         if kind == .claudeCode {
             let source: RuntimeEvent.Reason = loginLoaded.map { $0 ? .login_shell : .login_fallback } ?? .limited_environment
@@ -213,7 +218,7 @@ public actor CLISDKAdapter {
         }
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
-            arguments: ["-p", profile, executable] + args,
+            arguments: ["-p", profile, target ?? executable] + args,
             environment: env,
             directory: canonicalFilesystemPath(workDir)
         )

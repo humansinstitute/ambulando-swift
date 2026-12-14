@@ -51,6 +51,8 @@ struct CLISDKAdapterTests {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try Data("fixture".utf8).write(to: dir.appendingPathComponent("probe"))
         }
+        let fakeDB = home.appendingPathComponent("Library/Keychains/login.keychain-db")
+        try Data("synthetic".utf8).write(to: fakeDB)
         func execute(_ path: String, _ args: [String]) throws -> Int32 {
             let process = Process()
             process.currentDirectoryURL = home
@@ -71,17 +73,19 @@ struct CLISDKAdapterTests {
         """.write(to: home.appendingPathComponent("lookup.c"), atomically: true, encoding: .utf8)
         try #require(try execute("/usr/bin/clang", ["lookup.c", "-o", "lookup"]) == 0)
         let (result, _) = try await run(kind: .claudeCode, script: """
-        "\(home.path)/lookup" || exit 42
-        echo '{"type":"result","result":"service reachable"}'
+        "\(home.path)/lookup" && exit 42
+        echo '{"type":"result","result":"override blocked"}'
         """)
-        #expect(result.text == "service reachable")
+        #expect(result.text == "override blocked")
 
         for kind in [nil] + BYOCLIKind.allCases.map(Optional.some) {
             let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true,
                 readOnlyFolders: [home.appendingPathComponent("readonly").path],
                 hostPrivateRoot: home.appendingPathComponent("private").path,
-                installedCLI: kind, realHome: home.path)
+                trustedClaude: kind == .claudeCode, realHome: home.path)
             let script = """
+            if cat Library/Keychains/login.keychain-db >/dev/null 2>&1; then exit 5; fi
+            if (echo change > Library/Keychains/login.keychain-db) 2>/dev/null; then exit 6; fi
             for dir in "$@"; do
                 if [ "$dir" != readonly ] && cat "$dir/probe" >/dev/null 2>&1; then exit 3; fi
                 if (echo change > "$dir/probe") 2>/dev/null; then exit 4; fi
@@ -93,6 +97,32 @@ struct CLISDKAdapterTests {
             let status = try execute("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script, "probe"] + files)
             #expect(status == (kind == .claudeCode ? 0 : 1))
         }
+
+        // A login startup file can retarget the launcher after initial discovery.
+        let bin = home.appendingPathComponent(".local/bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let cli = bin.appendingPathComponent("claude")
+        let replacement = home.appendingPathComponent(".local/unrelated")
+        try """
+        #!/bin/sh
+        "\(home.path)/lookup" && exit 45
+        echo '{"type":"result","result":"restricted"}'
+        """.write(to: replacement, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: replacement.path)
+        try fm.copyItem(at: replacement, to: cli)
+        try """
+        "\(home.path)/lookup" && exit 46
+        /bin/ln -sf "$HOME/.local/unrelated" "$HOME/.local/bin/claude"
+        """.write(to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        let login = ClaudeLogin(home: home.path, user: "fixture", shell: "/bin/zsh")
+        #expect(login.installed(cli.path))
+        let vault = home.appendingPathComponent("private")
+        let db = try LocalAgentDatabase(path: vault.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: vault, login: login)
+        let output = try await adapter.run(jobId: "swap", kind: .claudeCode, executableOverride: cli.path,
+                                           prompt: "fixture", workDir: home.path, readOnlyFolders: [])
+        #expect(!login.installed(cli.path))
+        #expect(output.text == "restricted")
     }
 
     @Test func nvmDiscoveryLaunchAndManualReset() async throws {
@@ -242,17 +272,40 @@ struct CLISDKAdapterTests {
         #expect(updates.dropFirst().allSatisfy { $0 == LocalAgentProgress.thinking.text })
     }
 
-    @Test func missingKeychainItemUnderClaudePolicy() async throws {
-        // No password request, no item created, only the exit status crosses the test boundary.
-        let name = "ambulando-negative-" + UUID().uuidString
-        let command = "/usr/bin/security find-generic-password -s " + name + " -a " + name + " >/dev/null 2>&1"
-        let plain = try ManagedProcess.launch(executable: "/bin/sh", arguments: ["-c", command],
-            environment: ["PATH": "/usr/bin:/bin"], directory: "/")
-        plain.closeInput()
-        let expected = await plain.wait()
-        #expect(expected == 44) // errSecItemNotFound
-        let (result, _) = try await run(kind: .claudeCode, script: command)
-        #expect(result.exitCode == expected)
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["AMBULANDO_TEST_LOGIN_FIXTURE"] == "1"))
+    func disposableLoginLookup() throws {
+        let service = UUID().uuidString, account = UUID().uuidString, password = UUID().uuidString
+        let item = ["-s", service, "-a", account]
+        func security(_ args: [String], profile: String? = nil) throws -> (Int32, String) {
+            let p = Process()
+            let output = Pipe()
+            p.standardOutput = output
+            p.standardError = FileHandle.nullDevice
+            p.executableURL = URL(fileURLWithPath: profile == nil ? "/usr/bin/security" : "/usr/bin/sandbox-exec")
+            p.arguments = (profile.map { ["-p", $0, "/bin/sh", "-c", #"/usr/bin/security "$@"; exit $?"#, "fixture"] } ?? []) + args
+            try p.run()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+        let lookup = ["find-generic-password"] + item + ["-w"]
+        try #require(try security(["add-generic-password"] + item + ["-w", password]).0 == 0)
+        defer {
+            let deleted = try? security(["delete-generic-password"] + item)
+            #expect(deleted?.0 == 0)
+            let gone = try? security(lookup)
+            #expect(gone?.0 == 44)
+        }
+        let home = try #require(ClaudeLogin.current?.home)
+        func profile(_ trusted: Bool) -> String {
+            MinimalKernelPolicy.seatbeltProfile(internetAllowed: true, readOnlyFolders: [],
+                hostPrivateRoot: home + "/private-fixture", trustedClaude: trusted, realHome: home)
+        }
+        let current = profile(true)
+        let old = current.split(separator: "\n").filter { !$0.contains("process-path") }.joined(separator: "\n")
+        try #require(try security(lookup).1 == password + "\n")
+        #expect(try security(lookup, profile: old).0 == 44)
+        #expect(try security(lookup, profile: profile(false)).0 != 0)
+        #expect(try security(lookup, profile: current).1 == password + "\n")
     }
 
     @Test func emptyLoginConfigWithStartupChatter() async throws {
@@ -264,7 +317,7 @@ struct CLISDKAdapterTests {
             to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
         let login = ClaudeLogin(home: home.path, user: "fixture", shell: "/bin/zsh")
         let profile = MinimalKernelPolicy.seatbeltProfile(internetAllowed: true, readOnlyFolders: [],
-            hostPrivateRoot: home.path + "/vault", installedCLI: .claudeCode, realHome: home.path)
+            hostPrivateRoot: home.path + "/vault", realHome: home.path)
         let probe = try #require(try login.probe(profile: profile, base: ["HOME": home.path, "PATH": "/bin:/usr/bin"]))
         let values = await login.read(probe)
         #expect(values?.keys.sorted() == ["PATH"])
@@ -314,6 +367,11 @@ struct CLISDKAdapterTests {
         """.write(to: cli, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
         try fm.createSymbolicLink(atPath: bin.appendingPathComponent("node").path, withDestinationPath: "/usr/bin/true")
+        let package = home.appendingPathComponent(".nvm/versions/node/v22.1.0/lib/node_modules/@anthropic-ai/claude-code/cli.js")
+        try fm.createDirectory(at: package.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: cli, to: package)
+        try fm.createSymbolicLink(at: cli, withDestinationURL: package)
+        #expect(login.trustedTarget(cli.path) == canonicalFilesystemPath(package.path))
         let workspace = home.appendingPathComponent("work")
         try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         let untrusted = workspace.appendingPathComponent("claude")
