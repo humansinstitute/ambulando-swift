@@ -1,33 +1,56 @@
 # Account agents on Mac
 
-Choose **Agents → My agents** for private account snapshots. Select a row and use **Overview → Edit** to edit it inline. An unlocked Mac app polls the selected account’s NStack origin every 15 seconds and publishes a heartbeat every 60 seconds while the helper is reachable. Each row uses the service snapshot timestamp. After 180 seconds without a heartbeat the host appears offline. Closing the app, locking the account or changing service stops that account’s work. The helper never receives the account secret. It seals its instructions and receipt with AES-GCM using a per-agent key in the encrypted helper vault. The existing local profile remains the agent’s signed kind-0 metadata.
+Agents shows one row per agent public key. Rows merge three local sources: agents verified by this Mac's helper, account agents read from private records for the selected NStack origin and account, and agents installed in the current workspace. Use the **Show** menu to choose **All**, **Mine**, **This device** or **Workspace**. Search matches names, about text, machines and workspace capabilities. Each row shows the existing avatar (HTTPS only), status and sources (`This Mac`, host machine, `Mine`, `Workspace`). The list renders cached records first. Network work runs in the account sync loop.
+
+The detail shows **Overview**, **Access**, **Activity** and **Advanced** according to authority and capability. Overview and Advanced are always available. Access and Activity require a linked local agent or a workspace installation. Workspace Access lists the capabilities granted by the workspace and its Autopilot connection. It also includes the inbox-update permission for fresh workspaces. Removing an agent from a workspace removes only its workspace row and access. Its account profile and local settings stay unchanged.
+
+An unlocked Mac app polls the selected account every 15 seconds. It publishes a heartbeat every 60 seconds while the helper is reachable. After 180 seconds without a heartbeat the host appears offline. Closing the app, locking the account or changing service stops that account's work and clears the roster. The helper never receives the account secret. It seals instructions and receipts with AES-GCM using a per-agent key in the encrypted helper vault. The local profile remains the agent's locally signed kind-0 metadata.
 
 ## Ownership and settings
 
-An existing enrolment must belong to the same agent and list the account first among trusted authors. All enrolments must agree on that owner and one must match the selected service. An agent without enrolments requires **Link to my account** on the host Mac. Once recorded, the local binding cannot be replaced through sync. Other trusted authors and workspace members have no account editing authority.
+An enrolment must belong to the same agent and list the account first among trusted authors. All enrolments must agree on that owner, and one must match the selected service. An agent without enrolments requires **Link to my account** on the host Mac. Once recorded, the local binding cannot be replaced through sync. Workspace membership, other trusted authors and workspace identity grant no account editing authority.
 
-Only name, display name, about and instructions can change. Keep credentials out of these fields. The helper merges the profile into locally stored metadata, preserves the picture and other fields, and signs it locally. This path does not publish to public relays. Instructions are prepended to new tasks in both runners. An edit cannot change provider, model, keys, folders, internet access or trusted authors.
+Only name, display name, about and instructions can change. Keep credentials out of these fields; secret-shaped values are refused. The helper merges the profile into local metadata, preserves the picture and every other field, and signs it locally. Nothing is published to public relays. Instructions are prepended to new tasks. An edit cannot change provider, model, keys, folders, internet access or trusted authors.
+
+## Private records v2
+
+Namespace `ambulando-agents-v2` at `/api/v4/user/private/ambulando-agents-v2`. It uses the same NIP-98 signing, NIP-44 v2 self-encryption, paging and `expected_revision` compare-and-set as v1. Plaintext is the existing `AccountAgent` JSON with the v1 fields and types unchanged and `v = 1`. No field is added.
+
+| Slot | Key | Written by | Meaning |
+| --- | --- | --- | --- |
+| Host snapshot and receipt | `s_` + first 60 lowercase hex of SHA-256(UTF-8 host hex + agent hex) | Host Mac | Verified host binding, current profile, base, and `status` `online`, `offline`, `applied`, `conflict` or `rejected` with the echoed `request` |
+| Desired profile | `p_` + first 60 lowercase hex of SHA-256(UTF-8 lowercase agent hex) | Owner clients | One per agent. `status = pending`, a fresh `request` UUID, `base` from the target `s_`, and `host` naming the target host |
+
+Host ID is SHA-256 of the persisted device ID; agent ID is its public key hex. Interoperability vectors live in [fixtures/agents/ambulando-agents-v2.json](fixtures/agents/ambulando-agents-v2.json). Swift tests consume these vectors, and Android and web tests should use them as well.
+
+- **Support signal:** the host creates the initial `s_` only once its helper reports a separate v2 revision counter. `p_` appears on the first edit. A `p_` never duplicates per host.
+- **Edit authority:** a client offers editing only when exactly one verified `s_` for the agent exists in a fresh or cached v2 read, the host has not withdrawn it (`status = offline`), no earlier edit awaits a receipt and no legacy draft needs review. Without a v2 read or cache, v1 editing is not offered either.
+- **Status:** **Pending** applies until the target host's `s_` echoes the `p_` request. A receipt then shows **Up to date**, **Conflict** for `conflict`, or **Failed** for `rejected`. **Conflict** also applies when another editor took the revision first or the `p_` targets a host that no longer reports the agent. Conflicts never overwrite. Review shows the current host profile and can load the conflicting fields into a new draft.
+- **Withdrawal and stale bindings:** after a complete verified helper read, a host writes `offline` to its `s_` for agents it no longer runs for this account. A host applies a `p_` only when `host` and `agent` match its own binding. Failed or partial verification never withdraws a host.
+- **Partitioning:** cache and queued ciphertext are partitioned by origin, namespace and account. v1 and v2 never share local files.
+
+## Migration from v1
+
+v1 (`ambulando-agents-v1`, per-host `s_` and `e_`) remains a read fallback for hosts that have not upgraded. A row from v1 is labelled as using the previous record format.
+
+- **Revision namespaces:** v1 `e_` and v2 `p_` revisions both start at 1. The helper receipt keeps separate counters, requests and results for each namespace. A helper that has applied v1 revision 5 still applies v2 revision 1. Receipts sealed by earlier helpers decode with a zero v2 counter.
+- **Host move:** in the first poll with v2 support, the host still applies any pending v1 edit through the base check. It then moves to v2. It never creates a v1 slot for an agent that has none. An existing v1 snapshot is marked `offline` once, so old clients see that the host is no longer live.
+- **Old Mac clients:** old clients can still write `e_`. After migration the helper records `rejected` without applying it. The host echoes that request in the v1 `s_`, so the old client stops showing the edit as pending. Desired v2 settings are unchanged.
+- **Local v1 drafts:** v1 drafts queued on this Mac are delivered only while no v2 host is known for the agent. Otherwise they stay local. The agent shows **Conflict**, and editing stays blocked until **Review as new edit** or **Discard**. Reviewing seeds a new v2 draft. The v1 draft is removed only after the v2 draft is saved durably. Nothing is converted or written to both namespaces automatically.
+
+## Delivery and offline behaviour
+
+An editor freezes the host base and next `p_` revision when it opens. The local queue stores the sealed draft and a fresh request UUID before delivery. Each pass reads every page of both namespaces, with v2 first, before sending. A lost response is recognised on readback by its request. Competing writes remain conflicts until the local draft is discarded. A delivered draft remains **Pending** until the host receipt arrives. The helper compares base, profile event, instructions and generation inside one SQLite transaction. It stores the result and receipt together, so a replayed revision cannot apply twice.
 
 ## Checking a local agent on Mac
 
-**On this Mac** uses the local helper. **My agents** uses account snapshots, which can remain visible when the helper is offline. A successful connection only establishes that the helper answers. The app checks the signed-in account against each agent before it shows local controls. A local row must match both the helper record ID and the verified public key.
-
-If verification fails, check the selected account and service, unlock the original login Keychain and choose **Retry verification**. This repeats the account check. It cannot supply missing signing keys or bypass access checks. If the helper cannot start, check the signing mode and [helper vault recovery](mac-local-agent.md#helper-vault-recovery) before attempting changes. Keep the original agent folders, database and Keychain entries in place.
-
-After verification recovers, the app attempts a fresh heartbeat for each returning local agent on the next successful account sync. An unchanged roster does not require rebuilding the view. The Mac page shares one liveness clock and keeps both panes in a single SwiftUI layout.
-
-## Private records
-
-The Mac uses direct NIP-98 requests to the account-private records API with namespace `ambulando-agents-v1`. The legacy signed array in OwnedAgentEdit is a prototype and is never sent. A slot begins with `s_` for a heartbeat or `e_` for an edit and ends with the first 60 lowercase hex characters of SHA-256 over the concatenated host and agent hex strings. The Mac host ID is SHA-256 of the persisted device ID. The agent ID is its existing public key.
-
-Each slot holds a self-encrypted NIP-44 v2 UTF-8 object carrying v, owner, key, revision, host, agent, name, displayName, about, instructions, base, status, request and machine. The decimal string revision must match the service record. Local cache and queued ciphertext are partitioned by origin, namespace and account. No workspace key or plaintext fallback is used.
-
-An editor freezes the snapshot base and next edit revision when it opens. The local queue stores a fresh request UUID before attempting delivery. Every pass reads all pages before sending. After a lost response the same request is recognised on readback. A competing write stays in conflict until the local draft is discarded. A successful upload remains pending until the host echoes the request. The helper compares the base against the local profile event, instructions and generation inside a SQLite transaction. It stores the result and receipt together. Replayed revisions cannot apply twice. A local change leaves the host settings intact and returns conflict. Review shows the current profile first and offers to load the conflicting fields into a new draft.
+A successful connection only establishes that the helper answers. Before showing local controls, the app verifies the signed-in account against each agent. A local row must match both the helper record ID and the verified public key. If verification fails, check the selected account and service, unlock the original login Keychain and choose **Retry verification**. Retrying cannot supply missing keys or bypass access checks. If the helper cannot start, see [helper vault recovery](mac-local-agent.md#helper-vault-recovery). Keep original agent folders, database and Keychain entries in place.
 
 ## Checks
 
-Run the Swift package tests filtered to AgentMailboxTests and LocalAgentProfileTests. The optional live test uses a disposable signer and synthetic settings when AMBULANDO_TEST_PRIVATE_ORIGIN is set to an authorised test origin. That service retains two opaque slots because the contract has no delete operation.
+- `cd AmbulandoCore && swift test --filter AgentMailbox` covers v1 mailbox behaviour and v2 interoperability vectors. It also covers the offline, reconnect and pending path, conflicting editors, gated legacy drafts, partitioning, locking, roster guards and unified merge, filters and sections.
+- `cd AmbulandoLocalAgent && swift test --filter LocalAgentProfileTests` covers helper ownership, conflict, replay, the v1/v2 revision namespace, the legacy edit gate after migration and decoding of receipts sealed before v2.
+- Build `AmbulandoMacTest`. Copy `Ambulando Test` and `Ambulando Test.debug.dylib` to a scratch folder, sign them ad hoc, and run `-AmbulandoMacAccountAgentsCheck -AmbulandoMailboxFixture`. The offline check uses a namespaced in-memory service and a real loopback helper with in-memory secrets. It covers host migration from an existing v1 snapshot, absence of new v1 slots, an old client edit being rejected without applying, and helper verification failures that do not withdraw. It also covers unchanged polls during resizing without invalidating the unified roster, pending without host, acknowledgement and profile readback, stale editor conflict, withdrawal blocking edits, and clearing on sign-out.
+- The optional live variant (`AMBULANDO_TEST_PRIVATE_ORIGIN`) uses a disposable signer and synthetic settings. The contract has no delete operation, so the service retains the opaque slots.
 
-Run a standalone, ad hoc signed copy of the Mac Test executable alongside its debug dylib with `-AmbulandoMacAccountAgentsCheck -AmbulandoMailboxFixture` for an offline check with an in-memory transport. The embedded test host needs the same home directory access as the standalone helper. The sandboxed app cannot run this particular fixture in-process.
-
-For a full Debug smoke check, set the same test origin and run the built Mac executable with `-AmbulandoMacAccountAgentsCheck`. The check uses temporary storage, two mailbox clients, a real loopback helper with in-memory secrets and a SwiftUI roster. The offline check exercises missing and stale helper descriptors, an empty roster, invalid identity, reconnection and repeated window resizing during unchanged polls. It verifies pending delivery with the host absent, helper profile readback, acknowledgement, stale editor conflict and clearing the roster on sign-out. It does not exercise an installed login item or production Keychain.
+The checks do not exercise an installed login item, the production Keychain or a live NStack instance. Android, web and iPhone parity is tracked on the feature task.

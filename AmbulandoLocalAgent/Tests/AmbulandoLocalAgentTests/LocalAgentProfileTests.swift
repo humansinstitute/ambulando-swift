@@ -181,3 +181,103 @@ extension LocalAgentProfileTests {
         await registry.shutdownAll()
     }
 }
+
+extension LocalAgentProfileTests {
+    /// v1 `e_` and v2 `p_` slots each start at revision 1. A helper that already applied
+    /// v1 revision 5 must still apply v2 revision 1, and must not apply later v1 edits.
+    func testV2RevisionNamespaceAndLegacyGate() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
+        let agent = engine.identity.publicKeyHex
+        let owner = String(repeating: "3", count: 64)
+        func command(_ edit: AgentSettings? = nil, link: Bool = false, _ namespace: String? = nil) -> SettingsCommand {
+            SettingsCommand(owner: owner, origin: "https://a.test", agent: agent, link: link, edit: edit, namespace: namespace)
+        }
+        func run(_ value: SettingsCommand) async throws -> AgentSettings {
+            let result = try await engine.accountSettings(value)
+            return try XCTUnwrap(result)
+        }
+        let linked = try await run(command(link: true))
+        XCTAssertEqual(linked.profileRevision, 0)
+        XCTAssertEqual(linked.migrated, false)
+        var legacy = linked
+        legacy.name = "Legacy"
+        legacy.status = "pending"
+        legacy.request = UUID().uuidString
+        legacy.revision = 5
+        let v1 = try await run(command(legacy))
+        XCTAssertEqual(v1.status, "applied")
+        XCTAssertEqual(v1.revision, 5)
+
+        let read = try await run(command(nil, link: false, "v2"))
+        XCTAssertEqual(read.revision, 0)
+        XCTAssertEqual(read.migrated, true)
+        XCTAssertEqual(read.base, v1.base)
+        var desired = read
+        desired.name = "Unified"
+        desired.instructions = "Private v2"
+        desired.status = "pending"
+        desired.request = UUID().uuidString
+        desired.revision = 1
+        let applied = try await run(command(desired, link: false, "v2"))
+        XCTAssertEqual(applied.status, "applied")
+        XCTAssertEqual(applied.request, desired.request)
+        XCTAssertEqual(applied.name, "Unified")
+        XCTAssertEqual(applied.revision, 1)
+
+        // An old Mac client keeps writing v1 with its own base. It is receipted, never applied.
+        var late = legacy
+        late.base = applied.base
+        late.name = "Old client"
+        late.request = UUID().uuidString
+        late.revision = 6
+        let gated = try await run(command(late))
+        XCTAssertEqual(gated.status, "rejected")
+        XCTAssertEqual(gated.request, late.request)
+        XCTAssertEqual(gated.name, "Unified")
+        let after = try await run(command(nil, link: false, "v2"))
+        XCTAssertEqual(after.request, desired.request)
+        XCTAssertEqual(after.status, "applied")
+        XCTAssertEqual(after.base, applied.base)
+
+        // Stale v2 base conflicts and keeps host settings; replay of an earlier revision is ignored.
+        var stale = desired
+        stale.base = read.base
+        stale.request = UUID().uuidString
+        stale.revision = 2
+        let conflict = try await run(command(stale, link: false, "v2"))
+        XCTAssertEqual(conflict.status, "conflict")
+        XCTAssertEqual(conflict.instructions, "Private v2")
+        let replay = try await run(command(desired, link: false, "v2"))
+        XCTAssertEqual(replay.request, stale.request)
+        do {
+            _ = try await engine.accountSettings(command(nil, link: false, "v3"))
+            XCTFail("Unknown namespace accepted")
+        } catch {}
+    }
+}
+
+import CryptoKit
+
+extension LocalAgentProfileTests {
+    /// A receipt sealed by build 270 (no v2 fields) keeps its v1 revision and gains a zero v2 counter.
+    func testLegacyReceiptUpgradesWithoutReset() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let agent = engine.identity.publicKeyHex
+        let owner = String(repeating: "4", count: 64)
+        let key = SymmetricKey(size: .bits256)
+        try secrets.insert(service: LocalAgentHostEngine.receiptService, account: agent, data: key.withUnsafeBytes { Data($0) })
+        let legacy = #"{"owner":"\#(owner)","origin":"https:\/\/a.test","agent":"\#(agent)","instructions":"Keep","generation":"\#(UUID().uuidString)","revision":7,"request":"\#(UUID().uuidString)","status":"applied"}"#
+        let sealed = try AES.GCM.seal(Data(legacy.utf8), using: key, authenticating: Data(agent.utf8)).combined
+        try engine.db.saveJSON(XCTUnwrap(sealed), key: "account-settings-v1")
+        let v1 = try await engine.accountSettings(.init(owner: owner, origin: "https://a.test", agent: agent, link: false, edit: nil))
+        XCTAssertEqual(v1?.revision, 7)
+        XCTAssertEqual(v1?.instructions, "Keep")
+        XCTAssertEqual(v1?.profileRevision, 0)
+        XCTAssertEqual(v1?.migrated, false)
+    }
+}

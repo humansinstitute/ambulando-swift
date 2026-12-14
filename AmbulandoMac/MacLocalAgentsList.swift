@@ -36,7 +36,7 @@ enum MacAgentTab: String, CaseIterable {
 
 struct MacAgentSelection: Hashable {
     enum Source: Hashable {
-        case local(String), account(String), workspace(String), activity
+        case agent(String), local(String), account(String), workspace(String), activity
     }
     let account: String?
     let workspace: String
@@ -56,13 +56,17 @@ struct MacLocalAgentsSection: View {
     let query: String
     let selected: MacAgentSelection.Source?
     let select: (MacAgentSelection.Source) -> Void
+    /// The unified roster renders rows itself; this section then shows only helper state.
+    var showsRows = true
     @State private var hovered: String?
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
-                .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            if showsRows || agent.reachability != .connected || ui.accountAgents.verification != .verified {
+                Text(agent.device.map { "On this Mac · \($0.name)" } ?? "On this Mac")
+                    .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            }
             if agent.reachability != .connected { helperCard }
             else if ui.accountAgents.verification == .checking && visible.isEmpty {
                 Text("Checking local agents…").font(.caption)
@@ -73,11 +77,11 @@ struct MacLocalAgentsSection: View {
                 Text("Some local agents could not be verified for this account. Check the signed-in account and helper Keychain access.")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
                 Button("Retry verification") { ui.accountAgents.requestRefresh() }
-            } else if visible.isEmpty { emptyCard }
+            } else if visible.isEmpty && showsRows { emptyCard }
             if ui.accountAgents.verification == .verified && visible.isEmpty && agent.state == nil && (agent.optedIn || agent.registrationStatus == .enabled) {
                 Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
             }
-            if !visible.isEmpty {
+            if !visible.isEmpty && showsRows {
                 VStack(spacing: 0) {
                     ForEach(Array(visible.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.deviceName.localizedCaseInsensitiveContains(query) }.enumerated()), id: \.element.id) { index, row in
                         if index > 0 { Divider().padding(.leading, 60) }
@@ -182,10 +186,17 @@ struct MacLocalAgentsSection: View {
         return agent.optedIn ? nil : "Turn on agents to run them on this Mac."
     }
 
-    private func status(_ row: LocalAgentSummary) -> String {
-        if row.desiredState == .stopped { return "Stopped" }
-        switch row.connectionState {
-        case .connected: return row.lastError == nil ? "Running" : "Error"
+    private func status(_ row: LocalAgentSummary) -> String { row.statusLabel }
+
+    private func color(_ row: LocalAgentSummary) -> Color { MacAgentStatusColor.of(row.statusLabel) }
+
+}
+
+extension LocalAgentSummary {
+    var statusLabel: String {
+        if desiredState == .stopped { return "Stopped" }
+        switch connectionState {
+        case .connected: return lastError == nil ? "Running" : "Error"
         case .connecting: return "Starting"
         case .reconnecting: return "Reconnecting"
         case .offline: return "Offline"
@@ -193,11 +204,113 @@ struct MacLocalAgentsSection: View {
         case .stopped: return "Stopped"
         }
     }
+}
 
-    private func color(_ row: LocalAgentSummary) -> Color {
-        switch status(row) { case "Running": Amb.success; case "Error": Amb.destructive; case "Starting", "Reconnecting": Amb.warning; default: Amb.mutedForeground }
+enum MacAgentStatusColor {
+    static func of(_ label: String) -> Color {
+        switch label {
+        case "Running", "Online", "Working": Amb.success
+        case "Error", "Conflict", "Failed": Amb.destructive
+        case "Starting", "Reconnecting", "Pending", "Setup needed": Amb.warning
+        default: Amb.mutedForeground
+        }
+    }
+}
+
+extension MacUI {
+    /// Local helper rows visible for the signed-in account, as unified-roster sources.
+    func localAgentSources(account: String?, sample: Bool) -> [(agent: String, source: LocalAgentSource)] {
+        guard sample || (account != nil && accountAgents.account == account) else { return [] }
+        return localAgent.agents.compactMap { row in
+            let linked = sample || accountAgents.linked[row.id] == row.agentNpub
+            guard linked || accountAgents.unbound[row.id] == row.agentNpub,
+                  let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: row.agentNpub) else { return nil }
+            return (key, LocalAgentSource(id: row.id, name: row.name, deviceName: row.deviceName, status: row.statusLabel,
+                                          picture: row.picture, linked: linked))
+        }
+    }
+}
+
+/// One rich row per agent public key, filtered and searched locally.
+struct MacUnifiedAgentList: View {
+    @Environment(MacUI.self) private var ui
+    @Environment(AppModel.self) private var model
+    let rows: [UnifiedAgent]
+    let filter: AgentFilter
+    let query: String
+    let now: Date
+    let selected: String?
+    let select: (String) -> Void
+    @State private var hovered: String?
+
+    var body: some View {
+        let visible = rows.filter { $0.matches(filter) && $0.matches(query: query) }
+        VStack(alignment: .leading, spacing: 0) {
+            if visible.isEmpty {
+                Text(rows.isEmpty ? "No agents yet." : "No agents match.").font(.amb(.footnote))
+                    .foregroundStyle(Amb.mutedForeground).padding(12)
+            }
+            ForEach(Array(visible.enumerated()), id: \.element.id) { index, row in
+                if index > 0 { Divider().padding(.leading, 60) }
+                rowView(row)
+            }
+        }
+        .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusPanel))
+        .overlay(RoundedRectangle(cornerRadius: Amb.radiusPanel).stroke(Amb.border))
     }
 
+    private func rowView(_ row: UnifiedAgent) -> some View {
+        let status = row.status(now: now)
+        return Button { select(row.id) } label: {
+            HStack(alignment: .top, spacing: 12) {
+                MacAgentAvatar(id: row.id, name: row.name, picture: row.picture, size: 36)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.name).font(.amb(.subheadline).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
+                    if !status.isEmpty {
+                        Text(status).font(.caption.bold()).foregroundStyle(MacAgentStatusColor.of(status))
+                    }
+                    Text(badges(row)).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).lineLimit(1)
+                    if let local = row.local, !local.linked,
+                       let summary = ui.localAgent.agents.first(where: { $0.id == local.id }) {
+                        Button("Link to my account") { Task { await ui.accountAgents.link(summary, model: model); select(row.id) } }
+                            .controlSize(.small)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(selected == row.id || hovered == row.id ? Amb.selectedFill : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 ? row.id : (hovered == row.id ? nil : hovered) }
+        .accessibilityIdentifier("agents.row.\(row.name)")
+    }
+
+    private func badges(_ row: UnifiedAgent) -> String {
+        var parts = [String]()
+        if row.local != nil { parts.append("This Mac") }
+        else if let machine = row.owned?.snapshot.machine, !machine.isEmpty { parts.append(machine) }
+        if row.mine { parts.append("Mine") }
+        if row.workspace != nil { parts.append("Workspace") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct MacAgentAvatar: View {
+    let id: String
+    let name: String
+    let picture: String?
+    let size: CGFloat
+
+    var body: some View {
+        if let picture, let url = URL(string: picture), let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: id) {
+            PersonAvatar(person: PersonDisplay(npub: npub, name: name, avatarURL: url, nameSource: .nostr), size: size)
+        } else {
+            Image(systemName: "sparkles").font(.amb(.body)).foregroundStyle(.white)
+                .frame(width: size, height: size).background(Amb.primary, in: Circle())
+        }
+    }
 }
 
 struct MacLocalAgentDetail: View {

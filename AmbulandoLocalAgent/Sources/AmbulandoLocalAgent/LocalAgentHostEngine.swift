@@ -1014,6 +1014,10 @@ public actor LocalAgentHostEngine {
 public struct AgentSettings: Codable, Sendable {
     public var name, displayName, about, instructions, base, request, status: String
     public var revision: UInt64
+    /// Present only from helpers that keep a separate `ambulando-agents-v2` revision namespace.
+    public var profileRevision: UInt64? = nil
+    /// True once the helper has answered a v2 command; later v1 edits are rejected, never applied.
+    public var migrated: Bool? = nil
 
     public init(name: String, displayName: String, about: String, instructions: String, base: String,
                 request: String, status: String, revision: UInt64) {
@@ -1032,15 +1036,46 @@ struct SettingsCommand: Codable, Sendable {
     let owner, origin, agent: String
     let link: Bool
     let edit: AgentSettings?
+    /// nil or "v1" addresses `e_` edit revisions; "v2" addresses `p_` desired-profile revisions.
+    var namespace: String? = nil
 }
 
 private struct HostReceipt: Codable {
     let owner, origin, agent: String
     var instructions = ""
     var generation = UUID()
+    // v1 `e_` slot revision, request and result.
     var revision: UInt64 = 0
     var request = ""
     var status = "online"
+    // v2 `p_` slot revisions start again at 1, so they need their own counter.
+    var profileRevision: UInt64 = 0
+    var profileRequest = ""
+    var profileStatus = "online"
+    var migrated = false
+
+    init(owner: String, origin: String, agent: String) {
+        self.owner = owner
+        self.origin = origin
+        self.agent = agent
+    }
+
+    // Receipts sealed by earlier helpers lack the v2 fields.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        owner = try c.decode(String.self, forKey: .owner)
+        origin = try c.decode(String.self, forKey: .origin)
+        agent = try c.decode(String.self, forKey: .agent)
+        instructions = try c.decode(String.self, forKey: .instructions)
+        generation = try c.decode(UUID.self, forKey: .generation)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        request = try c.decode(String.self, forKey: .request)
+        status = try c.decode(String.self, forKey: .status)
+        profileRevision = try c.decodeIfPresent(UInt64.self, forKey: .profileRevision) ?? 0
+        profileRequest = try c.decodeIfPresent(String.self, forKey: .profileRequest) ?? ""
+        profileStatus = try c.decodeIfPresent(String.self, forKey: .profileStatus) ?? "online"
+        migrated = try c.decodeIfPresent(Bool.self, forKey: .migrated) ?? false
+    }
 }
 
 extension LocalAgentHostEngine {
@@ -1132,24 +1167,37 @@ extension LocalAgentHostEngine {
             guard receipt.owner == command.owner, receipt.origin == command.origin, receipt.agent == command.agent else {
                 throw LocalAgentError.message("Different account")
             }
+            guard command.namespace == nil || command.namespace == "v1" || command.namespace == "v2" else {
+                throw LocalAgentError.message("Invalid request")
+            }
+            let v2 = command.namespace == "v2"
+            var dirty = saved == nil
+            if v2 && !receipt.migrated {
+                receipt.migrated = true
+                dirty = true
+            }
             var event = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
             var profile = LocalAgentProfile(content: event?.content ?? "{}")
             func version() -> String {
                 let bytes = Data((receipt.generation.uuidString + (event?.id ?? "") + receipt.instructions).utf8)
                 return Data(SHA256.hash(data: bytes)).hexString
             }
-            if let edit = command.edit, edit.revision > receipt.revision {
+            if let edit = command.edit, edit.revision > (v2 ? receipt.profileRevision : receipt.revision) {
                 guard UUID(uuidString: edit.request) != nil, edit.status == "pending" else {
                     throw LocalAgentError.message("Invalid request")
                 }
                 let valid = !edit.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                     zip([edit.name, edit.displayName, edit.about, edit.instructions], [2048,2048,4096,16384])
                     .allSatisfy { $0.0.utf8.count <= $0.1 && !$0.0.utf8.contains(0) }
-                receipt.revision = edit.revision
-                if edit.base != version() {
-                    receipt.status = "conflict"
-                } else if !valid || edit.request == receipt.request {
-                    receipt.status = "rejected"
+                let replayed = edit.request == receipt.request || edit.request == receipt.profileRequest
+                let status: String
+                if !v2 && receipt.migrated {
+                    // Old clients can still write `e_`; once v2 is active those edits get a receipt, not an apply.
+                    status = "rejected"
+                } else if edit.base != version() {
+                    status = "conflict"
+                } else if !valid || replayed {
+                    status = "rejected"
                 } else {
                     profile.name = edit.name
                     profile.displayName = edit.displayName
@@ -1161,19 +1209,33 @@ extension LocalAgentHostEngine {
                     profile = LocalAgentProfile(content: content)
                     receipt.instructions = edit.instructions
                     receipt.generation = UUID()
-                    receipt.status = "applied"
+                    status = "applied"
                 }
-                receipt.request = edit.request
+                if v2 {
+                    receipt.profileRevision = edit.revision
+                    receipt.profileRequest = edit.request
+                    receipt.profileStatus = status
+                } else {
+                    receipt.revision = edit.revision
+                    receipt.request = edit.request
+                    receipt.status = status
+                }
+                dirty = true
             }
-            if saved == nil || saved?.revision != receipt.revision {
+            if dirty {
                 let encrypted = try AES.GCM.seal(JSONEncoder().encode(receipt), using: receiptEncryptionKey(create: saved == nil),
                                                  authenticating: Data(identity.publicKeyHex.utf8))
                 guard let combined = encrypted.combined else { throw LocalAgentError.message("Could not seal settings") }
                 try db.saveJSON(combined, key: Self.receiptKey)
             }
-            return AgentSettings(name: profile.name, displayName: profile.displayName, about: profile.about,
-                                 instructions: receipt.instructions, base: version(), request: receipt.request,
-                                 status: receipt.status, revision: receipt.revision)
+            var result = AgentSettings(name: profile.name, displayName: profile.displayName, about: profile.about,
+                                       instructions: receipt.instructions, base: version(),
+                                       request: v2 ? receipt.profileRequest : receipt.request,
+                                       status: v2 ? receipt.profileStatus : receipt.status,
+                                       revision: v2 ? receipt.profileRevision : receipt.revision)
+            result.profileRevision = receipt.profileRevision
+            result.migrated = receipt.migrated
+            return result
         }
     }
 }

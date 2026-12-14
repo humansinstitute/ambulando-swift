@@ -465,8 +465,8 @@ public actor LocalAgentHostClient {
     }
 
     public func accountSettings(owner: String, origin: String, agent: String, link: Bool = false,
-                                edit: AgentSettings? = nil) async throws -> AgentSettings? {
-        let command = SettingsCommand(owner: owner, origin: origin, agent: agent, link: link, edit: edit)
+                                edit: AgentSettings? = nil, namespace: String? = nil) async throws -> AgentSettings? {
+        let command = SettingsCommand(owner: owner, origin: origin, agent: agent, link: link, edit: edit, namespace: namespace)
         return try await send("POST", path: "/v1/account-settings", body: JSONEncoder().encode(command), as: AgentSettings?.self)
     }
 

@@ -273,3 +273,14 @@ Task `06baa1dc-9853-4dd4-8525-6e4cacec893f`
 
 - Web parity remains open. Verify encrypted draft interoperability, owner partitioning and offline recovery before enabling editing.
 - iPhone parity remains open. The shared Swift library alone does not expose remote agents or editing in the iPhone Agents view.
+
+## Unified Agents and account profile v2 (Mac source build 271)
+
+Mac Agents merges local, owned and current-workspace agents into one row per public key. It offers All, Mine, This device and Workspace filters. Detail sections are gated by authority and capability. Account profile edits use one encrypted `p_` desired profile per agent and the host `s_` receipt in `ambulando-agents-v2`, with v1 as read fallback; see [owned-agent-edits.md](owned-agent-edits.md). Shared Swift logic (`OwnedAgentRoster`, `UnifiedAgent`, `AgentMailbox` namespaces) lives in AmbulandoCore for iPhone reuse.
+
+| Platform | Status |
+| --- | --- |
+| Mac | Source and offline fixture checks in build 271. Not installed or verified on Pete's MacBook. |
+| iPhone/iPad | Pending scheduled catch-up. The shared Core logic is compiled and tested on macOS. The iPhone Agents screen still shows the read-only workspace list, and no iPhone build was run because the iOS 26.2 platform is not installed on this build host. |
+| Web | Pending scheduled catch-up. Must use `docs/fixtures/agents/ambulando-agents-v2.json`. |
+| Android | Delivered separately, first in order, on its own task. Not part of this repository. |

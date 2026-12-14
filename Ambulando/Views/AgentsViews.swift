@@ -23,6 +23,7 @@ struct AgentsView: View {
     @State private var query = ""
     @State private var tick = Date()
     @State private var tab = MacAgentTab.overview
+    @State private var filter = AgentFilter.all
     #endif
     @State private var showingSetup = false
     @State private var grantPending: String?
@@ -389,17 +390,44 @@ extension AgentsView {
         #endif
     }
 
+    /// Local, owned and current-workspace agents merged by public key. Local data only.
+    private func unifiedRows(_ value: AgentsSnapshot, now: Date) -> [UnifiedAgent] {
+        let workspaceRows = value.agents.compactMap { agent -> (agent: String, source: WorkspaceAgentSource)? in
+            guard let key = NostrKeys.publicKeyHex(npub: agent.agentNpub) else { return nil }
+            return (key, WorkspaceAgentSource(id: agent.id, name: agent.displayName, status: workspaceStatus(agent, value, now),
+                                              avatar: agent.avatarURL, capabilities: agent.capabilities))
+        }
+        return UnifiedAgent.merge(local: ui.localAgentSources(account: model.agentAccount, sample: sample),
+                                  owned: accountReady ? ui.accountAgents.entries : [], workspace: workspaceRows)
+    }
+
+    private func resolve(_ rows: [UnifiedAgent]) -> UnifiedAgent? {
+        switch selection {
+        case .agent(let id): rows.first { $0.id == id }
+        case .local(let id): rows.first { $0.local?.id == id }
+        case .account(let id): rows.first { $0.owned?.snapshot.id == id }
+        case .workspace(let id): rows.first { $0.workspace?.id == id }
+        default: nil
+        }
+    }
+
     var macPage: some View {
         let now = ServerClock.shared.now(origin: model.connection.flatMap { try? TowerOrigin($0.origin).description })
         let value = snapshot.value
+        let rows = unifiedRows(value, now: tick)
+        let current = resolve(rows)
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text("Agents").font(.amb(.title2).weight(.semibold)).accessibilityAddTraits(.isHeader).accessibilityIdentifier("agents.title")
                 Spacer()
+                Picker("Show", selection: $filter) {
+                    ForEach(AgentFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.menu).fixedSize().accessibilityIdentifier("agents.filter")
                 TextField("Find agent", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
                     .accessibilityIdentifier("agents.search")
                 MacCreateAgentButton { id in
                     query = ""
+                    filter = .all
                     select(.local(id))
                 }.disabled(ui.localAgent.busy || ui.localAgent.taskRunning)
             }
@@ -407,21 +435,23 @@ extension AgentsView {
             Divider()
             MacAgentsColumns {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
                         if accountReady || sample {
-                            MacLocalAgentsSection(query: query, selected: selection, select: select)
-                            if accountReady {
-                                MacAccountAgentsSection(now: tick, query: query, selected: selection, select: select)
-                            }
+                            MacLocalAgentsSection(query: query, selected: selection, select: select, showsRows: false)
                         }
-                        workspaceAgents(value, now: now)
+                        if ui.accountAgents.unavailable && accountReady {
+                            Text("Sync unavailable. Saved changes stay on this Mac until reconnection.")
+                                .font(.amb(.caption)).foregroundStyle(.secondary)
+                        }
+                        MacUnifiedAgentList(rows: rows, filter: filter, query: query,
+                                            now: tick, selected: current?.id) { select(.agent($0)) }
                         Button("All activity") { select(.activity) }
                             .accessibilityIdentifier("agents.allActivity")
                     }.padding(12)
                 }
                 .disabled(ui.localAgent.busy || ui.localAgent.taskRunning)
             } detail: {
-                detail(value, now: now)
+                detail(current, value, now: now)
                     .id(ui.agentSelection)
                     .frame(minWidth: 350, maxWidth: .infinity, maxHeight: .infinity)
                     .background(Amb.canvas)
@@ -439,42 +469,24 @@ extension AgentsView {
         .task(id: model.context) { start(); model.openAgents(workspace, channelIds: channelIds) }
     }
 
-    @ViewBuilder private func detail(_ value: AgentsSnapshot, now: Date) -> some View {
-        switch selection {
-        case .local(let id) where sample || accountReady:
-            if let row = ui.localAgent.agents.first(where: { $0.id == id }),
-               sample || ui.accountAgents.linked[id] == row.agentNpub {
-                panel(row.name, npub: row.agentNpub, picture: row.picture, value: value, now: now, local: true) {
-                    MacLocalAgentDetail(agentId: id, tab: tab)
-                }
-            } else { placeholder }
-        case .account(let id) where accountReady:
-            if let row = ui.accountAgents.snapshots.first(where: { $0.id == id }) {
-                panel(row.title, npub: NostrKeys.npub(publicKeyHex: row.agent), picture: nil, value: value, now: now) {
-                    if tab == .overview { MacAccountAgentDetail(value: row, now: tick) }
-                }
-            } else { placeholder }
-        case .workspace(let id) where !id.isEmpty:
-            if let row = value.agents.first(where: { $0.id == id }) {
-                panel(row.displayName, npub: row.agentNpub, picture: row.avatarURL, value: value, now: now) {
-                    if tab == .overview {
-                        LabeledContent("Workspace", value: workspace.label)
-                        LabeledContent("Status", value: workspaceStatus(row, value, now))
-                    }
-                }
-            } else { placeholder }
-        case .local, .account:
-            placeholder
-        default:
-            if selection == nil && value.activity.isEmpty { placeholder }
-            else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        Text("Workspace activity").font(.title2.bold())
-                        activities(value.activity, value, now)
-                    }.padding(20)
-                }
-            }
+    @ViewBuilder private func detail(_ row: UnifiedAgent?, _ value: AgentsSnapshot, now: Date) -> some View {
+        if let row {
+            let tabs = row.sections.compactMap { MacAgentTab(rawValue: $0.rawValue) }
+            let shown = tabs.contains(tab) ? tab : .overview
+            panel(row, tabs: tabs, shown: shown, value: value, now: now)
+        } else if case .activity = selection {
+            activityPage(value, now: now)
+        } else if selection == nil && !value.activity.isEmpty {
+            activityPage(value, now: now)
+        } else { placeholder }
+    }
+
+    private func activityPage(_ value: AgentsSnapshot, now: Date) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Workspace activity").font(.title2.bold())
+                activities(value.activity, value, now)
+            }.padding(20)
         }
     }
 
@@ -490,46 +502,75 @@ extension AgentsView {
             channels: groups.flatMap(\.channels), viewerNpub: viewer, agentNpub: npub)
     }
 
-    private func panel<Content: View>(_ name: String, npub: String?, picture: String?, value: AgentsSnapshot,
-                                      now: Date, local: Bool = false, @ViewBuilder content: () -> Content) -> some View {
-        let installed = value.agents.first { $0.agentNpub == npub }
-        let activity = value.activity.filter { $0.agentNpub == npub }
+    private func panel(_ row: UnifiedAgent, tabs: [MacAgentTab], shown: MacAgentTab, value: AgentsSnapshot, now: Date) -> some View {
+        let npub = NostrKeys.npub(publicKeyHex: row.id)
+        let installed = row.workspace.flatMap { source in value.agents.first { $0.id == source.id } }
+        let localLinked = row.local?.linked == true
+        let status = row.status(now: tick)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                if let npub, let picture = picture ?? installed?.avatarURL, let url = URL(string: picture), url.scheme?.lowercased() == "https" {
-                    PersonAvatar(person: PersonDisplay(npub: npub, name: name, avatarURL: url, nameSource: .nostr), size: 40)
-                } else {
-                    Image(systemName: "sparkles").foregroundStyle(Amb.primaryText).font(.title2)
+                MacAgentAvatar(id: row.id, name: row.name, picture: row.picture, size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.name).font(.amb(.title2).bold()).lineLimit(2)
+                    if !status.isEmpty { Text(status).font(.amb(.caption).weight(.semibold)).foregroundStyle(MacAgentStatusColor.of(status)) }
                 }
-                Text(name).font(.amb(.title2).bold()).lineLimit(2)
                 Spacer()
                 if let channel = existingChat(npub) {
                     Button("Open chat") { model.openInChat(channelId: channel.id) }
                 }
             }.padding(.horizontal, 20).padding(.top, 16)
             HStack(spacing: 2) {
-                ForEach(MacAgentTab.allCases, id: \.self) { item in
-                    if item != .access || local || installed != nil {
-                        Button { tab = item } label: {
-                            Text(item.rawValue).font(.callout.weight(.medium)).frame(maxWidth: .infinity).padding(.vertical, 7)
-                                .background(tab == item ? Amb.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 7))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundStyle(tab == item ? Amb.primaryText : Amb.foreground)
-                            .accessibilityAddTraits(tab == item ? .isSelected : [])
-                            .accessibilityIdentifier("agents.tab.\(item)")
-                    }
+                ForEach(tabs, id: \.self) { item in
+                    Button { tab = item } label: {
+                        Text(item.rawValue).font(.callout.weight(.medium)).frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .background(shown == item ? Amb.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(shown == item ? Amb.primaryText : Amb.foreground)
+                        .accessibilityAddTraits(shown == item ? .isSelected : [])
+                        .accessibilityIdentifier("agents.tab.\(item)")
                 }
             }.padding(.horizontal, 12)
             Form {
-                content()
-                if tab == .activity { activities(activity, value, now) }
-                if tab == .advanced && !local, let npub { MacAgentKeyRow(npub: npub) }
-                if tab == .access, let installed {
-                    Section("Workspace capabilities") {
-                        Text(installed.capabilities.isEmpty ? "No capabilities listed." : installed.capabilities.joined(separator: ", "))
+                if let local = row.local, localLinked { MacLocalAgentDetail(agentId: local.id, tab: shown) }
+                if shown == .overview {
+                    if let local = row.local, !local.linked {
+                        Section("On this Mac") {
+                            Text("This agent runs here but is not linked to your account yet. Use Link to my account in the list.")
+                                .font(.amb(.footnote))
+                        }
+                    }
+                    if let owned = row.owned { MacAccountAgentDetail(entry: owned, now: tick) }
+                    if let source = row.workspace {
+                        Section("In this workspace") {
+                            LabeledContent("Workspace", value: workspace.label)
+                            LabeledContent("Status", value: source.status)
+                        }
                     }
                 }
+                if shown == .activity { activities(value.activity.filter { $0.agentNpub == npub }, value, now) }
+                if shown == .access, let installed { workspaceAccess(installed) }
+                if shown == .advanced && !localLinked, let npub { MacAgentKeyRow(npub: npub) }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
+        }
+    }
+
+    /// Workspace capabilities are granted by the workspace and its Autopilot connection, not the account profile.
+    @ViewBuilder private func workspaceAccess(_ installed: WorkspaceAgentRecord) -> some View {
+        Section {
+            Text(installed.capabilities.isEmpty ? "No capabilities listed." : installed.capabilities.joined(separator: ", "))
+            if model.isFreshWorkspace {
+                Toggle("Allow this agent to deliver inbox updates", isOn: Binding(get: { installed.inboxUpdatesAllowed }, set: { enabled in
+                    grantPending = installed.id; grantProblem = nil
+                    Task {
+                        do { try await model.setFreshInboxProducer(installed, enabled: enabled, workspace: workspace) }
+                        catch { grantProblem = error.localizedDescription }
+                        grantPending = nil
+                    }
+                })).disabled(grantPending != nil || !model.isUnlocked || installed.freshRuntimeVerified != true && !installed.inboxUpdatesAllowed)
+            }
+            if let grantProblem { Text(grantProblem).font(.amb(.footnote)).foregroundStyle(Amb.destructive) }
+        } header: { Text("Workspace capabilities") } footer: {
+            Text("Granted by this workspace and its Autopilot connection. Removing the agent from the workspace removes this access; its account profile is unchanged.")
         }
     }
 
@@ -544,25 +585,6 @@ extension AgentsView {
     private func workspaceStatus(_ agent: WorkspaceAgentRecord, _ value: AgentsSnapshot, _ now: Date) -> String {
         if value.activity.contains(where: { $0.agentNpub == agent.agentNpub && AgentLiveness.isWorking($0, now: now) }) { return "Working" }
         return agent.freshRuntimeVerified == false ? "Setup needed" : "Idle"
-    }
-
-    private func workspaceAgents(_ value: AgentsSnapshot, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("In this workspace").font(.headline)
-            if value.agents.isEmpty && snapshot.loaded {
-                Text("No agents installed.").font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(value.agents.filter { query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) }) { agent in
-                Button { select(.workspace(agent.id)) } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(agent.displayName).font(.headline)
-                        Text(workspaceStatus(agent, value, now)).font(.caption).foregroundStyle(.secondary)
-                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(selection == .workspace(agent.id) ? Amb.selectedFill : Amb.card, in: RoundedRectangle(cornerRadius: 9))
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityIdentifier("agent.\(agent.displayName)")
-            }
-        }
     }
 
     private func activityCard(_ title: String, _ rows: [AgentActivityRecord], _ value: AgentsSnapshot) -> some View {

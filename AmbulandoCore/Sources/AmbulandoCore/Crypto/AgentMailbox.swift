@@ -3,9 +3,15 @@ import Foundation
 public struct AccountAgent: Codable, Identifiable, Sendable {
     public var v = 1
     public var owner, key, revision, host, agent, name, displayName, about, instructions, base, status, request, machine: String
+    /// `s_` host snapshot and receipt, in both namespaces.
     public var id: String { "s_" + suffix }
+    /// v1 per-host edit slot.
     public var editKey: String { "e_" + suffix }
+    /// v2 owner desired profile, one per agent regardless of host.
+    public var profileKey: String { Self.profileKey(agent: agent) }
     private var suffix: String { String(SHA256Hex.of(host + agent).prefix(60)) }
+    public static func profileKey(agent: String) -> String { "p_" + String(SHA256Hex.of(agent.lowercased()).prefix(60)) }
+    public func pendingKey(_ namespace: AgentMailbox.Namespace) -> String { namespace == .v2 ? profileKey : editKey }
 
     public init(owner: String, host: String, agent: String, machine: String, name: String, displayName: String,
                 about: String, instructions: String, base: String, status: String, request: String) {
@@ -25,9 +31,10 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
         key = id
     }
 
-    public func pending(after previous: String) throws -> Self {
+    /// A v1 `e_` edit, or with `.v2` the agent's `p_` desired profile targeting this snapshot's host.
+    public func pending(after previous: String, namespace: AgentMailbox.Namespace = .v1) throws -> Self {
         var edit = self
-        edit.key = editKey
+        edit.key = pendingKey(namespace)
         edit.revision = try Self.next(previous)
         edit.request = UUID().uuidString.lowercased()
         edit.status = "pending"
@@ -39,7 +46,7 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
         return String(number + 1)
     }
 
-    func validate() throws {
+    func validate(_ namespace: AgentMailbox.Namespace = .v1) throws {
         let fields = [name, displayName, about, instructions, machine]
         let credential = #"(?i)(?:nsec1[a-z0-9]{58}|sk-(?:or-v1-|proj-)?[a-z0-9_-]{24,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|authorization:\s*bearer\s+\S+)"#
         guard !fields.contains(where: { $0.range(of: credential, options: .regularExpression) != nil }),
@@ -47,7 +54,7 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
             value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         }), let number = UInt64(revision), number > 0, revision == String(number),
         request.isEmpty || UUID(uuidString: request) != nil,
-        (key == editKey && status == "pending" && !request.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        (key == pendingKey(namespace) && status == "pending" && !request.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         || (key == id && (["online","offline"].contains(status) || (!request.isEmpty && ["applied","conflict","rejected"].contains(status)))),
         zip(fields, [2048, 2048, 4096, 16384, 2048])
             .allSatisfy({ $0.0.utf8.count <= $0.1 && !$0.0.utf8.contains(0) }) else { throw AgentMailbox.invalid }
@@ -64,8 +71,14 @@ private struct AccountSigner: EventSigner {
 }
 
 public actor AgentMailbox {
+    /// v1 uses per-host `e_` edits; v2 uses one `p_` desired profile per agent. Both share `s_`.
+    public enum Namespace: String, Sendable, CaseIterable {
+        case v1 = "ambulando-agents-v1", v2 = "ambulando-agents-v2"
+        var pendingPrefix: String { self == .v2 ? "p_" : "e_" }
+    }
     static let invalid = TowerError.malformed("private agent record")
-    private static let path = "/api/v4/user/private/ambulando-agents-v1"
+    public nonisolated let namespace: Namespace
+    private let path: String
     private let owner: String
     private let identity: IdentityService
     private let client: TowerClient
@@ -87,15 +100,18 @@ public actor AgentMailbox {
     }
 
     public init(origin: TowerOrigin, owner: String, identity: IdentityService, transport: HTTPTransport,
-                root: URL = URL.applicationSupportDirectory) {
+                root: URL = URL.applicationSupportDirectory, namespace: Namespace = .v1) {
         self.owner = owner
         self.identity = identity
+        self.namespace = namespace
+        path = "/api/v4/user/private/" + namespace.rawValue
         client = TowerClient(origin: origin, transport: transport, signer: AccountSigner(identity: identity, owner: owner))
-        directory = root.appendingPathComponent(SHA256Hex.of(origin.description + Self.path + "/" + owner))
+        // Partitioned by origin, namespace and account: v1 and v2 caches and queues never mix.
+        directory = root.appendingPathComponent(SHA256Hex.of(origin.description + path + "/" + owner))
     }
 
     private func seal(_ value: AccountAgent) async throws -> Item {
-        try value.validate()
+        try value.validate(namespace)
         guard value.owner == owner else { throw Self.invalid }
         let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
         let cipher = try await identity.nip44(.encrypt(peer: owner, plaintext: json), expectedPublicKey: owner)
@@ -105,7 +121,7 @@ public actor AgentMailbox {
     private func open(_ item: Item) async throws -> AccountAgent {
         let json = try await identity.nip44(.decrypt(peer: owner, payload: item.ciphertext), expectedPublicKey: owner)
         let value = try JSONDecoder().decode(AccountAgent.self, from: Data(json.utf8))
-        try value.validate()
+        try value.validate(namespace)
         guard value.owner == owner, value.key == item.key, value.revision == item.revision else { throw Self.invalid }
         return value
     }
@@ -117,14 +133,14 @@ public actor AgentMailbox {
     }
 
     public func enqueue(_ edit: AccountAgent) async throws {
-        guard edit.key == edit.editKey else { throw Self.invalid }
+        guard edit.key == edit.pendingKey(namespace) else { throw Self.invalid }
         let item = try await seal(edit)
         guard !FileManager.default.fileExists(atPath: directory.appendingPathComponent(edit.key).path) else { throw Self.invalid }
         try save(item, to: edit.key)
     }
 
     public func discard(_ edit: AccountAgent) throws {
-        guard edit.owner == owner, edit.key == edit.editKey else { throw Self.invalid }
+        guard edit.owner == owner, edit.key == edit.pendingKey(namespace) else { throw Self.invalid }
         try FileManager.default.removeItem(at: directory.appendingPathComponent(edit.key))
     }
 
@@ -138,10 +154,10 @@ public actor AgentMailbox {
             state.records[item.key] = value
             state.seen[item.key] = fractional.date(from: item.updated_at) ?? ISO8601DateFormatter().date(from: item.updated_at)
         }
-        for file in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where file.hasPrefix("e_") {
+        for file in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where file.hasPrefix(namespace.pendingPrefix) {
             let item = try JSONDecoder().decode(Item.self, from: Data(contentsOf: directory.appendingPathComponent(file)))
             let value = try await open(item)
-            guard file == value.editKey else { throw Self.invalid }
+            guard file == value.pendingKey(namespace) else { throw Self.invalid }
             state.queued[file] = value
         }
         return state
@@ -152,12 +168,19 @@ public actor AgentMailbox {
         return try await read(data.map { try JSONDecoder().decode([Item].self, from: $0) } ?? [])
     }
 
-    public func refresh() async throws -> State {
+    /// True once a service read or cache file exists for this partition.
+    public func hasCache() -> Bool {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent("cache").path)
+    }
+
+    /// Reads every page, then delivers queued drafts that `deliver` allows. Drafts that are
+    /// gated (for example legacy v1 edits after a host moved to v2) remain queued for review.
+    public func refresh(deliver: @Sendable (AccountAgent) -> Bool = { _ in true }) async throws -> State {
         var cursor: String?
         var items = [Item]()
         repeat {
             let query = cursor.map { [URLQueryItem(name: "after", value: $0)] } ?? []
-            let data = try await client.request(path: Self.path, query: query)
+            let data = try await client.request(path: path, query: query)
             let page = try JSONDecoder().decode(Page.self, from: data)
             items += page.items
             guard items.count <= 1024, page.next_after == nil || (!page.items.isEmpty && page.next_after != cursor) else { throw Self.invalid }
@@ -170,7 +193,7 @@ public actor AgentMailbox {
             if current?.request == draft.request || state.records[draft.id]?.request == draft.request {
                 try discard(draft)
                 state.queued[key] = nil
-            } else if try AccountAgent.next(current?.revision ?? "0") == draft.revision {
+            } else if deliver(draft), try AccountAgent.next(current?.revision ?? "0") == draft.revision {
                 do { try await put(draft) }
                 catch {
                     try Task.checkCancellation()
@@ -186,7 +209,7 @@ public actor AgentMailbox {
         let item = try await seal(value)
         guard let revision = UInt64(item.revision), revision > 0 else { throw Self.invalid }
         let body = try JSONEncoder().encode(["expected_revision": String(revision - 1), "ciphertext": item.ciphertext])
-        let data = try await client.request(method: "PUT", path: Self.path + "/" + item.key, jsonBody: body)
+        let data = try await client.request(method: "PUT", path: path + "/" + item.key, jsonBody: body)
         let result = try JSONDecoder().decode(Item.self, from: data)
         guard result.key == item.key, result.revision == item.revision, result.ciphertext == item.ciphertext else { throw Self.invalid }
     }
