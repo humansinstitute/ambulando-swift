@@ -39,6 +39,75 @@ struct CLISDKAdapterTests {
         return (result, await consumer.value)
     }
 
+    @Test func nvmDiscoveryLaunchAndManualReset() async throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("NVM test " + UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        func install(_ name: String, _ body: String, mode: Int = 0o700) throws -> URL {
+            let url = home.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            return url
+        }
+        func discover(_ override: String? = nil) -> String? {
+            CLISDKAdapter.discoverExecutable(for: .claudeCode, overridePath: override, home: home.path, systemBins: [])
+        }
+        let root = ".nvm/versions/node/"
+        _ = try install(root + "v99.0.0/bin/claude", "", mode: 0o600)
+        _ = try install(root + "v100-latest/bin/claude", "")
+        try fm.createDirectory(at: home.appendingPathComponent(root + "v30.0.0/bin/claude"), withIntermediateDirectories: true)
+        #expect(discover() == nil)
+        let older = try install(root + "v20.9.9/bin/claude", "#!/bin/sh\nexit 42")
+        let bin = root + "v20.19.2/bin/"
+        let script = try install("package/cli.js", "#!/usr/bin/env node\n")
+        _ = try install(bin + "node", """
+        #!/bin/sh
+        [ "$2" = "-p" ] || exit 41
+        echo '{"type":"result","result":"matched node"}'
+        """)
+        let cli = home.appendingPathComponent(bin + "claude")
+        try fm.createSymbolicLink(at: cli, withDestinationURL: script)
+        let path = try #require(discover())
+        #expect(path == cli.path)
+        let (result, _) = try await run(kind: .claudeCode, executable: path)
+        #expect(result.text == "matched node")
+        if let node = ProcessInfo.processInfo.environment["AMBULANDO_FIXTURE_NODE"] {
+            let runtime = home.appendingPathComponent(bin + "node")
+            try fm.removeItem(at: runtime)
+            try fm.createSymbolicLink(atPath: runtime.path, withDestinationPath: node)
+            _ = try install("package/cli.js", """
+            #!/usr/bin/env node
+            if (!process.env.PATH.startsWith(require('node:path').dirname(process.argv[1]) + ':')) process.exit(42)
+            console.log(JSON.stringify({type: 'result', result: 'real node'}))
+            """)
+            let (live, _) = try await run(kind: .claudeCode, executable: path)
+            #expect(live.text == "real node")
+        }
+        #expect(discover("/missing/claude") == nil)
+        let file = home.appendingPathComponent("provider.sqlite").path
+        let db = try LocalAgentDatabase(path: file)
+        var config = ProviderConfiguration(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode, cliExecutablePath: older.path)
+        try db.setProviderConfig(config)
+        func savedPath() throws -> String? { try LocalAgentDatabase(path: file).providerConfig().cliExecutablePath }
+        #expect(try discover(savedPath()) == older.path)
+        config.cliExecutablePath = nil
+        try db.setProviderConfig(config)
+        #expect(try discover(savedPath()) == cli.path)
+        let local = try install(".local/bin/claude", "")
+        #expect(discover() == local.path)
+    }
+
+    @Test func claudeAuthenticationFailureDoesNotExposeDiagnostics() async throws {
+        let (result, _) = try await run(kind: .claudeCode, script: """
+        echo '{"type":"result","is_error":true,"result":"auth_error FAKE-SECRET"}'
+        exit 1
+        """)
+        #expect(result.status == "failed")
+        #expect(result.text.contains("requires authentication"))
+        #expect(!result.text.contains("FAKE-SECRET"))
+    }
+
     @Test func codexExitOmitsRawStderr() async throws {
         let (result, _) = try await run(script: """
         echo 'sandbox-exec: Operation not permitted FAKE-SECRET /Users/private' >&2

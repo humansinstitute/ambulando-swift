@@ -397,9 +397,10 @@ struct MacCreateAgentSheet: View {
                         Text("Managed").tag(nil as BYOCLIKind?)
                         ForEach(BYOCLIKind.allCases, id: \.self) { kind in
                             Text(kind.title).tag(Optional(kind))
-                                .disabled(CLISDKAdapter.discoverExecutable(for: kind) == nil)
+
                         }
                     }
+                    if cli != nil { Text("You can choose a custom executable in Model access after creation.").font(.amb(.caption)) }
                     Text("Base folder").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                     HStack {
                         Text(folder).font(.amb(.body)).lineLimit(1).truncationMode(.middle)

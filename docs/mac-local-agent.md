@@ -126,6 +126,14 @@ Activity shows when Codex launches. If no turn or work event arrives within 90 s
 
 Run `swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests` for local regression checks. To also send one arithmetic prompt using the signed-in CLI (normal provider usage applies), prefix the command with `AMBULANDO_TEST_CODEX="$(command -v codex)"`.
 
+### CLI discovery on Mac (build 272)
+
+In **Model access**, select a CLI and use **Choose executable…** to pin a trusted launcher for this agent. Press ⇧⌘G in the picker to enter a hidden path such as `~/.nvm/versions/node/v20.19.2/bin/claude`. If that file moves, choose it again or select **Use automatic discovery**. Changing CLI clears the pin.
+
+The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.bun/bin` and the OpenCode-specific location before checking `~/.nvm/versions/node/vMAJOR.MINOR.PATCH/bin` in descending numeric order. It puts the launcher directory first on its restricted PATH when it contains an executable Node runtime. It does not load shell profiles.
+
+An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. A Terminal login that relies on Keychain may remain unavailable to the helper. Never paste credentials into agent settings or messages.
+
 ### CLI sandbox and diagnostics (Mac build 270)
 
 The helper launches installed CLIs through one macOS Seatbelt policy. The policy applies to subprocesses and denies access to Keychains, the helper’s private root and the protected personal vault paths. Read-only grants remain protected. There is no retry outside Seatbelt. Use trusted CLIs and trusted agent authors. Installed CLIs have direct network access for model calls and their subprocesses inherit it. Pi’s Internet grant controls Pi tools separately.

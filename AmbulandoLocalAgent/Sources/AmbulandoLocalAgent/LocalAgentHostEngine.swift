@@ -968,16 +968,20 @@ public actor LocalAgentHostEngine {
     }
 
     public func stateSnapshot() throws -> LocalAgentStateSnapshot {
-        LocalAgentStateSnapshot(
+        let provider = try db.providerConfig()
+        return LocalAgentStateSnapshot(
             health: try healthSnapshot(),
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
-            provider: try db.providerConfig(),
+            provider: provider,
             openRouterKeyStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount),
             bindings: try db.listBindings().map(editableBinding),
             recentJobs: try db.listJobs(limit: 10),
             piRuntimeAvailable: piRunner != nil,
-            installedCLIs: BYOCLIKind.allCases.filter { CLISDKAdapter.discoverExecutable(for: $0) != nil }
+            installedCLIs: BYOCLIKind.allCases.filter { kind in
+                let override = kind == (provider.cliKind ?? .claudeCode) ? provider.cliExecutablePath : nil
+                return CLISDKAdapter.discoverExecutable(for: kind, overridePath: override) != nil
+            }
         )
     }
 

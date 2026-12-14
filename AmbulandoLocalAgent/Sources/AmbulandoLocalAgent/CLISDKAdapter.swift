@@ -22,31 +22,37 @@ public actor CLISDKAdapter {
     }
 
     public static func discoverExecutable(for kind: BYOCLIKind, overridePath: String? = nil) -> String? {
+        discoverExecutable(for: kind, overridePath: overridePath, home: FileManager.default.homeDirectoryForCurrentUser.path)
+    }
+
+    static func discoverExecutable(for kind: BYOCLIKind, overridePath: String? = nil, home: String,
+                                   systemBins: [String] = ["/opt/homebrew/bin", "/usr/local/bin"]) -> String? {
         let fm = FileManager.default
         func isExecutable(_ path: String) -> Bool {
             var directory: ObjCBool = false
-            return fm.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue && fm.isExecutableFile(atPath: path)
+            return path.hasPrefix("/") && fm.fileExists(atPath: path, isDirectory: &directory) && !directory.boolValue && fm.isExecutableFile(atPath: path)
         }
         if let overridePath, !overridePath.isEmpty {
             return isExecutable(overridePath) ? overridePath : nil
         }
         let binary = kind.binary
-        let home = fm.homeDirectoryForCurrentUser.path
-        var candidates = [
-            "\(home)/.local/bin/\(binary)",
-            "/opt/homebrew/bin/\(binary)",
-            "/usr/local/bin/\(binary)",
-            "\(home)/.bun/bin/\(binary)",
-        ]
+        let bins = [home + "/.local/bin"] + systemBins + [home + "/.bun/bin"]
+        var candidates = bins.map { $0 + "/" + binary }
         if kind == .openCode { candidates.append(home + "/.opencode/bin/opencode") }
-        return candidates.first(where: isExecutable)
+        if let match = candidates.first(where: isExecutable) { return match }
+        let root = home + "/.nvm/versions/node"
+        guard let entries = try? fm.contentsOfDirectory(atPath: root) else { return nil }
+        // NVM installs stable versions as vMAJOR.MINOR.PATCH. Ignore aliases and stray directories.
+        let versions = entries.filter { $0.wholeMatch(of: /v[0-9]+\.[0-9]+\.[0-9]+/) != nil }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        return versions.lazy.map { "\(root)/\($0)/bin/\(binary)" }.first(where: isExecutable)
     }
 
     // Only allow fixed categories into durable replies. Errors may contain tokens or private paths.
     private static func failureCategory(_ diagnostic: String) -> String? {
         let text = diagnostic.lowercased()
         let auth = ["auth required", "auth_required", "auth expired", "api key", "not signed", "not logged",
-                    "sign in", "log in", "login", "authentication", "unauthorized", "credential"]
+                    "sign in", "log in", "login", "authentication", "unauthorized", "credential", "invalid bearer", "auth_error", "invalid api token"]
         if text.contains("oauth") && text.contains("expired") { return "reported an expired OAuth session" }
         if auth.contains(where: text.contains) || text.contains(#""statuscode":401"#) {
             return "requires authentication"
@@ -125,6 +131,11 @@ public actor CLISDKAdapter {
             "TERM": "dumb",
             "LANG": "en_US.UTF-8",
         ]
+        // Keep the launcher symlink's directory so npm shebangs use the same Node installation.
+        let bin = (executable as NSString).deletingLastPathComponent
+        if !bin.contains(":"), FileManager.default.isExecutableFile(atPath: bin + "/node") {
+            env["PATH"] = bin + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+        }
         // Use public roots for TLS while macOS Keychain services remain blocked.
         let roots = "/etc/ssl/cert.pem"
         if FileManager.default.isReadableFile(atPath: roots) {
@@ -277,7 +288,7 @@ public actor CLISDKAdapter {
         }
         guard !timedOut, !failed, complete, code == 0, !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let issue = timedOut ? "timed out" : failure ?? Self.failureCategory(proc.stderrDiagnostic) ?? "failed without a complete reply"
-            let login = kind == .openCode ? "opencode auth login" : kind.binary
+            let login = kind == .claudeCode ? "claude auth status" : kind == .openCode ? "opencode auth login" : kind.binary
             return CLISDKRunOutput(status: "failed",
                 text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity. Keychain access is blocked in the helper.",
                 exitCode: timedOut ? 124 : code == 0 ? 1 : code)

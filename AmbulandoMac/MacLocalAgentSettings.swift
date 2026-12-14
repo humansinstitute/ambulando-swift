@@ -287,11 +287,30 @@ struct MacLocalAgentSettingsSection: View {
                     Task { await agent.setProvider(next, for: state.health.agentNpub) }
                 })) {
                     ForEach(BYOCLIKind.allCases, id: \.self) { kind in
-                        Text(kind.title).tag(kind).disabled(kind != selected && !state.installedCLIs.contains(kind))
+                        Text(kind.title).tag(kind)
                     }
                 }
-                if CLISDKAdapter.discoverExecutable(for: selected, overridePath: provider.cliExecutablePath) == nil {
-                    Text("\(selected.title) is missing. Install it or choose another CLI.")
+                LabeledContent("Executable", value: provider.cliExecutablePath ?? "Automatic")
+                HStack {
+                    Button("Choose executable…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = false
+                        panel.resolvesAliases = false
+                        panel.message = "Choose a trusted \(selected.title) executable. Press ⇧⌘G to enter a hidden path."
+                        guard panel.runModal() == .OK, let url = panel.url else { return }
+                        var next = provider
+                        next.cliKind = selected
+                        next.cliExecutablePath = url.path
+                        Task { await agent.setProvider(next, for: state.health.agentNpub) }
+                    }
+                    Button("Use automatic discovery") {
+                        var next = provider
+                        next.cliExecutablePath = nil
+                        Task { await agent.setProvider(next, for: state.health.agentNpub) }
+                    }.disabled(provider.cliExecutablePath == nil)
+                }
+                if !state.installedCLIs.contains(selected) {
+                    Text("\(selected.title) executable unavailable. Choose an executable or check the installation.")
                         .font(.amb(.caption)).foregroundStyle(Amb.destructive)
                 }
                 Text("Uses the CLI’s own sign-in and network access. The Mac helper blocks Keychain access.")
