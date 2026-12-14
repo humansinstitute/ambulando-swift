@@ -65,6 +65,7 @@ final class NativeWorkspaceRuntime {
     let writes: WriteSender
     let saver: DocumentSaver
     let manager: ScopeChannelManager
+    let transferQueue: TransferQueue?
     let uploads: ComposerUploads
     let fileCache: FileCache
     var corePollTask: Task<Void, Never>?
@@ -81,7 +82,7 @@ final class NativeWorkspaceRuntime {
     var resumeFailures = 0
 
     init(entry: EnabledWorkspaceEntry, store: LocalStore, shared: SyncEngine, identity: IdentityService, outboxGuard: OutboxGuardSlot? = nil,
-         transport: HTTPTransport, freshApplication: ((WorkspaceActivity, WorkspaceActivity) throws -> CoreApplicationClient)? = nil, events: EventStreamTransport, staging: URL, cacheRoot: URL,
+         transport: HTTPTransport, freshApplication: ((WorkspaceActivity, WorkspaceActivity) throws -> CoreApplicationClient)? = nil, events: EventStreamTransport, background: BackgroundTransfers?, staging: URL, cacheRoot: URL,
          afterWikiCreate: @escaping @Sendable (ConnectionRecord, WriteItem, DocRecord, LocalStore, DocumentSaver, WorkspaceRecord) async throws -> Void) throws {
         self.store = store
         activity = WorkspaceActivity(enabled: false)
@@ -143,8 +144,29 @@ final class NativeWorkspaceRuntime {
         manager = ScopeChannelManager(store: store, identity: identity, transport: writeTransport)
         let pasted = ComposerUploadTransfer(engine: engine, identity: identity, transport: writeTransport)
         let connection = entry.connection
-        uploads = ComposerUploads(store: store, staging: staging, appNpub: entry.boundary.appNpub) { job in try await pasted.upload(job, connection: connection) }
+        if let fresh, let background {
+            transferQueue = try? TransferQueue(app: fresh, store: store, background: background, staging: staging, gate: writeGate) {
+                _ = await sync.refreshCoreApplication(priority: .background, force: true)
+            }
+        } else if let background {
+            let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: writeTransport, signer: identity)
+            transferQueue = try? TransferQueue(client: client, boundary: entry.boundary, store: store, background: background,
+                                               staging: staging, gate: writeGate) { channel in
+                await sync.refreshFiles(connection, workspace, channelId: channel, force: true)
+            }
+        } else { transferQueue = nil }
+        let queue = transferQueue
+        uploads = ComposerUploads(store: store, staging: staging, appNpub: entry.boundary.appNpub) { job in
+            let size = try job.staged.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max
+            if size > TransferQueue.threshold {
+                guard let queue else { throw ComposerUploadError.tooLarge }
+                return try await queue.attach(job)
+            }
+            guard size <= TowerAPI.maxDownloadBytes else { throw ComposerUploadError.tooLarge }
+            return try await pasted.upload(job, connection: connection)
+        }
         fileCache = FileCache(root: cacheRoot.appendingPathComponent(entry.id, isDirectory: true))
+        transferQueue?.useCache(fileCache)
     }
 
     func startCorePolling() {
@@ -163,6 +185,7 @@ final class NativeWorkspaceRuntime {
         await stream.stop()
     }
     func pause() async {
+        transferQueue?.suspend()
         writeActivity.pause()
         activity.pause() // synchronous gate precedes all actor hops
         validated = false

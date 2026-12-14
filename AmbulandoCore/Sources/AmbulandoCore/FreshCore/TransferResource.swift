@@ -1,0 +1,138 @@
+import Foundation
+import CryptoKit
+
+public struct TransferResource: Sendable {
+    let endpoint: TransferEndpoint
+    let table: String
+    let path: String
+    let hash: String
+    public let size: Int
+
+    init(app: CoreApplicationClient, table: String, key: String, object: String, hash: String, size: Int) throws {
+        guard CoreValidation.hash(hash), (1...Multipart.limit).contains(size) else { throw Multipart.invalid }
+        endpoint = .application(app)
+        self.table = table
+        self.hash = hash
+        self.size = size
+        path = try app.base + app.rowSuffix(table, key) + "/objects/" + CoreValidation.uuid(object)
+    }
+
+    init(endpoint: TransferEndpoint, file: FileRecord) throws {
+        guard file.workspaceId == endpoint.boundary.workspaceId, let object = file.storageObjectId,
+              let hash = file.sha256, let size = file.sizeBytes, CoreValidation.hash(hash),
+              (1...Multipart.limit).contains(size) else { throw Multipart.invalid }
+        self.endpoint = endpoint
+        self.table = "files"
+        self.hash = hash
+        self.size = size
+        switch endpoint {
+        case .application(let app):
+            path = try app.base + app.rowSuffix("files", file.id) + "/objects/" + CoreValidation.uuid(object)
+        case .channel:
+            path = try endpoint.channelPath(file.channelId) + "/objects/" + CoreValidation.uuid(object)
+        }
+    }
+
+    init(client: TowerClient, boundary: WorkspaceBoundary, attachment: MessageAttachment) throws {
+        guard let hash = attachment.sha256, CoreValidation.hash(hash), let size = attachment.sizeBytes,
+              (1...Multipart.limit).contains(size) else { throw Multipart.invalid }
+        self.endpoint = .channel(client, boundary)
+        self.table = "message_attachments"
+        self.hash = hash
+        self.size = size
+        path = try "/api/v4/storage/" + CoreValidation.uuid(attachment.storageObjectId) + "/content"
+    }
+
+    public func read(_ range: Range<Int>) async throws -> Data {
+        guard range.lowerBound >= 0, range.upperBound <= size, !range.isEmpty, range.count <= Multipart.part else { throw Multipart.invalid }
+        switch endpoint {
+        case .application(let app):
+            return try await app.backend.exchange(method: "GET", path: path, profile: app.schema.version, range: range, total: size).body
+        case .channel(let client, let boundary):
+            try await endpoint.requireBoundary()
+            var request = try await client.signed(method: "GET", path: path, query: [], appNpub: boundary.appNpub, jsonBody: nil)
+            let interval = "\(range.lowerBound)-\(range.upperBound - 1)"
+            request.setValue("bytes=" + interval, forHTTPHeaderField: "Range")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            let (data, response) = try await client.transport.send(request)
+            try await endpoint.requireBoundary()
+            guard response.statusCode == 206 else { throw FreshCoreError("range_unavailable", status: response.statusCode) }
+            guard response.value(forHTTPHeaderField: "Content-Range") == "bytes " + interval + "/\(size)",
+                  response.value(forHTTPHeaderField: "X-Wingman-Sha256") == hash,
+                  data.count == range.count else { throw Multipart.invalid }
+            return data
+        }
+    }
+
+    func download() async throws -> URL {
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: target, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            let handle = try FileHandle(forWritingTo: target)
+            defer { try? handle.close() }
+            var digest = SHA256()
+            for start in stride(from: 0, to: size, by: Multipart.part) {
+                let bytes = try await read(start..<min(size, start + Multipart.part))
+                try handle.write(contentsOf: bytes)
+                digest.update(data: bytes)
+            }
+            guard Data(digest.finalize()).hex == hash else { throw Multipart.invalid }
+            return target
+        } catch { try? FileManager.default.removeItem(at: target); throw error }
+    }
+}
+
+extension TransferQueue {
+    public func media(_ file: FileRecord) throws -> TransferResource {
+        try TransferResource(endpoint: service.endpoint, file: file)
+    }
+}
+
+extension WorkspaceSync {
+    func largeDownload(_ file: FileRecord, api: TowerAPI) async throws -> URL? {
+        guard let size = file.sizeBytes, size > Multipart.part else { return nil }
+        if let app = api.client.coreServices?.app {
+            return try await TransferResource(endpoint: .application(app), file: file).download()
+        }
+        guard let boundary, file.sha256 != nil, file.storageObjectId != nil else { return nil }
+        do {
+            return try await TransferResource(endpoint: .channel(api.client, boundary), file: file).download()
+        } catch let error as FreshCoreError where error.status == 404 && size <= TowerAPI.maxDownloadBytes {
+            // Older typed storage objects have no multipart channel link. Their existing read still enforces ACLs.
+            return nil
+        }
+    }
+}
+
+extension MultipartService {
+    /// Re-open the current local version and pin a cache lease before resuming. A changed head
+    /// or access revocation invalidates the partial copy instead of combining versions.
+    func receive(_ job: TransferItem, partial: URL, cache: FileCache,
+                 progress: @Sendable (Int) async -> Void) async throws {
+        let lease = await store.writer.fileCacheLease()
+        guard let id = job.downloadId,
+              let file = try await store.reader.file(workspaceId: boundary.workspaceId, id: id),
+              file.storageObjectId == job.object, file.sha256 == job.hash, file.sizeBytes == job.size,
+              file.channelId == job.channel else { throw FreshCoreError("file_changed", status: 404) }
+        let resource = try TransferResource(endpoint: endpoint, file: file)
+        if !FileManager.default.fileExists(atPath: partial.path) {
+            try Data().write(to: partial, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+        let handle = try FileHandle(forWritingTo: partial)
+        defer { try? handle.close() }
+        let offset = try handle.seekToEnd()
+        guard offset <= job.size else { throw Multipart.invalid }
+        if offset == job.size { _ = try await resource.read(0..<1) }
+        for start in stride(from: Int(offset), to: job.size, by: Multipart.part) {
+            let end = min(job.size, start + Multipart.part)
+            let bytes = try await resource.read(start..<end)
+            try Task.checkCancellation()
+            try handle.write(contentsOf: bytes)
+            await progress(end)
+        }
+        guard try SHA256Hex.ofFile(partial) == job.hash else { throw Multipart.invalid }
+        try Task.checkCancellation()
+        _ = try await store.writer.cacheFile(at: partial, for: file, cache: cache, lease: lease)
+        await store.writer.touch([ChangeKey(.files, boundary.workspaceId)])
+    }
+}

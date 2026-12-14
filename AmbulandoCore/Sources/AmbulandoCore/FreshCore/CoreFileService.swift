@@ -37,13 +37,21 @@ public struct CoreFileService: Sendable {
         try await operations.mutations.claimIntent(intentId: mutationId, logicalInput: .object(["file": .string(fileId), "base_row_version": .string(baseRowVersion), "base_version": baseVersionId.map(CoreJSON.string) ?? .null, "name": .string(name), "type": .string(contentType), "hash": .string(SHA256Hex.of(bytes)), "length": .integer(Int64(bytes.count)), "version_metadata": versionMetadata, "assets": .array(newAssets.map { .object(["path": .string($0.path), "hash": .string(SHA256Hex.of($0.bytes)), "type": .string($0.contentType), "size": .integer(Int64($0.bytes.count))]) })]))
         if let receipt = try await operations.mutations.replay(intentId: mutationId) { return receipt }
         let privateObject = try await stage(fileId: fileId, bytes: bytes, type: contentType, mutationId: mutationId)
+        return try await publish(fileId: fileId, baseRowVersion: baseRowVersion, baseVersionId: baseVersionId, name: name,
+                                 size: bytes.count, hash: SHA256Hex.of(bytes), contentType: contentType, mutationId: mutationId,
+                                 versionMetadata: versionMetadata, newAssets: newAssets, privateObject: privateObject)
+    }
+
+    func publish(fileId: String, baseRowVersion: String, baseVersionId: String?, name: String, size: Int, hash: String,
+                 contentType: String, mutationId: String, versionMetadata: CoreJSON = .object([:]), newAssets: [CoreFileAsset] = [],
+                 privateObject: (upload: String, object: String)) async throws -> CoreJSON {
         let head = try await app.read(table: "files", key: fileId)
         guard head.row["row_version"]?.text == baseRowVersion, head.row["current_version_id"]?.text == baseVersionId,
               let channel = head.row["container_id"]?.text, let previous = Int64(baseRowVersion), previous > 0, previous < Int64.max else { throw FreshCoreError("stale_file_version", status: 409) }
         let versionId = stable(["file-version", fileId, mutationId])
         guard let activity = head.row["activity_version"]?.text.flatMap(Int64.init), activity < Int64.max else { throw FreshCoreError("invalid_activity_counter") }
         let values: [String: CoreJSON] = ["display_name": .string(name), "storage_object_id": .string(privateObject.object), "content_type": .string(contentType),
-            "sha256_hex": .string(SHA256Hex.of(bytes)), "size_bytes": .string(String(bytes.count))]
+            "sha256_hex": .string(hash), "size_bytes": .string(String(size))]
         var savedMetadata = try head.row["metadata_json"]?.text.map { try CoreJSON.parse(Data($0.utf8)) }.flatMap(\.fields) ?? [:]
         if let fields = versionMetadata.fields { savedMetadata.merge(fields) { _, new in new } }
         let version = try operations.insert("file_versions", id: versionId, data: values.merging(["file_id": .string(fileId), "saved_row_version": .string(String(previous + 1)), "metadata_json": .string(String(decoding: CoreJSON.object(savedMetadata).canonicalData(), as: UTF8.self))]) { a, _ in a }, container: channel)
@@ -59,7 +67,7 @@ public struct CoreFileService: Sendable {
         if let baseVersionId {
             let assets = try await app.queryRows(table: "file_assets", column: "file_version_id", equals: .string(baseVersionId))
             guard assets.count <= 64 else { throw FreshCoreError("file_asset_atomic_limit") }
-            var total = newAssets.reduce(bytes.count) { $0 + $1.bytes.count }
+            var total = newAssets.reduce(size) { $0 + $1.bytes.count }
             for asset in assets where !newAssets.contains(where: { $0.path == asset.row["asset_path"]?.text }) {
                 guard asset.row["file_id"]?.text == fileId, let path = asset.row["asset_path"]?.text,
                       let object = asset.row["storage_object_id"]?.text, let hash = asset.row["sha256_hex"]?.text,

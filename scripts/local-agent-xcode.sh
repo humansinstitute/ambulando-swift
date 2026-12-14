@@ -7,6 +7,12 @@ set -euo pipefail
 unsetopt MONITOR 2>/dev/null || true
 trap '' TTIN TTOU
 
+# This phase invokes codesign itself. Honor Xcode's unsigned source-validation builds too.
+if [[ ${CODE_SIGNING_ALLOWED:-YES} == NO ]]; then
+    print "Skipping local agent staging and signing for unsigned build"
+    exit 0
+fi
+
 root=${0:A:h:h}
 app=${CODESIGNING_FOLDER_PATH:-${TARGET_BUILD_DIR:-}/${FULL_PRODUCT_NAME:-}}
 [[ -n "$app" && -d "$app" ]] || { print -u2 "error: local agent staging: app bundle not found at '$app'"; exit 1; }

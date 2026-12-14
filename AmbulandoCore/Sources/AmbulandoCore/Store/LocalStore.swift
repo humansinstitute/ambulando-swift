@@ -205,6 +205,11 @@ public actor StoreWriter {
         guard lease == cacheAccessGeneration else { throw CancellationError() }
         return try cache.store(fileAt: url, for: file)
     }
+    func cacheAttachment(from source: URL, at url: URL, lease: UInt64) throws {
+        guard lease == cacheAccessGeneration else { throw CancellationError() }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: source, to: url)
+    }
     public func cacheAttachment(_ bytes: Data, at url: URL, lease: UInt64) throws {
         guard lease == cacheAccessGeneration else { throw CancellationError() }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

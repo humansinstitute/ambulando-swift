@@ -89,7 +89,8 @@ struct MacFileDetail: View {
                 }
                 if !wide { grid(file) }
                 actions(file)
-                preview(file)
+                if model.isUnlocked, model.transferQueue != nil, TransferPlayer.supports(file) { TransferPlayer(file: file) }
+                else { preview(file) }
             }
         } else if snapshot.loaded {
             SyncNote(text: "This file is not on this \(Device.name).")
@@ -104,7 +105,7 @@ struct MacFileDetail: View {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Downloading…").font(.amb(.footnote)).foregroundStyle(Amb.secondaryForeground)
-                    Button("Cancel download") { downloadTask?.cancel() }.buttonStyle(.ambCompactSecondary)
+                    Button("Cancel download") { model.transferQueue?.cancelDownload(file); downloadTask?.cancel() }.buttonStyle(.ambCompactSecondary)
                         .accessibilityIdentifier("file.cancelDownload")
                 }
             } else {

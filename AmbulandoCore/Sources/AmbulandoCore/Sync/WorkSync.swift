@@ -318,7 +318,7 @@ public struct FileCache: Sendable {
         let url = url(for: file)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         if let sha = file.sha256 {
-            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), SHA256Hex.of(data) == sha else { return nil }
+            guard (try? SHA256Hex.ofFile(url)) == sha else { return nil }
         }
         return url
     }
@@ -371,6 +371,13 @@ extension WorkspaceSync {
             let cacheLease = await sync.store.writer.fileCacheLease()
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            if let temp = try await sync.largeDownload(file, api: api) {
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try Task.checkCancellation()
+                _ = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
+                await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
+                return
+            }
             if let transfers = sync.transfers, let objectId = file.storageObjectId, let sha = file.sha256,
                let presigned = try? await api.presignedDownloadURL(objectId: objectId), presigned.sha256 == nil || presigned.sha256 == sha {
                 // Unsigned background download from the object store; verified against the file's sha256 before caching.
@@ -402,6 +409,13 @@ extension WorkspaceSync {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             if let cached = cache.cached(file) { return cached }
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            if let temp = try await sync.largeDownload(file, api: api) {
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try Task.checkCancellation()
+                let url = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
+                await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
+                return url
+            }
             let object = try await api.fileObject(workspaceId: workspace.id, appNpub: workspace.appNpub, fileId: file.id)
             try Task.checkCancellation()
             if let expected = file.sha256, expected != object.sha256 { throw TowerError.malformed("file changed; refresh Files and retry") }
@@ -412,7 +426,7 @@ extension WorkspaceSync {
     }
 
     /// Chat attachment bytes (signed `GET /api/v4/storage/:id/content` on the pinned origin), cached by object id.
-    public func downloadAttachment(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, objectId: String, cache: FileCache) async {
+    public func downloadAttachment(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, objectId: String, cache: FileCache, attachment: MessageAttachment? = nil) async {
         let sync = self
         await engine.enqueue("attachment:\(workspace.id):\(objectId)", priority: .visible) {
             let target = cache.root.appendingPathComponent(workspace.id, isDirectory: true).appendingPathComponent("attachments", isDirectory: true)
@@ -420,7 +434,29 @@ extension WorkspaceSync {
             guard !FileManager.default.fileExists(atPath: target.path) else { return }
             let cacheLease = await sync.store.writer.fileCacheLease()
             try await sync.identity.requireSigner(npub: connection.signerNpub)
-            let bytes = try await sync.api(origin: try TowerOrigin(connection.origin)).storageContent(objectId: objectId)
+            let api = sync.api(origin: try TowerOrigin(connection.origin))
+            if let services = api.client.coreServices {
+                try services.require(workspace: workspace.id, app: workspace.appNpub)
+                let (_, resource) = try await services.messageResource(objectId)
+                if resource.size > Multipart.part {
+                    let temp = try await resource.download()
+                    defer { try? FileManager.default.removeItem(at: temp) }
+                    try Task.checkCancellation()
+                    try await sync.store.writer.cacheAttachment(from: temp, at: target, lease: cacheLease)
+                    await sync.store.writer.touch([ChangeKey(.messages, workspace.id)])
+                    return
+                }
+            }
+            if api.client.coreServices == nil, let boundary = sync.boundary, let attachment,
+               attachment.storageObjectId == objectId, (attachment.sizeBytes ?? 0) > Multipart.part, attachment.sha256 != nil {
+                let temp = try await TransferResource(client: api.client, boundary: boundary, attachment: attachment).download()
+                defer { try? FileManager.default.removeItem(at: temp) }
+                try Task.checkCancellation()
+                try await sync.store.writer.cacheAttachment(from: temp, at: target, lease: cacheLease)
+                await sync.store.writer.touch([ChangeKey(.messages, workspace.id)])
+                return
+            }
+            let bytes = try await api.storageContent(objectId: objectId)
             try Task.checkCancellation()
             try await sync.store.writer.cacheAttachment(bytes, at: target, lease: cacheLease)
             await sync.store.writer.touch([ChangeKey(.messages, workspace.id)])

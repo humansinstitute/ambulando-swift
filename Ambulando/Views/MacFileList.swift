@@ -279,7 +279,7 @@ struct MacFileList: View {
 enum MacFileTransfer {
     static func saveToDownloads(_ file: FileRecord, in workspace: WorkspaceRecord, model: AppModel) async throws -> URL {
         let operation = Task { try await model.fileForExport(file, in: workspace) }
-        let deadline = Task { try? await Task.sleep(for: .seconds(120)); if !Task.isCancelled { operation.cancel() } }
+        let deadline = Task { try? await Task.sleep(for: .seconds((file.sizeBytes ?? 0) > TransferQueue.threshold ? 7200 : 120)); if !Task.isCancelled { operation.cancel() } }
         defer { deadline.cancel() }
         let source = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
         try Task.checkCancellation()

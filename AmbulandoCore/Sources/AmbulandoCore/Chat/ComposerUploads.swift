@@ -46,7 +46,7 @@ public enum ComposerUploadError: LocalizedError, Equatable, Sendable {
         switch self {
         case .locked: "Unlock to upload."
         case .otherConnection: "This upload belongs to another connection."
-        case .tooLarge: "Pasted items over 100 MB are not uploaded from this app."
+        case .tooLarge: "This item exceeds the upload limit."
         case .unreadable: "Could not read the pasted item."
         case .unresolved: "Wait for pasted items to finish uploading, or remove them."
         }
@@ -110,7 +110,7 @@ public struct ComposerUploadTransfer: Sendable {
 /// Pasted images and files of every composer (sol `handleChatPaste` / `uploadChatFileDraft`).
 ///
 /// - A paste inserts one placeholder per item at the caret straight away; reading, privacy-stripping (images, as for
-///   picked photos) and staging run off the main actor, and one upload runs at a time.
+///   picked photos) and staging run off the main actor, and up to three uploads run at a time.
 /// - Each upload keeps the target captured at paste. Its Markdown replaces the placeholder in that target's live
 ///   composer, or in that target's stored draft when the user has moved on, never anywhere else.
 /// - Staged bytes and a small record sit in the staging directory until the result is in the draft, so a relaunch can
@@ -119,7 +119,7 @@ public struct ComposerUploadTransfer: Sendable {
 @Observable
 public final class ComposerUploads {
     /// At most this many items per paste (as the photo picker).
-    nonisolated public static let maxItemsPerPaste = 4
+    nonisolated public static let maxItemsPerPaste = 10
     /// The same per-file limit as Files uploads.
     nonisolated public static let maxBytes = TowerAPI.maxDownloadBytes
 
@@ -134,7 +134,7 @@ public final class ComposerUploads {
     @ObservationIgnored private let appNpub: String?
     @ObservationIgnored private let upload: Upload
     @ObservationIgnored private var hosts: [String: WeakHost] = [:]
-    @ObservationIgnored private var running: (id: String, task: Task<Void, Never>)?
+    @ObservationIgnored private var running = [String: Task<Void, Never>]()
     @ObservationIgnored private var loads: [String: Task<Void, Never>] = [:]
 
     public init(store: LocalStore, staging: URL, appNpub: String? = nil, upload: @escaping Upload) {
@@ -162,6 +162,56 @@ public final class ComposerUploads {
             if types.contains(where: { $0.conforms(to: .text) || $0.conforms(to: .url) && !$0.conforms(to: .fileURL) }) { return nil }
             return file.map { (provider, .file, $0) }
         }
+    }
+
+    /// The recorder retains its review copy until both staged audio and its recovery record exist.
+    public func stageRecording(_ url: URL, target: ChatTarget, appNpub: String) async throws -> String {
+        guard accepts(appNpub) else { throw ComposerUploadError.otherConnection }
+        let id = UUID().uuidString.lowercased()
+        let file = "paste-" + id + ".m4a"
+        let copy = staging.appendingPathComponent(file)
+        do {
+            let (size, hash) = try await Task.detached(priority: .utility) {
+                try FileManager.default.copyItem(at: url, to: copy)
+                guard let size = try copy.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0,
+                      size <= Multipart.limit else { throw ComposerUploadError.unreadable }
+                return (size, try SHA256Hex.ofFile(copy))
+            }.value
+            try Task.checkCancellation()
+            var item = ComposerUpload(id: id, target: target, appNpub: appNpub, kind: .file, filename: url.lastPathComponent,
+                                      mimeType: "audio/mp4", phase: .waiting, retryable: true)
+            item.sizeBytes = size
+            item.sha256 = hash
+            saveRecord(item, staged: file)
+            guard readRecord(id)?.sha256 == hash else { throw ComposerUploadError.unreadable }
+            items.append(item)
+            return id
+        } catch {
+            try? FileManager.default.removeItem(at: copy)
+            throw error
+        }
+    }
+
+    public func startRecordingUpload(_ id: String) -> String? {
+        guard let item = items.first(where: { $0.id == id }) else { return nil }
+        pump()
+        return item.token
+    }
+
+    public func pick(_ urls: [URL], target: ChatTarget, appNpub: String, context: String) -> [String] {
+        let providers = urls.compactMap { url -> NSItemProvider? in
+            let type = UTType(filenameExtension: url.pathExtension) ?? .data
+            let provider = NSItemProvider()
+            provider.suggestedName = url.lastPathComponent
+            provider.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .ownProcess) { handler in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                handler(url, false, nil)
+                return nil
+            }
+            return provider
+        }
+        return paste(providers, target: target, appNpub: appNpub, context: context)
     }
 
     /// Starts uploads for the pasted images and files and returns the placeholders to insert at the caret, in order
@@ -233,7 +283,7 @@ public final class ComposerUploads {
             let copied: Result<(size: Int, name: String), ComposerUploadError> = await withCheckedContinuation { c in
                 _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
                     guard let url, let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return c.resume(returning: .failure(.unreadable)) }
-                    guard size <= maxBytes else { return c.resume(returning: .failure(.tooLarge)) }
+                    guard size <= Multipart.limit else { return c.resume(returning: .failure(.tooLarge)) }
                     do {
                         try? FileManager.default.removeItem(at: destination)
                         try FileManager.default.copyItem(at: url, to: destination)
@@ -290,7 +340,7 @@ public final class ComposerUploads {
     public func remove(_ id: String) {
         guard let item = items.first(where: { $0.id == id }), accepts(item.appNpub) else { return }
         loads.removeValue(forKey: id)?.cancel()
-        if running?.id == id { running?.task.cancel(); running = nil }
+        running.removeValue(forKey: id)?.cancel()
         items.removeAll { $0.id == id }
         deliver(item.token, replacement: "", target: item.target)
         discardFiles(id)
@@ -298,9 +348,9 @@ public final class ComposerUploads {
     }
 
     private func pump() {
-        guard running == nil, let next = items.first(where: { $0.phase == .waiting }), let sha = next.sha256,
+        guard running.count < 3, let next = items.first(where: { $0.phase == .waiting }), let sha = next.sha256,
               accepts(next.appNpub), let record = readRecord(next.id), accepts(record.appNpub), record.appNpub == next.appNpub else {
-            if running == nil, let stuck = items.firstIndex(where: { $0.phase == .waiting }) {
+            if running.isEmpty, let stuck = items.firstIndex(where: { $0.phase == .waiting }) {
                 items[stuck].phase = .failed("This pasted item is no longer on this device.")
                 items[stuck].retryable = false
                 pump()
@@ -318,7 +368,8 @@ public final class ComposerUploads {
             do { result = .success(try await upload(job)) } catch { result = .failure(error) }
             self?.finished(id, result)
         }
-        running = (id, task)
+        running[id] = task
+        pump()
     }
 
     private func prepared(_ id: String, _ fresh: PreparedObject) {
@@ -328,7 +379,7 @@ public final class ComposerUploads {
     }
 
     private func finished(_ id: String, _ result: Result<String, Error>) {
-        if running?.id == id { running = nil }
+        running[id] = nil
         guard let index = items.firstIndex(where: { $0.id == id }), accepts(items[index].appNpub) else { return pump() }   // removed
         switch result {
         case .success(let objectId):
@@ -416,10 +467,12 @@ public final class ComposerUploads {
                 if let markdown = item.markdown, host.replaceUploadToken(item.token, with: markdown) { discardFiles(id); continue }
             } else {
                 item.retryable = FileManager.default.fileExists(atPath: staging.appendingPathComponent(record.staged).path)
+                if item.retryable && (record.sizeBytes > Multipart.part || record.mimeType == "audio/mp4") { item.phase = .waiting }
                 if !item.retryable { item.phase = .failed("This pasted item is no longer on this device.") }
             }
             items.append(item)
         }
+        pump()
     }
 
     public func detach(_ host: UploadTokenHost) {

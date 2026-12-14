@@ -21,13 +21,17 @@ struct CoreMessageAssets: Sendable {
 
 extension CoreNativeServices {
     func messageObject(_ object: String) async throws -> (row: CoreApplicationRow, bytes: Data) {
+        let (row, resource) = try await messageResource(object)
+        return (row, try await app.object(table: resource.table, key: row.id, objectId: object, sha256: resource.hash, size: resource.size))
+    }
+
+    func messageResource(_ object: String) async throws -> (CoreApplicationRow, TransferResource) {
         _ = try CoreValidation.uuid(object)
         for table in ["message_attachments", "private_message_uploads"] {
             let rows = try await app.queryRows(table: table, column: "storage_object_id", equals: .string(object))
             for row in rows where !row.deleted {
                 guard let hash = row.row["sha256_hex"]?.text, let size = row.row["size_bytes"]?.text.flatMap(Int.init) else { throw FreshCoreError("invalid_message_object") }
-                let bytes = try await app.object(table: table, key: row.id, objectId: object, sha256: hash, size: size)
-                return (row, bytes)
+                return (row, try TransferResource(app: app, table: table, key: row.id, object: object, hash: hash, size: size))
             }
         }
         throw FreshCoreError("unavailable", status: 404)
@@ -47,7 +51,14 @@ extension CoreNativeOperations {
                   attachment["filename"]?.text == name, (attachment["mime_type"]?.text ?? attachment["content_type"]?.text) == type,
                   (attachment["size_bytes"]?.number.map(Int.init) ?? attachment["size_bytes"]?.text.flatMap(Int.init)) == size,
                   attachment["sha256_hex"] == nil || attachment["sha256_hex"]?.text == hash else { throw FreshCoreError("private_message_attachment_mismatch") }
-            _ = try await app.object(table: "private_message_uploads", key: source.id, objectId: object, sha256: hash, size: size)
+            if size > Multipart.part {
+                // A completed immutable object is checksum-verified by NStack. Recheck the private binding
+                // before the atomic publish, without reading gigabytes into the send transaction.
+                let resource = try TransferResource(app: app, table: "private_message_uploads", key: source.id, object: object, hash: hash, size: size)
+                _ = try await resource.read(0..<1)
+            } else {
+                _ = try await app.object(table: "private_message_uploads", key: source.id, objectId: object, sha256: hash, size: size)
+            }
             let id = CoreApplicationMutations.transactionId("attachment:" + message + ":" + object, boundary: app.boundary)
             result.append(try insert("message_attachments", id: id, data: ["message_id": .string(message), "storage_object_id": .string(object), "content_type": .string(type),
                 "sha256_hex": .string(hash), "size_bytes": .string(String(size)), "display_name": .string(name), "asset_order": .integer(Int64(index)),

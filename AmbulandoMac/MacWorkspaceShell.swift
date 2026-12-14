@@ -212,6 +212,7 @@ struct MacSectionBar: View {
                     .accessibilityIdentifier("header.lock")
                 }
 
+                TransferButton()
                 Button { model.dataRefresh.start(model) } label: {
                     Group {
                         if model.dataRefresh.running {

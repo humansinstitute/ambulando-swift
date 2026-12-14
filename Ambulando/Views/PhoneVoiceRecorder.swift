@@ -273,7 +273,8 @@ final class PhoneVoiceRecorder {
 
 struct PhoneVoiceRecorderView: View {
     @Bindable var recorder: PhoneVoiceRecorder
-    let attach: (URL) -> Bool
+    @State private var staging = false
+    let attach: (URL) async -> Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Preferred microphone", selection: $recorder.preference) {
@@ -300,12 +301,19 @@ struct PhoneVoiceRecorderView: View {
                 Text("Recorded clip · \(Int(recorder.elapsed)) seconds")
                 HStack {
                     Button("Play") { recorder.play() }
-                    Button("Attach recording") { if attach(clip) { recorder.discard() } }
+                    Button(staging ? "Saving locally…" : "Attach recording") {
+                        staging = true
+                        Task {
+                            if await attach(clip), recorder.clip == clip { recorder.discard() }
+                            staging = false
+                        }
+                    }.disabled(staging)
                 }
             } else {
                 Button("Start recording") { Task { await recorder.start(permission: PhoneAudioCapture.permission) } }
             }
             if let notice = recorder.notice { Text(notice).font(.amb(.caption)).foregroundStyle(.secondary) }
+            Text("Attaching uploads the saved clip. Transcription is not started here.").font(.amb(.caption))
             Text("Up to 10 minutes. Leaving the app stops recording and keeps the clip for review.").font(.amb(.caption))
         }.padding(12)
     }

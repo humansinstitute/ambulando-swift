@@ -418,7 +418,7 @@ struct AttachmentView: View {
             StorageImageView(objectId: attachment.storageObjectId, alt: attachment.filename, workspace: workspace, maxHeight: 260, maxWidth: 280)
         } else {
             Button {
-                if let url { preview = url } else { model.downloadAttachment(attachment.storageObjectId, in: workspace) }
+                if let url { preview = url } else { model.downloadAttachment(attachment.storageObjectId, in: workspace, attachment: attachment) }
             } label: {
                 Label(attachment.filename, systemImage: "paperclip").font(.amb(.footnote))
                     .padding(8).background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl))

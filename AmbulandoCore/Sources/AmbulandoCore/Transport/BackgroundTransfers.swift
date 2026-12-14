@@ -21,8 +21,11 @@ public protocol TransferBackend: AnyObject, Sendable {
     func startUpload(_ request: URLRequest, file: URL, description: String)
     func startDownload(_ request: URLRequest, description: String)
     /// Descriptions of tasks the system still holds (including ones started before a relaunch).
+    func cancelParts(prefix: String) async
     func activeDescriptions() async -> Set<String>
 }
+
+extension TransferBackend { public func cancelParts(prefix: String) async {} }
 
 /// Durable coordinator for transfers to and from presigned object-store URLs.
 ///
@@ -95,16 +98,22 @@ public actor BackgroundTransfers {
     }
 
     /// Uploads `bytes` with an unsigned PUT and returns when the object store accepted them.
-    public func upload(key: String, url: URL, bytes: Data, contentType: String, towerHost: String?) async throws {
+    public func upload(key: String, url: URL, bytes: Data, contentType: String, towerHost: String?, checksum: String? = nil, wifiOnly: Bool = false) async throws {
         try Self.validate(url, towerHost: towerHost)
         if let done = try await settled(key) { _ = done; return }
         let active = await backend.activeDescriptions()
+        try Task.checkCancellation()
+        if let done = try await settled(key) { _ = done; return }
         if records[key]?.state != .running || !active.contains(key) {
             let file = directory.appendingPathComponent(Self.safeName(key) + ".upload")
             try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            records[key] = Record(key: key, kind: .upload, url: url.absoluteString, state: .running, status: nil, reason: nil, resultFile: nil, createdAt: Date())
+            records[key] = Record(key: key, kind: .upload, url: "", state: .running, status: nil, reason: nil, resultFile: nil, createdAt: Date())
             save()
-            backend.startUpload(Self.unsignedRequest(url, method: "PUT", contentType: contentType), file: file, description: key)
+            var request = Self.unsignedRequest(url, method: "PUT", contentType: checksum == nil ? contentType : nil)
+            if let checksum { request.setValue(checksum, forHTTPHeaderField: "x-amz-checksum-sha256") }
+            request.allowsCellularAccess = !wifiOnly
+            request.allowsExpensiveNetworkAccess = !wifiOnly
+            backend.startUpload(request, file: file, description: key)
         }
         _ = try await wait(key)
         _ = try await settled(key)
@@ -190,6 +199,15 @@ public actor BackgroundTransfers {
         if changed { save() }
     }
 
+    func clearParts(prefix: String) async {
+        guard prefix.hasPrefix("part-") else { return }
+        await backend.cancelParts(prefix: prefix)
+        for key in Array(records.keys) where key.hasPrefix(prefix) {
+            finished(key: key, status: nil, reason: "Stopped", file: nil)
+            forget(key)
+        }
+    }
+
     public func forget(_ key: String) {
         guard let record = records.removeValue(forKey: key) else { return }
         if let file = record.resultFile { try? FileManager.default.removeItem(at: directory.appendingPathComponent(file)) }
@@ -254,6 +272,10 @@ public final class URLSessionTransferBackend: NSObject, TransferBackend, URLSess
         task.resume()
     }
 
+    public func cancelParts(prefix: String) async {
+        for task in await session.allTasks where task.taskDescription?.hasPrefix(prefix) == true { task.cancel() }
+    }
+
     public func activeDescriptions() async -> Set<String> {
         Set(await session.allTasks.filter { $0.state == .running || $0.state == .suspended }.compactMap(\.taskDescription))
     }
@@ -272,7 +294,7 @@ public final class URLSessionTransferBackend: NSObject, TransferBackend, URLSess
         guard let key = task.taskDescription else { return }
         let status = (task.response as? HTTPURLResponse)?.statusCode
         let (file, handler) = lock.withLock { (downloaded.removeValue(forKey: task.taskIdentifier), self.handler) }
-        handler?(key, status, error.map { ($0 as NSError).localizedDescription }, file)
+        handler?(key, status, error.map { "Network error \(($0 as NSError).code)" }, file)
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

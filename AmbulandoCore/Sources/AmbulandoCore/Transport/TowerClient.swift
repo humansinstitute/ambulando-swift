@@ -160,6 +160,15 @@ public final class URLSessionTransport: HTTPTransport {
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         if let url = request.url, FipsEndpoint.isProtected(url) { throw TowerError.fipsNotSupported }
+        // A proxy ignoring Range must never turn a seek into a multi-gigabyte Data allocation.
+        if request.value(forHTTPHeaderField: "Range") != nil {
+            let (file, response) = try await session.download(for: request)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard let http = response as? HTTPURLResponse else { throw TowerError.malformed("non-HTTP") }
+            guard http.statusCode == 206 else { return (Data(), http) }
+            guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Multipart.part else { throw Multipart.invalid }
+            return (try Data(contentsOf: file), http)
+        }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw TowerError.malformed("non-HTTP") }
         return (data, http)

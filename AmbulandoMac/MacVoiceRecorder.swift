@@ -200,7 +200,7 @@ final class MacVoiceRecorder {
 
 struct MacVoiceRecorderView: View {
     @Bindable var recorder: MacVoiceRecorder
-    let attach: (URL) -> Bool
+    let attach: (URL) async -> Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -230,7 +230,9 @@ struct MacVoiceRecorderView: View {
                 HStack {
                     Text("Recorded clip · \(Int(recorder.elapsed)) seconds")
                     Button("Play") { recorder.play() }
-                    Button("Attach recording") { if attach(clip) { recorder.discard() } }
+                    Button("Attach recording") {
+                        Task { if await attach(clip), recorder.clip == clip { recorder.discard() } }
+                    }
                 }
             } else { Button("Start recording") { Task { await recorder.start() } } }
             if let notice = recorder.notice { Text(notice).font(.amb(.caption)).foregroundStyle(.secondary) }

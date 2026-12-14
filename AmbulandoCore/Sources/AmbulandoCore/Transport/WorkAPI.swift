@@ -331,7 +331,7 @@ extension TowerAPI {
     public func storageObject(objectId: String) async throws -> [String: Any]? {
         if let services = client.coreServices {
             do {
-                let (entry, _) = try await services.messageObject(objectId)
+                let (entry, _) = try await services.messageResource(objectId)
                 let value: CoreJSON = .object(["id": .string(objectId), "content_type": entry.row["content_type"] ?? .null, "size_bytes": entry.row["size_bytes"] ?? .null,
                     "sha256_hex": entry.row["sha256_hex"] ?? .null, "file_name": entry.row["display_name"] ?? entry.row["file_name"] ?? .null])
                 return try object(value.canonicalData(), "message object")

@@ -78,7 +78,17 @@ public enum SHA256Hex {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        // FileHandle bridges through autoreleased NSData on Darwin. Drain it per read, even when
+        // this synchronous loop runs on a long-lived Swift concurrency worker.
+        while true {
+            try Task.checkCancellation()
+            let more = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+                hasher.update(data: chunk)
+                return true
+            }
+            if !more { break }
+        }
         return Data(hasher.finalize()).hex
     }
 }

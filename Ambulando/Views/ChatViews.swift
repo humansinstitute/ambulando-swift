@@ -1249,8 +1249,9 @@ struct Composer: View {
     @State private var highlighted = 0
     /// Escape closes the list for the text as it stands; typing more opens it again.
     @State private var dismissedAt: String?
-    #if os(macOS)
     @State private var attachingFiles = false
+    @State private var publishingAudio = false
+    #if os(macOS)
     @State private var showingVoice = false
     @State private var voice = MacVoiceRecorder()
     @State private var voiceOrigin: MacVoiceAuthority?
@@ -1279,6 +1280,24 @@ struct Composer: View {
         model.selectedWorkspaceId == workspace.id && model.identity.npub == model.connection?.signerNpub
     }
     #endif
+
+    private func attachVoice(_ url: URL) async -> Bool {
+        guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target,
+              let composer, composer.target == voiceTarget, let uploads = model.uploads else { return false }
+        publishingAudio = true
+        defer { publishingAudio = false }
+        do {
+            let id = try await uploads.stageRecording(url, target: target, appNpub: workspace.appNpub)
+            guard model.uploads === uploads, voiceOrigin == voiceAuthority, voiceTarget == target, voice.clip == url,
+                  let token = uploads.startRecordingUpload(id) else { uploads.remove(id); return false }
+            composer.text += "\n" + token + "\n"
+            showingVoice = false
+            return true
+        } catch {
+            voice.notice = "Could not save the recording for upload. Your clip is still here."
+            return false
+        }
+    }
 
     /// The `@` lookahead as on the web: people and agents from the directory, and documents, tasks, conversations,
     /// channels and scopes from the local store, filtered by the name typed so far (a `doc:` style prefix narrows it).
@@ -1348,53 +1367,30 @@ struct Composer: View {
                 MentionPicker(suggestions: suggestions, people: members.value, highlighted: min(highlighted, suggestions.count - 1)) { pick($0.mention) }
             }
             Divider().overlay(Amb.border)
-            #if os(macOS)
             if showingVoice, editing == nil {
-                MacVoiceRecorderView(recorder: voice) { url in
-                    guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target,
-                          let composer, composer.target == voiceTarget else {
-                        voice.discard(); showingVoice = false; return false
+                Group {
+                    #if os(macOS)
+                    MacVoiceRecorderView(recorder: voice, attach: attachVoice)
+                    #else
+                    PhoneVoiceRecorderView(recorder: voice, attach: attachVoice)
+                    #endif
+                    if voice.phase == .review, let clip = voice.clip, let queue = model.transferQueue, queue.supportsAudioNotes {
+                        Button("Publish audio note and request transcription") {
+                            guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target else { return }
+                            publishingAudio = true
+                            Task {
+                                defer { publishingAudio = false }
+                                do {
+                                    try await queue.publishRecording(clip, target: target, duration: voice.elapsed)
+                                    if voice.clip == clip { voice.discard(); showingVoice = false }
+                                } catch { voice.notice = "Could not save the audio note. Your recording is still here." }
+                            }
+                        }
+                        Text("Publishes directly to this conversation. Check upload and transcription in Transfers.").font(.caption)
                     }
-                    guard let bytes = try? Data(contentsOf: url) else {
-                        voice.notice = "Could not read the recording. Try playing it or record again."; return false
-                    }
-                    let provider = NSItemProvider()
-                    provider.suggestedName = url.lastPathComponent
-                    provider.registerDataRepresentation(forTypeIdentifier: "public.mpeg-4-audio", visibility: .all) { completion in
-                        completion(bytes, nil); return nil
-                    }
-                    let tokens = pasteItems([provider])
-                    guard !tokens.isEmpty else { voice.notice = "Connect and unlock this workspace before attaching. Your clip is kept here."; return false }
-                    composer.text += "\n" + tokens.joined(separator: "\n") + "\n"
-                    showingVoice = false
-                    return true
-                }
-                Button("Cancel recording") { voice.discard(); showingVoice = false }.padding(.bottom, 8)
+                    Button("Cancel recording") { voice.discard(); showingVoice = false }.padding(.bottom, 8)
+                }.disabled(publishingAudio)
             }
-            #elseif os(iOS)
-            if showingVoice, editing == nil {
-                PhoneVoiceRecorderView(recorder: voice) { url in
-                    guard voiceAllowed, voiceOrigin == voiceAuthority, voiceTarget == target,
-                          let composer, composer.target == voiceTarget else {
-                        voice.discard(); showingVoice = false; return false
-                    }
-                    guard let bytes = try? Data(contentsOf: url) else {
-                        voice.notice = "Could not read the recording. Try playing it or record again."; return false
-                    }
-                    let provider = NSItemProvider()
-                    provider.suggestedName = url.lastPathComponent
-                    provider.registerDataRepresentation(forTypeIdentifier: "public.mpeg-4-audio", visibility: .all) { completion in
-                        completion(bytes, nil); return nil
-                    }
-                    let tokens = pasteItems([provider])
-                    guard !tokens.isEmpty else { voice.notice = "Connect and unlock this workspace before attaching. Your clip is kept here."; return false }
-                    composer.text += "\n" + tokens.joined(separator: "\n") + "\n"
-                    showingVoice = false
-                    return true
-                }
-                Button("Cancel recording") { voice.discard(); showingVoice = false }.padding(.bottom, 8)
-            }
-            #endif
             if let composer, editing == nil {
                 @Bindable var composer = composer
                 ComposerAttachmentStrip(mentions: composer.presentMentions, people: members.value, removeMention: { composer.removeMention($0) },
@@ -1652,6 +1648,7 @@ struct Composer: View {
         .accessibilityIdentifier("composer.voice")
         .disabled(!voiceAllowed || model.uploads?.uploads(for: target).contains(where: \.isActive) == true)
         .iconButton()
+        #endif
         Button { attachingFiles = true } label: {
             Image(systemName: "paperclip").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
         }
@@ -1660,12 +1657,12 @@ struct Composer: View {
         .iconButton()
         .fileImporter(isPresented: $attachingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result, let composer else { return }
-            let tokens = pasteItems(MacFiles.providers(copying: urls))
+            guard editing == nil, let uploads = model.uploads, model.connection?.id == target.connectionId else { return }
+            let tokens = uploads.pick(urls, target: target, appNpub: workspace.appNpub, context: "message")
             guard !tokens.isEmpty else { return }
             if !(composer.text.last.map { $0.isWhitespace } ?? true), !composer.text.isEmpty { composer.text += " " }
             composer.text += tokens.joined()
         }
-        #endif
         }
         Button {
             guard let composer else { return }

@@ -33,6 +33,7 @@ struct FilesView: View {
     private var context: WorkContext { model.context }
     private var scopeId: String? { model.context.scopeId }
     @State private var snapshot = LiveQuery<FilesSnapshot>(initial: FilesSnapshot())
+    @State private var dropped: [NSItemProvider] = []
     @State private var uploading = false
     @State private var search = ""
     @AppStorage("files.list.sort.v1") private var sortJSON = "{}"
@@ -80,8 +81,13 @@ struct FilesView: View {
                     }
                 }
         }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            dropped = providers
+            uploading = true
+            return true
+        }
         .navigationTitle("Files")
-        .sheet(isPresented: $uploading) { UploadSheet(workspace: workspace, choice: snapshot.value.choice, context: context) }
+        .sheet(isPresented: $uploading, onDismiss: { dropped = [] }) { UploadSheet(workspace: workspace, choice: snapshot.value.choice, context: context, dropped: dropped) }
         .refreshable { model.openFiles(workspace, scopeId: scopeId, force: true) }
         .task(id: model.context) { start(); model.openFiles(workspace, scopeId: scopeId) }
         .onChange(of: model.identity) { _, state in if case .unlocked = state { model.openFiles(workspace, scopeId: scopeId) } }
@@ -207,6 +213,8 @@ struct FileDetailView: View {
     @State private var savedDownload: URL?
     @State private var exportFile: BrowserDownloadFile?
     @State private var exporting = false
+    @State private var diskExport: URL?
+    @State private var choosingDestination = false
 
     var body: some View {
         Group {
@@ -251,6 +259,7 @@ struct FileDetailView: View {
                                 .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                         }
                     }
+                    if model.isUnlocked, model.transferQueue != nil, TransferPlayer.supports(file) { TransferPlayer(file: file) }
                     if let channel = snapshot.value.choice.channelName(file.channelId) { LabeledContent("Channel", value: "#\(channel)").appRowTextSize() }
                     LabeledContent("Updated", value: ChatTime.label(file.updatedAt)).appRowTextSize()
                     if let description = file.description, !description.isEmpty { Text(description).font(.amb(.footnote)) }
@@ -258,7 +267,7 @@ struct FileDetailView: View {
                 Section {
                     if downloading {
                         HStack { ProgressView(); Text("Downloading…") }.appRowTextSize()
-                        Button("Cancel download") { downloadTask?.cancel() }
+                        Button("Cancel download") { model.transferQueue?.cancelDownload(file); downloadTask?.cancel() }
                     } else {
                         Button { beginDownload(file) } label: { Label(downloadError == nil ? "Download" : "Retry download", systemImage: "arrow.down.circle").appRowTextSize() }
                             .disabled(!model.isUnlocked).accessibilityIdentifier("file.download")
@@ -304,6 +313,9 @@ struct FileDetailView: View {
         .quickLookPreview($preview)
         .task { start() }
         .onDisappear { downloadTask?.cancel() }
+        #if os(iOS)
+        .sheet(isPresented: $choosingDestination) { if let diskExport { DiskExport(source: diskExport) } }
+        #endif
         .fileExporter(isPresented: $exporting, document: exportFile, contentType: .data,
                       defaultFilename: snapshot.value.file?.displayName ?? "file") { result in
             switch result {
@@ -323,7 +335,7 @@ struct FileDetailView: View {
             defer { downloading = false; downloadTask = nil }
             // Cancelling the foreground waiter releases its engine slot, even for an unresponsive transport.
             let operation = Task { try await model.fileForExport(file, in: workspace) }
-            let deadline = Task { try? await Task.sleep(for: .seconds(120)); if !Task.isCancelled { operation.cancel() } }
+            let deadline = Task { try? await Task.sleep(for: .seconds((file.sizeBytes ?? 0) > TransferQueue.threshold ? 7200 : 120)); if !Task.isCancelled { operation.cancel() } }
             defer { deadline.cancel() }
             do {
                 let source = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
@@ -332,6 +344,11 @@ struct FileDetailView: View {
                 let destination = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
                 savedDownload = try await Task.detached { try DownloadCopy.save(source, name: file.displayName, directory: destination) }.value
                 #else
+                if (file.sizeBytes ?? 0) > TransferQueue.threshold {
+                    diskExport = source
+                    choosingDestination = true
+                    return
+                }
                 let bytes = try await Task.detached { try Data(contentsOf: source) }.value
                 try Task.checkCancellation()
                 exportFile = BrowserDownloadFile(bytes: bytes)
@@ -362,6 +379,7 @@ struct UploadSheet: View {
     let workspace: WorkspaceRecord
     let choice: ScopeChoice
     let context: WorkContext
+    var dropped: [NSItemProvider] = []
     @State private var channelId: String?
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
@@ -376,6 +394,19 @@ struct UploadSheet: View {
                 }
                 .accessibilityIdentifier("upload.channel")
                 Section {
+                    if !dropped.isEmpty {
+                        Button("Upload dropped files (\(dropped.count))") {
+                            Task {
+                                var urls = [URL]()
+                                for provider in dropped {
+                                    if let data = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
+                                       let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL { urls.append(url) }
+                                }
+                                if urls.count == dropped.count { await stageFiles(urls) }
+                                else { message = "Could not open dropped files. Use the file picker." }
+                            }
+                        }
+                    }
                     PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo.on.rectangle") }
                         .accessibilityIdentifier("upload.photo")
                     Button { importing = true } label: { Label("File from Files", systemImage: "folder") }.accessibilityIdentifier("upload.file")
@@ -390,8 +421,9 @@ struct UploadSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
             .onAppear { channelId = channelId ?? context.channelId ?? choice.channels(in: context).first?.id }
             .onChange(of: photo) { _, item in if let item { Task { await stagePhoto(item) } } }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-                if case .success(let url) = result { Task { await stageFile(url) } }
+            .disabled(working)
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result { Task { await stageFiles(urls) } }
             }
         }
     }
@@ -407,15 +439,39 @@ struct UploadSheet: View {
         enqueue(bytes: png, name: name, type: "image/png")
     }
 
-    private func stageFile(_ url: URL) async {
+    private func stageFiles(_ urls: [URL]) async {
+        guard !working, let channelId else { return }
         working = true
         defer { working = false }
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-        guard (values?.fileSize ?? 0) <= TowerAPI.maxDownloadBytes else { message = "Files over 100 MB are not uploaded from this app."; return }
-        guard let data = try? await Task.detached(operation: { try Data(contentsOf: url) }).value else { message = "That file could not be read."; return }
-        enqueue(bytes: data, name: url.lastPathComponent, type: values?.contentType?.preferredMIMEType ?? "application/octet-stream")
+        let queue = model.transferQueue, staging = model.staging
+        var failed = [String]()
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            do {
+                guard model.staging == staging, model.transferQueue === queue else { throw CancellationError() }
+                let values = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey, .isRegularFileKey])
+                guard values.isRegularFile == true, let size = values.fileSize else { throw ComposerUploadError.unreadable }
+                let type = values.contentType?.preferredMIMEType ?? "application/octet-stream"
+                if size > TransferQueue.threshold {
+                    guard let queue else { throw ComposerUploadError.tooLarge }
+                    try await queue.enqueue(url, channel: channelId, name: url.lastPathComponent, type: type)
+                } else {
+                    guard size <= TowerAPI.maxDownloadBytes, let staging else { throw ComposerUploadError.tooLarge }
+                    let staged = UUID().uuidString.lowercased()
+                    let target = staging.appendingPathComponent(staged)
+                    try await Task.detached { try FileManager.default.copyItem(at: url, to: target) }.value
+                    let payload: [String: any Sendable] = ["channel_id": channelId, "staged": staged, "content_type": type,
+                                                          "file_name": url.lastPathComponent, "display_name": url.lastPathComponent]
+                    guard model.staging == staging, model.submit(WriteIntent(kind: .fileUpload, targetId: channelId, payload: payload), in: workspace) else {
+                        try? FileManager.default.removeItem(at: target)
+                        throw CancellationError()
+                    }
+                }
+            } catch { failed.append(url.lastPathComponent) }
+        }
+        if failed.isEmpty { dismiss() }
+        else { message = "Could not queue " + failed.joined(separator: ", ") }
     }
 
     private func enqueue(bytes: Data, name: String, type: String) {
@@ -597,3 +653,177 @@ struct HTMLSourceSheet: View {
         await created.open()
     }
 }
+
+struct TransferButton: View {
+    @Environment(AppModel.self) private var model
+    @State private var showing = false
+    var body: some View {
+        if let queue = model.transferQueue, model.isUnlocked {
+            let count = queue.items.filter { $0.state != .completed }.count
+            Button { showing = true } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.up.arrow.down.circle")
+                    if count > 0 { Text(String(count)).monospacedDigit() }
+                }
+            }
+            .accessibilityLabel("Transfers, \(count) pending")
+            .help("Transfers")
+            .sheet(isPresented: $showing) { TransferPanel(queue: queue) }
+        }
+    }
+}
+
+private struct TransferPanel: View {
+    @Bindable var queue: TransferQueue
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Files and recordings") {
+                    meter(queue.items)
+                    Toggle("Wi-Fi only for new upload parts", isOn: $queue.wifiOnly)
+                }
+                ForEach(queue.items) { item in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(item.name, systemImage: item.downloadId == nil ? "arrow.up.circle" : "arrow.down.circle").lineLimit(2)
+                        meter([item])
+                        if let copy = queue.recordingCopy(item) {
+                            ShareLink(item: copy) { Label("Save recording copy", systemImage: "square.and.arrow.up") }
+                            if let status = item.transcription {
+                                Text("Transcription · " + status).font(.caption)
+                                HStack {
+                                    Button("Check status") { Task { await queue.checkTranscript(item.id) } }
+                                    Button("Remove local recording", role: .destructive) { queue.removeRecordingCopy(item.id) }
+                                }.buttonStyle(.bordered)
+                            }
+                        }
+                        HStack {
+                            Text(item.issue ?? item.state.rawValue.capitalized).font(.caption)
+                            Spacer()
+                            if item.state == .paused || item.state == .failed || item.state == .retrying {
+                                Button(item.state == .paused ? "Resume" : "Retry") { queue.resume(item.id) }
+                            } else if item.canStop {
+                                Button("Pause") { queue.pause(item.id) }
+                            }
+                            if item.canStop { Button("Cancel", role: .destructive) { queue.cancel(item.id) } }
+                        }.buttonStyle(.bordered)
+                    }.padding(.vertical, 5)
+                }
+            }
+            .navigationTitle("Transfers")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { Button("Clear finished") { queue.clearFinished() } }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 420)
+        #endif
+    }
+
+    private func meter(_ items: [TransferItem]) -> some View {
+        let done = items.reduce(0) { $0 + $1.confirmed }
+        let total = items.reduce(0) { $0 + $1.size }
+        let rate = items.reduce(0.0) { $0 + $1.speed }
+        return VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: Double(done), total: Double(max(total, 1)))
+            Text(byteLabel(done) + " of " + byteLabel(total) + " confirmed").font(.caption)
+            if rate > 0 && total > done {
+                Text(byteLabel(Int(rate)) + "/s · " + Duration.seconds(Double(total - done) / rate).formatted(.time(pattern: .minuteSecond)) + " left")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+import AVKit
+
+/// AVFoundation sees only a synthetic address. Each seek is authorized against the original row.
+@MainActor private final class MediaLoader: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
+    let resource: TransferResource
+    let type: String
+    private var requests = [ObjectIdentifier: Task<Void, Never>]()
+    private(set) var player: AVPlayer!
+
+    init(resource: TransferResource, type: String) {
+        self.resource = resource
+        self.type = UTType(mimeType: type)?.identifier ?? UTType.data.identifier
+        super.init()
+        let asset = AVURLAsset(url: URL(string: "ambulando-media://local/asset")!)
+        asset.resourceLoader.setDelegate(self, queue: .main)
+        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+    }
+    func stop() {
+        player.pause()
+        for task in requests.values { task.cancel() }
+        requests.removeAll()
+    }
+    func resourceLoader(_ loader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
+        requests.removeValue(forKey: ObjectIdentifier(request))?.cancel()
+    }
+    func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        let key = ObjectIdentifier(request)
+        requests[key] = Task { @MainActor in
+            defer { requests[key] = nil }
+            do {
+                if let info = request.contentInformationRequest {
+                    info.contentType = type
+                    info.contentLength = Int64(resource.size)
+                    info.isByteRangeAccessSupported = true
+                }
+                if let data = request.dataRequest {
+                    var cursor = Int(max(data.currentOffset, data.requestedOffset))
+                    guard cursor >= 0, cursor <= resource.size else { throw URLError(.badServerResponse) }
+                    let end = data.requestsAllDataToEndOfResource ? resource.size :
+                        Int(data.requestedOffset) + min(resource.size - Int(data.requestedOffset), data.requestedLength)
+                    while cursor < end {
+                        let upper = min(end, cursor + (1 << 20))
+                        let chunk = try await resource.read(cursor..<upper)
+                        try Task.checkCancellation()
+                        data.respond(with: chunk)
+                        cursor = upper
+                    }
+                }
+                if !Task.isCancelled { request.finishLoading() }
+            } catch { if !Task.isCancelled { request.finishLoading(with: URLError(.cannotLoadFromNetwork)) } }
+        }
+        return true
+    }
+}
+
+struct TransferPlayer: View {
+    let file: FileRecord
+    @Environment(AppModel.self) private var model
+    @State private var loader: MediaLoader?
+    static func supports(_ file: FileRecord) -> Bool {
+        (file.sizeBytes ?? 0) > TransferQueue.threshold &&
+            (file.contentType?.hasPrefix("video/") == true || file.contentType?.hasPrefix("audio/") == true)
+    }
+    var body: some View {
+        Group {
+            if let loader {
+                VideoPlayer(player: loader.player).frame(minHeight: 210)
+            } else {
+                Button("Stream media", systemImage: "play.circle") {
+                    if let resource = try? model.transferQueue?.media(file) {
+                        loader = MediaLoader(resource: resource, type: file.contentType ?? "")
+                        loader?.player.play()
+                    }
+                }
+            }
+        }
+        .onDisappear { loader?.stop(); loader = nil }
+        .onChange(of: file.storageObjectId) { loader?.stop(); loader = nil }
+    }
+}
+
+#if os(iOS)
+private struct DiskExport: UIViewControllerRepresentable {
+    let source: URL
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        UIDocumentPickerViewController(forExporting: [source], asCopy: true)
+    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+}
+#endif

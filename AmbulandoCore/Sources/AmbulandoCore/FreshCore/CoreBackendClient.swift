@@ -37,7 +37,7 @@ public struct CoreBackendClient: Sendable {
         guard await current() == boundary else { throw FreshCoreError("backend_boundary_changed") }
     }
     func exchange(method: String, path: String, body: Data? = nil, query: [URLQueryItem] = [], profile: Int64? = nil,
-                  contentType: String = "application/json") async throws -> (status: Int, body: Data) {
+                  contentType: String = "application/json", range: Range<Int>? = nil, total: Int? = nil) async throws -> (status: Int, body: Data) {
         try await requireBoundary()
         guard Self.allowedPath(path), ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(method) else { throw TowerError.unsafePath }
         var components = URLComponents(url: origin.url, resolvingAgainstBaseURL: false)!
@@ -52,7 +52,10 @@ public struct CoreBackendClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = method; request.httpBody = body
         request.setValue(auth, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let range {
+            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        } else { request.setValue("application/json", forHTTPHeaderField: "Accept") }
         if body != nil { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         if let profile { request.setValue(String(profile), forHTTPHeaderField: AppDataTransport.profileHeader) }
         let (data, response): (Data, HTTPURLResponse)
@@ -60,6 +63,11 @@ public struct CoreBackendClient: Sendable {
         else { (data, response) = try await transport.send(request) }
         try await requireBoundary()
         if let writeLease { try writeActivity?.check(writeLease) }
+        if let range, let total {
+            guard response.statusCode == 206 else { throw FreshCoreError("range_unavailable", status: response.statusCode) }
+            guard response.value(forHTTPHeaderField: "Content-Range") == "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(total)",
+                  data.count == range.count else { throw Multipart.invalid }
+        }
         return (response.statusCode, data)
     }
     func send(method: String = "GET", path: String, body: CoreJSON? = nil, rawBody: Data? = nil,
@@ -95,6 +103,11 @@ public struct CoreBackendClient: Sendable {
         guard r[2] == "rows", CoreValidation.token(r[3]) else { return false }
         if r.count == 4 { return true }
         if r.count == 5 { return ["history", "objects", "edit-sessions"].contains(r[4]) }
+        if r.count >= 6, r[4] == "objects", r[5] == "multipart" {
+            if r.count == 6 { return true }
+            guard (try? CoreValidation.uuid(r[6])) != nil else { return false }
+            return r.count == 7 || r.count == 8 && ["parts", "complete"].contains(r[7])
+        }
         if r.count == 6 { return r[4] == "objects" && (try? CoreValidation.uuid(r[5])) != nil || r[4] == "edit-sessions" && r[5] == "acquire" }
         return r.count == 7 && r[4] == "edit-sessions" && (try? CoreValidation.uuid(r[5])) != nil && ["renew", "release"].contains(r[6])
     }

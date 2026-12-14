@@ -29,6 +29,9 @@ struct SidebarButton: View {
         }
         .accessibilityLabel("Open navigation")
         .accessibilityIdentifier("sidebar.open")
+        #if os(iOS)
+        TransferButton()
+        #endif
     }
 }
 

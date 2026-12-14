@@ -286,6 +286,7 @@ final class AppModel {
     @ObservationIgnored private(set) var writes: WriteSender?
     @ObservationIgnored private(set) var saver: DocumentSaver?
     /// Images and files pasted into chat composers, uploading to workspace storage (see `ComposerUploads`).
+    private(set) var transferQueue: TransferQueue?
     private(set) var uploads: ComposerUploads?
     /// Privacy-stripped images and files waiting to upload (Application Support, excluded from backup).
     @ObservationIgnored private(set) var staging: URL?
@@ -1384,12 +1385,16 @@ final class AppModel {
         guard let sync, let connection, let cache = fileCache, isUnlocked, canRead,
               workspace.id == selectedWorkspace?.id, workspace.appNpub == selectedWorkspace?.appNpub,
               selectedWorkspaceBoundary != nil else { throw TowerError.malformed("Unlock and reopen this workspace to download.") }
+        if let transferQueue, let result = try await transferQueue.download(file) {
+            guard self.transferQueue === transferQueue, isUnlocked, canRead else { throw CancellationError() }
+            return result
+        }
         return try await sync.fileForExport(connection, workspace, file: file, cache: cache)
     }
 
-    func downloadAttachment(_ objectId: String, in workspace: WorkspaceRecord) {
+    func downloadAttachment(_ objectId: String, in workspace: WorkspaceRecord, attachment: MessageAttachment? = nil) {
         guard let cache = fileCache else { return }
-        withWorkspace(workspace) { sync, c in await sync.downloadAttachment(c, workspace, objectId: objectId, cache: cache) }
+        withWorkspace(workspace) { sync, c in await sync.downloadAttachment(c, workspace, objectId: objectId, cache: cache, attachment: attachment) }
     }
 
     func refreshReactions(_ workspace: WorkspaceRecord, scope: String, messageIds: [String]) {
@@ -1973,7 +1978,7 @@ extension AppModel {
         try await partition.writer.resetInterruptedSends()
         try await partition.writer.resetInterruptedWrites()
         let runtime = try NativeWorkspaceRuntime(entry: entry, store: partition, shared: sharedEngine, identity: identity, outboxGuard: outboxGuard,
-                                             transport: workspaceTransport, freshApplication: freshFactory, events: workspaceEvents, staging: staging, cacheRoot: workspaceCacheRoot,
+                                             transport: workspaceTransport, freshApplication: freshFactory, events: workspaceEvents, background: transfers, staging: staging, cacheRoot: workspaceCacheRoot,
                                              afterWikiCreate: { [weak self] connection, item, created, capturedStore, capturedSaver, capturedWorkspace in
             try await self?.bindCreatedWikiPage(connection, item, created, capturedStore: capturedStore,
                                                capturedSaver: capturedSaver, capturedWorkspace: capturedWorkspace)
@@ -2073,7 +2078,7 @@ extension AppModel {
         store = runtime.store; sync = runtime.sync; liveStream = runtime.stream
         syncStatus = SyncSnapshot()
         outbox = runtime.outbox; writes = runtime.writes; saver = runtime.saver
-        manager = runtime.manager; uploads = runtime.uploads; fileCache = runtime.fileCache
+        manager = runtime.manager; uploads = runtime.uploads; transferQueue = runtime.transferQueue; fileCache = runtime.fileCache
         notificationActions = NotificationActions(store: runtime.store, writes: runtime.writes)
         profiles = ProfileSync(store: runtime.store, engine: runtime.engine, source: workspaceProfileSource ?? UnreachableProfiles())
         observeWorkspaces(entry.connection)
@@ -2106,7 +2111,7 @@ extension AppModel {
     private func clearWorkspaceContent() {
         rememberSectionNavigation(); activeBoundaryId = nil
         store = nil; sync = catalogSync
-        outbox = nil; writes = nil; saver = nil; manager = nil; uploads = nil; fileCache = nil; liveStream = nil
+        outbox = nil; writes = nil; saver = nil; manager = nil; uploads = nil; transferQueue = nil; fileCache = nil; liveStream = nil
         selectedWorkspaceId = nil; navigationWorkspaceId = nil; context = .home
         navigation.stop(); pins.stop(); notificationBadge.stop(); stopPeople()
         restoringPath = true; chatPath = []; focusedThread = nil; restoredThread = nil; restoringPath = false
@@ -2150,6 +2155,7 @@ extension AppModel {
                 guard entry.enabled, entry.runtime === runtime, runtime.accessValidated,
                       isUnlocked, identity.npub == entry.connection.signerNpub else { return }
                 runtime.writeActivity.resume(until: deadline)
+                runtime.transferQueue?.start()
                 // An earlier send may have reached the closed write gate before validation/unlock
                 // finished. Resume the durable queues now, without waiting for another network event.
                 await runtime.outbox.kick(entry.connection, force: true)

@@ -45,7 +45,7 @@ public enum OutboxRequest {
     /// `body` with the workspace, channel and (for replies) thread tags. These bytes are frozen and reused for every retry.
     /// `inheritedAgentRecipient` is a branched thread's agent (`metadata.inherited_agent_recipient_npub`): a reply that
     /// names nobody still goes to that agent through `metadata.agent_direct_recipient_npub`, as the web sends it.
-    public static func build(_ item: OutboxItem, signer: EventSigner, inheritedAgentRecipient: String? = nil) async throws -> Data {
+    public static func build(_ item: OutboxItem, signer: EventSigner, inheritedAgentRecipient: String? = nil, uploads: [String: MessageAttachment] = [:]) async throws -> Data {
         let signed = try await MessageInstructionSignature.sign(body: item.body, workspaceId: item.workspaceId, channelId: item.channelId,
                                                                  threadId: item.threadId, signer: signer)
         guard signed.signerNpub == item.signerNpub else { throw IdentityError.signerMismatch }
@@ -59,7 +59,7 @@ public enum OutboxRequest {
         let wire = item.attachments.compactMap(\.wire)
         guard wire.count == item.attachments.count, item.attachments.allSatisfy(\.complete) else { throw FileTransferError.notAttachable }
         // Storage links in the body are attachments too (sol `mergeChatStorageAttachments`).
-        let attachments = StorageMarkdown.merged(wire, body: item.body)
+        let attachments = StorageMarkdown.merged(wire, body: item.body).map { uploads[$0.storageObjectId] ?? $0 }
         var metadata: [String: Any] = [:]
         if let context = item.artefactContext {
             _ = try ArtefactChatContext.validate(context, for: item.target)
@@ -266,7 +266,14 @@ public struct OutboxSender: Sendable {
                     continue
                 }
                 let inherited = ready.threadId == nil ? nil : try await store.reader.thread(workspaceId: ready.workspaceId, id: ready.threadId!)?.inheritedAgentRecipient
-                let built = try await OutboxRequest.build(ready, signer: identity, inheritedAgentRecipient: inherited)
+                var uploads = [String: MessageAttachment]()
+                for ref in StorageMarkdown.references(in: ready.body) {
+                    guard let encoded = try await store.reader.state("transfer.attachment." + ref.storageObjectId),
+                          let saved = try? JSONDecoder().decode(MessageAttachment.self, from: Data(encoded.utf8)),
+                          saved.storageObjectId == ref.storageObjectId else { continue }
+                    uploads[ref.storageObjectId] = saved
+                }
+                let built = try await OutboxRequest.build(ready, signer: identity, inheritedAgentRecipient: inherited, uploads: uploads)
                 try await store.writer.freezeOutbox(id: item.id, request: built)
                 request = try await store.reader.outboxItem(id: item.id)?.request
             }

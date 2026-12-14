@@ -50,7 +50,13 @@ final class MessageDisplayCache: @unchecked Sendable {
     var count: Int { entries.count }
 
     static func make(_ m: MessageRecord) -> MessageDisplay {
-        MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: StorageMarkdown.standalone(MessageAttachment.from(messageRaw: m.raw), body: m.body))
+        let all = MessageAttachment.from(messageRaw: m.raw)
+        var attachments = StorageMarkdown.standalone(all, body: m.body)
+        // Inline links do not carry size or digest. Keep a verified download action for large attachments.
+        for item in all where (item.sizeBytes ?? 0) > (8 << 20) && !attachments.contains(where: { $0.storageObjectId == item.storageObjectId }) {
+            attachments.append(item)
+        }
+        return MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: attachments)
     }
 }
 

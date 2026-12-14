@@ -30,8 +30,10 @@ recording session; it can change audio playback routing while controls are open.
 
 Attachment copies the finalized file through the existing composer upload path.
 Failure keeps the review clip; accepted uploads use existing placeholders/retry,
-target-bound drafts and explicit **Send**. This native client has no transcription
-pipeline. No server contract or Mac recorder behavior changes are required.
+target-bound drafts and explicit **Send**. A separate explicit action publishes a finalized
+audio note and requests server transcription on supported PG channels.
+See [Transfers](transfers.md) for retention and status checks. M4A capture
+remains local throughout recording because finalization can change earlier bytes.
 
 ## Validation and acceptance
 
