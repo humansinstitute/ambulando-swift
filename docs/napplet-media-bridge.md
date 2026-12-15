@@ -135,3 +135,20 @@ declarations load on the next active check. Broader declarations need review.
 Removal keeps or deletes only napplet collections; source Files, media Files and
 their history are untouched. See [the runtime](napplet-runtime.md) and the
 [Screening Room bundle](../napplets/screening-room/README.md).
+
+## Verification
+
+`NappletFileBridgeTests` covers the declaration grammar, exact envelopes,
+discovery without leaking a title, verified reads, mapping-only resolution,
+handle binding and expiry, metadata-only playback rechecks and a second viewer.
+The Mac post-build check drives an unmodified bundle through the production
+runtime view, sandbox, gesture monitor, Sync and host player against signed
+fixture routes. Build the Test configuration (`-scheme AmbulandoMac
+-configuration Test`) and launch the Test app with `-AmbulandoFixtureReset
+-AmbulandoMacThreadRegression -AmbulandoUITestFixture -AmbulandoMacMediaBridgeCheck
+-AmbulandoRuntimeScenario <writable json> -AmbulandoMediaBundle <bundle html>
+-AmbulandoMediaSample <short mp4>`, then expect `MEDIA_BRIDGE_PASS`. A
+shell-launched app is inactive, so WebKit doesn't hit-test the synthesized click;
+the check sends the native event through the host gesture monitor and then
+activates the button in the frame. These are local fixture results. They don't
+show installation on a physical device or live NStack acceptance.

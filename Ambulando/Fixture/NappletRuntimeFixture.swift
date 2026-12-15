@@ -53,8 +53,16 @@ final class NappletRuntimeFixture: @unchecked Sendable {
     }
     /// Scenario channel Files for the File and media bridge: metadata, exact version history and immutable bytes.
     private func file(_ path: String, _ s: [String:Any]) -> (Int,Any)? {
-        let prefix = "/api/v4/flightdeck-pg/workspaces/" + FixtureTower.studio + "/files/"
-        guard path.hasPrefix(prefix), let files = s["files"] as? [String:[String:Any]] else { return nil }
+        let workspace = "/api/v4/flightdeck-pg/workspaces/" + FixtureTower.studio, prefix = workspace + "/files/"
+        guard let files = s["files"] as? [String:[String:Any]], !files.isEmpty else { return nil }
+        // The channel listing includes scenario Files so ordinary File sync keeps the local index consistent.
+        let listing = path.split(separator:"/").map(String.init)
+        if path.hasPrefix(workspace + "/channels/"), listing.count == 8, listing[7] == "files" {
+            let rows = files.values.compactMap { $0["row"] as? [String:Any] }.filter { $0["channel_id"] as? String == listing[6] }
+            if !rows.isEmpty { return (200,["files":rows,"next_cursor":NSNull()]) }
+            return nil
+        }
+        guard path.hasPrefix(prefix) else { return nil }
         let parts = path.dropFirst(prefix.count).split(separator:"/").map(String.init)
         guard let id = parts.first, let item = files[id], let row = item["row"] as? [String:Any], let versions = item["versions"] as? [[String:Any]] else { return nil }
         if let status = item["status"] as? Int, status != 200 { return (status,["code":"denied","error":"Synthetic denial"]) }
