@@ -1,9 +1,9 @@
 import CryptoKit
 import Foundation
 
-/// Only the offline harness supplies a signer. SecKey message signing returns DER.
+/// Production composition is disabled. SecKey message signing returns DER.
 protocol InstallationProver {
-    func prove(_ challenge: InstallationChallenge) throws -> Data
+    func prove(_ challenge: InstallationChallenge, recheck: () throws -> Void) throws -> Data
 }
 
 struct InstallationChallenge {

@@ -130,7 +130,7 @@ final class RoutineAuthentication {
         var random = SystemRandomNumberGenerator()
         let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &random) })
         let challenge = try InstallationChallenge(scope: s, timestamp: stamp, nonce: nonce, intent: intent, size: size)
-        let proof = try challenge.proof(der: installation.prove(challenge), key: key)
+        let proof = try challenge.proof(der: installation.prove(challenge, recheck: recheck), key: key)
         var payload: [String: Any] = intent
         var envelope: [String: Any] = ["proof": proof]
         let endpoint: URL

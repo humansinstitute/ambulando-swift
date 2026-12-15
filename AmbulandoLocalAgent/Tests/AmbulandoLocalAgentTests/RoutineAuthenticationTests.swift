@@ -18,7 +18,7 @@ private struct Device: InstallationProver {
     var signer: P256.Signing.PrivateKey {
         get throws { try .init(rawRepresentation: Data(repeating: key, count: 32)) }
     }
-    func prove(_ challenge: InstallationChallenge) throws -> Data {
+    func prove(_ challenge: InstallationChallenge, recheck: () throws -> Void = {}) throws -> Data {
         try signer.signature(for: corrupt ? Data() : challenge.message).derRepresentation
     }
 }
@@ -225,6 +225,109 @@ struct RoutineAuthenticationTests {
             #expect(key.isValidSignature(sig, for: fresh.message))
             #expect(!key.isValidSignature(sig, for: fixed.message))
         }
+    }
+}
+
+extension RoutineAuthenticationTests {
+    private final class FakeCustody: InstallationCustody {
+        enum Fault: Error { case absentHardware, locked, lost }
+        var fault: Fault?
+        var creates = 0
+        var proofs = 0
+        var duringProof = {}
+
+        func createPublicPoint(recheck: () throws -> Void) throws -> Data {
+            try recheck()
+            creates += 1
+            if let fault { throw fault }
+            return try Device().signer.publicKey.x963Representation
+        }
+
+        func signature(for challenge: InstallationChallenge, matching point: Data, recheck: () throws -> Void) throws -> Data {
+            proofs += 1
+            if let fault { throw fault }
+            guard try Device().signer.publicKey.x963Representation == point else { throw Fault.lost }
+            try recheck()
+            duringProof()
+            return try Device().prove(challenge)
+        }
+    }
+
+    @Test func explicitSetupOnly() throws {
+        let store = FakeCustody()
+        let session = InstallationSession(connection: UUID(), epoch: UUID(), peer: .desktop)
+        func helper() -> RoutineInstallation<FakeCustody> {
+            .offline(store: store, expected: session) { session }
+        }
+        #expect(throws: Error.self) { try helper().setup { nil } }
+        #expect(store.creates == 0)
+        store.fault = .absentHardware
+        #expect(throws: FakeCustody.Fault.self) { try helper().setup { session } }
+        store.fault = nil
+        let single = helper()
+        let point = try single.setup { session }
+        #expect(try point == Device().signer.publicKey.x963Representation)
+        #expect(throws: Error.self) { try single.setup { session } }
+        #expect(store.creates == 2)
+        #expect(store.proofs == 0)
+    }
+
+    @Test func helperBoundary() throws {
+        let s = try scope()
+        let session = InstallationSession(connection: UUID(), epoch: UUID(), peer: .desktop)
+        var live: InstallationSession? = session
+        let store = FakeCustody()
+        let request = RoutineConsent(scope: s, operation: .claim, occurrence: id(8))
+        var approved: RoutineConsent? = request
+        var current = ready
+        var actors = 0
+        func execute() throws {
+            let helper = RoutineInstallation.offline(store: store, expected: session) { live }
+            _ = try helper.authorize(request, using: .offline(scope: s, head: ready),
+                                     consent: { approved }, head: { current },
+                                     executor: { actors += 1; return try sign($0, 4) }, now: { 1000 })
+        }
+        for peer: InstallationSession? in [
+            nil, .init(connection: UUID(), epoch: session.epoch, peer: .desktop),
+            .init(connection: session.connection, epoch: session.epoch, peer: .fx),
+            .init(connection: session.connection, epoch: session.epoch, peer: .worker),
+            .init(connection: session.connection, epoch: UUID(), peer: .desktop)
+        ] {
+            live = peer
+            #expect(throws: Error.self) { try execute() }
+        }
+        live = session
+        approved = nil
+        #expect(throws: Error.self) { try execute() }
+        approved = .init(scope: try scope(channel: id(1)), operation: .claim, occurrence: id(8))
+        #expect(throws: Error.self) { try execute() }
+        #expect(store.proofs == 0)
+        approved = request
+        for fault in [FakeCustody.Fault.absentHardware, .locked, .lost] {
+            store.fault = fault
+            #expect(throws: FakeCustody.Fault.self) { try execute() }
+        }
+        store.fault = nil
+        store.duringProof = { live = nil } // sleep
+        #expect(throws: Error.self) { try execute() }
+        live = session
+        store.duringProof = { live = .init(connection: UUID(), epoch: UUID(), peer: .desktop) }
+        #expect(throws: Error.self) { try execute() }
+        live = session
+        store.duringProof = { approved = nil }
+        #expect(throws: Error.self) { try execute() }
+        approved = request
+        for end in [Head.revoked, .cancelled] {
+            current = ready
+            store.duringProof = { current = end }
+            #expect(throws: Error.self) { try execute() }
+        }
+        #expect(actors == 0)
+        current = ready
+        store.duringProof = {}
+        try execute()
+        #expect(actors == 1)
+        #expect(store.creates == 0)
     }
 }
 #endif

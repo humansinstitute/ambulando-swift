@@ -1,6 +1,6 @@
 # Mac Routine execution authentication
 
-Production is disabled. The helper has no installation key provider or live
+Production is disabled. The helper has no configured installation key provider or live
 execution route. Only debug builds can construct the offline authorization
 object. The ordinary agent URL policy still rejects v5. No owner or vault
 fallback is permitted.
@@ -63,3 +63,47 @@ Run the offline tests from AmbulandoLocalAgent with
 `swift test --filter RoutineAuthenticationTests`. They exercise synthetic
 signatures and simulated ledger changes. Server acceptance, hardware custody
 and unattended availability require independent validation.
+
+## Mac custody acceptance gate
+
+The private adapter and suspended XPC connection policy compile in the
+helper library. Neither is instantiated. The offline interface takes trusted
+providers from tests. Never expose those providers, the session, the clock,
+the ledger or the actor signer as IPC parameters. Only the operation and
+its pins may come from the caller. Keep signed requests inside the helper.
+The setup approval is separate from execution consent. Neither exists in
+production. No listener, entitlement, lifecycle observer or transport ships
+with this change.
+
+Run the following only with separate permission on a disposable Mac account
+and test namespace. Record OS, hardware, signed build, entitlement inspection,
+public fingerprint and redacted outcomes. Stop on any unexpected success.
+
+1. Use a signed helper with its own Data Protection Keychain group. Check
+   the team and release Desktop identifier against the shipped binaries.
+   Enforce the connection requirement before resume. Bind each accepted
+   connection to a fresh helper session. Deny unsigned, debug, other-team,
+   wrong-user, worker, Fx and disconnected peers before any key access.
+   Confirm other processes cannot read the item. Check for prompts throughout.
+2. Confirm launch, signing without a key and declined setup create nothing.
+   Serialize approved setup across connections. Create once with separate
+   explicit consent. Verify token, accessibility, privateKeyUsage, group,
+   persistence, non-sync and failed private export. Confirm lookup returns
+   the expected attributes on this OS. Reject duplicates and substituted
+   keys. Compare the full public fingerprint independently. Verify v2
+   vectors and real signatures with a separate verifier.
+3. Test unsupported hardware, locked screen, reboot before first unlock,
+   lock after unlock, sleep during each signature and helper termination.
+   Invalidate the epoch immediately on interruption. Require fresh verified
+   authority and reconciliation on wake or restart. Confirm no stale output,
+   UI prompt, automatic creation, retry or alternate signer. An interrupted
+   setup may leave an unbound item. Inspect it before any further action.
+4. Withdraw consent, revoke the binding, cancel and expire the lease at
+   every boundary. Confirm no request escapes. Remove the test key and
+   verify work stops. Require separate revocation, fresh setup, independent
+   enrolment and new approval for replacement. Destroy test material under
+   the approved test procedure.
+5. After separate actor and server validation, test with the window closed,
+   sleep past a due time, then verify exactly one reconciled catch-up on the
+   assigned Mac and preserved prior history. This requires later scheduling
+   work. Hardware provenance cannot be inferred from a signature.
