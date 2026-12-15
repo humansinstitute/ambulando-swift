@@ -164,7 +164,17 @@ public actor CLISDKAdapter {
             ]
             let settings = subscription == nil ? #"{"sandbox":{"enabled":false}}"#
                 : #"{"sandbox":{"enabled":false},"disableAllHooks":true,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#
-            args = isolation + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
+            // Claude checks Read against its working directories even under dontAsk.
+            // Terminate the variadic option with -p. Seatbelt still enforces read-only roots.
+            var seen = Set([canonicalFilesystemPath(workDir)])
+            let directories = (readOnlyFolders + readWriteFolders).filter { path in
+                var directory: ObjCBool = false
+                return path.hasPrefix("/") && canonicalFilesystemPath(path) == path
+                    && FileManager.default.fileExists(atPath: path, isDirectory: &directory)
+                    && directory.boolValue && seen.insert(path).inserted
+            }
+            let grants = directories.isEmpty ? [] : ["--add-dir"] + directories
+            args = isolation + grants + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
                     "--strict-mcp-config", "--settings", settings, "--", prompt]
         case .openCode:
             args = ["run", "--format", "json", "--", prompt]

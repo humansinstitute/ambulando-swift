@@ -5,6 +5,7 @@ import Testing
 @Suite(.serialized)
 struct CLISDKAdapterTests {
     private func run(kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
+                     readOnly: [String]? = nil, readWrite: [String] = [],
                      timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -41,7 +42,8 @@ struct CLISDKAdapterTests {
         defer { pair.continuation.finish() }
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
             executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
-            readOnlyFolders: [work.appendingPathComponent("readonly").path], progress: pair.continuation)
+            readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
+            readWriteFolders: readWrite, progress: pair.continuation)
         pair.continuation.finish()
         return (result, await consumer.value)
     }
@@ -157,7 +159,7 @@ struct CLISDKAdapterTests {
         _ = try install(bin + "node", """
         #!/bin/sh
         [ "$HOME" = "\(fm.homeDirectoryForCurrentUser.path)" ] || exit 40
-        [ "$2" = "-p" ] || exit 41
+        [ "$2" = "--add-dir" ] && [ "$3" = "$PWD/readonly" ] && [ "$4" = "-p" ] || exit 41
         echo '{"type":"result","result":"matched node"}'
         """)
         let cli = home.appendingPathComponent(bin + "claude")
@@ -484,6 +486,34 @@ struct CLISDKAdapterTests {
         }
     }
 
+    @Test func claudeGrantedParents() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let writable = root.appendingPathComponent("Projects with spaces")
+        let protected = writable.appendingPathComponent("Reference")
+        for parent in [writable, protected] {
+            let repo = parent.appendingPathComponent("repo")
+            try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: repo.appendingPathComponent("Package.swift"))
+        }
+        let alias = root.appendingPathComponent("redirected")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: root)
+        let rw = canonicalFilesystemPath(writable.path)
+        let ro = canonicalFilesystemPath(protected.path)
+        let (result, _) = try await run(kind: .claudeCode, script: """
+        [ "$1" = --add-dir ] && [ "$2" = "\(ro)" ] && [ "$3" = "\(rw)" ] && [ "$4" = -p ] || exit 41
+        for dir in "$2" "$3"; do
+            [ "$(cat "$dir/repo/Package.swift")" = fixture ] || exit 42
+        done
+        echo ok > "$3/repo/new" || exit 43
+        if (echo bad > "$2/repo/Package.swift"); then exit 44; fi
+        if (echo bad > "$2/repo/new"); then exit 45; fi
+        echo '{"type":"result","is_error":false,"result":"ok"}'
+        """, readOnly: [ro], readWrite: [rw, rw, rw + "/missing", alias.path])
+        #expect(result.text == "ok")
+    }
+
     @Test func claudeResultOnly() async throws {
         let (result, updates) = try await run(kind: .claudeCode, script: """
         [ "$*" = "-p --output-format stream-json --verbose --permission-mode dontAsk --strict-mcp-config --settings {\\\"sandbox\\\":{\\\"enabled\\\":false}} -- -test" ] || exit 42
@@ -491,7 +521,7 @@ struct CLISDKAdapterTests {
         echo '{"type":"system","subtype":"init"}'
         echo '{"type":"assistant","message":{"content":[{"type":"thinking","text":"private"}]}}'
         echo '{"type":"result","subtype":"success","is_error":false,"result":"442"}'
-        """)
+        """, readOnly: [])
         #expect(result.text == "442")
         #expect(updates == ["Starting Claude Code…", "Thinking…"])
     }
