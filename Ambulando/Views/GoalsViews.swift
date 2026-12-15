@@ -490,6 +490,14 @@ struct DeckGoalsCard: View {
 }
 
 
+#if os(macOS)
+struct LoopsView: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+        MacRoutines().id(model.selectedWorkspaceBoundary?.id)
+    }
+}
+#else
 struct LoopsView: View {
     var body: some View {
         ContentUnavailableView {
@@ -501,3 +509,4 @@ struct LoopsView: View {
         .accessibilityIdentifier("loops.placeholder")
     }
 }
+#endif

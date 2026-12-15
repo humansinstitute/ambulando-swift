@@ -603,6 +603,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
             if Self.contentDelayMs > 0 { Self.note(path, "DELAYED \(Self.contentDelayMs)ms"); try await Task.sleep(for: .milliseconds(Self.contentDelayMs)) } else { Self.note(path, "served") }
         }
         #if os(macOS) && DEBUG
+        if MacRoutineFixture.enabled, let response = try MacRoutineFixture.response(request, viewer: actorNpub) { return response }
         if let response = try await MacInstanceFixture.response(request) { return response }
         if let response = try await MacFreshCoreFixture.response(request) { return response }
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRemindersCheck") { MacRemindersFixture.reads.record(request) }

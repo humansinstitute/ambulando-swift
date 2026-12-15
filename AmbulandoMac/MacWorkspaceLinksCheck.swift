@@ -49,8 +49,9 @@ extension MacThreadRegression {
         model.deckPath.removeLast(); await settle()
         try await waitFor(window, "goal.row.Shared channel goal", "back returns to combined list")
         try press(window, "sidebar.loops")
-        try await waitFor(window, "loops.placeholder", "honest Loops placeholder")
-        try require(containsText(window, "placeholder"), "Loops explicitly discloses placeholder")
+        try await waitFor(window, "routines.recent", "Routines activity tab")
+        try press(window, "routines.recent"); await settle()
+        try require(model.loopsSelected && containsText(window, "Execution disabled"), "Routines preserves loops route and execution boundary")
         try press(window, "sidebar.home"); await settle()
         try require(model.workspaceHomeSelected, "Home restores original Home")
         guard let manager = model.manager, let connection = model.connection else { throw Failure(description: "fixture management") }

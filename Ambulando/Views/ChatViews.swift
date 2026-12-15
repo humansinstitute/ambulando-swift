@@ -1755,8 +1755,33 @@ struct Composer: View {
         return layout { content() }
     }
 
+    #if os(macOS)
+    @State private var routineChat: ChatTarget?
+    #endif
+
     @ViewBuilder private var composerTools: some View {
         if editing == nil {
+        #if os(macOS)
+        Button { routineChat = target } label: {
+            Image(systemName: "repeat").frame(width: 34, height: 32)
+        }
+        .iconButton().help("Review Routine proposals in this channel")
+        .accessibilityLabel("Review Routine proposals")
+        .sheet(isPresented: Binding(get: { routineChat != nil }, set: { if !$0 { routineChat = nil } })) {
+            if let chat = routineChat, chat == target {
+                MacRoutines(chat: chat) { request in
+                    guard chat == target, editing == nil else { return }
+                    insertion = request
+                    routineChat = nil
+                    focused = true
+                }
+                .id(model.selectedWorkspaceBoundary?.id)
+                .frame(minWidth: 600, idealWidth: 720, minHeight: 500, idealHeight: 660)
+            } else {
+                Button("Close") { routineChat = nil }
+            }
+        }
+        #endif
         PhotosPicker(selection: $photos, maxSelectionCount: 4, matching: .images) {
             Image(systemName: "photo").font(.amb(.body).weight(.semibold)).frame(width: 34, height: 32)
         }

@@ -276,3 +276,13 @@ Drafts and proposals are visible to channel readers. Saving requires a verified 
 Only proposals add a `routine_editions` row. Its ID matches the version ID. The digest covers the full edition payload including the assigned device, agent, permissions, manual trigger and mappings. Reviewers must use that immutable payload. The mutable Routine header retains its original label. The agent has no approval operation.
 
 Manual execution currently has an offline test adapter only. The helper needs a trusted source of current approval, assignment, installation proof and fenced claims, plus a worker restricted to the approved step permissions. Ordinary chat access and channel writes cannot supply that authority. No live run starts from these operations.
+
+### Reviewing Routines on Mac
+
+In build 302, choose **Routines** to see the last run for each visible Routine or **Recent Runs** for activity across channels. Open a Routine for its versions and history. Open a run for the recorded version and decision IDs, step results, expandable data and file references. A machine status is the last value available to this account. A stored file up to 8 MiB can be saved after a signed private read and length and digest checks. File paths are labels only.
+
+Use the repeat button beside the chat composer to review proposals in that channel. **Request change** inserts a version-specific request into the draft. Edit it and send it normally. **Approve Routine** requires a separate human reviewer with an active channel assignment. The app rebuilds the immutable Pi edition, checks its digest and shows its machine, prompts, inputs, outputs and permissions. Confirmation rechecks the latest visible version and reviewer before inserting a protected decision. The server checks the grant and exact edition digest atomically. It does not atomically compare a latest-version pointer. A concurrent new version cannot inherit this approval.
+
+These screens require a standard workspace with verified v6 storage and channel access. Opening or refreshing fetches a scoped snapshot. A decision requires connectivity and a successful readback. Refresh after an uncertain response. Execution and scheduling remain disabled. All Agents settings continue to control the local helper.
+
+For an isolated review and navigation check, run the AmbulandoMacTest executable with `-AmbulandoUITestFixture -AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacRoutineCheck`. The fixture handles the decision request in memory.

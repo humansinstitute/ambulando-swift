@@ -82,6 +82,9 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if MacRoutineFixture.enabled {
+                try await routineCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacLinkBackCheck") {
                 try await linkBackCheck(window, model: model)
                 print("PASS link Back: real task list, nested records, chat, search, Deck, stale guard and gesture")

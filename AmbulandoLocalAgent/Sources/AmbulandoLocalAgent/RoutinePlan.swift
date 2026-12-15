@@ -68,15 +68,21 @@ struct RoutinePlan: Sendable {
     // authoring tables. Require a byte-exact canonical round trip so unknown
     // triggers, step kinds, configuration or permission changes fail closed.
     init(edition bytes: Data, scope: RoutineAuthority) throws {
+        try self.init(bytes, routineID: scope.routine, versionID: scope.edition, channelID: scope.channel,
+                      executor: scope.executor, snapshot: scope.snapshot)
+    }
+
+    fileprivate init(_ bytes: Data, routineID: String, versionID: String, channelID: String,
+                     executor: String, snapshot: String) throws {
         guard bytes.count <= 262144,
             let payload = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject,
             let number = payload["version_no"] as? Int, (1...Int(Int32.max)).contains(number),
-            isLowercaseUUID(scope.routine), isLowercaseUUID(scope.edition),
+            isLowercaseUUID(routineID), isLowercaseUUID(versionID),
             let name = payload["name"] as? String, let summary = payload["summary"] as? String,
             let device = payload["assigned_device_id"] as? String,
             let inputs = payload["inputs_json"] as? String, let outputs = payload["outputs_json"] as? String,
             let steps = payload["steps"] as? [RoutineObject],
-            SHA256Hex.of(Data(try routineJSON(payload).utf8)) == scope.snapshot
+            SHA256Hex.of(Data(try routineJSON(payload).utf8)) == snapshot
         else { throw RoutineError.unsupportedAuthority }
         let decoder = JSONDecoder()
         let draft = try RoutineDraft(
@@ -95,9 +101,9 @@ struct RoutinePlan: Sendable {
                     inputs: inputs)
             })
         try self.init(
-            draft, channel: scope.channel, agent: scope.executor, proposed: true,
-            edition: (scope.routine, scope.edition, number))
-        guard try digest() == scope.snapshot else { throw RoutineError.unsupportedAuthority }
+            draft, channel: channelID, agent: executor, proposed: true,
+            edition: (routineID, versionID, number))
+        guard try digest() == snapshot else { throw RoutineError.unsupportedAuthority }
     }
 
     private init(
@@ -225,5 +231,15 @@ struct RoutinePlan: Sendable {
         if proposed { insert("routine_editions", version, ["payload": edition]) }
         guard ops.count <= 100 else { throw RoutineError.invalidDefinition }
         return ops
+    }
+}
+
+/// Desktop and the helper must accept exactly the same closed edition format.
+/// Validating content grants no authority to execute it.
+public enum RoutineEditionReview {
+    public static func validate(_ bytes: Data, routine: String, version: String, channel: String,
+                                agent: String, digest: String) throws {
+        _ = try RoutinePlan(bytes, routineID: routine, versionID: version, channelID: channel,
+                            executor: agent, snapshot: digest)
     }
 }
