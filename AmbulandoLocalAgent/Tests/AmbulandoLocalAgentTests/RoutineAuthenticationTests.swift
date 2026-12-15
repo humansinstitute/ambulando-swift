@@ -165,6 +165,69 @@ struct RoutineAuthenticationTests {
         }
     }
 
+    @Test func preparedPublication() throws {
+        let s = try scope()
+        let renewed = Head.leased(previous: id(6), occurrence: id(8), expires: 1200)
+        func publication(_ prepared: String, previous: String = id(9)) -> RoutineOperation {
+            .publishPrepared(resultSHA256: s.snapshot, object: id(0), size: 8388609,
+                             preparedID: prepared, previousID: previous)
+        }
+        let operation = publication(id(1))
+        for malformed in ["", "invalid", "AAAAAAAA-0000-0000-0000-000000000000"] {
+            #expect(throws: Error.self) {
+                try attempt(.offline(scope: s, head: lease), s, operation: publication(malformed)) { lease }
+            }
+        }
+        #expect(throws: Error.self) {
+            try attempt(.offline(scope: s, head: renewed), s, operation: operation) { renewed }
+        }
+        let approved = RoutineConsent(scope: s, operation: operation, occurrence: id(8))
+        for changed in [publication(id(2)), .publish(resultSHA256: s.snapshot, object: id(0), size: 8388609),
+                        .publishPrepared(resultSHA256: s.snapshot, object: id(2), size: 8388609,
+                                         preparedID: id(1), previousID: id(9))] {
+            #expect(throws: Error.self) {
+                try RoutineAuthentication.offline(scope: s, head: lease).authorize(
+                    changed, occurrence: id(8), requested: s, installation: Device(),
+                    executor: { try sign($0, 4) }, consent: { approved }, currentHead: { lease }, now: { 1000 })
+            }
+        }
+        var reads = 0
+        #expect(throws: Error.self) {
+            try attempt(.offline(scope: s, head: lease), s, operation: operation) {
+                reads += 1
+                return reads < 3 ? lease : renewed
+            }
+        }
+        let request = try attempt(.offline(scope: s, head: renewed), s,
+                                  operation: publication(id(1), previous: id(6))) { renewed }
+        let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let intent = try #require(body["intent"] as? [String: Any])
+        #expect(intent["previous_id"] as? String == id(6))
+        #expect(intent["prepared_id"] as? String == id(1))
+        #expect(intent["object_id"] as? String == id(0))
+        #expect(intent["size_bytes"] as? Int == 8388609)
+        #expect(request.url.path.hasSuffix("/execution/storage"))
+        #expect(body["action"] as? String == "complete")
+        let proof = try #require(body["proof"] as? [String: Any])
+        let nonce = try #require(Data(hexString: proof["nonce"] as? String ?? ""))
+        let raw = try #require(Data(hexString: proof["sig"] as? String ?? ""))
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: raw)
+        let key = try Device().signer.publicKey
+        var strings = intent
+        let size = try #require(strings.removeValue(forKey: "size_bytes") as? Int64)
+        var fields = try #require(strings as? [String: String])
+        func verifies(_ values: [String: String]) throws -> Bool {
+            let challenge = try InstallationChallenge(scope: s, timestamp: 1000, nonce: nonce,
+                                                      intent: values, size: size)
+            return key.isValidSignature(signature, for: challenge.message)
+        }
+        #expect(try verifies(fields))
+        fields["prepared_id"] = id(2)
+        #expect(try !verifies(fields))
+        fields["prepared_id"] = nil
+        #expect(try !verifies(fields))
+    }
+
     @Test func portableProofs() throws {
         struct Proof: Decodable, Equatable {
             let device_suite, nonce, sig: String

@@ -42,6 +42,23 @@ a new attempt. The local one-shot guard covers one object only. Tower
 enforces proof and predecessor uniqueness, database time within 60 seconds,
 120-second leases, occurrence uniqueness and live permissions.
 
+## Staged publication
+
+NStack ceec486 adds staging across renewals. Use `publishPrepared` only
+after an authenticated prepare or status response for the same reservation.
+The trusted helper must independently match the original scope, occurrence,
+object, byte count, digest and approval pins, check staging expiry and supply
+the exact server `prepared_id` in its consent. While that ID is missing,
+wait for preparation. Never fall back to legacy `publish`.
+
+Refresh the live claim or renewal and pin its ID as `previous_id`. Both
+IDs enter the signed complete intent. A changed head requires fresh consent
+and proof. No top-level `staged` flag belongs on complete. The offline signer
+cannot establish server provenance from a UUID. Reservation lookup, transfer,
+renewal and reconciliation remain integration work. For ambiguous delivery
+the server supports receipt recovery with the original proof. Resolve that
+outcome before authorizing a new completion.
+
 ## Custody gate
 
 [Nostr events](https://github.com/nostr-protocol/nips/blob/master/01.md)

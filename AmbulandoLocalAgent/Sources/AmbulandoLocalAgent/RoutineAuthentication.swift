@@ -17,6 +17,7 @@ struct RoutineAuthority: Equatable {
 
 enum RoutineOperation: Equatable {
     case claim, renew, complete(resultSHA256: String)
+    case publishPrepared(resultSHA256: String, object: String, size: Int64, preparedID: String, previousID: String)
     case publish(resultSHA256: String, object: String, size: Int64)
 }
 
@@ -90,18 +91,27 @@ final class RoutineAuthentication {
             intent["previous_id"] = previous
         case (.renew, .leased(let previous, let active, _)),
              (.complete, .leased(let previous, let active, _)),
+             (.publishPrepared, .leased(let previous, let active, _)),
              (.publish, .leased(let previous, let active, _)):
             guard active == occurrence else { throw Failure.denied }
             intent["previous_id"] = previous
             switch operation {
-            case .complete(let result), .publish(let result, _, _):
+            case .complete(let result):
                 guard Self.digest(result) else { throw Failure.denied }
                 intent["action"] = "complete"
                 intent["result_sha256"] = result
-                if case let .publish(_, object, bytes) = operation {
-                    guard (8388609...9007199254740991).contains(bytes) else { throw Failure.denied }
-                    intent["object_id"] = object
-                    size = bytes
+            case let .publish(result, object, bytes),
+                 let .publishPrepared(result, object, bytes, _, _):
+                guard Self.digest(result), (8388609...9007199254740991).contains(bytes) else {
+                    throw Failure.denied
+                }
+                intent["action"] = "complete"
+                intent["result_sha256"] = result
+                intent["object_id"] = object
+                size = bytes
+                if case let .publishPrepared(_, _, _, prepared, expectedHead) = operation {
+                    guard previous == expectedHead else { throw Failure.denied }
+                    intent["prepared_id"] = prepared
                 }
             case .renew: intent["action"] = "renew"
             case .claim: throw Failure.denied
