@@ -9,15 +9,24 @@ struct TaskRow: Sendable, Equatable, Identifiable {
     let state: String
     let priority: String
     let assignee: String?
+    /// Only active writes overlay fields. Keep the full queue in order for
+    /// feedback and edit exclusion until a failure is resolved or discarded.
     let pending: [WriteItem]
+    let writes: [WriteItem]
     var id: String { task.id }
     var taskState: TaskState? { TaskState(rawValue: state) }
 
     init(task: TaskRecord, writes: [WriteItem]) {
+        let targeted = writes.filter { $0.targetId == task.id }
+        self.init(task: task, targeted: targeted, pending: targeted.filter(\.isPending))
+    }
+
+    fileprivate init(task: TaskRecord, targeted: [WriteItem], pending: [WriteItem]) {
         self.task = task
-        let mine = writes.filter { $0.targetId == task.id && $0.isPending }
+        self.writes = targeted
+        self.pending = pending
         var title = task.title, state = task.state, priority = task.priority, assignee = task.assignedToNpub
-        for w in mine {
+        for w in pending {
             let p = w.payloadObject
             switch w.kind {
             case .taskBoardChange:
@@ -33,7 +42,24 @@ struct TaskRow: Sendable, Equatable, Identifiable {
             }
         }
         self.title = title; self.state = state; self.priority = priority; self.assignee = assignee
-        pending = writes.filter { $0.targetId == task.id }
+    }
+}
+
+struct TaskWriteIndex {
+    private let overlays: [String?: [WriteItem]]
+    private let feedback: [String?: [WriteItem]]
+
+    init(_ writes: [WriteItem]) {
+        overlays = Dictionary(grouping: writes.filter(\.isPending), by: \.targetId)
+        feedback = Dictionary(grouping: writes, by: \.targetId)
+    }
+
+    func affects(_ row: TaskRow) -> Bool {
+        row.pending != (overlays[row.id] ?? []) || row.writes != (feedback[row.id] ?? [])
+    }
+
+    func row(_ task: TaskRecord) -> TaskRow {
+        TaskRow(task: task, targeted: feedback[task.id] ?? [], pending: overlays[task.id] ?? [])
     }
 }
 
@@ -61,12 +87,20 @@ struct TasksSnapshot: Sendable, Equatable {
         subtasks = [:]
         selectable = []
         for row in rows {
-            if row.pending.isEmpty { selectable.insert(row.id) }
+            if row.writes.isEmpty { selectable.insert(row.id) }
             guard let parent = TaskTreeNode(row.task).parentId else { continue }
             subtasks[parent, default: Progress()].total += 1
             if row.taskState?.isTerminal == true { subtasks[parent, default: Progress()].done += 1 }
         }
         selectable.subtract(subtasks.keys)
+    }
+
+    // A native menu may outlive its row. Read from the live snapshot on
+    // invocation, including the revision and any newly queued edits.
+    func current(_ original: TaskRow) -> TaskRow? {
+        guard let row = rows.first(where: { $0.id == original.id }),
+              row.task.rowVersion == original.task.rowVersion, row == original else { return nil }
+        return row
     }
 
     var creating: [WriteItem] = []
@@ -222,8 +256,14 @@ struct TasksView: View {
     }
 
     private var macTable: some View {
-        MacTaskList(workspace: workspace, snapshot: snapshot.value, search: model.taskListFilter, sort: sortBinding.wrappedValue, grouping: groupBinding.wrappedValue,
-                    me: model.identity.npub, sortBinding: sortBinding, selected: $selected, canChange: canChange, canEdit: canEdit, busy: busy, canWrite: canWrite,
+        let boundary = model.selectedWorkspaceBoundary, origin = context
+        return MacTaskList(workspace: workspace, snapshot: snapshot.value, search: model.taskListFilter, sort: sortBinding.wrappedValue, grouping: groupBinding.wrappedValue,
+                    me: model.identity.npub, sortBinding: sortBinding, selected: $selected,
+                    current: { row in
+                        guard boundary == model.selectedWorkspaceBoundary, origin == context,
+                              model.selectedWorkspace?.id == workspace.id, model.mode == .tasks else { return nil }
+                        return snapshot.value.current(row)
+                    }, canChange: canChange, canEdit: canEdit, busy: busy, canWrite: canWrite,
                     defaultAgent: defaultAgent,
                     newTask: { newTaskState = $0; creating = true },
                     setState: setState, edit: { editingRow = $0 }, addSubtask: { subtaskParent = $0 },
@@ -405,7 +445,7 @@ struct TasksView: View {
         .contextMenu {
             Button(selected.contains(row.id) ? "Deselect" : "Select") { toggle(row) }.disabled(!canChange(row))
             ForEach(TaskState.board.filter { $0.rawValue != row.state }, id: \.self) { target in
-                Button("Move to \(target.label)") { setState(row, target) }.disabled(!canChange(row))
+                Button("Move to \(target.label)") { if canChange(row) { setState(row, target) } }.disabled(!canChange(row))
             }
         }
         .accessibilityElement(children: .contain)
@@ -416,7 +456,7 @@ struct TasksView: View {
     private func cardContent(_ row: TaskRow) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             TaskRowView(row: row, snapshot: snapshot.value, me: model.identity.npub, showsStatus: false)
-            if let failure = row.pending.first(where: { !$0.isPending }) {
+            if let failure = row.writes.first(where: { !$0.isPending }) {
                 WriteStatusLine(item: failure, label: "Board change")
             }
         }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -425,15 +465,15 @@ struct TasksView: View {
     /// Bulk and board changes skip parents (their subtasks follow separately) and tasks with unsent changes.
     private func canChange(_ row: TaskRow) -> Bool { canWrite && !busy && snapshot.value.selectable.contains(row.id) }
     /// A single task's own edits (status, size, assignee, title) are allowed for parents too, each version-checked.
-    private func canEdit(_ row: TaskRow) -> Bool { canWrite && !busy && row.pending.isEmpty }
+    private func canEdit(_ row: TaskRow) -> Bool { canWrite && !busy && row.writes.isEmpty }
     private func toggle(_ row: TaskRow) {
-        guard canChange(row) else { return }
+        guard let row = snapshot.value.current(row), canChange(row) else { return }
         selecting = true
         if selected.contains(row.id) { selected.remove(row.id) } else { selected.insert(row.id) }
     }
 
     private func setState(_ row: TaskRow, _ state: TaskState) {
-        guard row.state != state.rawValue, canEdit(row) else { return }
+        guard let row = snapshot.value.current(row), row.state != state.rawValue, canEdit(row) else { return }
         model.submit(WriteIntent(kind: .taskState, targetId: row.id, payload: ["state": state.rawValue]), in: workspace)
     }
 
@@ -486,12 +526,12 @@ struct TasksView: View {
             // overlay any loaded row, even when its kind isn't a task edit.
             if full || !tables.isDisjoint(with: [.tasks, .writes, .channels]) {
                 let pending = try await store.reader.writes(connectionId: connection, workspaceId: w)
-                let byTarget = Dictionary(grouping: pending, by: \.targetId)
+                let index = TaskWriteIndex(pending)
                 if full || tables.contains(.tasks) || tables.contains(.channels) {
                     let records = try await store.reader.tasks(workspaceId: w, context: context, limit: 500)
-                    result.replaceRows(records.map { TaskRow(task: $0, writes: byTarget[$0.id] ?? []) })
-                } else if result.rows.contains(where: { $0.pending != (byTarget[$0.id] ?? []) }) {
-                    result.replaceRows(result.rows.map { TaskRow(task: $0.task, writes: byTarget[$0.id] ?? []) })
+                    result.replaceRows(records.map(index.row))
+                } else if result.rows.contains(where: index.affects) {
+                    result.replaceRows(result.rows.map { index.affects($0) ? index.row($0.task) : $0 })
                 }
                 result.creating = pending.filter { $0.kind == .taskCreate }
                 result.boardWrites = pending.filter { $0.kind == .taskBoardChange }
@@ -532,8 +572,8 @@ struct TaskRowView: View {
                 PriorityBadge(priority: row.priority)
                 if let channel = snapshot.choice.channelName(row.task.channelId) { Text("#\(channel)").lineLimit(1) }
                 if let assignee = row.assignee { Label(displayName(assignee, snapshot.names, me: me), systemImage: "person").lineLimit(1) }
-                if row.pending.contains(where: \.isPending) { Image(systemName: "arrow.up.circle").accessibilityLabel("Change not sent yet") }
-                if row.pending.contains(where: { !$0.isPending }) { Image(systemName: "exclamationmark.circle").foregroundStyle(Amb.destructive).accessibilityLabel("Change not saved") }
+                if !row.pending.isEmpty { Image(systemName: "arrow.up.circle").accessibilityLabel("Change not sent yet") }
+                if row.writes.contains(where: { !$0.isPending }) { Image(systemName: "exclamationmark.circle").foregroundStyle(Amb.destructive).accessibilityLabel("Change not saved") }
             }
             .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
         }
@@ -666,7 +706,7 @@ struct TaskDetailView: View {
                 if let row = snapshot.value.row {
                     header(row)
                     TaskSubtasksView(taskId: taskId, workspace: workspace, store: store, ancestors: [taskId])
-                    ForEach(row.pending) { WriteStatusLine(item: $0, label: label(for: $0)) }
+                    ForEach(row.writes) { WriteStatusLine(item: $0, label: label(for: $0)) }
                     if let description = row.task.description, !description.isEmpty {
                         MessageBody(text: description, workspace: workspace).ambCard()
                     }

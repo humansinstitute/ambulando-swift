@@ -277,6 +277,13 @@ timings measure data processing separately from SwiftUI rendering.
 The window check seeds 500 local tasks while fixture transport is offline,
 filters to 20 Blocked tasks, selects all matches, clears the filter and scrolls
 during a store update. It verifies the edited title and retained selection,
-queues an offline status change, checks the selection drops to 19 and clears it.
+queues an offline status change and checks the selection drops to 19. A child
+then moves under another selected row, leaving 18 before the check clears them.
 Scroll timings measure forced layout and display calls, excluding sleeps,
 accessibility queries and time spent awaiting the next run loop.
+
+The Tasks check also retains actions from the native row menu across a revision
+change and a pending write. It verifies that stale selection and size actions
+have no effect, current actions still work, and selecting all in a narrower
+filter preserves hidden selections. Failed and conflicted writes remain visible
+as feedback and keep the task ineligible without changing its displayed fields.

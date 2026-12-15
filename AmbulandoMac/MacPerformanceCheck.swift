@@ -215,9 +215,9 @@ extension MacThreadRegression {
     private static func taskListCheck(_ window: NSWindow, model: AppModel, store: LocalStore, workspace: WorkspaceRecord) async throws {
         let w = workspace.id
         let ids = (0..<500).map { String(format: "10000000-0000-4000-8000-%012d", $0) }
-        func record(_ i: Int, revision: Int = 1) -> TaskRecord {
-            let title = revision > 1 ? "Live replacement" : (1...20).contains(i) ? "Batch \(i)" : "Fixture \(i)"
-            let parent = i >= 498 ? ids[0] : ""
+        func record(_ i: Int, revision: Int = 1, parentIndex: Int = 0) -> TaskRecord {
+            let title = revision > 1 && i == 1 ? "Live replacement" : (1...20).contains(i) ? "Batch \(i)" : "Fixture \(i)"
+            let parent = i >= 498 ? ids[parentIndex] : ""
             let raw = Data(#"{"metadata":{"parent_task_id":"\#(parent)"},"title":"\#(title)"}"#.utf8)
             return TaskRecord(workspaceId: w, id: ids[i], scopeId: FixtureTower.scopeAmbulando,
                               channelId: FixtureTower.generalChannel, title: title, description: nil,
@@ -280,6 +280,32 @@ extension MacThreadRegression {
         try press(window, "tasks.selectAll")
         await settle()
         try require(containsText(window, "20 selected"), "filtered bulk selection")
+        guard let root = window.contentView, let connection = model.connection else { throw Failure(description: "Missing window or connection") }
+        func menu(_ title: String) throws -> [NativeMessageAction] {
+            func locate(_ view: NSView) -> NativeMessageActions.Coordinator? {
+                if let button = view as? NSButton, button.identifier?.rawValue == "task.actions.\(title)" {
+                    return button.target as? NativeMessageActions.Coordinator
+                }
+                return view.subviews.lazy.compactMap { locate($0) }.first
+            }
+            guard let items = locate(root)?.deferredItems?() else { throw Failure(description: "Missing task menu for \(title)") }
+            return items
+        }
+        func invoke(_ title: String, in items: [NativeMessageAction]) throws {
+            guard let action = (items + items.flatMap(\.children)).first(where: { $0.title == title })?.perform else {
+                throw Failure(description: "Missing action \(title)")
+            }
+            action()
+        }
+        let oldMenu = try menu("Batch 1")
+        model.taskListFilter = "Batch 20"
+        await settle()
+        try press(window, "tasks.selectAll")
+        await settle()
+        try require(containsText(window, "19 selected"), "filter preserves hidden selections")
+        try press(window, "tasks.selectAll")
+        await settle()
+        try require(containsText(window, "20 selected"), "filtered select all restores one match")
         model.taskListFilter = ""
         await settle()
         func taskScroll(_ view: NSView) -> NSScrollView? {
@@ -287,7 +313,7 @@ extension MacThreadRegression {
                let height = scroll.documentView?.bounds.height, height > 10000 { return scroll }
             return view.subviews.lazy.compactMap { taskScroll($0) }.first
         }
-        guard let root = window.contentView, let scroll = taskScroll(root) else { throw Failure(description: "Missing long task list") }
+        guard let scroll = taskScroll(root) else { throw Failure(description: "Missing long task list") }
         var draws = [Double]()
         for step in 0...20 {
             if step == 5 { try await store.writer.upsertTasks(workspaceId: w, [record(1, revision: 2)]) }
@@ -299,18 +325,68 @@ extension MacThreadRegression {
         }
         try await waitFor(window, "task.Live replacement", "updated selected row")
         try require(containsText(window, "20 selected"), "selection survived refresh")
-        guard let connection = model.connection else { throw Failure(description: "Missing connection") }
-        _ = try await store.writer.enqueueWrite(connection: connection, workspace: workspace,
+        try invoke("Deselect", in: oldMenu)
+        try invoke("Pebble", in: oldMenu)
+        await settle()
+        try require(containsText(window, "20 selected"), "stale revision cannot change selection")
+        try require(try await store.reader.writes(connectionId: connection.id, workspaceId: w, targetId: ids[1]).isEmpty,
+                    "stale revision cannot submit")
+        let liveMenu = try menu("Live replacement")
+        try invoke("Deselect", in: liveMenu)
+        await settle()
+        try require(containsText(window, "19 selected"), "current menu can deselect")
+        let unselectedMenu = try menu("Live replacement")
+        try invoke("Select", in: unselectedMenu)
+        await settle()
+        try require(containsText(window, "20 selected"), "current menu can select")
+        let queued = try await store.writer.enqueueWrite(connection: connection, workspace: workspace,
             intent: WriteIntent(kind: .taskState, targetId: ids[1], payload: ["state": "done"]))
         for _ in 0..<30 {
             if containsText(window, "19 selected") { break }
             try await Task.sleep(for: .milliseconds(100))
         }
         try require(containsText(window, "19 selected"), "pending task removed from selection")
+        try invoke("Select", in: unselectedMenu)
+        try invoke("Pebble", in: liveMenu)
+        await settle()
+        try require(containsText(window, "19 selected"), "stale menu cannot select pending task")
+        try require(try await store.reader.writes(connectionId: connection.id, workspaceId: w, targetId: ids[1]).count == 1,
+                    "pending task rejects a second write")
+        var prior = TaskWriteIndex([queued]).row(records[1])
+        try require(prior.state == "done", "active overlay")
+        for state in [WriteState.failed, .conflict] {
+            try await store.writer.markWrite(id: queued.id, state: state)
+            guard let item = try await store.reader.writeItem(id: queued.id) else { throw Failure(description: "Missing feedback") }
+            let index = TaskWriteIndex([item])
+            let row = index.row(records[1])
+            try require(index.affects(prior) && !index.affects(row), "feedback transition invalidates once")
+            try require(row.pending.isEmpty && row.writes == [item] && row.state == "blocked", "feedback without overlay")
+            try require(TasksSnapshot(rows: [row]).selectable.isEmpty, "unresolved write excludes selection")
+            prior = row
+        }
+        // Changing only a child leaves the parent's revision untouched. Its
+        // own edits remain allowed, but a retained Select must now be denied.
+        try invoke("Deselect", in: menu("Batch 2"))
+        await settle()
+        let leafMenu = try menu("Batch 2")
+        try invoke("Select", in: leafMenu)
+        await settle()
+        try require(containsText(window, "19 selected"), "leaf can be selected")
+        try await store.writer.upsertTasks(workspaceId: w, [record(498, revision: 2, parentIndex: 2)])
+        for _ in 0..<30 {
+            if containsText(window, "18 selected") { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try require(containsText(window, "18 selected"), "new parent leaves selection")
+        try invoke("Select", in: leafMenu)
+        await settle()
+        let parentMenu = try menu("Batch 2")
+        try require(containsText(window, "18 selected") && !parentMenu.contains { $0.title == "Select" }
+                    && parentMenu.contains { $0.title == "Size" }, "parent retains own edits only")
         try press(window, "tasks.bulk.clear")
         await settle()
         try require(find(window, "tasks.bulk") == nil, "selection cleared")
-        print("PERF tasks scrollDrawMedianMs=\(draws.sorted()[10]) maxMs=\(draws.max() ?? 0) filter selection live pending PASS")
+        print("PERF tasks scrollDrawMedianMs=\(draws.sorted()[10]) maxMs=\(draws.max() ?? 0) filter hidden-selection live pending feedback stale-menu parent PASS")
     }
 
     static func performanceCheck(_ window: NSWindow, model: AppModel) async throws {

@@ -75,7 +75,7 @@ struct RemindersView: View {
                                 Spacer()
                                 TaskStatusBadge(state: row.state)
                             }
-                            ForEach(row.pending) { WriteStatusLine(item: $0, label: "Task change") }
+                            ForEach(row.writes) { WriteStatusLine(item: $0, label: "Task change") }
                         }.padding(12).background(Amb.card, in: RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
@@ -83,7 +83,7 @@ struct RemindersView: View {
                 }
                 // Keep rejected completion/assignment feedback available even when its optimistic row was hidden.
                 ForEach(snapshot.value.rows.filter { !Reminders.listsPersonalState($0.state, showCompleted: showCompleted) }) { row in
-                    ForEach(row.pending.filter { !$0.isPending }) { WriteStatusLine(item: $0, label: "Task change") }
+                    ForEach(row.writes.filter { !$0.isPending }) { WriteStatusLine(item: $0, label: "Task change") }
                 }
             }.padding(16)
         }

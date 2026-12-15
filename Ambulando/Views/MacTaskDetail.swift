@@ -70,7 +70,7 @@ struct MacTaskScreen: View {
                         .onSubmit { titleFocused = false }
                         .onExitCommand { titleDraft = row.title; titleFocused = false }
                         .accessibilityIdentifier("task.title")
-                    ForEach(row.pending) { WriteStatusLine(item: $0, label: label(for: $0)) }
+                    ForEach(row.writes) { WriteStatusLine(item: $0, label: label(for: $0)) }
                 }
                 if !wide { grid(row) }
                 description(row)

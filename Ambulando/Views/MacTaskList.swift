@@ -141,6 +141,7 @@ struct MacTaskList: View {
     let me: String?
     @Binding var sortBinding: MacTaskSort
     @Binding var selected: Set<String>
+    let current: (TaskRow) -> TaskRow?
     let canChange: (TaskRow) -> Bool
     /// A single task's own edits (allowed for parent tasks too).
     let canEdit: (TaskRow) -> Bool
@@ -215,7 +216,7 @@ struct MacTaskList: View {
         .clipped()
         .sheet(item: $assigning) { row in
             MacIdentitySearch(label: "Assign task", choices: recipients, selected: row.assignee) { key in
-                if let fresh = groups.flatMap(\.rows).first(where: { $0.id == row.id }), canEdit(fresh) {
+                if let fresh = current(row), canEdit(fresh) {
                     send(fresh.assignIntent(key))
                 }
                 assigning = nil
@@ -332,7 +333,8 @@ struct MacTaskList: View {
         return HStack(spacing: 0) {
             Color.clear.frame(width: AmbTable.gutter, height: 1)
             AmbTableCheckbox(state: ticked ? .on : .off, label: "Select \(row.title)") {
-                if ticked { selected.remove(row.id) } else { selected.insert(row.id) }
+                guard let fresh = current(row), canChange(fresh) else { return }
+                if ticked { selected.remove(fresh.id) } else { selected.insert(fresh.id) }
             }
             .disabled(!canChange(row))
             .accessibilityIdentifier("task.select.\(row.title)")
@@ -388,10 +390,10 @@ struct MacTaskList: View {
                     .font(.amb(.caption)).foregroundStyle(Amb.secondaryForeground).monospacedDigit()
                     .accessibilityLabel("\(counts.done) of \(counts.total) subtasks done")
             }
-            if row.pending.contains(where: \.isPending) {
+            if !row.pending.isEmpty {
                 Image(systemName: "arrow.up.circle").foregroundStyle(Amb.secondaryForeground).accessibilityLabel("Change not sent yet")
             }
-            if row.pending.contains(where: { !$0.isPending }) {
+            if row.writes.contains(where: { !$0.isPending }) {
                 Image(systemName: "exclamationmark.circle").foregroundStyle(Amb.destructive).accessibilityLabel("Change not saved")
             }
         }
@@ -416,27 +418,39 @@ struct MacTaskList: View {
     /// Everything you can do to one task in its ••• and right-click menus. A tick marks the current value.
     private func actions(_ row: TaskRow) -> [NativeMessageAction] {
         func mark(_ current: Bool) -> String { current ? "checkmark" : "" }
-        var items = [NativeMessageAction("Open", "arrow.up.right.square") { pushRoute(WorkRoute.task(workspaceId: workspace.id, taskId: row.id)) }]
+        func action(_ title: String, _ symbol: String, requiresLeaf: Bool = false,
+                    perform: @escaping (TaskRow) -> Void) -> NativeMessageAction {
+            NativeMessageAction(title, symbol) {
+                guard let fresh = current(row), requiresLeaf ? canChange(fresh) : canEdit(fresh) else { return }
+                perform(fresh)
+            }
+        }
+        var items = [NativeMessageAction("Open", "arrow.up.right.square") {
+            guard let fresh = current(row) else { return }
+            pushRoute(WorkRoute.task(workspaceId: workspace.id, taskId: fresh.id))
+        }]
         guard canEdit(row) else { return items }
         items += [
-            NativeMessageAction("Edit title and description…", "pencil") { edit(row) },
+            action("Edit title and description…", "pencil", perform: edit),
             NativeMessageAction("Status", "circle.dashed", children: TaskState.board.map { state in
-                NativeMessageAction(state.label, mark(row.state == state.rawValue)) { setState(row, state) }
+                action(state.label, mark(row.state == state.rawValue)) { setState($0, state) }
             }),
-            NativeMessageAction("Assignee", "person", children:
-                [NativeMessageAction("Unassigned", mark(row.assignee == nil)) { send(row.assignIntent(nil)) }]
-                + [NativeMessageAction("Find assignee…", "magnifyingglass") { assigning = row }]),
+            NativeMessageAction("Assignee", "person", children: [
+                action("Unassigned", mark(row.assignee == nil)) { send($0.assignIntent(nil)) },
+                action("Find assignee…", "magnifyingglass") { assigning = $0 }
+            ]),
             NativeMessageAction("Size", "smallcircle.filled.circle", children: TaskPriority.editable.map { size in
-                NativeMessageAction(size.label, mark(row.priority == size.rawValue)) { send(row.sizeIntent(size.rawValue)) }
+                action(size.label, mark(row.priority == size.rawValue)) { send($0.sizeIntent(size.rawValue)) }
             }),
-            NativeMessageAction("Add subtask…", "plus") { addSubtask(row) },
+            action("Add subtask…", "plus", perform: addSubtask),
         ]
         if canChange(row) {
+            let ticked = selected.contains(row.id)
             items += [
-                NativeMessageAction(selected.contains(row.id) ? "Deselect" : "Select", "checkmark.square") {
-                    if selected.contains(row.id) { selected.remove(row.id) } else { selected.insert(row.id) }
+                action(ticked ? "Deselect" : "Select", "checkmark.square", requiresLeaf: true) { fresh in
+                    if ticked { selected.remove(fresh.id) } else { selected.insert(fresh.id) }
                 },
-                NativeMessageAction("Archive…", "archivebox") { archive([row.id]) },
+                action("Archive…", "archivebox", requiresLeaf: true) { archive([$0.id]) },
             ]
         }
         return items
