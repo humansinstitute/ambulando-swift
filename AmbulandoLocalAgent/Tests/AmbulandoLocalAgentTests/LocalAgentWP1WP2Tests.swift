@@ -643,6 +643,35 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testIdleExpirySurvivesManagedTransportCancellation() async throws {
+        let root = try makeTempDir("managed-idle")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = root.appendingPathComponent("private")
+        let runtime = try XCTUnwrap(PiDurablePaths.locateDefault(hostPrivateRoot: host))
+        let fixture = root.appendingPathComponent("idle.mjs")
+        try """
+        console.log(JSON.stringify({t:'hello'}));
+        process.stdin.once('data', () => {
+            console.log(JSON.stringify({t:'managed_error', reason:'cancelled'}));
+            console.log(JSON.stringify({t:'result', result:{status:'failed', reason:'worker_idle_timeout'}}));
+            process.stdin.destroy();
+        });
+        """.write(to: fixture, atomically: true, encoding: .utf8)
+        let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
+        let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
+        try await engine.setProviderConfig(ProviderConfiguration(
+            mode: .managedTinfoil, modelId: "fixture", tinfoilRelayOrigin: "http://127.0.0.1:1",
+            tinfoilGrantId: UUID().uuidString.lowercased()
+        ))
+        let job = try await engine.runLocalFolderTask(prompt: "idle", folderPath: root.path)
+        XCTAssertEqual(job.status, "failed")
+        XCTAssertEqual(job.errorCode, "worker_idle_timeout")
+        XCTAssertTrue(job.result.contains("30 minutes"), job.result)
+        let snapshot = try await engine.runtimeDiagnostics()
+        XCTAssertTrue(snapshot.text.contains("worker idle timeout"), snapshot.text)
+        await engine.shutdown()
+    }
+
     func testManagedHTTPFailureSurvivesSDKWrapperWithoutRelayText() async throws {
         let root = try makeTempDir("managed-failure")
         defer { try? FileManager.default.removeItem(at: root) }

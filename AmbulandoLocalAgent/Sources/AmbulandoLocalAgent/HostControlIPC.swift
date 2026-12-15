@@ -352,9 +352,16 @@ public final class HostControlServer: @unchecked Sendable {
                 return (200, Data("{\"ok\":true}".utf8))
 
             case ("POST", "/v1/jobs/run-local"):
-                struct Req: Decodable { let prompt: String; let folderPath: String }
+                struct Req: Decodable { let prompt: String; let folderPath: String; let waitForCompletion: Bool? }
                 let req = try decoder.decode(Req.self, from: body)
-                let job = try await engine.runLocalFolderTask(prompt: req.prompt, folderPath: req.folderPath)
+                let job = try await engine.runLocalFolderTask(prompt: req.prompt, folderPath: req.folderPath,
+                                                             waitForCompletion: req.waitForCompletion ?? true)
+                return (200, encodeJSON(job))
+
+            case ("POST", "/v1/jobs/status"):
+                struct Req: Decodable { let id: String }
+                let req = try decoder.decode(Req.self, from: body)
+                let job = try await engine.localJobResult(req.id)
                 return (200, encodeJSON(job))
 
             default:
@@ -584,10 +591,19 @@ public actor LocalAgentHostClient {
         try await send("POST", path: "/v1/cancel", as: AgentHealthSnapshot.self)
     }
 
-    /// Runs the first useful task inside a granted folder. Blocks until the host finishes the job, which can take minutes.
+    /// Submit once and follow the exact job across bounded loopback requests.
     public func runLocalTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
-        let body = try JSONEncoder().encode(["prompt": prompt, "folderPath": folderPath])
-        return try await send("POST", path: "/v1/jobs/run-local", body: body, timeout: 1800, as: LocalAgentJob.self)
+        struct Start: Encodable { let prompt: String; let folderPath: String; let waitForCompletion = false }
+        let body = try JSONEncoder().encode(Start(prompt: prompt, folderPath: folderPath))
+        var job = try await send("POST", path: "/v1/jobs/run-local", body: body, as: LocalAgentJob.self)
+        let query = try JSONEncoder().encode(["id": job.id])
+        while ["queued", "running"].contains(job.status) {
+            try await Task.sleep(for: .seconds(1))
+            if let result = try await send("POST", path: "/v1/jobs/status", body: query, as: LocalAgentJob?.self) {
+                job = result
+            }
+        }
+        return job
     }
 }
 

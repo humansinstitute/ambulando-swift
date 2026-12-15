@@ -113,6 +113,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
                 tool_calls: [
                   { index: 0, id: 'call_read_1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'notes.txt' }) } },
                   { index: 1, id: 'call_write_ro', type: 'function', function: { name: 'write', arguments: JSON.stringify({ path: 'link-to-ro.txt', content: 'HACKED' }) } },
+                  { index: 2, id: 'call_bash', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'printf progress' }) } },
                 ],
               },
               finish_reason: null,
@@ -195,6 +196,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
     assert.equal(resultFrame.result.status, 'done');
     assert.equal(resultFrame.result.piDurable, '1.5.0');
     assert.equal(resultFrame.result.gatewayRequests, 3);
+    assert.equal(resultFrame.result.toolStats.bash, 1);
     assert.equal(resultFrame.result.toolStats.blocked, 1);
     assert.equal(readFileSync(join(rwDir, 'summary.md'), 'utf8'), '# Summary\nTotal: 42\n');
     assert.equal(readFileSync(join(roDir, 'policy.txt'), 'utf8'), 'Read-only policy content\n');
@@ -378,3 +380,61 @@ for (const [scenario, limit, expectedPosts, stop] of [
     assert.ok(!JSON.stringify(result.metrics).includes('private-canary'));
   });
 }
+
+async function timedWorker(t) {
+  const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-clock-'));
+  const w = spawnWorker({}, join(HERE, 'turn-clock.mjs'));
+  t.after(() => {
+    if (w.child.exitCode === null) w.child.kill();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const exit = new Promise(resolve => w.child.once('exit', resolve));
+  await w.waitFor(f => f.t === 'hello');
+  w.send({ t: 'start', run: {
+    model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
+    workDir: root, sessionDb: join(root, 'session.sqlite'), prompt: 'Wait',
+  } });
+  const { id } = await w.waitFor(f => f.t === 'gw_req');
+  w.send({ t: 'gw_head', id, contentType: 'text/event-stream' });
+  return {
+    advance: minutes => w.send({ t: 'advance', ms: minutes * 60_000 }),
+    chunk: text => w.send({ t: 'gw_chunk', id, b64: Buffer.from(text).toString('base64') }),
+    end: () => w.send({ t: 'gw_end', id }),
+    refreshed: minutes => w.waitFor(f => f.t === 'refreshed' && f.now === minutes * 60_000),
+    async result() {
+      const frame = await w.waitFor(f => ['result', 'cancelled', 'fatal'].includes(f.t));
+      assert.equal(frame.t, 'result');
+      assert.equal(await exit, 0);
+      return frame.result;
+    },
+  };
+}
+
+test('Pi aborts a stalled turn and exits despite SSE heartbeats', { timeout: 15000 }, async t => {
+  const worker = await timedWorker(t);
+  for (let i = 0; i < 30; i++) {
+    worker.chunk(': ping\n\n');
+    worker.advance(1);
+  }
+  const result = await worker.result();
+  assert.equal(result.status, 'failed');
+  assert.equal(result.reason, 'worker_idle_timeout');
+});
+
+test('decoded model deltas keep a Pi turn alive over six simulated hours', { timeout: 15000 }, async t => {
+  const worker = await timedWorker(t);
+  const event = (delta, finish_reason = null) => ({
+    id: 'chatcmpl-long', object: 'chat.completion.chunk', model: 'test/local-model',
+    choices: [{ index: 0, delta, finish_reason }],
+  });
+  for (let minutes = 20; minutes <= 360; minutes += 20) {
+    worker.advance(20);
+    worker.chunk('data: ' + JSON.stringify(event({ content: 'x' })) + '\n\n');
+    await worker.refreshed(minutes);
+  }
+  worker.chunk(sseChunks([event({}, 'stop')]));
+  worker.end();
+  const result = await worker.result();
+  assert.equal(result.status, 'done');
+  assert.equal(result.answer.text, 'x'.repeat(18));
+});

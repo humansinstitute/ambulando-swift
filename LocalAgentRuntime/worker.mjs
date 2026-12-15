@@ -20,7 +20,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context';
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
 import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
-import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
+import { inactivityWatch, observedCompletions } from './inactivity.mjs';
 import {
   AssistantEntry,
   Harness,
@@ -39,6 +39,7 @@ import { obj, opt, str } from '@earendil-works/pi-schema';
 
 const MAX_GATEWAY_BODY = 16 * 1024 * 1024;
 const PLACEHOLDER_KEY = 'ambulando-host-gateway-placeholder-not-a-credential';
+const inactivity = inactivityWatch();
 const MAX_ENTRIES = 200;
 
 const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
@@ -468,7 +469,7 @@ async function executeRun(spec, gatewayPort) {
     baseUrl: base,
     auth: realOpenRouter.auth,
     models: [model],
-    api: openAICompletionsApi(),
+    api: observedCompletions(inactivity),
   }));
 
   internetAllowed = Boolean(spec.internet?.allowed);
@@ -552,10 +553,11 @@ async function executeRun(spec, gatewayPort) {
     })],
     wraps: [wrapTool(createBashTool(), (bash) => ({
       ...bash,
-      execute: (args, api, toolCtx) => bash.execute(args.timeout === undefined ? { ...args, timeout: bashDefaultSec } : args, api, toolCtx),
+      execute: (args, api, toolCtx) => bash.execute(args.timeout === undefined ? { ...args, timeout: bashDefaultSec } : args, inactivity.toolAPI(api), toolCtx),
     }))],
     hooks: [hook(ToolTask, {
       beforeTool: (call) => {
+        inactivity.progress();
         const block = turn?.beforeTool(call);
         if (block) return block;
         if (call.name === 'write' || call.name === 'edit') {
@@ -587,6 +589,7 @@ async function executeRun(spec, gatewayPort) {
         return undefined;
       },
       afterTool: (call, result) => {
+        inactivity.progress();
         const ok = !result.isError;
         turn?.outcome(ok);
         if (ok && call.name in toolStats) toolStats[call.name] += 1;
@@ -669,17 +672,13 @@ async function executeRun(spec, gatewayPort) {
       requestId: spec.requestId || randomUUID(),
     }, context);
 
-    const timeoutMs = spec.timeoutMs || 300_000;
-    let timer;
-    const timedOut = new Promise((resolvePromise) => {
-      timer = setTimeout(() => resolvePromise('timeout'), timeoutMs);
-    });
-    let settled = await Promise.race([submission.wait(context), timedOut]);
-    clearTimeout(timer);
-
-    if (settled === 'timeout') {
+    const settled = await inactivity.wait(submission.wait(context));
+    if (settled.reason === 'worker_idle_timeout') {
       await root.abort(context).catch(() => {});
-      settled = { status: 'unanswered', reason: 'worker_timeout' };
+      return {
+        ...settled, answer: null, entries: [], toolStats, gatewayRequests,
+        ...(turn ? { metrics: turn.summary(await harness.usage(context).catch(() => null)) } : {}),
+      };
     }
 
     const page = await root.entries({ order: 'ascending' }, MAX_ENTRIES, undefined, context);
@@ -756,6 +755,7 @@ const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 async function handleCancel() {
   cancelRequested = true;
+  inactivity.clear();
   revokeInternetNow();
   if (activeRoot) {
     try { await activeRoot.abort(context); } catch {}

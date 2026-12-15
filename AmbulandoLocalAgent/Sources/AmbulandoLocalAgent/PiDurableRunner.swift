@@ -398,7 +398,8 @@ public actor PiDurableRunner {
             case "result":
                 let res = frame["result"] as? [String: Any] ?? [:]
                 let raw = (try? JSONSerialization.data(withJSONObject: res)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-                let status = res["status"] as? String ?? "done"
+                let idle = res["reason"] as? String == "worker_idle_timeout"
+                let status = idle ? "failed" : (res["status"] as? String ?? "done")
                 let answerObj = res["answer"] as? [String: Any]
                 let answerText = answerObj?["text"] as? String ?? (res["detail"] as? String ?? "")
                 if metrics?.stop == .call_limit, let text = answerObj?["text"] as? String, !text.isEmpty {
@@ -407,12 +408,12 @@ public actor PiDurableRunner {
                 let stats = res["toolStats"] as? [String: Any]
                 terminalOutput = PiDurableRunOutput(
                     status: status,
-                    answerText: answerText,
+                    answerText: idle ? "The agent stopped after 30 minutes without model or tool progress. Check partial work before retrying." : answerText,
                     piDurableVersion: res["piDurable"] as? String,
                     nodeVersion: res["node"] as? String,
                     gatewayRequests: res["gatewayRequests"] as? Int ?? 0,
                     toolBlockedCount: stats?["blocked"] as? Int ?? 0,
-                    errorCode: lastGatewayErrorCode,
+                    errorCode: idle ? "worker_idle_timeout" : lastGatewayErrorCode,
                     rawResultJSON: raw
                 )
 
@@ -449,6 +450,8 @@ public actor PiDurableRunner {
         _ = await proc.wait()
         _ = await proc.terminate(grace: 1)
 
+        // Aborting a stalled request can also generate a transport cancellation.
+        if let terminalOutput, terminalOutput.errorCode == "worker_idle_timeout" { return terminalOutput }
         if let report = metrics, let stop = report.stop, terminalOutput?.status != "cancelled" {
             let partial = stop == .call_limit
                 ? (partialReport ?? "Results remain unverified. Check local changes before resuming unfinished work.") + "\n\n"

@@ -31,7 +31,7 @@ struct RuntimeEvent: Codable, Sendable {
     }
     enum Reason: String, Codable, Sendable {
         case login_shell, login_fallback, limited_environment, node_runtime
-        case started, turn_summary, completed, failed, cancelled, timeout, permission, sandbox, unavailable
+        case started, turn_summary, completed, failed, cancelled, timeout, worker_idle_timeout, permission, sandbox, unavailable
         case managed_attestation_failed, managed_transport_failed, managed_tinfoil_unconfigured
         case network, dns, tls, disconnected, signing, invalid_request, http, invalid_response
         case insufficient_credit, account_debt, grant_expired, grant_revoked, invalid_grant, unauthorized, rate_limited

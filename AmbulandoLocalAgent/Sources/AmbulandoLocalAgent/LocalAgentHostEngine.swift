@@ -683,7 +683,7 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Job Execution (Local folder task or NStack-dispatched job)
 
-    public func runLocalFolderTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
+    public func runLocalFolderTask(prompt: String, folderPath: String, waitForCompletion: Bool = true) async throws -> LocalAgentJob {
         guard activeJobId == nil else { throw LocalAgentError.message("This agent is already running a job.") }
         let jobId = try db.createLocalJob(prompt: prompt, kind: "local")
         var grants = try db.folderGrants()
@@ -693,9 +693,27 @@ public actor LocalAgentHostEngine {
             try db.setFolderGrants(grants)
         }
         guard let job = try db.getJob(jobId) else { throw LocalAgentError.message("Created job missing.") }
+        if !waitForCompletion {
+            // Reserve synchronously so the queue pump cannot start a second copy.
+            activeJobId = job.id
+            Task {
+                guard activeJobId == job.id else { return }
+                await executeJob(job, explicitWorkDir: canonical)
+            }
+            return job
+        }
         await executeJob(job, explicitWorkDir: canonical)
         guard let finished = try db.getJob(jobId) else { throw LocalAgentError.message("Finished job missing.") }
         return finished
+    }
+
+    /// Keep polling cheap even when a long job has accumulated a large transcript.
+    func localJobResult(_ id: String) throws -> LocalAgentJob? {
+        if activeJobId == id { return nil }
+        guard let job = try db.getJob(id), job.kind == "local" else {
+            throw LocalAgentError.message("Local job missing.")
+        }
+        return job
     }
 
     public func cancelActiveJob() async {
@@ -951,7 +969,11 @@ public actor LocalAgentHostEngine {
             } else {
                 try db.updateJobStatus(id: job.id, status: finalStatus, result: finalAnswer, errorCode: errorCode)
             }
-            let outcome: RuntimeEvent.Reason = finalStatus == "completed" ? .completed : finalStatus == "cancelled" ? .cancelled : .failed
+            let outcome: RuntimeEvent.Reason = switch finalStatus {
+            case "completed": .completed
+            case "cancelled": .cancelled
+            default: errorCode == "worker_idle_timeout" ? .worker_idle_timeout : .failed
+            }
             db.recordRuntime(.init(stage: .job, reason: outcome, provider: provider.mode, cli: cli))
         } catch {
             db.recordRuntime(.init(stage: .job, reason: .failed))
