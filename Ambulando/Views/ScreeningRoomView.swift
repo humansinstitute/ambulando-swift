@@ -255,7 +255,7 @@ private struct ScreeningPlayer: View {
                     Button("Retry playback") { generation += 1 }
                 }.padding()
             } else if let loader {
-                VideoPlayer(player: loader.player)
+                HostVideoView(player: loader.player)
                     .onReceive(loader.player.publisher(for: \.status)) { status in
                         if status == .failed { fail("This revision could not be played on this device.") }
                     }

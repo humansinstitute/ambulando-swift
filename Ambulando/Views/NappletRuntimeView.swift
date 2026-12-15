@@ -462,7 +462,7 @@ struct RuntimeMediaPlayer: View {
                 Color.black
                 if let failure { Text(failure).foregroundStyle(.white).multilineTextAlignment(.center).padding() }
                 else if let loader {
-                    VideoPlayer(player:loader.player)
+                    HostVideoView(player:loader.player)
                         .onReceive(loader.player.publisher(for:\.status)) { status in
                             if status == .failed { fail(NappletBridgeFailure.unsupported) }
                         }

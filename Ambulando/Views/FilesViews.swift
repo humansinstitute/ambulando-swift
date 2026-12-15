@@ -803,6 +803,29 @@ import AVKit
     }
 }
 
+/// Host video surface. On macOS SwiftUI's VideoPlayer subclasses AVKit's AVPlayerView without referencing it, so the
+/// linker drops AVKit and the view fails at runtime; using AVPlayerView directly keeps AVKit linked.
+struct HostVideoView: View {
+    let player: AVPlayer
+    var body: some View {
+        #if os(macOS)
+        Representable(player: player)
+        #else
+        VideoPlayer(player: player)
+        #endif
+    }
+    #if os(macOS)
+    private struct Representable: NSViewRepresentable {
+        let player: AVPlayer
+        func makeNSView(context: Context) -> AVPlayerView {
+            let view = AVPlayerView(); view.controlsStyle = .inline; view.showsFullScreenToggleButton = true; view.player = player; return view
+        }
+        func updateNSView(_ view: AVPlayerView, context: Context) { if view.player !== player { view.player = player } }
+        static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
+    }
+    #endif
+}
+
 struct TransferPlayer: View {
     let file: FileRecord
     @Environment(AppModel.self) private var model
@@ -814,7 +837,7 @@ struct TransferPlayer: View {
     var body: some View {
         Group {
             if let loader {
-                VideoPlayer(player: loader.player).frame(minHeight: 210)
+                HostVideoView(player: loader.player).frame(minHeight: 210)
             } else {
                 Button("Stream media", systemImage: "play.circle") {
                     if let resource = try? model.transferQueue?.media(file) {
