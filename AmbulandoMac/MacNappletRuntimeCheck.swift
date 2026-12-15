@@ -56,9 +56,17 @@ extension MacThreadRegression {
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .workspaceReport), "direct native report host")
             model.toolboxPath = []
             await settle()
+            // The built-in Screening Room is a pilot fallback: hidden unless its device test flag is on.
+            let legacy = UserDefaults.standard.bool(forKey: AppModel.legacyScreeningPreference)
+            UserDefaults.standard.set(false, forKey: AppModel.legacyScreeningPreference)
+            await settle()
+            try require(find(window, "apps.screening-room") == nil, "built-in Screening Room hidden by default")
+            UserDefaults.standard.set(true, forKey: AppModel.legacyScreeningPreference)
+            await settle()
             try press(window, "apps.screening-room")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .screeningRoom), "direct Screening Room route")
             model.toolboxPath = []
+            UserDefaults.standard.set(legacy, forKey: AppModel.legacyScreeningPreference)
             await settle()
             try press(window, "apps.daily-tracker")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .dailyMetrics), "direct native metrics host")

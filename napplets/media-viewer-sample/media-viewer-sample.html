@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Playlist Viewer</title>
+<script type="application/json" id="wingman-napplet-manifest">
+{"version":3,"napplet_id":"playlist-viewer","bundle_version":"0.1.0","title":"Playlist Viewer","icon":"🎧",
+ "runtime":{"protocol":3,"min_host":4},"collections":{},
+ "capabilities":{
+  "channel_files":{"version":1,"resources":["channels:accessible","mime:application/json","suffix:.playlist.json"],"operations":["discover","read"]},
+  "file_media":{"version":1,"resources":["source:channel_files","list:tracks","file:media","version:cut","mime:audio/mp4","mime:video/mp4"],"operations":["resolve","present"]}}}
+</script>
+<style>body{font:15px system-ui,sans-serif;margin:16px}button{display:block;margin:6px 0}</style>
+</head>
+<body>
+<h1>Playlists</h1>
+<div id="list">Loading…</div>
+<script>
+// Minimal second client of the generic File and media bridge: one discover, read, resolve and present.
+(() => {
+  const session = window.nappletSession, pending = new Map(), list = document.getElementById('list');
+  let chain = Promise.resolve();
+  const call = (operation, fields) => (chain = chain.catch(() => {}).then(() => new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID().replace(/-/g, '');
+    pending.set(requestId, {resolve, reject});
+    parent.postMessage(Object.assign({type: 'wingman-napplet-data', version: 3, session, requestId, operation}, fields), '*');
+  })));
+  addEventListener('message', e => {
+    const d = e.data, w = d && d.session === session && pending.get(d.requestId);
+    if (!w) return;
+    pending.delete(d.requestId);
+    d.status === 'ready' ? w.resolve(d.result) : w.reject(new Error(d.code));
+  });
+  const button = (text, action) => { const b = document.createElement('button'); b.textContent = text; b.onclick = action; return b; };
+  call('discover', {capability: 'channel_files', limit: 20, cursor: null, channel_id: null}).then(page => {
+    list.replaceChildren(...page.files.map(f => button(f.title, async () => {
+      const read = await call('read', {capability: 'channel_files', ref: f.ref, expected_version_id: f.version_id});
+      const media = await call('resolve', {capability: 'file_media', ref: read.ref, version_id: read.version_id});
+      list.replaceChildren(...media.items.flatMap(item => (item.revisions || []).filter(r => r.pinned && r.playable)
+        .map(r => button((item.title || 'Track') + ' · V' + r.version_number, () => call('present', {capability: 'file_media', handle: r.handle})))));
+    })));
+  }, error => { list.textContent = 'Unavailable: ' + error.message; });
+})();
+</script>
+</body>
+</html>

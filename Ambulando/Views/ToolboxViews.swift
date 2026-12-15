@@ -15,6 +15,7 @@ struct ToolboxView: View {
     @State private var wapps = LiveQuery<[PersonalWappRecord]>(initial: [])
     @State private var complete = LiveQuery<Bool>(initial: true)
     @State private var napplets = LiveQuery<[InstalledNapplet]>(initial: [])
+    @AppStorage(AppModel.legacyScreeningPreference) private var legacyScreening = false
 
     var body: some View {
         let key = WorkspaceSync.toolboxKey(workspace.id)
@@ -29,6 +30,8 @@ struct ToolboxView: View {
                     .accessibilityIdentifier("apps.daily-tracker")
                 Toggle("Show Daily Metrics in Apps", isOn: Binding(get: { model.dailyMetricsVisible(workspace) }, set: { model.setDailyMetricsVisible($0, in: workspace) }))
                 Toggle("Place Daily Metrics last", isOn: Binding(get: { model.dailyMetricsLast(workspace) }, set: { model.setDailyMetricsLast($0, in: workspace) }))
+                // Pilot fallback while the installed Screening Room is validated; remove at cutover.
+                Toggle("Show built-in Screening Room (testing)", isOn: $legacyScreening).accessibilityIdentifier("apps.legacy-screening")
             }
             Section("Workspace napplets") {
                 if let error = model.syncError(forKey: nappletKey) {
@@ -282,6 +285,7 @@ struct AppsView: View {
     let store: LocalStore
     @State private var launchers = LiveQuery<AppsSnapshot>(initial: AppsSnapshot())
     @State private var managing = false
+    @AppStorage(AppModel.legacyScreeningPreference) private var legacyScreening = false
     @State private var ownerBoundary: String?
     @Environment(\.scenePhase) private var scenePhase
     private var active: Bool { model.mode == .toolbox && model.toolboxPath.isEmpty && !managing && scenePhase == .active }
@@ -314,9 +318,11 @@ struct AppsView: View {
                     Button { if canLaunch { model.openWorkspaceReport(in: workspace) } } label: {
                         AppCard(title: "Workspace Report", subtitle: "Workspace activity at a glance", symbol: "chart.bar.doc.horizontal")
                     }.accessibilityIdentifier("apps.workspace-report")
-                    Button { if canLaunch { model.openScreeningRoom(in: workspace) } } label: {
-                        AppCard(title: "Screening Room", subtitle: "Review films and revisions", symbol: "film.stack")
-                    }.accessibilityIdentifier("apps.screening-room")
+                    if legacyScreening {
+                        Button { if canLaunch { model.openScreeningRoom(in: workspace) } } label: {
+                            AppCard(title: "Screening Room (built-in)", subtitle: "Testing fallback", symbol: "film.stack")
+                        }.accessibilityIdentifier("apps.screening-room")
+                    }
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     ForEach(snapshot.apps) { app in
                         Button { if canLaunch, let url = app.safeLaunchURL { model.browser.launch(url) } } label: {

@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Screening Room</title>
+<script type="application/json" id="wingman-napplet-manifest">
+{"version":3,"napplet_id":"screening-room","bundle_version":"1.0.1","title":"Screening Room","icon":"🎬",
+ "runtime":{"protocol":3,"min_host":4},
+ "collections":{"feedback":{"scope":"personal","schema_version":1,"operations":["list","get","create","update"]}},
+ "capabilities":{
+  "channel_files":{"version":1,"resources":["channels:accessible","mime:application/json","suffix:.screening.json"],"operations":["discover","read"]},
+  "file_media":{"version":1,"resources":["source:channel_files","list:videos","file:file_id","version:version_id","mime:video/mp4","mime:video/quicktime","mime:video/x-m4v"],"operations":["resolve","present"]}}}
+</script>
+<style>
+:root{color-scheme:dark;--bg:#121212;--panel:#212121;--line:#333;--text:#f2f2f2;--muted:#a8a8a8;--amber:#ffb863;--bad:#ff8a80}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{max-width:1150px;margin:0 auto;padding:18px}
+h1{font-size:24px;margin:0;color:var(--amber)}h2{font-size:21px;margin:4px 0}h3{font-size:17px;margin:0;color:var(--amber)}
+button{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;cursor:pointer}
+button:focus-visible,textarea:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+button[aria-pressed=true],button.primary{background:var(--amber);color:#1b1000;border-color:var(--amber)}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.spread{justify-content:space-between}
+.muted{color:var(--muted)}.small{font-size:13px}.bad{color:var(--bad)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;margin-top:14px}
+.card{text-align:left;padding:16px;display:flex;flex-direction:column;gap:8px;min-height:116px}
+.card strong{font-size:16px}
+.films{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.film{text-align:left;display:flex;justify-content:space-between;gap:8px}
+.film[aria-current=true]{border-color:var(--amber);color:var(--amber)}
+.stage{background:var(--panel);border-radius:14px;padding:16px;margin:14px 0;display:flex;flex-direction:column;gap:10px}
+.note{white-space:pre-wrap}
+.cuts{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+.cut{min-width:150px;text-align:left}
+textarea{width:100%;min-height:84px;background:#181818;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
+.chips{display:flex;gap:6px;overflow-x:auto;margin-top:12px;padding-bottom:4px}
+.chips button{white-space:nowrap;border-radius:18px;padding:6px 12px}
+.banner{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:12px}
+</style>
+</head>
+<body>
+<main id="app" aria-live="polite"><p class="muted">Opening Screening Room…</p></main>
+<script>
+(() => {
+'use strict';
+const session = window.nappletSession;
+const SCHEMA = 'ambulando.screening.v1', SUFFIX = '.screening.json';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const app = document.getElementById('app');
+const state = {
+  projects: [], index: 'partial', syncing: false, channel: null, loading: true, failure: null,
+  project: null, film: null, resolved: null, cut: null, playing: null, notice: null,
+  feedback: new Map(), feedbackReady: false, feedbackNotice: null, saving: false, dirty: false,
+};
+
+// One host operation at a time. The host drops a request it is still busy with.
+let chain = Promise.resolve();
+const pending = new Map();
+const nonce = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+function call(operation, fields) {
+  const run = () => new Promise((resolve, reject) => {
+    const requestId = nonce();
+    const timer = setTimeout(() => {
+      if (pending.delete(requestId)) reject(new HostError('timeout'));
+    }, 48000);
+    pending.set(requestId, {resolve, reject, timer});
+    parent.postMessage(Object.assign({type: 'wingman-napplet-data', version: 3, session, requestId, operation}, fields), '*');
+  });
+  const next = chain.then(run, run);
+  chain = next.catch(() => {});
+  return next;
+}
+const capability = (name, operation, fields) => call(operation, Object.assign({capability: name}, fields));
+const collection = (operation, fields) => call(operation, Object.assign({collection: 'feedback'}, fields));
+// Sandboxed frames cannot show modal prompts. A second request within the notice discards unsaved notes.
+let discardArmed = false;
+function mayLeave() {
+  if (state.saving) return false;
+  if (!state.dirty || discardArmed) { discardArmed = false; return true; }
+  discardArmed = true; state.notice = 'You have unsaved notes. Save them, or choose again to discard them.'; render();
+  return false;
+}
+function signalDirty(flag) {
+  discardArmed = false;
+  if (!flag) { state.draft = null; state.notice = null; }
+  if (state.dirty === flag) return;
+  state.dirty = flag;
+  parent.postMessage({type: 'wingman-napplet-data', version: 3, session, requestId: nonce(), operation: 'dirty', dirty: flag}, '*');
+}
+class HostError extends Error { constructor(code, message) { super(message || code); this.code = code; } }
+window.addEventListener('message', event => {
+  const d = event.data;
+  if (event.source !== parent || !d || d.session !== session || d.version !== 3) return;
+  if (d.type === 'wingman-napplet-event' && d.event === 'media') return mediaEvent(d);
+  if (d.type !== 'wingman-napplet-result') return;
+  const waiter = pending.get(d.requestId);
+  if (!waiter) return;
+  clearTimeout(waiter.timer);
+  pending.delete(d.requestId);
+  if (d.status === 'ready') waiter.resolve(d.result);
+  else waiter.reject(new HostError(d.code || 'unavailable', d.message));
+});
+
+// Rendering. All document text goes through textContent.
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'onclick') node.addEventListener('click', v);
+    else if (k === 'oninput') node.addEventListener('input', v);
+    else if (k === 'text') node.textContent = v;
+    else node.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  return node;
+}
+const date = s => typeof s === 'string' ? s.slice(0, 10) : '';
+const size = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' kB';
+const projectTitle = file => file.title.toLowerCase().endsWith(SUFFIX) ? file.title.slice(0, -SUFFIX.length) : file.title;
+function explain(error) {
+  switch (error && error.code) {
+    case 'offline': return 'You’re offline. Screening Room checks access with your workspace on every open. Reconnect, then refresh.';
+    case 'changed': return 'This project changed while it was open. Refresh to load the current submission.';
+    case 'too_large': return 'This cut is larger than this device can load. Open the original in Files.';
+    case 'unsupported': return 'This cut cannot be played on this device.';
+    case 'gesture_required': return 'Tap Play again to open the player.';
+    default: return 'This item is unavailable. It may have been removed or your access changed.';
+  }
+}
+
+function render() {
+  const view = state.project ? projectView() : indexView();
+  app.replaceChildren(view);
+}
+
+function indexView() {
+  const channels = [...new Map(state.projects.map(p => [p.channel_id, p.channel_name])).entries()]
+    .sort((a, b) => a[1].localeCompare(b[1]));
+  const visible = state.projects.filter(p => !state.channel || p.channel_id === state.channel);
+  const groups = new Map();
+  for (const p of visible) { if (!groups.has(p.channel_id)) groups.set(p.channel_id, []); groups.get(p.channel_id).push(p); }
+  return el('section', {},
+    el('div', {class: 'row spread'},
+      el('h1', {text: '🎬 Screening Room'}),
+      el('button', {onclick: () => loadProjects(), disabled: state.loading, 'aria-label': 'Refresh projects', text: state.loading ? 'Checking…' : 'Refresh'})),
+    channels.length > 1 ? el('div', {class: 'chips', role: 'group', 'aria-label': 'Filter by channel'},
+      el('button', {'aria-pressed': String(!state.channel), onclick: () => { state.channel = null; render(); }, text: 'All channels'}),
+      channels.map(([id, name]) => el('button', {'aria-pressed': String(state.channel === id), onclick: () => { state.channel = id; render(); }, text: '# ' + name}))) : null,
+    state.failure ? el('p', {class: 'banner bad', text: state.failure}) : null,
+    state.loading && !state.projects.length ? el('p', {class: 'muted', text: 'Checking accessible channels…'}) : null,
+    !state.loading && !state.failure && !state.syncing && !visible.length ? el('p', {class: 'muted', text: 'No projects found in the channels checked so far.'}) : null,
+    [...groups.entries()].map(([, items]) => el('section', {},
+      el('h3', {style: 'margin-top:18px', text: '# ' + items[0].channel_name}),
+      el('div', {class: 'grid'}, items.map(p => el('button', {class: 'card', onclick: () => openProject(p), 'data-project': p.file_id},
+        el('strong', {text: projectTitle(p)}),
+        el('span', {class: 'muted small', text: 'Updated ' + date(p.updated_at)})))))),
+    (state.index !== 'complete' || state.syncing) && !state.failure ? el('p', {class: 'muted small', text:
+      state.syncing ? 'Checking channels for newer projects…' :
+      'Some older projects in large channels may not be listed yet.'}) : null);
+}
+
+function projectView() {
+  const p = state.project;
+  const film = p.films.find(f => f.index === state.film) || null;
+  return el('section', {},
+    el('div', {class: 'row spread'},
+      el('button', {onclick: closeProject, text: '‹ Projects'}),
+      el('span', {class: 'muted', text: '# ' + p.channel_name})),
+    el('div', {class: 'row spread', style: 'margin-top:12px'},
+      el('h2', {text: p.title}),
+      el('button', {onclick: () => openProject(p.source, true), text: 'Refresh'})),
+    p.description ? el('p', {class: 'muted note', text: p.description}) : null,
+    state.notice ? el('p', {class: 'banner', text: state.notice}) : null,
+    film ? filmView(p, film) : null,
+    el('h3', {style: 'margin-top:16px', text: 'Films (' + p.films.length + ')'}),
+    el('div', {class: 'films'}, p.films.map(f => el('button', {class: 'film', 'aria-current': String(f.index === state.film), onclick: () => selectFilm(f.index), 'data-film': f.file_id},
+      el('span', {text: (f.index + 1) + '. ' + f.title}),
+      el('span', {class: 'muted small', text: filmBadge(f)})))));
+}
+
+function filmBadge(film) {
+  const item = state.resolved && state.resolved.items[film.index];
+  if (!item) return '';
+  if (item.status !== 'ready') return 'Unavailable';
+  if (item.pinned === 'missing') return 'Submitted cut missing';
+  const latest = item.revisions.find(r => r.latest);
+  return latest && !latest.pinned ? 'Newer cut' : '';
+}
+
+function filmView(p, film) {
+  const item = state.resolved ? state.resolved.items[film.index] : null;
+  const parts = [el('h3', {text: film.title}), film.note ? el('p', {class: 'note', text: film.note}) : null];
+  if (!state.resolved) parts.push(el('p', {class: 'muted', text: 'Checking revisions…'}));
+  else if (!item || item.status === 'unavailable') parts.push(el('p', {class: 'bad', text: 'This video is unavailable. It may have been removed, moved or your access changed. The agent can correct the submission.'}));
+  else if (item.status === 'unsupported') parts.push(el('p', {class: 'bad', text: 'This File is not a supported video type.'}));
+  else {
+    const submitted = item.revisions.find(r => r.pinned) || null;
+    const latest = item.revisions.find(r => r.latest) || null;
+    if (state.cut === null) state.cut = submitted ? submitted.version_id : null;
+    const current = item.revisions.find(r => r.version_id === state.cut) || null;
+    const choices = [];
+    if (submitted) choices.push(['Submitted', submitted]);
+    if (latest && latest !== submitted) choices.push(['Latest', latest]);
+    if (item.pinned === 'missing') parts.push(el('p', {class: 'bad', text: 'The submitted cut is unavailable. Nothing else plays in its place until the agent corrects the submission.'}));
+    parts.push(el('div', {class: 'cuts', role: 'group', 'aria-label': 'Cut'},
+      choices.map(([label, r]) => cutButton(label, r)),
+      item.revisions.filter(r => r !== submitted && r !== latest).length ? el('details', {},
+        el('summary', {class: 'muted small', text: 'All revisions (' + item.revisions.length + (item.revisions_complete ? '' : '+') + ')'}),
+        el('div', {class: 'cuts'}, item.revisions.filter(r => r !== submitted && r !== latest).map(r => cutButton('', r)))) : null));
+    if (current) {
+      parts.push(el('div', {class: 'row'},
+        current.playable
+          ? el('button', {class: 'primary', onclick: () => play(current), 'data-play': current.version_id, text: state.playing === current.handle ? 'Playing…' : '▶ Play V' + current.version_number})
+          : el('span', {class: 'bad', text: current.reason === 'too_large' ? 'This cut is too large to load on this device.' : 'This cut cannot be played on this device.'}),
+        el('span', {class: 'muted small', text: 'V' + current.version_number + ' · ' + date(current.created_at) + ' · ' + size(current.size_bytes)})));
+      parts.push(feedbackView(p, film, current));
+    }
+  }
+  return el('div', {class: 'stage'}, parts);
+}
+
+function cutButton(label, r) {
+  return el('button', {class: 'cut', 'aria-pressed': String(state.cut === r.version_id), onclick: () => { if (state.cut === r.version_id || !mayLeave()) return; signalDirty(false); state.cut = r.version_id; render(); }, 'data-cut': r.version_id},
+    el('div', {text: (label ? label + ' · ' : '') + 'V' + r.version_number}),
+    el('div', {class: 'small', text: date(r.created_at) + ' · ' + size(r.size_bytes)}));
+}
+
+// Feedback lives in the napplet's own collection; it never edits the submission or the video.
+const feedbackKey = (p, cut) => (p.file_id + '_' + cut.version_id).slice(0, 128);
+function feedbackView(p, film, cut) {
+  if (!state.feedbackReady) return el('p', {class: 'muted small', text: state.feedbackNotice || 'Loading your notes…'});
+  const key = feedbackKey(p, cut), saved = state.feedback.get(key);
+  const box = el('textarea', {'aria-label': 'Your notes on this cut', placeholder: 'Your notes on V' + cut.version_number, disabled: state.saving, maxlength: 4000, oninput: () => { state.draft = box.value; signalDirty(true); }});
+  box.value = state.draft ?? (saved ? saved.data.note : '');
+  return el('div', {},
+    box,
+    el('div', {class: 'row'},
+      el('button', {disabled: state.saving, onclick: () => saveFeedback(p, film, cut, box.value), text: state.saving ? 'Saving…' : 'Save notes'}),
+      el('span', {class: 'muted small', text: saved ? 'Saved ' + date(saved.data.updated_at) : 'Notes are private to you unless you share this dataset.'})));
+}
+
+async function loadFeedback() {
+  state.feedbackReady = false; state.feedbackNotice = null;
+  const notes = new Map();
+  try {
+    let cursor = null, pages = 0;
+    do {
+      const page = await collection('list', {limit: 100, cursor});
+      for (const r of page.records) if (r.data && typeof r.data.note === 'string') notes.set(r.id, r);
+      cursor = page.next_cursor; pages++;
+    } while (cursor && pages < 20);
+    state.feedback = notes; state.feedbackReady = true;
+  } catch (e) {
+    state.feedbackNotice = e.code === 'offline' ? 'Notes need a connection.' : 'To keep notes, create the feedback dataset under Access and data.';
+  }
+}
+
+async function saveFeedback(p, film, cut, text) {
+  if (state.saving) return;
+  const key = feedbackKey(p, cut), saved = state.feedback.get(key);
+  const value = {note: text.slice(0, 4000), project_file_id: p.file_id, video_file_id: film.file_id, version_id: cut.version_id, updated_at: new Date().toISOString()};
+  state.saving = true; render();
+  try {
+    const result = await collection(saved ? 'update' : 'create', {record_id: key, base_revision: saved ? saved.revision : 0, value});
+    state.feedback.set(key, result.record); signalDirty(false); state.notice = null;
+  } catch (e) {
+    state.notice = e.code === 'conflict' ? 'These notes changed elsewhere. Refresh the project before saving again.' : 'Your notes were not confirmed. Check before trying again.';
+  } finally { state.saving = false; render(); }
+}
+
+// Host operations.
+let retryTimer;
+async function loadProjects(attempt = 0) {
+  clearTimeout(retryTimer);
+  state.syncing = false;
+  state.loading = true; state.failure = null; render();
+  const found = [];
+  try {
+    let cursor = null, pages = 0;
+    do {
+      const page = await capability('channel_files', 'discover', {limit: 20, cursor, channel_id: null});
+      found.push(...page.files);
+      state.index = page.index; state.syncing ||= page.syncing;
+      cursor = page.next_cursor; pages++;
+    } while (cursor && pages < 25);
+    if (cursor) state.index = 'partial';
+    state.projects = found;
+    if (state.channel && !found.some(p => p.channel_id === state.channel)) state.channel = null;
+  } catch (e) { state.failure = explain(e); }
+  state.loading = false;
+  if (!state.failure && state.syncing && attempt < 3) {
+    retryTimer = setTimeout(() => {
+      if (!state.project && !state.loading) loadProjects(attempt + 1);
+    }, [2500, 5000, 10000][attempt]);
+  } else if (attempt >= 3 && state.syncing) {
+    state.syncing = false; state.index = 'partial';
+  }
+  render();
+}
+
+function parseProject(read) {
+  const d = read.document, text = (v, max, required) => {
+    if (v === undefined || v === null) { if (required) throw 0; return ''; }
+    if (typeof v !== 'string' || [...v].length > max) throw 0;
+    const t = v.trim(); if (required && !t) throw 0; return t;
+  };
+  if (d.schema !== SCHEMA || d.channel_id !== read.channel_id || !Array.isArray(d.videos) || d.videos.length < 1 || d.videos.length > 32) throw 0;
+  const films = d.videos.map((v, index) => {
+    if (!v || typeof v !== 'object' || !UUID.test(String(v.file_id).toLowerCase())) throw 0;
+    return {index, file_id: String(v.file_id).toLowerCase(), title: text(v.title, 120, true), note: text(v.note, 500)};
+  });
+  return {source: read.source, ref: read.ref, file_id: read.file_id, version_id: read.version_id, channel_name: read.channel_name,
+    title: text(d.title, 120, true), description: text(d.description, 1000), films};
+}
+
+async function openProject(source, refresh) {
+  if (!mayLeave()) return;
+  signalDirty(false);
+  const opening = state.project = {source, title: projectTitle(source), channel_name: source.channel_name, films: [], description: ''};
+  state.film = null; state.resolved = null; state.cut = null; state.notice = 'Opening project…'; render();
+  try {
+    const read = await capability('channel_files', 'read', {ref: source.ref, expected_version_id: refresh ? null : source.version_id});
+    if (state.project !== opening) return;
+    let project;
+    try { project = parseProject(Object.assign({source}, read)); }
+    catch { state.notice = 'This submission is incomplete. Ask the agent to resubmit it.'; return render(); }
+    state.project = project; state.film = 0; state.notice = null; render();
+    const resolved = await capability('file_media', 'resolve', {ref: read.ref, version_id: read.version_id});
+    if (state.project !== project) return;
+    state.resolved = resolved; render();
+  } catch (e) {
+    if (state.project?.source !== source) return;
+    if (e.code === 'changed') { state.project = null; await loadProjects(); state.failure = explain(e); }
+    else state.notice = explain(e);
+    render();
+  }
+}
+
+function closeProject() {
+  if (!mayLeave()) return;
+  signalDirty(false);
+  state.project = null; state.resolved = null; state.film = null; state.cut = null; state.notice = null; render();
+}
+
+function selectFilm(index) {
+  if (!mayLeave()) return;
+  signalDirty(false); state.film = index; state.cut = null; render();
+}
+
+async function play(cut) {
+  if (state.playing) return;
+  state.playing = cut.handle; state.notice = null; render();
+  try { await capability('file_media', 'present', {handle: cut.handle}); }
+  catch (e) {
+    state.playing = null;
+    state.notice = e.code === 'changed' || e.code === 'unavailable' ? explain(e) + ' Refresh the project to check its cuts.' : explain(e);
+    render();
+  }
+}
+
+function mediaEvent(d) {
+  if (d.handle !== state.playing) return;
+  state.playing = null;
+  if (d.state === 'error') state.notice = explain({code: d.code});
+  else if (d.state === 'revoked') state.notice = 'Playback stopped because access changed. Refresh the project.';
+  render();
+}
+
+render();
+loadProjects().then(loadFeedback).then(render);
+})();
+</script>
+</body>
+</html>

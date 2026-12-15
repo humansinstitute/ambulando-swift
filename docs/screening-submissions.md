@@ -39,7 +39,8 @@ To submit, run the same command without `--preview`. A video without a
 `version_id` uses the current version at submission time. Include its exact
 immutable version UUID to select an earlier cut or freeze a preview. The
 result includes the project File and version IDs after a byte-for-byte readback.
-The reviewer opens **Apps → Screening Room** in the same workspace.
+The reviewer opens Screening Room from **Apps** in the same workspace (the
+installed napplet, or the built-in testing fallback).
 The project grants no access to any video.
 
 To revise the same project, supply the complete updated input with the same

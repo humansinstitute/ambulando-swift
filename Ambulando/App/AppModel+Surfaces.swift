@@ -249,6 +249,8 @@ extension AppModel {
         UserDefaults.standard.set(last, forKey: dailyMetricsPlacementKey(workspace) + ":last")
         dailyMetricsPlacementRevision += 1
     }
+    /// Device-local test flag for the built-in Screening Room during the installed-napplet pilot.
+    static let legacyScreeningPreference = "legacyScreeningRoom"
     func openScreeningRoom(in workspace: WorkspaceRecord) {
         guard selectedWorkspaceId == workspace.id, selectedWorkspace?.appNpub == workspace.appNpub else { return }
         let open = { [self] in
