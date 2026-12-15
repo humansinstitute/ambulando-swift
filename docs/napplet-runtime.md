@@ -42,7 +42,10 @@ access to historical source bytes through the audience endpoint.
 Device approvals bind backend, Tower, workspace service, workspace, app, viewer,
 stable napplet and authenticated publisher. They exclude code digest, title and
 bundle version from access comparison. Unsupported host versions and personal
-capabilities display compatibility explanations. No Nostr DM read/decrypt/send,
+capabilities display compatibility explanations. Host runtime 4 adds the reviewed
+`channel_files` and `file_media` capabilities described in
+[the File and media bridge](napplet-media-bridge.md); any other capability remains
+unsupported. No Nostr DM read/decrypt/send,
 plaintext persistence or agent-DM access is implemented. These are separate grants;
 no raw keys, credentials or ambient signing/decryption enter a napplet.
 

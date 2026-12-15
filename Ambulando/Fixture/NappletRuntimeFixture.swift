@@ -32,6 +32,17 @@ final class NappletRuntimeFixture: @unchecked Sendable {
         guard let url = Self.url else { throw FileNappletError.invalid }
         return try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as! [String:Any]
     }
+    func write(_ scenario: [String:Any]) throws {
+        guard let url = Self.url else { throw FileNappletError.invalid }
+        try lock.withLock { try JSONSerialization.data(withJSONObject:scenario).write(to:url,options:.atomic) }
+    }
+    func setFileStatus(_ id: String, _ status: Int) throws {
+        try lock.withLock {
+            var s = try scenario(), files = s["files"] as! [String:[String:Any]]
+            files[id]?["status"] = status; s["files"] = files
+            try JSONSerialization.data(withJSONObject:s).write(to:Self.url!,options:.atomic)
+        }
+    }
     func update(_ id: String) throws {
         try lock.withLock {
             var s = try scenario(), apps = s["apps"] as! [[String:Any]]
@@ -40,10 +51,27 @@ final class NappletRuntimeFixture: @unchecked Sendable {
             try JSONSerialization.data(withJSONObject:s).write(to:Self.url!,options:.atomic)
         }
     }
+    /// Scenario channel Files for the File and media bridge: metadata, exact version history and immutable bytes.
+    private func file(_ path: String, _ s: [String:Any]) -> (Int,Any)? {
+        let prefix = "/api/v4/flightdeck-pg/workspaces/" + FixtureTower.studio + "/files/"
+        guard path.hasPrefix(prefix), let files = s["files"] as? [String:[String:Any]] else { return nil }
+        let parts = path.dropFirst(prefix.count).split(separator:"/").map(String.init)
+        guard let id = parts.first, let item = files[id], let row = item["row"] as? [String:Any], let versions = item["versions"] as? [[String:Any]] else { return nil }
+        if let status = item["status"] as? Int, status != 200 { return (status,["code":"denied","error":"Synthetic denial"]) }
+        if parts.count == 1 { return (200,["file":row]) }
+        if parts == [id,"versions"] {
+            return (200,["file_id":id,"current_version_id":row["current_version_id"]!,"next_cursor":NSNull(),
+                         "versions":versions.reversed().map { v in v.filter { $0.key != "base64" }.merging(["file_id":id,"workspace_id":FixtureTower.studio]) { a, _ in a } }])
+        }
+        if parts.count == 4, parts[1] == "versions", parts[3] == "object", let v = versions.first(where:{ $0["id"] as? String == parts[2] }),
+           let bytes = (v["base64"] as? String).flatMap({ Data(base64Encoded:$0) }) { return (200,bytes) }
+        return (404,["error":"unavailable"])
+    }
     func handle(_ request: URLRequest, actor: String) throws -> (Int,Any)? {
         guard Self.enabled else { return nil }
         let base = "/api/v4/flightdeck-pg/workspaces/" + FixtureTower.studio + "/apps/" + FixtureTower.appNpub + "/napplets"
         let path = request.url!.path
+        if let served = try lock.withLock({ file(path, try scenario()) }) { return served }
         guard path == base || path.hasPrefix(base + "/") else { return nil }
         return try lock.withLock {
             var s = try scenario(), apps = s["apps"] as! [[String:Any]]

@@ -83,8 +83,8 @@ public struct NappletRuntimeManifest: Equatable, Sendable {
         return true
     }
     public var unsupportedReason: String? {
-        if minimumHost > 3 { return "This napplet requires a newer host runtime." }
-        if !capabilities.isEmpty { return "This host does not support the requested personal capabilities. DM read, decrypt, send, plaintext persistence and agent access require separate permissions and are unavailable through this runtime." }
+        if minimumHost > NappletHostCapabilities.hostVersion { return "This napplet requires a newer host runtime." }
+        do { _ = try NappletHostCapabilities.parse(self) } catch let e as NappletHostCapabilities.Unsupported { return e.reason } catch { return "This napplet's access request is invalid." }
         return nil
     }
 }
@@ -99,6 +99,13 @@ public struct NappletRuntimeRequest: Sendable {
     public let cursor: String?
     public let value: Data?
     public let dirty: Bool?
+    /// Capability envelopes carry `capability` instead of `collection`; their fields are host-validated below.
+    public var capability: String? = nil
+    public var ref: String? = nil
+    public var version: String? = nil
+    public var handle: String? = nil
+    public var channel: String? = nil
+    public static func token(_ s: String) -> Bool { GenericJSON.matches(s, "^[a-f0-9]{32}") }
     public static func recordID(_ s: String) -> Bool { GenericJSON.matches(s,"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}") }
     public static func parse(_ data: Data, session: String, manifest: NappletRuntimeManifest) throws -> Self {
         let tree = try GenericJSON.tree(data,envelope:true)
@@ -111,6 +118,7 @@ public struct NappletRuntimeRequest: Sendable {
             guard GenericJSON.exact(o,common.union(["dirty"])), let flag = TrackerDocument.boolean(o["dirty"]) else { throw FileNappletError.invalid }
             return Self(id:id,operation:op,collection:nil,record:nil,revision:nil,limit:nil,cursor:nil,value:nil,dirty:flag)
         }
+        if o["capability"] != nil { return try capability(o, id: id, operation: op, common: common, manifest: manifest) }
         guard let collection = o["collection"] as? String, let c = manifest.collections[collection], c.operations.contains(op) else { throw FileNappletError.invalid }
         let keys = common.union(["collection"])
         var record: String?, revision: Int?, limit: Int?, cursor: String?, value: Data?
@@ -129,5 +137,36 @@ public struct NappletRuntimeRequest: Sendable {
             }
         }
         return Self(id:id,operation:op,collection:collection,record:record,revision:revision,limit:limit,cursor:cursor,value:value,dirty:nil)
+    }
+    private static func capability(_ o: [String:Any], id: String, operation op: String, common: Set<String>, manifest: NappletRuntimeManifest) throws -> Self {
+        guard let name = o["capability"] as? String, let declared = manifest.capabilities[name], declared.operations.contains(op),
+              let host = try? NappletHostCapabilities.parse(manifest) else { throw FileNappletError.invalid }
+        let keys = common.union(["capability"])
+        func uuidOrNull(_ key: String) throws -> String? {
+            if o[key] is NSNull { return nil }
+            guard let v = o[key] as? String, GenericJSON.uuid(v) else { throw FileNappletError.invalid }; return v
+        }
+        var request = Self(id:id,operation:op,collection:nil,record:nil,revision:nil,limit:nil,cursor:nil,value:nil,dirty:nil)
+        request.capability = name
+        switch (name, op) {
+        case (NappletFileDeclaration.name, "discover"):
+            guard host.files != nil, GenericJSON.exact(o, keys.union(["limit","cursor","channel_id"])),
+                  let n = NappletRuntimeManifest.positive(o["limit"]), n <= 20,
+                  o["cursor"] is NSNull || (o["cursor"] as? String).map({ GenericJSON.matches($0, "^[A-Za-z0-9_-]{1,256}") }) == true else { throw FileNappletError.invalid }
+            request = Self(id:id,operation:op,collection:nil,record:nil,revision:nil,limit:n,cursor:o["cursor"] as? String,value:nil,dirty:nil)
+            request.capability = name; request.channel = try uuidOrNull("channel_id")
+        case (NappletFileDeclaration.name, "read"):
+            guard GenericJSON.exact(o, keys.union(["ref","expected_version_id"])), let ref = o["ref"] as? String, token(ref) else { throw FileNappletError.invalid }
+            request.ref = ref; request.version = try uuidOrNull("expected_version_id")
+        case (NappletMediaDeclaration.name, "resolve"):
+            guard host.media != nil, GenericJSON.exact(o, keys.union(["ref","version_id"])), let ref = o["ref"] as? String, token(ref),
+                  let version = try uuidOrNull("version_id") else { throw FileNappletError.invalid }
+            request.ref = ref; request.version = version
+        case (NappletMediaDeclaration.name, "present"):
+            guard GenericJSON.exact(o, keys.union(["handle"])), let handle = o["handle"] as? String, token(handle) else { throw FileNappletError.invalid }
+            request.handle = handle
+        default: throw FileNappletError.invalid
+        }
+        return request
     }
 }

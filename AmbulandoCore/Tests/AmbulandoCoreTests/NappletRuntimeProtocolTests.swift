@@ -39,7 +39,7 @@ final class NappletRuntimeProtocolTests: XCTestCase {
         }
         let dm = try manifest { var o=$0; o["capabilities"]=["nostr-dm":["version":1,"resources":["wss://relay.example"],"operations":["read","decrypt"]]]; return o }
         XCTAssertNotNil(dm.unsupportedReason); XCTAssertFalse(m.permits(dm))
-        let newer = try manifest { var o=$0; o["runtime"]=["protocol":3,"min_host":4]; return o }
+        let newer = try manifest { var o=$0; o["runtime"]=["protocol":3,"min_host":5]; return o }
         XCTAssertNotNil(newer.unsupportedReason)
     }
     func testPersonalCapabilityOperationsResourcesAndVersionsAreSeparate() throws {

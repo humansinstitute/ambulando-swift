@@ -1,4 +1,5 @@
 import AmbulandoCore
+import AVKit
 import SwiftUI
 
 struct RuntimeAppsSection: View {
@@ -116,6 +117,7 @@ struct NappletRuntimeView: View {
     @State private var owner = UUID()
     @State private var deferred: (() -> Void)?
     @State private var discard = false
+    @State private var playback: RuntimePlayback?
     private let trust = NappletRuntimeTrust()
     private var context: [String] { [model.connection?.id ?? "",model.connection?.origin ?? "",model.connection?.signerNpub ?? "",model.selectedWorkspaceId ?? "",workspace.id,String(model.wikiContextEpoch),String(model.isUnlocked),String(reopen)] }
     var body: some View {
@@ -176,6 +178,13 @@ struct NappletRuntimeView: View {
                 }.padding() } }.frame(minWidth:320,minHeight:400)
             }
         }
+        .sheet(item:$playback) { item in
+            #if os(macOS)
+            RuntimeMediaPlayer(workspace:workspace,item:item).frame(minWidth:560,minHeight:400)
+            #else
+            RuntimeMediaPlayer(workspace:workspace,item:item)
+            #endif
+        }
         .sheet(isPresented:$management) { if let code { RuntimeManagementView(workspace:workspace,installation:code.installation,changed:{ reopen += 1 },selectDataset:{ name, id in collectionBindings[name] = id; reopen += 1 }) } }
         .onChange(of: cachedRevision.value) { _, _ in
             guard restoredLocal, model.isUnlocked, let sync = model.sync, let c = model.connection else { return }
@@ -223,8 +232,13 @@ struct NappletRuntimeView: View {
         ForEach(manifest.collections.keys.sorted(),id:\.self) { name in
             if let c = manifest.collections[name] { Text("\(name) · \(c.scope) · schema \(c.schema)\n\(c.operations.sorted().joined(separator:", "))").font(.amb(.callout)) }
         }
-        ForEach(manifest.capabilities.keys.sorted(),id:\.self) { name in
-            if let c = manifest.capabilities[name] { Text("\(name) v\(c.version): \(c.operations.sorted().joined(separator:", "))\n\(c.resources.sorted().joined(separator:", "))").font(.amb(.callout)) }
+        if let host = manifest.hostCapabilities {
+            ForEach(host.descriptions,id:\.self) { Text($0).font(.amb(.callout)) }
+            if host.media != nil { Text("Videos play in an Ambulando player. The app never receives media bytes, storage locations or your credentials.").font(.amb(.caption)) }
+        } else {
+            ForEach(manifest.capabilities.keys.sorted(),id:\.self) { name in
+                if let c = manifest.capabilities[name] { Text("\(name) v\(c.version): \(c.operations.sorted().joined(separator:", "))\n\(c.resources.sorted().joined(separator:", "))").font(.amb(.callout)) }
+            }
         }
     }
     private func run() async {
@@ -305,7 +319,12 @@ struct NappletRuntimeView: View {
         let approvedAuthority = dataAuthority
         let current = { context == boundary && model.isUnlocked && model.selectedWorkspaceId == workspace.id }
         var cachedRequests = Set<String>()
-        let h = NappletRuntimeHost(html:code.html,manifest:code.installation.manifest,authorize:{
+        guard let runtimeContext = try? sync.runtimeContext(c,workspace) else { return }
+        let manifest = code.installation.manifest
+        // References and media handles live only as long as this mounted document.
+        let bridgeSession = NappletBridgeSession(binding:.init(context:runtimeContext,installation:id,digest:code.installation.bundle.digest,session:UUID().uuidString))
+        var hostRef: NappletRuntimeHost?
+        let h = NappletRuntimeHost(html:code.html,manifest:manifest,authorize:{
             guard current() else { throw CancellationError() }
             _ = try await sync.runtimeAuthorize(c,workspace,installation:code.installation)
             guard try await sync.runtimeCollections(c,workspace,id:id) == approvedAuthority else { throw FileNappletError.unavailable }
@@ -319,7 +338,27 @@ struct NappletRuntimeView: View {
             guard current() else { throw CancellationError() }
             let result = try await sync.runtimeCommand(c,workspace,installation:code.installation,request:request,selections:collectionBindings)
             guard current() else { throw CancellationError() }; return result
+        },bridge:{ request in
+            guard current() else { throw CancellationError() }
+            let result: Data
+            switch request.operation {
+            case "discover": result = try await sync.bridgeDiscover(c,workspace,manifest:manifest,request:request,session:bridgeSession)
+            case "read": result = try await sync.bridgeRead(c,workspace,manifest:manifest,request:request,session:bridgeSession)
+            case "resolve": result = try await sync.bridgeResolve(c,workspace,manifest:manifest,request:request,session:bridgeSession)
+            default: throw NappletBridgeFailure.unavailable
+            }
+            guard current() else { throw CancellationError() }; return result
+        },present:{ handle in
+            guard current(), playback == nil, let owner = hostRef else { throw NappletBridgeFailure.unavailable }
+            let media = try await bridgeSession.handle(handle)
+            guard current(), playback == nil else { throw NappletBridgeFailure.unavailable }
+            playback = RuntimePlayback(id:handle,media:media,manifest:manifest,session:bridgeSession,host:owner)
         })
+        hostRef = h
+        h.onDestroy = { [weak h] in
+            Task { await bridgeSession.close() }
+            if let item = playback, item.host === h { item.revoke(); playback = nil }
+        }
         if replaceWhenReady, let existing = host {
             h.open()
             Task {
@@ -378,5 +417,99 @@ struct NappletRuntimeView: View {
             guard boundary == context else { return }
             cleanup(); if close { dismiss() } else { reopen += 1 }
         } catch { if boundary == context { notice = "NStack did not confirm this change. Check your authority and current revision before trying again." } }
+    }
+}
+
+/// A presentation the napplet requested. The frame learns only the handle and the outcome.
+struct RuntimePlayback: Identifiable {
+    let id: String
+    let media: NappletBridgeSession.MediaHandle
+    let manifest: NappletRuntimeManifest
+    let session: NappletBridgeSession
+    weak var host: NappletRuntimeHost?
+    private let outcome = Outcome()
+    init(id: String, media: NappletBridgeSession.MediaHandle, manifest: NappletRuntimeManifest, session: NappletBridgeSession, host: NappletRuntimeHost) {
+        self.id = id; self.media = media; self.manifest = manifest; self.session = session; self.host = host
+    }
+    final class Outcome { var sent = false }
+    /// Exactly one outcome is reported for each presentation.
+    @MainActor func report(_ state: String, code: String? = nil) {
+        guard !outcome.sent else { return }
+        outcome.sent = true; host?.mediaEvent(handle: id, state: state, code: code)
+    }
+    @MainActor func revoke() { report("revoked") }
+}
+
+/// Host-owned player, outside the napplet sandbox. Bytes are checked again for this exact revision.
+struct RuntimeMediaPlayer: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let workspace: WorkspaceRecord
+    let item: RuntimePlayback
+    @State private var loader: MediaLoader?
+    @State private var failure: String?
+    @State private var started = false
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Label("Ambulando player",systemImage:"play.rectangle").font(.amb(.headline))
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("runtime.player.close")
+            }
+            Text("\(item.media.title) · \(item.media.label) · \(byteLabel(item.media.size))").font(.amb(.caption)).foregroundStyle(.secondary)
+            ZStack {
+                Color.black
+                if let failure { Text(failure).foregroundStyle(.white).multilineTextAlignment(.center).padding() }
+                else if let loader {
+                    VideoPlayer(player:loader.player)
+                        .onReceive(loader.player.publisher(for:\.status)) { status in
+                            if status == .failed { fail(NappletBridgeFailure.unsupported) }
+                        }
+                } else { ProgressView("Checking access and loading original…").tint(.white).foregroundStyle(.white) }
+            }.aspectRatio(16/9,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:10))
+                .accessibilityIdentifier("runtime.player")
+            Text("Played by Ambulando. The app that opened it does not receive the video.").font(.amb(.caption2)).foregroundStyle(.secondary)
+        }
+        .padding()
+        .task {
+            guard let c = model.connection, let sync = model.sync else { fail(.unavailable); return }
+            do {
+                let (_, bytes) = try await sync.bridgeMedia(c,workspace,manifest:item.manifest,handle:item.id,session:item.session)
+                try Task.checkCancellation()
+                let media = MediaLoader(resource:.memory(bytes),type:item.media.type)
+                loader = media; media.player.play(); started = true
+            } catch is CancellationError { return } catch { fail(NappletBridgeFailure.from(error)); return }
+            // Metadata-only checks while open: a lost or changed source or media File stops playback. Offline keeps playing.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20))
+                if await !recheck(c, sync) { return }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, started, let c = model.connection, let sync = model.sync else { return }
+            Task { _ = await recheck(c, sync) }
+        }
+        .onDisappear { loader?.stop(); loader = nil; item.report(started ? "closed" : "cancelled") }
+    }
+    /// Returns false once playback has been stopped for access loss or a changed submission.
+    private func recheck(_ c: ConnectionRecord, _ sync: WorkspaceSync) async -> Bool {
+        guard loader != nil else { return false }
+        do { try await sync.bridgeRecheck(c,workspace,manifest:item.manifest,media:item.media,session:item.session); return true }
+        catch is CancellationError { return false }
+        catch {
+            let failure = NappletBridgeFailure.from(error)
+            if failure == .offline || loader == nil { return true }
+            loader?.stop(); loader = nil
+            self.failure = failure == .changed ? "The submission changed, so playback stopped. Close and refresh." : "Playback stopped because access to this video changed."
+            item.report("revoked", code: failure.code)
+            return false
+        }
+    }
+    private func fail(_ error: NappletBridgeFailure) {
+        loader?.stop(); loader = nil
+        failure = error.code == "changed" ? "The submission changed. Close and refresh before playing." : error.code == "offline" ? "A connection is needed to check access." :
+            error.code == "too_large" ? "This original is too large to load on this device." : error.code == "unsupported" ? "This revision cannot be played on this device." : "This revision is unavailable."
+        item.report("error", code: error.code)
     }
 }

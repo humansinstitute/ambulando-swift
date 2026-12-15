@@ -296,6 +296,13 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     var visible = false
     var didFail: (String) -> Void = { _ in }
     private var timeout: Task<Void, Never>?
+    /// Host-observed activation inside this document. A frame cannot synthesize it.
+    private var lastGesture: Date?
+    private var gestureMonitor: Any?
+    #if DEBUG
+    /// Post-build checks inspect the bundle document in place; never used by production code paths.
+    private(set) var bundleFrame: WKFrameInfo?
+    #endif
 
     init(html: String, capabilities: [String], receive: @escaping (NappletIntent) -> Void) {
         self.session = UUID().uuidString + UUID().uuidString
@@ -330,6 +337,7 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         configuration.userContentController.add(WeakMessageHandler(self), name: "napplet")
         let view = WKWebView(frame: .zero, configuration: configuration)
         webView = view; view.navigationDelegate = self; view.uiDelegate = self; view.allowsLinkPreview = false
+        observeGestures(view)
         // Resource blocking complements CSP and the navigation delegate; all bundle resources are inline/data.
         let rules = """
         [{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]
@@ -401,7 +409,32 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
         let body = String(head.dropLast()) + ",\"result\":" + String(decoding:result,as:UTF8.self) + "}"
         webView.evaluateJavaScript("document.getElementById('napplet')?.contentWindow.postMessage(" + body + ",'*')",completionHandler:nil)
     }
+    /// One host-observed tap, click or key press within five seconds authorizes one host-owned presentation.
+    func consumeGesture(now: Date = Date()) -> Bool {
+        guard let at = lastGesture, now.timeIntervalSince(at) >= 0, now.timeIntervalSince(at) <= 5 else { return false }
+        lastGesture = nil; return true
+    }
+    private func observeGestures(_ view: WKWebView) {
+        #if os(macOS)
+        gestureMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self, weak view] event in
+            if let self, let view, event.window === view.window, view.window != nil {
+                if event.type == .keyDown { if view.window?.firstResponder.map({ ($0 as? NSView)?.isDescendant(of: view) == true }) == true { self.lastGesture = Date() } }
+                else if view.bounds.contains(view.convert(event.locationInWindow, from: nil)) { self.lastGesture = Date() }
+            }
+            return event
+        }
+        #else
+        let tap = UITapGestureRecognizer(target: self, action: #selector(recordGesture))
+        tap.cancelsTouchesInView = false; tap.delaysTouchesBegan = false; tap.delaysTouchesEnded = false; tap.delegate = self
+        view.addGestureRecognizer(tap)
+        #endif
+    }
+    @objc private func recordGesture() { lastGesture = Date() }
     func destroy() {
+        #if os(macOS)
+        if let gestureMonitor { NSEvent.removeMonitor(gestureMonitor) }
+        #endif
+        gestureMonitor = nil; lastGesture = nil
         timeout?.cancel(); timeout = nil; visible = false; ready = false
         if let view = webView {
             view.stopLoading(); view.configuration.userContentController.removeScriptMessageHandler(forName: "napplet")
@@ -476,7 +509,11 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
                 initialEmptyFrame = true; return .allow
             }
             if navigationAction.navigationType == .other, url == "about:srcdoc", navigationAction.targetFrame?.isMainFrame == false, !initialFrame {
-                initialFrame = true; return .allow
+                initialFrame = true
+                #if DEBUG
+                bundleFrame = navigationAction.targetFrame
+                #endif
+                return .allow
             }
             didFail("Navigation ended the napplet session."); return .cancel
         }
@@ -500,5 +537,11 @@ private struct InstalledNappletWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView { page.webView ?? WKWebView() }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
     static func dismantleNSView(_ view: WKWebView, coordinator: ()) { view.stopLoading() }
+}
+#endif
+
+#if os(iOS)
+extension NappletPage: UIGestureRecognizerDelegate {
+    nonisolated func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
 }
 #endif
