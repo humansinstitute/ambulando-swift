@@ -873,8 +873,8 @@ enum MacThreadRegression {
             try require(try textView(window) === initialComposer, "unrelated inbox traffic must preserve composer identity")
             print("IDENTITY_PASS unchanged native menu/composer after unrelated inbox traffic")
         }
-        try await menuAction(window, title: "FD Ref")
-        try require(NSPasteboard.general.string(forType: .string)?.contains("mention:chat:") == true, "native menu FD reference must remain actionable")
+        try await menuAction(window, title: "Copy reference")
+        try require(NSPasteboard.general.string(forType: .string)?.contains("mention:chat:") == true, "native menu reference must remain actionable")
         try snapshot(window, model: model, name: "received-" + focus.threadId)
         try type(window, "Unsent responsiveness probe")
         await settle()

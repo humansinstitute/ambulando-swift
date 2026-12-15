@@ -184,7 +184,7 @@ extension MacThreadRegression {
             list.contentView.scroll(to: NSPoint(x: 0, y: top)); list.reflectScrolledClipView(list.contentView)
             await settle()
         }
-        try await menuAction(window, title: "FD Ref")
+        try await menuAction(window, title: "Copy reference")
         try require(NSPasteboard.general.string(forType: .string)?.contains("mention:chat:") == true, "message menu remains actionable")
         try await threadMenuCheck(window, model: model)
         print("RICH_FORMATTING_PASS exactBody=true normal=1100 narrow=900 expanded=1440 scale=1.3 menus=pass threadMenu=pass draft=pass")

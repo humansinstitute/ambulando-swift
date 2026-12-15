@@ -160,7 +160,7 @@ struct MessageCell: View, Equatable {
             Button { Task { await openAutopilot() } } label: { Label("Autopilot Link", systemImage: "arrow.up.forward.app") }
                 .accessibilityIdentifier("message.autopilot")
         }
-        Button { Pasteboard.copy(Self.reference(for: message)) } label: { Label("FD Ref", systemImage: "link") }
+        Button { Pasteboard.copy(Self.reference(for: message)) } label: { Label("Copy reference", systemImage: "link") }
             .accessibilityIdentifier("message.ref")
         if let agent = chiefTag {
             Button { tagChief() } label: { Label("Tag: \(agent.label)", systemImage: "at") }
@@ -188,7 +188,7 @@ struct MessageCell: View, Equatable {
         openURL(url)
     }
 
-    /// Flight Deck reference to this message, as the web's "FD Ref" copies it.
+    /// Copyable chat reference for this message.
     static func reference(for message: MessageRecord) -> String {
         "@[Chat message](mention:chat:\(message.channelId)#\(message.id))"
     }
@@ -247,7 +247,7 @@ struct MessageCell: View, Equatable {
         if AutopilotSessionLink.sessionId(in: message.raw) != nil {
             items.append(NativeMessageAction("Autopilot Link", "arrow.up.forward.app") { Task { await openAutopilot() } })
         }
-        items.append(NativeMessageAction("FD Ref", "link") { Pasteboard.copy(Self.reference(for: message)) })
+        items.append(NativeMessageAction("Copy reference", "link") { Pasteboard.copy(Self.reference(for: message)) })
         if let agent = chiefTag {
             items.append(NativeMessageAction("Tag: \(agent.label)", "at") { tagChief() })
         }

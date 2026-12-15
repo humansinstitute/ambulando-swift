@@ -207,7 +207,7 @@ final class ThreadFocusUITests: XCTestCase {
 
     /// The thread menu sits in the header between pin and close (web `.thread-title-menu`), offers the actions for the
     /// thread's first message with the message menu's rules, copies a reference without leaving the thread, and pin and
-    /// close keep working. The exact FD Ref text is checked by `ThreadMenuContextTests` and the Mac check: reading another
+    /// close keep working. The exact reference text is checked by `ThreadMenuContextTests` and the Mac check: reading another
     /// app's pasteboard here would raise the system paste prompt.
     func testHeaderThreadMenuBesidePinAndClose() {
         let app = launch(reset: true)
@@ -221,7 +221,8 @@ final class ThreadFocusUITests: XCTestCase {
         XCTAssertEqual(menu.frame.midY, pin.frame.midY, accuracy: 8, "on the header row")
 
         menu.tap()
-        XCTAssertTrue(app.buttons["thread.menu.ref"].waitForExistence(timeout: 5), "FD Ref")
+        XCTAssertTrue(app.buttons["thread.menu.ref"].waitForExistence(timeout: 5), "Copy reference")
+        XCTAssertEqual(app.buttons["thread.menu.ref"].label, "Copy reference")
         XCTAssertTrue(app.buttons["thread.menu.copy"].exists, "Copy message")
         XCTAssertTrue(app.buttons["thread.menu.getitdone"].exists, "Get it done")
         XCTAssertFalse(app.buttons["thread.menu.delete"].exists, "only its author can delete the first message")
@@ -230,7 +231,7 @@ final class ThreadFocusUITests: XCTestCase {
         UIPasteboard.general.items = []
         app.buttons["thread.menu.ref"].tap()
         XCTAssertTrue(app.buttons["thread.menu.ref"].waitForNonExistence(timeout: 5), "choosing closes the menu")
-        XCTAssertTrue(UIPasteboard.general.hasStrings, "FD Ref copies a reference")
+        XCTAssertTrue(UIPasteboard.general.hasStrings, "Copy reference writes to the clipboard")
         XCTAssertTrue(focus(app).exists, "and leaves the thread open")
 
         menu.tap()

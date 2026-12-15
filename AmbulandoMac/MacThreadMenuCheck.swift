@@ -3,7 +3,7 @@ import AppKit
 import AmbulandoCore
 
 /// The focused thread's header menu (web `.thread-title-menu`) through the real AppKit menu: it sits with pin, full
-/// screen and close, copies this thread's own FD Ref and first message, and full screen still toggles.
+/// screen and close, copies this thread's own reference and first message, and full screen still toggles.
 extension MacThreadRegression {
     static func threadMenuCheck(_ window: NSWindow, model: AppModel) async throws {
         guard let focus = model.focusedThread, let workspace = model.selectedWorkspace, let store = model.store else {
@@ -21,9 +21,9 @@ extension MacThreadRegression {
         }
 
         NSPasteboard.general.clearContents()
-        try await menuAction(window, title: "FD Ref", button: "thread.focus.actions")
+        try await menuAction(window, title: "Copy reference", button: "thread.focus.actions")
         let reference = "@[Chat thread](mention:chat:\(channel)#\(rootId))"
-        try require(NSPasteboard.general.string(forType: .string) == reference, "thread menu copies this thread's FD Ref")
+        try require(NSPasteboard.general.string(forType: .string) == reference, "thread menu copies this thread’s reference")
         try require(model.focusedThread == focus, "copying keeps the thread open")
 
         NSPasteboard.general.clearContents()

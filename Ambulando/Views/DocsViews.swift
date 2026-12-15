@@ -617,8 +617,8 @@ struct DocumentView: View {
                 .disabled(!model.isUnlocked || !snapshot.value.hasBody || actionsBusy).accessibilityIdentifier("doc.export.md")
             Button("Export as .pdf") { Task { await exportDocument(pdf: true) } }
                 .disabled(!model.isUnlocked || !snapshot.value.hasBody || actionsBusy).accessibilityIdentifier("doc.export.pdf")
-            Button("FD Ref") {
-                if let doc = snapshot.value.doc { Pasteboard.copy(DocumentActionText.reference(title: doc.title, docId: doc.id)); actionMessage = "FD Ref copied." }
+            Button("Copy reference") {
+                if let doc = snapshot.value.doc { Pasteboard.copy(DocumentActionText.reference(title: doc.title, docId: doc.id)); actionMessage = "Reference copied." }
             }.disabled(snapshot.value.doc == nil || !model.isUnlocked).accessibilityIdentifier("doc.reference")
             Button("Versioning") { Task { await openHistory() } }
                 .disabled(!model.isUnlocked || actionsBusy).accessibilityIdentifier("doc.versioning")

@@ -183,7 +183,7 @@ final class ComposerParityUITests: XCTestCase {
         capture(app, "message-menu-closed")
         actions.tap()
         XCTAssertTrue(app.buttons["message.copy"].waitForExistence(timeout: 5), "Copy message")
-        XCTAssertTrue(app.buttons["message.ref"].exists, "FD Ref")
+        XCTAssertEqual(app.buttons["message.ref"].label, "Copy reference")
         XCTAssertTrue(app.buttons["message.getitdone"].exists, "Get it done")
         capture(app, "message-menu-open")
         app.buttons["message.getitdone"].tap()

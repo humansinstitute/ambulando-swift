@@ -181,7 +181,7 @@ or prove resolution on Pete's MacBook. See [rendering and selection limits](docs
 
 ## Document actions (iPhone/iPad build 93, Mac build 88)
 
-The document reader offers Markdown/PDF export, FD Ref, shared Versioning, Archive and confirmed Delete alongside Move.
+The document reader offers Markdown/PDF export, Copy reference, shared Versioning, Archive and confirmed Delete alongside Move.
 Historical versions can be previewed, compared, copied and restored as a draft; explicitly Save to publish after review.
 Existing editing, recovery and comments remain available. See [document actions and export limits](docs/document-actions.md).
 Pushed source and local validation do not establish installation or acceptance on a physical device.
@@ -629,7 +629,7 @@ release handoff; a source build number does not establish installation or TestFl
   bottom. Editing adds text, shapes, arrows, lines, frames, groups and new whiteboards; elements can be moved, resized,
   restyled, edited, arranged, duplicated and deleted. The Mac's Add to canvas and Board items lists show their rows again.
 - **Thread menu in the header** (as on the web), beside pin, full screen and close: Get it done and Copy message for the
-  first message, Autopilot Link, FD Ref (`@[Chat thread](mention:chat:<channel>#<root message>)`), and Delete message
+  first message, Autopilot Link, Copy reference (`@[Chat thread](mention:chat:<channel>#<root message>)`), and Delete message
   for its author.
 - **`@` finds more than people:** documents, tasks, conversations, channels and scopes, looked up in the local database as
   you type (web prefixes such as `doc:` work), inserted as the web's reference tokens with pills.
@@ -695,7 +695,7 @@ The iPhone was on build 21 at that point.
 - Picked people and agents show as pills above the field and as highlighted `@Name` text. Up/Down move through the
   `@` list, Return or Tab picks, Esc closes it, and Backspace inside a picked name removes it whole. The visible name and
   the structured `mentions` entry are still derived from one value.
-- Every message has a visible ⋮ menu (React, Copy message, FD Ref, Edit and Delete for your own messages) and a dot:
+- Every message has a visible ⋮ menu (React, Copy message, Copy reference, Edit and Delete for your own messages) and a dot:
   green when Tower holds the message, amber while an edit or delete waits to send, red when Tower refused it.
 - Desktop thread and New thread modals: click outside to close, a light dim over the screen behind, and an expand /
   restore button. New thread fills the window on Mac like the thread view.

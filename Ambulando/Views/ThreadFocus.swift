@@ -502,7 +502,7 @@ private struct ThreadFocusPanel: View {
 }
 
 /// The web's thread menu (sol `.thread-title-menu`) beside pin, full screen and close: Get it done and Copy message for
-/// the first message, the thread's Autopilot Link and FD Ref, and Delete message for its author, with the same rules as
+/// the first message, the thread's Autopilot Link and Copy reference, and Delete message for its author, with the same rules as
 /// the message menu, and Rename thread (Tower decides who may rename). Archiving a thread stays on the web.
 struct ThreadHeaderMenu: View {
     @Environment(AppModel.self) private var model
@@ -538,7 +538,7 @@ struct ThreadHeaderMenu: View {
             items.append(Item(id: "autopilot", title: "Autopilot Link", symbol: "arrow.up.forward.app") { Task { await openAutopilot(source) } })
         }
         if let reference = context?.flightDeckReference {
-            items.append(Item(id: "ref", title: "FD Ref", symbol: "link") { Pasteboard.copy(reference) })
+            items.append(Item(id: "ref", title: "Copy reference", symbol: "link") { Pasteboard.copy(reference) })
         }
         if mine, let liveRoot {
             items.append(Item(id: "delete", title: "Delete message", symbol: "trash", destructive: true) { deleting = liveRoot })

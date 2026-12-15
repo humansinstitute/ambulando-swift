@@ -33,9 +33,13 @@ final class DocumentInlineUITests: XCTestCase {
         }
         openActions()
         let menuShot = XCTAttachment(screenshot: app.screenshot()); menuShot.name = "native-document-action-menu"; menuShot.lifetime = .keepAlways; add(menuShot)
-        for label in ["Export as .md", "Export as .pdf", "FD Ref", "Versioning", "Move…", "Archive document", "Delete document"] {
+        for label in ["Export as .md", "Export as .pdf", "Copy reference", "Versioning", "Move…", "Archive document", "Delete document"] {
             XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 5), "Reader exposes \(label)")
         }
+        app.buttons["doc.reference"].tap()
+        XCTAssertTrue(app.alerts.staticTexts["Reference copied."].waitForExistence(timeout: 5))
+        app.alerts.buttons["OK"].tap()
+        openActions()
         app.buttons["Delete document"].tap()
         XCTAssertTrue(app.sheets["Delete this document?"].waitForExistence(timeout: 5))
         if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }

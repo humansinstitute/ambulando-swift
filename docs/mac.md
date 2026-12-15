@@ -561,7 +561,7 @@ Use `-AmbulandoMacPostSaveThreadOnly` to add only current-thread replies, or
 `-AmbulandoMacPostSaveInboxOnly` to add only other inbox conversations. Combine either with
 `-AmbulandoMacPostSaveOnly -AmbulandoMacPostSaveStatic` for a single-factor control. The inbox-only static control
 asserts that the native message action button and composer retain object identity. Menu checks open the real AppKit
-menu and select Copy message and FD Ref; repeated sends also close/reopen the rendered thread and check the saved
+menu and select Copy message and Copy reference; repeated sends also close/reopen the rendered thread and check the saved
 draft. Run the original combined sequence repeatedly, because a single pass can miss failures around cycles three
 to five. Run responsiveness checks without first-boot simulator/setup workloads competing for the host.
 

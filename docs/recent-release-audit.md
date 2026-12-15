@@ -56,7 +56,7 @@ avoids a secondary presentation for choosing a target; no field or Send appears 
 | Desktop canvas windows / mobile bottom chrome | Desktop window/mobile canvas controls | Mac independent windows; iPhone hides global section bar | Delivered recent source, with fixture evidence |
 | Canvas shapes, text, frames, groups, whiteboard create and populated pickers | Rich canvas editor | Implemented subset on both native platforms | Partial parity, explicitly documented below |
 | Record @ lookahead and canonical tags | Broad record lookup | People, agents, tasks, docs, chats, channels, scopes | Delivered subset; flows/opportunities not stored natively |
-| Thread-header menu | Includes rename/archive and message actions | Get it done, Copy, Autopilot Link, FD Ref, author Delete | Delivered subset; Rename/Archive remain pending native writes |
+| Thread-header menu | Includes rename/archive and message actions | Get it done, Copy, Autopilot Link, Copy reference, author Delete | Delivered subset; Rename/Archive remain pending native writes |
 | Automatic text attachments and versioned text editor | Supported | Implemented in 24 / 14 | Delivered earlier; preserved |
 | Browser favourites | Supported | Device-local favourites in 24 / 14 | Delivered earlier; intentional device-local storage |
 | Durable notification inbox / visible OS push | Web inbox and own delivery mechanism | Both inboxes; iPhone APNs registration, no Mac push entitlement | Delivered inbox; OS delivery depends on provider/configuration; Mac push unsupported currently |
