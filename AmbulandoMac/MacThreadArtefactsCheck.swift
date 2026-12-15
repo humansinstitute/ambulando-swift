@@ -323,6 +323,28 @@ extension MacThreadRegression {
         try snapshot(picker, model: model, name: "mac134-picker")
         try press(picker, "thread.artefacts.browser.cancel"); await settle()
         try require(state.tabs.isEmpty && state.selected == nil && !state.shown, "cancel leaves empty workspace unchanged")
+        let fallback = OpenMentionAction { model.openRecord(kind: $0, id: $1) }
+        let token = Mention(type: .file, npub: f.board, label: "Board").token
+        guard let link = InlineText.attributed(MarkdownBlocks.inline(token)).runs.compactMap({ $0.link })
+            .compactMap(RichLinks.mentionTarget).first else { throw Failure(description: "rendered board link") }
+        state.followMacMention(link.kind, id: link.id, target: target, model: model, open: fallback)
+        try await waitFor(window, "thread.artefacts.tab.\(f.board)", "linked board in side panel")
+        let previewContext = try await state.prepare(target: target)
+        try require(state.shown && state.selected == f.board && state.members.isEmpty && previewContext == nil
+                    && model.threadPath.isEmpty, "preview stays beside chat without attaching or sending")
+        state.shown = false
+        state.followMacMention("file", id: f.board, target: target, model: model, open: fallback)
+        try require(state.shown && state.tabs.count == 1, "link reopens the same preview")
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacPreviewCheck") {
+            try await waitFor(window, "board.editor", "linked board editor")
+            state.followMacMention("document", id: FixtureTower.wikiHub, target: target, model: model, open: fallback)
+            try await waitFor(window, "thread.artefacts.tab.\(FixtureTower.wikiHub)", "linked document preview")
+            try require(state.selected == FixtureTower.wikiHub && state.attachedTabs.isEmpty && model.threadPath.isEmpty,
+                        "document stays beside chat without attaching")
+            print("PASS: file and document previews, editor, reuse, membership and Send isolation")
+            return
+        }
+        await settle()
         try press(window, "thread.artefacts.browse"); await settle()
         guard let boardPicker = window.attachedSheet else { throw Failure(description: "board picker") }
         try await waitFor(boardPicker, "thread.artefacts.browser.row.\(f.board)", "authorized artefact browser row")
@@ -335,6 +357,12 @@ extension MacThreadRegression {
         _ = try await boardPrepare()
         let reply = try textView(window)
         try require(reply.string == "change this", "draft retained on open")
+        try require(state.tabs.count == 1 && boardTab.includedInThread, "explicit attachment promotes preview")
+        state.followMacMention("file", id: f.html, target: target, model: model, open: fallback)
+        let mixed = try await state.prepare(target: target)
+        let payload = String(decoding: mixed ?? Data(), as: UTF8.self)
+        try require(payload.contains(f.board) && !payload.contains(f.html), "send excludes selected preview")
+        await settle()
         try press(window, "thread.artefacts.add"); await settle()
         guard let htmlPicker = window.attachedSheet else { throw Failure(description: "HTML picker") }
         try await waitFor(htmlPicker, "thread.artefacts.browser.row.\(f.html)", "authorized artefact browser row")

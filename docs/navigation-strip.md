@@ -97,7 +97,10 @@ does not become a new launch preference.
 Focused chat and Search own temporary paths while presented. Returning to the
 root of Search keeps the query, filters and results. Following a message link
 does not attach the referenced file to the conversation. Use the explicit
-attachment controls to change thread membership. An external notification with
+attachment controls to change thread membership. On Mac, file and document
+mentions in a conversation open beside chat. A new preview stays out of Send
+until explicitly attached. Reopening an existing tab preserves its editor and
+attachment state. The Docs list still opens records on its own stack. An external notification with
 no in-app origin uses the destination section. Explicit sidebar changes and
 reselecting a section retain their existing reset semantics.
 

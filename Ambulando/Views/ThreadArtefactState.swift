@@ -18,6 +18,9 @@ final class MacThreadArtefactTab: Identifiable {
     #endif
     var open = true
     var attached = true
+    // A Mac link preview uses the live source editor, but has no thread membership.
+    var isPreview = false
+    var includedInThread: Bool { attached && !isPreview }
     @ObservationIgnored var detach: (() -> Void)?
     @ObservationIgnored var reattach: (() -> Void)?
     @ObservationIgnored var saveSource: (() async throws -> Void)?
@@ -76,7 +79,7 @@ final class MacThreadArtefacts: Equatable {
     private var canonicalInitialized = false
     @ObservationIgnored var openFallback: ((String, String) -> Void)?
     @ObservationIgnored var transport: ThreadArtefactMembershipSync.Transport?
-    var attachedTabs: [MacThreadArtefactTab] { tabs.filter { $0.attached } }
+    var attachedTabs: [MacThreadArtefactTab] { tabs.filter { $0.includedInThread } }
     func observe(_ row: ThreadRecord) {
         guard row.rowVersion >= membershipVersion else { return }
         membershipVersion = row.rowVersion
@@ -87,7 +90,7 @@ final class MacThreadArtefacts: Equatable {
             if incoming == nil && !canonicalInitialized { return }
             canonicalInitialized = true
             members = incoming ?? []
-            for tab in tabs where tab.attached && !members.contains(where: { $0.kind == tab.kind && $0.id == tab.id }) {
+            for tab in tabs where tab.includedInThread && !members.contains(where: { $0.kind == tab.kind && $0.id == tab.id }) {
                 tab.attached = false
                 // Stop automatic publication immediately, before any asynchronous local checkpoint.
                 tab.detach?()
@@ -113,7 +116,7 @@ final class MacThreadArtefacts: Equatable {
         if draftTarget != nil {
             guard !busy else { return }
             members.removeAll { $0 == member }
-            for tab in tabs where tab.kind == member.kind && tab.id == member.id {
+            for tab in tabs where !tab.isPreview && tab.kind == member.kind && tab.id == member.id {
                 tab.attached = false; tab.detach?()
                 if selected == tab.id { selected = nil; shown = false; expanded = false }
             }
@@ -154,6 +157,7 @@ final class MacThreadArtefacts: Equatable {
                     labels[member] = title
                     if let tab = tabs.first(where: { $0.kind == member.kind && $0.id == member.id }) {
                         guard tab.attached else { tab.open = true; show(tab); failure = "Local recovery retained. Use Save to source and resume before Send."; return }
+                        tab.isPreview = false
                         tab.open = true; show(tab)
                     } else {
                         let tab = MacThreadArtefactTab(kind: member.kind, id: member.id)
@@ -175,6 +179,7 @@ final class MacThreadArtefacts: Equatable {
                 observe(row)
                 guard members.contains(member) else { failure = "Attachment was removed elsewhere. Refresh before reopening."; return }
                 if let tab = tabs.first(where: { $0.id == member.id && $0.kind == member.kind && $0.attached }) {
+                    tab.isPreview = false
                     tab.open = true; show(tab)
                 } else if let tab = tabs.first(where: { $0.id == member.id && $0.kind == member.kind }) {
                     // A re-add must not reactivate detached recovery's automatic publishing.
@@ -215,7 +220,7 @@ final class MacThreadArtefacts: Equatable {
         Task { @MainActor in
             defer { busy = false }
             do {
-                if tab.attached, let prepare = tab.prepare { _ = try await prepare() }
+                if tab.includedInThread, let prepare = tab.prepare { _ = try await prepare() }
                 else if let checkpoint = tab.checkpoint, !(await checkpoint()) { throw ArtefactChatContext.ContextError.unresolved }
                 tab.open = false
                 #if os(iOS) || AMBULANDO_PHONE_STATE_CHECK
@@ -264,7 +269,7 @@ final class MacThreadArtefacts: Equatable {
             guard membershipError == nil else { throw ArtefactChatContext.ContextError.unresolved }
         }
         #endif
-        let open = tabs.filter { $0.open && $0.attached }
+        let open = attachedTabs.filter(\.open)
         // Hidden workspace has no visible artefact, but dirty open editors must still save.
         guard !open.isEmpty else { return nil }
         Self.endEditing()
@@ -293,8 +298,11 @@ final class MacThreadArtefacts: Equatable {
             // Dirty editors still passed the same save barrier above.
             if discussionExcluded && !shown { prepared = true; return nil }
             #endif
+            // A selected preview must never become the visible record in outgoing context.
+            let previewSelected = tabs.contains { $0.isPreview && $0.id == selected }
+            let visibleID = previewSelected ? open[0].id : selected ?? open[0].id
             let context = try ArtefactChatContext(workspaceID: target.workspaceId, channelID: target.channelId,
-                threadID: target.threadId, visibleRecordID: selected ?? open[0].id, workspaceVisible: shown, open: refs).encoded(for: target)
+                threadID: target.threadId, visibleRecordID: visibleID, workspaceVisible: shown && !previewSelected, open: refs).encoded(for: target)
             prepared = true
             return context
         } catch {

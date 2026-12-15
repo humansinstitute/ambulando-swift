@@ -16,6 +16,29 @@ struct MacThreadArtefactsButton: View {
     }
 }
 
+extension MacThreadArtefacts {
+    func followMacMention(_ kind: String, id: String, target: ChatTarget, model: AppModel, open: OpenMentionAction) {
+        guard !busy, model.canRead, model.selectedWorkspace?.id == target.workspaceId,
+              model.connection?.id == target.connectionId else { return }
+        let type = kind.lowercased()
+        guard let link = try? ThreadArtefactMember(kind: type == "document" ? "doc" : type, id: id) else {
+            followMention(kind, id: id, model: model, open: open)
+            return
+        }
+        model.linkRevision &+= 1
+        if let tab = tabs.first(where: { $0.id == link.id }) {
+            guard tab.kind == link.kind else { open(kind: kind, id: id); return }
+            tab.open = true
+            show(tab)
+        } else {
+            let tab = MacThreadArtefactTab(kind: link.kind, id: link.id)
+            tab.isPreview = true
+            tabs.append(tab)
+            show(tab)
+        }
+    }
+}
+
 /// Keep both conversation and editor trees mounted across tab/visibility changes.
 struct MacThreadArtefactLayout<Content: View>: View {
     @Environment(AppModel.self) private var model
@@ -40,7 +63,7 @@ struct MacThreadArtefactLayout<Content: View>: View {
                     .accessibilityHidden(state.expanded && state.shown)
                     .environment(\.macThreadArtefacts, state)
                     .environment(\.openMention, OpenMentionAction { kind, id in
-                        state.followMention(kind, id: id, model: model, open: inheritedOpen)
+                        state.followMacMention(kind, id: id, target: target, model: model, open: inheritedOpen)
                     })
                 Rectangle().fill(Amb.border).frame(width: state.shown ? 6 : 0)
                     .contentShape(Rectangle())
@@ -172,7 +195,7 @@ struct MacThreadArtefactLayout<Content: View>: View {
                     Task { await state.saveRecovery(tab) }
                 }.accessibilityIdentifier("thread.artefacts.recovery.save")
             }
-            Text("Send includes exact saved revisions of open tabs. Unsaved changes must save first.")
+            Text("Send includes saved revisions of open attachments. Previews are excluded.")
                 .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).padding(.horizontal, 8)
             Divider()
             ZStack {
@@ -205,7 +228,7 @@ private struct MacThreadArtefactTabLabel: View {
     var body: some View {
         HStack(spacing: 2) {
             Button { state.selected = tab.id; state.shown = true } label: {
-                Label(tab.title, systemImage: tab.kind == "doc" ? "doc.text" : tab.icon)
+                Label(tab.isPreview ? "Preview · \(tab.title)" : tab.title, systemImage: tab.kind == "doc" ? "doc.text" : tab.icon)
                     .font(.system(size: 12, weight: selected ? .semibold : .regular))
                     .lineLimit(1).truncationMode(.tail)
                     .frame(minWidth: 70, maxWidth: 180, alignment: .leading)
