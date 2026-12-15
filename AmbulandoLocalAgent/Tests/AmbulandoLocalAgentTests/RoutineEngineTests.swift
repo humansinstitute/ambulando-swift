@@ -171,15 +171,95 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try RoutineTool.verifyProfile(["ready": true]))
     }
 
-    func testApprovedOutputAndRevocation() async throws {
-        let plan = try RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true)
+    private func makeScope(_ plan: RoutinePlan) throws -> RoutineAuthority {
         let point = P256.Signing.PrivateKey().publicKey.x963Representation
-        let authority = RoutineAuthority(
+        return RoutineAuthority(
             origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
             app: npub(2), channel: channel, owner: npub(3), executor: npub(4), installation: point.hexString,
             suite: InstallationChallenge.suite, fingerprint: SHA256Hex.of(point),
             routine: plan.routine, binding: id(), decision: id(), edition: plan.version, grant: id(),
             snapshot: try plan.digest())
+    }
+
+    func testScheduleClock() throws {
+        let clock = ISO8601DateFormatter()
+        let monday = try XCTUnwrap(clock.date(from: "2026-12-14T00:00:00Z"))
+        let cursor = monday.addingTimeInterval(-6 * 86400)
+        var schedule = RoutineSchedule(timezone: "Australia/Perth", weekdays: [1,2,3,4,5], hour: 8, minute: 0)
+        XCTAssertNil(try schedule.due(after: monday.addingTimeInterval(-3600), now: monday.addingTimeInterval(-1)))
+        XCTAssertEqual(try schedule.due(after: cursor, now: monday), monday)
+        let wake = monday.addingTimeInterval(7200)
+        XCTAssertEqual(try schedule.due(after: cursor, now: wake), monday)
+        XCTAssertNil(try schedule.due(after: monday, now: wake))
+        schedule.missed = "skip"
+        XCTAssertNil(try schedule.due(after: cursor, now: wake))
+        XCTAssertEqual(try schedule.due(after: cursor, now: monday.addingTimeInterval(15)), monday)
+        schedule.missed = "catch_up_all"
+        XCTAssertEqual(try schedule.due(after: cursor, now: wake), cursor.addingTimeInterval(86400))
+        XCTAssertThrowsError(try RoutineSchedule(timezone: "local", weekdays: [1], hour: 8, minute: 0).validate())
+    }
+
+    func testScheduledWakeAndRestart() async throws {
+        var definition = draft()
+        definition.schedule = RoutineSchedule(timezone: "Australia/Perth", weekdays: [1,2,3,4,5], hour: 8, minute: 0)
+        let plan = try RoutinePlan(definition, channel: channel, agent: npub(4), proposed: true)
+        XCTAssertEqual(try plan.operations().filter { $0["table"] as? String == "routine_triggers" }.count, 2)
+        let authority = try makeScope(plan)
+        let driver = Fixture(scope: authority)
+        let monday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-14T00:00:00Z"))
+        let edition = try JSONSerialization.data(withJSONObject: plan.payload())
+        var changed = try plan.payload()
+        changed["assigned_device_id"] = id()
+        XCTAssertThrowsError(try RoutinePlan(edition: JSONSerialization.data(withJSONObject: changed), scope: authority))
+        changed = try plan.payload()
+        var triggers = try XCTUnwrap(changed["triggers"] as? [[String: String]])
+        triggers[1]["config_json"] = triggers[1]["config_json"]?.replacingOccurrences(of: #""hour":8"#, with: #""hour":7"#)
+        changed["triggers"] = triggers
+        XCTAssertThrowsError(try RoutinePlan(edition: JSONSerialization.data(withJSONObject: changed), scope: authority))
+        func record(_ fixture: Fixture) -> ScheduledRoutine {
+            ScheduledRoutine(scope: authority, edition: edition, inputs: Data(#"{"query":"open"}"#.utf8),
+                             cursor: monday.addingTimeInterval(-5 * 86400), driver: fixture)
+        }
+        let wake = monday.addingTimeInterval(3600)
+        for (machine, key) in [(id(), authority.installation), (device, "another key")] {
+            do {
+                try await record(driver).evaluate(now: wake, device: machine, installation: key, pool: AgentCapacityPool())
+                XCTFail()
+            } catch RoutineError.unsupportedAuthority {}
+        }
+        let pool = AgentCapacityPool()
+        let key = [authority.origin, authority.service, workspace, authority.app, channel, plan.routine]
+        try pool.reserveRun(key, maximum: 1)
+        do {
+            try await record(driver).evaluate(now: wake, device: device, installation: authority.installation, pool: pool)
+            XCTFail()
+        } catch is AgentCapacityPool.Full {}
+        pool.releaseRun(key)
+        try await record(driver).evaluate(now: wake, device: device, installation: authority.installation, pool: pool)
+        do {
+            try await record(driver).evaluate(now: wake.addingTimeInterval(30), device: device,
+                                              installation: authority.installation, pool: AgentCapacityPool())
+            XCTFail()
+        } catch Fixture.Duplicate.seen {}
+        let slots = await driver.slots
+        XCTAssertEqual(slots, [monday])
+        let history = await driver.history
+        XCTAssertEqual(history.filter { $0 == "complete choose" }.count, 1)
+        for expired in [false, true] {
+            let revoked = Fixture(scope: authority)
+            if expired { await revoked.expireLease() } else { await revoked.revokeAfterClaim() }
+            do {
+                try await record(revoked).evaluate(now: wake, device: device, installation: authority.installation, pool: pool)
+                XCTFail()
+            } catch RoutineError.unsupportedAuthority {}
+            let stopped = await revoked.history
+            XCTAssertEqual(stopped, ["begin", "claim read", "interrupted read"])
+        }
+    }
+
+    func testApprovedOutputAndRevocation() async throws {
+        let plan = try RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true)
+        let authority = try makeScope(plan)
         let driver = Fixture(scope: authority)
         let engine = ManualRoutine(
             pool: AgentCapacityPool(), driver: driver, scope: authority, localDevice: device)
@@ -226,6 +306,8 @@ private actor Fixture: ManualRoutineDriver {
     var history = [String]()
     var revoke = false, revoked = false
     init(scope: RoutineAuthority) { self.scope = scope }
+    var lifetime: Int64 = 30
+    func expireLease() { lifetime = -1 }
     func revokeAfterClaim() { revoke = true }
     func review() throws -> RoutineReview {
         .init(
@@ -233,16 +315,28 @@ private actor Fixture: ManualRoutineDriver {
             version: scope.edition, grant: revoked ? id() : scope.grant, digest: scope.snapshot,
             supported: ["tasks.read"])
     }
-    func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data) { history.append("begin") }
+    enum Duplicate: Error { case seen }
+    var occurrences = Set<String>()
+    var slots = [Date]()
+    func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data, scheduledAt: Date?) throws {
+        guard occurrences.insert(occurrence).inserted else { throw Duplicate.seen }
+        if let scheduledAt { slots.append(scheduledAt) }
+        history.append("begin")
+    }
     func claim(_ consent: RoutineConsent, step: String) -> RoutineAuthority.Head {
         XCTAssertEqual(consent.scope, scope)
         XCTAssertEqual(consent.operation, .claim)
         history.append("claim " + step)
         revoked = revoke
         return .leased(
-            previous: id(), occurrence: consent.occurrence, expires: Int64(Date().timeIntervalSince1970) + 30)
+            previous: id(), occurrence: consent.occurrence, expires: Int64(Date().timeIntervalSince1970) + lifetime)
     }
-    func agent(prompt: String, inputs: Data, permissions: [String]) throws -> RoutineResult {
+    func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String,
+                         inputs: Data, permissions: [String]) throws -> RoutineResult {
+        XCTAssertEqual(scope, self.scope)
+        guard case .leased(_, let occurrence, _) = lease, occurrences.contains(occurrence), !revoked else {
+            throw RoutineError.unsupportedAuthority
+        }
         if prompt == "Read tasks" {
             XCTAssertEqual(permissions, ["tasks.read"])
             XCTAssertEqual(String(decoding: inputs, as: UTF8.self), #"{"filter":"open"}"#)

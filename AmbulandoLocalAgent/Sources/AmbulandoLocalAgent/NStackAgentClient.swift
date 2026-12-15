@@ -808,14 +808,16 @@ extension NStackAgentClient {
     }
 
     func authorRoutine(_ tool: RoutineTool, data: Data, binding: WorkspaceEnrollmentBinding,
-                       channel: String, current: @Sendable () throws -> Bool) async throws -> String {
+                       channel: String, defaults: AgentCapacity = AgentCapacity(), current: @Sendable () throws -> Bool) async throws -> String {
         guard binding.enabled, binding.agentNpub == identity.npub,
               isLowercaseUUID(binding.workspaceId), NostrKeys.isValidNpub(binding.appNpub),
               let origin = URL(string: binding.origin), origin.scheme == "https",
               try AgentSigningPolicy.normalizedOrigin(origin) == binding.origin else {
             throw RoutineError.unsupportedAuthority
         }
-        let draft = try RoutineDraft.decode(data)
+        var draft = try RoutineDraft.decode(data)
+        if draft.schedule?.missed == nil { draft.schedule?.missed = defaults.missed }
+        if draft.schedule?.runs == nil { draft.schedule?.runs = defaults.runs }
         let plan = try RoutinePlan(draft, channel: channel, agent: identity.npub, proposed: tool == .propose)
         let ops = try plan.operations()
         if tool == .validate {

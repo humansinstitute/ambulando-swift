@@ -200,6 +200,7 @@ struct MacRoutines: View {
                       ? "Review proposal" : item.label("state")
                 )
                 .foregroundStyle(Color.accentColor)
+                if let proposal { Text(schedule(proposal.payload)).font(.callout) }
                 machine(
                   proposal?.payload.label("assigned_device_id") ?? version?.label(
                     "assigned_device_id") ?? item.label("assigned_device_id"), data)
@@ -223,12 +224,29 @@ struct MacRoutines: View {
       .sorted { ($0["version_no"]?.number ?? 0) > ($1["version_no"]?.number ?? 0) }
   }
 
+  private func schedule(_ payload: CoreJSON) -> String {
+    guard let trigger = payload["triggers"]?.values?.first(where: { $0.label("kind") == "schedule" })
+    else { return "Manual" }
+    guard let config = try? CoreJSON.parse(Data(trigger.label("config_json").utf8)),
+      let days = config["weekdays"]?.values, let hour = config["hour"]?.number,
+      let minute = config["minute"]?.number else { return "Schedule unavailable" }
+    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let weekdays = days.compactMap { day -> String? in
+      guard let n = day.number, (1...7).contains(Int(n)) else { return nil }
+      return names[Int(n) - 1]
+    }.joined(separator: ", ")
+    let time = String(format: "%02d:%02d", Int(hour), Int(minute))
+    return "Manual · \(weekdays) at \(time) \(config.label("timezone"))"
+  }
+
   private func machine(_ id: String, _ data: RoutineLibrary) -> some View {
     let device = data.rows["devices"]?.first { $0.key == id }
-    let status = device?["status"]?.text ?? "Availability unknown"
+    let seen = device?.stamp("last_seen_at") ?? ""
+    let status = seen.isEmpty ? "Availability unknown"
+      : device?["status"]?.text.map { "Last reported " + $0 + " · " + seen } ?? "Availability unknown"
     let name = device?["name"]?.text ?? (id.isEmpty ? "Machine unknown" : id)
     return Label(
-      "\(name) · \(status) \(device?.stamp("last_seen_at") ?? "")", systemImage: "desktopcomputer"
+      "\(name) · \(status)", systemImage: "desktopcomputer"
     )
     .font(.callout).foregroundStyle(.secondary)
   }
@@ -266,7 +284,9 @@ struct MacRoutines: View {
   {
     let p = proposal.payload
     VStack(alignment: .leading, spacing: 9) {
-      Text(verbatim: "\(p.label("name")) · v\(p.label("version_no")) · Manual").font(.headline)
+      Text(verbatim: "\(p.label("name")) · v\(p.label("version_no"))").font(.headline)
+      Text(verbatim: schedule(p))
+      Text("Execution disabled · No automatic failover. Changing the schedule or machine requires fresh review.").font(.callout)
       Text(verbatim: p.label("summary"))
       machine(p.label("assigned_device_id"), data)
       Text(

@@ -62,6 +62,24 @@ public final class AgentCapacityPool: @unchecked Sendable {
         var errorDescription: String? { "Agent queue full. Try again when a job starts." }
     }
 
+    var settings: AgentCapacity { lock.withLock { limits } }
+
+    // Hold across step boundaries, independently of worker permits.
+    private var activeRuns = [[String]: Int]()
+    func reserveRun(_ key: [String], maximum: Int) throws {
+        try lock.withLock {
+            guard activeRuns[key, default: 0] < min(maximum, limits.runs) else { throw Full() }
+            activeRuns[key, default: 0] += 1
+        }
+    }
+
+    func releaseRun(_ key: [String]) {
+        lock.withLock {
+            activeRuns[key, default: 0] -= 1
+            if activeRuns[key] == 0 { activeRuns[key] = nil }
+        }
+    }
+
     // Routine tickets have no local SQLite queue row. Count them once
     // alongside ordinary jobs under the same admission lock.
     private var routineTickets = Set<UUID>()

@@ -48,10 +48,11 @@ struct RoutineReview: Sendable {
 /// permission-restricted worker can be verified. Never fall back to chat.
 protocol ManualRoutineDriver: Sendable {
     func review() async throws -> RoutineReview
-    // Atomically deduplicate the manual occurrence and pin version + decision.
-    func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data) async throws
+    // Atomically enforce current assignment, decision, run limit and occurrence
+    // uniqueness. For schedules advance the durable cursor in this same operation.
+    func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data, scheduledAt: Date?) async throws
     func claim(_ consent: RoutineConsent, step: String) async throws -> RoutineAuthority.Head
-    func agent(prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
+    func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
     // Commit only against the same current lease. No automatic replay.
     func complete(
         _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
@@ -65,7 +66,7 @@ struct ManualRoutine {
     let scope: RoutineAuthority
     let localDevice: String
 
-    func run(edition: Data, occurrence: String, inputs: Data) async throws -> Data {
+    func run(edition: Data, occurrence: String, inputs: Data, scheduledAt: Date? = nil) async throws -> Data {
         let plan = try RoutinePlan(edition: edition, scope: scope)
         guard isLowercaseUUID(occurrence), inputs.count <= 16384,
             let values = try JSONSerialization.jsonObject(with: inputs) as? RoutineObject,
@@ -89,7 +90,10 @@ struct ManualRoutine {
             try await driver.review().verify(plan, expected: scope, localDevice: localDevice)
         }
         try await verify()
-        try await driver.begin(scope, occurrence: occurrence, inputs: inputs)
+        let key = [scope.origin, scope.service, scope.workspace, scope.app, scope.channel, scope.routine]
+        try pool.reserveRun(key, maximum: plan.draft.schedule?.runs ?? 1)
+        defer { pool.releaseRun(key) }
+        try await driver.begin(scope, occurrence: occurrence, inputs: inputs, scheduledAt: scheduledAt)
         for step in plan.order {
             do {
                 let arguments = try mapped(step.inputs)
@@ -114,7 +118,7 @@ struct ManualRoutine {
                 }
                 try await verify()
                 try checkLease()
-                let result = try await driver.agent(
+                let result = try await driver.restrictedAgent(scope: scope, lease: lease,
                     prompt: step.prompt, inputs: arguments, permissions: step.permissions)
                 _ = try result.fields()
                 results[step.key] = result

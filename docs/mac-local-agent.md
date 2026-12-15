@@ -243,7 +243,7 @@ Build 267 could generate a replacement key after a missing legacy lookup. Recove
 
 ## Parallel execution on this Mac
 
-Open the gear in **Agents** with the local helper connected. The default limit is 10 agent jobs across the installation. Two slots are reserved for chat and local interactive work. Up to 500 jobs may queue. Lowering a limit lets existing work drain. Function capacity (5), concurrent runs per Routine (1) and missed schedules (catch up once) are preferences for later features.
+Open the gear in **Agents** with the local helper connected. The default limit is 10 agent jobs across the installation. Two slots are reserved for chat and local interactive work. Up to 500 jobs may queue. Lowering a limit lets existing work drain. Function capacity (5) remains reserved for future work. Scheduled proposals use the configured concurrent runs per Routine (1) and missed schedules (catch up once) as defaults.
 
 Save requires online access to the actor-owned v6 `devices` row. The first verified configuration binds this installation to the current server, account, app and workspace. Reopen the gear in that workspace to refresh. The helper caches the confirmed revision across launches. If a save cannot be verified, reload before editing again.
 
@@ -273,7 +273,7 @@ Validation checks the graph locally. Each step uses the authoring agent. Inputs 
 
 Drafts and proposals are visible to channel readers. Saving requires a verified standard workspace, the exact v6 profile and NStack channel access. The agent signs one insert-only batch. To edit, send the complete replacement with the returned `base` object containing `routine`, `version` and `number`. Each save adds a version. A competing insert at the same version number fails. Check the stored version before retrying an uncertain write.
 
-Only proposals add a `routine_editions` row. Its ID matches the version ID. The digest covers the full edition payload including the assigned device, agent, permissions, manual trigger and mappings. Reviewers must use that immutable payload. The mutable Routine header retains its original label. The agent has no approval operation.
+Only proposals add a `routine_editions` row. Its ID matches the version ID. The digest covers the full edition payload including the assigned device, agent, permissions, triggers and mappings. Reviewers must use that immutable payload. The mutable Routine header retains its original label. The agent has no approval operation.
 
 Manual execution currently has an offline test adapter only. The helper needs a trusted source of current approval, assignment, installation proof and fenced claims, plus a worker restricted to the approved step permissions. Ordinary chat access and channel writes cannot supply that authority. No live run starts from these operations.
 
@@ -286,3 +286,26 @@ Use the repeat button beside the chat composer to review proposals in that chann
 These screens require a standard workspace with verified v6 storage and channel access. Opening or refreshing fetches a scoped snapshot. A decision requires connectivity and a successful readback. Refresh after an uncertain response. Execution and scheduling remain disabled. All Agents settings continue to control the local helper.
 
 For an isolated review and navigation check, run the AmbulandoMacTest executable with `-AmbulandoUITestFixture -AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacRoutineCheck`. The fixture handles the decision request in memory.
+
+### Scheduled editions on Mac
+
+From build 303, add an optional `schedule` to the complete draft or proposal. A weekday briefing at 8 am in Perth uses this field.
+
+```json
+{
+  "schedule": {
+    "timezone": "Australia/Perth",
+    "weekdays": [1, 2, 3, 4, 5],
+    "hour": 8,
+    "minute": 0,
+    "missed": "catch_up_once",
+    "runs": 1
+  }
+}
+```
+
+Use an IANA zone or UTC, sorted unique weekdays from Monday (1) to Sunday (7), and 24-hour time. The helper skips nonexistent local times and uses the first occurrence of a repeated time. Omitting `missed` or `runs` copies the authoring helper’s settings into the proposal. The assigned helper also caps concurrency at its current device limit across manual and scheduled runs. A scheduled edition retains its manual trigger. Change the machine or schedule by proposing a replacement version and reviewing it again. The machine status is last reported and cannot establish a live lease.
+
+The helper registry owns the clock independently of Mac windows. With a trusted source attached, it checks on startup and every 15 seconds, including after sleep and reconnect. From the approval or last accepted occurrence, `catch_up_once` selects the latest due slot, `catch_up_all` takes the oldest outstanding slot per pass, and `skip` accepts only the current scheduled minute. A stable occurrence ID includes the service, workspace, app, channel, Routine, edition, trigger and UTC instant. The helper never substitutes another installation.
+
+Live scheduling is disabled. The fixture models NStack admitting an occurrence exactly once. A production source must verify current standard-workspace authority, supply the approved inputs and cursor, and atomically pin the approval and assignment, enforce the run limit, deduplicate and advance the cursor. The restricted worker must enforce the current step lease and permissions. Interrupted work requires reconciliation before replay. Local permits, stored channel records and reported availability confer no execution authority.

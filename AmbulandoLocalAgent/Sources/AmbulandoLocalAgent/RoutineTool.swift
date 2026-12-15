@@ -37,10 +37,10 @@ extension LocalAgentHostEngine {
             let channel = trigger["channel_id"], isLowercaseUUID(channel),
             let binding = try db.listBindings().first(where: { $0.id == job.bindingId && $0.enabled })
         else { return nil }
-        return { [db, nstackClient] name, input in
+        return { [db, nstackClient, capacity] name, input in
             guard let tool = RoutineTool(rawValue: name) else { throw RoutineError.unsupportedAuthority }
             let data = try JSONSerialization.data(withJSONObject: input)
-            return try await nstackClient.authorRoutine(tool, data: data, binding: binding, channel: channel) {
+            return try await nstackClient.authorRoutine(tool, data: data, binding: binding, channel: channel, defaults: capacity.settings) {
                 guard try db.getJob(job.id)?.status == "running",
                     let live = try db.listBindings().first(where: { $0.id == job.bindingId })
                 else { return false }

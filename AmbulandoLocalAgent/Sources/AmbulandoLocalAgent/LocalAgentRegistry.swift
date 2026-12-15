@@ -51,6 +51,7 @@ public actor LocalAgentRegistry {
     private var device: LocalDeviceIdentity
     private var records: [LocalAgentRecord]
     private var engines: [String: LocalAgentHostEngine] = [:]
+    private var scheduleTask: Task<Void, Never>?
     private var observersInstalled = false
 
     private var registryURL: URL { hostRoot.appendingPathComponent("agents.json") }
@@ -125,6 +126,13 @@ public actor LocalAgentRegistry {
 
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
     public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
+        // No production authority adapter is available yet.
+        try await bootAll(installSystemObservers: installSystemObservers, sweepOrphans: sweepOrphans,
+                          scheduleSource: nil)
+    }
+
+    func bootAll(installSystemObservers: Bool, sweepOrphans: Bool,
+                 scheduleSource: (any RoutineScheduleSource)?) async throws {
         if let encryptedVault = secretStore as? EncryptedLocalAgentSecretStore {
             try encryptedVault.checkCompatibility()
             let migration = encryptedVault.migrateLegacyAgents(hostRoot: hostRoot)
@@ -167,9 +175,14 @@ public actor LocalAgentRegistry {
             if swept > 0 { engine.db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on host boot.") }
         }
         observersInstalled = installSystemObservers
+        if let scheduleSource, scheduleTask == nil {
+            scheduleTask = Task { await scheduleLoop(source: scheduleSource) }
+        }
     }
 
     public func shutdownAll() async {
+        scheduleTask?.cancel()
+        scheduleTask = nil
         for engine in engines.values { await engine.shutdown() }
     }
 

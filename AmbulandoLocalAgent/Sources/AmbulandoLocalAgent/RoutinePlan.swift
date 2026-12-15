@@ -41,6 +41,7 @@ struct RoutineDraft: Codable, Sendable {
     let inputs: [String]
     let outputs: [String: String]
     let steps: [Step]
+    var schedule: RoutineSchedule? = nil
 
     static func decode(_ data: Data) throws -> Self {
         guard data.count <= 65536,
@@ -85,7 +86,7 @@ struct RoutinePlan: Sendable {
             SHA256Hex.of(Data(try routineJSON(payload).utf8)) == snapshot
         else { throw RoutineError.unsupportedAuthority }
         let decoder = JSONDecoder()
-        let draft = try RoutineDraft(
+        var draft = try RoutineDraft(
             base: nil, name: name, summary: summary, device: device,
             inputs: decoder.decode([String].self, from: Data(inputs.utf8)),
             outputs: decoder.decode([String: String].self, from: Data(outputs.utf8)),
@@ -100,6 +101,10 @@ struct RoutinePlan: Sendable {
                     key: key, title: title, prompt: prompt, dependencies: deps, permissions: permissions,
                     inputs: inputs)
             })
+        if let triggers = payload["triggers"] as? [RoutineObject], triggers.count == 2,
+            let config = triggers.last?["config_json"] as? String {
+            draft.schedule = try decoder.decode(RoutineSchedule.self, from: Data(config.utf8))
+        }
         try self.init(
             draft, channel: channelID, agent: executor, proposed: true,
             edition: (routineID, versionID, number))
@@ -123,6 +128,7 @@ struct RoutinePlan: Sendable {
                 (1..<Int(Int32.max)).contains(base.number)
             else { throw RoutineError.staleVersion }
         }
+        try draft.schedule?.validate()
         guard NostrKeys.isValidNpub(agent), isLowercaseUUID(channel), isLowercaseUUID(draft.device),
             valid(draft.name, 200), valid(draft.summary, 4000),
             (1...96).contains(draft.steps.count), distinct(draft.steps.map(\.key)),
@@ -182,12 +188,18 @@ struct RoutinePlan: Sendable {
                 "permissions": step.permissions, "config_json": config, "function_source": "",
             ]
         }
+        var triggers = [["trigger_key": "manual", "kind": "manual", "config_json": "{}"]]
+        if let schedule = draft.schedule {
+            let config = try routineJSON(JSONSerialization.jsonObject(with: JSONEncoder().encode(schedule)))
+            triggers.append(["trigger_key": "schedule", "kind": "schedule", "config_json": config])
+        }
         return [
             "routine_id": routine, "version_id": version, "version_no": number,
             "assigned_device_id": draft.device, "name": draft.name, "summary": draft.summary,
             "inputs_json": try routineJSON(draft.inputs), "outputs_json": try routineJSON(draft.outputs),
-            "permissions": permissions, "max_concurrent_runs": 1, "missed_schedule": "catch_up_once",
-            "steps": steps, "triggers": [["trigger_key": "manual", "kind": "manual", "config_json": "{}"]],
+            "permissions": permissions, "max_concurrent_runs": draft.schedule?.runs ?? 1,
+            "missed_schedule": draft.schedule?.missed ?? "catch_up_once",
+            "steps": steps, "triggers": triggers,
         ]
     }
 
@@ -203,7 +215,12 @@ struct RoutinePlan: Sendable {
         }
         let edition = try payload()
         if draft.base == nil {
-            insert("routines", routine, ["name": draft.name, "description": draft.summary])
+            var fields: RoutineObject = ["name": draft.name, "description": draft.summary]
+            if draft.schedule != nil {
+                fields["max_concurrent_runs"] = edition["max_concurrent_runs"]
+                fields["missed_schedule"] = edition["missed_schedule"]
+            }
+            insert("routines", routine, fields)
         }
         var header = edition.filter {
             ["routine_id", "version_no", "summary", "assigned_device_id", "inputs_json", "outputs_json"].contains(
@@ -217,7 +234,8 @@ struct RoutinePlan: Sendable {
         }
         header["permissions_sha256"] = SHA256Hex.of(Data(try routineJSON(grants).utf8))
         header["step_count"] = order.count
-        header["trigger_count"] = 1
+        guard let triggers = edition["triggers"] as? [[String: String]] else { throw RoutineError.invalidDefinition }
+        header["trigger_count"] = triggers.count
         insert("routine_versions", version, header)
         guard let steps = edition["steps"] as? [RoutineObject] else { throw RoutineError.invalidDefinition }
         for var step in steps {
@@ -225,9 +243,10 @@ struct RoutinePlan: Sendable {
             step["function_source"] = NSNull()
             insert("routine_steps", UUID().uuidString.lowercased(), step)
         }
-        insert(
-            "routine_triggers", UUID().uuidString.lowercased(),
-            ["version_id": version, "trigger_key": "manual", "kind": "manual", "config_json": "{}"])
+        for var trigger in triggers {
+            trigger["version_id"] = version
+            insert("routine_triggers", UUID().uuidString.lowercased(), trigger)
+        }
         if proposed { insert("routine_editions", version, ["payload": edition]) }
         guard ops.count <= 100 else { throw RoutineError.invalidDefinition }
         return ops

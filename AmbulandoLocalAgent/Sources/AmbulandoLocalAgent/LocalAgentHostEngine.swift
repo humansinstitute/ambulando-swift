@@ -24,7 +24,7 @@ public actor LocalAgentHostEngine {
     public nonisolated let identityAccount: String
 
     private var connectionState: ConnectionLifecycleState = .stopped
-    private let capacity: AgentCapacityPool
+    let capacity: AgentCapacityPool
     private struct Workers: Sendable {
         let pi: PiDurableRunner?
         let cli: CLISDKAdapter
