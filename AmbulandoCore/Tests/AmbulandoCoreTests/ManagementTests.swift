@@ -122,6 +122,19 @@ final class ManagementTests: XCTestCase {
         XCTAssertEqual(stored?.scopeId, Fixtures.scopeA, "the new channel is in the sidebar's store at once")
     }
 
+    #if os(macOS)
+    func testMacGroupSharingUsesSingleChannelCreationRequest() async throws {
+        let tower = FakeManagementTower()
+        let (h, manager) = try await harness(tower)
+        let channel = try await manager.createChannel(h.connection, h.workspace, scopeId: Fixtures.scopeA,
+                                                      name: "Plans", description: nil, contextPrompt: nil,
+                                                      grants: [.init(principalType: "group", principalId: Fixtures.scopeB, access: "contribute")])
+        XCTAssertEqual(tower.bodies.count, 1)
+        XCTAssertEqual((tower.bodies.first?.body["grants"] as? [[String: String]])?.first?["access_level"], "contribute")
+        XCTAssertEqual(channel.name, "Plans")
+    }
+    #endif
+
     func testCreateDirectMessageSendsParticipantsOnceAndReusesTheExistingConversation() async throws {
         let tower = FakeManagementTower()
         let (h, manager) = try await harness(tower)

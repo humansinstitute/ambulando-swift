@@ -3,7 +3,52 @@ import AmbulandoCore
 import AppKit
 import SwiftUI
 
+private struct SharingFixture: View {
+    let choices: [MacRecipient]
+    let changed: ([InitialChannelGrant]) -> Void
+    @State private var draft: [InitialChannelGrant] = []
+
+    var body: some View {
+        MacSharingDraft(choices: choices, rows: $draft)
+            .onChange(of: draft) { changed(draft) }
+    }
+}
+
 extension MacThreadRegression {
+    static func sharingCheck(model: AppModel) async throws {
+        guard model.fixture != nil else { throw Failure(description: "Fixture required") }
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 100, width: 400, height: 460),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let choices = (0..<512).map { MacRecipient(id: "actor:member-\($0)", name: "Member \($0)", kind: "Person") } + [
+            MacRecipient(id: "actor:one", name: "Alex", kind: "Person", aliases: ["@alex-one"]),
+            MacRecipient(id: "actor:two", name: "Alex", kind: "Agent", aliases: ["@alex-two"]),
+            MacRecipient(id: "group:trusted", name: "TrustedAgents", kind: "Group")
+        ]
+        var selected: [InitialChannelGrant] = []
+        window.contentView = NSHostingView(rootView: SharingFixture(choices: choices) { selected = $0 }
+            .padding().frame(width: 400, height: 460, alignment: .topLeading))
+        window.makeKeyAndOrderFront(nil)
+        await settle()
+        try click(window, "directory.search"); await settle()
+        guard let editor = window.firstResponder as? NSTextView else { throw Failure(description: "Search focus") }
+        editor.insertText("aLeX", replacementRange: editor.selectedRange()); await settle()
+        try require(selected.isEmpty, "typing cannot grant access")
+        try require(find(window, "directory.result.actor:two") != nil, "late duplicate name is reachable")
+        try postKey(window, key: "\u{f701}", code: 125, modifiers: [.function]); await settle()
+        try postKey(window, key: "\r", code: 36, modifiers: []); await settle()
+        try require(selected == [.init(principalType: "actor", principalId: "two")], "arrow and Enter select second Alex at View")
+        try click(window, "directory.search"); await settle()
+        guard let next = window.firstResponder as? NSTextView else { throw Failure(description: "Second search focus") }
+        next.insertText("Trusted", replacementRange: next.selectedRange()); await settle()
+        try click(window, "directory.result.group:trusted"); await settle()
+        try require(selected.map(\.id) == ["actor:two", "group:trusted"], "pointer adds group without dropping Alex")
+        try snapshot(window, model: model, name: "sharing-small-window")
+        try press(window, "sharing.remove.group:trusted"); await settle()
+        try require(selected.map(\.id) == ["actor:two"], "remove group retains Alex")
+    }
+
     static func directMessageCheck(_ window: NSWindow, model: AppModel) async throws {
         guard let workspace = model.selectedWorkspace, let store = model.store else { throw Failure(description: "Sample workspace") }
         model.selectContext(WorkContext(scopeId: FixtureTower.scopeDMs))
@@ -82,15 +127,23 @@ extension MacThreadRegression {
         model.setWorkspaceEnabled(lab, true)
         for _ in 0..<30 where model.enabledWorkspaceEntries.count < 2 { await settle() }
         await model.activateWorkspace(lab); await settle(); await settle()
-        try press(window, "workspace.addChannel.Studio (sample).DMs"); await settle(); await settle()
-        guard let stacked = window.attachedSheet else { throw Failure(description: "Stacked workspace DM picker") }
-        try require(model.selectedWorkspace?.id == workspace.id, "plus activates captured workspace")
-        try press(stacked, "newChannel.recipient.\(FixtureTower.rick)"); await settle()
-        try press(stacked, "newChannel.create"); await settle(); await settle()
-        try require(model.context.channelId == id && model.selectedWorkspace?.id == workspace.id, "stacked plus reuses DM in its workspace")
+        try require(model.selectedWorkspace?.id == lab.workspace.id, "switch to second workspace")
+        guard let studio = model.workspaceEntries.first(where: { $0.workspace.id == workspace.id }) else {
+            throw Failure(description: "Original workspace unavailable")
+        }
+        await model.activateWorkspace(studio); await settle(); await settle()
         model.loadMembership(force: true)
         for _ in 0..<30 where model.membership == nil { await settle() }
-        try press(window, "workspace.addChannel.Studio (sample).Ambulando"); await settle(); await settle()
+        try press(window, "sidebar.dmDirectory"); await settle()
+        try press(window, "sidebar.newDM"); await settle(); await settle()
+        guard let stacked = window.attachedSheet else { throw Failure(description: "Sidebar DM picker") }
+        try require(model.selectedWorkspace?.id == workspace.id, "sidebar retains active workspace")
+        try press(stacked, "newChannel.recipient.\(FixtureTower.rick)"); await settle()
+        try press(stacked, "newChannel.create"); await settle(); await settle()
+        try require(model.context.channelId == id && model.selectedWorkspace?.id == workspace.id, "sidebar reuses DM in its workspace")
+        model.loadMembership(force: true)
+        for _ in 0..<30 where model.membership == nil { await settle() }
+        try press(window, "sidebar.addChannel.Ambulando"); await settle(); await settle()
         guard let normal = window.attachedSheet else { throw Failure(description: "Ordinary new channel sheet") }
         try require(find(normal, "newChannel.recipient.\(FixtureTower.rick)") == nil, "ordinary scope retains named channel form")
         try click(normal, "newChannel.name"); await settle()
@@ -108,19 +161,38 @@ extension MacThreadRegression {
         let hostWindow = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1100, height: 780), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         hostWindow.isReleasedWhenClosed = false
         defer { hostWindow.close() }
-        hostWindow.contentView = NSHostingView(rootView: SettingsView().environment(model))
-        hostWindow.makeKeyAndOrderFront(nil)
-        await settle(); await settle()
-        let settings = hostWindow
-        try press(settings, "settings.page.workspace"); await settle()
-        try press(settings, "settings.manageWorkspace"); await settle(); await settle()
-        guard let management = settings.attachedSheet else { throw Failure(description: "Workspace management sheet") }
-        try click(management, "admin.section.scopes"); await settle()
-        try press(management, "admin.scope.\(FixtureTower.scopeAmbulando)"); await settle()
-        try press(management, "admin.newChannel.\(FixtureTower.scopeAmbulando)"); await settle(); await settle()
-        guard let window = NSApp.keyWindow, find(window, "newChannel.name") != nil else {
-            throw Failure(description: "New channel sheet")
+        let window: NSWindow
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDirectCreation") {
+            guard let scope = model.navigation.value.scope(FixtureTower.scopeAmbulando) else {
+                throw Failure(description: "Missing creation scope")
+            }
+            hostWindow.contentView = NSHostingView(rootView: NewChannelSheet(scope: scope, onCreated: { _ in }).environment(model))
+            hostWindow.setContentSize(NSSize(width: 520, height: 660))
+            window = hostWindow
+        } else {
+            hostWindow.contentView = NSHostingView(rootView: SettingsView().environment(model))
+            hostWindow.makeKeyAndOrderFront(nil)
+            await settle(); await settle()
+            let settings = hostWindow
+            try press(settings, "settings.page.workspace"); await settle()
+            try press(settings, "settings.manageWorkspace"); await settle(); await settle()
+            guard let management = settings.attachedSheet else { throw Failure(description: "Workspace management sheet") }
+            try click(management, "admin.section.scopes"); await settle()
+            try press(management, "admin.scope.\(FixtureTower.scopeAmbulando)"); await settle()
+            try press(management, "admin.newChannel.\(FixtureTower.scopeAmbulando)"); await settle(); await settle()
+            func creationWindow() -> NSWindow? {
+                if let sheet = management.attachedSheet, find(sheet, "newChannel.name") != nil { return sheet }
+                return NSApp.windows.first { $0.isVisible && find($0, "newChannel.name") != nil }
+            }
+            for _ in 0..<6 where creationWindow() == nil { await settle() }
+            guard let sheet = creationWindow() else {
+                dump(management)
+                if let sheet = management.attachedSheet { dump(sheet) }
+                throw Failure(description: "New channel sheet")
+            }
+            window = sheet
         }
+        window.makeKeyAndOrderFront(nil); await settle()
         try snapshot(window, model: model, name: "channel-name-before-click")
         guard let node = find(window, "newChannel.name") else { throw Failure(description: "Missing name field") }
         print("NAME enabled=\(String(describing: value(node, "AXEnabled"))) frame=\(frame(of: node))")
@@ -142,7 +214,12 @@ extension MacThreadRegression {
         // The default sheet proves name hit testing; enlarge it for the lower content-field checks.
         window.setContentSize(NSSize(width: 700, height: 900)); await settle()
         for (id, text) in [("newChannel.description", "Editable description"), ("newChannel.prompt", "Editable context")] {
-            try click(window, id); await settle()
+            try press(window, id == "newChannel.description" ? "newChannel.showDescription" : "newChannel.showPrompt"); await settle()
+            guard let content = find(window, id) else { dump(window); throw Failure(description: "Missing editor " + id) }
+            let bounds = frame(of: content)
+            let target = window.convertPoint(fromScreen: NSPoint(x: bounds.minX + 12, y: bounds.maxY - 10))
+            print("CONTENT_HIT \(id) \(bounds) \(String(describing: window.contentView?.hitTest(window.contentView!.convert(target, from: nil))))")
+            try sendClick(window, point: target); await settle()
             guard let editor = window.firstResponder as? NSTextView else { throw Failure(description: "Focus \(id)") }
             try require(editor !== nameEditor, "content focus leaves scalar name")
             editor.insertText(text, replacementRange: editor.selectedRange()); await settle()
@@ -221,6 +298,8 @@ extension MacThreadRegression {
                 guard let rick = saved?.first(where: { $0.fields["kind"] == "agent" }) else { throw Failure(description: "Missing fixture agent") }
                 try press(window, "groups.add.\(rick.id)")
                 await settle(); await settle()
+                guard let review = window.attachedSheet else { throw Failure(description: "Group review missing") }
+                try press(review, "groups.confirmChange"); await settle(); await settle()
                 try require(window.firstResponder is NSTextView, "quick addition retains input focus")
                 try snapshot(window, model: model, name: "mac-groups-added")
                 try click(window, "groups.add.search")
@@ -231,11 +310,15 @@ extension MacThreadRegression {
                 model.fixture?.offline = true
                 try press(window, "groups.add.\(me.id)"); await settle(); await settle()
                 try snapshot(window, model: model, name: "mac-groups-offline-draft")
-                try require(containsText(window, "Your search is retained"), "offline addition has a readable retained-draft failure")
+                guard let unavailable = window.attachedSheet else { throw Failure(description: "Offline review missing") }
+                try require(containsText(unavailable, "Could not refresh group membership"), "offline review reports failure")
+                try press(unavailable, "groups.cancelChange"); await settle()
                 try snapshot(window, model: model, name: "mac-groups-offline-draft")
                 model.fixture?.offline = false
                 model.loadMembership(force: true); await settle(); await settle()
                 try press(window, "groups.add.\(me.id)"); await settle(); await settle()
+                guard let retry = window.attachedSheet else { throw Failure(description: "Retry review missing") }
+                try press(retry, "groups.confirmChange"); await settle(); await settle()
                 try require(containsText(window, "Added You"), "explicit retry adds another person without reopening")
                 try snapshot(window, model: model, name: "mac-groups-repeated-add")
             }

@@ -157,10 +157,19 @@ struct GoalsAgentAccess: View {
     let goals: GoalsModel
     let channel: ChannelRecord
     let agents: [GoalsAgent]
+    #if os(macOS)
+    @State private var agentQuery = ""
+    #endif
     @State private var error: String?
 
     var body: some View {
-        ForEach(agents) { agent in
+        #if os(macOS)
+        TextField("Find an agent", text: $agentQuery)
+        let matching = GroupDirectory.ranked(agents, query: agentQuery) { [$0.member.label, $0.member.npub] }
+        #else
+        let matching = agents
+        #endif
+        ForEach(matching) { agent in
             Toggle(isOn: Binding(get: { agent.access != nil }, set: { on in
                 Task { error = await goals.setAgent(agent.member, enabled: on) }
             })) {
@@ -194,6 +203,9 @@ private struct GoalsSetupView: View {
     @State private var scopeId: String = ""
     @State private var allowed: Set<String> = []
     @State private var busy = false
+    #if os(macOS)
+    @State private var agentQuery = ""
+    #endif
     @State private var error: String?
 
     var body: some View {
@@ -208,7 +220,13 @@ private struct GoalsSetupView: View {
             }
             if !agents.isEmpty {
                 Section("Agents that can add to your goals") {
-                    ForEach(agents) { agent in
+                    #if os(macOS)
+                    TextField("Find an agent", text: $agentQuery)
+                    let matching = GroupDirectory.ranked(agents, query: agentQuery) { [$0.label, $0.npub] }
+                    #else
+                    let matching = agents
+                    #endif
+                    ForEach(matching) { agent in
                         Toggle(agent.label, isOn: Binding(get: { allowed.contains(agent.actorId) }, set: { on in
                             if on { allowed.insert(agent.actorId) } else { allowed.remove(agent.actorId) }
                         }))

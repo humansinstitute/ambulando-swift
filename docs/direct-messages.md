@@ -39,7 +39,7 @@ The Mac Test app accepts `-AmbulandoMacThreadRegression -AmbulandoMacDMCheck
 -AmbulandoFixtureDMs -AmbulandoFixtureReset`. Add one of
 `-AmbulandoFixtureDMDirectoryEmpty`, `-AmbulandoFixtureDMDirectoryFail` or
 `-AmbulandoFixtureDMCreateFail` for empty/error/cancel checks. The main DM check also
-creates a named ordinary channel through the stacked sidebar plus and verifies its
+creates a named ordinary channel through the active workspace sidebar plus and verifies its
 stored kind, scope and Chat navigation.
 
 These checks use the in-process sample Tower. They do not establish authenticated

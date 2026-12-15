@@ -456,3 +456,44 @@ extension WorkspaceAdministrationTests {
         XCTAssertEqual(transport.recorded.map { $0.httpMethod! }, ["GET", "POST"])
     }
 }
+
+#if os(macOS)
+extension WorkspaceAdministrationTests {
+    func testMacCoverageKeepsOnlyAllowedPermissionsOnInspectedChannels() async throws {
+        let h = try await ChatHarness.make()
+        let actor = Fixtures.scopeA, npub = try removalNpub(), workspace = h.workspace.id
+        let transport = StubTransport { request in
+            guard request.httpMethod == "GET", request.url!.path.hasSuffix("/members/" + actor + "/access") else {
+                return (403, [:])
+            }
+            let channels: [[String: Any]] = [
+                ["id": Fixtures.channel1, "permissions": [["permission": "channel.read", "allowed": true],
+                                                         ["permission": "channel.manage", "allowed": false]]],
+                ["id": Fixtures.channel2, "name": "Hidden", "permissions": [["permission": "channel.write", "allowed": true]]]
+            ]
+            return (200, ["actor": ["id": actor, "npub": npub],
+                          "membership": ["workspace_id": workspace, "actor_id": actor],
+                          "coverage": ["channels": channels]])
+        }
+        let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
+        let result = try await manager.inspectedMemberPermissions(h.connection, h.workspace, actor: actor, npub: npub, channels: [Fixtures.channel1])
+        XCTAssertEqual(result, [Fixtures.channel1: ["channel.read"]])
+        do {
+            _ = try await manager.inspectedMemberPermissions(h.connection, h.workspace, actor: actor, npub: "wrong", channels: [Fixtures.channel1])
+            XCTFail("Unexpected actor must be rejected")
+        } catch {}
+    }
+
+    func testMacMalformedOrCrossChannelGrantReadNeverVerifiesRemoval() async throws {
+        let h = try await ChatHarness.make()
+        for missing in [true, false] {
+            let transport = StubTransport { _ in (200, missing ? [:] : ["grants": [["channel_id": Fixtures.channel2]]]) }
+            let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
+            do {
+                _ = try await manager.channelGrants(h.connection, h.workspace, channel: Fixtures.channel1)
+                XCTFail("An invalid response cannot verify absence")
+            } catch {}
+        }
+    }
+}
+#endif

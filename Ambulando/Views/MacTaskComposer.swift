@@ -23,6 +23,7 @@ struct MacTaskComposer: View {
     @State private var detail = ""
     @State private var state = TaskState.new
     @State private var priority = TaskPriority.sand
+    @State private var choosingAssignee = false
     @State private var assignee: String?
     @State private var members: [MemberRecord] = []
     @State private var more = false
@@ -106,12 +107,15 @@ struct MacTaskComposer: View {
                 Image(systemName: "circle.grid.cross").font(.amb(.caption2))
             }
             .accessibilityIdentifier("newtask.size")
-            ComposerChip(label: members.first { $0.npub == assignee }?.label ?? "Assignee", help: "Assignee") {
-                Button("Unassigned") { assignee = nil }
-                Divider()
-                ForEach(members) { member in Button(member.label) { assignee = member.npub } }
-            } icon: {
-                Image(systemName: assignee == nil ? "person.crop.circle.badge.plus" : "person.crop.circle").font(.amb(.caption))
+            Button(members.first { $0.npub == assignee }?.label ?? "Assignee", systemImage: "person.crop.circle") {
+                choosingAssignee = true
+            }.popover(isPresented: $choosingAssignee) {
+                VStack(alignment: .leading) {
+                    MacIdentitySearch(label: "Find an assignee", choices: members.map {
+                        MacRecipient(id: $0.npub, name: $0.label, kind: $0.mentionType == .agent ? "Agent" : "Person")
+                    }, selected: assignee) { assignee = $0; choosingAssignee = false }
+                    Button("Unassigned") { assignee = nil; choosingAssignee = false }
+                }.padding().frame(width: 330)
             }
             .accessibilityIdentifier("newtask.assignee")
             ComposerChip(label: channelId.flatMap { choice.channelName($0) } ?? "Channel", help: "Channel") {

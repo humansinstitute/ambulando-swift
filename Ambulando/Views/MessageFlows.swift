@@ -85,10 +85,17 @@ struct GetItDoneSheet: View {
                     }
                 }
                 AmbFormRow(label: "Assignee") {
+                    #if os(macOS)
+                    MacIdentitySearch(label: "Find an assignee", choices: members.map {
+                        MacRecipient(id: $0.npub, name: $0.label, kind: $0.mentionType == .agent ? "Agent" : "Person")
+                    }, selected: assignee) { assignee = $0 }
+                    if assignee != nil { Button("Unassign") { assignee = nil } } else { Text("Unassigned") }
+                    #else
                     Picker("Assignee", selection: $assignee) {
                         Text("Unassigned").tag(Optional<String>.none)
                         ForEach(members) { Text($0.label + ($0.mentionType == .agent ? " (agent)" : "")).tag(Optional($0.npub)) }
                     }
+                    #endif
                 }
                 #if os(macOS)
                 AmbFormTextField(label: "Extra instructions (optional)", text: $instructions, axis: .vertical, lineLimit: 1...10, focus: $instructionsFocused)
