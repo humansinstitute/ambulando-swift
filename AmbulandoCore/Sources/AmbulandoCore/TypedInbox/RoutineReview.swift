@@ -115,6 +115,185 @@
       else { throw FreshCoreError("routine_profile_unavailable") }
     }
 
+    // Keep ordinary clients and the general URL allowlist closed. Only the
+    // Mac custodian and history commands below can select these two POSTs.
+    private func routinePost(_ body: Data, history: Bool = false) async throws -> (status: Int, body: Data) {
+      let base = "/api/v5/workspaces/\(boundary.workspaceId)/apps/\(boundary.appNpub)"
+      let origin = try TowerOrigin(boundary.origin)
+      guard TowerOrigin.typedManifestBaseIsValid(base), origin.url.scheme == "https",
+        body.count <= 8192, let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
+      let intent = history ? CoreJSON.object(fields) : fields["intent"]
+      guard let action = intent?["action"]?.text, UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+        history ? action == "history" : ["binding","inspect","enroll","assign"].contains(action)
+      else { throw TowerError.unsafePath }
+      let url = origin.url.appendingPathComponent(String(base.dropFirst()) + (history ? "/execution/admission" : "/execution"))
+      var request = URLRequest(url: url)
+      request.httpMethod = "POST"
+      request.httpBody = body
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.setValue("6", forHTTPHeaderField: AppDataTransport.profileHeader)
+      request.setValue(try await NIP98.authorization(url: url, method: "POST", body: body, signer: signer),
+                       forHTTPHeaderField: "Authorization")
+      try Task.checkCancellation()
+      let (bytes, response) = try await transport.send(request)
+      guard response.url == url else { throw TowerError.unsafePath }
+      return (response.statusCode, bytes)
+    }
+
+    public func grantRoutineReview(channel: String, reviewer: String) async throws {
+      guard UUID(uuidString: channel) != nil, reviewer != boundary.signerNpub, NostrKeys.isValidNpub(reviewer)
+      else { throw FreshCoreError("review_denied") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: ["routine_assignments"])
+      try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        let members = try await TowerAPI(client: client).members(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
+        let matches = members.filter {
+          $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.npub == reviewer
+        }
+        guard matches.count == 1, let actor = matches.first?.actorId else { throw FreshCoreError("review_denied") }
+        let id = UUID().uuidString.lowercased()
+        let op = TypedRowOp("routine_assignments", id, "insert", "0",
+                            .object(["grantee_id": .string(actor)]), container: channel)
+        guard case .committed = try await tables.batch(mutationId: UUID().uuidString.lowercased(), [op]),
+          try await tables.rows("routine_assignments").contains(where: {
+            $0["workspace_id"]?.text == boundary.workspaceId && $0["id"]?.text == id &&
+            $0["container_id"]?.text == channel && $0["grantee_id"]?.text == actor && $0["deleted_at"] == .null
+          }) else { throw FreshCoreError("grant_unconfirmed") }
+      }
+    }
+
+    public func enrollRoutineMachine(channel: String, agent: String, fingerprint: String,
+      proof: @escaping @Sendable (String) async throws -> Data) async throws -> String {
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        let members = try await TowerAPI(client: client).members(
+          workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
+        let agents = members.filter { $0.workspaceId == boundary.workspaceId && $0.npub == agent && $0.kind == "agent" }
+        guard agent != boundary.signerNpub, agents.count == 1, let actor = agents.first?.actorId,
+          members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.npub == boundary.signerNpub })
+        else { throw FreshCoreError("routine_scope_mismatch") }
+        let body = try await proof(actor)
+        guard let fields = try CoreJSON.parse(body)["intent"], fields["action"]?.text == "enroll",
+          fields["device_suite"]?.text == "p256-sha256-v2", fields["channel_id"]?.text == channel,
+          fields["executor_id"]?.text == actor, fields["verified_fingerprint"]?.text == fingerprint
+        else { throw FreshCoreError("routine_scope_mismatch") }
+        try Task.checkCancellation()
+        let response = try await routinePost(body)
+        guard response.status == 200, let id = try CoreJSON.parse(response.body)["id"]?.text,
+          UUID(uuidString: id) != nil else { throw FreshCoreError("enrollment_unconfirmed") }
+        let query = CoreJSON.object(["intent": .object([
+          "action": .string("binding"), "channel_id": .string(channel), "binding_id": .string(id)
+        ])])
+        let check = try await routinePost(query.canonicalData())
+        let saved = try CoreJSON.parse(check.body)
+        guard check.status == 200, saved["binding_id"]?.text == id,
+          fields.fields?.allSatisfy({ saved[$0.key] == $0.value }) == true
+        else { throw FreshCoreError("enrollment_unconfirmed") }
+        return id
+      }
+    }
+
+    public func routineExecution(_ proposal: RoutineProposal, assigning: Bool,
+      validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
+      let library = try await routineLibrary(validate: validate)
+      let p = proposal.payload
+      guard library.proposals[proposal.version] == proposal, let decisionID = proposal.decision,
+        let routine = p["routine_id"]?.text, let device = p["assigned_device_id"]?.text,
+        let config = p["steps"]?.values?.first?["config_json"]?.text,
+        let agent = try CoreJSON.parse(Data(config.utf8))["agent"]?.text,
+        let version = library.rows["routine_versions"]?.first(where: { $0["id"]?.text == proposal.version }),
+        version["state"]?.text == "proposed", let creator = version["created_by_actor_id"]?.text,
+        library.rows["routine_versions"]?.allSatisfy({
+          $0["routine_id"]?.text != routine || ($0["version_no"]?.number ?? .max) <= (version["version_no"]?.number ?? 0)
+        }) == true,
+        let decision = library.rows["routine_decisions"]?.first(where: { $0["id"]?.text == decisionID }),
+        let grant = decision["grant_id"]?.text, let reviewer = decision["created_by_actor_id"]?.text,
+        creator != reviewer, library.rows["routine_assignments"]?.contains(where: {
+          $0["id"]?.text == grant && $0["container_id"]?.text == proposal.channel && $0["grantee_id"]?.text == reviewer
+        }) == true else { throw FreshCoreError("review_changed") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        func exchange(_ fields: [String: CoreJSON]) async throws -> CoreJSON {
+          let response = try await routinePost(CoreJSON.object(["intent": .object(fields)]).canonicalData())
+          guard response.status == 200 else { throw FreshCoreError("routine_ledger_unavailable") }
+          return try CoreJSON.parse(response.body)
+        }
+        let members = try await TowerAPI(client: client).members(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
+        let binding = try await exchange(["action": .string("binding"), "channel_id": .string(proposal.channel),
+          "binding_id": .string(device)])
+        guard binding["action"]?.text == "enroll", binding["binding_id"]?.text == device,
+          binding["channel_id"]?.text == proposal.channel, binding["device_suite"]?.text == "p256-sha256-v2",
+          members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "agent" &&
+            $0.npub == agent && $0.actorId == binding["executor_id"]?.text }),
+          members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.actorId == reviewer })
+        else { throw FreshCoreError("binding_mismatch") }
+        let pins: [String: CoreJSON] = [
+          "binding_id": .string(device), "channel_id": .string(proposal.channel), "subject_id": .string(routine),
+          "subject_field": .string("routine_id"), "family": .string("routine_decisions"), "decision_id": .string(decisionID),
+          "version_id": .string(proposal.version), "grant_id": .string(grant), "payload_sha256": .string(proposal.digest)
+        ]
+        let inspect: [String: CoreJSON] = ["action": .string("inspect"), "subject_id": .string(routine),
+                                        "channel_id": .string(proposal.channel)]
+        var head = try await exchange(inspect)["head"]
+        if assigning {
+          guard head == .null else { throw FreshCoreError("existing_assignment") }
+          var assign = pins
+          assign["action"] = .string("assign")
+          assign["previous_id"] = .null
+          try Task.checkCancellation()
+          let event = try await exchange(assign)
+          head = try await exchange(inspect)["head"]
+          guard event["id"]?.text != nil, event["id"] == head?["id"] else { throw FreshCoreError("assignment_unconfirmed") }
+        }
+        guard let intent = head?["intent"], ["assign","complete"].contains(intent["action"]?.text ?? ""),
+          pins.allSatisfy({ intent[$0.key] == $0.value }) else { throw FreshCoreError("assignment_unavailable") }
+        return .object(["creator": .string(creator), "reviewer": .string(reviewer), "grant": .string(grant),
+          "agent": .string(agent), "binding": binding, "approved_at": decision["created_at"] ?? .null])
+      }
+    }
+
+    public func routineHistory(channel: String, cursor: String? = nil) async throws -> CoreJSON {
+      guard UUID(uuidString: channel) != nil, cursor.map({ UUID(uuidString: $0) != nil }) ?? true
+      else { throw FreshCoreError("routine_scope_mismatch") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        var request: [String: CoreJSON] = [
+          "action": .string("history"), "channel_id": .string(channel), "limit": .integer(10)
+        ]
+        request["cursor"] = cursor.map(CoreJSON.string)
+        let response = try await routinePost(CoreJSON.object(request).canonicalData(), history: true)
+        guard response.status == 200 else { throw FreshCoreError("routine_history_unavailable") }
+        let page = try CoreJSON.parse(response.body)
+        guard let items = page["items"]?.values, items.count <= 10 else { throw FreshCoreError("invalid_history") }
+        for item in items {
+          guard let admission = item["admission"], admission["workspace_id"]?.text == boundary.workspaceId,
+            admission["channel_id"]?.text == channel, admission["app_npub"]?.text == boundary.appNpub,
+            UUID(uuidString: admission["occurrence_id"]?.text ?? "") != nil
+          else { throw FreshCoreError("routine_scope_mismatch") }
+          if let result = item["result"], result != .null {
+            guard let intent = item["intent"], intent["action"]?.text == "complete",
+              UUID(uuidString: item["completion"]?.text ?? "") != nil,
+              ["channel_id","subject_id","version_id","decision_id","occurrence_id"].allSatisfy({
+                intent[$0]?.text != nil && intent[$0] == admission[$0]
+              }), try SHA256Hex.of(result.canonicalData()) == intent["result_sha256"]?.text
+            else { throw FreshCoreError("invalid_history") }
+          }
+        }
+        return page
+      }
+    }
+
     public func routineFile(_ file: CoreJSON) async throws -> Data {
       guard file["workspace_id"]?.text == boundary.workspaceId, file["kind"]?.text == "file",
         file["state"]?.text == "stored", let id = file["id"]?.text, UUID(uuidString: id) != nil,

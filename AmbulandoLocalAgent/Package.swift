@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .executable(name: "AmbulandoFxHelper", targets: ["AmbulandoFxHelper"]),
+        .executable(name: "AmbulandoRoutineService", targets: ["AmbulandoRoutineService"]),
         .library(name: "AmbulandoLocalAgent", targets: ["AmbulandoLocalAgent"]),
         .executable(name: "AmbulandoAgentHost", targets: ["AmbulandoAgentHost"]),
     ],
@@ -15,6 +16,7 @@ let package = Package(
     targets: [
         .target(name: "FxProtocol"),
         .executableTarget(name: "AmbulandoFxHelper", dependencies: ["FxProtocol"]),
+        .executableTarget(name: "AmbulandoRoutineService", dependencies: ["AmbulandoLocalAgent"]),
         .target(
             name: "AmbulandoLocalAgent",
             dependencies: [

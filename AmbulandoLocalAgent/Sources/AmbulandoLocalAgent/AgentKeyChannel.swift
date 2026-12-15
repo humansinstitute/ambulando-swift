@@ -9,9 +9,9 @@ public enum AgentKeyChannel {
     public enum Failure: Error { case unavailable, peer, needsImport, rejected }
     private enum Op: UInt8 { case supply = 1, automatic, userImport, key, commit, blocked, ready }
 
-    private static func socketAt(_ root: URL, server: Bool) throws -> Int32 {
+    static func socketAt(_ root: URL, server: Bool, name socketName: String = "key.sock") throws -> Int32 {
         var addr = sockaddr_un()
-        let path = root.appendingPathComponent("key.sock").path
+        let path = root.appendingPathComponent(socketName).path
         let name = Array(path.utf8) + [UInt8(0)]
         guard name.count <= MemoryLayout.size(ofValue: addr.sun_path) else { throw Failure.unavailable }
         addr.sun_family = sa_family_t(AF_UNIX)

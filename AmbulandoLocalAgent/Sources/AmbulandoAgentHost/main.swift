@@ -94,6 +94,7 @@ struct AmbulandoAgentHostMain {
             let baseParent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ambulando", isDirectory: true)
             let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent, secretStore: secretStore)
             try await registry.bootAll(installSystemObservers: true)
+            try? await registry.listenForRoutines()
             let ipcServer = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
             let descriptor = try await ipcServer.start()
 

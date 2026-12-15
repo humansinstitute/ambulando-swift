@@ -1,21 +1,22 @@
 # Mac Routine execution authentication
 
-Production is disabled. The helper has no configured installation key provider or live
-execution route. Only debug builds can construct the offline authorization
-object. The ordinary agent URL policy still rejects v5. No owner or vault
-fallback is permitted.
+A provisioned Release build uses a dedicated sandboxed XPC service for
+installation custody. The Agent Host owns the executor identity, current
+workspace binding, constrained Pi worker and execution transport. Neither
+the general agent URL policy nor the desktop's ordinary client accepts
+arbitrary execution requests. See [setup and acceptance](routine-mac.md).
 
 ## Current contract
 
 NStack 6f32008 defines the legacy execution ledger. f4b2729 adds
-multipart publication. The Swift offline policy targets the additive
+multipart publication. The Swift device policy targets the additive
 `p256-sha256-v2` contract only. An absent suite identifies legacy enrolment
 on the server and is ineligible here. Never retry with v1 on rejection.
 A custodian must independently compare the suite, scope, executor and
 full SHA-256 fingerprint of the uncompressed 65-byte SEC1 public key.
 The custodian cannot self-grant reviewer authority.
 
-A future integration must source the trusted origin, service, workspace,
+The Mac must source the trusted origin, service, workspace,
 app, channel, identities, approved snapshot digest, edition row and decision
 pins from verified state. Resolve the binding to the actual helper actor.
 Recheck this authority and the ledger head throughout signing. Map only
@@ -69,7 +70,7 @@ restricted access and authenticated IPC. SecKey's ecdsaSignatureMessageX962SHA25
 takes the message directly. Software keys are confined to synthetic tests.
 Possession alone cannot attest hardware custody.
 
-Before enabling production, confirm server rollout and non-exporting custody. Verify device binding and key loss recovery on
+Before relying on execution, confirm server rollout and non-exporting custody. Verify device binding and key loss recovery on
 hardware. The host disables interactive Keychain prompts. A presence prompt
 cannot be assumed to succeed unattended. Verify [accessibility](https://developer.apple.com/documentation/security/item-attribute-keys-and-values)
 and entitlements under the actual host signature before first unlock, while
@@ -83,14 +84,15 @@ and unattended availability require independent validation.
 
 ## Mac custody acceptance gate
 
-The private adapter and suspended XPC connection policy compile in the
-helper library. Neither is instantiated. The offline interface takes trusted
-providers from tests. Never expose those providers, the session, the clock,
-the ledger or the actor signer as IPC parameters. Only the operation and
-its pins may come from the caller. Keep signed requests inside the helper.
-The setup approval is separate from execution consent. Neither exists in
-production. No listener, entitlement, lifecycle observer or transport ships
-with this change.
+The service requires the Release desktop identifier, signing team and
+user. Its own Keychain group must be isolated. A separate authenticated
+socket connects the service and bundled host using kernel audit tokens
+and the expected code hashes. HTTP control tokens cannot start a Routine.
+An explicit launch pins the edition tree. The service reconstructs a
+bounded claim/completion sequence and rejects unrelated subjects. Key
+creation and enrolment each need a separate confirmation. The host
+checks the live ledger and the server fences the write. A lost completion
+reply triggers a scoped read of stored results.
 
 Run the following only with separate permission on a disposable Mac account
 and test namespace. Record OS, hardware, signed build, entitlement inspection,
@@ -122,5 +124,4 @@ public fingerprint and redacted outcomes. Stop on any unexpected success.
    the approved test procedure.
 5. After separate actor and server validation, test with the window closed,
    sleep past a due time, then verify exactly one reconciled catch-up on the
-   assigned Mac and preserved prior history. This requires later scheduling
-   work. Hardware provenance cannot be inferred from a signature.
+   assigned Mac and preserved prior history. Start a watch explicitly in the unlocked app before sleeping. Hardware provenance cannot be inferred from a signature.

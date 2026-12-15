@@ -130,7 +130,7 @@ for a in $req_archs; do
 done
 (( ${#valid_archs} )) || valid_archs=("$(uname -m)")
 
-local -a built_bins=() fx_bins=()
+local -a built_bins=() fx_bins=() routine_bins=()
 for a in $valid_archs; do
     print "==> Building AmbulandoAgentHost (Release, $a)"
     swift build -c release --arch "$a" \
@@ -138,6 +138,7 @@ for a in $valid_archs; do
         --scratch-path "$SCRATCH"
     local bin="$SCRATCH/${a}-apple-macosx/release/AmbulandoAgentHost"
     [[ -x "$bin" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $bin"; exit 1; }
+    routine_bins+=("${bin:h}/AmbulandoRoutineService")
     fx_bins+=("${bin:h}/AmbulandoFxHelper")
     built_bins+=("$bin")
 done
@@ -203,6 +204,20 @@ codesign --verify --strict "$FX_APP"
 
 print "==> Signing companion AmbulandoAgentHost.app with $IDENTITY"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"
+ROUTINE_XPC="$APP/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc"
+mkdir -p "$ROUTINE_XPC/Contents/MacOS"
+cp "$ROOT/Config/RoutineService-Info.plist" "$ROUTINE_XPC/Contents/Info.plist"
+if [[ -n "$APP_BUILD_VER" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$ROUTINE_XPC/Contents/Info.plist"
+fi
+lipo -create $routine_bins -output "$ROUTINE_XPC/Contents/MacOS/AmbulandoRoutineService"
+dpk_prepare_bundle "$ROUTINE_XPC" "studio.otherstuff.ambulando.mac.routines" \
+    "$ROOT/Config/RoutineService.entitlements" "$IDENTITY" "$IDENTITY_NAME" \
+    "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:+1}"
+codesign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$IDENTITY" "$ROUTINE_XPC"
+if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
+codesign --verify --strict "$ROUTINE_XPC"
+
 dpk_prepare_bundle \
     "$HELPER_APP" \
     "studio.otherstuff.ambulando.mac.agent-host" \

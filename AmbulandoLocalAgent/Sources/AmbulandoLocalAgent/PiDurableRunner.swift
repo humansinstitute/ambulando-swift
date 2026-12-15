@@ -236,6 +236,7 @@ public actor PiDurableRunner {
         folders: [FolderGrant],
         internetGrant: InternetPermissionGrant,
         provider: ProviderConfiguration,
+        routineOnly: Bool = false,
         instructions: String? = nil,
         history: [[String: String]] = [],
         onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
@@ -250,6 +251,11 @@ public actor PiDurableRunner {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
+        if routineOnly {
+            guard folders.isEmpty, !internetGrant.isCurrentlyAllowed(), !provider.unrestrictedLocalExecution,
+                  onHostTool == nil, history.isEmpty, provider.mode == .byoOpenRouter
+            else { throw RoutineError.unsupportedAuthority }
+        }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()
         let readOnlyPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
         let profile = MinimalKernelPolicy.seatbeltProfile(
@@ -287,6 +293,7 @@ public actor PiDurableRunner {
         let sessionDb = scratch.appendingPathComponent("pi-durable-session.sqlite").path
         let iso = ISO8601DateFormatter()
         let runSpec: [String: Any] = [
+            "routineOnly": routineOnly,
             "managedTinfoil": provider.mode == .managedTinfoil,
             "managedCallLimit": provider.managedCallLimit,
             "model": [

@@ -50,7 +50,7 @@ public actor LocalAgentRegistry {
     private(set) var cachedCapacity: DeviceCapacity?
     private var device: LocalDeviceIdentity
     private var records: [LocalAgentRecord]
-    private var engines: [String: LocalAgentHostEngine] = [:]
+    private(set) var engines: [String: LocalAgentHostEngine] = [:]
     private var scheduleTask: Task<Void, Never>?
     private var observersInstalled = false
 

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Production composition is disabled. SecKey message signing returns DER.
+/// SecKey message signing returns DER.
 protocol InstallationProver {
     func prove(_ challenge: InstallationChallenge, recheck: () throws -> Void) throws -> Data
 }
@@ -9,6 +9,7 @@ protocol InstallationProver {
 struct InstallationChallenge {
     static let suite = "p256-sha256-v2"
     let message: Data
+    let intent: [String: String]
     let timestamp: Int64
     let nonce: String
     var proofID: String { "p256-v2." + SHA256Hex.of(message) }
@@ -17,13 +18,19 @@ struct InstallationChallenge {
     // integer. Lexical sorting here matches JS for this closed, flat intent.
     init(scope: RoutineAuthority, timestamp: Int64, nonce: Data,
          intent: [String: String], size: Int64?) throws {
+        try self.init(service: scope.service, workspace: scope.workspace, app: scope.app, signer: scope.executor,
+                      fingerprint: scope.fingerprint, timestamp: timestamp, nonce: nonce, intent: intent, size: size)
+    }
+
+    init(service: String, workspace: String, app: String, signer: String, fingerprint: String,
+         timestamp: Int64, nonce: Data, intent: [String: String], size: Int64?) throws {
         guard nonce.count == 32, (1...9007199254740991).contains(timestamp) else {
             throw RoutineAuthentication.Failure.denied
         }
+        self.intent = intent
         self.timestamp = timestamp
         self.nonce = nonce.hexString
-        let prefix = ["nstack.execution.v2", Self.suite, scope.service, scope.workspace,
-                      scope.app, scope.executor, scope.fingerprint].map { "\"\($0)\"" }.joined(separator: ",")
+        let prefix = ["nstack.execution.v2", Self.suite, service, workspace, app, signer, fingerprint].map { "\"\($0)\"" }.joined(separator: ",")
         var fields = intent.mapValues { "\"\($0)\"" }
         if let size { fields["size_bytes"] = String(size) }
         let object = fields.keys.sorted().map { "\"\($0)\":\(fields[$0]!)" }.joined(separator: ",")

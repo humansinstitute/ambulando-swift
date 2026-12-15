@@ -3,7 +3,7 @@ import Foundation
 
 /// Trusted inputs from an independently verified binding and approved edition.
 /// No inference from chat, the foreground workspace or a run row.
-struct RoutineAuthority: Equatable {
+struct RoutineAuthority: Codable, Equatable {
     let origin, service, workspace, app, channel: String
     let owner, executor, installation, suite, fingerprint: String
     let routine, binding, decision, edition, grant, snapshot: String
@@ -43,7 +43,7 @@ final class RoutineAuthentication {
     private let attemptLock = NSLock()
     private var consumed = false
 
-    private init(scope: RoutineAuthority, head: RoutineAuthority.Head) {
+    init(scope: RoutineAuthority, head: RoutineAuthority.Head) {
         self.scope = scope
         self.head = head
     }
@@ -56,7 +56,7 @@ final class RoutineAuthentication {
 
     func authorize<P: InstallationProver>(
         _ operation: RoutineOperation, occurrence: String, requested: RoutineAuthority,
-        installation: P, executor: (NostrEventTemplate) throws -> NostrEvent,
+        inline: Data? = nil, installation: P, executor: (NostrEventTemplate) throws -> NostrEvent,
         consent: () throws -> RoutineConsent?, currentHead: () throws -> RoutineAuthority.Head,
         now: () -> Int64 = { Int64(Date().timeIntervalSince1970) }
     ) throws -> RoutineAuthorization {
@@ -150,6 +150,13 @@ final class RoutineAuthentication {
             endpoint = url.appendingPathComponent("storage")
         } else {
             endpoint = url
+        }
+        if let inline {
+            guard case .complete(let digest) = operation, inline.count <= 65536,
+                  let value = try JSONSerialization.jsonObject(with: inline) as? RoutineObject,
+                  Data(try routineJSON(value).utf8) == inline, SHA256Hex.of(inline) == digest
+            else { throw Failure.denied }
+            envelope["result"] = value
         }
         envelope["intent"] = payload
         let body = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes])

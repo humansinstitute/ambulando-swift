@@ -57,6 +57,8 @@ stamp=$({
         LocalAgentRuntime/worker.mjs LocalAgentRuntime/managed.mjs LocalAgentRuntime/inactivity.mjs \
         Config/AmbulandoAgentHost-Info.plist \
         Config/AmbulandoFxHelper-Info.plist \
+        Config/RoutineService-Info.plist \
+        Config/RoutineService.entitlements \
         Config/FxHelper.entitlements \
         Config/LocalAgentHost.entitlements \
         Config/LocalAgentNode.entitlements \
@@ -64,11 +66,12 @@ stamp=$({
         scripts/mac-dp-keychain-sign.sh \
         scripts/local-agent-xcode.sh
     find AmbulandoLocalAgent/Sources -type f | LC_ALL=C sort | xargs cat
-    print -r -- "sign=$sign_id|name=$sign_name|archs=$target_archs|ver=$app_build_ver|node=${AMBULANDO_NODE_BIN:-}|profile=${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}"
+    print -r -- "sign=$sign_id|name=$sign_name|archs=$target_archs|ver=$app_build_ver|node=${AMBULANDO_NODE_BIN:-}|routine=${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}|profile=${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}"
 } | shasum -a 256 | cut -d' ' -f1)
 
 complete() {
-    [[ -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
+    [[ -x "$app/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc/Contents/MacOS/AmbulandoRoutineService" \
+       && -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
        && -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/Helpers/AmbulandoFxHelper.app/Contents/MacOS/AmbulandoFxHelper" \
        && -f "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" \
        && -x "$app/Contents/Resources/LocalAgentRuntime/node/bin/node" \
@@ -96,6 +99,7 @@ env -i \
     ${AMBULANDO_NODE_BIN:+AMBULANDO_NODE_BIN=$AMBULANDO_NODE_BIN} \
     ${sign_name:+AMBULANDO_SIGN_IDENTITY_NAME=$sign_name} \
     ${app_build_ver:+AMBULANDO_APP_BUILD_VERSION=$app_build_ver} \
+    ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:+AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$AMBULANDO_ROUTINE_PROVISIONING_PROFILE} \
     ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:+AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE} \
     ${AMBULANDO_REQUIRE_DP_KEYCHAIN:+AMBULANDO_REQUIRE_DP_KEYCHAIN=$AMBULANDO_REQUIRE_DP_KEYCHAIN} \
     zsh "$root/scripts/build-local-agent-runtime.sh" "$app" "$sign_id" "$target_archs" </dev/null

@@ -466,3 +466,220 @@ extension RoutineEngineTests {
         pool.finish(agent)
     }
 }
+
+private actor LedgerFixture {
+    private let expiry = Date().addingTimeInterval(100)
+    let scope: RoutineAuthority
+    let executor = id(), occurrence = id()
+    var assignment = id(), claim: String?, completion: String?
+    var admission: RoutineObject?
+    var stored: RoutineObject?
+    var claims = 0
+    init(_ authority: RoutineAuthority) { scope = authority }
+
+    var pins: [String: String] {
+        ["channel_id": scope.channel, "binding_id": scope.binding, "subject_id": scope.routine,
+         "subject_field": "routine_id", "family": "routine_decisions", "decision_id": scope.decision,
+         "version_id": scope.edition, "grant_id": scope.grant, "payload_sha256": scope.snapshot]
+    }
+
+    func query(_ action: LedgerQuery) throws -> Data {
+        let (url, body) = try action.request(scope)
+        XCTAssertEqual(url.host, "fixture.invalid")
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? RoutineObject)
+        var value: RoutineObject
+        switch action {
+        case .binding:
+            value = ["action": "enroll", "executor_id": executor, "binding_id": scope.binding,
+                "channel_id": scope.channel, "device_suite": scope.suite,
+                "public_key": scope.installation, "verified_fingerprint": scope.fingerprint]
+        case .inspect:
+            var intent = pins
+            intent["action"] = completion != nil ? "complete" : claim != nil ? "claim" : "assign"
+            intent["occurrence_id"] = occurrence
+            value = ["head": ["id": completion ?? claim ?? assignment, "intent": intent,
+                "expires_at": ISO8601DateFormatter().string(from: expiry)] as RoutineObject]
+        case .admit(let trigger, _, _):
+            XCTAssertTrue(url.path.hasSuffix("/execution/admission"))
+            var row = request
+            row["workspace_id"] = scope.workspace
+            row["app_npub"] = scope.app
+            row["decision_id"] = scope.decision
+            row["occurrence_id"] = occurrence
+            row["kind"] = trigger
+            if let admission {
+                guard try routineJSON(admission) == routineJSON(row) else { throw RoutineError.unsupportedAuthority }
+            }
+            admission = row
+            value = ["occurrence_id": occurrence]
+        case .read(let requested):
+            XCTAssertEqual(requested, occurrence)
+            value = ["admission": try XCTUnwrap(admission)]
+            if let completion, let stored {
+                var intent = pins
+                intent["action"] = "complete"
+                intent["occurrence_id"] = occurrence
+                intent["result_sha256"] = SHA256Hex.of(Data(try routineJSON(stored).utf8))
+                value["completion"] = completion
+                value["intent"] = intent
+                value["result"] = stored
+            }
+        case .pending: throw RoutineError.unsupportedAuthority
+        }
+        return Data(try routineJSON(value).utf8)
+    }
+
+    func send(_ consent: RoutineConsent, _ head: RoutineAuthority.Head, _ inline: Data?) throws -> Data {
+        XCTAssertEqual(consent.scope, scope)
+        XCTAssertEqual(consent.occurrence, occurrence)
+        switch consent.operation {
+        case .claim:
+            guard claim == nil, head == .ready(previous: assignment) else { throw RoutineError.staleVersion }
+            claims += 1
+            let event = id()
+            claim = event
+            return Data(try routineJSON(["id":event]).utf8)
+        case .complete(let digest):
+            let bytes = try XCTUnwrap(inline)
+            XCTAssertEqual(SHA256Hex.of(bytes), digest)
+            stored = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject
+            completion = id()
+            throw URLError(.networkConnectionLost)
+        default: throw RoutineError.unsupportedAuthority
+        }
+    }
+}
+
+extension RoutineEngineTests {
+    func testSingleClaimJSONAgentToSandboxAndLostCompletionReply() async throws {
+        let spec = RoutineDraft(base: nil, name: "Transform", summary: "Test", device: device, inputs: [],
+            outputs: ["answer":"choose.data"], steps: [
+                .init(key: "ask", title: "Ask", prompt: "Say hello", dependencies: [], permissions: [],
+                      inputs: [:], provider: "apple_on_device"),
+                .init(key: "choose", title: "Uppercase", prompt: "Transform", dependencies: ["ask"],
+                      permissions: [], inputs: ["text":"ask.data"],
+                      functionSource: #"{"input":"text","label":"Answer","operation":"uppercase"}"#)
+            ])
+        let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let server = LedgerFixture(scope)
+        let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
+            try await server.query($0)
+        }, transition: { try await server.send($0, $1, $2) })
+        let reviewer = Fixture(scope: scope)
+        let edition = Data(try routineJSON(plan.payload()).utf8)
+        let source = id()
+        func run() async throws -> Data {
+            let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() },
+                provider: "apple_on_device", agent: { _, _ in
+                    try routineAgentResult(Data(#"{"result":"Hello","data":"hello"}"#.utf8))
+                })
+            return try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
+                localDevice: device, fx: signedWorker()).run(edition: edition, occurrence: source, inputs: Data("{}".utf8))
+        }
+        let output = try await run()
+        XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":"HELLO"}"#)
+        do { _ = try await run(); XCTFail("replayed") } catch RoutineError.staleVersion {}
+        let claims = await server.claims
+        XCTAssertEqual(claims, 1)
+        XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))
+    }
+
+    func testTriggersAndConditions() throws {
+        let actor = id(), parent = id()
+        var spec = draft()
+        spec.triggers = [.init(kind: .api, source: actor, version: nil), .init(kind: .routine, source: parent, version: nil)]
+        let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let roundTrip = try RoutinePlan(edition: Data(routineJSON(plan.payload()).utf8), scope: scope)
+        let event = id()
+        func key(_ source: String, _ path: [String]) throws -> String {
+            try RoutineInvocation(kind: path.isEmpty ? .api : .routine, source: source, event: event, version: nil,
+                scope: scope, device: device, inputs: Data(), ancestors: path)
+                .occurrence(plan: roundTrip, expected: scope, machine: device)
+        }
+        XCTAssertEqual(try key(actor, []), try key(actor, []))
+        XCTAssertThrowsError(try key(id(), []))
+        XCTAssertThrowsError(try key(parent, [scope.routine, parent]))
+        XCTAssertThrowsError(try key(parent, [parent, parent]))
+        XCTAssertThrowsError(try key(parent, (0..<7).map { _ in id() } + [parent]))
+        for kind in [RoutineAction.Kind.document, .html_artefact, .napplet, .file_data] {
+            let action = RoutineAction(kind: kind, target: id(), revision: 1, whenTrue: "ok")
+            try action.checkCondition(Data(#"{"ok":true}"#.utf8))
+            XCTAssertThrowsError(try action.checkCondition(Data(#"{"ok":1}"#.utf8)))
+            XCTAssertThrowsError(try action.checkCondition(Data(#"{"ok":false}"#.utf8)))
+        }
+    }
+}
+
+private struct FixtureActions: RoutineActionDriver {
+    let next: ManualRoutine
+    let edition: Data
+    let asset: Data
+    func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+              inputs: Data) throws -> (target: String, revision: Int, result: RoutineResult) {
+        (action.target, action.revision, try action.decode(asset, scope: scope, inputs: inputs))
+    }
+    func child(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+               step: String) -> (engine: ManualRoutine, edition: Data) { (next, edition) }
+}
+
+extension RoutineEngineTests {
+    func testMappedReadAndChildWithOnePermit() async throws {
+        let pool = AgentCapacityPool()
+        var settings = AgentCapacity()
+        settings.agents = 1
+        settings.reserved = 0
+        try pool.configure(settings)
+        let parentID = id(), file = id()
+        let raw = Data(#"{"value":"hello"}"#.utf8)
+        let asset: RoutineObject = [
+            "file": ["id": file, "workspace_id": workspace, "channel_id": channel, "row_version":"2"],
+            "object": ["encoding":"base64","base64_data":raw.base64EncodedString(),"sha256_hex":SHA256Hex.of(raw)]
+        ]
+        let bytes = Data(try routineJSON(asset).utf8)
+        let childDraft = RoutineDraft(base: nil, name: "Child", summary: "Pass through", device: device,
+            inputs: ["word"], outputs: ["answer":"ask.data"], steps: [
+                .init(key: "ask", title: "Ask", prompt: "Echo", dependencies: [], permissions: [],
+                      inputs: ["word":"input.word"])
+            ], triggers: [.init(kind: .routine, source: parentID, version: nil)])
+        let child = try RoutinePlan(childDraft, channel: channel, agent: npub(4), proposed: true)
+        let spec = RoutineDraft(base: .init(routine: parentID, version: id(), number: 1),
+            name: "Parent", summary: "Read field", device: device, inputs: ["key"], outputs: ["answer":"call.data"],
+            steps: [
+                .init(key: "get", title: "Read", prompt: "Select field", dependencies: [],
+                      permissions: ["file_data.read"], inputs: ["field":"input.key"],
+                      action: .init(kind: .file_data, target: file, revision: 2)),
+                .init(key: "call", title: "Child", prompt: "Echo", dependencies: ["get"],
+                      permissions: ["routine.invoke"], inputs: ["word":"get.data"],
+                      action: .init(kind: .trigger_routine, target: child.routine, revision: child.number,
+                                    edition: child.version, digest: try child.digest()))
+            ])
+        let parent = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+        let point = P256.Signing.PrivateKey().publicKey.x963Representation
+        func engine(_ plan: RoutinePlan, actions: FixtureActions?) throws -> ManualRoutine {
+            let launch = try RoutineLaunch(origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
+                app: npub(2), channel: channel, owner: npub(3), executor: npub(4), point: point.hexString,
+                fingerprint: SHA256Hex.of(point), routine: plan.routine, binding: device, decision: id(),
+                version: plan.version, grant: id(), digest: plan.digest(), creator: id(), reviewer: id(),
+                edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+            let server = LedgerFixture(launch.scope)
+            let ledger = RoutineLedger(scope: launch.scope, executorID: server.executor,
+                query: { try await server.query($0) }, transition: { try await server.send($0,$1,$2) })
+            let driver = LedgerRoutineDriver(ledger: ledger, authority: { launch.review }, actions: actions,
+                provider: nil, agent: { _, args in
+                    XCTAssertEqual(String(decoding: args, as: UTF8.self), #"{"word":"hello"}"#)
+                    return RoutineResult(result: "Echo", data: Data(#""hello""#.utf8))
+                })
+            return ManualRoutine(pool: pool, driver: driver, scope: launch.scope, localDevice: device)
+        }
+        let next = try engine(child, actions: nil)
+        let actions = FixtureActions(next: next, edition: Data(try routineJSON(child.payload()).utf8), asset: bytes)
+        let runner = try engine(parent, actions: actions)
+        let stale = RoutineAction(kind: .file_data, target: file, revision: 3)
+        XCTAssertThrowsError(try stale.decode(bytes, scope: runner.scope, inputs: Data("{}".utf8)))
+        let output = try await runner.run(edition: Data(routineJSON(parent.payload()).utf8),
+            occurrence: id(), inputs: Data(#"{"key":"value"}"#.utf8))
+        XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":{"answer":"hello"}}"#)
+    }
+}

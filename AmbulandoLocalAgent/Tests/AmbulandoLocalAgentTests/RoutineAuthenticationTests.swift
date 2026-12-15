@@ -52,6 +52,41 @@ struct RoutineAuthenticationTests {
                            currentHead: head, now: { time })
     }
 
+    @Test func enrollmentAndInlineCompletion() throws {
+        let s = try scope()
+        let point = try Device().signer.publicKey.x963Representation
+        let enroll = RoutineEnrollment(service: s.service, workspace: s.workspace, app: s.app,
+            signer: s.owner, channel: s.channel, actor: id(8), fingerprint: s.fingerprint)
+        let body = try enroll.body(point: point) { challenge in
+            #expect(challenge.intent["action"] == "enroll")
+            #expect(challenge.intent["public_key"] == point.hexString)
+            #expect(String(decoding: challenge.message, as: UTF8.self).contains(s.owner))
+            return try Device().prove(challenge)
+        }
+        let wire = try #require(JSONSerialization.jsonObject(with: body) as? RoutineObject)
+        #expect((wire["proof"] as? RoutineObject)?["device_suite"] as? String == InstallationChallenge.suite)
+        #expect(throws: Error.self) {
+            try enroll.body(point: Device(key: 6).signer.publicKey.x963Representation) { _ in Data() }
+        }
+        let inline = Data(#"{"outputs":{"answer":"HELLO"},"steps":{}}"#.utf8)
+        let operation = RoutineOperation.complete(resultSHA256: SHA256Hex.of(inline))
+        func submit(_ data: Data) throws -> RoutineAuthorization {
+            try RoutineAuthentication.offline(scope: s, head: lease).authorize(
+                operation, occurrence: id(8), requested: s, inline: data, installation: Device(),
+                executor: { try sign($0, 4) },
+                consent: { .init(scope: s, operation: operation, occurrence: id(8)) },
+                currentHead: { lease }, now: { 1000 })
+        }
+        let completion = try submit(inline)
+        let payload = try #require(JSONSerialization.jsonObject(with: completion.body) as? RoutineObject)
+        let result = try #require(payload["result"] as? RoutineObject)
+        #expect(try Data(routineJSON(result).utf8) == inline)
+        let event = try JSONDecoder().decode(NostrEvent.self, from: #require(Data(base64Encoded: String(completion.authorization.dropFirst(6)))))
+        #expect(NostrSerialization.verify(event))
+        #expect(event.tags.contains(["payload", SHA256Hex.of(completion.body)]))
+        #expect(throws: Error.self) { try submit(Data("{}".utf8)) }
+    }
+
     @Test func signedBytesAndReplay() throws {
         let s = try scope()
         let auth = RoutineAuthentication.offline(scope: s, head: ready)

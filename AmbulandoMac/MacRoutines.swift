@@ -33,6 +33,9 @@ struct MacRoutines: View {
   @State private var refresh = UUID()
   @State private var busy = true
   @State private var notice = ""
+  @State private var setup = false
+  @State private var ledgerPages: [String: CoreJSON] = [:]
+  @State private var historyError = ""
   @State private var downloading: String?
 
   var body: some View {
@@ -64,7 +67,8 @@ struct MacRoutines: View {
         Button("Recent Runs") { select(true) }.disabled(recent && run == nil)
           .accessibilityIdentifier("routines.recent")
         Spacer()
-        Label("Execution disabled", systemImage: "pause.circle").foregroundStyle(.secondary)
+        Button("Machine setup") { setup = true }
+        Label("Verified machines only", systemImage: "lock").foregroundStyle(.secondary)
       }
       Divider()
       if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
@@ -87,6 +91,12 @@ struct MacRoutines: View {
     }
     .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(Amb.background)
+    .sheet(isPresented: $setup) {
+      MachineSetup(model: model, channel: chat?.channelId ?? routine?["container_id"]?.text)
+    }
+    .task(id: recent) {
+      if recent, let library { await ledgerHistory(library) }
+    }
     .task(id: refresh) { await load() }
     .alert(
       "Approve this exact version?",
@@ -99,7 +109,7 @@ struct MacRoutines: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: { proposal in
-      Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)\nExecution remains disabled.")
+      Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)\nRunning requires separate consent.")
     }
   }
 
@@ -112,6 +122,7 @@ struct MacRoutines: View {
   private func load() async {
     busy = true
     library = nil
+    ledgerPages = [:]
     notice = ""
     let pending = approval
     approval = nil
@@ -136,7 +147,7 @@ struct MacRoutines: View {
       }
       if let pending {
         _ = try await runtime.routineLibrary(approving: pending, validate: validator)
-        notice = "Approval recorded. Execution remains disabled."
+        notice = "Approval recorded. Running requires separate consent."
       }
       let fresh = try await runtime.routineLibrary(validate: validator)
       guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope,
@@ -151,6 +162,8 @@ struct MacRoutines: View {
         run = fresh.runs.first { $0.key == old.key && $0["container_id"] == old["container_id"] }
       }
       library = fresh
+      busy = false
+      if recent { await ledgerHistory(fresh) }
     } catch {
       guard !Task.isCancelled else { return }
       if pending == nil {
@@ -170,13 +183,64 @@ struct MacRoutines: View {
     }
   }
 
+  private func ledgerHistory(_ data: RoutineLibrary, more: String? = nil) async {
+    guard let scope = model.selectedWorkspaceBoundary,
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
+      let runtime = target.typed else { return }
+    let channels = Set(data.rows["routines", default: []].compactMap { $0["container_id"]?.text })
+    historyError = ""
+    for channel in channels.sorted() where (chat == nil || channel == chat?.channelId)
+      && (more == nil || more == channel) {
+      let previous = more == nil ? nil : ledgerPages[channel]
+      do {
+        let page = try await runtime.routineHistory(channel: channel, cursor: previous?["next_cursor"]?.text)
+        guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope, recent else { return }
+        ledgerPages[channel] = .object([
+          "items": .array((previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])),
+          "next_cursor": page["next_cursor"] ?? .null
+        ])
+      } catch {
+        if !Task.isCancelled { historyError = "Some execution history is unavailable." }
+      }
+    }
+  }
+
+  @ViewBuilder private func ledgerList(_ data: RoutineLibrary) -> some View {
+    if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
+    ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
+      let items = ledgerPages[channel]?["items"]?.values ?? []
+      ForEach(items.indices, id: \.self) { index in
+        let item = items[index]
+        if let record = item["admission"] {
+          let name = data.proposals[record.label("version_id")]?.payload.label("name") ?? record.label("subject_id")
+          let state = item["completion"]?.text != nil ? "Completed" : item["claim_id"]?.text != nil ? "Claimed" : "Admitted"
+          DisclosureGroup(name + " · " + state + " · " + record.stamp("recorded_at")) {
+            VStack(alignment: .leading) {
+              Text(record.label("kind") + " · " + record.label("occurrence_id"))
+              if let parent = item["parent_occurrence_id"]?.text { Text("Parent run " + parent) }
+              if let result = item["result"], result != .null {
+                Text(verbatim: result.json).font(.body.monospaced())
+              }
+            }.textSelection(.enabled)
+          }
+        }
+      }
+      if ledgerPages[channel]?["next_cursor"]?.text != nil {
+        Button("Earlier runs") { Task { await ledgerHistory(data, more: channel) } }
+      }
+    }
+  }
+
   @ViewBuilder private func overview(_ data: RoutineLibrary) -> some View {
     let items = data.rows["routines", default: []].filter {
       chat == nil || $0.label("container_id") == chat?.channelId
     }
     let runs = data.runs.filter { chat == nil || $0.label("container_id") == chat?.channelId }
     if recent {
-      runList(runs, data)
+      ledgerList(data)
+      if !runs.isEmpty || ledgerPages.values.allSatisfy({ $0["items"]?.values?.isEmpty != false }) {
+        runList(runs, data)
+      }
     } else if items.isEmpty {
       Text("No visible Routines. Ask an agent in chat to propose one.").foregroundStyle(.secondary)
     } else {
@@ -286,7 +350,7 @@ struct MacRoutines: View {
     VStack(alignment: .leading, spacing: 9) {
       Text(verbatim: "\(p.label("name")) · v\(p.label("version_no"))").font(.headline)
       Text(verbatim: schedule(p))
-      Text("Execution disabled · No automatic failover. Changing the schedule or machine requires fresh review.").font(.callout)
+      Text("No automatic failover. Changing the schedule or machine requires fresh review.").font(.callout)
       Text(verbatim: p.label("summary"))
       machine(p.label("assigned_device_id"), data)
       Text(
@@ -297,6 +361,10 @@ struct MacRoutines: View {
       Text("Inputs  \(p.label("inputs_json"))")
       Text("Outputs  \(p.label("outputs_json"))")
       Text("Permissions  \(p["permissions"]?.json ?? "Unavailable")").bold()
+      ForEach(p["triggers"]?.values ?? [], id: \.json) { trigger in
+        Text(verbatim: trigger.label("kind") + "  " + trigger.label("config_json"))
+      }
+      Text("Approval covers all listed effects. A changed target, condition or trigger needs a new approval.")
       ForEach(p["steps"]?.values ?? [], id: \.stepKey) { step in
         GroupBox {
           VStack(alignment: .leading, spacing: 6) {
@@ -306,6 +374,14 @@ struct MacRoutines: View {
             )
             if let config = try? CoreJSON.parse(Data(step.label("config_json").utf8)) {
               Text(verbatim: config.label("prompt"))
+              if config.label("provider") == "apple_on_device" {
+                Text("Apple on-device model · Requires macOS 26 and available Apple Intelligence · No tools")
+              }
+              if let action = config["action"] {
+                Text(action.label("kind") == "trigger_routine" ? "Invoke approved child" : "Read pinned revision").bold()
+                Text(verbatim: action.json).font(.body.monospaced())
+                if let flag = action["whenTrue"]?.text { Text("Requires true input " + flag) }
+              }
               if step.label("kind") == "function" {
                 Text(verbatim: "Fx v1 · " + config.label("sha256")).font(.caption.monospaced())
                 Text(verbatim: step.label("function_source")).font(.body.monospaced())
@@ -320,6 +396,7 @@ struct MacRoutines: View {
       DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
       if let decision = proposal.decision {
         Text("Approval recorded · \(decision)")
+        RoutineRunPanel(model: model, proposal: proposal).id(proposal.version)
       } else if !proposal.canApprove {
         Text(
           "Approval unavailable. Requires the latest proposal and a separate authorised human reviewer."
@@ -464,4 +541,304 @@ struct MacRoutines: View {
 
 extension CoreJSON {
   fileprivate var stepKey: String { label("step_key") }
+}
+
+private struct MachineSetup: View {
+  let model: AppModel
+  let channel: String?
+  @Environment(\.dismiss) private var dismiss
+  @State private var fingerprint = ""
+  @State private var comparison = ""
+  @State private var executor = ""
+  @State private var reviewer = ""
+  @State private var granting = false
+  @State private var message = ""
+  @State private var creating = false
+  @State private var enrolling = false
+  @State private var working = false
+  @State private var attempted = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Text("Routine machine setup").font(.title2.bold())
+      Text("This Mac uses a Secure Enclave key. Creating a key does not enrol this machine or approve a Routine.")
+      if fingerprint.isEmpty {
+        Button("Create installation key…") { creating = true }
+      } else {
+        Text("p256-sha256-v2").bold()
+        Text(verbatim: fingerprint).font(.body.monospaced()).textSelection(.enabled)
+        if let channel, let scope = model.selectedWorkspaceBoundary {
+          Text(verbatim: scope.origin + "\nWorkspace " + scope.workspaceId + "\nChannel " + channel)
+          TextField("Executor agent npub", text: $executor)
+          TextField("Full SHA-256 from independent verification", text: $comparison)
+          Button("Enrol this Mac…") { enrolling = true }
+            .disabled(comparison != fingerprint || executor.isEmpty || attempted)
+            .confirmationDialog("Enrol this machine for " + executor + " in channel " + channel + "?",
+              isPresented: $enrolling) {
+              Button("Enrol machine") { enroll(channel, scope) }
+            }
+        } else { Text("Open Routines in the target channel to enrol this Mac.") }
+      }
+      if let channel, let scope = model.selectedWorkspaceBoundary {
+        Divider()
+        Text("Channel reviewer").font(.headline)
+        Text("A custodian can grant another human permission to approve Routines in this channel.")
+        TextField("Reviewer npub", text: $reviewer)
+        Button("Grant reviewer access…") { granting = true }
+          .disabled(reviewer.isEmpty || reviewer == scope.signerNpub)
+          .confirmationDialog("Allow " + reviewer + " to approve Routines in channel " + channel + "?",
+            isPresented: $granting) {
+            Button("Grant access") {
+              guard let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+                target.boundary == scope, target.isCurrent, let runtime = target.typed else { return }
+              working = true
+              Task {
+                defer { working = false }
+                do {
+                  try await runtime.grantRoutineReview(channel: channel, reviewer: reviewer)
+                  message = "Reviewer grant verified. The reviewer can now inspect proposals in this channel."
+                } catch { message = "Grant unconfirmed. Check current access before retrying." }
+              }
+            }
+          }
+      }
+      Text(verbatim: message).textSelection(.enabled)
+      Button("Done") { dismiss() }
+    }.disabled(working).padding(24).frame(width: 560)
+      .interactiveDismissDisabled(working)
+      .task { await inspect(false) }
+      .confirmationDialog("Create a non-exportable installation key on this Mac?", isPresented: $creating) {
+        Button("Create key") { Task { await inspect(true) } }
+      }
+  }
+
+  private func inspect(_ create: Bool) async {
+    working = true
+    defer { working = false }
+    fingerprint = await RoutineSetup.fingerprint(create: create) ?? ""
+    message = fingerprint.isEmpty
+      ? "No accessible key. Check the signed Release app, Routine service profile and unlocked Secure Enclave." : ""
+  }
+
+  private func enroll(_ channel: String, _ scope: WorkspaceBoundary) {
+    guard !attempted, comparison == fingerprint, !fingerprint.isEmpty, model.selectedWorkspaceBoundary == scope,
+      let service = model.connection?.towerNpub, let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+      target.isCurrent, let runtime = target.typed else { message = "Check the active workspace and service."; return }
+    attempted = true
+    working = true
+    let digest = fingerprint
+    Task {
+      defer { working = false }
+      do {
+        let id = try await runtime.enrollRoutineMachine(channel: channel, agent: executor, fingerprint: digest) { actor in
+          try await RoutineSetup.enrollment(.init(service: service, workspace: scope.workspaceId, app: scope.appNpub,
+            signer: scope.signerNpub, channel: channel, actor: actor, fingerprint: digest))
+        }
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        message = "Verified binding " + id + ". Use it as the assigned device in a new proposal."
+      } catch { message = "Enrolment unconfirmed. Check the binding with the custodian before retrying." }
+    }
+  }
+}
+
+@MainActor
+enum MacRoutineExecution {
+  static let validator: RoutineLibrary.Validator = {
+    try RoutineEditionReview.validate($0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
+  }
+
+  static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
+                     inputs: Data, source: String, assigning: Bool = false,
+                     trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
+                     sourceVersion: String? = nil) async throws -> Data {
+    let scope = target.boundary
+    guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
+      let service = target.entry.connection.towerNpub, proposal.decision != nil
+    else { throw FreshCoreError("workspace_unavailable") }
+    let record = try await runtime.routineExecution(proposal, assigning: assigning, validate: validator)
+    if assigning { return Data() }
+    guard let binding = record["binding"], let digest = await RoutineSetup.fingerprint(create: false),
+      digest == binding["verified_fingerprint"]?.text, target.isCurrent, model.isUnlocked,
+      model.agentAccount != nil else { throw FreshCoreError("binding_mismatch") }
+    try Task.checkCancellation()
+    func prepare(_ proposal: RoutineProposal, _ record: CoreJSON, depth: Int) async throws -> RoutineLaunch {
+      guard depth < 8, let decision = proposal.decision, let binding = record["binding"],
+        binding["verified_fingerprint"]?.text == digest else { throw FreshCoreError("binding_mismatch") }
+      var request = try RoutineLaunch(origin: scope.origin, service: service, workspace: scope.workspaceId,
+      app: scope.appNpub, channel: proposal.channel, owner: scope.signerNpub, executor: record.label("agent"),
+      point: binding.label("public_key"), fingerprint: digest, routine: proposal.payload.label("routine_id"),
+      binding: binding.label("binding_id"), decision: decision, version: proposal.version, grant: record.label("grant"),
+      digest: proposal.digest, creator: record.label("creator"), reviewer: record.label("reviewer"),
+      edition: proposal.payload.canonicalData(), inputs: inputs, source: source,
+      trigger: depth == 0 ? trigger : "manual", subject: subject, sourceVersion: sourceVersion, slot: depth == 0 ? slot : nil)
+      for step in proposal.payload["steps"]?.values ?? [] where step.label("kind") == "trigger_routine" {
+        let config = try CoreJSON.parse(Data(step.label("config_json").utf8))
+        let library = try await runtime.routineLibrary(validate: validator)
+        guard let child = library.proposals[config.label("child_version_id")],
+          child.channel == proposal.channel, child.digest == config["action"]?["digest"]?.text
+        else { throw FreshCoreError("child_unavailable") }
+        let pins = try await runtime.routineExecution(child, assigning: false, validate: validator)
+        request.children.append(try await prepare(child, pins, depth: depth + 1))
+      }
+      return request
+    }
+    let request = try await prepare(proposal, record, depth: 0)
+    guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
+    return try await RoutineSetup.execute(request)
+  }
+}
+
+private struct RoutineRunPanel: View {
+  let model: AppModel
+  let proposal: RoutineProposal
+  @State private var inputs = "{}"
+  @State private var assigning = false
+  @State private var running = false
+  @State private var working = false
+  @State private var status = ""
+  @State private var attempted = false
+  @State private var watch = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Run on this Mac").font(.headline)
+      Text("Requires a signed Release build, verified binding and running local agent. Pi uses the configured OpenRouter model. Apple on-device steps require macOS 26 and Apple Intelligence. No agent tools.")
+      TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
+      HStack {
+        Button("Assign approved edition…") { assigning = true }
+          .confirmationDialog("Create the initial assignment for this approved edition?", isPresented: $assigning) {
+            Button("Assign") { execute(true) }
+          }
+        Button("Run once…") { running = true }.disabled(attempted)
+          .confirmationDialog("Run this edition and store the inputs and results in this channel?", isPresented: $running) {
+            Button("Run once") { execute(false) }
+          } message: { Text(verbatim: proposal.digest + "\n" + inputs) }
+      }
+      if let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
+        ["schedule", "api", "nstack_event"].contains($0.label("kind"))
+      }) == true {
+        let key = scope.id + proposal.digest
+        let watches = MacRoutineWatches.shared
+        if watches.active(key) {
+          Button("Stop automatic runs") { watches.stop(key) }
+          Text(watches.messages[key] ?? "Checking access…")
+        } else {
+          Button("Enable automatic runs…") { watch = true }
+            .confirmationDialog("Allow this approved edition to run its listed triggers until lock or quit?",
+              isPresented: $watch) {
+              Button("Enable on this Mac") { watches.start(proposal, model: model, key: key) }
+            }
+        }
+      }
+      if working { ProgressView() }
+      if !status.isEmpty { Text(verbatim: status).textSelection(.enabled) }
+    }.disabled(working)
+  }
+
+  private func execute(_ assign: Bool) {
+    guard let scope = model.selectedWorkspaceBoundary,
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId) else { return }
+    working = true
+    let source = UUID().uuidString.lowercased()
+    if !assign { attempted = true }
+    Task {
+      defer { working = false }
+      do {
+        let result = try await MacRoutineExecution.launch(proposal, target: target, model: model,
+          inputs: Data(inputs.utf8), source: source, assigning: assign)
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        status = assign ? "Assignment verified." : "Stored result\n" + String(decoding: result, as: UTF8.self)
+      } catch {
+        status = assign ? "Assignment unconfirmed. Check custodian access and any existing assignment."
+          : "Run unconfirmed. Check Recent Runs before starting another run. Source " + source
+      }
+    }
+  }
+}
+
+/// Automation consent lives only for this unlocked session. The server's
+/// admission key survives process restarts and is checked before any work.
+@MainActor @Observable
+final class MacRoutineWatches {
+  static let shared = MacRoutineWatches()
+  private var watches = [String: Task<Void, Never>]()
+  private(set) var messages = [String: String]()
+
+  func active(_ key: String) -> Bool { watches[key] != nil }
+
+  func stop(_ key: String) {
+    watches.removeValue(forKey: key)?.cancel()
+    messages[key] = nil
+  }
+
+  func stopAll() {
+    for key in Array(watches.keys) { stop(key) }
+  }
+
+  func start(_ proposal: RoutineProposal, model: AppModel, key: String) {
+    guard let scope = model.selectedWorkspaceBoundary,
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
+      let runtime = target.typed, let service = target.entry.connection.towerNpub,
+      !active(key) else { return }
+    let start = Date()
+    let triggers = proposal.payload["triggers"]?.values ?? []
+    watches[key] = Task {
+      var cursor = start
+      var seen = Set<String>()
+      while !Task.isCancelled && model.isUnlocked && target.isCurrent {
+        do {
+          for trigger in triggers {
+            try Task.checkCancellation()
+            let kind = trigger.label("kind")
+            let raw = Data(trigger.label("config_json").utf8)
+            let config = try CoreJSON.parse(raw)
+            var source = UUID().uuidString.lowercased()
+            var slot: Date?
+            switch kind {
+            case "api": break
+            case "schedule":
+              guard let due = try RoutineWake.due(config: raw, cursor: cursor, now: Date()) else { continue }
+              slot = due
+              source = try RoutineWake.source(origin: scope.origin, service: service, workspace: scope.workspaceId,
+                app: scope.appNpub, channel: proposal.channel, routine: proposal.payload.label("routine_id"),
+                version: proposal.version, slot: due)
+            case "nstack_event":
+              var pageCursor: String?
+              var event: String?
+              repeat {
+                let page = try await runtime.routineHistory(channel: proposal.channel, cursor: pageCursor)
+                for item in page["items"]?.values ?? [] {
+                  guard let admission = item["admission"], let time = ChatTime.date(admission.label("recorded_at")),
+                    time >= start, admission["subject_id"] == config["subject_id"],
+                    admission["version_id"] == config["version_id"],
+                    let id = item["completion"]?.text, !seen.contains(id) else { continue }
+                  event = id
+                }
+                pageCursor = page["next_cursor"]?.text
+                if let last = page["items"]?.values?.last?["admission"],
+                   let date = ChatTime.date(last.label("recorded_at")), date < start { break }
+                try Task.checkCancellation()
+              } while pageCursor != nil && event == nil
+              guard let event else { continue }
+              source = event
+            default: continue
+            }
+            _ = try await MacRoutineExecution.launch(proposal, target: target, model: model,
+              inputs: Data("{}".utf8), source: source, trigger: kind, slot: slot,
+              subject: config[kind == "api" ? "actor_id" : "subject_id"]?.text,
+              sourceVersion: config["version_id"]?.text)
+            if let slot { cursor = slot }
+            if kind == "nstack_event" { seen.insert(source) }
+          }
+          try Task.checkCancellation()
+          messages[key] = "Listening on this Mac until stopped, locked or quit."
+        } catch {
+          if Task.isCancelled { return }
+          messages[key] = "Waiting for verified access. Check Recent Runs for interrupted work."
+        }
+        do { try await Task.sleep(for: .seconds(30)) } catch { return }
+      }
+      if !Task.isCancelled { stop(key) }
+    }
+  }
 }

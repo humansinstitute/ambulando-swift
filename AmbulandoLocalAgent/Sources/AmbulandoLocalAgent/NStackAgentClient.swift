@@ -856,3 +856,86 @@ extension NStackAgentClient {
                                 "state":plan.proposed ? "proposed" : "draft", "payload_sha256":try plan.digest()])
     }
 }
+
+extension NStackAgentClient {
+    func ledger(_ scope: RoutineAuthority, executorID: String, binding: WorkspaceEnrollmentBinding,
+                current: @escaping @Sendable () throws -> Bool,
+                authorize: @escaping @Sendable (RoutineConsent, RoutineAuthority.Head, Data?) throws -> RoutineAuthorization
+    ) -> RoutineLedger {
+        RoutineLedger(scope: scope, executorID: executorID, query: { action in
+            try await self.ledgerExchange(scope, binding: binding, current: current, action: action)
+        }, transition: { consent, head, inline in
+            guard consent.scope == scope, try current() else { throw RoutineError.unsupportedAuthority }
+            let auth = try authorize(consent, head, inline)
+            return try await self.ledgerExchange(scope, binding: binding, current: current, authorization: auth)
+        })
+    }
+
+    private func ledgerExchange(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+        current: @Sendable () throws -> Bool, action: LedgerQuery? = nil,
+        authorization: RoutineAuthorization? = nil) async throws -> Data {
+        try Task.checkCancellation()
+        guard try current(), binding.enabled, scope.executor == identity.npub, binding.agentNpub == identity.npub,
+              scope.origin == binding.origin, scope.workspace == binding.workspaceId, scope.app == binding.appNpub
+        else { throw RoutineError.unsupportedAuthority }
+        let base = "/api/v5/workspaces/\(scope.workspace)/apps/\(scope.app)"
+        let state = try await routineRequest(binding,
+            path: "/api/v4/flightdeck-pg/workspaces/\(scope.workspace)/encryption/state", current: current)
+        guard state["workspace_id"] as? String == scope.workspace, state["mode"] as? String == "standard"
+        else { throw RoutineError.unsupportedAuthority }
+        try RoutineTool.verifyProfile(await routineRequest(binding, path: base + "/capabilities", current: current))
+        var request: URLRequest
+        if let action {
+            request = try identity.ledgerRequest(action, scope: scope, binding: binding)
+        } else if let authorization, authorization.url == (try LedgerQuery.inspect.request(scope)).0 {
+            request = URLRequest(url: authorization.url)
+            request.httpMethod = "POST"
+            request.httpBody = authorization.body
+            request.setValue(authorization.authorization, forHTTPHeaderField: "Authorization")
+        } else { throw RoutineError.unsupportedAuthority }
+        request.setValue("6", forHTTPHeaderField: "x-nstack-app-data-manifest-version")
+        request.setValue(scope.app, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        try Task.checkCancellation()
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let (data, response) = try await session.data(for: request, delegate: NoRedirectDelegate())
+        guard try current(), response.url == request.url, (response as? HTTPURLResponse)?.statusCode == 200,
+              data.count <= 1048576 else { throw RoutineError.writeUnconfirmed }
+        return data
+    }
+}
+
+extension NStackAgentClient {
+    func routineActor(_ binding: WorkspaceEnrollmentBinding, scope: RoutineAuthority) async throws -> String {
+        let discovery = try await discover(origin: binding.origin)
+        guard discovery.originMatchesRequested, discovery.towerNpub == scope.service,
+              binding.agentNpub == scope.executor, identity.npub == scope.executor,
+              binding.workspaceId == scope.workspace, binding.appNpub == scope.app,
+              binding.origin == scope.origin, binding.enabled else { throw RoutineError.unsupportedAuthority }
+        let data = try await executeJSON(binding: binding, method: "GET",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(scope.workspace)/me")
+        guard let response = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+              let actor = response["actor"] as? RoutineObject, actor["npub"] as? String == scope.executor,
+              let id = (actor["actor_id"] ?? actor["id"]) as? String, isLowercaseUUID(id)
+        else { throw RoutineError.unsupportedAuthority }
+        return id
+    }
+}
+
+extension NStackAgentClient {
+    func routineAsset(_ action: RoutineAction, scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                      current: @Sendable () throws -> Bool) async throws -> Data {
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let request = try identity.assetRequest(action, scope: scope, binding: binding)
+        let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())
+        guard response.url == request.url, (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= 131072 else { throw RoutineError.invalidResult }
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < 131072 else { throw RoutineError.invalidResult }
+            data.append(byte)
+        }
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        return data
+    }
+}

@@ -525,6 +525,9 @@ async function executeRun(spec, gatewayPort) {
         'Routine arguments are {name,summary,device (assigned lowercase UUID),inputs:[name],outputs:{name:"step.result"},',
         'steps:[{key,title,prompt,dependencies:[key],permissions:[verb],inputs:{name:"input.name" or "dependency.data"}}]}.',
         'Use lowercase identifiers. For a local Fx step add functionSource, a compact sorted JSON string e.g. {"input":"text","label":"Result","operation":"uppercase"} with matching inputs and empty permissions. Operations are uppercase, lowercase or count. The prompt describes intent only. Validate locally. Draft or propose only on request.',
+        'Use the verified installation binding UUID as device. Only on explicit request add provider:"apple_on_device" for a tool-free macOS 26 agent with empty permissions. The agent returns JSON {result,data}.',
+        'Optional step action:{kind,target,revision,whenTrue?}. Read kinds document,html_artefact,napplet,file_data need exactly <kind>.read. target is a UUID. whenTrue names a mapped boolean input. trigger_routine needs routine.invoke plus edition UUID and digest inside action.',
+        'Optional triggers:[{kind,source,version?}]. api source is caller actor UUID. nstack_event source is completed Routine UUID with version UUID and no inputs. routine source is parent Routine UUID.',
         'Channel readers can see proposals. For edits include returned base {routine,version,number} and full replacement.',
         'No approval or execution. If a write is unconfirmed, do not retry automatically.',
       ].join(' '),
@@ -564,6 +567,7 @@ async function executeRun(spec, gatewayPort) {
     }))],
     hooks: [hook(ToolTask, {
       beforeTool: (call) => {
+        if (spec.routineOnly === true) { toolStats.blocked += 1; return { block: "Routine tools are disabled." }; }
         inactivity.progress();
         const block = turn?.beforeTool(call);
         if (block) return block;

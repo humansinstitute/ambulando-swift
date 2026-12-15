@@ -57,12 +57,9 @@ struct ScheduledRoutine: Sendable {
         // Independent of process, wake time, lease, grant and delivery attempts.
         let identity = [scope.origin, scope.service, scope.workspace, scope.app, scope.channel,
                         scope.routine, scope.edition, "schedule", String(Int64(slot.timeIntervalSince1970))]
-        var bytes = Array(SHA256.hash(data: Data(try routineJSON(identity).utf8)).prefix(16))
-        bytes[6] = (bytes[6] & 0x0f) | 0x80 // UUIDv8
-        bytes[8] = (bytes[8] & 0x3f) | 0x80
-        let occurrence = bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        let occurrence = try routineOccurrence(identity)
         let engine = ManualRoutine(pool: pool, driver: driver, scope: scope, localDevice: device)
-        _ = try await engine.run(edition: edition, occurrence: occurrence.uuidString.lowercased(),
+        _ = try await engine.run(edition: edition, occurrence: occurrence,
                                  inputs: inputs, scheduledAt: slot)
     }
 }
@@ -95,5 +92,27 @@ extension LocalAgentRegistry {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
             }
         }
+    }
+}
+
+func routineOccurrence(_ identity: [String]) throws -> String {
+    var bytes = Array(SHA256.hash(data: Data(try routineJSON(identity).utf8)).prefix(16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x80 // UUIDv8
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let occurrence = bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    return occurrence.uuidString.lowercased()
+}
+
+public enum RoutineWake {
+    public static func due(config: Data, cursor: Date, now: Date) throws -> Date? {
+        let schedule = try JSONDecoder().decode(RoutineSchedule.self, from: config)
+        try schedule.validate()
+        return try schedule.due(after: cursor, now: now)
+    }
+
+    public static func source(origin: String, service: String, workspace: String, app: String,
+                              channel: String, routine: String, version: String, slot: Date) throws -> String {
+        try routineOccurrence([origin, service, workspace, app, channel, routine, version, "schedule",
+                               String(Int64(slot.timeIntervalSince1970))])
     }
 }

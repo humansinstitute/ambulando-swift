@@ -436,3 +436,55 @@ extension AgentSigningPolicy {
         return parts.count == 4 && parts[3] == "lease" && method.uppercased() == "POST"
     }
 }
+
+extension LocalAgentIdentity {
+    func ledgerRequest(_ action: LedgerQuery, scope: RoutineAuthority,
+                       binding: WorkspaceEnrollmentBinding) throws -> URLRequest {
+        guard npub == scope.executor, binding.enabled, binding.agentNpub == npub,
+              binding.origin == scope.origin, binding.appNpub == scope.app, binding.workspaceId == scope.workspace
+        else { throw RoutineError.unsupportedAuthority }
+        let (url, data) = try action.request(scope)
+        let tags = [["u", url.absoluteString], ["method", "POST"], ["payload", SHA256Hex.of(data)],
+                    ["nonce", try Self.randomNonceHex()]]
+        let event = try withSecretScalar {
+            try NostrSerialization.sign(template: .init(kind: 27235, tags: tags, content: ""), secretScalar: $0)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = data
+        request.setValue("Nostr " + (try JSONEncoder().encode(event)).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    func authorizeRoutine<Store: InstallationProver>(_ consent: RoutineConsent, head: RoutineAuthority.Head,
+        inline: Data?, installation: Store, currentConsent: () throws -> RoutineConsent?,
+        currentHead: () throws -> RoutineAuthority.Head) throws -> RoutineAuthorization {
+        guard npub == consent.scope.executor else { throw RoutineError.unsupportedAuthority }
+        return try RoutineAuthentication(scope: consent.scope, head: head).authorize(
+            consent.operation, occurrence: consent.occurrence, requested: consent.scope, inline: inline,
+            installation: installation, executor: { template in
+                try withSecretScalar { try NostrSerialization.sign(template: template, secretScalar: $0) }
+            }, consent: currentConsent, currentHead: currentHead)
+    }
+}
+
+extension LocalAgentIdentity {
+    func assetRequest(_ action: RoutineAction, scope: RoutineAuthority,
+                      binding: WorkspaceEnrollmentBinding) throws -> URLRequest {
+        guard action.kind != .trigger_routine, isLowercaseUUID(action.target), isLowercaseUUID(scope.workspace),
+              scope.executor == npub, binding.agentNpub == npub, binding.enabled, binding.origin == scope.origin,
+              binding.workspaceId == scope.workspace, binding.appNpub == scope.app,
+              let origin = URL(string: scope.origin), origin.scheme == "https",
+              try AgentSigningPolicy.normalizedOrigin(origin) == scope.origin else { throw RoutineError.unsupportedAuthority }
+        let path = action.kind == .document ? "docs/\(action.target)/body" : "files/\(action.target)/object"
+        let url = origin.appendingPathComponent("api/v4/flightdeck-pg/workspaces/\(scope.workspace)/" + path)
+        let tags = [["u", url.absoluteString], ["method", "GET"], ["nonce", try Self.randomNonceHex()]]
+        let event = try withSecretScalar {
+            try NostrSerialization.sign(template: .init(kind: 27235, tags: tags, content: ""), secretScalar: $0)
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Nostr " + (try JSONEncoder().encode(event)).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        request.setValue(scope.app, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
+        return request
+    }
+}

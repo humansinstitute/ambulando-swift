@@ -44,6 +44,7 @@ struct AmbulandoMacApp: App {
                 delegate.model.sceneDidBecomeActive()
             }
             .task(id: delegate.model.isUnlocked) {
+                if !delegate.model.isUnlocked { MacRoutineWatches.shared.stopAll() }
                 delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
             }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }

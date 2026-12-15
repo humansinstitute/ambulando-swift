@@ -44,8 +44,7 @@ struct RoutineReview: Sendable {
     }
 }
 
-/// No production adapter until a current, installation-bound claim and
-/// permission-restricted worker can be verified. Never fall back to chat.
+/// Every adapter must verify installation-bound authority. Never fall back to chat.
 protocol ManualRoutineDriver: Sendable {
     func review() async throws -> RoutineReview
     // Atomically enforce current assignment, decision, run limit and occurrence
@@ -60,19 +59,33 @@ protocol ManualRoutineDriver: Sendable {
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) async
 }
 
-struct ManualRoutine {
+struct ManualRoutine: Sendable {
     let pool: AgentCapacityPool
     let driver: any ManualRoutineDriver
     let scope: RoutineAuthority
     let localDevice: String
     var fx = FxWorker()
 
-    func run(edition: Data, occurrence: String, inputs: Data, scheduledAt: Date? = nil) async throws -> Data {
+    func run(edition: Data, occurrence: String, inputs: Data, scheduledAt: Date? = nil,
+             invocation: RoutineInvocation? = nil) async throws -> Data {
         let plan = try RoutinePlan(edition: edition, scope: scope)
         guard isLowercaseUUID(occurrence), inputs.count <= 16384,
             let values = try JSONSerialization.jsonObject(with: inputs) as? RoutineObject,
             Set(values.keys) == Set(plan.draft.inputs)
         else { throw RoutineError.invalidMapping }
+        if let invocation {
+            guard scheduledAt == nil, inputs == invocation.inputs,
+                  try invocation.occurrence(plan: plan, expected: scope, machine: localDevice) == occurrence,
+                  let adapter = driver as? any TriggerAdmission
+            else { throw RoutineError.unsupportedAuthority }
+            try await adapter.verify(invocation)
+        }
+        if let ledger = driver as? LedgerRoutineDriver {
+            guard plan.order.allSatisfy({ step in
+                if step.functionSource != nil || step.action != nil { return true }
+                return step.permissions.isEmpty && step.provider == ledger.provider
+            }) else { throw RoutineError.unsupportedAuthority }
+        }
         var results = [String: RoutineResult]()
         func mapped(_ mapping: [String: String]) throws -> Data {
             let fields: RoutineObject = try mapping.mapValues { path in
@@ -94,7 +107,17 @@ struct ManualRoutine {
         let key = [scope.origin, scope.service, scope.workspace, scope.app, scope.channel, scope.routine]
         try pool.reserveRun(key, maximum: plan.draft.schedule?.runs ?? 1)
         defer { pool.releaseRun(key) }
-        try await driver.begin(scope, occurrence: occurrence, inputs: inputs, scheduledAt: scheduledAt)
+        let sourceID = occurrence
+        let occurrence: String
+        if let invocation, let adapter = driver as? any TriggerAdmission {
+            occurrence = try await adapter.admit(invocation, occurrence: sourceID)
+        } else if let adapter = driver as? any LedgerAdmission {
+            occurrence = try await adapter.start(sourceID: sourceID, inputs: inputs, scheduledAt: scheduledAt)
+        } else {
+            occurrence = sourceID
+            try await driver.begin(scope, occurrence: occurrence, inputs: inputs, scheduledAt: scheduledAt)
+        }
+        guard isLowercaseUUID(occurrence) else { throw RoutineError.unsupportedAuthority }
         for step in plan.order {
             do {
                 let arguments = try mapped(step.inputs)
@@ -104,10 +127,11 @@ struct ManualRoutine {
                         scope.executor, scope.channel, scope.routine, occurrence,
                     ], interactive: false,
                     created: Date().timeIntervalSince1970)
-                try pool.submitRoutine(ticket, function: step.functionSource != nil)
-                defer { pool.finish(ticket) }
+                let waiting = step.action?.kind == .trigger_routine
+                if !waiting { try pool.submitRoutine(ticket, function: step.functionSource != nil) }
+                defer { if !waiting { pool.finish(ticket) } }
                 var permits = ticket.signal.stream.makeAsyncIterator()
-                guard await permits.next() != nil else { throw CancellationError() }
+                if !waiting { guard await permits.next() != nil else { throw CancellationError() } }
                 try await verify()
                 let lease = try await driver.claim(
                     .init(scope: scope, operation: .claim, occurrence: occurrence), step: step.key)
@@ -120,7 +144,10 @@ struct ManualRoutine {
                 try await verify()
                 try checkLease()
                 let result: RoutineResult
-                if let source = step.functionSource {
+                if let action = step.action {
+                    result = try await perform(action, step: step.key, inputs: arguments, lease: lease,
+                                               ancestors: invocation?.ancestors ?? [], occurrence: occurrence)
+                } else if let source = step.functionSource {
                     result = try await fx.execute(source, inputs: arguments, driver: driver,
                         scope: scope, lease: lease, step: step.key) {
                         try await verify()

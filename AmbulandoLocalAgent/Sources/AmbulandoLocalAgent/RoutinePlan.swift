@@ -36,6 +36,8 @@ struct RoutineDraft: Codable, Sendable {
         let key, title, prompt: String
         let dependencies, permissions: [String]
         let inputs: [String: String]
+        var provider: String? = nil
+        var action: RoutineAction? = nil
         var functionSource: String? = nil
     }
     let base: Base?
@@ -43,6 +45,7 @@ struct RoutineDraft: Codable, Sendable {
     let inputs: [String]
     let outputs: [String: String]
     let steps: [Step]
+    var triggers: [RoutineTrigger]? = nil
     var schedule: RoutineSchedule? = nil
 
     static func decode(_ data: Data) throws -> Self {
@@ -101,11 +104,23 @@ struct RoutinePlan: Sendable {
                 else { throw RoutineError.invalidDefinition }
                 return .init(
                     key: key, title: title, prompt: prompt, dependencies: deps, permissions: permissions,
-                    inputs: inputs, functionSource: step["kind"] as? String == "function" ? step["function_source"] as? String : nil)
+                    inputs: inputs,
+                    provider: config["provider"] as? String, action: try config["action"].map {
+                        try decoder.decode(RoutineAction.self, from: JSONSerialization.data(withJSONObject: $0))
+                    }, functionSource: step["kind"] as? String == "function" ? step["function_source"] as? String : nil)
             })
-        if let triggers = payload["triggers"] as? [RoutineObject], triggers.count == 2,
-            let config = triggers.last?["config_json"] as? String {
-            draft.schedule = try decoder.decode(RoutineSchedule.self, from: Data(config.utf8))
+        for trigger in (payload["triggers"] as? [[String: String]] ?? []).dropFirst() {
+            guard let config = trigger["config_json"] else { throw RoutineError.invalidDefinition }
+            if trigger["kind"] == "schedule" {
+                draft.schedule = try decoder.decode(RoutineSchedule.self, from: Data(config.utf8))
+            } else {
+                if draft.triggers == nil { draft.triggers = [] }
+                let fields = try decoder.decode([String: String].self, from: Data(config.utf8))
+                guard let kind = RoutineTrigger.Kind(rawValue: trigger["kind"] ?? ""),
+                      let source = fields[kind == .api ? "actor_id" : "subject_id"]
+                else { throw RoutineError.invalidDefinition }
+                draft.triggers?.append(.init(kind: kind, source: source, version: fields["version_id"]))
+            }
         }
         try self.init(
             draft, channel: channelID, agent: executor, proposed: true,
@@ -131,6 +146,12 @@ struct RoutinePlan: Sendable {
             else { throw RoutineError.staleVersion }
         }
         try draft.schedule?.validate()
+        if let triggers = draft.triggers {
+            guard !triggers.isEmpty, distinct(triggers.map { $0.kind.rawValue }),
+                triggers.allSatisfy({ isLowercaseUUID($0.source) &&
+                    ($0.kind == .nstack_event ? isLowercaseUUID($0.version ?? "") && draft.inputs.isEmpty : $0.version == nil) })
+            else { throw RoutineError.invalidDefinition }
+        }
         guard NostrKeys.isValidNpub(agent), isLowercaseUUID(channel), isLowercaseUUID(draft.device),
             valid(draft.name, 200), valid(draft.summary, 4000),
             (1...96).contains(draft.steps.count), distinct(draft.steps.map(\.key)),
@@ -162,6 +183,11 @@ struct RoutinePlan: Sendable {
                     $0.wholeMatch(of: /[a-z][a-z0-9_.]{0,127}/) != nil
                 })
             else { throw RoutineError.invalidDefinition }
+            if let provider = step.provider {
+                guard provider == "apple_on_device", step.permissions.isEmpty,
+                      step.action == nil, step.functionSource == nil else { throw RoutineError.invalidDefinition }
+            }
+            try step.action?.validate(step)
             if let source = step.functionSource {
                 let program = try FxProgram.parse(source, digest: FxProgram.digest(source))
                 try program.validate(keys: Array(step.inputs.keys), permissions: step.permissions)
@@ -191,10 +217,18 @@ struct RoutinePlan: Sendable {
                 fields["runtime"] = "fx-v1"
                 fields["sha256"] = FxProgram.digest(source)
             }
+            fields["provider"] = step.provider
+            if let action = step.action {
+                fields["action"] = try routineFields(action)
+                if action.kind == .trigger_routine {
+                    fields["child_subject_id"] = action.target
+                    fields["child_version_id"] = action.edition
+                }
+            }
             let config = try routineJSON(fields)
             guard config.utf16.count <= 32768 else { throw RoutineError.invalidDefinition }
             return [
-                "step_key": step.key, "title": step.title, "kind": step.functionSource == nil ? "agent" : "function", "depends_on": step.dependencies,
+                "step_key": step.key, "title": step.title, "kind": step.action?.kind.rawValue ?? (step.functionSource == nil ? "agent" : "function"), "depends_on": step.dependencies,
                 "permissions": step.permissions, "config_json": config, "function_source": step.functionSource ?? "",
             ]
         }
@@ -202,6 +236,10 @@ struct RoutinePlan: Sendable {
         if let schedule = draft.schedule {
             let config = try routineJSON(JSONSerialization.jsonObject(with: JSONEncoder().encode(schedule)))
             triggers.append(["trigger_key": "schedule", "kind": "schedule", "config_json": config])
+        }
+        for trigger in draft.triggers ?? [] {
+            triggers.append(["trigger_key": trigger.kind.rawValue, "kind": trigger.kind.rawValue,
+                             "config_json": try routineJSON(trigger.config)])
         }
         return [
             "routine_id": routine, "version_id": version, "version_no": number,
@@ -250,7 +288,7 @@ struct RoutinePlan: Sendable {
         guard let steps = edition["steps"] as? [RoutineObject] else { throw RoutineError.invalidDefinition }
         for var step in steps {
             step["version_id"] = version
-            if step["kind"] as? String == "agent" { step["function_source"] = NSNull() }
+            if step["kind"] as? String != "function" { step["function_source"] = NSNull() }
             insert("routine_steps", UUID().uuidString.lowercased(), step)
         }
         for var trigger in triggers {
