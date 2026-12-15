@@ -1,10 +1,11 @@
+import CryptoKit
 import Foundation
 
 /// Trusted inputs from an independently verified binding and approved edition.
 /// No inference from chat, the foreground workspace or a run row.
 struct RoutineAuthority: Equatable {
     let origin, service, workspace, app, channel: String
-    let owner, executor, installation: String
+    let owner, executor, installation, suite, fingerprint: String
     let routine, binding, decision, edition, grant, snapshot: String
 
     enum Head: Equatable {
@@ -14,19 +15,16 @@ struct RoutineAuthority: Equatable {
     }
 }
 
-enum RoutineOperation {
+enum RoutineOperation: Equatable {
     case claim, renew, complete(resultSHA256: String)
+    case publish(resultSHA256: String, object: String, size: Int64)
 }
 
-struct InstallationChallenge {
-    let commitment: String
-    let timestamp: Int64
-}
-
-/// No production conformer until independently verified non-exporting custody exists.
-protocol InstallationProver {
-    associatedtype Proof
-    func prove(_ challenge: InstallationChallenge) throws -> Proof
+/// Supplied independently by the trusted helper, never by a worker request.
+struct RoutineConsent: Equatable {
+    let scope: RoutineAuthority
+    let operation: RoutineOperation
+    let occurrence: String
 }
 
 struct RoutineAuthorization {
@@ -41,7 +39,8 @@ final class RoutineAuthentication {
     enum Failure: Error { case denied }
     private let scope: RoutineAuthority
     private let head: RoutineAuthority.Head
-    private var spent = false
+    private let attemptLock = NSLock()
+    private var consumed = false
 
     private init(scope: RoutineAuthority, head: RoutineAuthority.Head) {
         self.scope = scope
@@ -57,12 +56,14 @@ final class RoutineAuthentication {
     func authorize<P: InstallationProver>(
         _ operation: RoutineOperation, occurrence: String, requested: RoutineAuthority,
         installation: P, executor: (NostrEventTemplate) throws -> NostrEvent,
-        currentHead: () throws -> RoutineAuthority.Head,
+        consent: () throws -> RoutineConsent?, currentHead: () throws -> RoutineAuthority.Head,
         now: () -> Int64 = { Int64(Date().timeIntervalSince1970) }
-    ) throws -> RoutineAuthorization where P.Proof == NostrEvent {
+    ) throws -> RoutineAuthorization {
         try Task.checkCancellation()
-        guard !spent, requested == scope, try currentHead() == head else { throw Failure.denied }
-        spent = true
+        guard attemptLock.withLock({
+            defer { consumed = true }
+            return !consumed
+        }), requested == scope, try currentHead() == head else { throw Failure.denied }
         let s = scope
         let stamp = now()
         guard let origin = URL(string: s.origin), origin.scheme == "https",
@@ -71,11 +72,14 @@ final class RoutineAuthentication {
               [s.service, s.app, s.owner, s.executor].allSatisfy({ value in
                   NostrKeys.publicKeyHex(npub: value).flatMap(NostrKeys.npub(publicKeyHex:)) == value
               }),
-              s.owner != s.executor, Self.digest(s.installation), Self.digest(s.snapshot),
-              let device = NostrKeys.npub(publicKeyHex: s.installation),
-              ![s.executor, s.owner, s.service, s.app].contains(device)
+              s.owner != s.executor, Self.digest(s.snapshot), s.suite == InstallationChallenge.suite,
+              let point = Data(hexString: s.installation), point.count == 65, point.first == 4,
+              point.hexString == s.installation, SHA256Hex.of(point) == s.fingerprint,
+              let key = try? P256.Signing.PublicKey(x963Representation: point),
+              key.x963Representation == point
         else { throw Failure.denied }
 
+        var size: Int64?
         var intent = ["channel_id": s.channel, "subject_field": "routine_id", "subject_id": s.routine,
                       "family": "routine_decisions", "binding_id": s.binding, "decision_id": s.decision,
                       "version_id": s.edition, "grant_id": s.grant, "payload_sha256": s.snapshot,
@@ -85,52 +89,68 @@ final class RoutineAuthentication {
             intent["action"] = "claim"
             intent["previous_id"] = previous
         case (.renew, .leased(let previous, let active, _)),
-             (.complete, .leased(let previous, let active, _)):
+             (.complete, .leased(let previous, let active, _)),
+             (.publish, .leased(let previous, let active, _)):
             guard active == occurrence else { throw Failure.denied }
             intent["previous_id"] = previous
-            if case let .complete(result) = operation {
+            switch operation {
+            case .complete(let result), .publish(let result, _, _):
                 guard Self.digest(result) else { throw Failure.denied }
                 intent["action"] = "complete"
                 intent["result_sha256"] = result
-            } else {
-                intent["action"] = "renew"
+                if case let .publish(_, object, bytes) = operation {
+                    guard (8388609...9007199254740991).contains(bytes) else { throw Failure.denied }
+                    intent["object_id"] = object
+                    size = bytes
+                }
+            case .renew: intent["action"] = "renew"
+            case .claim: throw Failure.denied
             }
         default: throw Failure.denied
         }
-        guard isLowercaseUUID(s.workspace),
-              intent.allSatisfy({ !$0.key.hasSuffix("_id") || isLowercaseUUID($0.value) })
+        func canonicalID(_ value: String) -> Bool {
+            value.utf8.count == 36 && UUID(uuidString: value)?.uuidString.lowercased() == value
+        }
+        guard canonicalID(s.workspace),
+              intent.allSatisfy({ !$0.key.hasSuffix("_id") || canonicalID($0.value) })
         else { throw Failure.denied }
 
         func recheck() throws {
             try Task.checkCancellation()
+            guard try consent() == RoutineConsent(scope: s, operation: operation, occurrence: occurrence),
+                  try currentHead() == head else { throw Failure.denied }
+            try Task.checkCancellation()
             let time = now()
-            guard stamp > 0, time >= stamp, time - stamp < 60, try currentHead() == head else {
+            guard stamp > 0, time >= stamp, time - stamp <= 60 else {
                 throw Failure.denied
             }
             if case let .leased(_, _, expires) = head, time >= expires { throw Failure.denied }
         }
         try recheck()
-        // All keys and values are restricted ASCII. Tower sorts object keys
-        // lexically, whereas Foundation sortedKeys may use numeric ordering.
-        let fields = intent.keys.sorted().map { "\"\($0)\":\"\(intent[$0]!)\"" }.joined(separator: ",")
-        let domain = ["nstack.execution.v1", s.service, s.workspace, s.app, s.executor]
-        let prefix = domain.map { "\"\($0)\"" }.joined(separator: ",")
-        let commitment = SHA256Hex.of("[\(prefix),{\(fields)}]")
-        let proof = try installation.prove(.init(commitment: commitment, timestamp: stamp))
-        guard proof.pubkey == s.installation, proof.created_at == stamp, proof.kind == 27236,
-              proof.tags.isEmpty, proof.content == commitment, NostrSerialization.verify(proof)
-        else { throw Failure.denied }
-
-        let body = try JSONSerialization.data(withJSONObject: ["intent": intent, "proof": proof.jsonObject],
-                                              options: [.sortedKeys, .withoutEscapingSlashes])
-        let tags = [["u", url.absoluteString], ["method", "POST"], ["payload", SHA256Hex.of(body)]]
+        var random = SystemRandomNumberGenerator()
+        let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &random) })
+        let challenge = try InstallationChallenge(scope: s, timestamp: stamp, nonce: nonce, intent: intent, size: size)
+        let proof = try challenge.proof(der: installation.prove(challenge), key: key)
+        var payload: [String: Any] = intent
+        var envelope: [String: Any] = ["proof": proof]
+        let endpoint: URL
+        if let size {
+            payload["size_bytes"] = size
+            envelope["action"] = "complete"
+            endpoint = url.appendingPathComponent("storage")
+        } else {
+            endpoint = url
+        }
+        envelope["intent"] = payload
+        let body = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes])
+        let tags = [["u", endpoint.absoluteString], ["method", "POST"], ["payload", SHA256Hex.of(body)]]
         try recheck()
         let actor = try executor(.init(kind: 27235, tags: tags, content: "", createdAt: stamp))
         guard actor.pubkey == NostrKeys.publicKeyHex(npub: s.executor), actor.kind == 27235,
               actor.created_at == stamp, actor.content.isEmpty, actor.tags == tags,
               NostrSerialization.verify(actor) else { throw Failure.denied }
         try recheck()
-        return try .init(url: url, body: body, authorization: "Nostr " + JSONEncoder().encode(actor).base64EncodedString())
+        return try .init(url: endpoint, body: body, authorization: "Nostr " + JSONEncoder().encode(actor).base64EncodedString())
     }
 
     private static func digest(_ value: String) -> Bool {

@@ -12,21 +12,14 @@ private func sign(_ template: NostrEventTemplate, _ n: UInt8) throws -> NostrEve
     try NostrSerialization.sign(template: template, secretScalar: Data(repeating: n, count: 32))
 }
 
-// Fixture for the existing 6f32008 contract only.
 private struct Device: InstallationProver {
     var key: UInt8 = 5
     var corrupt = false
-    func prove(_ challenge: InstallationChallenge) throws -> NostrEvent {
-        try sign(.init(kind: 27236, tags: [], content: corrupt ? "changed" : challenge.commitment,
-                       createdAt: challenge.timestamp), key)
+    var signer: P256.Signing.PrivateKey {
+        get throws { try .init(rawRepresentation: Data(repeating: key, count: 32)) }
     }
-}
-
-private struct P256Probe: InstallationProver {
-    private let key = P256.Signing.PrivateKey()
-    var verifier: P256.Signing.PublicKey { key.publicKey }
-    func prove(_ challenge: InstallationChallenge) throws -> P256.Signing.ECDSASignature {
-        try key.signature(for: Data(challenge.commitment.utf8))
+    func prove(_ challenge: InstallationChallenge) throws -> Data {
+        try signer.signature(for: corrupt ? Data() : challenge.message).derRepresentation
     }
 }
 
@@ -35,14 +28,16 @@ struct RoutineAuthenticationTests {
     private let ready = Head.ready(previous: id(9))
     private let lease = Head.leased(previous: id(9), occurrence: id(8), expires: 1120)
 
-    private func scope(channel: String = id(2), executor: UInt8 = 4) throws -> RoutineAuthority {
+    private func scope(channel: String = id(2), executor: UInt8 = 4, suite: String = InstallationChallenge.suite,
+                       point: Data? = nil, fingerprint: String? = nil) throws -> RoutineAuthority {
         func npub(_ n: UInt8) throws -> String {
             let event = try sign(.init(kind: 1, tags: [], content: ""), n)
             return try #require(NostrKeys.npub(publicKeyHex: event.pubkey))
         }
+        let raw = try point ?? Device().signer.publicKey.x963Representation
         return try .init(origin: "https://tower.invalid", service: npub(1), workspace: id(1),
                          app: npub(2), channel: channel, owner: npub(3), executor: npub(executor),
-                         installation: NostrKeys.publicKeyHex(npub: npub(5))!,
+                         installation: raw.hexString, suite: suite, fingerprint: fingerprint ?? SHA256Hex.of(raw),
                          routine: id(3), binding: id(4), decision: id(5), edition: id(6),
                          grant: id(7), snapshot: String(repeating: "a", count: 64))
     }
@@ -52,7 +47,9 @@ struct RoutineAuthenticationTests {
                          device: Device = Device(), actor: UInt8 = 4, time: Int64 = 1000,
                          head: () -> Head) throws -> RoutineAuthorization {
         try auth.authorize(operation, occurrence: occurrence, requested: s, installation: device,
-                           executor: { try sign($0, actor) }, currentHead: head, now: { time })
+                           executor: { try sign($0, actor) },
+                           consent: { .init(scope: s, operation: operation, occurrence: occurrence) },
+                           currentHead: head, now: { time })
     }
 
     @Test func signedBytesAndReplay() throws {
@@ -61,14 +58,8 @@ struct RoutineAuthenticationTests {
         let request = try attempt(auth, s) { ready }
         let bytes = try #require(Data(base64Encoded: String(request.authorization.dropFirst(6))))
         let outer = try JSONDecoder().decode(NostrEvent.self, from: bytes)
-        struct Body: Decodable { let intent: [String: String]; let proof: NostrEvent }
-        let body = try JSONDecoder().decode(Body.self, from: request.body)
-        #expect(NostrSerialization.verify(body.proof))
         #expect(NostrSerialization.verify(outer))
-        // Independent nostr-tools / Node nativeDigest vector.
-        #expect(body.proof.content == "08a3acd576bd229969a248d723365fe39f921b2dce6827be4feb53f2cceea01c")
-        #expect(body.intent["version_id"] == s.edition)
-        #expect(outer.pubkey != body.proof.pubkey)
+        #expect(outer.pubkey == NostrKeys.publicKeyHex(npub: s.executor))
         #expect(outer.tags == [["u", "https://tower.invalid/api/v5/workspaces/\(s.workspace)/apps/\(s.app)/execution"],
                                ["method", "POST"], ["payload", SHA256Hex.of(request.body)]])
         #expect(throws: RoutineAuthentication.Failure.self) { try attempt(auth, s) { ready } }
@@ -118,7 +109,8 @@ struct RoutineAuthenticationTests {
                                executor: { template in
                                    now += 61
                                    return try sign(template, 4)
-                               }, currentHead: { ready }, now: { now })
+                               }, consent: { .init(scope: s, operation: .claim, occurrence: id(8)) },
+                               currentHead: { ready }, now: { now })
         }
     }
 
@@ -132,13 +124,107 @@ struct RoutineAuthenticationTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
-    @Test func detachedP256ExperimentOnly() throws {
-        let probe = P256Probe()
-        let challenge = InstallationChallenge(commitment: SHA256Hex.of("synthetic"), timestamp: 1000)
-        let signature = try probe.prove(challenge)
-        #expect(probe.verifier.isValidSignature(signature, for: Data(challenge.commitment.utf8)))
-        #expect(!probe.verifier.isValidSignature(signature, for: Data("changed".utf8)))
-        #expect(!P256Probe().verifier.isValidSignature(signature, for: Data(challenge.commitment.utf8)))
+    @Test func explicitConsentAndSuiteRequired() throws {
+        let s = try scope()
+        for invalid in try [scope(suite: ""), scope(suite: "legacy"), scope(fingerprint: s.snapshot),
+                            scope(point: Data([4]) + Data(repeating: 0, count: 64)),
+                            scope(point: Data(repeating: 1, count: 32))] {
+            #expect(throws: Error.self) { try attempt(.offline(scope: invalid, head: ready), invalid) { ready } }
+        }
+        let allowed = RoutineConsent(scope: s, operation: .claim, occurrence: id(8))
+        for denied in [nil, RoutineConsent(scope: s, operation: .renew, occurrence: id(8)),
+                       RoutineConsent(scope: try scope(channel: id(7)), operation: .claim, occurrence: id(8))] {
+            var reads = 0
+            #expect(throws: RoutineAuthentication.Failure.self) {
+                try RoutineAuthentication.offline(scope: s, head: ready).authorize(
+                    .claim, occurrence: id(8), requested: s, installation: Device(),
+                    executor: { _ in Issue.record("Executor reached"); throw RoutineAuthentication.Failure.denied },
+                    consent: { reads += 1; return reads == 1 ? allowed : denied }, currentHead: { ready })
+            }
+        }
+        for size: Int64 in [8388608, 9007199254740992] {
+            #expect(throws: Error.self) {
+                try attempt(.offline(scope: s, head: lease), s,
+                            operation: .publish(resultSHA256: s.snapshot, object: id(0), size: size)) { lease }
+            }
+        }
+    }
+
+    @Test func incorrectActorCommitmentAndScalars() throws {
+        let s = try scope()
+        #expect(throws: RoutineAuthentication.Failure.self) {
+            try RoutineAuthentication.offline(scope: s, head: ready).authorize(
+                .claim, occurrence: id(8), requested: s, installation: Device(),
+                executor: { try sign(.init(kind: 27235, tags: [], content: "", createdAt: $0.createdAt), 4) },
+                consent: { .init(scope: s, operation: .claim, occurrence: id(8)) }, currentHead: { ready })
+        }
+        for invalid in [Data(repeating: 0, count: 32), Data(repeating: 255, count: 32)] {
+            let valid = Data(repeating: 1, count: 32)
+            #expect(throws: Error.self) { try InstallationChallenge.normalized(valid + invalid) }
+            #expect(throws: Error.self) { try InstallationChallenge.normalized(invalid + valid) }
+        }
+    }
+
+    @Test func portableProofs() throws {
+        struct Proof: Decodable, Equatable {
+            let device_suite, nonce, sig: String
+            let created_at: Int64
+        }
+        struct Vector: Decodable {
+            let action, public_key, fingerprint, message, digest, proof_id, der: String
+            let proof: Proof
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("docs/routine-proof-v2.json"))
+        let vectors = try JSONDecoder().decode([Vector].self, from: data)
+        #expect(vectors.map(\.action) == ["claim", "renew", "complete", "publish"])
+        let s = try scope()
+        let key = try Device().signer.publicKey
+        let digest = String(repeating: "b", count: 64)
+        let operations: [RoutineOperation] = [.claim, .renew, .complete(resultSHA256: digest),
+            .publish(resultSHA256: digest, object: id(0), size: 9007199254740991)]
+        for (v, operation) in zip(vectors, operations) {
+            #expect(v.public_key == s.installation && v.fingerprint == s.fingerprint)
+            let head = v.action == "claim" ? ready : lease
+            let request = try attempt(.offline(scope: s, head: head), s, operation: operation) { head }
+            let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            let multipart = v.action == "publish"
+            #expect(request.url.path.hasSuffix(multipart ? "/execution/storage" : "/execution"))
+            #expect(body["action"] as? String == (multipart ? "complete" : nil))
+            var intent = try #require(body["intent"] as? [String: Any])
+            let size = intent.removeValue(forKey: "size_bytes") as? Int64
+            let fields = try #require(intent as? [String: String])
+            func challenge(_ nonce: String) throws -> InstallationChallenge {
+                try .init(scope: s, timestamp: 1000, nonce: #require(Data(hexString: nonce)), intent: fields, size: size)
+            }
+            let fixed = try challenge(v.proof.nonce)
+            #expect(fixed.message == Data(v.message.utf8))
+            #expect(fixed.proofID == v.proof_id && SHA256Hex.of(fixed.message) == v.digest)
+            let der = try #require(Data(hexString: v.der))
+            let proof = try fixed.proof(der: der, key: key)
+            #expect(try JSONDecoder().decode(Proof.self, from: JSONSerialization.data(withJSONObject: proof)) == v.proof)
+            #expect(throws: Error.self) { try fixed.proof(der: der + Data([0]), key: key) }
+            // A second valid signature cannot produce a different replay key.
+            let repeated = try challenge(v.proof.nonce)
+            let second = try repeated.proof(der: Device().prove(repeated), key: key)
+            #expect(second["sig"] as? String != v.proof.sig)
+            #expect(repeated.proofID == v.proof_id)
+            var modified = fields
+            modified["binding_id"] = id(1)
+            let changed = try InstallationChallenge(scope: s, timestamp: 1000,
+                nonce: #require(Data(hexString: v.proof.nonce)), intent: modified, size: size)
+            #expect(throws: Error.self) { try changed.proof(der: der, key: key) }
+            let wire = try #require(body["proof"] as? [String: Any])
+            #expect(Set(wire.keys) == ["device_suite", "created_at", "nonce", "sig"])
+            let actual = try JSONDecoder().decode(Proof.self, from: JSONSerialization.data(withJSONObject: wire))
+            let raw = try #require(Data(hexString: actual.sig))
+            #expect(try InstallationChallenge.normalized(raw) == raw)
+            let sig = try P256.Signing.ECDSASignature(rawRepresentation: raw)
+            let fresh = try challenge(actual.nonce)
+            #expect(key.isValidSignature(sig, for: fresh.message))
+            #expect(!key.isValidSignature(sig, for: fixed.message))
+        }
     }
 }
 #endif
