@@ -124,7 +124,14 @@ extension WriteSender {
         if let value = p["dismissed_activity_version"] {
             // Done carries the activity the card showed; Undo carries none. A Done without it cannot be decided honestly.
             if value is NSNull { command = .restore }
-            else if let through = flexibleInt(value) { command = .dismiss(observed: Int64(through)) }
+            else if let through = flexibleInt(value) {
+                if kind == .thread, p["unread"] as? Bool == false {
+                    guard flexibleInt(p["viewed_activity_version"]) == through else {
+                        return .conflict(message: "The read position and dismissal differ. Please try again.")
+                    }
+                    command = .readAndDismiss(observed: Int64(through))
+                } else { command = .dismiss(observed: Int64(through)) }
+            }
             else { return .conflict(message: "This update changed before the change could be saved. Please try again.") }
         } else if p["unread"] as? Bool == true {
             // Mark unread binds its override to the activity the card RENDERED. An older queued item that did not record it is never given the

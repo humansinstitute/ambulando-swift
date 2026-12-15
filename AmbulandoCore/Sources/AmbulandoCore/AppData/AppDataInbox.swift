@@ -34,6 +34,7 @@ public enum AppDataInbox {
     /// What the viewer asked for. `observed` is the activity version the card showed.
     public enum Command: Sendable, Equatable {
         case dismiss(observed: Int64)
+        case readAndDismiss(observed: Int64)
         case restore
         case markUnread(observed: Int64)
         /// An actual read. It carries no inbox token: it never conflicts on one, it replans against the newer row.
@@ -64,16 +65,20 @@ public enum AppDataInbox {
     /// The new field values a command produces from a row; nil when nothing changes.
     public static func apply(_ command: Command, to row: Row) -> Row? {
         var next = row
+        func markViewed(through observed: Int64) {
+            next.viewed = max(row.viewed, observed)
+            if let override = row.unreadOverride, observed >= override { next.unreadOverride = nil }
+        }
         switch command {
-        case .dismiss(let observed):
+        case .readAndDismiss(let observed), .dismiss(let observed):
+            if case .readAndDismiss = command { markViewed(through: observed) }
             next.dismissedThrough = max(row.dismissedThrough ?? observed, observed)
         case .restore:
             next.dismissedThrough = nil
         case .markUnread(let observed):
             next.unreadOverride = observed; next.dismissedThrough = nil
         case .view(let observed):
-            next.viewed = max(row.viewed, observed)
-            if let override = row.unreadOverride, observed >= override { next.unreadOverride = nil }
+            markViewed(through: observed)
         }
         let inboxChanged = next.dismissedThrough != row.dismissedThrough || next.unreadOverride != row.unreadOverride
         guard inboxChanged || next.viewed != row.viewed else { return nil }

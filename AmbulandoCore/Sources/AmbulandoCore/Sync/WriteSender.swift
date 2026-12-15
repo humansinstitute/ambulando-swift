@@ -437,6 +437,7 @@ public struct WriteSender: Sendable {
             // `dismissed_activity_version` may be an explicit null (restore); an absent key leaves the dismissal alone.
             if let dismissed = p["dismissed_activity_version"] { body["dismissed_activity_version"] = dismissed }
             if let unread = p["unread"] { body["unread"] = unread }
+            if let viewed = p["viewed_activity_version"] { body["viewed_activity_version"] = viewed }
             let r = try await send("PUT", base + "/resource-view-states/" + type + "/" + TowerAPI.uuid(id) + "/inbox", body)
             func authoritative(_ state: ViewStateRecord) -> WriteOutcome { var a = ack(viewStates: [state]); a.viewStatesAuthoritative = true; return .done(a) }
             if (200..<300).contains(r.status), let state = record(r.body, "state", ViewStateRecord.init(raw:)) { return authoritative(state) }

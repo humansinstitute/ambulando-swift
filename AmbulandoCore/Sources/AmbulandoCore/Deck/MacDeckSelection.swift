@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 public struct MacDeckSelection {
@@ -99,8 +98,18 @@ extension WriteSender {
                         var payload = resource
                         payload["expected_inbox_version"] = max(0, version)
                         payload["observed_activity_version"] = state.activityVersion
-                        if action == .done { payload["dismissed_activity_version"] = state.activityVersion }
-                        else { payload["unread"] = true }
+                        if action == .done {
+                            payload["dismissed_activity_version"] = state.activityVersion
+                            if row.kind == .chat {
+                                guard state.resourceType == .thread else {
+                                    failures[row.id] = "Thread state is unavailable."
+                                    continue
+                                }
+                                // One durable command binds both effects to the rendered activity, even on retry.
+                                payload["unread"] = false
+                                payload["viewed_activity_version"] = state.activityVersion
+                            }
+                        } else { payload["unread"] = true }
                         intent = WriteIntent(kind: .inboxState, targetId: row.recordId, payload: payload)
                     }
                 }
@@ -138,7 +147,10 @@ extension WriteSender {
                         let saved = try await store.reader.viewState(workspaceId: workspace.id, type: before.resourceType, id: row.recordId)
                         // The queue retires just before the authoritative view-state upsert.
                         let confirmed = switch action {
-                        case .done: (saved?.inboxDismissedActivityVersion ?? -1) >= before.activityVersion
+                        case .done:
+                            (saved?.inboxDismissedActivityVersion ?? -1) >= before.activityVersion &&
+                            (row.kind != .chat || ((saved?.viewedActivityVersion ?? -1) >= before.activityVersion &&
+                                (saved?.inboxUnreadActivityVersion ?? Int.max) > before.activityVersion))
                         case .read: (saved?.viewedActivityVersion ?? -1) >= before.activityVersion && saved?.inboxMarkedUnread == false
                         case .unread: saved?.inboxMarkedUnread == true && saved?.isInboxDismissed == false
                         }
@@ -158,4 +170,3 @@ extension WriteSender {
         return failures
     }
 }
-#endif
