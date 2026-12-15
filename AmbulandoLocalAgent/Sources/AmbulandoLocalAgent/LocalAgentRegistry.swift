@@ -46,6 +46,8 @@ public actor LocalAgentRegistry {
     private let secretStore: LocalAgentSecretStore
     private let baseParent: URL
     private let urlSession: URLSession?
+    nonisolated let capacity = AgentCapacityPool()
+    private(set) var cachedCapacity: DeviceCapacity?
     private var device: LocalDeviceIdentity
     private var records: [LocalAgentRecord]
     private var engines: [String: LocalAgentHostEngine] = [:]
@@ -84,6 +86,29 @@ public actor LocalAgentRegistry {
         guard loaded.allSatisfy({ $0.id == "primary" || UUID(uuidString: $0.id) != nil }),
               Set(loaded.map(\.id)).count == loaded.count else { throw LocalAgentError.message("Invalid agent registry.") }
         records = loaded
+        let cache = hostRoot.appendingPathComponent("device-capacity.json")
+        if let bytes = try? Data(contentsOf: cache),
+           let value = try? decoder.decode(DeviceCapacity.self, from: bytes),
+           value.device == device.deviceId, value.revision > 0, value.limits.valid {
+            cachedCapacity = value
+            try capacity.configure(value.limits)
+        }
+    }
+
+    func applyCapacity(_ value: DeviceCapacity) throws -> DeviceCapacity {
+        guard value.device == device.deviceId, !value.scope.isEmpty, value.revision > 0, value.limits.valid else {
+            throw LocalAgentError.message("Invalid execution settings for this Mac.")
+        }
+        if let previous = cachedCapacity {
+            if previous == value { return previous }
+            guard previous.scope == value.scope, previous.revision < value.revision else {
+                throw LocalAgentError.message("Execution settings belong to another workspace or a newer revision.")
+            }
+        }
+        try JSONEncoder().encode(value).write(to: hostRoot.appendingPathComponent("device-capacity.json"), options: .atomic)
+        try capacity.configure(value.limits)
+        cachedCapacity = value
+        return value
     }
 
     public func deviceIdentity() -> LocalDeviceIdentity { device }
@@ -185,7 +210,7 @@ public actor LocalAgentRegistry {
     private func makeEngine(_ record: LocalAgentRecord) throws -> LocalAgentHostEngine {
         try LocalAgentHostEngine(privateRoot: engineRoot(record),
                                  protectedRoot: record.separateState == true ? hostRoot : nil, secretStore: secretStore,
-                                 agentKey: record.id == "primary" ? "primary" : record.id, urlSession: urlSession)
+                                 agentKey: record.id, urlSession: urlSession, capacity: capacity)
     }
 
     // MARK: Agents

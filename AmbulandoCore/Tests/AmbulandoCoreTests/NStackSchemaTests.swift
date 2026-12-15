@@ -181,3 +181,52 @@ extension NStackSchemaTests {
     }
 }
 #endif
+
+#if os(macOS)
+extension NStackSchemaTests {
+    func testDeviceSettingsSignedWriteAndReadback() async throws {
+        let identity = try await makeIdentity()
+        let p = try XCTUnwrap(RoutinesSchema.profile)
+        let id = UUID().uuidString.lowercased()
+        let values = ["max_agent_jobs": 15, "max_function_jobs": 5, "max_runs_per_routine": 1,
+                      "max_queued_jobs": 500, "reserved_interactive": 2]
+        let changes = CoreJSON.object(values.mapValues { .integer(Int64($0)) }.merging(
+            ["missed_schedule": .string("catch_up_once")]) { _, new in new })
+        for revision in [0, 3] {
+            let transport = StubTransport { request in
+                let signature = try decodeAuthorization(request)
+                XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
+                if request.url?.lastPathComponent == "capabilities" {
+                    return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": 6,
+                                  "manifest_sha256": p.sha256, "storage_manifest_version": 6,
+                                  "storage_manifest_sha256": p.sha256, "ready": true,
+                                  "tables": [["name": "devices", "binding": ["state": "active", "verified": true]]],
+                                  "read_profile": ["version": 6, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()]])
+                }
+                XCTAssertTrue(request.url!.path.hasSuffix("/tables/devices/rows/" + id))
+                if let data = request.httpBody {
+                    XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(data)]))
+                    let body = try CoreJSON.parse(data)
+                    XCTAssertEqual(body["expected_row_version"]?.text, String(revision))
+                    XCTAssertEqual(body["data"]?["name"]?.text, revision == 0 ? "Mac" : nil)
+                    XCTAssertEqual(body["data"]?["max_agent_jobs"]?.number, 15)
+                    return (200, [:])
+                }
+                var row: [String: Any] = values
+                row["missed_schedule"] = "catch_up_once"
+                row["id"] = id
+                row["platform"] = "macOS"
+                row["row_version"] = revision + 1
+                return (200, ["row": row])
+            }
+            let client = TowerClient(origin: try TowerOrigin("https://nstack.example"), transport: transport, signer: identity)
+            let tables = TypedInboxTables(client: client, workspaceId: TypedChiefOfStaffLiveShapeTests.ws,
+                                          appNpub: TypedChiefOfStaffLiveShapeTests.app, profileVersion: 6, allowed: ["devices"])
+            let row = try await TypedInboxRuntime.deviceSettings(tables: tables, id: id, name: "Mac",
+                                                                   expected: Int64(revision), changes: changes)
+            XCTAssertEqual(row?["max_agent_jobs"]?.number, 15)
+            XCTAssertEqual(transport.recorded.compactMap(\.httpMethod), ["GET", revision == 0 ? "POST" : "PATCH", "GET"])
+        }
+    }
+}
+#endif

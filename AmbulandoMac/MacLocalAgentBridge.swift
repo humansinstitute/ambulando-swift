@@ -49,7 +49,7 @@ final class MacLocalAgentBridge {
 
     private(set) var loginItem: LocalAgentLoginItem.Status?
     private(set) var connectedHelperBundlePath: String?
-    private var rootClient: LocalAgentHostClient?
+    private(set) var rootClient: LocalAgentHostClient?
     private var clientPort: UInt16 = 0
     private var replacingStaleHelper = false
     /// Every agent-scoped action addresses the selected agent; nil is the original Mac agent (Settings > Local agent).
@@ -680,14 +680,15 @@ final class MacLocalAgentBridge {
         taskRunning = true; lastError = nil
         defer { taskRunning = false }
         let selected = selectedAgentId
-        do { _ = try await client.runLocalTask(prompt: prompt, folderPath: folder) }
+        do { _ = try await client.runLocalTask(prompt: prompt, folderPath: folder, wait: false) }
         catch { if selected == selectedAgentId { lastError = Self.describe(error) } }
         await refresh()
     }
 
-    func cancelTask() async {
+    func cancelTask(_ id: String) async {
         guard let client else { return }
-        _ = try? await client.cancelActiveJob()
+        do { try await client.cancelJob(id) } catch { lastError = Self.describe(error) }
+        await refresh()
     }
 
     // MARK: Managed preview (real signed grant and metered inference; no checkout, no automatic funding)

@@ -184,6 +184,7 @@ public actor PiDurableRunner {
             readOnlyFolders: [],
             hostPrivateRoot: paths.hostPrivateRoot.path
         )
+        try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
             arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
@@ -257,6 +258,7 @@ public actor PiDurableRunner {
             hostPrivateRoot: paths.hostPrivateRoot.path
         )
 
+        try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
             arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],

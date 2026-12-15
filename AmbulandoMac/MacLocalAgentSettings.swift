@@ -423,7 +423,14 @@ struct MacLocalAgentSettingsSection: View {
                     Button(agent.taskRunning ? "Running…" : "Run task") { Task { await agent.runTask(prompt: taskPrompt, folder: taskFolder) } }
                         .disabled(agent.taskRunning || taskPrompt.isEmpty || taskFolder.isEmpty || state.health.desiredState != .enabled)
                         .accessibilityIdentifier("localAgent.runTask")
-                    if agent.taskRunning { Button("Cancel") { Task { await agent.cancelTask() } } }
+                }
+            }
+            ForEach(state.recentJobs.filter { ["queued", "running"].contains($0.status) }) { job in
+                HStack {
+                    Text(job.status.capitalized).foregroundStyle(.secondary)
+                    Text(job.prompt).lineLimit(1)
+                    Spacer()
+                    Button("Cancel") { Task { await agent.cancelTask(job.id) } }
                 }
             }
             if let job = LocalAgentJob.latestActivity(state.recentJobs, submitting: agent.taskRunning) {

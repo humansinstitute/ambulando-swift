@@ -240,3 +240,13 @@ The Mac app and its helper have separate encrypted vaults. A healthy personal va
 At startup a saved public key or workspace binding requires a matching private key. The helper retries legacy lookups previously marked absent when the database still references the key. Explicitly cleared entries stay cleared. Missing or inconsistent credentials never authorize generating a new identity for that record.
 
 Build 267 could generate a replacement key after a missing legacy lookup. Recovery requires the saved replacement to match its directly written vault entry, all workspace bindings to agree on the original identity and owner, a matching original signing key, and an authenticated receipt for that agent, owner and service. The helper keeps both keys in separate encrypted slots and selects the original through a database transaction. It keeps the same agent ID, folders, access lists, provider settings and durable Stop preference. If the evidence disagrees, preserve the installation and investigate the original credentials. Creating another agent cannot restore those permissions.
+
+## Parallel execution on this Mac
+
+Open the gear in **Agents** with the local helper connected. The default limit is 10 agent jobs across the installation. Two slots are reserved for chat and local interactive work. Up to 500 jobs may queue. Lowering a limit lets existing work drain. Function capacity (5), concurrent runs per Routine (1) and missed schedules (catch up once) are preferences for later features.
+
+Save requires online access to the actor-owned v6 `devices` row. The first verified configuration binds this installation to the current server, account, app and workspace. Reopen the gear in that workspace to refresh. The helper caches the confirmed revision across launches. If a save cannot be verified, reload before editing again.
+
+Each agent keeps its existing SQLite job history. The helper takes jobs in order within each conversation. Across conversations an interactive request can overtake background work up to 30 seconds older. Waiting for managed access releases the worker slot and keeps the conversation in order. When the queue fills, local submissions report the limit and notification intake leaves the unaccepted work upstream for retry.
+
+Use **Cancel** on a specific job to leave other work running. **Stop** stops the agent's running work and keeps queued jobs for the next start. After an unexpected exit, check interrupted jobs for partial effects before retrying them.

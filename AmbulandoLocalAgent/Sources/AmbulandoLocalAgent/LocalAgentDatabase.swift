@@ -435,12 +435,12 @@ public final class LocalAgentDatabase: @unchecked Sendable {
 
     // MARK: - Jobs & Transcripts
 
-    public func createLocalJob(id: String = UUID().uuidString.lowercased(), prompt: String, kind: String = "local") throws -> String {
+    public func createLocalJob(id: String = UUID().uuidString.lowercased(), prompt: String, kind: String = "local", directory: String = "") throws -> String {
         let now = String(Date().timeIntervalSince1970)
         try withLock {
             try executeUnlocked(
-                "INSERT INTO jobs(id, binding_id, kind, trigger_json, prompt, status, created_at, updated_at) VALUES(?, '', ?, '', ?, 'queued', ?, ?)",
-                [id, kind, prompt, now, now]
+                "INSERT INTO jobs(id, binding_id, kind, trigger_json, prompt, status, created_at, updated_at) VALUES(?, '', ?, ?, ?, 'queued', ?, ?)",
+                [id, kind, directory, prompt, now, now]
             )
         }
         return id
@@ -471,6 +471,34 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                 "UPDATE jobs SET transcript=substr(transcript || ?, -2097152), updated_at=? WHERE id=?",
                 [safe, now, jobId]
             )
+        }
+    }
+
+    func claimQueuedJob(_ id: String) throws -> Bool {
+        try withLock {
+            try executeUnlocked("UPDATE jobs SET status='running', updated_at=? WHERE id=? AND status='queued'",
+                                [String(Date().timeIntervalSince1970), id])
+            return sqlite3_changes(db) == 1
+        }
+    }
+
+    // Preserve the recent history while keeping every outstanding job addressable.
+    // Older active rows only need a short label, not multi-megabyte transcripts.
+    func jobSnapshot() throws -> [LocalAgentJob] {
+        let recent = try listJobs(limit: 10)
+        let known = Set(recent.map(\.id))
+        return try withLock {
+            let outstanding = try rowsUnlocked("""
+                SELECT id, binding_id, kind, substr(prompt,1,120) AS prompt, status, created_at, updated_at
+                FROM jobs WHERE status IN ('queued','running') ORDER BY created_at, rowid
+                """).map(Self.decodeJob)
+            return recent + outstanding.filter { !known.contains($0.id) }
+        }
+    }
+
+    func queuedJobs() throws -> [LocalAgentJob] {
+        try withLock {
+            try rowsUnlocked("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at, rowid").map(Self.decodeJob)
         }
     }
 

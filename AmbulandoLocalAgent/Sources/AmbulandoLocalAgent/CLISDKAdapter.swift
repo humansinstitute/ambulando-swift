@@ -251,6 +251,7 @@ public actor CLISDKAdapter {
                 env["SSL_CERT_FILE"] = roots
             }
         }
+        try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
             arguments: ["-p", profile, target ?? executable] + args,

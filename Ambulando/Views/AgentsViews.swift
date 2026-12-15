@@ -434,6 +434,7 @@ extension AgentsView {
                 }.pickerStyle(.menu).fixedSize().accessibilityIdentifier("agents.filter")
                 TextField("Find agent", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
                     .accessibilityIdentifier("agents.search")
+                MacExecutionButton()
                 MacCreateAgentButton { id in
                     query = ""
                     filter = .all

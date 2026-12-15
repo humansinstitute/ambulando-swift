@@ -463,3 +463,112 @@ struct MacCreateAgentSheet: View {
         if panel.runModal() == .OK, let url = panel.url { chosenFolder = url.path }
     }
 }
+
+struct MacExecutionButton: View {
+    @Environment(AppModel.self) private var model
+    @State private var presented = false
+    var body: some View {
+        Button { presented = true } label: { Image(systemName: "gearshape") }
+            .help("Execution settings for this Mac")
+            .accessibilityLabel("Execution settings")
+            .sheet(isPresented: $presented) { MacExecutionSettings().id(model.selectedWorkspaceBoundary?.id) }
+    }
+}
+
+private struct MacExecutionSettings: View {
+    @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui
+    @Environment(\.dismiss) private var dismiss
+    @State private var limits = AgentCapacity()
+    @State private var loadedScope: String?
+    @State private var revision: Int64?
+    @State private var busy = false
+    @State private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Execution on this Mac").font(.title2.bold())
+            Form {
+                field("Parallel agent jobs", $limits.agents)
+                field("Reserved for interactive work", $limits.reserved)
+                field("Queued jobs", $limits.queued)
+                field("Parallel function jobs", $limits.functions)
+                field("Concurrent runs per Routine", $limits.runs)
+                Picker("Missed schedules", selection: $limits.missed) {
+                    Text("Catch up once").tag("catch_up_once")
+                    Text("Catch up all").tag("catch_up_all")
+                    Text("Skip").tag("skip")
+                }
+            }.disabled(busy || revision == nil)
+            Text("Agent limits apply across this Mac. Function, Routine and schedule preferences are saved for future use.")
+                .font(.callout).foregroundStyle(.secondary)
+            if !limits.valid {
+                Text("Use positive limits. Reserve zero or more slots and leave at least one for other work.")
+            }
+            if !message.isEmpty { Text(message) }
+            HStack {
+                Button("Reload") { Task { await sync(save: false) } }.disabled(busy)
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { Task { await sync(save: true) } }
+                    .keyboardShortcut(.defaultAction).disabled(busy || revision == nil || !limits.valid)
+            }
+        }
+        .padding(24).frame(width: 440)
+        .task(id: model.selectedWorkspaceBoundary?.id) { await sync(save: false) }
+    }
+
+    private func field(_ label: String, _ value: Binding<Int>) -> some View {
+        TextField(label, value: value, format: .number.grouping(.never)).frame(maxWidth: 110)
+    }
+
+    @MainActor private func sync(save: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let expected = save ? revision ?? -1 : 0
+        revision = nil
+        message = "Checking execution settings…"
+        guard let scope = model.selectedWorkspaceBoundary, model.agentAccount != nil,
+              !save || loadedScope == scope.id,
+              let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+              target.isCurrent, let runtime = target.typed, let host = ui.localAgent.rootClient else {
+            message = "Connect the local helper and open a workspace with Routines storage."
+            return
+        }
+        do {
+            let device = try await host.device()
+            let cache = try await host.capacity()
+            if let cache {
+                guard cache.scope == scope.id else {
+                    message = "Open the workspace used to configure this Mac."
+                    return
+                }
+                if !save { limits = cache.limits }
+            }
+            guard target.isCurrent, model.selectedWorkspaceBoundary == scope, !Task.isCancelled else { throw CancellationError() }
+            let changes = save ? try CoreJSON.parse(JSONEncoder().encode(limits)) : nil
+            let row = try await runtime.deviceSettings(id: device.deviceId, name: device.name,
+                                                       expected: expected, changes: changes)
+            guard target.isCurrent, model.selectedWorkspaceBoundary == scope, !Task.isCancelled else { throw CancellationError() }
+            if let row {
+                let value = try JSONDecoder().decode(AgentCapacity.self, from: row.canonicalData())
+                guard let version = row["row_version"]?.number ?? row["row_version"]?.text.flatMap(Int64.init) else {
+                    throw CancellationError()
+                }
+                let result = try await host.capacity(DeviceCapacity(device: device.deviceId, scope: scope.id,
+                                                                    revision: version, limits: value))
+                guard result?.limits == value else { throw CancellationError() }
+                limits = value
+                revision = version
+            } else if cache == nil && !save {
+                revision = 0
+                limits = AgentCapacity()
+            } else { throw CancellationError() }
+            loadedScope = scope.id
+            message = save ? "Saved for \(device.name)." : "Settings for \(device.name)"
+        } catch {
+            message = "Could not verify settings. Check workspace access and reload before editing."
+        }
+    }
+}

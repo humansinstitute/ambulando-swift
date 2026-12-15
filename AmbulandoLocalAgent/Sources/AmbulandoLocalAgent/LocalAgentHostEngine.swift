@@ -6,7 +6,7 @@ import Network
 /// Coordinates WP1 (Pi Durable host lifecycle, permissions, Keychain custody, auto-reconnect, durable Stop)
 /// and WP2 (NStack enrollment, addressed signed intake, persist-before-ack dedupe, durable outbox & reconciliation).
 public actor LocalAgentHostEngine {
-    public static let hostVersion = "1.7.0"
+    public static let hostVersion = "1.8.0"
 
     public nonisolated let db: LocalAgentDatabase
     public nonisolated let identity: LocalAgentIdentity
@@ -24,7 +24,15 @@ public actor LocalAgentHostEngine {
     public nonisolated let identityAccount: String
 
     private var connectionState: ConnectionLifecycleState = .stopped
-    private var activeJobId: String?
+    private let capacity: AgentCapacityPool
+    private struct Workers: Sendable {
+        let pi: PiDurableRunner?
+        let cli: CLISDKAdapter
+    }
+    private let makeWorkers: @Sendable () -> Workers
+    private var workers = [String: Workers]()
+    private var tasks = [String: Task<Void, Never>]()
+    private var activeJobId: String? { workers.keys.sorted().first }
     private var cachedPiDurableVersion: String?
     private var cachedNodeVersion: String?
     private var lastError: String?
@@ -46,7 +54,8 @@ public actor LocalAgentHostEngine {
         agentKey: String = "primary",
         piPaths: PiDurablePaths? = nil,
         urlSession: URLSession? = nil,
-        activityHeartbeatInterval: Duration = AgentActivityPublisher.heartbeatInterval
+        activityHeartbeatInterval: Duration = AgentActivityPublisher.heartbeatInterval,
+        capacity: AgentCapacityPool = AgentCapacityPool()
     ) throws {
         self.privateRoot = privateRoot
         self.agentKey = agentKey
@@ -84,6 +93,20 @@ public actor LocalAgentHostEngine {
         }
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: protectedRoot ?? privateRoot)
+        self.capacity = capacity
+        let account = providerAccount
+        self.makeWorkers = {
+            let pi = resolvedPaths.map {
+                PiDurableRunner(paths: $0, secretStore: resolvedSecretStore, identity: localIdentity,
+                                db: localDB, providerAccount: account, urlSession: urlSession)
+            }
+            let cli = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
+                try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
+                    .map { String(decoding: $0, as: UTF8.self) }
+            }
+            return Workers(pi: pi, cli: cli)
+        }
+        capacity.register(localDB)
         if let resolvedPaths {
             self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
         } else {
@@ -185,14 +208,11 @@ public actor LocalAgentHostEngine {
         try db.setDesiredState(.stopped)
         loopTask?.cancel()
         loopTask = nil
-        if let activeJobId {
-            // Record the cancellation before killing processes, so the job's own completion cannot report another outcome first.
-            try? db.updateJobStatus(id: activeJobId, status: "cancelled", result: "Stopped by user.", errorCode: "stopped")
-            await activity.transition(jobId: activeJobId, to: .cancelled, summary: "Cancelled: the agent was stopped on the Mac.")
-            await piRunner?.cancelActive()
-            await cliAdapter.cancelActive()
-            self.activeJobId = nil
-        }
+        // Withdraw queued permits without cancelling the persisted backlog.
+        let pending = tasks.filter { workers[$0.key] == nil }.map(\.value)
+        for task in pending { task.cancel() }
+        for id in Array(workers.keys) { await cancelJob(id) }
+        for task in pending { await task.value }
         await activity.stopAllHeartbeats()
         connectionState = .stopped
         db.log("info", category: "lifecycle", "Agent stopped explicitly; persisted across relaunch and reboot.")
@@ -208,8 +228,12 @@ public actor LocalAgentHostEngine {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
-        await piRunner?.cancelActive()
-        await cliAdapter.cancelActive()
+        for task in tasks.values { task.cancel() }
+        for worker in workers.values {
+            await worker.pi?.cancelActive()
+            await worker.cli.cancelActive()
+        }
+        capacity.unregister(db)
         // No terminal write on shutdown: the lease lapses ("Stopped responding") and restart recovery reports the turn as stopped.
         await activity.stopAllHeartbeats()
     }
@@ -241,7 +265,7 @@ public actor LocalAgentHostEngine {
                 continue
             }
             do {
-                let hadWork = try await runSingleCycle()
+                let hadWork = try await runSingleCycle(waitForJobs: false)
                 // A failure is reported only while it lasts; the next good cycle clears it.
                 lastError = nil
                 backoffSeconds = 1.0
@@ -273,7 +297,7 @@ public actor LocalAgentHostEngine {
         let next = InternetPermissionGrant.granted(mode, previousRevision: current.revision)
         try db.setInternetGrant(next)
         if !next.isCurrentlyAllowed() {
-            await piRunner?.enforceInternetRevocation()
+            for worker in workers.values { await worker.pi?.enforceInternetRevocation() }
         }
         db.log("info", category: "permissions", "Internet permission updated to \(mode.rawValue).")
         return next
@@ -283,7 +307,7 @@ public actor LocalAgentHostEngine {
         let current = try db.internetGrant()
         let revoked = current.revoked()
         try db.setInternetGrant(revoked)
-        await piRunner?.enforceInternetRevocation()
+        for worker in workers.values { await worker.pi?.enforceInternetRevocation() }
         db.log("info", category: "permissions", "Direct internet permission revoked immediately.")
         return revoked
     }
@@ -477,13 +501,14 @@ public actor LocalAgentHostEngine {
     /// Runs one bounded pass of:
     /// 1. Polling addressed notifications for each enabled binding (verify signature -> persist before ack)
     /// 2. Reconciling uncertain outbox deliveries & flushing pending replies
-    /// 3. Executing the next queued job (Pi Durable 1.5.0 or BYO CLI SDK) and enqueuing its reply
+    /// 3. Submitting queued jobs in durable order. The supervisor keeps polling while jobs run.
     @discardableResult
-    public func runSingleCycle() async throws -> Bool {
+    public func runSingleCycle(waitForJobs: Bool = true) async throws -> Bool {
         guard (try db.desiredState()) == .enabled else {
             connectionState = .stopped
             return false
         }
+        try pump()
         var didWork = false
         let bindings = try db.listBindings().filter(\.enabled)
         if bindings.isEmpty {
@@ -502,11 +527,10 @@ public actor LocalAgentHostEngine {
         // Deliver activity states left pending (failed attempts, restart recovery). Best-effort; never blocks intake.
         await activity.flushPending()
 
-        // Run next queued job if available.
-        if activeJobId == nil, let job = try db.nextQueuedJob() {
-            didWork = true
-            await executeJob(job)
-            _ = try? await reconcileAndFlushOutbox()
+        try pump()
+        if waitForJobs {
+            for task in tasks.values { await task.value }
+            _ = try await reconcileAndFlushOutbox()
         }
 
         return didWork
@@ -541,8 +565,14 @@ public actor LocalAgentHostEngine {
             }
 
             for envelope in page.notifications {
-                let admitted = try await processNotificationEnvelope(envelope, binding: binding, subscriptionId: subId)
-                if admitted { admittedCount += 1 }
+                do {
+                    if try await processNotificationEnvelope(envelope, binding: binding, subscriptionId: subId) {
+                        admittedCount += 1
+                    }
+                } catch is AgentCapacityPool.Full {
+                    // Leave this page unacknowledged. Persisted predecessors deduplicate on replay.
+                    return admittedCount
+                }
             }
 
             cursor = page.next_cursor
@@ -625,14 +655,15 @@ public actor LocalAgentHostEngine {
                 ]
                 let triggerJSON = String(decoding: try encoder.encode(triggerRecord), as: UTF8.self)
                 // DURABLE PERSIST BEFORE ACK
-                let jobId = try db.admitNotification(
+                let jobId = try capacity.admit { try db.admitNotification(
                     bindingId: binding.id,
                     notificationId: envelope.id,
                     instructionDigest: eventId,
                     kind: "chat",
                     triggerJSON: triggerJSON,
                     prompt: dispatch.prompt
-                )
+                ) }
+                try pump()
                 try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .handled)
                 try db.markInboxAcked(bindingId: binding.id, notificationId: envelope.id, state: "handled")
                 return jobId != nil
@@ -662,14 +693,15 @@ public actor LocalAgentHostEngine {
                 ]
                 let triggerJSON = String(decoding: try encoder.encode(triggerRecord), as: UTF8.self)
                 let prompt = "Assigned task: \(task.title)\n\n\(task.description ?? "")"
-                let jobId = try db.admitNotification(
+                let jobId = try capacity.admit { try db.admitNotification(
                     bindingId: binding.id,
                     notificationId: envelope.id,
                     instructionDigest: digest,
                     kind: "task",
                     triggerJSON: triggerJSON,
                     prompt: prompt
-                )
+                ) }
+                try pump()
                 try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .handled)
                 try db.markInboxAcked(bindingId: binding.id, notificationId: envelope.id, state: "handled")
                 return jobId != nil
@@ -684,32 +716,27 @@ public actor LocalAgentHostEngine {
     // MARK: - Job Execution (Local folder task or NStack-dispatched job)
 
     public func runLocalFolderTask(prompt: String, folderPath: String, waitForCompletion: Bool = true) async throws -> LocalAgentJob {
-        guard activeJobId == nil else { throw LocalAgentError.message("This agent is already running a job.") }
-        let jobId = try db.createLocalJob(prompt: prompt, kind: "local")
-        var grants = try db.folderGrants()
+        guard !isShutDown else { throw CancellationError() }
         let canonical = canonicalFilesystemPath(folderPath)
-        if !grants.contains(where: { $0.canonicalPath == canonical }) {
-            grants.append(FolderGrant(path: folderPath, mode: .readWrite))
-            try db.setFolderGrants(grants)
+        let jobId = try capacity.admit {
+            var grants = try db.folderGrants()
+            if !grants.contains(where: { $0.canonicalPath == canonical }) {
+                grants.append(FolderGrant(path: folderPath, mode: .readWrite))
+                try db.setFolderGrants(grants)
+            }
+            return try db.createLocalJob(prompt: prompt, directory: canonical)
         }
         guard let job = try db.getJob(jobId) else { throw LocalAgentError.message("Created job missing.") }
-        if !waitForCompletion {
-            // Reserve synchronously so the queue pump cannot start a second copy.
-            activeJobId = job.id
-            Task {
-                guard activeJobId == job.id else { return }
-                await executeJob(job, explicitWorkDir: canonical)
-            }
-            return job
-        }
-        await executeJob(job, explicitWorkDir: canonical)
+        enqueue(job, directory: canonical)
+        if !waitForCompletion { return job }
+        await tasks[jobId]?.value
         guard let finished = try db.getJob(jobId) else { throw LocalAgentError.message("Finished job missing.") }
         return finished
     }
 
     /// Keep polling cheap even when a long job has accumulated a large transcript.
     func localJobResult(_ id: String) throws -> LocalAgentJob? {
-        if activeJobId == id { return nil }
+        if tasks[id] != nil { return nil }
         guard let job = try db.getJob(id), job.kind == "local" else {
             throw LocalAgentError.message("Local job missing.")
         }
@@ -717,12 +744,20 @@ public actor LocalAgentHostEngine {
     }
 
     public func cancelActiveJob() async {
-        guard let jobId = activeJobId else { return }
-        try? db.updateJobStatus(id: jobId, status: "cancelled", result: "Cancelled by user.", errorCode: "cancelled")
-        await activity.transition(jobId: jobId, to: .cancelled, summary: "Cancelled on the Mac.")
-        await piRunner?.cancelActive()
-        await cliAdapter.cancelActive()
-        activeJobId = nil
+        guard tasks.count == 1, let id = tasks.keys.first else { return }
+        await cancelJob(id)
+    }
+
+    public func cancelJob(_ id: String) async {
+        guard let job = try? db.getJob(id), ["queued", "running"].contains(job.status) else { return }
+        do { try db.updateJobStatus(id: id, status: "cancelled", result: "Cancelled by user.", errorCode: "cancelled") }
+        catch { return }
+        tasks[id]?.cancel()
+        if let worker = workers[id] {
+            await worker.pi?.cancelActive()
+            await worker.cli.cancelActive()
+            await activity.transition(jobId: id, to: .cancelled, summary: "Cancelled on the Mac.")
+        }
     }
 
     /// For approval flows: a job waiting on a person shows "Waiting for you"; returning to work resumes "working".
@@ -842,6 +877,7 @@ public actor LocalAgentHostEngine {
     }
 
     private func authorize(_ job: LocalAgentJob, _ config: ProviderConfiguration) async throws -> ProviderConfiguration {
+        while managedChallenge != nil { try await Task.sleep(for: .milliseconds(100)) }
         let binding = try db.listBindings().first { $0.id == job.bindingId && $0.enabled }
         guard job.bindingId.isEmpty || binding != nil else { throw LocalAgentError.message("Workspace access unavailable.") }
         let request = ManagedChallenge(nonce: UUID(), agent: identity.npub, binding: binding, provider: config)
@@ -851,7 +887,7 @@ public actor LocalAgentHostEngine {
             if managedChallenge == request { managedChallenge = nil; managedAnswer = nil }
         }
         for tick in 0..<450 {
-            guard activeJobId == job.id, managedChallenge == request else { throw CancellationError() }
+            guard !Task.isCancelled, managedChallenge == request else { throw CancellationError() }
             if let answer = managedAnswer, answer.nonce == request.nonce {
                 if let failure = answer.failure { throw LocalAgentError.message(failure) }
                 guard let next = answer.provider, next.mode == .managedTinfoil,
@@ -873,20 +909,66 @@ public actor LocalAgentHostEngine {
     }
 
     public func executeJob(_ job: LocalAgentJob, explicitWorkDir: String? = nil) async {
-        activeJobId = job.id
+        guard let current = try? db.getJob(job.id), current.status == "queued" else { return }
+        enqueue(current, directory: explicitWorkDir)
+        await tasks[job.id]?.value
+    }
+
+    private func pump() throws {
+        guard !isShutDown, try db.desiredState() == .enabled else { return }
+        for job in try db.queuedJobs() where tasks[job.id] == nil {
+            let path = job.kind == "local" ? try db.getJobTriggerJSON(job.id) : nil
+            enqueue(job, directory: path?.isEmpty == false ? path : nil)
+        }
+    }
+
+    private func enqueue(_ job: LocalAgentJob, directory: String?) {
+        guard tasks[job.id] == nil, !isShutDown else { return }
+        let raw = (try? db.getJobTriggerJSON(job.id)) ?? ""
+        let fields = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8))
+        let conversation = fields?["thread_id"] ?? fields?["task_id"] ?? fields?["channel_id"] ?? job.id
+        let ticket = AgentCapacityPool.Ticket(lane: [agentKey, job.bindingId, conversation],
+                                             interactive: job.kind != "task", created: job.createdAt)
+        capacity.submit(ticket)
+        tasks[job.id] = Task {
+            defer {
+                workers[job.id] = nil
+                tasks[job.id] = nil
+                capacity.finish(ticket)
+            }
+            var permit = ticket.signal.stream.makeAsyncIterator()
+            guard await permit.next() != nil, !Task.isCancelled,
+                  (try? db.getJob(job.id))?.status == "queued" else { return }
+            let worker = makeWorkers()
+            workers[job.id] = worker
+            await perform(job, directory, worker, ticket)
+        }
+    }
+
+    private func perform(_ job: LocalAgentJob, _ explicitWorkDir: String?, _ worker: Workers,
+                         _ ticket: AgentCapacityPool.Ticket) async {
+        guard (try? db.claimQueuedJob(job.id)) == true else { return }
         let tracked = await beginActivity(for: job)
         let progress = tracked ? LocalAgentProgressStream(jobId: job.id, publisher: activity) : nil
-        defer { if activeJobId == job.id { activeJobId = nil } }
         do {
-            try db.updateJobStatus(id: job.id, status: "running")
+            try Task.checkCancellation()
             var metadata: String?
             if job.kind == "chat", let raw = try db.getJobTriggerJSON(job.id) {
                 metadata = try JSONDecoder().decode([String: String].self, from: Data(raw.utf8))["dispatch_metadata"]
             }
             let folders = try db.folderGrants()
+            if job.kind == "local", let path = explicitWorkDir, !folders.contains(where: { $0.canonicalPath == path }) {
+                throw LocalAgentError.message("The selected folder is no longer available.")
+            }
+            func bindingAvailable() throws -> Bool {
+                if job.bindingId.isEmpty { return true }
+                return try db.listBindings().contains { $0.id == job.bindingId && $0.enabled && $0.agentNpub == identity.npub }
+            }
+            guard try bindingAvailable() else { throw LocalAgentError.message("Workspace access unavailable.") }
             let internet = try db.internetGrant()
             let (workDir, prompt) = try sessionContext(job.prompt, explicitWorkDir: explicitWorkDir, folders: folders, metadata: metadata)
-            var provider = try db.providerConfig()
+            let originalProvider = try db.providerConfig()
+            var provider = originalProvider
 
             let cli: BYOCLIKind? = provider.mode == .byoCLISDK ? provider.cliKind ?? .claudeCode : nil
             db.recordRuntime(.init(stage: .job, reason: .started, provider: provider.mode, cli: cli))
@@ -900,7 +982,18 @@ public actor LocalAgentHostEngine {
                 let fixture = secretStore is InMemorySecretStore &&
                     URL(string: provider.tinfoilRelayOrigin ?? "")?.host == "127.0.0.1"
                 if provider.mode == .managedTinfoil && !fixture {
-                    do { provider = try await authorize(job, provider) }
+                    do {
+                        capacity.pause(ticket)
+                        provider = try await authorize(job, provider)
+                        capacity.resume(ticket)
+                        var permit = ticket.signal.stream.makeAsyncIterator()
+                        guard await permit.next() != nil else { throw CancellationError() }
+                        try Task.checkCancellation()
+                        guard try bindingAvailable(), try db.providerConfig() == originalProvider,
+                              try db.folderGrants() == folders, try db.internetGrant() == internet else {
+                            throw LocalAgentError.message("Agent access changed while waiting.")
+                        }
+                    }
                     catch {
                         finalStatus = "failed"
                         finalAnswer = SecretRedactor.redact(error.localizedDescription)
@@ -908,7 +1001,7 @@ public actor LocalAgentHostEngine {
                         break
                     }
                 }
-                guard let piRunner else {
+                guard let piRunner = worker.pi else {
                     throw LocalAgentError.message("Pi Durable runtime is not installed or located.")
                 }
                 let output = try await piRunner.run(
@@ -928,7 +1021,7 @@ public actor LocalAgentHostEngine {
             case .byoCLISDK:
                 let cliKind = provider.cliKind ?? .claudeCode
                 let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
-                let output = try await cliAdapter.run(
+                let output = try await worker.cli.run(
                     jobId: job.id,
                     kind: cliKind,
                     executableOverride: provider.cliExecutablePath,
@@ -1120,7 +1213,7 @@ public actor LocalAgentHostEngine {
             claudeTokenStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount),
             openRouterKeyStored: secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount),
             bindings: try db.listBindings().map(editableBinding),
-            recentJobs: try db.listJobs(limit: 10),
+            recentJobs: try db.jobSnapshot(),
             piRuntimeAvailable: piRunner != nil,
             installedCLIs: BYOCLIKind.allCases.filter { kind in
                 let override = kind == (provider.cliKind ?? .claudeCode) ? provider.cliExecutablePath : nil

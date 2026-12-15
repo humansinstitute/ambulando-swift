@@ -202,6 +202,11 @@ public final class HostControlServer: @unchecked Sendable {
                     // Answer first, then leave; the process manager sees a normal exit and nothing relaunches it.
                     DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { kill(getpid(), SIGTERM) }
                     return (200, Data("{\"ok\":true}".utf8))
+                case ("GET", "/v1/device/capacity"):
+                    return (200, encodeJSON(await registry.cachedCapacity))
+                case ("POST", "/v1/device/capacity"):
+                    let value = try decoder.decode(DeviceCapacity.self, from: body)
+                    return (200, encodeJSON(try await registry.applyCapacity(value)))
                 case ("GET", "/v1/device"):
                     return (200, encodeJSON(await registry.deviceIdentity()))
                 case ("POST", "/v1/device/name"):
@@ -254,6 +259,11 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.stop()
                 return (200, encodeJSON(try await engine.healthSnapshot()))
 
+            case ("POST", "/v1/jobs/cancel"):
+                struct Cancel: Decodable { let id: String }
+                let id = try decoder.decode(Cancel.self, from: body).id
+                await engine.cancelJob(id)
+                return (200, encodeJSON(try await engine.healthSnapshot()))
             case ("POST", "/v1/cancel"):
                 await engine.cancelActiveJob()
                 return (200, encodeJSON(try await engine.healthSnapshot()))
@@ -429,6 +439,15 @@ public actor LocalAgentHostClient {
     /// A client for one agent on the same host.
     public nonisolated func scoped(to agentId: String?) -> LocalAgentHostClient { LocalAgentHostClient(descriptor: descriptor, agentId: agentId) }
 
+    public func capacity(_ value: DeviceCapacity? = nil) async throws -> DeviceCapacity? {
+        try await send(value == nil ? "GET" : "POST", path: "/v1/device/capacity",
+                       body: try value.map { try JSONEncoder().encode($0) }, as: DeviceCapacity?.self)
+    }
+
+    public func cancelJob(_ id: String) async throws {
+        _ = try await send("POST", path: "/v1/jobs/cancel", body: JSONEncoder().encode(["id": id]), as: AgentHealthSnapshot.self)
+    }
+
     public func device() async throws -> LocalDeviceIdentity {
         try await send("GET", path: "/v1/device", as: LocalDeviceIdentity.self)
     }
@@ -592,10 +611,11 @@ public actor LocalAgentHostClient {
     }
 
     /// Submit once and follow the exact job across bounded loopback requests.
-    public func runLocalTask(prompt: String, folderPath: String) async throws -> LocalAgentJob {
+    public func runLocalTask(prompt: String, folderPath: String, wait: Bool = true) async throws -> LocalAgentJob {
         struct Start: Encodable { let prompt: String; let folderPath: String; let waitForCompletion = false }
         let body = try JSONEncoder().encode(Start(prompt: prompt, folderPath: folderPath))
         var job = try await send("POST", path: "/v1/jobs/run-local", body: body, as: LocalAgentJob.self)
+        if !wait { return job }
         let query = try JSONEncoder().encode(["id": job.id])
         while ["queued", "running"].contains(job.status) {
             try await Task.sleep(for: .seconds(1))
