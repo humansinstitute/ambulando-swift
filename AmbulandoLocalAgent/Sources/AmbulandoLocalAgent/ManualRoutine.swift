@@ -65,6 +65,7 @@ struct ManualRoutine {
     let driver: any ManualRoutineDriver
     let scope: RoutineAuthority
     let localDevice: String
+    var fx = FxWorker()
 
     func run(edition: Data, occurrence: String, inputs: Data, scheduledAt: Date? = nil) async throws -> Data {
         let plan = try RoutinePlan(edition: edition, scope: scope)
@@ -103,7 +104,7 @@ struct ManualRoutine {
                         scope.executor, scope.channel, scope.routine, occurrence,
                     ], interactive: false,
                     created: Date().timeIntervalSince1970)
-                try pool.submitRoutine(ticket)
+                try pool.submitRoutine(ticket, function: step.functionSource != nil)
                 defer { pool.finish(ticket) }
                 var permits = ticket.signal.stream.makeAsyncIterator()
                 guard await permits.next() != nil else { throw CancellationError() }
@@ -118,8 +119,17 @@ struct ManualRoutine {
                 }
                 try await verify()
                 try checkLease()
-                let result = try await driver.restrictedAgent(scope: scope, lease: lease,
-                    prompt: step.prompt, inputs: arguments, permissions: step.permissions)
+                let result: RoutineResult
+                if let source = step.functionSource {
+                    result = try await fx.execute(source, inputs: arguments, driver: driver,
+                        scope: scope, lease: lease, step: step.key) {
+                        try await verify()
+                        try checkLease()
+                    }
+                } else {
+                    result = try await driver.restrictedAgent(scope: scope, lease: lease,
+                        prompt: step.prompt, inputs: arguments, permissions: step.permissions)
+                }
                 _ = try result.fields()
                 results[step.key] = result
                 let final = try results.count == plan.order.count ? mapped(plan.draft.outputs) : nil

@@ -1,3 +1,4 @@
+import FxProtocol
 import Foundation
 
 typealias RoutineObject = [String: Any]
@@ -35,6 +36,7 @@ struct RoutineDraft: Codable, Sendable {
         let key, title, prompt: String
         let dependencies, permissions: [String]
         let inputs: [String: String]
+        var functionSource: String? = nil
     }
     let base: Base?
     let name, summary, device: String
@@ -99,7 +101,7 @@ struct RoutinePlan: Sendable {
                 else { throw RoutineError.invalidDefinition }
                 return .init(
                     key: key, title: title, prompt: prompt, dependencies: deps, permissions: permissions,
-                    inputs: inputs)
+                    inputs: inputs, functionSource: step["kind"] as? String == "function" ? step["function_source"] as? String : nil)
             })
         if let triggers = payload["triggers"] as? [RoutineObject], triggers.count == 2,
             let config = triggers.last?["config_json"] as? String {
@@ -160,6 +162,10 @@ struct RoutinePlan: Sendable {
                     $0.wholeMatch(of: /[a-z][a-z0-9_.]{0,127}/) != nil
                 })
             else { throw RoutineError.invalidDefinition }
+            if let source = step.functionSource {
+                let program = try FxProgram.parse(source, digest: FxProgram.digest(source))
+                try program.validate(keys: Array(step.inputs.keys), permissions: step.permissions)
+            }
             try validate(step.inputs, sources: Set(step.dependencies))
             done.insert(step.key)
             sorted.append(step)
@@ -180,12 +186,16 @@ struct RoutinePlan: Sendable {
 
     func payload() throws -> RoutineObject {
         let steps: [RoutineObject] = try draft.steps.map { step in
-            let config = try routineJSON(
-                ["agent": agent, "prompt": step.prompt, "inputs": step.inputs] as RoutineObject)
+            var fields: RoutineObject = ["agent": agent, "prompt": step.prompt, "inputs": step.inputs]
+            if let source = step.functionSource {
+                fields["runtime"] = "fx-v1"
+                fields["sha256"] = FxProgram.digest(source)
+            }
+            let config = try routineJSON(fields)
             guard config.utf16.count <= 32768 else { throw RoutineError.invalidDefinition }
             return [
-                "step_key": step.key, "title": step.title, "kind": "agent", "depends_on": step.dependencies,
-                "permissions": step.permissions, "config_json": config, "function_source": "",
+                "step_key": step.key, "title": step.title, "kind": step.functionSource == nil ? "agent" : "function", "depends_on": step.dependencies,
+                "permissions": step.permissions, "config_json": config, "function_source": step.functionSource ?? "",
             ]
         }
         var triggers = [["trigger_key": "manual", "kind": "manual", "config_json": "{}"]]
@@ -240,7 +250,7 @@ struct RoutinePlan: Sendable {
         guard let steps = edition["steps"] as? [RoutineObject] else { throw RoutineError.invalidDefinition }
         for var step in steps {
             step["version_id"] = version
-            step["function_source"] = NSNull()
+            if step["kind"] as? String == "agent" { step["function_source"] = NSNull() }
             insert("routine_steps", UUID().uuidString.lowercased(), step)
         }
         for var trigger in triggers {

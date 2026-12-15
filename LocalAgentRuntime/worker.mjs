@@ -524,7 +524,7 @@ async function executeRun(spec, gatewayPort) {
         `Call an authorized Ambulando host workspace operation (${spec.hostTools.join(', ')}).`,
         'Routine arguments are {name,summary,device (assigned lowercase UUID),inputs:[name],outputs:{name:"step.result"},',
         'steps:[{key,title,prompt,dependencies:[key],permissions:[verb],inputs:{name:"input.name" or "dependency.data"}}]}.',
-        'Use lowercase identifiers. Each step runs as this agent. Validate locally. Draft or propose only on request.',
+        'Use lowercase identifiers. For a local Fx step add functionSource, a compact sorted JSON string e.g. {"input":"text","label":"Result","operation":"uppercase"} with matching inputs and empty permissions. Operations are uppercase, lowercase or count. The prompt describes intent only. Validate locally. Draft or propose only on request.',
         'Channel readers can see proposals. For edits include returned base {routine,version,number} and full replacement.',
         'No approval or execution. If a write is unconfirmed, do not retry automatically.',
       ].join(' '),

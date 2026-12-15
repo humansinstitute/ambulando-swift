@@ -84,7 +84,17 @@ public final class AgentCapacityPool: @unchecked Sendable {
     // alongside ordinary jobs under the same admission lock.
     private var routineTickets = Set<UUID>()
 
-    func submitRoutine(_ ticket: Ticket) throws {
+    private var fxPending = [Ticket]()
+    private var fxRunning = Set<UUID>()
+
+    func submitRoutine(_ ticket: Ticket, function: Bool = false) throws {
+        if function {
+            try admit {
+                fxPending.append(ticket)
+                drain()
+            }
+            return
+        }
         try admit {
             routineTickets.insert(ticket.id)
             pending.append(ticket)
@@ -94,7 +104,7 @@ public final class AgentCapacityPool: @unchecked Sendable {
 
     func admit<T>(_ insert: () throws -> T) throws -> T {
         try lock.withLock {
-            var count = waiting.count + pending.filter { routineTickets.contains($0.id) }.count
+            var count = fxPending.count + waiting.count + pending.filter { routineTickets.contains($0.id) }.count
             guard count < limits.queued else { throw Full() }
             for db in stores.values {
                 count += try db.countJobs(status: "queued")
@@ -129,6 +139,8 @@ public final class AgentCapacityPool: @unchecked Sendable {
 
     func finish(_ ticket: Ticket) {
         lock.withLock {
+            fxPending.removeAll { $0.id == ticket.id }
+            fxRunning.remove(ticket.id)
             routineTickets.remove(ticket.id)
             pending.removeAll { $0.id == ticket.id }
             running[ticket.id] = nil
@@ -141,6 +153,11 @@ public final class AgentCapacityPool: @unchecked Sendable {
     // FIFO within a conversation. An interactive head gets a 30 second
     // advantage, so newer chat cannot indefinitely overtake older work.
     private func drain() {
+        while fxRunning.count < limits.functions, !fxPending.isEmpty {
+            let next = fxPending.removeFirst()
+            fxRunning.insert(next.id)
+            next.signal.continuation.yield()
+        }
         while running.count < limits.agents {
             let background = running.values.filter { !$0.interactive }.count
             var seen = Set(running.values.map(\.lane))

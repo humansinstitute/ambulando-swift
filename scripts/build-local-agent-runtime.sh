@@ -24,7 +24,7 @@ APP=${1:?Usage: scripts/build-local-agent-runtime.sh <Ambulando.app> [sign-ident
 IDENTITY=${2:--}
 ARCHS_RAW=${3:-${AMBULANDO_AGENT_ARCHS:-$(uname -m)}}
 IDENTITY_NAME=${AMBULANDO_SIGN_IDENTITY_NAME:-$IDENTITY}
-SCRATCH="$ROOT/build/local-agent-release"
+SCRATCH="${AMBULANDO_AGENT_BUILD_SCRATCH:-$ROOT/build/local-agent-release}"
 RUNTIME_SRC="$ROOT/LocalAgentRuntime"
 MIN_NODE="22.19.0"
 
@@ -130,7 +130,7 @@ for a in $req_archs; do
 done
 (( ${#valid_archs} )) || valid_archs=("$(uname -m)")
 
-local -a built_bins=()
+local -a built_bins=() fx_bins=()
 for a in $valid_archs; do
     print "==> Building AmbulandoAgentHost (Release, $a)"
     swift build -c release --arch "$a" \
@@ -138,6 +138,7 @@ for a in $valid_archs; do
         --scratch-path "$SCRATCH"
     local bin="$SCRATCH/${a}-apple-macosx/release/AmbulandoAgentHost"
     [[ -x "$bin" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $bin"; exit 1; }
+    fx_bins+=("${bin:h}/AmbulandoFxHelper")
     built_bins+=("$bin")
 done
 
@@ -189,6 +190,16 @@ find "$RUNTIME_DST" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -
             --sign "$IDENTITY" "$file"
     fi
 done
+
+FX_APP="$HELPER_APP/Contents/Helpers/AmbulandoFxHelper.app"
+mkdir -p "$FX_APP/Contents/MacOS"
+cp "$ROOT/Config/AmbulandoFxHelper-Info.plist" "$FX_APP/Contents/Info.plist"
+if [[ -n "$APP_BUILD_VER" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$FX_APP/Contents/Info.plist"
+fi
+lipo -create $fx_bins -output "$FX_APP/Contents/MacOS/AmbulandoFxHelper"
+codesign --force --options runtime $timestamp --entitlements "$ROOT/Config/FxHelper.entitlements" --sign "$IDENTITY" "$FX_APP"
+codesign --verify --strict "$FX_APP"
 
 print "==> Signing companion AmbulandoAgentHost.app with $IDENTITY"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"

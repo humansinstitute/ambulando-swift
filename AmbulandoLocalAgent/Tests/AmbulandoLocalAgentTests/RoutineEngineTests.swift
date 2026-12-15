@@ -1,3 +1,4 @@
+import FxProtocol
 import CryptoKit
 import XCTest
 
@@ -9,6 +10,7 @@ private func npub(_ byte: UInt8) -> String {
 }
 private let channel = id()
 private let workspace = id()
+private let fxDirectory = id()
 private let device = id()
 private func draft(
     _ base: RoutineDraft.Base? = nil, dependencies: [String] = ["read"],
@@ -300,7 +302,24 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
     }
 }
 
-private actor Fixture: ManualRoutineDriver {
+private actor Fixture: FxStorage {
+    func read(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+              object: String, member: String?, maximum: Int) throws -> Data {
+        guard scope == self.scope, object == fxDirectory, member == "sample.txt" else {
+            throw RoutineError.unsupportedAuthority
+        }
+        return Data("hello".utf8)
+    }
+
+    func stage(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+               file: String, folder: String?, json: Data) throws -> (file: String, folder: String?) {
+        XCTAssertEqual(scope, self.scope)
+        XCTAssertEqual(file, "answer.json")
+        XCTAssertEqual(folder, "answers")
+        XCTAssertEqual(json, Data(#""HELLO""#.utf8))
+        return (self.file, dir)
+    }
+
     let scope: RoutineAuthority
     let file = id(), dir = id(), reviewer = id(), author = id()
     var history = [String]()
@@ -313,7 +332,7 @@ private actor Fixture: ManualRoutineDriver {
         .init(
             authority: scope, device: device, creator: author, reviewer: reviewer, grantee: reviewer,
             version: scope.edition, grant: revoked ? id() : scope.grant, digest: scope.snapshot,
-            supported: ["tasks.read"])
+            supported: ["tasks.read", "fx.read", "fx.write"])
     }
     enum Duplicate: Error { case seen }
     var occurrences = Set<String>()
@@ -355,5 +374,95 @@ private actor Fixture: ManualRoutineDriver {
     }
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) {
         history.append("interrupted " + step)
+    }
+}
+
+extension RoutineEngineTests {
+    private func signedWorker() throws -> FxWorker {
+        guard let path = ProcessInfo.processInfo.environment["FX_TEST_HELPER"] else {
+            throw XCTSkip("Set FX_TEST_HELPER to the signed nested executable")
+        }
+        return FxWorker(executable: URL(fileURLWithPath: path))
+    }
+
+    func testFxScopedTransform() async throws {
+        let worker = try signedWorker()
+        let source = #"{"directory":"\#(fxDirectory)","folder":"answers","label":"Answer","member":"sample.txt","operation":"uppercase","output":"answer.json"}"#
+        let spec = RoutineDraft(base: nil, name: "Example", summary: "Uppercase", device: device,
+            inputs: [], outputs: ["visible": "choose.result", "files": "choose.files", "dir": "choose.dir", "data": "choose.data"],
+            steps: [.init(key: "choose", title: "Choose", prompt: "Uppercase", dependencies: [],
+                permissions: ["fx.read", "fx.write"], inputs: [:], functionSource: source)])
+        let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let driver = Fixture(scope: scope)
+        let engine = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device, fx: worker)
+        let edition = try JSONSerialization.data(withJSONObject: plan.payload())
+        let output = try await engine.run(edition: edition, occurrence: id(), inputs: Data("{}".utf8))
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? RoutineObject)
+        XCTAssertEqual(fields["visible"] as? String, "Answer HELLO")
+        XCTAssertEqual(fields["data"] as? String, "HELLO")
+        XCTAssertEqual(fields["files"] as? [String], [driver.file])
+        XCTAssertEqual(fields["dir"] as? String, driver.dir)
+        let changed = String(decoding: edition, as: UTF8.self).replacingOccurrences(of: "sample.txt", with: "other.txt")
+        XCTAssertThrowsError(try RoutinePlan(edition: Data(changed.utf8), scope: scope))
+        let outside = source.replacingOccurrences(of: fxDirectory, with: id())
+        do {
+            _ = try await worker.execute(outside, inputs: Data("{}".utf8), driver: driver, scope: scope,
+                lease: .leased(previous: id(), occurrence: id(), expires: Int64.max), step: "choose", verify: {})
+            XCTFail("Unapproved object was accessible")
+        } catch RoutineError.unsupportedAuthority {}
+        for unsafe in ["../outside", "/etc/hosts", "a/b", ".."] {
+            let bad = source.replacingOccurrences(of: "sample.txt", with: unsafe)
+            XCTAssertThrowsError(try FxProgram.parse(bad, digest: FxProgram.digest(bad)))
+        }
+    }
+
+    func testFxLimits() async throws {
+        var worker = try signedWorker()
+        let source = #"{"input":"text","label":"Result","operation":"lowercase"}"#
+        let data = Data(#"{"text":"HI"}"#.utf8)
+        let request = try FxRequest(source: source, digest: FxProgram.digest(source), arguments: data, content: nil)
+        let reply = try await worker.invoke(request)
+        XCTAssertEqual(reply.result, "Result hi")
+        do {
+            _ = try await worker.invoke(FxRequest(source: source, digest: "bad", arguments: data, content: nil))
+            XCTFail()
+        } catch FxError.invalid {}
+        XCTAssertThrowsError(try FxRequest(source: source, digest: "", arguments: Data(count: 65537), content: nil))
+        let oversized = try JSONEncoder().encode(["text": String(repeating: "a", count: 32769)])
+        do {
+            _ = try await worker.invoke(FxRequest(source: source, digest: FxProgram.digest(source),
+                arguments: oversized, content: nil))
+            XCTFail("Accepted oversized output")
+        } catch FxError.invalid {}
+        worker.timeout = .zero
+        do { _ = try await worker.invoke(request); XCTFail() } catch FxError.timeout {}
+        let normal = try signedWorker()
+        let job = Task { try await normal.invoke(request) }
+        try await Task.sleep(for: .milliseconds(2))
+        job.cancel()
+        do { _ = try await job.value; XCTFail() } catch is CancellationError {}
+    }
+
+    func testFxIndependentQueue() async throws {
+        let pool = AgentCapacityPool()
+        XCTAssertEqual(pool.settings.functions, 5)
+        var limits = AgentCapacity()
+        limits.functions = 1
+        limits.queued = 1
+        try pool.configure(limits)
+        func ticket() -> AgentCapacityPool.Ticket { .init(lane: [id()], interactive: false, created: 0) }
+        let first = ticket(), next = ticket(), agent = ticket()
+        try pool.submitRoutine(first, function: true)
+        try pool.submitRoutine(agent)
+        XCTAssertTrue(pool.hasPermit(agent))
+        try pool.submitRoutine(next, function: true)
+        XCTAssertThrowsError(try pool.submitRoutine(ticket(), function: true))
+        pool.finish(first)
+        var permits = next.signal.stream.makeAsyncIterator()
+        let granted = await permits.next() != nil
+        XCTAssertTrue(granted)
+        pool.finish(next)
+        pool.finish(agent)
     }
 }

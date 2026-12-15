@@ -56,6 +56,8 @@ stamp=$({
         LocalAgentRuntime/package-lock.json \
         LocalAgentRuntime/worker.mjs LocalAgentRuntime/managed.mjs LocalAgentRuntime/inactivity.mjs \
         Config/AmbulandoAgentHost-Info.plist \
+        Config/AmbulandoFxHelper-Info.plist \
+        Config/FxHelper.entitlements \
         Config/LocalAgentHost.entitlements \
         Config/LocalAgentNode.entitlements \
         scripts/build-local-agent-runtime.sh \
@@ -67,6 +69,7 @@ stamp=$({
 
 complete() {
     [[ -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" \
+       && -x "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/Helpers/AmbulandoFxHelper.app/Contents/MacOS/AmbulandoFxHelper" \
        && -f "$app/Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" \
        && -x "$app/Contents/Resources/LocalAgentRuntime/node/bin/node" \
        && -f "$app/Contents/Resources/LocalAgentRuntime/inactivity.mjs" \
@@ -89,6 +92,7 @@ env -i \
     PATH="${(j.:.)path}" \
     TMPDIR="${TMPDIR:-/tmp}" \
     ${DEVELOPER_DIR:+DEVELOPER_DIR=$DEVELOPER_DIR} \
+    ${AMBULANDO_AGENT_BUILD_SCRATCH:+AMBULANDO_AGENT_BUILD_SCRATCH=$AMBULANDO_AGENT_BUILD_SCRATCH} \
     ${AMBULANDO_NODE_BIN:+AMBULANDO_NODE_BIN=$AMBULANDO_NODE_BIN} \
     ${sign_name:+AMBULANDO_SIGN_IDENTITY_NAME=$sign_name} \
     ${app_build_ver:+AMBULANDO_APP_BUILD_VERSION=$app_build_ver} \

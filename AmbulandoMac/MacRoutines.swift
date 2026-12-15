@@ -306,6 +306,10 @@ struct MacRoutines: View {
             )
             if let config = try? CoreJSON.parse(Data(step.label("config_json").utf8)) {
               Text(verbatim: config.label("prompt"))
+              if step.label("kind") == "function" {
+                Text(verbatim: "Fx v1 · " + config.label("sha256")).font(.caption.monospaced())
+                Text(verbatim: step.label("function_source")).font(.body.monospaced())
+              }
               Text("Agent  \(config.label("agent"))").font(.caption.monospaced())
               Text("Inputs  \(config["inputs"]?.json ?? "{}")")
             }
