@@ -57,6 +57,7 @@ struct MacUnifiedDeckView: View {
     @State private var showDismissed = false
     @State private var undo: DeckActivity.Item?
     @State private var notice: String?
+    @State private var selection: MacDeckSelection?
     @State private var filterPopover = false
     @State private var searchExpanded = false
     @State private var briefingCollapsed = false
@@ -141,6 +142,10 @@ struct MacUnifiedDeckView: View {
         .background(Amb.deckPage)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(isWorkspaceDeck ? "home" : "deck.desktop")
+        .onChange(of: memoryKey) { selection = nil }
+        .onChange(of: model.mode) { selection = nil }
+        .onChange(of: model.isUnlocked) { selection = nil }
+        .onDisappear { selection = nil }
         .retiresStaleUndo($undo, dismissed: projection.dismissedIDs)
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in clockRevision += 1 }
         .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in clockRevision += 1 }
@@ -190,6 +195,10 @@ struct MacUnifiedDeckView: View {
                 workspaceActivityBar(wide: wide)
             } else {
                 channelActivityBar(wide: wide)
+                    .disabled(selection?.running == true)
+                if let selection {
+                    selectionBar(selection, rows: groups.flatMap(\.items) + (showDismissed ? dismissedRows : []), actions: actions)
+                }
             }
 
             if let notice {
@@ -223,6 +232,9 @@ struct MacUnifiedDeckView: View {
                                 workspace: workspace,
                                 actions: actions,
                                 showChannelLabel: model.context.channelId == nil,
+                                selected: selection?.ids.contains(item.id),
+                                busy: selection?.running == true,
+                                toggle: { selection?.toggle(item.id) },
                                 onOpen: {
                                     pendingScrollAnchor = item.id
                                     saveMemory(anchor: item.id)
@@ -260,6 +272,9 @@ struct MacUnifiedDeckView: View {
                                 workspace: workspace,
                                 actions: actions,
                                 showChannelLabel: model.context.channelId == nil,
+                                selected: selection?.ids.contains(item.id),
+                                busy: selection?.running == true,
+                                toggle: { selection?.toggle(item.id) },
                                 onOpen: { saveMemory(anchor: item.id) }
                             )
                             Rectangle().fill(Amb.deckDivider).frame(height: 1)
@@ -420,7 +435,68 @@ struct MacUnifiedDeckView: View {
         .accessibilityLabel("Activity filter: \(filterSummaryTitle), \(history ? "All activity" : "Last \(DeckActivity.windowDays) days")")
         .accessibilityIdentifier("deck.filter.trigger")
         .popover(isPresented: $filterPopover, arrowEdge: .bottom) {
-            DeckFilterPopover(kinds: $kinds, history: $history, counts: snapshot.value.kindCounts)
+            DeckFilterPopover(kinds: $kinds, history: $history, counts: snapshot.value.kindCounts,
+                              canSelect: model.context.channelId != nil && selection == nil) {
+                filterPopover = false
+                selection = MacDeckSelection()
+            }
+        }
+    }
+
+    private func selectionBar(_ current: MacDeckSelection, rows: [DeckActivity.Item], actions: InboxCardActions) -> some View {
+        let visibleIDs = Set(rows.map(\.id))
+        let count = current.ids.intersection(visibleIDs).count
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("\(count) selected").monospacedDigit()
+                    .accessibilityIdentifier("deck.selection.count")
+                if current.running { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { selection = nil }
+                    .accessibilityIdentifier("deck.selection.cancel")
+            }
+            HStack {
+                ForEach(MacDeckSelection.Action.allCases, id: \.self) { action in
+                    Button(action.rawValue) { apply(action, rows: rows, actions: actions) }
+                        .disabled(count == 0 || searchDraft.trimmingCharacters(in: .whitespacesAndNewlines) != query)
+                }
+            }
+            if let message = current.message {
+                Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(current.running)
+        .onChange(of: visibleIDs, initial: true) { selection?.reconcile(visibleIDs) }
+    }
+
+    private func apply(_ action: MacDeckSelection.Action, rows: [DeckActivity.Item], actions: InboxCardActions) {
+        guard model.isUnlocked, let connection = model.connection, let writes = model.writes,
+              model.selectedWorkspace?.id == workspace.id, model.selectedWorkspace?.appNpub == workspace.appNpub,
+              let boundary = model.selectedWorkspaceBoundary else {
+            model.notice = "Unlock this workspace to edit activity."
+            return
+        }
+        guard let batch = selection?.begin(rows), !batch.isEmpty else { return }
+        let states = Dictionary(uniqueKeysWithValues: batch.compactMap { item in
+            actions.viewState(item).map { (item.id, $0) }
+        })
+        let allActivity = history
+        let key = memoryKey
+        let context = model.context
+        let session = selection?.session
+        Task {
+            let failures = await writes.applyDeckAction(action, rows: batch, states: states, history: allActivity,
+                                                       connection: connection, workspace: workspace)
+            guard model.selectedWorkspaceBoundary == boundary else { return }
+            if action == .done && batch.contains(where: { $0.kind == .task }) {
+                model.openTasks(workspace, scopeId: context.scopeId, channelId: context.channelId, force: true)
+            }
+            guard key == memoryKey, selection?.session == session, selection?.running == true else {
+                if !failures.isEmpty { model.notice = "\(failures.count) activity changes unconfirmed." }
+                return
+            }
+            selection?.finish(total: batch.count, failures: failures)
+            if failures.isEmpty { selection = nil }
         }
     }
 
@@ -990,6 +1066,8 @@ private struct DeckFilterPopover: View {
     @Binding var kinds: Set<DeckActivity.Kind>
     @Binding var history: Bool
     let counts: [DeckActivity.Kind: Int]
+    let canSelect: Bool
+    let select: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1038,6 +1116,20 @@ private struct DeckFilterPopover: View {
                 .padding(.horizontal, 10)
             windowRow(title: "Last \(DeckActivity.windowDays) days", selected: !history, id: "deck.filter.window.5d") { history = false }
             windowRow(title: "All activity", selected: history, id: "deck.filter.window.all") { history = true }
+            if canSelect {
+                Divider()
+                Button(action: select) {
+                    HStack {
+                        Text("Select")
+                        Image(systemName: "square")
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("deck.filter.select")
+            }
         }
         .padding(.bottom, 8)
         .frame(width: 220)
@@ -1093,17 +1185,86 @@ private struct UnifiedActivityRow: View {
     let workspace: WorkspaceRecord
     let actions: InboxCardActions
     let showChannelLabel: Bool
+    let selected: Bool?
+    let busy: Bool
+    let toggle: () -> Void
     let onOpen: () -> Void
     @State private var hovered = false
     @State private var deleteSource: MessageRecord?
 
     var body: some View {
+        if let selected {
+            Button(action: toggle) { rowContent(showActions: false) }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel(item.title)
+                .accessibilityValue(selected ? "Checked" : "Unchecked")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("deck.selection.row")
+        } else {
+            normalRow
+        }
+    }
+
+    private var normalRow: some View {
         let done = actions.done(item)
         let markUnread = actions.markUnread(item)
         let source = DeckActivity.sourceLabel(item, channelLabels: labels)
-        let showActions = hovered
+        return rowContent(showActions: hovered)
+            .onTapGesture { openItem() }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(source): \(item.title)\(item.isUnread ? ", unread" : "")\(item.isDismissed ? ", dismissed" : "")")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("deck.inbox.item")
+            .accessibilityAction(named: Text("Open")) { openItem() }
+            .modifier(UnifiedConditionalAccessibilityAction(enabled: done != nil, name: "Done with this update") { done?() })
+            .modifier(UnifiedConditionalAccessibilityAction(enabled: markUnread != nil, name: "Mark unread") { markUnread?() })
+            .contextMenu {
+                Button("Open") { openItem() }
+                if let done {
+                    Button("Done with this update", systemImage: "checkmark") { done() }
+                }
+                if let type = pinType {
+                    let pinned = model.pins.value.isPinned(type, item.recordId)
+                    Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") {
+                        model.setPinned(!pinned, type: type, id: item.recordId, in: workspace)
+                    }
+                }
+                if let markUnread {
+                    Button("Mark unread", systemImage: "envelope.badge") { markUnread() }
+                }
+                if item.isUnread, let state = actions.viewState(item) {
+                    Button("Mark read", systemImage: "envelope.open") { model.markRead([state], in: workspace) }
+                }
+                if item.kind == .task, item.taskState == TaskState.review.rawValue {
+                    Divider()
+                    Button("Complete this task", systemImage: "checkmark.square") { markTaskDone() }
+                }
+                if item.kind == .chat, !item.isThread, let channel = item.channelId {
+                    Divider()
+                    Button("Delete message", systemImage: "trash", role: .destructive) {
+                        Task {
+                            do { deleteSource = try await model.legacyConversationForDeletion(messageId: item.recordId, channelId: channel, in: workspace) }
+                            catch { model.notice = error.localizedDescription }
+                        }
+                    }
+                }
+            }
+            .id("\(item.id)/\(item.isDismissed)")
+            .sheet(item: $deleteSource) { source in
+                LegacyDeleteConfirmSheet(source: source, workspace: workspace)
+            }
+    }
 
-        HStack(alignment: .top, spacing: 10) {
+    private func rowContent(showActions: Bool) -> some View {
+        let done = actions.done(item)
+        let markUnread = actions.markUnread(item)
+        return HStack(alignment: .top, spacing: 10) {
+            if let selected {
+                Image(systemName: selected ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(selected ? Amb.primary : Amb.mutedForeground)
+                    .padding(.top, 3)
+            }
             // Unread dot + lightweight type/status icon
             HStack(spacing: 6) {
                 Circle()
@@ -1148,49 +1309,6 @@ private struct UnifiedActivityRow: View {
                     in: RoundedRectangle(cornerRadius: Amb.radiusControl + 2, style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovered = $0 }
-        .onTapGesture { openItem() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(source): \(item.title)\(item.isUnread ? ", unread" : "")\(item.isDismissed ? ", dismissed" : "")")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityIdentifier("deck.inbox.item")
-        .accessibilityAction(named: Text("Open")) { openItem() }
-        .modifier(UnifiedConditionalAccessibilityAction(enabled: done != nil, name: "Done with this update") { done?() })
-        .modifier(UnifiedConditionalAccessibilityAction(enabled: markUnread != nil, name: "Mark unread") { markUnread?() })
-        .contextMenu {
-            Button("Open") { openItem() }
-            if let done {
-                Button("Done with this update", systemImage: "checkmark") { done() }
-            }
-            if let type = pinType {
-                let pinned = model.pins.value.isPinned(type, item.recordId)
-                Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") {
-                    model.setPinned(!pinned, type: type, id: item.recordId, in: workspace)
-                }
-            }
-            if let markUnread {
-                Button("Mark unread", systemImage: "envelope.badge") { markUnread() }
-            }
-            if item.isUnread, let state = actions.viewState(item) {
-                Button("Mark read", systemImage: "envelope.open") { model.markRead([state], in: workspace) }
-            }
-            if item.kind == .task, item.taskState == TaskState.review.rawValue {
-                Divider()
-                Button("Complete this task", systemImage: "checkmark.square") { markTaskDone() }
-            }
-            if item.kind == .chat, !item.isThread, let channel = item.channelId {
-                Divider()
-                Button("Delete message", systemImage: "trash", role: .destructive) {
-                    Task {
-                        do { deleteSource = try await model.legacyConversationForDeletion(messageId: item.recordId, channelId: channel, in: workspace) }
-                        catch { model.notice = error.localizedDescription }
-                    }
-                }
-            }
-        }
-        .id("\(item.id)/\(item.isDismissed)")
-        .sheet(item: $deleteSource) { source in
-            LegacyDeleteConfirmSheet(source: source, workspace: workspace)
-        }
     }
 
     @ViewBuilder

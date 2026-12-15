@@ -131,6 +131,21 @@ extension MacThreadRegression {
         try require(chCount < wsCount, "Channel In progress total is strictly scoped below Workspace total")
         try snapshot(window, model: model, name: "unified-deck-channel-dark")
 
+        try press(window, "deck.filter.trigger")
+        func selectionPopover() -> NSWindow? {
+            NSApp.windows.first { $0.isVisible && find($0, "deck.filter.select") != nil }
+        }
+        try await wait("Select below date filters") { selectionPopover() != nil }
+        guard let popover = selectionPopover() else { throw Failure(description: "Missing selection popover") }
+        try press(popover, "deck.filter.select")
+        try await wait("Channel Deck checkboxes") { find(window, "deck.selection.row") != nil }
+        try press(window, "deck.selection.row")
+        await settle()
+        try require(value(find(window, "deck.selection.count") as Any, "AXValue") as? String == "1 selected", "Selection count")
+        try require(model.deckPath.isEmpty && find(window, "deck.inbox.item") == nil, "Selection suppresses navigation")
+        try press(window, "deck.selection.cancel")
+        try await wait("Cancel restores row navigation") { find(window, "deck.inbox.item") != nil }
+
         // Filters & Navigation History Restoration: apply Mine filter, open a task, navigateBack restores Channel Deck + filter.
         try press(window, "deck.scope.mine")
         await settle()
