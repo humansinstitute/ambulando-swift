@@ -130,6 +130,14 @@ struct MacTaskList: View {
         return AmbTable.fitting(all, dropOrder: drop, width: width)
     }
 
+    @State private var assigning: TaskRow?
+    @State private var bulkAssign = false
+    @State private var agentSearch = false
+    private var recipients: [MacRecipient] {
+        people.map { key in
+            MacRecipient(id: key, name: name(key), kind: snapshot.agents.contains { $0.npub == key } ? "Agent" : "Member")
+        }
+    }
     private var groups: [MacTaskGroup] { MacTaskTable.groups(snapshot, query: search, sort: sort, grouping: grouping, me: me) }
 
     var body: some View {
@@ -160,6 +168,26 @@ struct MacTaskList: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .clipped()
+        .sheet(item: $assigning) { row in
+            MacIdentitySearch(label: "Assign task", choices: recipients, selected: row.assignee) { key in
+                if let fresh = groups.flatMap(\.rows).first(where: { $0.id == row.id }), canEdit(fresh) {
+                    send(fresh.assignIntent(key))
+                }
+                assigning = nil
+            }.padding().frame(width: 380)
+        }
+        .sheet(isPresented: $bulkAssign) {
+            MacIdentitySearch(label: "Assign selected tasks", choices: recipients) { key in
+                bulk { $0.assignIntent(key) }
+                bulkAssign = false
+            }.padding().frame(width: 380)
+        }
+        .sheet(isPresented: $agentSearch) {
+            MacIdentitySearch(label: "Default agent", choices: snapshot.agents.map {
+                MacRecipient(id: $0.npub, name: name($0.npub), kind: "Agent")
+            }, selected: defaultAgent) { key in chooseAgent(key); agentSearch = false }
+                .padding().frame(width: 380)
+        }
     }
 
     // MARK: Columns
@@ -359,7 +387,7 @@ struct MacTaskList: View {
             }),
             NativeMessageAction("Assignee", "person", children:
                 [NativeMessageAction("Unassigned", mark(row.assignee == nil)) { send(row.assignIntent(nil)) }]
-                + people.map { npub in NativeMessageAction(name(npub), mark(row.assignee == npub)) { send(row.assignIntent(npub)) } }),
+                + [NativeMessageAction("Find assignee…", "magnifyingglass") { assigning = row }]),
             NativeMessageAction("Size", "smallcircle.filled.circle", children: TaskPriority.editable.map { size in
                 NativeMessageAction(size.label, mark(row.priority == size.rawValue)) { send(row.sizeIntent(size.rawValue)) }
             }),
@@ -390,7 +418,7 @@ struct MacTaskList: View {
             AmbBulkBarMenu(title: "Assignee", symbol: "person", identifier: "tasks.bulk.assignee") {
                 Button("Unassigned") { bulk { $0.assignIntent(nil) } }
                 Divider()
-                ForEach(people, id: \.self) { npub in Button(name(npub)) { bulk { $0.assignIntent(npub) } } }
+                Button("Find assignee…") { bulkAssign = true }
             }
             AmbBulkBarMenu(title: "Size", symbol: "smallcircle.filled.circle", identifier: "tasks.bulk.size") {
                 ForEach(TaskPriority.editable, id: \.self) { size in Button(size.label) { bulk { $0.sizeIntent(size.rawValue) } } }
@@ -402,11 +430,7 @@ struct MacTaskList: View {
                         .accessibilityIdentifier("tasks.bulk.\(action.rawValue)")
                 }
                 Divider()
-                Menu("Default agent on this device") {
-                    ForEach(snapshot.agents) { agent in
-                        Button(displayName(agent.npub, snapshot.names, me: me)) { chooseAgent(agent.npub) }
-                    }
-                }
+                Button("Default agent on this device…") { agentSearch = true }
                 if defaultAgent == nil { Text("Choose a default agent to mark tasks ready.") }
             }
             AmbBulkBarButton(title: "Archive", symbol: "archivebox", identifier: "tasks.bulk.archive") { archive(selected) }

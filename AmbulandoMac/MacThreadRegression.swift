@@ -230,6 +230,10 @@ enum MacThreadRegression {
                 try await agentActivityCheck(window, model: model)
                 print("PASS: live public commentary, local lease expiry to Stopped responding, draft kept"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSharingCheck") {
+                try await sharingCheck(model: model)
+                print("PASS: Mac sharing keyboard, pointer, stable duplicate identities and late group"); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDMCheck") {
                 try await directMessageCheck(window, model: model)
                 print("PASS: Mac DM scope plus, recipient selection, creation/reuse and cancel/error checks"); fflush(stdout); exit(0)

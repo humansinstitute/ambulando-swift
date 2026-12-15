@@ -187,6 +187,9 @@ struct NStackAgentSetupView: View {
     @State private var address = ""
     @State private var setup: NStackAgentSetup?
     @State private var selected: Set<String> = []
+    #if os(macOS)
+    @State private var setupSearch = ""
+    #endif
     @State private var freshChannel = ""
     @State private var freshTarget = ""
     @State private var watching = false
@@ -254,7 +257,13 @@ struct NStackAgentSetupView: View {
                         Text("Verified Autopilot: " + setup.endpoint.description).font(.amb(.caption))
                         Text(setup.installationId).font(.amb(.caption)).textSelection(.enabled)
                         if setup.agents.isEmpty { Text("No agents are available to this identity. Ask the Autopilot owner to enable an agent and grant you access.") }
-                        ForEach(setup.agents) { agent in
+                        #if os(macOS)
+                        TextField("Find an available agent", text: $setupSearch)
+                        let candidates = GroupDirectory.ranked(setup.agents, query: setupSearch) { [$0.name, String(describing: $0.id)] }
+                        #else
+                        let candidates = setup.agents
+                        #endif
+                        ForEach(candidates) { agent in
                             Toggle(isOn: Binding(get: { selected.contains(agent.id) }, set: { if $0 { selected.insert(agent.id) } else { selected.remove(agent.id) } })) {
                                 VStack(alignment: .leading) { Text(agent.name); Text(agent.description).font(.amb(.caption)) }
                             }.disabled(working || !reviews.isEmpty || model.isFreshWorkspace && !agent.can_instruct)

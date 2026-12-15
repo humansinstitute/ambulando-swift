@@ -366,7 +366,7 @@ private struct MacChannelMenu: View {
                 model.toggleCurrentViewLock()
             })
         }
-        actions.append(NativeMessageAction("Channel options", "gearshape") {
+        actions.append(NativeMessageAction("Manage channel", "gearshape") {
             channelOptions = ChannelOptionsPresentation(id: ChannelOptionsPresentation.key(model, channelId: channel.id), channelId: channel.id)
         })
         return actions

@@ -20,7 +20,11 @@ struct TaskAssigneeControl: View {
 
     private var options: [MemberRecord] {
         let words = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if os(macOS)
+        return GroupDirectory.ranked(members, query: words) { [people.person($0.npub).name, $0.label, $0.npub] }
+        #else
         return members.filter { words.isEmpty || people.person($0.npub).name.localizedStandardContains(words) || $0.label.localizedStandardContains(words) || $0.npub.localizedCaseInsensitiveContains(words) }
+        #endif
     }
 
     var body: some View {
@@ -122,21 +126,25 @@ struct TaskAssigneeControl: View {
 #if os(macOS)
 /// NSTextField's field editor consumes arrows/Return before SwiftUI key handlers on macOS.
 /// Handle its standard commands so selection and cancellation work while the search field owns focus.
-private struct AssigneeSearchField: NSViewRepresentable {
+struct AssigneeSearchField: NSViewRepresentable {
     @Binding var query: String
     let move: (Int) -> Void
     let select: () -> Void
     let cancel: () -> Void
+    var prompt = "Search people or agents"
+    var identifier = "task.assignee.search"
+    var autoFocus = true
+    var begin: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: query)
-        field.placeholderString = "Search people or agents"
+        field.placeholderString = prompt
         field.bezelStyle = .roundedBezel
         field.delegate = context.coordinator
-        field.setAccessibilityIdentifier("task.assignee.search")
-        field.setAccessibilityLabel("Search people or agents")
-        DispatchQueue.main.async { [weak field] in if let field { field.window?.makeFirstResponder(field) } }
+        field.setAccessibilityIdentifier(identifier)
+        field.setAccessibilityLabel(prompt)
+        if autoFocus { DispatchQueue.main.async { [weak field] in if let field { field.window?.makeFirstResponder(field) } } }
         return field
     }
     func updateNSView(_ field: NSTextField, context: Context) {
@@ -146,6 +154,7 @@ private struct AssigneeSearchField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: AssigneeSearchField
         init(_ parent: AssigneeSearchField) { self.parent = parent }
+        func controlTextDidBeginEditing(_ notification: Notification) { parent.begin() }
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             parent.query = field.stringValue

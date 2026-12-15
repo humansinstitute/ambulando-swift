@@ -97,7 +97,7 @@ extension View {
         #if os(macOS)
         padding(8)
             .background(Amb.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Amb.borderStrong, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Amb.borderStrong, lineWidth: 1).allowsHitTesting(false))
         #else
         self
         #endif
@@ -121,6 +121,18 @@ struct NewChannelSheet: View {
     @State private var accessMembers: [AdministrationRow] = []
     @State private var accessGroups: [AdministrationRow] = []
     @State private var grants: [InitialChannelGrant] = []
+    #if os(macOS)
+    @State private var loadingAccess = true
+    @State private var actorsFresh = false
+    @State private var groupsFresh = false
+    @State private var confirmSharing = false
+    @State private var showDescription = false
+    @State private var showInstructions = false
+    @State private var uncertain = false
+    private var recipients: [MacRecipient] {
+        MacRecipient.directory(accessMembers.filter { $0.fields["npub"] != model.connection?.signerNpub }, accessGroups)
+    }
+    #endif
     @State private var accessRecipient = ""
     @State private var accessLoadError: String?
     @State private var phase = ManagementPhase.idle
@@ -132,7 +144,10 @@ struct NewChannelSheet: View {
     @FocusState private var nameFocused: Bool
 
     private var canCreate: Bool {
-        !phase.isWorking && (isDirect ? person != nil : !name.trimmingCharacters(in: .whitespaces).isEmpty)
+        #if os(macOS)
+        if uncertain || (!grants.isEmpty && (loadingAccess || grants.contains { grant in !recipients.contains { $0.id == grant.id } })) { return false }
+        #endif
+        return !phase.isWorking && (isDirect ? person != nil : !name.trimmingCharacters(in: .whitespaces).isEmpty)
     }
 
     var body: some View {
@@ -160,14 +175,20 @@ struct NewChannelSheet: View {
     @ViewBuilder private var presentation: some View {
         #if os(macOS)
         AmbFormSheet(
-            title: isDirect ? "New direct message" : "New channel", confirmTitle: "Create", confirmEnabled: canCreate,
+            title: isDirect ? "New direct message" : "New channel", message: isDirect ? nil : scope.name + (name.isEmpty ? "" : "  /  #" + name), confirmTitle: "Create", confirmEnabled: canCreate,
             working: phase.isWorking, confirmIdentifier: "newChannel.create", cancelIdentifier: "newChannel.cancel",
             width: 520, scrolls: true,
             onCancel: { dismiss() }, onConfirm: create
         ) {
             fields
         }
-        .modifier(ManagementStatusInset(phase: phase, retry: create))
+        .disabled(phase.isWorking)
+        .modifier(ManagementStatusInset(phase: phase, retry: uncertain ? nil : { create() }))
+        .confirmationDialog("Create with these grants?", isPresented: $confirmSharing, titleVisibility: .visible) {
+            Button("Create and share") { submitCreation() }
+        } message: {
+            Text("Managers can change settings and share access. Group access can extend to future members. Full membership is unverified.")
+        }
         .onAppear { if !isDirect { nameFocused = true } }
         #else
         NavigationStack {
@@ -189,7 +210,11 @@ struct NewChannelSheet: View {
     }
 
     @ViewBuilder private var fields: some View {
+        #if os(macOS)
+        if isDirect { AmbFormSection(title: "Scope") { Text(scope.name).foregroundStyle(Amb.mutedForeground) } }
+        #else
         AmbFormSection(title: "Scope") { Text(scope.name).foregroundStyle(Amb.mutedForeground) }
+        #endif
         if isDirect {
             AmbFormSection(title: "Direct message", footer: "An existing conversation with this person opens instead of a new one.") {
                 if directoryLoading && candidates.isEmpty {
@@ -199,6 +224,11 @@ struct NewChannelSheet: View {
                     Text(directoryError ?? "No other people or agents are available in this workspace yet.")
                         .foregroundStyle(Amb.mutedForeground).accessibilityIdentifier("newChannel.empty")
                 } else {
+                    #if os(macOS)
+                    MacIdentitySearch(label: "Find a person or agent", choices: candidates.map {
+                        MacRecipient(id: $0.id, name: $0.title, kind: $0.isAgent ? "Agent" : "Person")
+                    }, selected: person, direct: true) { person = $0 }
+                    #else
                     ForEach(candidates) { candidate in
                         Button { person = candidate.id } label: {
                             HStack {
@@ -212,6 +242,7 @@ struct NewChannelSheet: View {
                         .accessibilityAddTraits(person == candidate.id ? .isSelected : [])
                         .accessibilityIdentifier("newChannel.recipient.\(candidate.id)")
                     }
+                    #endif
                 }
                 if let directoryError, !candidates.isEmpty {
                     Text(directoryError).font(.amb(.caption)).foregroundStyle(.secondary)
@@ -224,7 +255,6 @@ struct NewChannelSheet: View {
             #if os(macOS)
             // The Mac sheet leads with what is being created; access follows, so the name is never scrolled away.
             channelContentFields
-            accessSection
             #else
             accessSection
             channelContentFields
@@ -270,13 +300,34 @@ struct NewChannelSheet: View {
         #if os(macOS)
         AmbFormTextField(label: "Channel name", text: $name, prompt: "e.g. general, design, ops", identifier: "newChannel.name",
                          focus: $nameFocused, onSubmit: create)
-        AmbFormRow(label: "Description (optional)") {
-            WorkspaceContentTextEntry(text: $description, placeholder: "What's this channel about?", field: "new-channel-description-\(scope.id)")
+        AmbFormSection(title: "Who has access?") {
+            Text("You · Manage").fontWeight(.medium)
+            if grants.isEmpty { Text("Private to you").foregroundStyle(.secondary) }
+            MacSharingDraft(choices: recipients, rows: $grants, loading: loadingAccess)
+            if let accessLoadError {
+                Text(accessLoadError)
+                Button("Retry recipients") { Task { await loadAccessRecipients() } }.disabled(loadingAccess)
+            }
+        }
+        Button("Description", systemImage: showDescription ? "chevron.down" : "chevron.right") {
+            nameFocused = false
+            showDescription.toggle()
+        }.buttonStyle(.plain).font(.headline)
+            .accessibilityValue(showDescription ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("newChannel.showDescription")
+        if showDescription {
+            WorkspaceContentTextEntry(text: $description, placeholder: "What's this channel about?", field: "new-channel-description-\(scope.id)", focusWhenExpanded: true)
                 .accessibilityIdentifier("newChannel.description")
                 .ambFormEditorBox()
         }
-        AmbFormRow(label: "Channel context prompt (optional)") {
-            WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(scope.id)").lineLimit(2...6)
+        Button("Agent instructions", systemImage: showInstructions ? "chevron.down" : "chevron.right") {
+            nameFocused = false
+            showInstructions.toggle()
+        }.buttonStyle(.plain).font(.headline)
+            .accessibilityValue(showInstructions ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("newChannel.showPrompt")
+        if showInstructions {
+            WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(scope.id)", focusWhenExpanded: true).lineLimit(2...6)
                 .accessibilityIdentifier("newChannel.prompt")
                 .ambFormEditorBox()
         }
@@ -342,18 +393,45 @@ struct NewChannelSheet: View {
     }
 
     private func loadAccessRecipients() async {
+        #if os(macOS)
+        loadingAccess = true
+        actorsFresh = false
+        groupsFresh = false
+        defer { loadingAccess = false }
+        #endif
         guard let store = model.store, let workspace = model.selectedWorkspace, let connection = model.connection, let manager = model.manager else { return }
+        #if os(macOS)
+        if accessMembers.isEmpty {
+            accessMembers = (try? await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .members)) ?? []
+            accessGroups = (try? await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .groups)) ?? []
+        }
+        #endif
         accessLoadError = nil
         do {
             try await manager.refreshAdministration(connection, workspace, list: .members)
             let rows = try await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .members)
             guard model.selectedWorkspace?.id == workspace.id, model.connection?.id == connection.id else { return }
             accessMembers = rows
+            #if os(macOS)
+            actorsFresh = true
+            #endif
         } catch { accessLoadError = "Recipients could not be refreshed. Retry below; your channel draft is kept." }
+        #if os(macOS)
+        if (try? await manager.refreshAdministration(connection, workspace, list: .groups)) != nil,
+           let rows = try? await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .groups),
+           model.selectedWorkspace?.id == workspace.id, model.connection?.id == connection.id {
+            accessGroups = rows
+            groupsFresh = true
+            return
+        }
+        #endif
         // Group choices come from existing management routes, never inferred ownership or guessed membership.
         if let access = try? await manager.scopeAccess(connection, workspace, scope: scope.id), !access.groups.isEmpty {
             guard model.selectedWorkspace?.id == workspace.id, model.connection?.id == connection.id else { return }
             accessGroups = access.groups
+            #if os(macOS)
+            groupsFresh = true
+            #endif
         } else if (try? await manager.refreshAdministration(connection, workspace, list: .groups)) != nil {
             let rows = (try? await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .groups)) ?? []
             guard model.selectedWorkspace?.id == workspace.id, model.connection?.id == connection.id else { return }
@@ -364,6 +442,16 @@ struct NewChannelSheet: View {
     }
 
     private func create() {
+        #if os(macOS)
+        if grants.contains(where: { $0.access == "manage" || $0.principalType == "group" }) {
+            confirmSharing = true
+            return
+        }
+        #endif
+        submitCreation()
+    }
+
+    private func submitCreation() {
         guard canCreate else { return }
         let scopeId = scope.id, name = name, description = description, prompt = prompt, grants = grants
         let expectedWorkspace = scope.workspaceId, expectedConnection = model.connection?.id
@@ -372,6 +460,23 @@ struct NewChannelSheet: View {
         endEditing(); phase = .working(isDirect ? "Opening the conversation…" : "Creating the channel…")
         let person = person
         Task {
+            #if os(macOS)
+            if !grants.isEmpty {
+                let beforeGroups = accessGroups, beforeMembers = accessMembers
+                await loadAccessRecipients()
+                let valid = grants.allSatisfy { grant in
+                    if grant.principalType == "group" {
+                        return groupsFresh && accessGroups == beforeGroups && accessGroups.contains { $0.id == grant.principalId }
+                    }
+                    guard actorsFresh, let actor = accessMembers.first(where: { $0.id == grant.principalId }) else { return false }
+                    return beforeMembers.contains(actor)
+                }
+                guard valid, !Task.isCancelled else {
+                    phase = .failed(.invalid("Recipients changed or could not be verified. Review the refreshed draft before creating."))
+                    return
+                }
+            }
+            #endif
             let result = await model.manage { manager, connection, workspace in
                 guard workspace.id == expectedWorkspace, connection.id == expectedConnection else {
                     throw ManagementError.invalid("The workspace changed. Reopen the recipient picker.")
@@ -383,7 +488,19 @@ struct NewChannelSheet: View {
             }
             switch result {
             case .success(let channel): onCreated(channel); dismiss()
-            case .failure(let error): phase = .failed(error)
+            case .failure(let error):
+                #if os(macOS)
+                if !isDirect {
+                    switch error {
+                    case .offline, .unexpected, .savedButNotRefreshed:
+                        uncertain = true
+                        phase = .failed(.unexpected(error.localizedDescription + " Check the channel list before creating again. Automatic retry is disabled."))
+                        return
+                    default: break
+                    }
+                }
+                #endif
+                phase = .failed(error)
             }
         }
     }
@@ -417,13 +534,17 @@ struct ChannelSettingsSheet: View {
             }
             .modifier(KeyboardDone())
             .modifier(ManagementStatusInset(phase: phase))
+            #if os(macOS)
+            .navigationTitle("Manage channel")
+            #else
             .navigationTitle("Channel settings")
+            #endif
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(phase.isWorking) } }
             .interactiveDismissDisabled(phase.isWorking)
         }
         #if os(macOS)
-        .macSheetSize(minWidth: min(780, (NSScreen.main?.visibleFrame.width ?? 860) - 80),
+        .macSheetSize(minWidth: min(500, (NSScreen.main?.visibleFrame.width ?? 860) - 80),
                       idealWidth: 860, minHeight: 420, idealHeight: 680)
         #endif
         .onAppear { model.loadMembership(force: true) }
@@ -435,6 +556,12 @@ struct ChannelSettingsSheet: View {
         let canManage = ManagementPermissions.canManage(channel, membership: model.membership)
         Form {
             Section {
+                #if os(macOS)
+                Text("General").font(.headline)
+                if !SidebarNavigation.isDirectMessageChannel(channel) {
+                    LabeledContent("Description", value: channel.channelDescription ?? "None")
+                }
+                #endif
                 LabeledContent("Channel", value: "#" + nav.label(channel))
                 LabeledContent("Scope", value: nav.scope(channel.scopeId)?.name ?? "—")
                 let participants = SidebarNavigation.participants(channel)
@@ -444,9 +571,11 @@ struct ChannelSettingsSheet: View {
                     Text("Participant identity unavailable. Refresh before starting a new conversation.").foregroundStyle(.secondary)
                 }
             }
+            #if !os(macOS)
             if !SidebarNavigation.isDirectMessageChannel(channel) {
                 ChannelNotificationSettingsSection(channel: channel)
             }
+            #endif
             if canManage {
                 #if os(macOS)
                 macManageSections(channel, nav, siblings: siblings, index: index)
@@ -481,13 +610,20 @@ struct ChannelSettingsSheet: View {
                     if !channel.contextPrompt.isEmpty { LabeledContent("Context prompt", value: channel.contextPrompt) }
                 }
             }
+            #if os(macOS)
+            if !canManage { macAccessLink(channel) }
+            #endif
             if canManage && ChannelMoveEligibility.supports(channel, source: nav.scope(channel.scopeId)) {
                 Section {
+                    #if os(macOS)
+                    Text("Advanced").font(.headline)
+                    #endif
                     Button("Move to scope…") { showMoveScope = true }
                         .disabled(phase.isWorking)
                         .accessibilityIdentifier("channelSettings.moveToScope")
                 }
             }
+            #if !os(macOS)
             Section {
                 if let workspace = model.selectedWorkspace, let connection = model.connection {
                     NavigationLink("Review and edit channel access") {
@@ -495,6 +631,7 @@ struct ChannelSettingsSheet: View {
                     }.accessibilityIdentifier("channelSettings.access")
                 }
             } header: { Text("Channel access") }
+            #endif
             if canManage {
                 Section {
                     Button("Archive channel", role: .destructive) { confirmArchive = true }
@@ -502,6 +639,11 @@ struct ChannelSettingsSheet: View {
                         .accessibilityIdentifier("channelSettings.archive")
                 }
             }
+            #if os(macOS)
+            if !SidebarNavigation.isDirectMessageChannel(channel) {
+                ChannelNotificationSettingsSection(channel: channel)
+            }
+            #endif
         }
         .macGroupedForm()
         .sheet(isPresented: $showMoveScope) { ChannelMoveScopeSheet(channelId: channelId) }
@@ -521,6 +663,16 @@ struct ChannelSettingsSheet: View {
     }
 
     #if os(macOS)
+    @ViewBuilder private func macAccessLink(_ channel: ChannelRecord) -> some View {
+        if let workspace = model.selectedWorkspace, let connection = model.connection {
+            Section("Access") {
+                NavigationLink("Who has access?") {
+                    ChannelAccessSettingsPage(channel: channel, workspace: workspace, connection: connection)
+                }.accessibilityIdentifier("channelSettings.access")
+            }
+        }
+    }
+
     /// The Mac form: each value with its action on the same row, and a context editor tall enough to read and edit
     /// (the column form clipped it and repeated the section names as row labels).
     @ViewBuilder private func macManageSections(_ channel: ChannelRecord, _ nav: NavigationSnapshot, siblings: [ChannelRecord], index: Int) -> some View {
@@ -534,18 +686,7 @@ struct ChannelSettingsSheet: View {
                     .accessibilityIdentifier("channelSettings.rename")
             }
         } header: { Text("Channel name") }
-        Section {
-            HStack(spacing: 8) {
-                Text("Position \(position) of \(siblings.count)").monospacedDigit()
-                Stepper("Position", value: $position, in: 1...max(1, siblings.count)).labelsHidden()
-                    .accessibilityLabel("Position \(position) of \(siblings.count)")
-                    .accessibilityIdentifier("channelSettings.position")
-                Spacer(minLength: 8)
-                Button("Move to position \(position)") { move(channel) }
-                    .disabled(phase.isWorking || position == index)
-                    .accessibilityIdentifier("channelSettings.move")
-            }
-        } header: { Text("Order in \(nav.scope(channel.scopeId)?.name ?? "scope")") }
+        macAccessLink(channel)
         Section {
             WorkspaceContentTextEntry(text: $prompt, placeholder: "Context agents get in this channel", field: "channel-context-\(channel.id)",
                                       macEditorHeight: 150)
@@ -559,7 +700,19 @@ struct ChannelSettingsSheet: View {
                     .disabled(phase.isWorking || prompt == channel.contextPrompt)
                     .accessibilityIdentifier("channelSettings.savePrompt")
             }
-        } header: { Text("Channel context prompt") }
+        } header: { Text("Agents · Instructions") }
+        Section {
+            HStack(spacing: 8) {
+                Text("Position \(position) of \(siblings.count)").monospacedDigit()
+                Stepper("Position", value: $position, in: 1...max(1, siblings.count)).labelsHidden()
+                    .accessibilityLabel("Position \(position) of \(siblings.count)")
+                    .accessibilityIdentifier("channelSettings.position")
+                Spacer(minLength: 8)
+                Button("Move to position \(position)") { move(channel) }
+                    .disabled(phase.isWorking || position == index)
+                    .accessibilityIdentifier("channelSettings.move")
+            }
+        } header: { Text("Order in \(nav.scope(channel.scopeId)?.name ?? "scope")") }
     }
     #endif
 

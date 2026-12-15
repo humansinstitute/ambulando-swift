@@ -115,3 +115,33 @@ extension GroupDirectoryTests {
         XCTAssertEqual(members.count, 1); XCTAssertEqual(members.first?.fields["role"], "member"); XCTAssertEqual(members.first?.fields["kind"], "agent")
     }
 }
+
+#if os(macOS)
+extension GroupDirectoryTests {
+    func testMacSearchRanksEveryPageAndRetainsSeparateAlexIdentities() {
+        var rows = (0..<501).map { AdministrationRow(["actor_id": String($0), "display_name": "Member \($0)"]) }
+        let late = AdministrationRow(["actor_id": "late", "display_name": "Alex", "handle": "the-handle"])
+        rows += [AdministrationRow(["actor_id": "partial", "display_name": "Dr Alex"]),
+                 AdministrationRow(["actor_id": "prefix", "display_name": "Alexandra"]),
+                 AdministrationRow(["actor_id": "other", "display_name": "Alex", "kind": "agent"]), late, late]
+        XCTAssertEqual(GroupDirectory.search(rows, query: " aLeX ").map(\.id), ["other", "late", "prefix", "partial"])
+        XCTAssertEqual(GroupDirectory.search(rows, query: "THE-HANDLE").map(\.id), ["late"])
+    }
+
+    func testMacNestedAndOverlappingPathsAreEvidenceOnly() {
+        let child = AdministrationRow(["group_id": "child", "members": [["actor_id": "brick"]]])
+        let parent = AdministrationRow(["group_id": "parent", "child_group_ids": ["child"]])
+        let other = AdministrationRow(["group_id": "other", "members": [["actor_id": "brick"]]])
+        let groups = [parent, child, other]
+        XCTAssertEqual(MacGrantPaths.sources(for: "brick", group: false, groups: groups), ["parent", "child", "other"])
+        XCTAssertEqual(MacGrantPaths.sources(for: "brick", group: false, groups: [other]), ["other"])
+        XCTAssertEqual(MacGrantPaths.sources(for: "child", group: true, groups: groups), ["parent"])
+        XCTAssertTrue(MacGrantPaths.sources(for: "unknown", group: false, groups: groups).isEmpty)
+        for level in ["custom", "manage", "unknown", "view", "contribute"] {
+            let grant = AdministrationRow(["principal_type": "person", "principal_id": "brick", "access_level": level])
+            XCTAssertEqual(grant.grantKey, "actor:brick")
+            XCTAssertEqual(grant.editableGrant, ["view", "contribute"].contains(level))
+        }
+    }
+}
+#endif

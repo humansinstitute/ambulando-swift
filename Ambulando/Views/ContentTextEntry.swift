@@ -12,6 +12,7 @@ struct ContentTextEntry: View {
     var multilineEditor = false
     /// The Mac editor's height at the system text size (it grows with `TextScale`).
     var macEditorHeight: CGFloat = 76
+    var focusWhenExpanded = false
     @State private var focused = false
     @State private var host: ContentUploadHost?
 
@@ -59,7 +60,15 @@ struct ContentTextEntry: View {
             if !suggestions.isEmpty {
                 MentionPicker(suggestions: suggestions, people: members.value, highlighted: min(highlighted, suggestions.count - 1)) { pick($0.mention) }
             }
+            #if os(macOS)
+            if focusWhenExpanded {
+                editor.contentShape(Rectangle())
+                    .onAppear { focused = true }
+                    .simultaneousGesture(TapGesture().onEnded { focused = true })
+            } else { editor }
+            #else
             editor
+            #endif
             if freshComment { Text("Person mentions are supported. Agent execution from comments is unavailable.").font(.caption).foregroundStyle(Amb.mutedForeground) }
             if let uploads = model.uploads, let host { ComposerPastedUploads(uploads: uploads, target: host.uploadTarget, text: text) }
         }
@@ -136,9 +145,10 @@ struct WorkspaceContentTextEntry: View {
     let placeholder: String
     let field: String
     var macEditorHeight: CGFloat = 76
+    var focusWhenExpanded = false
     var body: some View {
         if let workspace = model.selectedWorkspace {
-            ContentTextEntry(text: $text, placeholder: placeholder, workspace: workspace, field: field, macEditorHeight: macEditorHeight)
+            ContentTextEntry(text: $text, placeholder: placeholder, workspace: workspace, field: field, macEditorHeight: macEditorHeight, focusWhenExpanded: focusWhenExpanded)
         } else { TextField(placeholder, text: $text, axis: .vertical) }
     }
 }

@@ -222,6 +222,11 @@ private struct WorkspaceAdministrationPage: View {
                     ForEach(filtered(members.value)) { row in
                         VStack(alignment: .leading) {
                             Text(row.title); Text(row.detail).font(.amb(.caption)).foregroundStyle(.secondary)
+                            #if os(macOS)
+                            NavigationLink("Where they have access") {
+                                MacAccessReview(workspace: workspace, connection: connection, subject: row, isGroup: false)
+                            }
+                            #endif
                             editor("Edit display name", .memberProfile(row))
                             NavigationLink("Remove from workspace") {
                                 WorkspaceMemberRemovalPage(member: row, workspace: workspace, connection: connection)
@@ -327,6 +332,9 @@ private struct WorkspaceAdministrationPage: View {
     private func filtered(_ rows: [AdministrationRow]) -> [AdministrationRow] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return rows }
+        #if os(macOS)
+        if section == .members { return GroupDirectory.search(rows, query: query) }
+        #endif
         return rows.filter { ($0.title + " " + $0.detail + " " + ($0.fields["npub"] ?? "")).localizedCaseInsensitiveContains(query) }
     }
     private func filterLabel(_ value: String, key: String) -> String {
@@ -416,12 +424,10 @@ private struct ChannelAdministrationPage: View {
 
     @ViewBuilder private var accessList: some View {
         #if os(macOS)
-        MacChannelAccess(workspace: workspace.label, grants: query.value, members: members, groups: groups,
-                         cachedMembers: cachedMembers.value, scope: scopeAccess, canManage: canManage, refresh: { Task { await refresh() } },
-                         revoke: { pending = $0 }) { row in
-            AdministrationEditor(kind: .grant(channel.id, row), workspace: workspace, connection: connection,
-                                 members: members, groups: groups, channelAuthority: canManage)
-        }
+        MacChannelAccess(workspace: workspace, connection: connection, channel: channel, grants: query.value,
+                         members: members, groups: groups, cachedMembers: cachedMembers.value, scope: scopeAccess,
+                         canManage: canManage && !SidebarNavigation.isDirectMessageChannel(channel) && channel.kind?.lowercased() != "system",
+                         refresh: { await refresh() })
         .task {
             guard let store = model.store, model.selectedWorkspace?.id == workspace.id,
                   model.selectedWorkspace?.appNpub == workspace.appNpub, model.connection?.id == connection.id else { return }
@@ -609,22 +615,46 @@ struct AdministrationEditor: View {
                     Text("Adds a member with the member role. Use a group or channel grant to give access.").font(.amb(.caption))
                 case .group: field("Group name", "name")
                 case .groupMember:
+                    #if os(macOS)
+                    MacIdentitySearch(label: "Workspace member", choices: MacRecipient.directory(members, []),
+                                      selected: members.first { $0.fields["npub"] == values["npub"] }.map { "actor:" + $0.id }) { choice in
+                        let id = String(choice.dropFirst(6))
+                        values["npub"] = members.first { $0.id == id }?.fields["npub"]
+                    }
+                    #else
                     Picker("Workspace member", selection: binding("npub")) {
                         Text("Choose a member").tag("")
                         ForEach(members) { Text($0.title).tag($0.fields["npub"] ?? "") }
                     }
+                    #endif
                 case .childGroup(let parent, _):
+                    #if os(macOS)
+                    MacIdentitySearch(label: "Child group", choices: MacRecipient.directory([], groups.filter { $0.id != parent }),
+                                      selected: values["child"].map { "group:" + $0 }) { choice in
+                        let id = String(choice.dropFirst(6))
+                        values["child"] = id
+                    }
+                    #else
                     Picker("Child group", selection: binding("child")) {
                         Text("Choose a group").tag("")
                         ForEach(groups.filter { $0.id != parent }) { Text($0.title).tag($0.id) }
                     }
+                    #endif
                 case .grant(_, let row):
                     if row == nil {
+                        #if os(macOS)
+                        MacIdentitySearch(label: "Give access to", choices: MacRecipient.directory(members, groups),
+                                          selected: values["principal"].map { (values["type"] ?? "actor") + ":" + $0 }) { choice in
+                            values["type"] = String(choice.prefix(5))
+                            values["principal"] = String(choice.dropFirst(6))
+                        }
+                        #else
                         Picker("Principal", selection: binding("type", fallback: "actor")) { Text("Person or agent").tag("actor"); Text("Group").tag("group") }
                         Picker("Give access to", selection: binding("principal")) {
                             Text("Choose a recipient").tag("")
                             ForEach(values["type"] == "group" ? groups : members) { Text($0.title).tag($0.id) }
                         }
+                        #endif
                     } else { Text(row?.title ?? "Recipient") }
                     Picker("Access", selection: binding("access", fallback: "view")) {
                         Text("View").tag("view"); Text("Contribute").tag("contribute"); Text("Manage").tag("manage")
@@ -632,21 +662,37 @@ struct AdministrationEditor: View {
                     Text("Manage access includes authority over this channel. Tower checks the exact grant.").font(.amb(.caption))
                 case .scopeGrant(_, let access, let row):
                     if row == nil {
+                        #if os(macOS)
+                        MacIdentitySearch(label: "Give access to", choices: MacRecipient.directory(access.actors, access.groups),
+                                          selected: values["principal"].map { (values["type"] ?? "actor") + ":" + $0 }) { choice in
+                            values["type"] = String(choice.prefix(5))
+                            values["principal"] = String(choice.dropFirst(6))
+                        }
+                        #else
                         Picker("Principal", selection: binding("type", fallback: "actor")) { Text("Person or agent").tag("actor"); Text("Group").tag("group") }
                         Picker("Give access to", selection: binding("principal")) {
                             Text("Choose a recipient").tag("")
                             ForEach(values["type"] == "group" ? access.groups : access.actors) { Text($0.title).tag($0.id) }
                         }
+                        #endif
                     } else { Text(row?.title ?? "Recipient") }
                     Picker("Role", selection: binding("role", fallback: "context_editor")) {
                         Text("Context editor").tag("context_editor"); Text("Scope manager").tag("scope_manager")
                     }
                     Text("Context editors can edit the context tree. Scope managers can also manage scope settings and access. Neither role grants access to linked content.").font(.amb(.caption))
                 case .delegation:
+                    #if os(macOS)
+                    MacIdentitySearch(label: "Delegate", choices: MacRecipient.directory(members, []),
+                                      selected: values["actor"].map { "actor:" + $0 }) { choice in
+                        let id = String(choice.dropFirst(6))
+                        values["actor"] = id
+                    }
+                    #else
                     Picker("Delegate", selection: binding("actor")) {
                         Text("Choose a member").tag("")
                         ForEach(members) { Text($0.title).tag($0.id) }
                     }
+                    #endif
                     field("App identifier", "app")
                     Picker("Destination channel", selection: binding("channel")) {
                         Text("Choose a channel").tag("")

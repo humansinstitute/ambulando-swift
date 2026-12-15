@@ -2,11 +2,34 @@ import Foundation
 
 /// Local directory operations. No search term is sent to Tower or a public profile service.
 public enum GroupDirectory {
+    #if os(macOS)
+    /// Preserve stable caller order within a match class. Filter all eligible rows before display.
+    public static func ranked<Row: Identifiable>(_ rows: [Row], query: String, values: (Row) -> [String]) -> [Row] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var seen = Set<Row.ID>()
+        var buckets = [[Row](), [Row](), [Row]()]
+        for item in rows where seen.insert(item.id).inserted {
+            if term.isEmpty { buckets[0].append(item); continue }
+            let fields = values(item).map { $0.lowercased() }
+            if fields.contains(term) { buckets[0].append(item) }
+            else if fields.contains(where: { $0.hasPrefix(term) }) { buckets[1].append(item) }
+            else if fields.contains(where: { $0.contains(term) }) { buckets[2].append(item) }
+        }
+        return buckets.flatMap { $0 }
+    }
+    #endif
+
     public static func search(_ rows: [AdministrationRow], query: String) -> [AdministrationRow] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        #if os(macOS)
+        return ranked(rows, query: term) { row in
+            [row.title, row.detail, row.id] + ["handle", "username", "nip05", "npub"].compactMap { row.fields[$0] }
+        }
+        #else
         return rows.filter { row in
             term.isEmpty || [row.title, row.detail, row.id, row.fields["npub"] ?? ""].contains { $0.localizedCaseInsensitiveContains(term) }
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        #endif
     }
 
     public static func contains(_ group: AdministrationRow, npub: String) -> Bool {

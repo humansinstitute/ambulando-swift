@@ -183,9 +183,23 @@ extension ScopeChannelManager {
     }
 
     public func channelGrants(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, channel: String) async throws -> [AdministrationRow] {
-        let object = try await send(connection, workspace, method: "GET", path: try TowerAPI.base(workspace.id) + "/channels/" + TowerAPI.uuid(channel) + "/grants", operation: .readPermissions)
-        let rows = ((object["grants"] as? [[String: Any]]) ?? []).map(AdministrationRow.init)
+        let rows = try await inspectChannelGrants(connection, workspace, channel: channel)
         try await store.writer.setState("admin.channel-grants.v1:\(connection.id):\(workspace.id):\(channel)", String(decoding: JSONEncoder().encode(rows), as: UTF8.self))
+        return rows
+    }
+
+    /// A one-off inspection must not invalidate every observing administration page.
+    public func inspectChannelGrants(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, channel: String) async throws -> [AdministrationRow] {
+        let object = try await send(connection, workspace, method: "GET", path: try TowerAPI.base(workspace.id) + "/channels/" + TowerAPI.uuid(channel) + "/grants", operation: .readPermissions)
+        #if os(macOS)
+        guard let bundles = object["grants"] as? [[String: Any]], bundles.allSatisfy({ bundle in
+            (bundle["workspace_id"] as? String ?? workspace.id) == workspace.id &&
+            (bundle["channel_id"] as? String ?? channel) == channel
+        }) else { throw ManagementError.unexpected("Could not verify the channel grants.") }
+        let rows = bundles.map(AdministrationRow.init)
+        #else
+        let rows = ((object["grants"] as? [[String: Any]]) ?? []).map(AdministrationRow.init)
+        #endif
         return rows
     }
 
@@ -450,6 +464,33 @@ public struct WorkspaceMemberRemoval: Sendable {
 }
 
 extension ScopeChannelManager {
+    #if os(macOS)
+    /// Return only explicit decisions for the caller's already inspected channels. Never cache coverage names.
+    public func inspectedMemberPermissions(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord,
+                                           actor: String, npub: String, channels: Set<String>) async throws -> [String: Set<String>] {
+        let path = try TowerAPI.base(workspace.id) + "/members/" + TowerAPI.uuid(actor) + "/access"
+        let result = try await send(connection, workspace, method: "GET", path: path, operation: .readPermissions)
+        try Self.checkRemovalIdentity(result["actor"], actor: actor, npub: npub)
+        guard let membership = result["membership"] as? [String: Any],
+              membership["workspace_id"] as? String == workspace.id, membership["actor_id"] as? String == actor,
+              let coverage = result["coverage"] as? [String: Any],
+              let rows = coverage["channels"] as? [[String: Any]] else {
+            throw ManagementError.unexpected("Member permissions are unavailable.")
+        }
+        var permissions: [String: Set<String>] = [:]
+        for row in rows {
+            guard let id = row["id"] as? String, channels.contains(id),
+                  let decisions = row["permissions"] as? [[String: Any]] else { continue }
+            guard permissions[id] == nil else { throw ManagementError.unexpected("Conflicting channel coverage.") }
+            permissions[id] = Set(decisions.compactMap { decision in
+                guard decision["allowed"] as? Bool == true else { return nil }
+                return decision["permission"] as? String
+            })
+        }
+        return permissions
+    }
+    #endif
+
     public func previewMemberRemoval(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, actor: String, npub: String) async throws -> WorkspaceMemberRemoval {
         guard NostrKeys.isValidNpub(npub), npub != connection.signerNpub, npub != workspace.ownerNpub else {
             throw ManagementError.forbidden("The workspace owner and your own membership cannot be removed.")
@@ -554,3 +595,29 @@ extension StoreWriter {
         if remaining != removed { try writeMemberRemovalState(workspace: workspace, npubs: remaining) }
     }
 }
+
+#if os(macOS)
+public extension AdministrationRow {
+    var grantKey: String { (fields["principal_type"] ?? "") + ":" + (fields["principal_id"] ?? "").lowercased() }
+    var editableGrant: Bool {
+        ["view", "contribute"].contains(fields["access_level"]) &&
+        ["actor", "group"].contains(fields["principal_type"]) && fields["principal_id"] != nil &&
+        !channelPermissions.contains("channel.grants.manage")
+    }
+}
+
+public enum MacGrantPaths {
+    /// Traverse only returned membership edges, never matching display names or inferring effective permissions.
+    public static func sources(for id: String, group: Bool, groups: [AdministrationRow]) -> Set<String> {
+        var pending = group ? [id] : groups.filter { $0.children.contains { $0.id == id } }.map(\.id)
+        var result = Set<String>()
+        while let current = pending.popLast() {
+            guard result.insert(current).inserted else { continue }
+            pending += groups.filter { $0.childGroupIds.contains(current) }.map(\.id)
+        }
+        if group { result.remove(id) }
+        return result
+    }
+}
+
+#endif

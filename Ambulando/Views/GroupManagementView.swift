@@ -137,7 +137,7 @@ private struct GroupDirectoryRow: View {
     }
 }
 
-private struct GroupMembershipDetail: View {
+struct GroupMembershipDetail: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let connection: ConnectionRecord
@@ -155,7 +155,12 @@ private struct GroupMembershipDetail: View {
     private var currentPeople: PeopleDirectory { livePeople.loaded ? livePeople.value : people }
     private var currentGroups: [AdministrationRow] { liveGroups.loaded ? liveGroups.value : groups }
     private var currentMembers: [AdministrationRow] { liveMembers.loaded ? liveMembers.value : members }
-    private var canManage: Bool { admin && model.membership?.isAdmin == true }
+    private var canManage: Bool {
+        #if os(macOS)
+        if group?.fields["kind"] == "system" { return false }
+        #endif
+        return admin && model.membership?.isAdmin == true
+    }
     private var group: AdministrationRow? { currentGroups.first { $0.id == groupId } }
 
     var body: some View {
@@ -167,6 +172,12 @@ private struct GroupMembershipDetail: View {
                         HStack { Label((group.fields["kind"] ?? "Group").capitalized + " group", systemImage: "person.3"); Text("\(group.children.count) direct \(group.children.count == 1 ? "person" : "people")") }.font(.amb(.subheadline)).foregroundStyle(.secondary)
                         if group.fields["kind"] == "system" { Text("System group · Tower protects its membership rules.").font(.amb(.caption)).foregroundStyle(.secondary) }
                     }
+                    #if os(macOS)
+                    NavigationLink("Where it has access") {
+                        MacAccessReview(workspace: workspace, connection: connection, subject: group, isGroup: true)
+                    }
+                    Text("Members").font(.title2.bold())
+                    #endif
                     GroupQuickAdd(workspace: workspace, connection: connection, group: group, groups: currentGroups, members: currentMembers, people: currentPeople, canEdit: canManage)
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Direct people (\(group.children.count))").font(.amb(.headline))
@@ -211,11 +222,23 @@ private struct GroupMembershipDetail: View {
         .inlineTitle()
         .modifier(KeyboardDone())
         .modifier(ManagementStatusInset(phase: phase))
+        #if os(macOS)
+        .sheet(item: $removal) { row in
+            if let group {
+                MacAccessReview(workspace: workspace, connection: connection, subject: group, isGroup: true,
+                                candidate: row, nested: removeChild, removing: true) {
+                    let child = removeChild
+                    Task { await remove(row, child: child) }
+                }.frame(width: 470, height: 430)
+            }
+        }
+        #else
         .confirmationDialog(removeChild ? "Detach nested group?" : "Remove person from group?", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible) {
             Button(removeChild ? "Detach group" : "Remove from group", role: .destructive) {
                 if let row = removal { let child = removeChild; removal = nil; Task { await remove(row, child: child) } }
             }
         } message: { Text("This removes access supplied by this group. Workspace membership and other grants remain.") }
+        #endif
     }
     private func empty(_ text: String, icon: String) -> some View {
         Label(text, systemImage: icon).foregroundStyle(.secondary).padding(16).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
@@ -223,6 +246,11 @@ private struct GroupMembershipDetail: View {
     private func personDetail(_ row: AdministrationRow) -> some View {
         List {
             Section { GroupPersonRow(row: row, people: currentPeople); Text(row.fields["npub"] ?? row.id).font(.amb(.caption, design: .monospaced)).textSelection(.enabled) }
+            #if os(macOS)
+            NavigationLink("Where they have access") {
+                MacAccessReview(workspace: workspace, connection: connection, subject: row, isGroup: false)
+            }
+            #endif
             Section("Membership") { Text("Direct member of \(group?.title ?? "this group")"); Text("Workspace: \(workspace.label)"); Text("Removing group membership keeps workspace membership.").font(.amb(.caption)).foregroundStyle(.secondary) }
         }.navigationTitle(currentPeople.person(row.fields["npub"], senderLabel: row.title).name)
     }
@@ -270,6 +298,9 @@ private struct GroupQuickAdd: View {
     @State private var messages: [String: String] = [:]
     @State private var loaded = false
     @State private var confirmNew = false
+    #if os(macOS)
+    @State private var review: AdministrationRow?
+    #endif
     @FocusState private var focused: Bool
     private var draftKey: String { "admin.group-add.v1:\(connection.id):\(workspace.id):\(group.id)" }
     private var fullKey: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -344,7 +375,9 @@ private struct GroupQuickAdd: View {
         }
         .task(id: DirectorySearchKey(query: mode + ":" + query, rows: mode == "people" ? members : groups)) {
             let rows = mode == "people" ? members : groups, term = query
+            #if !os(macOS)
             do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+            #endif
             let found = await Task.detached(priority: .userInitiated) { GroupDirectory.search(rows, query: term) }.value
             guard !Task.isCancelled else { return }; results = found; highlighted = 0
         }
@@ -361,6 +394,13 @@ private struct GroupQuickAdd: View {
         .onChange(of: group) { _, value in
             added.subtract(value.children.map(\.id) + value.childGroupIds)
         }
+        #if os(macOS)
+        .sheet(item: $review) { row in
+            MacAccessReview(workspace: workspace, connection: connection, subject: group, isGroup: true,
+                            candidate: row, nested: mode == "groups") { commitAdd(row) }
+                .frame(width: 470, height: 430)
+        }
+        #endif
         .confirmationDialog("Add new workspace member?", isPresented: $confirmNew, titleVisibility: .visible) {
             Button("Confirm enrolment") { addNew() }
         } message: { Text("\(kind == "agent" ? "Agent" : "Person"): \(fullKey)\nWorkspace: \(workspace.label)\nGroup: \(group.title)\nMember role only.") }
@@ -388,6 +428,14 @@ private struct GroupQuickAdd: View {
     private func move(_ amount: Int) { if !results.isEmpty { highlighted = min(max(0, highlighted + amount), results.count - 1) } }
     private func chooseHighlighted() { if results.indices.contains(highlighted) { add(results[highlighted]) } }
     private func add(_ row: AdministrationRow) {
+        #if os(macOS)
+        guard canEdit, current, state(row) == nil else { return }
+        review = row
+        #else
+        commitAdd(row)
+        #endif
+    }
+    private func commitAdd(_ row: AdministrationRow) {
         guard current, canEdit, model.membership?.isAdmin == true, state(row) == nil, !working.contains(row.id), let manager = model.manager else { return }
         let child = mode == "groups", snapshot = draftValue, key = draftKey
         working.insert(row.id); messages[row.id] = nil; focused = true

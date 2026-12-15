@@ -270,6 +270,9 @@ struct SidebarContent: View {
     @Environment(AppModel.self) private var model
     @State private var expandedScope: String?
     @State private var directoryExpanded = false
+    #if os(macOS)
+    @State private var dmSearch = ""
+    #endif
     @State private var sheet: SidebarSheet?
     /// A channel created in the New channel sheet, opened in Chat once the sheet has gone (as the web selects it).
     @State private var created: ChannelRecord?
@@ -403,9 +406,17 @@ struct SidebarContent: View {
                                             .frame(width: 44, height: 44).contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    #if os(macOS)
+                                    .help("Manage channel")
+                                    .accessibilityLabel("Manage channel \(nav.label(channel))")
+                                    #else
                                     .accessibilityLabel("Channel settings for \(nav.label(channel))")
+                                    #endif
                                     .accessibilityIdentifier("sidebar.channelSettings.\(nav.label(channel))")
                                 }
+                                #if os(macOS)
+                                .contextMenu { Button("Manage channel") { sheet = .channelSettings(channel) } }
+                                #endif
                             }
                         }
                     }
@@ -429,7 +440,14 @@ struct SidebarContent: View {
                         .accessibilityLabel(directoryExpanded ? "Collapse DM directory" : "Expand DM directory")
                         .accessibilityIdentifier("sidebar.dmDirectory")
                     if directoryExpanded {
-                        ForEach(dms) { channel in
+                        #if os(macOS)
+                        TextField("Find a conversation", text: $dmSearch).textFieldStyle(.roundedBorder)
+                        let matches = GroupDirectory.ranked(dms, query: dmSearch) { [nav.label($0)] + SidebarNavigation.participants($0) }
+                        if matches.isEmpty && !dms.isEmpty { Text("No matching conversations").font(.caption) }
+                        #else
+                        let matches = dms
+                        #endif
+                        ForEach(matches) { channel in
                             ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
                                        active: context.channelId == channel.id, identifierPrefix: "sidebar.dm")
                         }
@@ -447,6 +465,9 @@ struct SidebarContent: View {
         }
         .onChange(of: model.selectedWorkspaceBoundary?.id) { _, _ in
             expandedScope = nil; directoryExpanded = false; sheet = nil; created = nil
+            #if os(macOS)
+            dmSearch = ""
+            #endif
         }
         .onAppear { model.loadMembership() }
         .task(id: model.selectedWorkspaceBoundary?.id) {

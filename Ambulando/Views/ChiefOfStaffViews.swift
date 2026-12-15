@@ -148,6 +148,11 @@ struct ChiefOfStaffManagementView: View {
                     .font(.amb(.caption))
                     .foregroundStyle(.secondary)
             } else {
+                #if os(macOS)
+                MacIdentitySearch(label: "Find a workspace agent", choices: workspaceAgents.map {
+                    MacRecipient(id: $0.npub, name: $0.label, kind: "Agent")
+                }, selected: selectedAgentNpub) { selectedAgentNpub = $0 }.accessibilityIdentifier("cos.admin.agentPicker")
+                #else
                 Picker("Workspace agent", selection: $selectedAgentNpub) {
                     Text("Select an agent…").tag("")
                     ForEach(workspaceAgents) { agent in
@@ -155,6 +160,7 @@ struct ChiefOfStaffManagementView: View {
                     }
                 }
                 .accessibilityIdentifier("cos.admin.agentPicker")
+                #endif
 
                 HStack {
                     Button(cos.assignedAgentNpub == nil ? "Assign Chief of Staff" : "Change Chief of Staff") {

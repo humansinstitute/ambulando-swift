@@ -672,6 +672,7 @@ private struct MacAgentGroups: View {
     @State private var members = LiveQuery<[AdministrationRow]>(initial: [])
     @State private var selected: Set<String> = []
     @State private var newName = ""
+    @State private var groupQuery = ""
     @State private var working = false
     @State private var failure: String?
     @State private var confirmed = false
@@ -712,7 +713,8 @@ private struct MacAgentGroups: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Groups can grant access to channels and other workspace content. Select only the groups this agent needs.")
                         .font(.caption).foregroundStyle(.secondary)
-                    ForEach(groups.value) { group in
+                    TextField("Find a group", text: $groupQuery).textFieldStyle(.roundedBorder)
+                    ForEach(GroupDirectory.search(groups.value, query: groupQuery)) { group in
                         groupRow(group)
                     }
                     Divider()
