@@ -645,7 +645,9 @@ struct NativeMessageAction {
 }
 
 struct NativeMessageActions: NSViewRepresentable {
-    let items: [NativeMessageAction]
+    var items: [NativeMessageAction] = []
+    /// For menus with an always-available action (such as Open).
+    var deferredItems: (() -> [NativeMessageAction])? = nil
     /// The message menu by default; the focused thread header reuses this button for the thread menu.
     var identifier = "message.actions"
     var label = "Message actions"
@@ -669,9 +671,11 @@ struct NativeMessageActions: NSViewRepresentable {
     func updateNSView(_ button: NSButton, context: Context) {
         MacHangDiagnostics.shared.mark("nativeMenu.update")
         context.coordinator.items = items
+        context.coordinator.deferredItems = deferredItems
         // Avoid AX notifications for unchanged metadata while layout is already resolving AX.
         // Action closures still refresh on every update; the menu is built from the current items on open.
-        if button.isEnabled != !items.isEmpty { button.isEnabled = !items.isEmpty }
+        let enabled = deferredItems != nil || !items.isEmpty
+        if button.isEnabled != enabled { button.isEnabled = enabled }
         if button.accessibilityIdentifier() != identifier { MacHangDiagnostics.shared.mark("nativeMenu.metadataWrite"); button.setAccessibilityIdentifier(identifier) }
         if button.accessibilityLabel() != label { MacHangDiagnostics.shared.mark("nativeMenu.metadataWrite"); button.setAccessibilityLabel(label) }
         if button.accessibilityHelp() != help { MacHangDiagnostics.shared.mark("nativeMenu.metadataWrite"); button.setAccessibilityHelp(help) }
@@ -680,6 +684,7 @@ struct NativeMessageActions: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         var items: [NativeMessageAction]
+        var deferredItems: (() -> [NativeMessageAction])?
         weak var anchor: NSView?
         init(items: [NativeMessageAction]) { self.items = items }
 
@@ -690,7 +695,7 @@ struct NativeMessageActions: NSViewRepresentable {
         @objc func open(_ button: NSButton) { open(in: button) }
         private func open(in view: NSView) {
             MacHangDiagnostics.shared.mark("nativeMenu.open")
-            let menu = makeMenu(items)
+            let menu = makeMenu(deferredItems?() ?? items)
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
         }
         func makeMenu(_ actions: [NativeMessageAction]) -> NSMenu {

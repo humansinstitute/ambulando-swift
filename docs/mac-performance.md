@@ -265,3 +265,18 @@ On the combined 286 Test build, the same continuous-sync check passed with 1,751
 budget still failed on both builds. Across the 18 Deck samples, 282 exceeded budget seven times and 286 four
 times, with both medians near 138 ms. Thread loads also exceeded budget. The broader Chat check could not
 locate the `thread.focus` accessibility container on either version, although its child controls were present.
+
+## Mac Tasks list
+
+Run the isolated Mac Test performance command above with `AMBULANDO_PERF_ONLY=tasks`
+and accessibility enabled. The check compares the old per-row parent scan for
+one header with one snapshot index build and 500 eligibility lookups. It also
+times 20 cached selection updates and asserts a single grouping pass. These
+timings measure data processing separately from SwiftUI rendering.
+
+The window check seeds 500 local tasks while fixture transport is offline,
+filters to 20 Blocked tasks, selects all matches, clears the filter and scrolls
+during a store update. It verifies the edited title and retained selection,
+queues an offline status change, checks the selection drops to 19 and clears it.
+Scroll timings measure forced layout and display calls, excluding sleeps,
+accessibility queries and time spent awaiting the next run loop.

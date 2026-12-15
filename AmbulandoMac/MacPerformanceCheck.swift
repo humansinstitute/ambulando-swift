@@ -212,10 +212,118 @@ extension MacThreadRegression {
         return found.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
     }
 
+    private static func taskListCheck(_ window: NSWindow, model: AppModel, store: LocalStore, workspace: WorkspaceRecord) async throws {
+        let w = workspace.id
+        let ids = (0..<500).map { String(format: "10000000-0000-4000-8000-%012d", $0) }
+        func record(_ i: Int, revision: Int = 1) -> TaskRecord {
+            let title = revision > 1 ? "Live replacement" : (1...20).contains(i) ? "Batch \(i)" : "Fixture \(i)"
+            let parent = i >= 498 ? ids[0] : ""
+            let raw = Data(#"{"metadata":{"parent_task_id":"\#(parent)"},"title":"\#(title)"}"#.utf8)
+            return TaskRecord(workspaceId: w, id: ids[i], scopeId: FixtureTower.scopeAmbulando,
+                              channelId: FixtureTower.generalChannel, title: title, description: nil,
+                              state: i == 499 ? "done" : "blocked", priority: "rock", assignedToNpub: nil,
+                              rowVersion: revision, createdAt: "2099-01-01T00:00:00Z", updatedAt: "2099-01-0\(revision)T00:00:00Z", raw: raw)
+        }
+        let records = ids.indices.map { record($0) }
+        let rows = records.map { TaskRow(task: $0, writes: []) }
+        let baseline = await Task.detached {
+            let start = ContinuousClock.now
+            let eligible = rows.filter { row in !Set(rows.compactMap { TaskTreeNode($0.task).parentId }).contains(row.id) }
+            return (eligible.count, ContinuousClock.now - start)
+        }.value
+        let (snapshot, indexTime) = await Task.detached {
+            let start = ContinuousClock.now
+            let snapshot = TasksSnapshot(rows: rows)
+            return (snapshot, ContinuousClock.now - start)
+        }.value
+        let start = ContinuousClock.now
+        let eligible = rows.filter { snapshot.selectable.contains($0.id) }
+        let lookup = ContinuousClock.now - start
+        try require(eligible.count == 499 && baseline.0 == eligible.count && !snapshot.selectable.contains(ids[0]), "parent excluded")
+        try require(snapshot.subtasks[ids[0]] == .init(done: 1, total: 2), "direct child progress")
+        let cache = MacTaskTableCache()
+        func project(_ value: TasksSnapshot, _ query: String = "") -> MacTaskTableCache.Projection {
+            cache.project(value, query: query, sort: .updated, grouping: .status, me: nil)
+        }
+        try require(project(snapshot).groups.first?.rows.count == 499, "blocked group")
+        let cached = ContinuousClock.now
+        var selected = Set<String>()
+        for id in ids[1...20] {
+            selected.insert(id)
+            try require(selected.isSubset(of: project(snapshot).selectable), "selection retained")
+        }
+        let reuse = ContinuousClock.now - cached
+        try require(cache.builds == 1 && project(snapshot, "Batch").selectable == selected, "selection reuse and search")
+        var refreshed = snapshot
+        var changed = rows
+        changed[1] = TaskRow(task: record(1, revision: 2), writes: [])
+        refreshed.replaceRows(changed)
+        try require(project(refreshed, "Batch").selectable.count == 19 && cache.builds == 3, "refresh invalidates search")
+        try require(project(refreshed).groups.first?.rows.first?.title == "Live replacement", "updated order")
+        try require(cache.project(refreshed, query: "", sort: .title, grouping: .none, me: nil).groups.count == 1, "regroup")
+        print("PERF tasks rows=500 legacyHeaderMs=\(ms(baseline.1)) indexMs=\(ms(indexTime)) indexedHeaderMs=\(ms(lookup)) cached20Ms=\(ms(reuse))")
+        fflush(stdout)
+
+        try await store.writer.upsertTasks(workspaceId: w, records)
+        model.selectContext(.home)
+        model.mode = .tasks
+        await settle()
+        try await waitFor(window, "task.Fixture 0", "unfiltered list")
+        model.taskListFilter = "Batch"
+        // Batch 1 is already visible before the filter takes effect.
+        for _ in 0..<100 {
+            if find(window, "task.Fixture 0") == nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(find(window, "task.Fixture 0") == nil, "filter removed nonmatches")
+        try await waitFor(window, "task.Batch 1", "filtered tasks")
+        try press(window, "tasks.selectAll")
+        await settle()
+        try require(containsText(window, "20 selected"), "filtered bulk selection")
+        model.taskListFilter = ""
+        await settle()
+        func taskScroll(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.bounds.width > 400,
+               let height = scroll.documentView?.bounds.height, height > 10000 { return scroll }
+            return view.subviews.lazy.compactMap { taskScroll($0) }.first
+        }
+        guard let root = window.contentView, let scroll = taskScroll(root) else { throw Failure(description: "Missing long task list") }
+        var draws = [Double]()
+        for step in 0...20 {
+            if step == 5 { try await store.writer.upsertTasks(workspaceId: w, [record(1, revision: 2)]) }
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(min(step, 20 - step)) * 240))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            await Task.yield()
+            draws.append(render(window))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await waitFor(window, "task.Live replacement", "updated selected row")
+        try require(containsText(window, "20 selected"), "selection survived refresh")
+        guard let connection = model.connection else { throw Failure(description: "Missing connection") }
+        _ = try await store.writer.enqueueWrite(connection: connection, workspace: workspace,
+            intent: WriteIntent(kind: .taskState, targetId: ids[1], payload: ["state": "done"]))
+        for _ in 0..<30 {
+            if containsText(window, "19 selected") { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try require(containsText(window, "19 selected"), "pending task removed from selection")
+        try press(window, "tasks.bulk.clear")
+        await settle()
+        try require(find(window, "tasks.bulk") == nil, "selection cleared")
+        print("PERF tasks scrollDrawMedianMs=\(draws.sorted()[10]) maxMs=\(draws.max() ?? 0) filter selection live pending PASS")
+    }
+
     static func performanceCheck(_ window: NSWindow, model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", let fixture = model.fixture, let store = model.store,
               let workspace = model.selectedWorkspace else {
             throw Failure(description: "Performance check requires the isolated Test fixture")
+        }
+        if ProcessInfo.processInfo.environment["AMBULANDO_PERF_ONLY"] == "tasks" {
+            let offline = fixture.offline
+            fixture.offline = true
+            defer { fixture.offline = offline }
+            try await taskListCheck(window, model: model, store: store, workspace: workspace)
+            return
         }
         let label = ProcessInfo.processInfo.environment["AMBULANDO_PERF_LABEL"] ?? "run"
         func report(_ name: String, _ text: String) { print("PERF \(label) \(name) \(text)"); fflush(stdout) }

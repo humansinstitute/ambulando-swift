@@ -38,7 +38,37 @@ struct TaskRow: Sendable, Equatable, Identifiable {
 }
 
 struct TasksSnapshot: Sendable, Equatable {
-    var rows: [TaskRow] = []
+    struct Progress: Sendable, Equatable {
+        var done = 0
+        var total = 0
+    }
+
+    private(set) var rows: [TaskRow] = []
+    private(set) var subtasks: [String: Progress] = [:]
+    private(set) var selectable: Set<String> = []
+
+    init(rows: [TaskRow] = [], choice: ScopeChoice = ScopeChoice(), names: [String: String] = [:]) {
+        self.choice = choice
+        self.names = names
+        replaceRows(rows)
+    }
+
+    // LiveQuery runs this on its concurrent fetch executor. Count the whole scope,
+    // including children hidden by search, using their pending state overlays.
+    mutating func replaceRows(_ next: [TaskRow]) {
+        guard next != rows else { return }
+        rows = next
+        subtasks = [:]
+        selectable = []
+        for row in rows {
+            if row.pending.isEmpty { selectable.insert(row.id) }
+            guard let parent = TaskTreeNode(row.task).parentId else { continue }
+            subtasks[parent, default: Progress()].total += 1
+            if row.taskState?.isTerminal == true { subtasks[parent, default: Progress()].done += 1 }
+        }
+        selectable.subtract(subtasks.keys)
+    }
+
     var creating: [WriteItem] = []
     var choice = ScopeChoice()
     var names: [String: String] = [:]
@@ -77,8 +107,7 @@ struct TasksView: View {
               snapshot.value.agents.contains(where: { $0.npub == npub }) else { return nil }
         return npub
     }
-    private var parents: Set<String> { Set(snapshot.value.rows.compactMap { TaskTreeNode($0.task).parentId }) }
-    private var selectable: [TaskRow] { snapshot.value.rows.filter { !parents.contains($0.id) && $0.pending.isEmpty } }
+
     private var canWrite: Bool { model.isUnlocked && model.connection != nil && model.selectedWorkspace?.id == workspace.id }
 
     var body: some View {
@@ -131,7 +160,7 @@ struct TasksView: View {
         .onChange(of: preferenceKey) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: model.context) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: board) { _, _ in selected.removeAll(); selecting = false }
-        .onChange(of: snapshot.value.rows) { _, _ in selected.formIntersection(Set(selectable.map(\.id))) }
+        .onChange(of: snapshot.value.selectable) { _, ids in selected.formIntersection(ids) }
         .onKeyPress(.escape) { guard selecting || !selected.isEmpty, !busy else { return .ignored }; selected.removeAll(); selecting = false; return .handled }
         .sheet(isPresented: $creating) {
             TaskCreateSheet(workspace: workspace, store: store, choice: snapshot.value.choice, context: context, initialState: newTaskState)
@@ -255,7 +284,7 @@ struct TasksView: View {
 
     private var selectionMenu: some View {
         Menu {
-            Button("Select visible") { selected.formUnion(selectable.map(\.id)) }
+            Button("Select visible") { selected.formUnion(snapshot.value.selectable) }
                 .keyboardShortcut("a", modifiers: .command)
                 .accessibilityIdentifier("tasks.selectVisible")
             Button("Clear selection") { selected.removeAll() }
@@ -355,7 +384,7 @@ struct TasksView: View {
 
     private func boardCard(_ row: TaskRow) -> some View {
         HStack(alignment: .top, spacing: 6) {
-            if !parents.contains(row.id) {
+            if snapshot.value.subtasks[row.id] == nil {
                 Button { toggle(row) } label: {
                     Image(systemName: selected.contains(row.id) ? "checkmark.square.fill" : "square")
                         .frame(minWidth: 32, minHeight: 36).contentShape(Rectangle())
@@ -394,7 +423,7 @@ struct TasksView: View {
     }
 
     /// Bulk and board changes skip parents (their subtasks follow separately) and tasks with unsent changes.
-    private func canChange(_ row: TaskRow) -> Bool { canWrite && !busy && !parents.contains(row.id) && row.pending.isEmpty }
+    private func canChange(_ row: TaskRow) -> Bool { canWrite && !busy && snapshot.value.selectable.contains(row.id) }
     /// A single task's own edits (status, size, assignee, title) are allowed for parents too, each version-checked.
     private func canEdit(_ row: TaskRow) -> Bool { canWrite && !busy && row.pending.isEmpty }
     private func toggle(_ row: TaskRow) {
@@ -446,18 +475,38 @@ struct TasksView: View {
 
     private func start() {
         let w = workspace.id, context = context, store = store, connection = model.connection?.id ?? ""
-        snapshot.start(store: store, matches: { ($0.workspaceId == w && [.tasks, .writes, .members, .channels, .scopes].contains($0.table)) || $0.table == .profiles }) {
-            async let tasks = store.reader.tasks(workspaceId: w, context: context, limit: 500)
-            async let writes = store.reader.writes(connectionId: connection, workspaceId: w)
-            async let choice = scopeChoice(store, w)
-            async let names = directoryNames(store, w)
-            async let members = store.reader.members(workspaceId: w)
-            let pending = try await writes
-            let creating = pending.filter { $0.kind == .taskCreate }
-            return TasksSnapshot(rows: try await tasks.map { TaskRow(task: $0, writes: pending) }, creating: creating,
-                                 choice: try await choice, names: try await names, agents: try await members.filter { $0.kind == "agent" },
-                                 boardWrites: pending.filter { $0.kind == .taskBoardChange })
-        }
+        snapshot.start(store: store, matches: { key in
+            key.table == .profiles || ((key.workspaceId == nil || key.workspaceId == w)
+                && [.tasks, .writes, .members, .agents, .channels, .scopes, .access].contains(key.table))
+        }, update: { changes, previous in
+            let tables = Set(changes?.map(\.table) ?? [])
+            let full = previous == nil || tables.contains(.access)
+            var result = previous ?? TasksSnapshot()
+            // Scope queries include channels moved into the scope. A write may
+            // overlay any loaded row, even when its kind isn't a task edit.
+            if full || !tables.isDisjoint(with: [.tasks, .writes, .channels]) {
+                let pending = try await store.reader.writes(connectionId: connection, workspaceId: w)
+                let byTarget = Dictionary(grouping: pending, by: \.targetId)
+                if full || tables.contains(.tasks) || tables.contains(.channels) {
+                    let records = try await store.reader.tasks(workspaceId: w, context: context, limit: 500)
+                    result.replaceRows(records.map { TaskRow(task: $0, writes: byTarget[$0.id] ?? []) })
+                } else if result.rows.contains(where: { $0.pending != (byTarget[$0.id] ?? []) }) {
+                    result.replaceRows(result.rows.map { TaskRow(task: $0.task, writes: byTarget[$0.id] ?? []) })
+                }
+                result.creating = pending.filter { $0.kind == .taskCreate }
+                result.boardWrites = pending.filter { $0.kind == .taskBoardChange }
+            }
+            if full || !tables.isDisjoint(with: [.members, .agents, .profiles, .channels, .scopes]) {
+                result.choice = try await scopeChoice(store, w)
+            }
+            if full || !tables.isDisjoint(with: [.members, .agents, .profiles]) {
+                result.names = try await directoryNames(store, w)
+            }
+            if full || tables.contains(.members) {
+                result.agents = try await store.reader.members(workspaceId: w).filter { $0.kind == "agent" }
+            }
+            return result
+        })
     }
 }
 

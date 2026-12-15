@@ -29,12 +29,12 @@ enum MacTaskTable {
         ["rock": 0, "urgent": 0, "high": 0, "pebble": 1, "normal": 1, "sand": 2, "low": 2][priority] ?? 3
     }
 
-    static func matches(_ row: TaskRow, query: String, snapshot: TasksSnapshot, me: String?) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return true }
-        let channel = snapshot.choice.channelName(row.task.channelId) ?? ""
-        let person = row.assignee.map { displayName($0, snapshot.names, me: me) } ?? ""
-        return [row.title, row.task.description ?? "", channel, person].contains { $0.lowercased().contains(q) }
+    private static func matches(_ row: TaskRow, query q: String, snapshot: TasksSnapshot, me: String?) -> Bool {
+        if row.title.lowercased().contains(q) || row.task.description?.lowercased().contains(q) == true { return true }
+        let channel = snapshot.choice.channelLabels[row.task.channelId] ?? snapshot.choice.channelName(row.task.channelId)
+        if channel?.lowercased().contains(q) == true { return true }
+        guard let person = row.assignee else { return false }
+        return displayName(person, snapshot.names, me: me).lowercased().contains(q)
     }
 
     static func sorted(_ rows: [TaskRow], by sort: MacTaskSort) -> [TaskRow] {
@@ -46,7 +46,8 @@ enum MacTaskTable {
     }
 
     static func groups(_ snapshot: TasksSnapshot, query: String, sort: MacTaskSort, grouping: MacTaskGrouping, me: String?) -> [MacTaskGroup] {
-        let rows = snapshot.rows.filter { matches($0, query: query, snapshot: snapshot, me: me) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rows = q.isEmpty ? snapshot.rows : snapshot.rows.filter { matches($0, query: q, snapshot: snapshot, me: me) }
         let made: [MacTaskGroup]
         switch grouping {
         case .status:
@@ -80,6 +81,49 @@ enum MacTaskTable {
             made = rows.isEmpty ? [] : [MacTaskGroup(id: "all", title: "All tasks", rows: rows, kind: .none)]
         }
         return made.map { group in var g = group; g.rows = sorted(g.rows, by: sort); return g }
+    }
+}
+
+/// One entry per mounted list. Keep only data, never permission or action closures.
+@MainActor
+final class MacTaskTableCache {
+    struct Projection {
+        let groups: [MacTaskGroup]
+        let selectable: Set<String>
+    }
+    private struct Key: Equatable {
+        let rows: [TaskRow]
+        let choice: ScopeChoice
+        let names: [String: String]
+        let query: String
+        let sort: MacTaskSort
+        let grouping: MacTaskGrouping
+        let me: String?
+    }
+    private var entry: (Key, Projection)?
+    private(set) var builds = 0
+
+    // The bulk bar and opened row menus share this order across selection updates.
+    private var directory: (names: [String: String], me: String?, order: [String])?
+    func people(_ names: [String: String], me: String?) -> [String] {
+        if let directory, directory.names == names, directory.me == me { return directory.order }
+        let order = names.keys.sorted {
+            displayName($0, names, me: me).localizedStandardCompare(displayName($1, names, me: me)) == .orderedAscending
+        }
+        directory = (names, me, order)
+        return order
+    }
+
+    func project(_ snapshot: TasksSnapshot, query: String, sort: MacTaskSort, grouping: MacTaskGrouping, me: String?) -> Projection {
+        let key = Key(rows: snapshot.rows, choice: snapshot.choice, names: snapshot.names,
+                      query: query, sort: sort, grouping: grouping, me: me)
+        if let entry, entry.0 == key { return entry.1 }
+        let groups = MacTaskTable.groups(snapshot, query: query, sort: sort, grouping: grouping, me: me)
+        let ids = snapshot.selectable.intersection(groups.lazy.flatMap(\.rows).map(\.id))
+        let result = Projection(groups: groups, selectable: ids)
+        builds += 1
+        entry = (key, result)
+        return result
     }
 }
 
@@ -130,12 +174,13 @@ struct MacTaskList: View {
         return AmbTable.fitting(all, dropOrder: drop, width: width)
     }
 
-    private var groups: [MacTaskGroup] { MacTaskTable.groups(snapshot, query: search, sort: sort, grouping: grouping, me: me) }
+    @State private var cache = MacTaskTableCache()
 
     var body: some View {
-        let groups = groups
+        let projection = cache.project(snapshot, query: search, sort: sort, grouping: grouping, me: me)
+        let groups = projection.groups
         VStack(spacing: 0) {
-            columnLabels(groups.flatMap(\.rows))
+            columnLabels(canWrite && !busy ? projection.selectable : [])
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !snapshot.creating.isEmpty { creatingGroup }
@@ -164,13 +209,12 @@ struct MacTaskList: View {
 
     // MARK: Columns
 
-    private func columnLabels(_ visible: [TaskRow]) -> some View {
-        let rows = visible.filter(canChange)
-        let ticked = rows.filter { selected.contains($0.id) }.count
+    private func columnLabels(_ rows: Set<String>) -> some View {
+        let ticked = selected.intersection(rows).count
         return HStack(spacing: Amb.ListLayout.rowGap) {
             HStack(spacing: 0) {
                 AmbTableCheckbox(state: ticked == 0 ? .off : ticked == rows.count ? .on : .mixed, label: "Select all tasks") {
-                    if ticked == rows.count { selected.subtract(rows.map(\.id)) } else { selected.formUnion(rows.map(\.id)) }
+                    if ticked == rows.count { selected.subtract(rows) } else { selected.formUnion(rows) }
                 }
                 .disabled(rows.isEmpty)
                 .accessibilityIdentifier("tasks.selectAll")
@@ -269,7 +313,12 @@ struct MacTaskList: View {
         }
         .padding(.trailing, Amb.ListLayout.trailing)
         .frame(minHeight: Amb.ListLayout.rowHeight)
-        .contextMenu { AmbTableMenuItems(items: actions(row)) }
+        .contextMenu { RowMenu { actions(row) } }
+    }
+
+    private struct RowMenu: View {
+        let actions: () -> [NativeMessageAction]
+        var body: some View { AmbTableMenuItems(items: actions()) }
     }
 
     private func rowContent(_ row: TaskRow) -> some View {
@@ -297,7 +346,7 @@ struct MacTaskList: View {
                 .font(.amb(.footnote)).foregroundStyle(Amb.secondaryForeground)
             }
             .accessibilityIdentifier("task.\(row.title)")
-            NativeMessageActions(items: actions(row), identifier: "task.actions.\(row.title)", label: "Task actions", help: "More actions")
+            NativeMessageActions(deferredItems: { actions(row) }, identifier: "task.actions.\(row.title)", label: "Task actions", help: "More actions")
                 .frame(width: Amb.ListLayout.actionColumn, height: 24)
         }
     }
@@ -306,7 +355,7 @@ struct MacTaskList: View {
         HStack(spacing: Amb.Space.sm) {
             Text(row.title).font(.amb(.body))
                 .foregroundStyle(row.taskState?.isTerminal == true ? Amb.secondaryForeground : Amb.foreground).lineLimit(1)
-            if let counts = subtasks[row.id] {
+            if let counts = snapshot.subtasks[row.id] {
                 Label("\(counts.done)/\(counts.total)", systemImage: "checklist")
                     .font(.amb(.caption)).foregroundStyle(Amb.secondaryForeground).monospacedDigit()
                     .accessibilityLabel("\(counts.done) of \(counts.total) subtasks done")
@@ -334,18 +383,7 @@ struct MacTaskList: View {
 
     private func name(_ npub: String) -> String { displayName(npub, snapshot.names, me: me) }
 
-    /// Subtasks done and in all, per parent task, counted from the rows loaded in this scope.
-    private var subtasks: [String: (done: Int, total: Int)] {
-        var out: [String: (done: Int, total: Int)] = [:]
-        for row in snapshot.rows {
-            guard let parent = TaskTreeNode(row.task).parentId else { continue }
-            let done = row.taskState?.isTerminal == true ? 1 : 0
-            out[parent] = ((out[parent]?.done ?? 0) + done, (out[parent]?.total ?? 0) + 1)
-        }
-        return out
-    }
-
-    private var people: [String] { snapshot.names.keys.sorted { name($0).localizedStandardCompare(name($1)) == .orderedAscending } }
+    private var people: [String] { cache.people(snapshot.names, me: me) }
 
     /// Everything you can do to one task in its ••• and right-click menus. A tick marks the current value.
     private func actions(_ row: TaskRow) -> [NativeMessageAction] {
