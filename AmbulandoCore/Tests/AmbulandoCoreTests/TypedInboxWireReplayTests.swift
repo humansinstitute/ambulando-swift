@@ -116,7 +116,9 @@ final class TypedInboxWireReplayTests: XCTestCase {
             if request.httpMethod == "POST" { return (200, ["checksum": sha, "approved": true] as [String: Any]) }
             XCTAssertTrue(path.hasSuffix("/capabilities"))
             let tables = package.tables.map { ["name": $0, "binding": ["state": "active", "verified": true]] as [String: Any] }
-            return (200, ["contract": "app-data-v5", "storage_manifest_version": "3", "storage_manifest_sha256": sha, "ready": true, "tables": tables] as [String: Any])
+            return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": "3", "manifest_sha256": sha,
+                          "read_profile": ["version": "3", "verified": true, "selection": "x-nstack-app-data-manifest-version"],
+                          "storage_manifest_version": "3", "storage_manifest_sha256": sha, "ready": true, "tables": tables] as [String: Any])
         }
         let approval = TypedInboxApproval(origin: try TowerOrigin(TypedWorld.origin), transport: stub, signer: try await makeIdentity(), workspaceId: TypedWorld.ws, appNpub: TypedWorld.app, package: package)
         let state = try await approval.approve(try await approval.stage(profile))

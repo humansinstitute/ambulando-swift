@@ -65,7 +65,10 @@ final class TypedChiefOfStaffTests: XCTestCase {
                     if header != nil {
                         tables = package.tables.map { .object(["name": .string($0), "binding": .object(["state": .string("active"), "verified": .bool(tablesVerified)])]) }
                     }
-                    return try reply(request, 200, ["contract": .string("app-data-v5"), "storage_manifest_version": .string(String(installedVersion)),
+                    return try reply(request, 200, ["contract": .string("app-data-v5"), "app_slug": .string("ambulando"),
+                                                    "manifest_version": .string(header ?? "2"), "manifest_sha256": .string(installedSha),
+                                                    "read_profile": .object(["version": .string(header ?? "2"), "verified": .bool(true),
+                                                                             "selection": .string("x-nstack-app-data-manifest-version")]), "storage_manifest_version": .string(String(installedVersion)),
                                                     "storage_manifest_sha256": .string(installedSha), "ready": .bool(header != nil && installedVersion >= 4), "tables": .array(tables)])
                 default:
                     XCTFail("unexpected request \(request.httpMethod!) \(relative)"); return try reply(request, 500, [:])

@@ -5,6 +5,9 @@ import Foundation
 struct BoundarySigner: EventSigner {
     let inner: EventSigner
     let signerNpub: String
+    // NativeDirectTransport wraps the read transport. Keep its engine's lease
+    // available even when the concrete WorkspaceHTTPTransport is hidden.
+    var activity: WorkspaceActivity? = nil
 
     func requireOwner() async throws {
         guard NostrKeys.npub(publicKeyHex: try await inner.publicKeyHex()) == signerNpub else { throw FreshCoreError("identity_changed") }
@@ -15,7 +18,11 @@ struct BoundarySigner: EventSigner {
         guard NostrKeys.npub(publicKeyHex: event.pubkey) == signerNpub else { throw FreshCoreError("identity_changed") }
         return event
     }
-    func publicKeyHex() async throws -> String { try await inner.publicKeyHex() }
+    func publicKeyHex() async throws -> String {
+        let key = try await inner.publicKeyHex()
+        guard NostrKeys.npub(publicKeyHex: key) == signerNpub else { throw IdentityError.signerMismatch }
+        return key
+    }
 }
 
 /// Everything one typed workspace needs for its Personal Inbox: the sender that drains the shared outbox through the typed engine, the
@@ -38,7 +45,7 @@ public struct TypedInboxRuntime: Sendable {
         // An unverifiable Chief of Staff bundle only turns that extension off: the Inbox and the Files keep working.
         let cos = chiefOfStaffPackage ?? (try? TypedChiefOfStaffPackage.bundled())
         let origin = try TowerOrigin(boundary.origin)
-        let pinned = BoundarySigner(inner: signer, signerNpub: boundary.signerNpub)
+        let pinned = BoundarySigner(inner: signer, signerNpub: boundary.signerNpub, activity: engine.activity)
         let client = TowerClient(origin: origin, transport: transport, signer: pinned)
         let api = TowerAPI(client: client)
         let port = TowerTypedInboxPort(api: api, workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)

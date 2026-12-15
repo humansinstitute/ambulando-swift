@@ -604,6 +604,20 @@ public actor StoreWriter {
         return changed
     }
 
+    /// First writer wins across concurrent services and process restarts. A private
+    /// correction is sealed before it reaches SQLite and survives cache invalidation.
+    func reserveCorrection(_ key: String, _ sealed: String) throws -> String {
+        try db.workspaceActivity?.checkInheritedLease()
+        try db.prepare("INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING")
+            .run([.text(key), .text(sealed)])
+        let statement = try db.prepare("SELECT value FROM app_state WHERE key=?")
+        try statement.bind([.text(key)])
+        guard try statement.step(), let value = statement.text(0) else {
+            throw ChiefOfStaffError.integrity("The correction could not be retained.")
+        }
+        return value
+    }
+
     public func setState(_ key: String, _ value: String?) async throws {
         if let value {
             try db.prepare("INSERT INTO app_state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")

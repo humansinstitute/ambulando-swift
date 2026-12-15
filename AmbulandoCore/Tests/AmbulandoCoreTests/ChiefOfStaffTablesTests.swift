@@ -22,7 +22,9 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         let store = try LocalStore(directory: temporaryDirectory())
         let identity = try await makeIdentity()
         let connection = ConnectionRecord(origin: try TowerOrigin("https://tower.example"), signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
-        let workspace = try WorkspaceRecord(raw: rawJSON(Fixtures.workspace(ws, label: "Cache")))
+        var record = Fixtures.workspace(ws, label: "Cache")
+        record["identity"] = ["workspace_id": ws, "app_npub": appNpub, "workspace_owner_npub": ownerNpub]
+        let workspace = try WorkspaceRecord(raw: rawJSON(record))
         localCopy = (store, identity, try WorkspaceBoundary(connection: connection, workspace: workspace))
     }
     let package = try! TypedChiefOfStaffPackage.bundled()
@@ -73,6 +75,11 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         var installedVersion: Int64
         var installedSha: String
         var capabilitiesStatus = 200
+        var drift = false
+        var dropWrite = false
+        var unsafeRead = false
+        var replayReceipt = false
+        var conflictRow: [String: Any]?
         var evidenceExtra: [[String: Any]] = []
         var rows: [String: [[String: Any]]] = [:]
         var inserts: [[String: Any]] = []
@@ -93,7 +100,7 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         return tower
     }
 
-    private func service(_ tower: Tower, viewer: String? = nil, tables: TypedChiefOfStaffPackage?? = nil) async throws -> (ChiefOfStaffService, StubTransport) {
+    private func service(_ tower: Tower, origin: String = "https://tower.example", viewer: String? = nil, tables: TypedChiefOfStaffPackage?? = nil) async throws -> (ChiefOfStaffService, StubTransport) {
         let dir = temporaryDirectory(); let identity: IdentityService
         if let shared = localCopy?.identity { identity = shared } else { identity = try await makeIdentity(directory: dir) }
         let package = self.package, profile = self.profile
@@ -117,7 +124,13 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
             }
             if sub == "capabilities" {
                 if tower.capabilitiesStatus != 200 { return (tower.capabilitiesStatus, ["code": "app_data_unavailable"]) }
-                return (200, ["contract": "app-data-v5", "storage_manifest_version": String(tower.installedVersion), "storage_manifest_sha256": tower.installedSha, "ready": true,
+                let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
+                let drift = tower.drift && header != nil
+                return (200, ["contract": "app-data-v5", "app_slug": "ambulando",
+                              "manifest_version": header ?? "2", "manifest_sha256": tower.installedSha,
+                              "read_profile": ["version": header ?? "2", "verified": true, "selection": "x-nstack-app-data-manifest-version"],
+                              "storage_manifest_version": drift ? "5" : String(tower.installedVersion),
+                              "storage_manifest_sha256": drift ? TypedChiefOfStaffPackage.reviewedVersion5Sha256 : tower.installedSha, "ready": true,
                               "tables": package.tables.map { ["name": $0, "binding": ["state": "active", "verified": true]] }])
             }
             if sub.hasPrefix("tables/cos_job_status/rows/") {
@@ -148,21 +161,29 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
             }
             if request.httpMethod == "POST", sub.hasPrefix("tables/cos_corrections/rows/") {
                 let key = String(sub.split(separator: "/").last!)
+                if tower.unsafeRead { return (409, ["code": "unsafe_read_profile"]) }
+                if tower.dropWrite { throw URLError(.networkConnectionLost) }
+                if tower.replayReceipt, let row = tower.conflictRow {
+                    return (200, ["status": "committed", "client_mutation_id": body(request)["client_mutation_id"] as! String,
+                                  "replayed": true, "row": row])
+                }
+                if tower.conflictRow != nil { return (409, ["code": "conflict"]) }
                 if (tower.rows["cos_corrections"] ?? []).contains(where: { $0["id"] as? String == key }) { return (409, ["code": "conflict"]) }
                 let b = body(request)
                 tower.inserts.append(b)
-                var row = b["data"] as! [String: Any]; row["id"] = key; row["row_version"] = "1"; row["container_id"] = channelId
+                var row = b["data"] as! [String: Any]; row["id"] = key; row["row_version"] = "1"; row["container_id"] = channelId; row["changed_at"] = "2099-01-01T00:00:00Z"
                 tower.rows["cos_corrections", default: []].append(row)
                 return (201, ["row": ["id": key]])
             }
             if request.httpMethod == "GET", sub.hasPrefix("tables/cos_corrections/rows/") {
                 let key = String(sub.split(separator: "/").last!)
+                if let row = tower.conflictRow { return (200, ["row": row]) }
                 if let row = (tower.rows["cos_corrections"] ?? []).first(where: { $0["id"] as? String == key }) { return (200, ["row": row]) }
                 return (404, ["code": "unavailable"])
             }
             return (404, [:])
         }
-        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: transport, signer: identity))
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin(origin), transport: transport, signer: identity))
         var service = ChiefOfStaffService(api: api, workspace: ws, ownerNpub: ownerNpub, appNpub: appNpub, viewerNpub: viewer ?? ownerNpub)
         service.tablesPackage = tables ?? package
         if let localCopy { service.cache = LocalContentSnapshot(store: localCopy.store, identity: localCopy.identity, boundary: localCopy.boundary) }
@@ -291,7 +312,101 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(tower.log.isEmpty)
     }
 
+    func testSelectedResponseCannotMoveFromFourToFive() async throws {
+        let tower = makeTower()
+        tower.drift = true
+        let (service, _) = try await service(tower)
+        let state = try await service.readCohort(agentNpub: agentNpub, assignmentEpoch: 1)
+        guard case .indexUnavailable = state else { return XCTFail("accepted stale discovery") }
+    }
+
+    func testCorrectionReconnectReopensFrozenRequestAndHoldsOnNewStorage() async throws {
+        try await enableLocalCopy()
+        let tower = makeTower()
+        let correction = ChiefOfStaffCorrection(id: "10000000-0000-4000-8000-0000000000b1", kind: "archive_topic",
+            createdByNpub: ownerNpub, createdAt: "2026-12-07T00:00:00Z", topicId: "topic_x", archived: true)
+        func writes(_ transport: StubTransport) -> [URLRequest] {
+            transport.recorded.filter { $0.httpMethod == "POST" && $0.url!.path.contains("/cos_corrections/rows/") }
+        }
+        tower.dropWrite = true
+        let (first, offline) = try await service(tower)
+        do {
+            _ = try await first.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+            XCTFail("lost reply")
+        } catch ChiefOfStaffError.offline { }
+        let original = try XCTUnwrap(writes(offline).first)
+        let local = try XCTUnwrap(localCopy)
+        let directory = URL(fileURLWithPath: local.store.path).deletingLastPathComponent()
+        localCopy = (try LocalStore(directory: directory), local.identity, local.boundary)
+        tower.dropWrite = false
+        tower.installedVersion = 5
+        tower.installedSha = TypedChiefOfStaffPackage.reviewedVersion5Sha256
+        let (reopened, changed) = try await service(tower)
+        do {
+            _ = try await reopened.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+            XCTFail("silently upgraded")
+        } catch ChiefOfStaffError.conflict { }
+        XCTAssertTrue(writes(changed).isEmpty)
+        tower.installedVersion = profile.version
+        tower.installedSha = profile.sha256
+        let other = try TowerOrigin("https://other.example")
+        let connection = ConnectionRecord(origin: other, signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
+        let workspace = WorkspaceRecord(id: ws, appNpub: appNpub, label: "Other", slug: nil, towerBaseURL: other.description,
+                                        role: "owner", ownerNpub: TestKeys.npub, raw: Data())
+        let previous = localCopy
+        localCopy = (local.store, local.identity, try WorkspaceBoundary(connection: connection, workspace: workspace))
+        let (switched, foreign) = try await service(tower, origin: other.description)
+        do {
+            _ = try await switched.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+            XCTFail("changed origin")
+        } catch ChiefOfStaffError.conflict { }
+        XCTAssertTrue(writes(foreign).isEmpty)
+        localCopy = previous
+        let (retry, online) = try await service(tower)
+        do {
+            _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 2, correction: correction)
+            XCTFail("changed cohort")
+        } catch ChiefOfStaffError.notInitialized { }
+        XCTAssertTrue(writes(online).isEmpty)
+        var row = try XCTUnwrap(body(original)["data"] as? [String: Any])
+        row["id"] = original.url!.lastPathComponent
+        row["container_id"] = channelId
+        for field in ["id", "cohort_id", "container_id", "author_npub", "payload_json", "correction_key"] {
+            var other = row
+            other[field] = "different"
+            tower.conflictRow = other
+            do {
+                _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+                XCTFail("accepted conflict with differing " + field)
+            } catch ChiefOfStaffError.conflict { }
+        }
+        row["authored_at"] = "2026-12-07T00:00:00.000Z"
+        tower.conflictRow = row
+        tower.unsafeRead = true
+        do {
+            _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+            XCTFail("unsafe profile must hold even with a matching row")
+        } catch ChiefOfStaffError.conflict { }
+        tower.unsafeRead = false
+        _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+        tower.replayReceipt = true
+        tower.conflictRow?["payload_json"] = "{}"
+        do {
+            _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+            XCTFail("accepted a different payload with the same mutation ID")
+        } catch ChiefOfStaffError.conflict { }
+        tower.conflictRow = row
+        _ = try await retry.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: correction)
+        XCTAssertEqual(writes(online).count, 10)
+        for request in writes(online) {
+            XCTAssertEqual(request.httpBody, original.httpBody)
+            XCTAssertEqual(request.url, original.url)
+            XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "4")
+        }
+    }
+
     func testACorrectionIsAnAppendOnlyRowInTheCohortChannelAndReplayingItIsIdempotent() async throws {
+        try await enableLocalCopy()
         let tower = makeTower()
         let (service, _) = try await service(tower)
         let correction = ChiefOfStaffCorrection(id: "10000000-0000-4000-8000-0000000000b1", kind: "archive_topic", createdByNpub: ownerNpub, createdAt: "2026-12-07T00:00:00Z", topicId: "topic_x", archived: true)
@@ -313,6 +428,11 @@ final class ChiefOfStaffTablesTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(tower.inserts.count, 1)
         // And nothing touched the frozen Files.
         XCTAssertTrue(tower.log.allSatisfy { !($0.hasPrefix("POST") && $0.contains("/files")) })
+        let different = ChiefOfStaffCorrection(id: correction.id, kind: "archive_topic", createdByNpub: ownerNpub, createdAt: "2026-12-07T00:00:00Z", topicId: "other", archived: true)
+        do {
+            _ = try await service.appendCorrection(agentNpub: agentNpub, assignmentEpoch: 1, correction: different)
+            XCTFail("accepted mismatched payload")
+        } catch ChiefOfStaffError.conflict { }
     }
 
     func testRowIdsCarryTheCohortLikeAndroid() {

@@ -10,6 +10,7 @@ public actor TypedInboxInstallation {
     let package: TypedInboxPackage
     let installer: TypedInboxInstaller
     let client: TowerClient
+    private var generation = UUID()
 
     public init(boundary: WorkspaceBoundary, store: LocalStore, package: TypedInboxPackage, client: TowerClient,
                 successors: [TypedInboxInstallBase: TypedInboxInstallBase] = [:]) {
@@ -24,11 +25,26 @@ public actor TypedInboxInstallation {
         return version
     }
 
-    /// Reads the live installation (read-only `capabilities`). A verified `ready` state is remembered; nothing else changes it.
+    /// Network failures preserve offline evidence. An explicit incompatible installation
+    /// supersedes it, so a previously approved version cannot bypass a hold on restart.
     @discardableResult
     public func refresh() async throws -> TypedInboxState {
+        let token = UUID()
+        generation = token
+        guard client.origin.description == boundary.origin, let signer = client.signer,
+              NostrKeys.npub(publicKeyHex: try await signer.publicKeyHex()) == boundary.signerNpub else {
+            throw IdentityError.signerMismatch
+        }
         let state = try await installer.state()
-        if case .ready(let version) = state { try await store.writer.setState(Self.evidenceKey(boundary), String(version)) }
+        guard generation == token else { throw CancellationError() }
+        try Task.checkCancellation()
+        let key = Self.evidenceKey(boundary)
+        switch state {
+        case .ready(let version): try await store.writer.setState(key, String(version))
+        case .unavailable(let code) where !["inbox_tables_unverified", "unsafe_read_profile", "unsupported_read_profile"].contains(code): break
+        default: try await store.writer.setState(key, nil)
+        }
+        guard generation == token else { throw CancellationError() }
         return state
     }
 
@@ -40,6 +56,9 @@ public actor TypedInboxInstallation {
 
     /// Remembers the state an approval read back (the manager's confirmed update).
     public func record(_ state: TypedInboxState) async throws {
-        if case .ready(let version) = state { try await store.writer.setState(Self.evidenceKey(boundary), String(version)) }
+        if case .ready(let version) = state {
+            generation = UUID()
+            try await store.writer.setState(Self.evidenceKey(boundary), String(version))
+        }
     }
 }

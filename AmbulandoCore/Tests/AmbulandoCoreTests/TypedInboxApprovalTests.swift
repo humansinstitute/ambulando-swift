@@ -4,6 +4,73 @@ import XCTest
 
 /// The manager's one-confirmation approval of the reviewed Inbox manifest, against an in-process Tower that records every request.
 final class TypedInboxApprovalTests: XCTestCase {
+    func testUnknownSuccessorRevokesRememberedApprovalUntilExactFixtureMapping() async throws {
+        let h = try await TypedHarness()
+        let digest = SHA256Hex.of(Data("test-only storage fixture".utf8))
+        let fixture = TypedInboxInstallBase(version: 999, sha256: digest)
+        let inbox = TypedInboxInstallBase(version: 3, sha256: TypedInboxPackage.reviewedVersion3Sha256)
+        let tables = h.package.tables
+        let stub = StubTransport { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
+            return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "ready": true,
+                          "storage_manifest_version": "999", "storage_manifest_sha256": digest,
+                          "manifest_version": header ?? "2", "manifest_sha256": TypedInboxPackage.reviewedVersion3Sha256,
+                          "read_profile": ["version": "3", "verified": true, "selection": "x-nstack-app-data-manifest-version"],
+                          "tables": tables.map { ["name": $0, "binding": ["state": "active", "verified": true]] as [String: Any] }] as [String: Any])
+        }
+        let client = TowerClient(origin: try TowerOrigin(TypedWorld.origin), transport: stub, signer: h.identity)
+        func installation(_ successors: [TypedInboxInstallBase: TypedInboxInstallBase]) -> TypedInboxInstallation {
+            TypedInboxInstallation(boundary: h.boundary, store: h.store, package: h.package, client: client, successors: successors)
+        }
+        let production = try TypedChiefOfStaffPackage.bundled().inboxSuccessors
+        let unknown = installation(production)
+        let state = try await unknown.refresh()
+        XCTAssertEqual(state, .unsupported(version: 999, sha256: digest))
+        let held = await unknown.tables()
+        XCTAssertNil(held)
+        XCTAssertEqual(stub.recorded.count, 1)
+        let admitted = try await installation([fixture: inbox]).refresh()
+        XCTAssertEqual(admitted, .ready(profileVersion: 3))
+        XCTAssertEqual(stub.recorded.map { $0.value(forHTTPHeaderField: AppDataTransport.profileHeader) }, [nil, nil, "3"])
+        XCTAssertNil(production[fixture])
+    }
+
+    func testInboxOnFiveRequiresExactDiscoveryAndVerifiedThree() async throws {
+        let package = try TypedInboxPackage.bundled()
+        let chief = try TypedChiefOfStaffPackage.bundled()
+        let signer = try await makeIdentity()
+        let three = package.profiles[0].sha256
+        let five = TypedChiefOfStaffPackage.reviewedVersion5Sha256
+        for fault in ["none", "pair", "storageSHA", "readSHA", "read", "profile", "verified", "selection", "slug", "contract", "generation"] {
+            let activity = WorkspaceActivity()
+            let stub = StubTransport { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                if request.value(forHTTPHeaderField: AppDataTransport.profileHeader) == nil {
+                    return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "storage_manifest_version": "5", "storage_manifest_sha256": five])
+                }
+                XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "3")
+                if fault == "generation" { activity.pause(); activity.resume() }
+                let read: [String: Any] = ["version": fault == "profile" ? "5" : "3", "verified": fault != "verified",
+                                           "selection": fault == "selection" ? "" : "x-nstack-app-data-manifest-version"]
+                let tables = package.tables.map { ["name": $0, "binding": ["state": "active", "verified": true]] as [String: Any] }
+                return (200, ["contract": fault == "contract" ? "" : "app-data-v5", "app_slug": fault == "slug" ? "other" : "ambulando",
+                              "storage_manifest_version": fault == "pair" ? "3" : "5",
+                              "storage_manifest_sha256": ["pair", "storageSHA"].contains(fault) ? three : five,
+                              "manifest_version": fault == "read" ? "5" : "3", "manifest_sha256": fault == "readSHA" ? five : three,
+                              "read_profile": read, "tables": tables, "ready": true] as [String: Any])
+            }
+            let client = TowerClient(origin: try TowerOrigin(TypedWorld.origin), transport: stub,
+                                     signer: BoundarySigner(inner: signer, signerNpub: TestKeys.npub, activity: activity))
+            let installer = TypedInboxInstaller(client: client, workspaceId: TypedWorld.ws, appNpub: TypedWorld.app,
+                                                package: package, successors: chief.inboxSuccessors)
+            do {
+                let state = try await installer.state()
+                XCTAssertEqual(state, fault == "none" ? .ready(profileVersion: 3) : .unavailable("inbox_tables_unverified"), fault)
+            } catch is CancellationError { XCTAssertEqual(fault, "generation") }
+        }
+    }
+
     /// A typed Tower's App Data installation: the installed manifest, a staged version, approval and capabilities.
     final class ApprovalTower: HTTPTransport, @unchecked Sendable {
         let lock = NSLock()
@@ -61,7 +128,10 @@ final class TypedInboxApprovalTests: XCTestCase {
                     if header == "3" {
                         tables = package.tables.map { .object(["name": .string($0), "binding": .object(["state": .string("active"), "verified": .bool(tablesVerified)])]) }
                     }
-                    return try reply(request, 200, ["contract": .string("app-data-v5"), "storage_manifest_version": .string(String(installedVersion)),
+                    return try reply(request, 200, ["contract": .string("app-data-v5"), "app_slug": .string("ambulando"),
+                                                    "manifest_version": .string(header ?? "2"), "manifest_sha256": .string(installedSha),
+                                                    "read_profile": .object(["version": .string(header ?? "2"), "verified": .bool(true),
+                                                                             "selection": .string("x-nstack-app-data-manifest-version")]), "storage_manifest_version": .string(String(installedVersion)),
                                                     "storage_manifest_sha256": .string(installedSha), "ready": .bool(header == "3" && installedVersion == 3), "tables": .array(tables)])
                 default:
                     XCTFail("unexpected request \(request.httpMethod!) \(relative)"); return try reply(request, 500, [:])

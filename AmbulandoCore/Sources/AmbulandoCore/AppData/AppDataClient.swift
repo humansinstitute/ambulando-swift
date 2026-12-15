@@ -133,6 +133,11 @@ public struct AppDataClient: Sendable {
     /// explicit 409 `unsupported_read_profile`, which keeps the legacy answer. It carries no row data and is never cached beyond the
     /// negotiation layer. A transport failure is reported as an error status, never as "not installed".
     public func capabilities() async -> AppDataCapabilityStatus {
+        do { return try await client.withTypedScope { await negotiateCapabilities() } }
+        catch { return .error(status: 0, code: "stale_scope") }
+    }
+
+    private func negotiateCapabilities() async -> AppDataCapabilityStatus {
         let legacy = await probeCapabilities(profile: .v52)
         guard case .status(_, let version, let sha, _, _, _, let verified, let storage, let features, let storageSha) = legacy,
               AppDataRelease.profile(version: version, sha256: sha) == .v52, verified == true,
@@ -140,6 +145,12 @@ public struct AppDataClient: Sendable {
               let selectable = AppDataCompatibility.selectableProfile(storage: storage, storageSha: storageSha) else { return legacy }
         let newest = await probeCapabilities(profile: selectable)
         if case .error(409, "unsupported_read_profile") = newest { return legacy }
+        if case .status(let slug, let read, let digest, _, _, _, let verified, let selectedStorage, _, let selectedSHA) = newest {
+            guard slug == AppDataRelease.appSlug, AppDataRelease.profile(version: read, sha256: digest) == selectable,
+                  verified == true, selectedStorage == storage, selectedSHA == storageSha else {
+                return .error(status: 0, code: "profile_changed")
+            }
+        }
         return newest
     }
 

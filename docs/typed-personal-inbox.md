@@ -52,11 +52,31 @@ passed by their owners.
 
 ## Cross-feature compatibility
 
-The Deck's release-2 App Data read profile stays valid after the manager approves this manifest: it keeps both release-2 tables byte for
-byte. `AppDataCompatibility.production` therefore lists release 2 behind exactly the storage-3 digest `45e24eef…900ab` (release 1 behind it
-is not claimed). Any other storage-3 digest and every later manifest still hold the Deck's App Data until a build adds the pair. A workspace
-whose installed state extends the Inbox profile (for example the Chief of Staff tables) is `unsupported` for the Mac Inbox until the Mac
-learns that successor; it fails closed with the update-needed notice.
+Mac and iPhone use the same two GETs. The first identifies storage. The second selects the reviewed read profile
+and must repeat the discovered storage version and SHA-256, even when another storage pair would also allow that reader.
+Both responses must identify Ambulando and App Data v5. The selected manifest version and digest must match the bundle,
+the verified `read_profile` must name the requested header and version, and every required table must have exactly one
+active verified binding. A changed signer or expired workspace lease invalidates discovery. Switching focus alone leaves
+enabled workspaces running.
+
+The Deck uses generic read 2 through `AppDataCompatibility.production`. Typed Inbox reads 3 on its own manifest and on
+the reviewed Chief of Staff successors 4 and 5. An unknown successor stops at discovery and a confirmed unsupported
+installation clears the remembered Inbox approval for that boundary. A transport failure preserves offline evidence.
+No discovery result changes an existing outbox operation.
+
+The shipped projections relevant to a successor have these canonical manifest digests.
+
+| Reader | Version | SHA-256 |
+| --- | --- | --- |
+| Generic | 2 | `a1372dc90a9ed00d504ca2f10c523891851beab08f3e412bf9bdfad08464c2bf` |
+| Typed Inbox | 3 | `45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab` |
+| Chief of Staff | 5 | `088ba18c34087c594741212f2fc410a7da47decceb75d54f10b76b9ed7837abd` |
+
+To review a successor, obtain the final numbered storage manifest and its canonical SHA-256 from the release inventory.
+Verify the server projections against the shipped read manifests and the exact approved predecessor. Review the generic
+pair, the Inbox successor map and the Chief reader independently. An Inbox mapping names the exact storage pair and the
+existing read-3 pair. A test-only mapping exercises the verifier without adding an installation offer or a production pair.
+Any transition for existing writes requires separate retry review. The unnumbered Routines declaration supplies no release pin.
 
 ## Evidence
 

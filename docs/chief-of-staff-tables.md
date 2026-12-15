@@ -17,10 +17,26 @@ Swift port of Android's table reader and the owner's in-app approval. The schema
 `ChiefOfStaffService.readCohort` uses tables only when **all** hold:
 
 1. The workspace is typed and passed the reviewed package (a generic workspace never makes an App Data request for these tables).
-2. The installed manifest is exactly the reviewed v4 (version and digest) and every table is active and verified under that profile header.
+2. Both capability responses agree on the reviewed storage version and digest (4 or 5). The selected Ambulando read manifest matches that exact pair, its read profile is verified and all five bindings are active and verified.
 3. This cohort's `cos_job_status` row exists in the cohort channel with `storage_phase = active`, and still does after the pages are read (a rollback mid-read yields a retryable failure, never a mix).
 
 Otherwise `readCohort` returns `.indexUnavailable(reason)` (not installed, needs approval, unsupported manifest, `storage_phase` not active, or unconfirmable: `unavailable(code)`) and a missing status row is "index setup pending". A cutover rolled back mid-read is `unavailable(storage_changed_during_read)`. The Files are never read or shown. Corrections append as insert-only `cos_corrections` rows (`cos-correction-<id>` mutation id, `expected_row_version: "0"`, idempotent on replay) and never touch the frozen Files.
+
+### Correction retries on Mac and iPhone
+
+Before sending an insert, the shared service seals the request with the unlocked account's workspace index key and
+reserves its mutation ID in SQLite. The first reservation wins. It contains the origin, account, workspace, app,
+owner, agent, cohort, epoch, channel, storage and read version/digest pairs, HTTP method, path and exact body.
+A retry with the same correction loads the reservation after reopening the store. It must match before any POST.
+The service signs the frozen request afresh. It never stores the authorization header.
+
+A lost response leaves the reservation in place. A retry checks a committed mutation receipt with its row or reads
+the exact persisted row under the original profile. The physical row key, channel, cohort, epoch, logical correction
+key, author, time, kind, topic and payload must agree. A reused mutation ID or unsafe read profile holds the request.
+Version 4 on storage 4 remains supported. The expanded correction enum makes read 4 unsafe on storage 5, including
+receipt replay. A new operation on storage 5 uses read 5. An existing version 4 request cannot switch to read 5.
+These checks run on an explicit correction attempt. They do not schedule a background writer.
+
 
 ## Owner approval
 

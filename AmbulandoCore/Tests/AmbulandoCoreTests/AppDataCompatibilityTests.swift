@@ -52,6 +52,26 @@ final class AppDataCompatibilityTests: XCTestCase {
         XCTAssertEqual(AppDataDecision.decide(status(.v52, storage: nil), family: .resourceViewState, everGeneric: false).route, .generic, "a server that predates storage identity keeps working")
     }
 
+    func testGenericTwoCannotMoveBetweenAllowedStoragePairsDuringDiscovery() async throws {
+        let w = try await AppDataWorld.make()
+        w.winns.storageVersion = 3
+        w.winns.storageShaOverride = TypedInboxPackage.reviewedVersion3Sha256
+        let handle = w.winns.handler()
+        let transport = StubTransport { request in
+            let result = try handle(request)
+            guard request.value(forHTTPHeaderField: AppDataTransport.profileHeader) == "2",
+                  var body = result.1 as? [String: Any] else { return result }
+            body["storage_manifest_version"] = "5"
+            body["storage_manifest_sha256"] = TypedChiefOfStaffPackage.reviewedVersion5Sha256
+            return (200, body)
+        }
+        let client = TowerClient(origin: try TowerOrigin(H.winnsOrigin), transport: transport, signer: try await makeIdentity())
+        let context = try AppDataContext(workspaceId: w.winns.workspaceId, appNpub: w.winns.appNpub)
+        let answer = await AppDataClient(client: client, context: context).capabilities()
+        XCTAssertEqual(AppDataDecision.decide(answer, family: .resourceViewState, everGeneric: true).reason, "profile_changed")
+        XCTAssertEqual(w.winns.profileHeaders, [nil, "2"])
+    }
+
     func testDiscoveryAtAnUnlistedStorageSendsNoSecondProbeAndNeverAHeaderThree() async throws {
         let w = try await AppDataWorld.make()
         w.winns.storageVersion = 3          // the fake reports storage 3 behind its legacy answer ...

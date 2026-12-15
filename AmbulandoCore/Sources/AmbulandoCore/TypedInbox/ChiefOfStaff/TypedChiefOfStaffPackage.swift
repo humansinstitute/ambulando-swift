@@ -100,28 +100,28 @@ public struct TypedChiefOfStaffInstaller: Sendable {
     }
 
     public func state() async throws -> TypedChiefOfStaffState {
+        try await client.withTypedScope { try await discover() }
+    }
+
+    private func discover() async throws -> TypedChiefOfStaffState {
         let (status, o) = try await capabilities(profileVersion: nil)
         if status == 404, o?["code"]?.text == "not_installed" { return .notInstalled }
-        guard (200...299).contains(status), let o, o["contract"]?.text == "app-data-v5" else { return .unavailable(o?["code"]?.text ?? "http_\(status)") }
+        guard (200...299).contains(status), let o, o["contract"]?.text == "app-data-v5", o["app_slug"]?.text == "ambulando" else { return .unavailable(o?["code"]?.text ?? "http_\(status)") }
         guard let version = o["storage_manifest_version"]?.text.flatMap(Int64.init) ?? o["storage_manifest_version"]?.number, let sha = o["storage_manifest_sha256"]?.text else {
             return .unavailable("malformed_capabilities")
         }
         switch package.resolve(installedVersion: version, installedSha256: sha) {
-        case .current(let profile): return try await verifiedCurrent(profile)
+        case .current(let profile): return try await verifiedCurrent(profile, storage: TypedInboxInstallBase(version: version, sha256: sha))
         case .install(let profile): return .needsApproval(profile)
         case .unsupported: return .unsupported(version: version, sha256: sha)
         }
     }
 
     /// The profile is approved; its tables must also be present, active and verified when read with that profile.
-    private func verifiedCurrent(_ profile: TypedChiefOfStaffPackage.Profile) async throws -> TypedChiefOfStaffState {
+    private func verifiedCurrent(_ profile: TypedChiefOfStaffPackage.Profile, storage: TypedInboxInstallBase) async throws -> TypedChiefOfStaffState {
         let (status, o) = try await capabilities(profileVersion: profile.version)
         guard (200...299).contains(status), let o else { return .unavailable(o?["code"]?.text ?? "http_\(status)") }
-        let tables = Dictionary((o["tables"]?.values ?? []).compactMap { t in t["name"]?.text.map { ($0, t) } }, uniquingKeysWith: { a, _ in a })
-        let ok = o["ready"]?.flag == true && package.tables.allSatisfy { name in
-            guard let binding = tables[name]?["binding"] else { return false }
-            return binding["state"]?.text == "active" && binding["verified"]?.flag == true
-        }
+        let ok = o.verifiesTypedProfile(profile, storage: storage, required: package.tables)
         return ok ? .ready(profileVersion: profile.version) : .unavailable("chief_of_staff_tables_unverified")
     }
 }

@@ -8,7 +8,7 @@ final class TypedChiefOfStaffLiveShapeTests: XCTestCase {
     static let ws = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
     static let app = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
     static let live = """
-    {"contract":"app-data-v5","storage_manifest_version":"3","storage_manifest_sha256":"45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab","ready":true,
+    {"contract":"app-data-v5","app_slug":"ambulando","storage_manifest_version":"3","storage_manifest_sha256":"45e24eefaab6f24fc589305d70531112219c2b22a18248d0bbec7d05f65900ab","ready":true,
      "tables":[{"name":"resource_view_states","binding":{"state":"active","verified":true}}]}
     """
 

@@ -781,6 +781,12 @@ public struct ChiefOfStaffService: Sendable {
         correction: ChiefOfStaffCorrection,
         now: Date = Date()
     ) async throws -> ChiefOfStaffCorrections {
+        try await api.client.withTypedScope {
+            try await saveCorrection(agentNpub: agentNpub, assignmentEpoch: assignmentEpoch, correction: correction, now: now)
+        }
+    }
+
+    private func saveCorrection(agentNpub: String, assignmentEpoch: Int, correction: ChiefOfStaffCorrection, now: Date) async throws -> ChiefOfStaffCorrections {
         guard ChiefOfStaffContract.correctionKinds.contains(correction.kind) else {
             throw ChiefOfStaffError.invalid("Unsupported correction kind.")
         }
@@ -789,8 +795,16 @@ public struct ChiefOfStaffService: Sendable {
         guard case .ready(let channel, _, _, _, _, _, let cur, _, let tableProfile) = state else {
             throw ChiefOfStaffError.notInitialized("Chief of Staff topic index is not ready for corrections yet.")
         }
-        if cur.corrections.contains(where: { $0.id == correction.id }) { return cur }
-        try await appendCorrectionRow(agentNpub: agentNpub, assignmentEpoch: assignmentEpoch, channelId: channel.id, profileVersion: tableProfile, correction: correction)
+        let listed = cur.corrections.filter { $0.id == correction.id }
+        guard listed.count <= 1, try listed.allSatisfy({ existing in
+            try JSONSerialization.data(withJSONObject: existing.toJSONObject(), options: .sortedKeys) ==
+                JSONSerialization.data(withJSONObject: correction.toJSONObject(), options: .sortedKeys)
+        }) else {
+            throw ChiefOfStaffError.conflict("An existing correction has different content.")
+        }
+        try await appendCorrectionRow(agentNpub: agentNpub, assignmentEpoch: assignmentEpoch, channelId: channel.id,
+                                      profileVersion: tableProfile, correction: correction, alreadyListed: !listed.isEmpty)
+        if !listed.isEmpty { return cur }
         return ChiefOfStaffCorrections(
             workspaceId: cur.workspaceId, workspaceOwnerNpub: cur.workspaceOwnerNpub, appNpub: cur.appNpub, cohortId: cur.cohortId,
             assignmentEpoch: cur.assignmentEpoch, corrections: cur.corrections + [correction], updatedAt: ChiefOfStaffContract.formatTimestamp(now),
@@ -798,23 +812,108 @@ public struct ChiefOfStaffService: Sendable {
         )
     }
 
-    private func appendCorrectionRow(agentNpub: String, assignmentEpoch: Int, channelId: String, profileVersion: Int64, correction: ChiefOfStaffCorrection) async throws {
-        let cohortId = ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: max(1, assignmentEpoch))
-        let tables = TypedInboxTables(client: api.client, workspaceId: workspace, appNpub: appNpub, profileVersion: profileVersion, allowed: ChiefOfStaffTables.names)
-        let op = try ChiefOfStaffTables.correctionOp(cohortId: cohortId, epoch: max(1, assignmentEpoch), correction: correction, channelId: channelId)
-        let outcome: TypedWrite
-        do { outcome = try await tables.write(op, mutationId: "cos-correction-\(correction.id)") }
-        catch is CancellationError { throw CancellationError() }
+    /// The mutation identifier is never rebound, even if an insert loses its reply and
+    /// the next attempt runs in another cohort or under another approved manifest.
+    private struct CorrectionRequest: Codable, Equatable {
+        let boundary: WorkspaceBoundary
+        let owner, agent, cohort, channel: String
+        let epoch: Int
+        let storageVersion, readVersion: Int64
+        let storageSHA, readSHA, mutation, method, path: String
+        let body: Data
+
+        func reserve(in cache: LocalContentSnapshot) async throws -> Self {
+            let key = "chief.correction.v1:" + WorkspaceBoundary.digest([mutation])
+            let bytes = try JSONEncoder().encode(self)
+            var chunks = [String]()
+            for offset in stride(from: 0, to: bytes.count, by: 60000) {
+                chunks.append(try await cache.identity.encryptWorkspaceIndex(bytes.subdata(in: offset..<min(offset + 60000, bytes.count))))
+            }
+            let sealed = String(decoding: try JSONEncoder().encode(chunks), as: UTF8.self)
+            let existing = try await cache.store.writer.reserveCorrection(key, sealed)
+            var plaintext = Data()
+            for chunk in try JSONDecoder().decode([String].self, from: Data(existing.utf8)) {
+                plaintext.append(try await cache.identity.decryptWorkspaceIndex(chunk))
+            }
+            let frozen = try JSONDecoder().decode(Self.self, from: plaintext)
+            guard frozen == self else { throw ChiefOfStaffError.conflict("Correction scope, profile or content changed. The original request is held.") }
+            return frozen
+        }
+    }
+
+    private func appendCorrectionRow(agentNpub: String, assignmentEpoch: Int, channelId: String, profileVersion: Int64,
+                                     correction: ChiefOfStaffCorrection, alreadyListed: Bool) async throws {
+        guard let cache, cache.boundary.origin == api.client.origin.description, cache.boundary.workspaceId == workspace,
+              cache.boundary.appNpub == appNpub, cache.boundary.signerNpub == viewerNpub,
+              let profile = tablesPackage?.profiles.first(where: { $0.version == profileVersion }),
+              let signer = api.client.signer else { throw ChiefOfStaffError.boundaryMismatch("Correction storage is unavailable.") }
+        try await cache.identity.requireSigner(npub: viewerNpub)
+        let pinned = BoundarySigner(inner: signer, signerNpub: viewerNpub)
+        try await pinned.requireOwner()
+        let client = TowerClient(origin: api.client.origin, transport: api.client.transport, signer: pinned)
+        let epoch = max(1, assignmentEpoch)
+        let cohort = ChiefOfStaffContract.cohortId(ownerNpub: ownerNpub, agentNpub: agentNpub, assignmentEpoch: epoch)
+        let tables = TypedInboxTables(client: client, workspaceId: workspace, appNpub: appNpub, profileVersion: profileVersion, allowed: ChiefOfStaffTables.names)
+        let op = try ChiefOfStaffTables.correctionOp(cohortId: cohort, epoch: epoch, correction: correction, channelId: channelId)
+        let mutation = "cos-correction-\(correction.id)"
+        guard AppDataTransport.isSafeToken(mutation), AppDataTransport.isSafeToken(op.key) else {
+            throw ChiefOfStaffError.invalid("Invalid correction identifier.")
+        }
+        // Chief currently accepts only exact self-pairs. Any future successor must
+        // carry its separately discovered storage identity through the cohort read.
+        let request = try await CorrectionRequest(
+            boundary: cache.boundary, owner: ownerNpub, agent: agentNpub, cohort: cohort, channel: channelId, epoch: epoch,
+            storageVersion: profile.version, readVersion: profile.version, storageSHA: profile.sha256, readSHA: profile.sha256,
+            mutation: mutation, method: "POST", path: "\(tables.base)/tables/\(op.table)/rows/\(op.key)",
+            body: TypedInboxTables.rowBody(op, mutationId: mutation).canonicalData()
+        ).reserve(in: cache)
+        try await cache.identity.requireSigner(npub: viewerNpub)
+        try Task.checkCancellation()
+
+        func matches(_ row: CoreJSON) -> Bool {
+            guard row["id"]?.text == op.key, row["container_id"]?.text == channelId,
+                  row["deleted_at"] == nil || row["deleted_at"] == .null,
+                  (row["topic_key"] ?? .null) == (op.data["topic_key"] ?? .null),
+                  let fields = op.data.fields else { return false }
+            return fields.allSatisfy { key, value in
+                if row[key] == value { return true }
+                if key == "epoch" { return row[key]?.text == String(epoch) }
+                // PostgreSQL normalizes timestamptz. The original spelling is also
+                // covered by the exact payload_json comparison via _orig.created_at.
+                if key == "authored_at", let text = row[key]?.text, let date = ChiefOfStaffContract.parseTimestamp(text) {
+                    return date == ChiefOfStaffContract.parseTimestamp(correction.createdAt)
+                }
+                return false
+            }
+        }
+        func verifyStoredRow() async throws {
+            guard let row = try await tables.read(op.table, op.key), matches(row) else {
+                throw ChiefOfStaffError.conflict("The stored correction does not match the original request.")
+            }
+        }
+        if alreadyListed { return try await verifyStoredRow() }
+        let response: (status: Int, body: Data)
+        do {
+            let reply = try await client.exchange(method: request.method, path: request.path, appNpub: nil,
+                                                  jsonBody: request.body, appDataManifestVersion: String(request.readVersion))
+            response = (reply.status, reply.body)
+        } catch is CancellationError { throw CancellationError() }
         catch { throw ChiefOfStaffError.offline("The correction could not be saved right now. Try again.") }
-        switch outcome {
-        case .committed: return
-        case .conflict(let code, _):
-            // The same id already stored (a retry after a lost answer) is a success; anything else changed under us.
-            if (try? await tables.read(op.table, op.key)) ?? nil == nil { throw ChiefOfStaffError.conflict("This record changed elsewhere (\(code ?? "conflict")). Refresh and try again.") }
-        case .failed(let status, let code):
-            if status == 404 || status == 403 { throw ChiefOfStaffError.forbidden("You can no longer save to this private topic index.") }
-            if outcome.isTransientFailure { throw ChiefOfStaffError.offline("The correction could not be saved right now (HTTP \(status)). Try again.") }
-            throw ChiefOfStaffError.invalid("The correction was rejected (\(code ?? "HTTP \(status)")).")
+        let result = try? CoreJSON.parse(response.body)
+        let code = result?["code"]?.text
+        switch response.status {
+        case 200...299:
+            if result?["status"]?.text == "committed", result?["client_mutation_id"]?.text == request.mutation,
+               result?["replayed"]?.flag != nil, let row = result?["row"], matches(row) { return }
+            try await verifyStoredRow()
+        case 409, 422:
+            guard (code == nil && result?["conflict"]?.flag == true) || code == "conflict" || code == "constraint_violation" else {
+                throw ChiefOfStaffError.conflict("The original correction is held (\(code ?? "conflict")).")
+            }
+            try await verifyStoredRow()
+        case 403, 404: throw ChiefOfStaffError.forbidden("You can no longer save to this private topic index.")
+        case 408, 425, 429, 500...599: throw ChiefOfStaffError.offline("The correction could not be saved right now. Try again.")
+        default: throw ChiefOfStaffError.invalid("The correction was rejected (HTTP \(response.status)).")
         }
     }
 
@@ -996,8 +1095,14 @@ extension WorkspaceSync {
         guard let ownerNpub = workspace.ownerNpub, NostrKeys.isValidNpub(ownerNpub) else {
             throw ChiefOfStaffError.boundaryMismatch("Workspace owner identity is unavailable.")
         }
+        let requested = try WorkspaceBoundary(connection: connection, workspace: workspace)
+        guard boundary == nil || boundary == requested else {
+            throw ChiefOfStaffError.boundaryMismatch("The workspace changed.")
+        }
         var service = ChiefOfStaffService(
-            api: api(origin: try TowerOrigin(connection.origin)),
+            api: TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: transport,
+                                              signer: BoundarySigner(inner: identity, signerNpub: requested.signerNpub, activity: engine.activity)),
+                          transfers: transfers),
             workspace: workspace.id,
             ownerNpub: ownerNpub,
             appNpub: workspace.appNpub,
@@ -1007,7 +1112,7 @@ extension WorkspaceSync {
         service.cache = LocalContentSnapshot(
             store: store,
             identity: identity,
-            boundary: try WorkspaceBoundary(connection: connection, workspace: workspace)
+            boundary: requested
         )
         return service
     }
