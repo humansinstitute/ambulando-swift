@@ -108,10 +108,16 @@ struct ChatNapletBody: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("naplet.chat")
+        #if os(macOS)
+        .modifier(MacEditAction(edit: $messageEdit, model: model) { [snapshot] id in
+            (snapshot.value.messages.first { $0.id == id }, snapshot.value.extras)
+        })
+        #else
         .environment(\.editChatMessage, { message, body in
             if messageEdit == nil { messageEdit = ChatMessageEdit(message: message, body: body) }
             else { model.notice = "Save or cancel the current edit first." }
         })
+        #endif
         .task {
             let w = workspace.id, id = threadId, store = store, connection = model.connection?.id ?? ""
             snapshot.start(store: store, matches: { key in

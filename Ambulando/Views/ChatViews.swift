@@ -9,11 +9,88 @@ struct ChatMessageEdit: Identifiable {
     let message: MessageRecord
     let body: String
 }
+#if os(macOS)
+/// Environment closure values can invalidate equatable rows on every parent update.
+/// Give each composer a stable identity and resolve the binding only when Edit is chosen.
+@MainActor final class ChatEditHandler: Equatable {
+    typealias Lookup = @MainActor (String) -> (MessageRecord?, MessageExtras)
+    private let current: Lookup
+    private let edit: Binding<ChatMessageEdit?>
+    private weak var model: AppModel?
+
+    init(edit: Binding<ChatMessageEdit?>, model: AppModel, current: @escaping ChatEditHandler.Lookup) {
+        self.current = current
+        self.edit = edit
+        self.model = model
+    }
+
+    nonisolated static func == (lhs: ChatEditHandler, rhs: ChatEditHandler) -> Bool { lhs === rhs }
+
+    func begin(_ original: MessageRecord) {
+        // AppKit may still be tracking a menu built before a remote revision or removal.
+        let (row, extras) = current(original.id)
+        guard let model else { return }
+        guard let message = row, !message.deleted, message.id == original.id,
+              message.workspaceId == original.workspaceId, message.channelId == original.channelId,
+              message.threadId == original.threadId, let sender = message.senderNpub,
+              sender == model.identity.npub, sender == original.senderNpub else {
+            model.notice = "This message is no longer available to edit here. Reopen the message and try again."
+            return
+        }
+        guard edit.wrappedValue == nil else {
+            model.notice = "Save or cancel the current edit first."
+            return
+        }
+        let pending = extras.writes[message.id]?.last { $0.kind == .messageEdit }
+        edit.wrappedValue = ChatMessageEdit(message: message, body: pending?.string("body") ?? message.body)
+    }
+}
+
+struct MacEditAction: ViewModifier {
+    @State private var action: ChatEditHandler
+
+    init(edit: Binding<ChatMessageEdit?>, model: AppModel, current: @escaping ChatEditHandler.Lookup) {
+        _action = State(initialValue: ChatEditHandler(edit: edit, model: model, current: current))
+    }
+
+    func body(content: Content) -> some View {
+        content.environment(\.editChatMessage, action)
+    }
+}
+
+/// Pin the displayed page during a gesture without invalidating the view or its live subscription.
+@MainActor private final class MacThreadReading {
+    var anchor: String?
+    init(_ anchor: String?) { self.anchor = anchor }
+
+    /// One ticket per subscription. A cancelled page cannot change a newer page's sampled anchor.
+    @MainActor final class Read {
+        let reading: MacThreadReading
+        private var sampled: String?
+
+        init(_ reading: MacThreadReading) { self.reading = reading }
+
+        func sample() -> String? {
+            sampled = reading.anchor
+            return sampled
+        }
+
+        func needsRetry(_ page: ThreadSnapshot) -> Bool {
+            guard sampled != reading.anchor else { return false }
+            if let anchor = reading.anchor { return page.messages.first?.id != anchor }
+            return page.hasNewer
+        }
+    }
+}
+#else
+typealias ChatEditHandler = @MainActor (MessageRecord, String) -> Void
+#endif
+
 private struct ChatMessageEditActionKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (MessageRecord, String) -> Void)? = nil
+    static let defaultValue: ChatEditHandler? = nil
 }
 extension EnvironmentValues {
-    var editChatMessage: (@MainActor (MessageRecord, String) -> Void)? {
+    var editChatMessage: ChatEditHandler? {
         get { self[ChatMessageEditActionKey.self] }
         set { self[ChatMessageEditActionKey.self] = newValue }
     }
@@ -309,10 +386,16 @@ struct ChannelView: View {
             Composer(target: target, workspace: workspace, store: store,
                      placeholder: "Message \(title.trimmingCharacters(in: .whitespaces).isEmpty ? "#channel" : title)", editing: $messageEdit)
         }
+        #if os(macOS)
+        .modifier(MacEditAction(edit: $messageEdit, model: model) { [snapshot] id in
+            (snapshot.value.posts.first { $0.message.id == id }?.message, snapshot.value.extras)
+        })
+        #else
         .environment(\.editChatMessage, { message, body in
             if messageEdit == nil { messageEdit = ChatMessageEdit(message: message, body: body) }
             else { model.notice = "Save or cancel the current edit first." }
         })
+        #endif
         .task(id: limit) { start() }
         .onDisappear {
             let first = atNewest ? nil : snapshot.value.posts.first { visibleRows.ids.contains($0.id) }?.id
@@ -387,7 +470,15 @@ struct ThreadView: View {
     @State private var atNewest = true
     @State private var messageEdit: ChatMessageEdit?
     @State private var visibleRows = VisibleRows()
+    #if os(macOS)
+    @State private var reading: MacThreadReading
+    private var windowAnchor: String? {
+        get { reading.anchor }
+        nonmutating set { reading.anchor = newValue }
+    }
+    #else
     @State private var windowAnchor: String?
+    #endif
     @State private var pageIdentity = 0
     /// Where the reader left this thread last time it was open (nil: open at the newest message).
     @State private var resumeAt: String?
@@ -405,7 +496,11 @@ struct ThreadView: View {
         let saved = ReadingPositions.shared.anchor(for: target)
         _resumeAt = State(initialValue: saved)
         _atNewest = State(initialValue: saved == nil)
+        #if os(macOS)
+        _reading = State(initialValue: MacThreadReading(saved))
+        #else
         _windowAnchor = State(initialValue: saved)
+        #endif
     }
 
     #if os(macOS)
@@ -480,7 +575,13 @@ struct ThreadView: View {
                         // A faint line shows where one message ends and the next begins (not under the replies rule).
                         if index > 0 && !(index == 1 && snapshot.value.messages[0].isThreadRoot) { Rectangle().fill(Amb.border.opacity(0.45)).frame(height: 1).padding(.horizontal, 24) }
                         #endif
+                        #if os(macOS)
+                        MessageCell(message: message, people: snapshot.value.people, workspace: workspace,
+                                    extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId,
+                                    directoryViewer: model.identity.npub).equatable()
+                        #else
                         MessageCell(message: message, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId).equatable()
+                        #endif
                         // The root, or the first message of a thread stored without its source id.
                         if (message.isThreadRoot || (index == 0 && snapshot.value.windowStart == 0)) && snapshot.value.order.count > 1 {
                             RepliesRule(count: snapshot.value.order.count - 1)
@@ -525,6 +626,9 @@ struct ThreadView: View {
             atNewest = newest && !snapshot.value.hasNewer
         }
         .onScrollPhaseChange { _, phase in
+            #if os(macOS)
+            guard snapshot.value.pageIdentity == pageIdentity else { return }
+            #endif
             if phase == .interacting, windowAnchor == nil, snapshot.loaded {
                 windowAnchor = snapshot.value.messages.first?.id
             }
@@ -537,10 +641,16 @@ struct ThreadView: View {
                 if windowAnchor != nil { windowAnchor = nil; pageIdentity += 1 }
             })
         }
+        #if os(macOS)
+        .modifier(MacEditAction(edit: $messageEdit, model: model) { [snapshot] id in
+            (snapshot.value.messages.first { $0.id == id }, snapshot.value.extras)
+        })
+        #else
         .environment(\.editChatMessage, { message, body in
             if messageEdit == nil { messageEdit = ChatMessageEdit(message: message, body: body) }
             else { model.notice = "Save or cancel the current edit first." }
         })
+        #endif
         .tabletReadingWidth()
         .background(Amb.background)
         .fixtureLabel()
@@ -548,7 +658,11 @@ struct ThreadView: View {
         .inlineTitle()
         .preference(key: ThreadTitleKey.self, value: snapshot.value.title)
         .preference(key: ThreadMenuKey.self, value: snapshot.value.menu)
+        #if os(macOS)
+        .task(id: pageIdentity) { start() }
+        #else
         .task(id: windowAnchor) { start() }
+        #endif
         .onAppear {
             if let thread = target.threadId {
                 model.openThread(thread, channelId: target.channelId, in: workspace)
@@ -591,6 +705,8 @@ struct ThreadView: View {
         let fallbackStart = selectedStart ?? snapshot.value.windowStart
         let fallback = selectedStart.map { Array(snapshot.value.order.dropFirst($0)) } ?? snapshot.value.messages.map(\.id)
         #if os(macOS)
+        let read = MacThreadReading.Read(reading)
+        snapshot.retryBeforePublishing = read.needsRetry
         MacHangDiagnostics.shared.mark("thread.query.start")
         snapshot.onLoad = { value in
             MacHangDiagnostics.shared.mark("thread.query.loaded")
@@ -600,6 +716,7 @@ struct ThreadView: View {
         #endif
         snapshot.start(store: store, keepingValue: true, matches: ChatInvalidation.thread(workspaceId: target.workspaceId, channelId: target.channelId, threadId: threadId)) { changes, previous in
             #if os(macOS)
+            let anchor = await read.sample()
             MacHangDiagnostics.shared.mark("thread.query.read")
             #endif
             // Only the parts the changes can affect are read again; the first read of a query reads everything. A kept
@@ -610,8 +727,14 @@ struct ThreadView: View {
             if kept == nil || refresh.messages || refresh.threads {
                 let historyLimit = 500
                 let history = try await store.reader.threadMessages(workspaceId: target.workspaceId, threadId: threadId, limit: historyLimit)
+                #if os(macOS)
+                let window = try await store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId,
+                    anchor: anchor, fallback: previous?.messages.map(\.id) ?? fallback,
+                    fallbackStart: previous?.windowStart ?? fallbackStart, size: pageSize)
+                #else
                 let window = try await store.reader.threadMessagePage(workspaceId: target.workspaceId, threadId: threadId, anchor: anchor,
                                                                      fallback: fallback, fallbackStart: fallbackStart, size: pageSize)
+                #endif
                 let record = try await store.reader.thread(workspaceId: target.workspaceId, id: threadId)
                 MessageDisplayCache.shared.prepare(window.messages)
                 let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""

@@ -118,6 +118,11 @@ enum MacThreadRegression {
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacChatPopoutCheck") {
                 try await chatPopoutCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacScrollLab") {
+                try await scrollLab(window, model: model)
+                fflush(stdout)
+                exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacPerformanceCheck") {
                 try await performanceCheck(window, model: model); fflush(stdout); exit(0)
             }
@@ -1665,8 +1670,10 @@ extension MacThreadRegression {
         }
         model.selectWorkspace(FixtureTower.studio)
         model.selectContext(WorkContext(scopeId: FixtureTower.scopeAmbulando, channelId: FixtureTower.generalChannel))
-        model.mode = .chat
-        await settle(); await settle()
+        model.mode = .deck
+        try await waitFor(window, "deck.inbox.new", "new thread in selected channel")
+        try press(window, "deck.inbox.new")
+        try await waitFor(window, "composer.send", "new thread composer")
         guard let workspace = model.selectedWorkspace else { throw Failure(description: "Missing workspace") }
         let original = "Mac edit acceptance **untagged**"
         try type(window, original); await settle()
@@ -1679,6 +1686,23 @@ extension MacThreadRegression {
             if sent != nil { break }
         }
         guard let sent, let thread = sent.threadId else { throw Failure(description: "Missing untagged accepted message") }
+        // Simulate selecting Edit from an already tracking menu after the snapshot changed.
+        var draft: ChatMessageEdit?
+        let latest = MacRegressionMemory<MessageRecord>()
+        let handler = ChatEditHandler(edit: Binding(get: { draft }, set: { draft = $0 }), model: model) { _ in
+            (latest.load(), MessageExtras())
+        }
+        let priorNotice = model.notice
+        handler.begin(sent)
+        try require(draft == nil && model.notice != nil, "Missing message reports a stale menu")
+        for deleted in [true, false] {
+            latest.save(MessageRecord(workspaceId: sent.workspaceId, id: sent.id, channelId: sent.channelId,
+                                   threadId: sent.threadId, body: "Remote revision", senderNpub: sent.senderNpub,
+                                   createdAt: sent.createdAt, rowVersion: sent.rowVersion + 1, deleted: deleted))
+            handler.begin(sent)
+            try require(deleted ? draft == nil : draft?.body == "Remote revision", "Edit must resolve the current row")
+        }
+        model.notice = priorNotice
         let keptAttachments: [[String: Any]] = [["object_id": "fixture-kept-object", "filename": "kept.txt", "mime_type": "text/plain",
                                                "size_bytes": 4, "sha256": String(repeating: "a", count: 64)]]
         fixture.tower.seedMessageAttachments(id: sent.id, attachments: keptAttachments)

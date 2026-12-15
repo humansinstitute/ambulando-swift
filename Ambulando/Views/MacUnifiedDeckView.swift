@@ -16,10 +16,16 @@ private final class DeckProjectionCache {
         let day: Date
     }
 
+    struct Row: Identifiable {
+        let item: DeckActivity.Item
+        let heading: String?
+        var id: String { item.id }
+    }
+
     struct Projection {
         let filtered, dismissed: [DeckActivity.Item]
         let dismissedIDs: Set<String>
-        let groups: [(day: String, items: [DeckActivity.Item])]
+        let rows: [Row]
     }
 
     private var entry: (Input, Projection)?
@@ -28,9 +34,16 @@ private final class DeckProjectionCache {
         if let entry, entry.0 == input { return entry.1 }
         let matching = DeckActivity.filter(input.items, kinds: input.kinds, scope: input.scope, query: input.query)
         let filtered = input.history ? matching : matching.filter { !$0.isDismissed }
+        // Split after grouping so a day spanning the boundary keeps a single heading.
+        var rows = [Row]()
+        for (day, items) in DeckActivity.groupedByDay(filtered.prefix(input.visible), now: input.day, calendar: input.calendar) {
+            for (index, item) in items.enumerated() {
+                rows.append(Row(item: item, heading: index == 0 ? day : nil))
+            }
+        }
         let result = Projection(filtered: filtered, dismissed: input.history ? [] : matching.filter(\.isDismissed),
             dismissedIDs: Set(input.items.lazy.filter(\.isDismissed).map(\.id)),
-            groups: DeckActivity.groupedByDay(filtered.prefix(input.visible), now: input.day, calendar: input.calendar))
+            rows: rows)
         entry = (input, result)
         return result
     }
@@ -110,9 +123,10 @@ struct MacUnifiedDeckView: View {
 
                         if wide {
                             HStack(alignment: .top, spacing: 36) {
-                                activityColumn(filtered: projection.filtered, dismissedRows: projection.dismissed, groups: projection.groups,
-                                               actions: actions, wide: true)
-                                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                                // Both widths are known here. Avoid probing the entire activity stack
+                                // at minimum, ideal and maximum widths on every supporting-card update.
+                                activityColumn(projection, actions: actions, wide: true)
+                                    .frame(width: contentWidth - sideWidth - 36, alignment: .topLeading)
                                 supportingColumn(wide: true)
                                     .frame(width: sideWidth, alignment: .topLeading)
                             }
@@ -120,8 +134,7 @@ struct MacUnifiedDeckView: View {
                             if isWorkspaceDeck {
                                 compactSummaryStrip(proxy: proxy)
                             }
-                            activityColumn(filtered: projection.filtered, dismissedRows: projection.dismissed, groups: projection.groups,
-                                           actions: actions, wide: false)
+                            activityColumn(projection, actions: actions, wide: false)
                             Rectangle().fill(Amb.deckDivider).frame(height: 1).padding(.vertical, 4)
                             supportingColumn(wide: false)
                         }
@@ -187,9 +200,9 @@ struct MacUnifiedDeckView: View {
     // MARK: - Activity Column
 
     @ViewBuilder
-    private func activityColumn(filtered: [DeckActivity.Item], dismissedRows: [DeckActivity.Item],
-                                groups: [(day: String, items: [DeckActivity.Item])],
-                                actions: InboxCardActions, wide: Bool) -> some View {
+    private func activityColumn(_ projection: DeckProjectionCache.Projection, actions: InboxCardActions, wide: Bool) -> some View {
+        let filtered = projection.filtered, dismissedRows = projection.dismissed
+        let location = memoryKey
         VStack(alignment: .leading, spacing: 12) {
             if isWorkspaceDeck {
                 workspaceActivityBar(wide: wide)
@@ -197,7 +210,7 @@ struct MacUnifiedDeckView: View {
                 channelActivityBar(wide: wide)
                     .disabled(selection?.running == true)
                 if let selection {
-                    selectionBar(selection, rows: groups.flatMap(\.items) + (showDismissed ? dismissedRows : []), actions: actions)
+                    selectionBar(selection, rows: projection.rows.map(\.item) + (showDismissed ? dismissedRows : []), actions: actions)
                 }
             }
 
@@ -215,36 +228,16 @@ struct MacUnifiedDeckView: View {
             if filtered.isEmpty {
                 quietEmptyState(dismissedCount: dismissedRows.count)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(groups, id: \.day) { group in
-                        Text(group.day)
-                            .font(.amb(.caption).weight(.medium))
-                            .foregroundStyle(Amb.mutedForeground)
-                            .padding(.top, group.day == groups.first?.day ? 6 : 16)
-                            .padding(.bottom, 6)
-                            .accessibilityAddTraits(.isHeader)
-                            .accessibilityIdentifier("deck.day.\(group.day)")
-                        ForEach(group.items) { item in
-                            UnifiedActivityRow(
-                                item: item,
-                                labels: snapshot.value.channelLabels,
-                                people: snapshot.value.people,
-                                workspace: workspace,
-                                actions: actions,
-                                showChannelLabel: model.context.channelId == nil,
-                                selected: selection?.ids.contains(item.id),
-                                busy: selection?.running == true,
-                                toggle: { selection?.toggle(item.id) },
-                                onOpen: {
-                                    pendingScrollAnchor = item.id
-                                    saveMemory(anchor: item.id)
-                                }
-                            )
-                            .id(item.id)
-                            Rectangle().fill(Amb.deckDivider).frame(height: 1)
+                // Eager work stays bounded even when returning to a deeply expanded Deck.
+                VStack(alignment: .leading, spacing: 0) {
+                    activityRows(projection.rows.prefix(DeckInbox.pageSize), location: location, actions: actions)
+                    if projection.rows.count > DeckInbox.pageSize {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            activityRows(projection.rows.dropFirst(DeckInbox.pageSize), location: location, actions: actions)
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             if filtered.count > visible {
@@ -265,18 +258,7 @@ struct MacUnifiedDeckView: View {
                 if showDismissed {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(dismissedRows) { item in
-                            UnifiedActivityRow(
-                                item: item,
-                                labels: snapshot.value.channelLabels,
-                                people: snapshot.value.people,
-                                workspace: workspace,
-                                actions: actions,
-                                showChannelLabel: model.context.channelId == nil,
-                                selected: selection?.ids.contains(item.id),
-                                busy: selection?.running == true,
-                                toggle: { selection?.toggle(item.id) },
-                                onOpen: { saveMemory(anchor: item.id) }
-                            )
+                            activityRow(item, location: location, actions: actions, dismissed: true)
                             Rectangle().fill(Amb.deckDivider).frame(height: 1)
                         }
                     }
@@ -285,6 +267,45 @@ struct MacUnifiedDeckView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("deck.activity")
+    }
+
+    private func activityRows(_ rows: ArraySlice<DeckProjectionCache.Row>, location: String, actions: InboxCardActions) -> some View {
+        // One child per ID keeps the lazy overflow's count and scroll targets exact across day boundaries.
+        ForEach(rows) { row in
+            let item = row.item
+            VStack(alignment: .leading, spacing: 0) {
+                if let day = row.heading {
+                    Text(day)
+                        .font(.amb(.caption).weight(.medium))
+                        .foregroundStyle(Amb.mutedForeground)
+                        .padding(.top, item.id == rows.first?.id && rows.startIndex == 0 ? 6 : 16)
+                        .padding(.bottom, 6)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("deck.day.\(day)")
+                }
+                activityRow(item, location: location, actions: actions, dismissed: false)
+                    .id(item.id)
+                Rectangle().fill(Amb.deckDivider).frame(height: 1)
+            }
+        }
+    }
+
+    private func activityRow(_ item: DeckActivity.Item, location: String, actions: InboxCardActions, dismissed: Bool) -> some View {
+        let value = snapshot.value
+        let inputs = UnifiedActivityRow.Inputs(owner: ObjectIdentifier(snapshot), location: location,
+            clock: clockRevision, dismissed: dismissed, offersInbox: actions.offersInbox, state: actions.viewState(item),
+            channel: item.channelId.flatMap { value.channelLabels[$0] },
+            agent: item.workingAgentNpub.map { value.people.person($0).name })
+        return UnifiedActivityRow(
+            inputs: inputs, snapshot: snapshot, item: item, labels: value.channelLabels, workspace: workspace,
+            actions: actions, showChannelLabel: model.context.channelId == nil,
+            selected: selection?.ids.contains(item.id), busy: selection?.running == true,
+            toggle: { selection?.toggle(item.id) },
+            onOpen: {
+                if !dismissed { pendingScrollAnchor = item.id }
+                saveMemory(anchor: item.id)
+            }
+        ).equatable()
     }
 
     @ViewBuilder
@@ -1177,11 +1198,46 @@ private struct DeckFilterPopover: View {
 
 // MARK: - Flat Chronological Activity Row
 
-private struct UnifiedActivityRow: View {
+/// A profile update may change the preview of many conversations at once. Observe the
+/// current display name here so the surrounding controls and menus stay intact.
+private struct UnifiedActivityPreview: View {
+    let item: DeckActivity.Item
+    let snapshot: LiveQuery<DeckInboxSnapshot>
+
+    var body: some View {
+        let line = DeckActivity.updateLine(item)
+        if item.kind == .chat, let sender = item.latestSenderNpub {
+            let name = snapshot.value.people.person(sender).name
+            if !name.isEmpty, name != "Unknown person" {
+                return Text(verbatim: "\(name): \(line)")
+            }
+        }
+        return Text(line)
+    }
+}
+
+private struct UnifiedActivityRow: View, Equatable {
+    // Only compare the display and action data used by this row. Callbacks read the retained
+    // Deck's State at invocation. A different owner or location always installs fresh callbacks.
+    struct Inputs: Equatable {
+        let owner: ObjectIdentifier
+        let location: String
+        let clock: Int
+        let dismissed, offersInbox: Bool
+        let state: ViewStateRecord?
+        let channel, agent: String?
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.inputs == rhs.inputs && lhs.item == rhs.item && lhs.workspace == rhs.workspace &&
+        lhs.showChannelLabel == rhs.showChannelLabel && lhs.selected == rhs.selected && lhs.busy == rhs.busy
+    }
+
+    let inputs: Inputs
+    let snapshot: LiveQuery<DeckInboxSnapshot>
     @Environment(AppModel.self) private var model
     let item: DeckActivity.Item
     let labels: [String: String]
-    let people: PeopleDirectory
     let workspace: WorkspaceRecord
     let actions: InboxCardActions
     let showChannelLabel: Bool
@@ -1193,6 +1249,9 @@ private struct UnifiedActivityRow: View {
     @State private var deleteSource: MessageRecord?
 
     var body: some View {
+        #if DEBUG
+        let _ = MacHangDiagnostics.shared.mark("deck.activity.body")
+        #endif
         if let selected {
             Button(action: toggle) { rowContent(showActions: false) }
                 .buttonStyle(.plain)
@@ -1294,7 +1353,7 @@ private struct UnifiedActivityRow: View {
                     }
                 }
 
-                Text(previewLine)
+                UnifiedActivityPreview(item: item, snapshot: snapshot)
                     .font(.amb(.subheadline))
                     .foregroundStyle(Amb.secondaryForeground)
                     .lineLimit(1)
@@ -1343,20 +1402,6 @@ private struct UnifiedActivityRow: View {
         }
     }
 
-    private var previewLine: String {
-        if item.kind == .chat {
-            let body = DeckActivity.updateLine(item)
-            if let sender = item.latestSenderNpub {
-                let name = people.person(sender).name
-                if !name.isEmpty, name != "Unknown person" {
-                    return "\(name): \(body)"
-                }
-            }
-            return body
-        }
-        return DeckActivity.updateLine(item)
-    }
-
     @ViewBuilder
     private var metaLine: some View {
         HStack(spacing: 6) {
@@ -1390,7 +1435,7 @@ private struct UnifiedActivityRow: View {
             }
             if let until = item.workingUntil {
                 dot
-                UnifiedWorkingLabel(until: until, agentName: item.workingAgentNpub.map { people.person($0).name })
+                UnifiedWorkingLabel(until: until, agentName: inputs.agent)
             }
             Spacer(minLength: 0)
         }

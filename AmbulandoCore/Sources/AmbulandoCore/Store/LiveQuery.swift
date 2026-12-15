@@ -26,6 +26,12 @@ public final class LiveQuery<Value: Sendable & Equatable> {
     /// Called on the main actor after every successful load of the current query, including an unchanged first one.
     @ObservationIgnored public var onLoad: (@MainActor (Value) -> Void)?
 
+    #if os(macOS)
+    /// A transient display constraint can change during fetch or equality comparison.
+    /// Recheck on the main actor without suspending between acceptance and publication.
+    @ObservationIgnored public var retryBeforePublishing: (@MainActor (Value) -> Bool)?
+    #endif
+
     public init(initial: Value) { value = initial; self.initial = initial }
 
     /// Changes after which kept rows must not be shown again before a fresh read: records were removed because they
@@ -124,7 +130,15 @@ public final class LiveQuery<Value: Sendable & Equatable> {
         let base = changes == nil ? nil : previous
         // The read and the equality check both run off the main actor (a snapshot of a busy channel compares
         // hundreds of rows); the main actor only assigns a value that actually changed.
+        #if os(macOS)
+        var result = await Self.fetch({ try await update(changes, base) }, previous: previous)
+        while started == generation, !Task.isCancelled, case .success(let next) = result,
+              retryBeforePublishing?(next ?? previous) == true {
+            result = await Self.fetch({ try await update(changes, base) }, previous: previous)
+        }
+        #else
         let result = await Self.fetch({ try await update(changes, base) }, previous: previous)
+        #endif
         // The query may have been restarted or stopped while the read was in flight.
         guard started == generation, !Task.isCancelled else { return false }
         switch result {

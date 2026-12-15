@@ -10,7 +10,18 @@ import AppKit
 /// until Tower accepts them.
 struct MessageCell: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message == rhs.message && lhs.people == rhs.people && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras
+        #if os(macOS)
+        guard lhs.directoryViewer == rhs.directoryViewer else { return false }
+        if let viewer = lhs.directoryViewer, let sender = lhs.message.senderNpub, sender != viewer {
+            // Another author's row only uses the sender display and branching role. Own messages
+            // also resolve the assigned Chief of Staff for Tag, so keep the whole directory there.
+            guard lhs.people.person(sender) == rhs.people.person(sender),
+                  lhs.people.isAgent(sender) == rhs.people.isAgent(sender) else { return false }
+        } else if lhs.people != rhs.people { return false }
+        #else
+        guard lhs.people == rhs.people else { return false }
+        #endif
+        return lhs.message == rhs.message && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras
             && lhs.effectiveThreadId == rhs.effectiveThreadId && lhs.route == rhs.route && lhs.replyCount == rhs.replyCount && lhs.lastReplyAt == rhs.lastReplyAt && lhs.threadTitle == rhs.threadTitle
     }
 
@@ -26,6 +37,9 @@ struct MessageCell: View, Equatable {
     var lastReplyAt: String? = nil
     /// Tower's thread title, shown above the root when it says something the root's first words do not.
     var threadTitle: String? = nil
+    #if os(macOS)
+    var directoryViewer: String? = nil
+    #endif
     @Environment(\.editChatMessage) private var editChatMessage
     @State private var confirmDelete = false
     @State private var gettingItDone = false
@@ -168,7 +182,11 @@ struct MessageCell: View, Equatable {
         }
         if mine && !message.deleted && !inherited {
             Button {
+                #if os(macOS)
+                editChatMessage?.begin(message)
+                #else
                 editChatMessage?(message, pendingEdit?.string("body") ?? message.body)
+                #endif
             } label: { Label("Edit", systemImage: "pencil") }.accessibilityIdentifier("message.edit")
             Button(role: .destructive) { confirmDelete = true } label: { Label("Delete message", systemImage: "trash") }.accessibilityIdentifier("message.delete")
         }
@@ -252,7 +270,7 @@ struct MessageCell: View, Equatable {
             items.append(NativeMessageAction("Tag: \(agent.label)", "at") { tagChief() })
         }
         if mine && !message.deleted && !inherited {
-            items.append(NativeMessageAction("Edit", "pencil") { editChatMessage?(message, pendingEdit?.string("body") ?? message.body) })
+            items.append(NativeMessageAction("Edit", "pencil") { editChatMessage?.begin(message) })
             items.append(NativeMessageAction("Delete message", "trash") { confirmDelete = true })
         }
         return items

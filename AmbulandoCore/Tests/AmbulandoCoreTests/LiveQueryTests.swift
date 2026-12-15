@@ -3,6 +3,32 @@ import XCTest
 
 @MainActor
 final class LiveQueryTests: XCTestCase {
+    #if os(macOS)
+    func testChangedDisplayConstraintRetriesBeforePublishing() async throws {
+        let query = LiveQuery<Int>(initial: 0)
+        var accepted = [Int]()
+        var candidates = [Int]()
+        query.retryBeforePublishing = { value in
+            candidates.append(value)
+            return value == 1
+        }
+        query.onLoad = { accepted.append($0) }
+        let values = AsyncStream<Int>.makeStream()
+        values.continuation.yield(1)
+        values.continuation.yield(2)
+        values.continuation.finish()
+        query.start(changes: ChangeCoalescer(interval: .milliseconds(10)), matches: { _ in true }) {
+            var iterator = values.stream.makeAsyncIterator()
+            return await iterator.next() ?? -1
+        }
+        for _ in 0..<100 where !query.loaded { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(candidates, [1, 2])
+        XCTAssertEqual(accepted, [2])
+        XCTAssertEqual(query.value, 2)
+        query.stop()
+    }
+    #endif
+
     struct Slow: Error, LocalizedError { var errorDescription: String? { "old workspace failed" } }
 
     /// Regression: a slow load for a replaced query (previous workspace) must not overwrite the new one.

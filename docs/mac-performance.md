@@ -287,3 +287,42 @@ change and a pending write. It verifies that stale selection and size actions
 have no effect, current actions still work, and selecting all in a narrower
 filter preserves hidden selections. Failed and conflicted writes remain visible
 as feedback and keep the task ineligible without changing its displayed fields.
+
+## Mac scrolling regression
+
+Run the isolated optimized Test app with the same display settings and no other fixture session.
+Use the executable inside the app bundle for `APP`. Keep the window visible during measurements.
+
+```sh
+for view in deck channeldeck thread; do
+  SCROLL_LAB_VIEW="$view" SCROLL_LAB_ROWS=250 SCROLL_LAB_GESTURES=1 "$APP" \
+    -AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoUITestFixture \
+    -AmbulandoFixtureInbox -AmbulandoMacPerformanceCheck -AmbulandoMacScrollLab || exit 1
+done
+```
+
+The Deck checks exercise wheel movement, return, three expansions and restoration. The rich thread check sends
+ten pairs of phased wheel gestures through AppKit. It checks travel in both directions,
+zero query restarts and fewer than one page of message cell evaluations. It then checks delivery at the newest edge, adds a
+reply while reading and checks that Newer replies reaches it. Run the capacity and message
+edit checks as well for reopen restoration, history traversal and composer behavior.
+
+For sustained scrolling replace `SCROLL_LAB_GESTURES=1` with
+`SCROLL_LAB_SPEED=3200 SCROLL_LAB_SECONDS=7 SCROLL_LAB_SYNC=0`.
+Set `SCROLL_LAB_EXPANDED=1` for Deck runs with four pages. Leave accessibility enabled for
+gestures and expansion because the fixture presses controls by accessibility identifier.
+For a separate unexpanded run without accessibility clients, use `AMBULANDO_PERF_NOAX=1`. Repeat with `SCROLL_LAB_SYNC=1` for concurrent
+fixture writes to tasks, messages, agents and profiles. The switch controls extra local
+writes only. Use `/usr/bin/time -l` before the executable for peak resident memory.
+The display link moves the clip view at each callback, reversing at the ends. The report
+drops 30 warm-up intervals. Compare p95, p99, worst callback gaps and main-thread CPU.
+These intervals include run-loop scheduling and do not measure GPU presentation.
+Use the separate `AMBULANDO_PERF_ONLY=loading` check for opening costs.
+
+The Mac Deck measures up to 50 activity rows up front. Show more extends the visible prefix
+in groups of 50. Additional rows remain lazy even after navigation restores a longer prefix.
+Grouping by day happens before the split so a day heading appears only once.
+The thread subscription changes pages on explicit navigation or send. A transient reading
+anchor guides incoming data reads without changing the subscription. Keep the Edit action
+scoped to its composer and stable across position changes. Each message still determines
+its own available actions and supplies its current content when invoked.
