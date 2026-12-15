@@ -144,6 +144,7 @@ public enum SecretRedactor {
 public struct AgentSigningPolicy: Sendable {
     public var allowedNStackOrigins: Set<String>
     public var allowedWorkspaces: Set<String>
+    var routineApp: String?
     public var allowedRelayOrigin: String?
 
     public init(allowedNStackOrigins: Set<String> = [], allowedWorkspaces: Set<String> = [], allowedRelayOrigin: String? = nil) {
@@ -180,6 +181,18 @@ public struct AgentSigningPolicy: Sendable {
             throw LocalAgentError.message("Agent signer denied malformed path.")
         }
         if method == "GET", path == "/api/v4/flightdeck-pg/workspaces" { return }
+        if let app = routineApp, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
+           let workspace = allowedWorkspaces.first, isLowercaseUUID(workspace),
+           url.scheme == "https", url.query == nil, url.fragment == nil {
+            let base = "/api/v5/workspaces/\(workspace)/apps/\(app)"
+            if method == "GET" {
+                if path == "/api/v4/flightdeck-pg/workspaces/\(workspace)/encryption/state" ||
+                   path == base + "/capabilities" { return }
+                let prefix = base + "/tables/routine_versions/rows/"
+                if path.hasPrefix(prefix), isLowercaseUUID(String(path.dropFirst(prefix.count))) { return }
+            }
+            if method == "POST", path == base + "/batch" { return }
+        }
         let prefix = "/api/v4/flightdeck-pg/workspaces/"
         guard path.hasPrefix(prefix) else {
             throw LocalAgentError.message("Agent signer denied non-workspace NStack route: \(path)")

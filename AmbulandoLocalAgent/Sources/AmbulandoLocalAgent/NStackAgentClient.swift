@@ -448,7 +448,7 @@ public actor NStackAgentClient {
         binding: WorkspaceEnrollmentBinding,
         method: String,
         pathAndQuery: String,
-        bodyObject: [String: Any]? = nil
+        bodyObject: [String: Any]? = nil, routine: Bool = false
     ) throws -> URLRequest {
         let full = binding.origin.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + pathAndQuery
         guard let url = URL(string: full) else { throw LocalAgentError.message("Malformed NStack URL: \(pathAndQuery)") }
@@ -456,7 +456,14 @@ public actor NStackAgentClient {
         var req = URLRequest(url: url)
         req.httpMethod = method.uppercased()
         req.httpBody = bodyData
-        req.setValue(try identity.nstackAuthorization(url: url, method: method, body: bodyData, policy: try policy(for: binding), includeNonce: true), forHTTPHeaderField: "Authorization")
+        var signing = try policy(for: binding)
+        if routine {
+            signing.routineApp = binding.appNpub
+            if pathAndQuery.hasPrefix("/api/v5/") {
+                req.setValue("6", forHTTPHeaderField: "x-nstack-app-data-manifest-version")
+            }
+        }
+        req.setValue(try identity.nstackAuthorization(url: url, method: method, body: bodyData, policy: signing, includeNonce: true), forHTTPHeaderField: "Authorization")
         req.setValue(binding.appNpub, forHTTPHeaderField: "x-flightdeck-pg-app-npub")
         if bodyData != nil {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -781,5 +788,69 @@ public actor NStackAgentClient {
             return meta?["client_record_id"] as? String == deliveryId ||
                    meta?["ambulando_local_agent_delivery_id"] as? String == deliveryId
         }
+    }
+}
+
+extension NStackAgentClient {
+    private func routineRequest(_ binding: WorkspaceEnrollmentBinding, path: String,
+                                current: @Sendable () throws -> Bool, body: RoutineObject? = nil) async throws -> RoutineObject {
+        try Task.checkCancellation()
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let request = try signedRequest(binding: binding, method: body == nil ? "GET" : "POST",
+                                        pathAndQuery: path, bodyObject: body, routine: true)
+        let (bytes, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, response.url == request.url,
+              (200...299).contains(http.statusCode),
+              let object = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject else {
+            throw RoutineError.writeUnconfirmed
+        }
+        return object
+    }
+
+    func authorRoutine(_ tool: RoutineTool, data: Data, binding: WorkspaceEnrollmentBinding,
+                       channel: String, current: @Sendable () throws -> Bool) async throws -> String {
+        guard binding.enabled, binding.agentNpub == identity.npub,
+              isLowercaseUUID(binding.workspaceId), NostrKeys.isValidNpub(binding.appNpub),
+              let origin = URL(string: binding.origin), origin.scheme == "https",
+              try AgentSigningPolicy.normalizedOrigin(origin) == binding.origin else {
+            throw RoutineError.unsupportedAuthority
+        }
+        let draft = try RoutineDraft.decode(data)
+        let plan = try RoutinePlan(draft, channel: channel, agent: identity.npub, proposed: tool == .propose)
+        let ops = try plan.operations()
+        if tool == .validate {
+            return try routineJSON(["valid": true, "order": plan.order.map(\.key), "permissions": plan.permissions])
+        }
+
+        let base = "/api/v5/workspaces/\(binding.workspaceId)/apps/\(binding.appNpub)"
+        let protection = try await routineRequest(binding, path: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/encryption/state", current: current)
+        guard protection["workspace_id"] as? String == binding.workspaceId,
+              protection["mode"] as? String == "standard" else { throw RoutineError.unsupportedAuthority }
+        try RoutineTool.verifyProfile(try await routineRequest(binding, path: base + "/capabilities", current: current))
+        if let prior = draft.base {
+            let result = try await routineRequest(binding, path: base + "/tables/routine_versions/rows/" + prior.version, current: current)
+            guard let row = result["row"] as? RoutineObject, row["workspace_id"] as? String == binding.workspaceId,
+                  row["container_id"] as? String == channel, row["deleted_at"] is NSNull,
+                  row["id"] as? String == prior.version, row["routine_id"] as? String == prior.routine,
+                  row["version_no"] as? Int == prior.number,
+                  ["draft","proposed"].contains(row["state"] as? String ?? "") else { throw RoutineError.staleVersion }
+        }
+        let response = try await routineRequest(binding, path: base + "/batch", current: current,
+                                                body: ["client_mutation_id": plan.version, "ops": ops])
+        guard response["status"] as? String == "committed",
+              response["client_mutation_id"] as? String == plan.version,
+              let results = response["results"] as? [RoutineObject], results.count == ops.count else {
+            throw RoutineError.writeUnconfirmed
+        }
+        for (result, op) in zip(results, ops) {
+            guard let row = result["row"] as? RoutineObject, row["workspace_id"] as? String == binding.workspaceId,
+                  row["container_id"] as? String == channel, row["id"] as? String == op["key"] as? String,
+                  result["table"] as? String == op["table"] as? String,
+                  let fields = op["data"] as? RoutineObject,
+                  try routineJSON(row.filter { fields.keys.contains($0.key) }) == routineJSON(fields)
+            else { throw RoutineError.writeUnconfirmed }
+        }
+        return try routineJSON(["base":["routine":plan.routine,"version":plan.version,"number":plan.number] as RoutineObject,
+                                "state":plan.proposed ? "proposed" : "draft", "payload_sha256":try plan.digest()])
     }
 }

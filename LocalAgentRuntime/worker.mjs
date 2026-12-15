@@ -520,7 +520,14 @@ async function executeRun(spec, gatewayPort) {
   if (Array.isArray(spec.hostTools) && spec.hostTools.length > 0) {
     customTools.push(defineTool({
       name: 'ambulando_host',
-      description: `Call an authorized Ambulando host workspace operation (${spec.hostTools.join(', ')}). Never exposes signing keys.`,
+      description: [
+        `Call an authorized Ambulando host workspace operation (${spec.hostTools.join(', ')}).`,
+        'Routine arguments are {name,summary,device (assigned lowercase UUID),inputs:[name],outputs:{name:"step.result"},',
+        'steps:[{key,title,prompt,dependencies:[key],permissions:[verb],inputs:{name:"input.name" or "dependency.data"}}]}.',
+        'Use lowercase identifiers. Each step runs as this agent. Validate locally. Draft or propose only on request.',
+        'Channel readers can see proposals. For edits include returned base {routine,version,number} and full replacement.',
+        'No approval or execution. If a write is unconfirmed, do not retry automatically.',
+      ].join(' '),
       parameters: obj({
         operation: str({ description: 'Operation name' }),
         argument: opt(str({ description: 'Optional JSON-encoded argument object' })),

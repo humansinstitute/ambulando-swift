@@ -62,9 +62,22 @@ public final class AgentCapacityPool: @unchecked Sendable {
         var errorDescription: String? { "Agent queue full. Try again when a job starts." }
     }
 
+    // Routine tickets have no local SQLite queue row. Count them once
+    // alongside ordinary jobs under the same admission lock.
+    private var routineTickets = Set<UUID>()
+
+    func submitRoutine(_ ticket: Ticket) throws {
+        try admit {
+            routineTickets.insert(ticket.id)
+            pending.append(ticket)
+            drain()
+        }
+    }
+
     func admit<T>(_ insert: () throws -> T) throws -> T {
         try lock.withLock {
-            var count = waiting.count
+            var count = waiting.count + pending.filter { routineTickets.contains($0.id) }.count
+            guard count < limits.queued else { throw Full() }
             for db in stores.values {
                 count += try db.countJobs(status: "queued")
                 if count >= limits.queued { throw Full() }
@@ -98,6 +111,7 @@ public final class AgentCapacityPool: @unchecked Sendable {
 
     func finish(_ ticket: Ticket) {
         lock.withLock {
+            routineTickets.remove(ticket.id)
             pending.removeAll { $0.id == ticket.id }
             running[ticket.id] = nil
             waiting[ticket.id] = nil

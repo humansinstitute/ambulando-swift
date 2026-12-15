@@ -1,0 +1,53 @@
+import Foundation
+
+enum RoutineTool: String, CaseIterable {
+    case validate = "routine_validate"
+    case draft = "routine_draft"
+    case propose = "routine_propose"
+
+    static func verifyProfile(_ profile: RoutineObject) throws {
+        let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+        guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",
+            profile["ready"] as? Bool == true, profile["manifest_version"] as? String == "6",
+            profile["storage_manifest_version"] as? String == "6",
+            profile["manifest_sha256"] as? String == digest,
+            profile["storage_manifest_sha256"] as? String == digest,
+            let read = profile["read_profile"] as? RoutineObject, read["verified"] as? Bool == true,
+            read["version"] as? String == "6",
+            read["selection"] as? String == "x-nstack-app-data-manifest-version",
+            let features = profile["features"] as? [String], features.contains("atomic_batch"),
+            features.contains("channel_approval_v1"), let tables = profile["tables"] as? [RoutineObject]
+        else { throw RoutineError.profileUnavailable }
+        for table in [
+            "routines", "routine_versions", "routine_steps", "routine_triggers", "routine_editions",
+            "routine_assignments", "routine_decisions",
+        ] {
+            let entries = tables.filter { $0["name"] as? String == table }
+            guard entries.count == 1, let binding = entries.first?["binding"] as? RoutineObject,
+                binding["verified"] as? Bool == true, binding["state"] as? String == "active"
+            else { throw RoutineError.profileUnavailable }
+        }
+    }
+}
+
+extension LocalAgentHostEngine {
+    func routineTools(_ job: LocalAgentJob) throws -> (@Sendable (String, RoutineObject) async throws -> String)? {
+        guard job.kind == "chat", !job.bindingId.isEmpty, let raw = try db.getJobTriggerJSON(job.id),
+            let trigger = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)),
+            let channel = trigger["channel_id"], isLowercaseUUID(channel),
+            let binding = try db.listBindings().first(where: { $0.id == job.bindingId && $0.enabled })
+        else { return nil }
+        return { [db, nstackClient] name, input in
+            guard let tool = RoutineTool(rawValue: name) else { throw RoutineError.unsupportedAuthority }
+            let data = try JSONSerialization.data(withJSONObject: input)
+            return try await nstackClient.authorRoutine(tool, data: data, binding: binding, channel: channel) {
+                guard try db.getJob(job.id)?.status == "running",
+                    let live = try db.listBindings().first(where: { $0.id == job.bindingId })
+                else { return false }
+                return live.enabled && live.origin == binding.origin && live.appNpub == binding.appNpub
+                    && live.agentNpub == binding.agentNpub && live.workspaceId == binding.workspaceId
+                    && live.trustedAuthors == binding.trustedAuthors
+            }
+        }
+    }
+}

@@ -305,7 +305,7 @@ public actor PiDurableRunner {
             ],
             "instructions": instructions ?? "You are Ambulando's local Mac agent running on Pi Durable 1.5.0. Use local tools honestly and report verified results.",
             "history": history,
-            "hostTools": onHostTool == nil ? [] : ["thread_context", "attachment_read"],
+            "hostTools": onHostTool == nil ? [] : RoutineTool.allCases.map(\.rawValue),
             "prompt": prompt,
         ]
 

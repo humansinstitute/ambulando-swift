@@ -1004,6 +1004,7 @@ public actor LocalAgentHostEngine {
                 guard let piRunner = worker.pi else {
                     throw LocalAgentError.message("Pi Durable runtime is not installed or located.")
                 }
+                let tools = try routineTools(job)
                 let output = try await piRunner.run(
                     jobId: job.id,
                     bindingId: job.bindingId,
@@ -1012,6 +1013,7 @@ public actor LocalAgentHostEngine {
                     folders: folders,
                     internetGrant: internet,
                     provider: provider,
+                    onHostTool: tools,
                     progress: progress?.continuation
                 )
                 finalStatus = output.status == "done" ? "completed" : output.status

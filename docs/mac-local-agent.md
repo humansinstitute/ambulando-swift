@@ -250,3 +250,29 @@ Save requires online access to the actor-owned v6 `devices` row. The first verif
 Each agent keeps its existing SQLite job history. The helper takes jobs in order within each conversation. Across conversations an interactive request can overtake background work up to 30 seconds older. Waiting for managed access releases the worker slot and keeps the conversation in order. When the queue fills, local submissions report the limit and notification intake leaves the unaccepted work upstream for retry.
 
 Use **Cancel** on a specific job to leave other work running. **Stop** stops the agent's running work and keeps queued jobs for the next start. After an unexpected exit, check interrupted jobs for partial effects before retrying them.
+
+## Routine authoring in Pi chat (Mac build 301)
+
+An enrolled Pi chat job can call `ambulando_host` with `routine_validate`, `routine_draft` or `routine_propose`. Supply the following object as the JSON-encoded argument, with the intended installation UUID in `device`.
+
+```json
+{
+  "name": "Priorities",
+  "summary": "Pick three priorities from the supplied tasks",
+  "device": "00000000-0000-4000-8000-000000000001",
+  "inputs": ["tasks"],
+  "outputs": {"priorities": "choose.result"},
+  "steps": [
+    {"key": "choose", "title": "Choose three", "prompt": "Choose three priorities.",
+     "dependencies": [], "permissions": [], "inputs": {"tasks": "input.tasks"}}
+  ]
+}
+```
+
+Validation checks the graph locally. Each step uses the authoring agent. Inputs select a declared input or a direct dependency’s `result`, `data`, `files` or `dir`. Output mappings can select any completed step. Values travel as JSON separately from prompts. Keys start with a lowercase ASCII letter and contain up to 64 lowercase letters, digits or underscores.
+
+Drafts and proposals are visible to channel readers. Saving requires a verified standard workspace, the exact v6 profile and NStack channel access. The agent signs one insert-only batch. To edit, send the complete replacement with the returned `base` object containing `routine`, `version` and `number`. Each save adds a version. A competing insert at the same version number fails. Check the stored version before retrying an uncertain write.
+
+Only proposals add a `routine_editions` row. Its ID matches the version ID. The digest covers the full edition payload including the assigned device, agent, permissions, manual trigger and mappings. Reviewers must use that immutable payload. The mutable Routine header retains its original label. The agent has no approval operation.
+
+Manual execution currently has an offline test adapter only. The helper needs a trusted source of current approval, assignment, installation proof and fenced claims, plus a worker restricted to the approved step permissions. Ordinary chat access and channel writes cannot supply that authority. No live run starts from these operations.
