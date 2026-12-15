@@ -195,6 +195,49 @@ final class AppDataProfileTests: XCTestCase {
 
     private func stored(_ w: AppDataWorld) -> [String: Any]? { w.winns.rowsOf(table).first }
 
+    func testChatDoneFreezesOneReadAndDismissWriteAcrossLostResponse() async throws {
+        let w = try await world(storage: 2)
+        let id = UUID().uuidString.lowercased()
+        var chat = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .thread, resourceId: id,
+                                   scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, activityVersion: 21,
+                                   viewedActivityVersion: 3, rowVersion: 1, updatedAt: "2026-11-02T10:00:00.000Z")
+        chat.inboxVersion = 0
+        _ = try await w.winnsStore.writer.upsertViewStates(workspaceId: chat.workspaceId, [chat])
+        let intent = WriteIntent(kind: .inboxState, targetId: id, payload: [
+            "resource_type": "thread", "resource_id": id, "expected_inbox_version": 0,
+            "observed_activity_version": 20, "dismissed_activity_version": 20, "viewed_activity_version": 20, "unread": false])
+        _ = try await w.winnsStore.writer.enqueueWrite(id: "chat-done", connection: w.winnsConnection,
+                                                       workspace: w.winnsWorkspace, intent: intent)
+        w.winns.inject(.dropResponseAfterCommit, matching: "/rows/")
+        try await w.winnsSender.drain(w.winnsConnection)
+        let first = try await state(w, "chat-done")
+        XCTAssertEqual(first, .retrying)
+        try await w.winnsStore.writer.retryWrite(id: "chat-done", force: true)
+        try await w.winnsSender.drain(w.winnsConnection)
+        let attempts = w.winns.recorded.filter { $0.path.contains("/rows/") && $0.method != "GET" }
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(AppDataCodec.canonicalJSON(attempts.first?.body as Any), AppDataCodec.canonicalJSON(attempts.last?.body as Any))
+        let row = try XCTUnwrap(stored(w))
+        XCTAssertEqual(row["viewed_activity_version"] as? String, "20")
+        XCTAssertEqual(row["inbox_dismissed_activity_version"] as? String, "20")
+        XCTAssertEqual(row["inbox_version"] as? Int, 1)
+        let local = try await w.winnsStore.reader.viewState(workspaceId: chat.workspaceId, type: .thread, id: id)
+        XCTAssertEqual(local?.viewedActivityVersion, 20)
+        XCTAssertEqual(local?.isInboxDismissed, false)
+        XCTAssertEqual(local?.underlyingUnread, true)
+    }
+
+    func testCombinedDoneOnlyClearsCoveredOverridesAndMovesTokenOnce() throws {
+        for version: Int64 in [20, 21] {
+            let before = AppDataInbox.Row(id: H.task, rowVersion: 3, viewed: 22, inboxVersion: 4, unreadOverride: version)
+            let after = try XCTUnwrap(AppDataInbox.apply(.readAndDismiss(observed: 20), to: before))
+            XCTAssertEqual(after.viewed, 22)
+            XCTAssertEqual(after.unreadOverride, version == 20 ? nil : version)
+            XCTAssertEqual(after.dismissedThrough, 20)
+            XCTAssertEqual(after.inboxVersion, 5)
+        }
+    }
+
     func testDoneUndoAndMarkUnreadAreAppOwnedCASWritesOnTheGenericRowAndNeverTypedCalls() async throws {
         let w = try await world(storage: 2)
         try await seed(w)

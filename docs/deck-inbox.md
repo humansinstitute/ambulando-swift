@@ -12,13 +12,16 @@ cannot be named reads `Unavailable channel`. `DeckActivity.updateLine` is the on
 
 ## Done, Undo, Dismissed, Mark unread
 
-These are the viewer's own inbox state on Tower (capability `pg_resource_inbox_state`), never device-only and never the record,
-anyone else's inbox, chat or channel badges, Activity or notifications.
+Tower stores these personal preferences under `pg_resource_inbox_state`. Dismissal alone leaves badges unchanged.
+Channel Deck chat Done also advances the viewer's read position, which updates their unread counts.
 
 - **Feature detection.** A view state row carries `inbox_version`. Without it (an older Tower) no Done or Mark unread control is
   offered, and the store refuses to change such a row locally. Files have no typed view state; under release 2 they use the file partition with the file's `row_version` as the token (`app-data.md`).
 - **Done** (typed workspaces; an activated App Data workspace uses the app-owned generic command described in `app-data.md` instead) sends `PUT …/resource-view-states/:type/:id/inbox` with `expected_inbox_version` and `dismissed_activity_version` = the
-  activity version the card showed. It never sends or changes the viewed cursor. **Undo** (a few seconds after Done) sends an explicit
+  activity version the card showed. For a Channel Deck chat, single Done on Mac and iPhone and bulk Done on Mac include
+  `unread: false` and `viewed_activity_version` at that same version. Generic workspaces apply both changes in one row write.
+  The chat remains visible until confirmed. Newer replies stay unread and Undo restores visibility without lowering the cursor.
+  Home, scope and other personal dismissals leave the cursor alone. **Undo** (a few seconds after Done) sends an explicit
   `dismissed_activity_version: null`. **Mark unread** sends `unread: true` alone (Tower clears the dismissal in the same step). Reading
   the card again is the existing monotonic viewed write; Tower clears the override on it.
 - **Hidden rule.** A card is dismissed iff Tower says `inbox_dismissed` and `activity_version <= inbox_dismissed_activity_version`
@@ -27,7 +30,7 @@ anyone else's inbox, chat or channel badges, Activity or notifications.
 - **Undo notice.** The offer lasts a few seconds after Done, and only while the card is still dismissed: when the card leaves the
   dismissed set (Mark unread, a restore from any device, or newer activity resurfacing it) the notice retires at once
   (`retiresStaleUndo`, Home and Deck). The Mac check asserts it.
-- **Optimistic and conflicts.** `applyInboxLocally` shows the change at once and bumps the local `inbox_version` by one (row marked
+- **Optimistic changes and conflicts.** For single actions other than Channel Deck chat Done, `applyInboxLocally` shows the change at once and bumps the local `inbox_version` by one (row marked
   `inbox_local`). Tower's inbox state replaces ours only with a newer version; a write's own reply or an `inbox_version_conflict`
   state replaces an equal version (`authoritative`). A conflict is adopted, never blind-retried; any other refusal reverts the
   optimistic change and drops the write (`WriteKind.inboxState`). Offline/retryable failures stay queued.

@@ -32,6 +32,26 @@ extension DeckActivity.Item {
 
     func done(_ item: DeckActivity.Item) -> (() -> Void)? {
         guard offersInbox, let state = inboxState(item), !item.isDismissed else { return nil }
+        if item.kind == .chat, let channel = model.context.channelId {
+            return {
+                guard model.isUnlocked, let connection = model.connection, let writes = model.writes,
+                      model.selectedWorkspace?.id == workspace.id, model.selectedWorkspace?.appNpub == workspace.appNpub,
+                      let boundary = model.selectedWorkspaceBoundary else {
+                    model.notice = "Unlock this workspace to edit activity."
+                    return
+                }
+                Task {
+                    let failures = await writes.applyDeckAction(.done, rows: [item], states: [item.id: state],
+                                                               history: false, connection: connection, workspace: workspace)
+                    guard model.selectedWorkspaceBoundary == boundary, model.context.channelId == channel else { return }
+                    if let reason = failures[item.id] { model.notice = reason }
+                    else if let saved = try? await writes.store.reader.viewState(workspaceId: workspace.id, type: .thread, id: item.recordId),
+                            saved.isInboxDismissed, model.selectedWorkspaceBoundary == boundary, model.context.channelId == channel {
+                        onDismissed(item)
+                    }
+                }
+            }
+        }
         return { model.changeInbox(state, .dismiss(throughActivityVersion: state.activityVersion), in: workspace); onDismissed(item) }
     }
 
