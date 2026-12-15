@@ -158,6 +158,26 @@ public struct TriggerChannelDescriptor: Codable, Sendable, Equatable {
     public let workspace_id: String?
     public let kind: String?
     public let participant_npubs: [String]?
+    public let scope_id: String?
+    public let name: String?
+
+    public struct AgentChat: Codable, Sendable, Equatable {
+        public let context_prompt: String?
+    }
+    public struct Metadata: Codable, Sendable, Equatable {
+        public let agent_chat: AgentChat?
+        public let basePrompt: String?
+        public let contextPrompt: String?
+    }
+    public let agent_chat: AgentChat?
+    public let metadata: Metadata?
+
+    // Match native channel settings. An explicit empty value clears older defaults.
+    var contextPrompt: String {
+        let value = agent_chat?.context_prompt ?? metadata?.agent_chat?.context_prompt
+            ?? metadata?.basePrompt ?? metadata?.contextPrompt ?? ""
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     public func isVerifiedTwoPartyDM(agentNpub: String, authorNpub: String) -> Bool {
         guard kind == "dm",
@@ -215,6 +235,11 @@ public struct NotificationContextPayload: Codable, Sendable, Equatable {
         public let truncated: Bool?
     }
     public let notification: AgentNotificationEnvelope?
+    public struct ThreadDescriptor: Codable, Sendable, Equatable {
+        public let id: String?
+        public let title: String?
+    }
+    public let thread: ThreadDescriptor?
     public let channel: TriggerChannelDescriptor?
     public let trigger: Trigger
     public let window: Window?

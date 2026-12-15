@@ -23,6 +23,18 @@
 5. **Model access** supports your own OpenRouter key, an installed CLI or managed Tinfoil. The relay checks the active model tariff and available credit for each prepaid call. No funds are purchased or allocated automatically. See managed access below.
 6. **Activity** runs a local job in a granted folder. It shows the newest job for this agent, labelled as a local task or workspace job. A new local run hides the previous result while it is pending. With no key the result is `missing_openrouter_key`; inference is never simulated.
 
+## Channel defaults for signed chat (Mac build 296)
+
+The helper snapshots the authorized notification context when it admits a verified chat job. Each new request reads its own channel defaults. An edit or clear applies to subsequent admissions. Queued jobs keep their snapshot, and jobs queued by older builds retain their original prompt.
+
+The helper reads `channel.agent_chat.context_prompt`, then `channel.metadata.agent_chat.context_prompt`, then the legacy metadata keys `basePrompt` and `contextPrompt`. An explicit blank clears the default even when a fallback still has text. Missing defaults produce an empty `channel_context`.
+
+Pi Durable and CLI adapters receive the same prompt. The opening **Metadata** JSON block carries `channel_context` and a `source` object. The verified message supplies `workspace_id`, `channel_id`, `thread_id` and `trigger_message_id`. A matching channel can add `scope_id` and `channel_name`, and a matching thread can add `thread_title`. The notification response supplies no workspace or scope display names.
+
+Local agent instructions follow the block. **History** contains only untrusted prior messages from that workspace, channel and thread, capped at 20 rows and 32 KiB. **Prompt** contains the current signed body. Defaults have no effect on author checks, grants or the stored reply route. Assigned tasks and local folder runs keep their existing prompt format.
+
+Run `swift test --package-path AmbulandoLocalAgent --filter 'testChannelDefaults|testChatSnapshots'` to check the Pi worker against a loopback model and the CLI adapter against an executable fixture.
+
 ## Copying an agent’s public key
 
 Open an agent in Agents and choose **Copy Agent Npub** beside **Agent key**. The row shows a shortened key. **Copied** confirms the full public npub was written to the Mac clipboard. An unavailable or invalid key has no copy action. To check selection, switch between two agents and compare each pasted value with its full public npub.
