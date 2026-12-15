@@ -2,6 +2,9 @@ import Foundation
 
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
+    #if os(macOS)
+    case routines
+    #endif
 }
 
 /// One schema version in this build's reviewed chain for Ambulando App Data: the installed base this build starts from, then each
@@ -76,6 +79,12 @@ public enum NStackSchemaCatalog {
     public static func snapshot(installed: NStackSchemaInstalled, inbox: TypedInboxPackage, chiefOfStaff: TypedChiefOfStaffPackage?, canApprove: Bool) -> NStackSchemaSnapshot {
         struct Node { let kind: NStackSchemaKind; let profile: TypedInboxPackage.Profile }
         var remaining = inbox.profiles.map { Node(kind: .inbox, profile: $0) } + (chiefOfStaff?.profiles ?? []).map { Node(kind: .chiefOfStaff, profile: $0) }
+        #if os(macOS)
+        let prior = chiefOfStaff?.profiles.first { $0.version == 5 && $0.sha256 == RoutinesSchema.base.sha256 }
+        if prior != nil, let candidate = RoutinesSchema.profile {
+            remaining.append(Node(kind: .routines, profile: candidate))
+        }
+        #endif
         let produced = Set(remaining.map { TypedInboxInstallBase(version: $0.profile.version, sha256: $0.profile.sha256) })
         // The chain starts at the one base that no reviewed profile produces, then follows each profile whose base is the previous one.
         guard let first = remaining.first(where: { !produced.contains($0.profile.base) }) else {
@@ -112,7 +121,10 @@ public enum NStackSchemaCatalog {
         var entries = [NStackSchemaEntry(kind: .inbox, title: "Ambulando App Data (installed base)", version: baseline.version, sha256: baseline.sha256 ?? "",
                                          baseVersion: nil, baseSha256: nil, status: status(0), summary: nil, profile: nil)]
         for (offset, node) in chain.enumerated() {
-            let summary = node.kind == .inbox ? inbox.summary(for: node.profile) : chiefOfStaff?.summary(for: node.profile)
+            var summary = node.kind == .inbox ? inbox.summary(for: node.profile) : chiefOfStaff?.summary(for: node.profile)
+            #if os(macOS)
+            if node.kind == .routines, let prior { summary = RoutinesSchema.summary(node.profile, over: prior) }
+            #endif
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
                                              summary: summary, profile: node.profile))
@@ -122,6 +134,9 @@ public enum NStackSchemaCatalog {
 
     static func title(_ kind: NStackSchemaKind, _ version: Int64) -> String {
         switch kind {
+        #if os(macOS)
+        case .routines: return "Routines tables (version 6)"
+        #endif
         case .inbox: return "Personal Inbox tables (version \(version))"
         case .chiefOfStaff: return "Chief of Staff topic index tables (version \(version))"
         }
@@ -170,6 +185,15 @@ extension TypedInboxRuntime {
     public func approveSchema(_ entry: NStackSchemaEntry) async throws {
         guard entry.status == .pending, let profile = entry.profile else { throw TypedInboxApprovalError("not_pending") }
         switch entry.kind {
+        #if os(macOS)
+        case .routines:
+            guard profile == RoutinesSchema.profile, let prior = chiefOfStaffPackage?.profiles.first(where: { $0.version == 5 }) else {
+                throw RoutinesSchema.Failure(code: "unreviewed_profile")
+            }
+            let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
+            let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
+            try await RoutinesSchema.approve(client: client, path: path, prior: prior)
+        #endif
         case .inbox: try await approve(profile)
         case .chiefOfStaff: try await approveChiefOfStaff(profile)
         }

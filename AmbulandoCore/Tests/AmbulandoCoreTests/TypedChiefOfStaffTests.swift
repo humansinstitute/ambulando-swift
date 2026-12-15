@@ -132,8 +132,12 @@ final class TypedChiefOfStaffTests: XCTestCase {
         let inbox = try TypedInboxPackage.bundled()
         let successors = package.inboxSuccessors
         let v5 = package.profiles[1]
-        XCTAssertEqual(successors, [TypedInboxInstallBase(version: 4, sha256: profile.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha),
-                                    TypedInboxInstallBase(version: 5, sha256: v5.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha)], "version 5 maps to the Inbox root, not to version 4")
+        var expected = [TypedInboxInstallBase(version: 4, sha256: profile.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha),
+                                    TypedInboxInstallBase(version: 5, sha256: v5.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha)]
+        #if os(macOS)
+        expected[RoutinesSchema.storage] = TypedInboxInstallBase(version: 3, sha256: v3Sha)
+        #endif
+        XCTAssertEqual(successors, expected, "All reviewed successors map to the Inbox root")
         guard case .current(let viaV5) = inbox.resolve(installedVersion: 5, installedSha256: v5.sha256, successors: successors) else { return XCTFail("Inbox not current over v5") }
         XCTAssertEqual(viaV5.version, 3)
         guard case .current(let v3) = inbox.resolve(installedVersion: 4, installedSha256: profile.sha256, successors: successors) else { return XCTFail("Inbox not current over v4") }

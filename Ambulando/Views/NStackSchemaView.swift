@@ -122,13 +122,18 @@ struct SchemaSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("One-time, permanent and additive: existing data and other clients keep working, and it cannot be undone.").font(.amb(.footnote))
+            if summary.version == 6 {
+                Text("Permanent storage update only. Older clients may pause sync. Confirm server support before approving. This does not enable execution.").font(.amb(.footnote))
+                Text("Base checksum \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+            } else {
+                Text("One-time, permanent and additive: existing data and other clients keep working, and it cannot be undone.").font(.amb(.footnote))
+            }
             block("Adds \(summary.addedTables.count) tables", summary.addedTables)
             block("Keeps unchanged", summary.preservedTables)
-            block("Permits", [
+            block("Permits", (summary.version == 6 ? [] : [
                 "You: " + summary.ownerPermissions.joined(separator: ", "),
                 "Your Chief of Staff: " + summary.chiefOfStaffPermissions.joined(separator: ", "),
-            ] + summary.verbs.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" })
+            ]) + summary.verbs.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" })
             Text("Version \(summary.version) over installed version \(summary.baseVersion)").font(.amb(.caption).weight(.semibold))
             Text("Checksum \(summary.sha256)").font(.system(.caption2, design: .monospaced)).foregroundStyle(Amb.mutedForeground).textSelection(.enabled)
         }

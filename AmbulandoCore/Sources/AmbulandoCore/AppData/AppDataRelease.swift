@@ -132,7 +132,10 @@ public enum AppDataCompatibility {
     }
 
     public static func allows(_ profile: AppDataProfile, storage: String?, storageSha: String? = nil) -> Bool {
-        production.contains { matches($0, profile, storage, storageSha) } || lock.withLock { injected.contains { matches($0, profile, storage, storageSha) } }
+        #if os(macOS)
+        if profile == .v53, storage == "6", storageSha == RoutinesSchema.digest { return true }
+        #endif
+        return production.contains { matches($0, profile, storage, storageSha) } || lock.withLock { injected.contains { matches($0, profile, storage, storageSha) } }
     }
 
     /// The newest profile that can be selected with a header for this storage identity (nil: stay on the legacy profile).

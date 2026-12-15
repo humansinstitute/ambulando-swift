@@ -1,0 +1,69 @@
+#if os(macOS)
+import Foundation
+
+/// Sol channelRoutinesDeclaration (418f3b9) over the shipped v5, with version 6.
+/// This is a local candidate. Only an explicit owner action can stage it.
+enum RoutinesSchema {
+    static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+    static let storage = TypedInboxInstallBase(version: 6, sha256: digest)
+    static let base = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
+    static let profile: TypedInboxPackage.Profile? = {
+        guard let url = Bundle.module.url(forResource: "ambulando-routines-v6", withExtension: "json"),
+              let manifest = try? CoreJSON.parse(Data(contentsOf: url)),
+              manifest["version"]?.number == 6,
+              (try? SHA256Hex.of(manifest.manifestCanonicalData())) == digest else { return nil }
+        return .init(version: 6, sha256: digest, base: base, manifest: manifest)
+    }()
+
+    static func summary(_ candidate: TypedInboxPackage.Profile, over prior: TypedInboxPackage.Profile) -> TypedInboxReviewSummary {
+        let old = Set(prior.manifest["tables"]!.fields!.keys)
+        let added = Set(candidate.manifest["tables"]!.fields!.keys).subtracting(old)
+        let verbs = candidate.manifest["verbs"]!.fields!.filter { prior.manifest["verbs"]?[$0.key] == nil }
+        return .init(version: 6, sha256: digest, baseVersion: 5, baseSha256: prior.sha256,
+                     addedTables: added.sorted(), preservedTables: old.sorted(), verbs: verbs.compactMapValues(\.text),
+                     ownerPermissions: [], chiefOfStaffPermissions: [])
+    }
+
+    struct Failure: LocalizedError {
+        let code: String
+        var errorDescription: String? { "Routines approval was not confirmed (\(code)). Check the installed version before retrying." }
+    }
+
+    static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile) async throws {
+        guard let profile, prior.version == base.version, prior.sha256 == base.sha256 else { throw Failure(code: "unreviewed_base") }
+        try await client.withTypedScope {
+            func exchange(_ method: String, _ suffix: String, _ body: CoreJSON? = nil, read: String? = nil) async throws -> CoreJSON {
+                let r = try await client.exchange(method: method, path: path + suffix, appNpub: nil,
+                                                  jsonBody: try body?.canonicalData(), appDataManifestVersion: read)
+                let result = try? CoreJSON.parse(r.body)
+                guard (200...299).contains(r.status), let result else {
+                    throw Failure(code: result?["code"]?.text ?? "http_\(r.status)")
+                }
+                return result
+            }
+            func verify(_ p: TypedInboxPackage.Profile) async throws {
+                let result = try await exchange("GET", "/capabilities", read: String(p.version))
+                let storage = TypedInboxInstallBase(version: p.version, sha256: p.sha256)
+                guard let tables = p.manifest["tables"]?.fields, !tables.isEmpty,
+                      result.verifiesTypedProfile(p, storage: storage, required: Array(tables.keys)) else {
+                    throw Failure(code: "unverified_v\(p.version)")
+                }
+            }
+            func matches(_ result: CoreJSON) -> Bool {
+                (result["manifest_version"]?.number ?? result["manifest_version"]?.text.flatMap(Int64.init)) == profile.version &&
+                    result["checksum"]?.text == digest
+            }
+            try await verify(prior)
+            let staged = try await exchange("PUT", "/manifest", TypedInboxApproval.stageBody(profile))
+            guard matches(staged), let approved = staged["approved"]?.flag else { throw Failure(code: "stage_mismatch") }
+            if !approved {
+                try await verify(prior)
+                let result = try await exchange("POST", "/manifest/approve",
+                    .object(["manifest_version": .integer(profile.version), "manifest_sha256": .string(digest)]))
+                guard matches(result), result["approved"]?.flag == true else { throw Failure(code: "approval_mismatch") }
+            }
+            try await verify(profile)
+        }
+    }
+}
+#endif

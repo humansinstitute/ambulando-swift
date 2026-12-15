@@ -16,10 +16,18 @@ final class NStackSchemaTests: XCTestCase {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    func testChainIsBaseThenInboxV3ThenChiefOfStaffV4ThenV5() {
+    #if os(macOS)
+    private let extraVersions: [Int64] = [6]
+    private let extraKinds: [NStackSchemaKind] = [.routines]
+    #else
+    private let extraVersions: [Int64] = []
+    private let extraKinds: [NStackSchemaKind] = []
+    #endif
+
+    func testReviewedChain() {
         let s = snapshot(.installed(v2))
-        XCTAssertEqual(s.entries.map(\.version), [2, 3, 4, 5])
-        XCTAssertEqual(s.entries.map(\.kind), [.inbox, .inbox, .chiefOfStaff, .chiefOfStaff])
+        XCTAssertEqual(s.entries.map(\.version), [2, 3, 4, 5] + extraVersions)
+        XCTAssertEqual(s.entries.map(\.kind), [.inbox, .inbox, .chiefOfStaff, .chiefOfStaff] + extraKinds)
         XCTAssertEqual(s.entries[3].baseSha256, v4.sha256, "version 5 extends exactly version 4")
         XCTAssertEqual(s.entries[1].sha256, v3.sha256)
         XCTAssertEqual(s.entries[2].sha256, v4.sha256)
@@ -29,14 +37,14 @@ final class NStackSchemaTests: XCTestCase {
     func testOnV2OnlyInboxV3IsPendingAndV4WaitsOnIt() {
         let s = snapshot(.installed(v2))
         XCTAssertNil(s.problem)
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .pending, .waiting(onVersion: 3), .waiting(onVersion: 3)])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .pending, .waiting(onVersion: 3), .waiting(onVersion: 3)] + extraVersions.map { _ in .waiting(onVersion: 3) })
         XCTAssertEqual(s.pending.map(\.version), [3])
-        XCTAssertEqual(s.awaiting.map(\.version), [3, 4, 5])
+        XCTAssertEqual(s.awaiting.map(\.version), [3, 4, 5] + extraVersions)
     }
 
     func testOnV3ChiefOfStaffV4IsPendingWithItsReviewSummary() {
         let s = snapshot(.installed(v3))
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .pending, .waiting(onVersion: 4)])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .pending, .waiting(onVersion: 4)] + extraVersions.map { _ in .waiting(onVersion: 4) })
         let summary = try! XCTUnwrap(s.pending.first?.summary)
         XCTAssertEqual(summary.sha256, v4.sha256)
         XCTAssertEqual(summary.baseSha256, v3.sha256)
@@ -45,7 +53,7 @@ final class NStackSchemaTests: XCTestCase {
 
     func testOnV4ChiefOfStaffV5IsPendingAndOwnerOnlyColumnsAreSummarised() {
         let s = snapshot(.installed(v4))
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .pending])
+        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .pending] + extraVersions.map { _ in .waiting(onVersion: 5) })
         XCTAssertEqual(s.pending.map(\.version), [5])
         let summary = try! XCTUnwrap(s.pending.first?.summary)
         XCTAssertEqual(summary.sha256, v5.sha256)
@@ -53,12 +61,38 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(s.pending.first?.title, "Chief of Staff topic index tables (version 5)")
     }
 
+    #if os(macOS)
+    func testOnV5OnlyExactRoutinesSuccessorIsPending() throws {
+        let s = snapshot(.installed(v5))
+        XCTAssertEqual(s.pending.map(\.version), [6])
+        let item = try XCTUnwrap(s.pending.first)
+        XCTAssertEqual(item.summary?.addedTables.count, 14)
+        XCTAssertEqual(item.summary?.preservedTables.count, 14)
+        XCTAssertEqual(item.summary?.verbs, ["ambulando.routine_read": "channel.read", "ambulando.routine_write": "channel.write"])
+        XCTAssertEqual(item.baseSha256, v5.sha256)
+        XCTAssertTrue(snapshot(.installed(RoutinesSchema.storage)).awaiting.isEmpty)
+        XCTAssertTrue(snapshot(.installed(.init(version: 5, sha256: "other"))).pending.isEmpty)
+        let m = try XCTUnwrap(RoutinesSchema.profile?.manifest)
+        let old = try XCTUnwrap(cos.profiles.last?.manifest)
+        for key in ["tables", "verbs"] {
+            for (name, value) in try XCTUnwrap(old[key]?.fields) { XCTAssertEqual(m[key]?[name], value) }
+        }
+        XCTAssertEqual(m["legacy_read_version"], old["legacy_read_version"])
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "6", storageSha: RoutinesSchema.digest))
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "6", storageSha: "other"))
+        XCTAssertEqual(cos.inboxSuccessors[RoutinesSchema.storage], v3)
+        XCTAssertEqual(cos.resolve(installedVersion: 6, installedSha256: RoutinesSchema.digest), .current(cos.profiles.last!))
+    }
+
+    #else
     func testOnV5EverythingIsAppliedAndNothingIsPending() {
         let s = snapshot(.installed(v5))
         XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .applied])
         XCTAssertTrue(s.pending.isEmpty)
         XCTAssertTrue(s.awaiting.isEmpty)
     }
+
+    #endif
 
     func testUnknownBaseFailsClosedAndNothingIsOfferedOrClaimedApplied() {
         // Right version number, wrong digest: not the reviewed base.
@@ -99,3 +133,51 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertTrue(NStackSchemaReminder.shouldPrompt(pending: pendingV3, remembered: remembered, now: now.addingTimeInterval(-3 * NStackSchemaReminder.snooze)))
     }
 }
+
+#if os(macOS)
+extension NStackSchemaTests {
+    func testRoutinesSignedApprovalAndCollisionHandling() async throws {
+        let path = "/api/v5/workspaces/\(TypedChiefOfStaffLiveShapeTests.ws)/apps/\(TypedChiefOfStaffLiveShapeTests.app)"
+        let identity = try await makeIdentity()
+        let prior = try XCTUnwrap(cos.profiles.last)
+        let candidate = try XCTUnwrap(RoutinesSchema.profile)
+        for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] {
+            let transport = StubTransport { request in
+                let signature = try decodeAuthorization(request)
+                if let data = request.httpBody {
+                    XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(data)]))
+                    let body = try CoreJSON.parse(data)
+                    if request.httpMethod == "PUT" {
+                        XCTAssertEqual(request.url?.path, path + "/manifest")
+                        XCTAssertEqual(body, TypedInboxApproval.stageBody(candidate))
+                        if mode == "collision" { return (409, ["code": "manifest_version_reused"]) }
+                        return (200, ["manifest_version": 6, "checksum": mode == "wrongDigest" ? "other" : candidate.sha256, "approved": false])
+                    }
+                    XCTAssertEqual(request.url?.path, path + "/manifest/approve")
+                    XCTAssertEqual(body, .object(["manifest_version": .integer(6), "manifest_sha256": .string(candidate.sha256)]))
+                    return (200, ["manifest_version": 6, "checksum": mode == "wrongApproval" ? "other" : candidate.sha256, "approved": true])
+                }
+                XCTAssertEqual(request.url?.path, path + "/capabilities")
+                let read = try XCTUnwrap(request.value(forHTTPHeaderField: AppDataTransport.profileHeader))
+                let p = read == "5" ? prior : candidate
+                let tables: [[String: Any]] = p.manifest["tables"]!.fields!.keys.map {
+                    ["name": $0, "binding": ["state": "active", "verified": true]]
+                }
+                return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": read,
+                              "manifest_sha256": p.sha256, "storage_manifest_version": read,
+                              "storage_manifest_sha256": mode == "changedBase" ? "other" : p.sha256,
+                              "ready": !(mode == "badReadback" && read == "6"), "tables": tables,
+                              "read_profile": ["version": read, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()]])
+            }
+            let client = TowerClient(origin: try TowerOrigin("https://nstack.example"), transport: transport,
+                                     signer: identity, typedManifestBase: path)
+            do {
+                try await RoutinesSchema.approve(client: client, path: path, prior: prior)
+                XCTAssertEqual(mode, "success")
+            } catch is RoutinesSchema.Failure { XCTAssertNotEqual(mode, "success") }
+            let count = ["changedBase": 1, "collision": 2, "wrongDigest": 2, "wrongApproval": 4][mode] ?? 5
+            XCTAssertEqual(transport.recorded.compactMap(\.httpMethod), Array(["GET", "PUT", "GET", "POST", "GET"].prefix(count)), mode)
+        }
+    }
+}
+#endif

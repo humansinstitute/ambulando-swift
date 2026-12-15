@@ -54,6 +54,7 @@ extension AppModel {
         guard let typed = target.typed, stillCurrent(target) else { return "This workspace is not available right now. Nothing was approved." }
         guard canActOnNStackSchema(target) else { return "The workspace owner must review this schema." }
         do { try await target.runtime.engine.perform("nstack-schema-approve", priority: .user) { try await typed.approveSchema(entry) } }
+        catch where entry.version == 6 { return "Routines approval unconfirmed. Check again before retrying. "+error.localizedDescription }
         catch is CancellationError { return "Approval was interrupted. Nothing was approved; check again." }
         catch let error as TypedInboxApprovalError { return error.errorDescription }
         catch let error as TypedChiefOfStaffApprovalError { return error.errorDescription }
