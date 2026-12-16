@@ -83,12 +83,26 @@ struct ManagedAnswer: Codable {
     let failure: String?
 }
 
+public enum SpendingFailure: String, LocalizedError, Sendable {
+    case off, revoked, expired
+    case insufficientCredit = "insufficient_credit"
+
+    public var errorDescription: String? {
+        switch self {
+        case .off: "Spending is off. Approve spending in Model access."
+        case .revoked: "Spending revoked. Approve spending again to resume."
+        case .expired: "Spending expired. Renew to resume."
+        case .insufficientCredit: "Insufficient credit. Check your personal balance."
+        }
+    }
+}
+
 public struct RelayGrantRecord: Decodable, Sendable {
     public let grant_id, account_id, payer_npub, agent_npub, state: String
     public let workspace_id, expires_at, revoked_at: String?
 
     public static func resolve(_ data: Data, account: ManagedRelayAccount, payer: String, agent: String,
-                               workspace: String, config: ProviderConfiguration, approving: Bool = false) throws -> String? {
+                               workspace: String, config: ProviderConfiguration, approving: Bool = false, now: Date = Date()) throws -> RelayGrantRecord? {
         struct List: Decodable { let version: Int; let grants: [RelayGrantRecord] }
         let list = try JSONDecoder().decode(List.self, from: data)
         let invalid = LocalAgentError.message("Cannot verify grant history for this account and workspace. Check managed access.")
@@ -100,29 +114,53 @@ public struct RelayGrantRecord: Decodable, Sendable {
         let rows = list.grants.filter { $0.agent_npub == agent }
         guard rows.allSatisfy({ $0.payer_npub == payer && $0.workspace_id == workspace &&
             UUID(uuidString: $0.grant_id) != nil && ["active", "expired", "revoked"].contains($0.state) }) else { throw invalid }
-        if let id = config.tinfoilGrantId, !rows.contains(where: { $0.grant_id == id }) { throw invalid }
-        guard account.admissionState == "ok" else {
-            throw LocalAgentError.message("Relay admission denied. Check your balance and account.")
-        }
-        // The follow-up read must also be complete after adding a row.
-        if approving {
-            guard list.grants.count < 199 else { throw invalid }
-            return nil
-        }
-        if rows.contains(where: { $0.state == "revoked" || $0.revoked_at != nil }) {
-            guard config.automaticGrant == false, let id = config.tinfoilGrantId,
-                  rows.first?.grant_id == id, rows.first?.state == "active", rows.first?.revoked_at == nil else {
-                throw LocalAgentError.message("Managed access was revoked. Explicit approval is required.")
+        func checkCredit() throws {
+            guard account.admissionState == "ok" else {
+                throw SpendingFailure.insufficientCredit
             }
         }
-        let active = rows.filter { $0.state == "active" }
-        if config.automaticGrant == false, let id = config.tinfoilGrantId,
-           active.contains(where: { $0.grant_id == id }) { return id }
-        if !account.unlimited {
-            throw LocalAgentError.message("Prepaid access requires explicit spending approval in Model access.")
+        if approving {
+            guard list.grants.count < 199 else { throw invalid }
+            try checkCredit()
+            return nil
         }
-        guard active.count <= 1, !active.isEmpty || list.grants.count < 199,
-              rows.allSatisfy({ $0.state != "expired" || $0.expires_at != nil }) else { throw invalid }
-        return active.first?.grant_id
+        let revoked = SpendingFailure.revoked
+        let expired = SpendingFailure.expired
+        guard config.spendingRevoked != true else { throw revoked }
+        guard let id = config.tinfoilGrantId else {
+            throw SpendingFailure.off
+        }
+        guard config.tinfoilPayerAccountId == account.accountId,
+              rows.filter({ $0.grant_id == id }).count == 1,
+              let row = rows.first(where: { $0.grant_id == id }) else { throw invalid }
+        guard row.state != "revoked", row.revoked_at == nil,
+              !rows.prefix(while: { $0.grant_id != id }).contains(where: { $0.state == "revoked" || $0.revoked_at != nil })
+        else { throw revoked }
+        guard let end = row.expiry else { throw invalid }
+        if let term = config.spendingTerm {
+            guard config.automaticGrant == false,
+                  (term == .forever) == (config.spendingUntil == nil) else { throw invalid }
+        }
+        if let until = config.spendingUntil, until <= now { throw expired }
+        if config.automaticGrant == true && !account.unlimited {
+            throw LocalAgentError.message("Approve spending before using prepaid credit.")
+        }
+        if row.state == "expired" || end <= now {
+            // Only explicit, still-current local terms allow a new bounded relay grant.
+            guard config.automaticGrant == false, config.spendingTerm != nil,
+                  config.permitsSpending(at: now), end <= now, list.grants.count < 199 else { throw expired }
+            try checkCredit()
+            return nil
+        }
+        try checkCredit()
+        return row
+    }
+
+    public var expiry: Date? {
+        guard let expires_at else { return nil }
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: expires_at) { return date }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: expires_at)
     }
 }

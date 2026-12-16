@@ -10,11 +10,11 @@ An unlocked Mac app polls the selected account every 15 seconds. It publishes a 
 
 An enrolment must belong to the same agent and list the account first among trusted authors. All enrolments must agree on that owner, and one must match the selected service. An agent without enrolments requires **Link to my account** on the host Mac. Once recorded, the local binding cannot be replaced through sync. Workspace membership, other trusted authors and workspace identity grant no account editing authority.
 
-Only name, display name, about and instructions can change. Keep credentials out of these fields; secret-shaped values are refused. The helper merges the profile into local metadata, preserves the picture and every other field, and signs it locally. Nothing is published to public relays. Instructions are prepended to new tasks. An edit cannot change provider, model, keys, folders, internet access or trusted authors.
+Profile edits can change only name, display name, about and instructions. Keep credentials out of these fields; secret-shaped values are refused. The helper merges the profile into local metadata, preserves the picture and every other field, and signs it locally. Nothing is published to public relays. Instructions are prepended to new tasks. An edit cannot change provider, model, keys, folders, internet access or trusted authors.
 
 ## Private records v2
 
-Namespace `ambulando-agents-v2` at `/api/v4/user/private/ambulando-agents-v2`. It uses the same NIP-98 signing, NIP-44 v2 self-encryption, paging and `expected_revision` compare-and-set as v1. Plaintext is the existing `AccountAgent` JSON with the v1 fields and types unchanged and `v = 1`. No field is added.
+Namespace `ambulando-agents-v2` at `/api/v4/user/private/ambulando-agents-v2`. It uses the same NIP-98 signing, NIP-44 v2 self-encryption, paging and `expected_revision` compare-and-set as v1. Plaintext is the existing `AccountAgent` JSON with the v1 fields and types unchanged and `v = 1`. Hosts supporting owner spending also use the optional fields below.
 
 | Slot | Key | Written by | Meaning |
 | --- | --- | --- | --- |
@@ -54,3 +54,11 @@ A successful connection only establishes that the helper answers. Before showing
 - The optional live variant (`AMBULANDO_TEST_PRIVATE_ORIGIN`) uses a disposable signer and synthetic settings. The contract has no delete operation, so the service retains the opaque slots.
 
 The checks do not exercise an installed login item, the production Keychain or a live NStack instance. Android, web and iPhone parity is tracked on the feature task.
+
+## Owner spending over the v2 mailbox
+
+The selected account’s unlocked Mac host publishes an optional `spending` object on the existing encrypted `s_` snapshot for a linked managed agent in the selected workspace. Its fields are `payer` (owner hex), `state` (off, active, expired, revoked, insufficient_credit or unknown), `authority` (64 lowercase hex), optional `duration` in seconds, optional `expiresAt` in Unix seconds and optional `request` (last applied spending UUID). A missing object means that the host does not currently advertise support. An absent duration never means forever. A displayed status is advisory. Execution checks the relay again.
+
+An owner client targeting a single current host uses the normal revisioned `p_` slot with a fresh pending envelope copied from the snapshot. Include `spendingRequest` with numeric `v = 1`, matching `owner`, `host`, `agent`, `request`, decimal string `revision`, `payer` equal to owner, snapshot `authority`, `createdAt` in Unix seconds, `action` and numeric `duration`. Approve uses `approve` and 86400, 604800, 1814400 or 0 for explicit forever. Renew uses `renew` with the existing term. Revoke uses `revoke` with 0. Do not overwrite a pending profile change. Profile drafts strip both spending fields. Spending requests never apply profile text.
+
+The host checks the encrypted envelope, owner receipt, current profile base, workspace, agent and enrollment authority. Requests must be less than 180 seconds old. Timed permission begins at request creation. The helper conditionally replaces the expected provider and records the revision, receipt and a fresh authority generation together. The next snapshot echoes the request inside `spending`. The outer receipt continues to describe profile edits. Wait for the spending receipt and check the new state before reporting success. Revocation is enforced locally even if the relay cannot confirm withdrawal.

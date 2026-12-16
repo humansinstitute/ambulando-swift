@@ -1,0 +1,52 @@
+{
+  "snapshot": {
+    "about": "Writes briefs",
+    "agent": "cbfe5523429d8f83c97fe1813bc59e86726e267456f863fa9a26cf46ad438c1a",
+    "base": "1111111111111111111111111111111111111111111111111111111111111111",
+    "displayName": "Ada",
+    "host": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+    "instructions": "Be brief.",
+    "key": "s_cef27279697b476b9275dda4c22f8151b2a0c5e4b7eb769a3a6cebbea0ad",
+    "machine": "Studio Mac",
+    "name": "ada",
+    "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "request": "",
+    "revision": "1",
+    "status": "online",
+    "v": 1,
+    "spending": {
+      "payer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "state": "off",
+      "authority": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "command": {
+    "about": "Writes briefs",
+    "agent": "cbfe5523429d8f83c97fe1813bc59e86726e267456f863fa9a26cf46ad438c1a",
+    "base": "1111111111111111111111111111111111111111111111111111111111111111",
+    "displayName": "Ada",
+    "host": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+    "instructions": "Be brief.",
+    "key": "p_0295a1178ecd2b7a85d20172590ee454a59b4856153a408786347eedec90",
+    "machine": "Studio Mac",
+    "name": "ada",
+    "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "request": "4f73442d-91b2-44d5-b3da-73f5a81b5aef",
+    "revision": "1",
+    "status": "pending",
+    "v": 1,
+    "spendingRequest": {
+      "v": 1,
+      "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "agent": "cbfe5523429d8f83c97fe1813bc59e86726e267456f863fa9a26cf46ad438c1a",
+      "host": "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d",
+      "request": "4f73442d-91b2-44d5-b3da-73f5a81b5aef",
+      "revision": "1",
+      "payer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "authority": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "action": "approve",
+      "duration": 604800,
+      "createdAt": 1800000000
+    }
+  }
+}

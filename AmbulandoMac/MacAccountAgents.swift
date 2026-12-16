@@ -35,6 +35,8 @@ final class MacAccountAgents {
     private var legacyBox: AgentMailbox?
     private var currentBox: AgentMailbox?
     private var generation = UUID()
+    private var spendingCache: (scope: String, date: Date, account: ManagedRelayAccount, history: Data)?
+    private weak var spendingModel: AppModel?
     private var refreshRequested = false
 
     struct Boxes {
@@ -45,6 +47,8 @@ final class MacAccountAgents {
     func requestRefresh() { refreshRequested = true }
 
     func run(_ model: AppModel) async {
+        spendingCache = nil
+        spendingModel = model
         let token = UUID()
         generation = token
         account = model.agentAccount
@@ -263,7 +267,7 @@ final class MacAccountAgents {
         guard var settings = try await client.accountSettings(owner: owner, origin: connection.origin, agent: key,
                                                               namespace: "v2"), active() else { return }
         let previous = state.records[id]
-        if let desired = state.records[AccountAgent.profileKey(agent: key)], desired.host == host, desired.agent == key,
+        if let desired = state.records[AccountAgent.profileKey(agent: key)], desired.spendingRequest == nil, desired.host == host, desired.agent == key,
            let revision = UInt64(desired.revision), revision > settings.revision {
             let command = AgentSettings(name: desired.name, displayName: desired.displayName, about: desired.about,
                                         instructions: desired.instructions, base: desired.base,
@@ -273,15 +277,93 @@ final class MacAccountAgents {
                                                                          agent: key, edit: command, namespace: "v2") else { return }
             settings = result
         }
-        guard heartbeat || previous == nil || previous?.base != settings.base || previous?.request != settings.request ||
+        let spending = try? await spendingSnapshot(client, state: state, previous: previous, owner: owner,
+                                                   key: key, host: host, base: settings.base, active: active)
+        guard heartbeat || previous?.spending != spending || previous == nil || previous?.base != settings.base || previous?.request != settings.request ||
               previous?.status != settings.status else { return }
         var snapshot = AccountAgent(owner: owner, host: host, agent: key, machine: row.deviceName,
                                     name: settings.name.isEmpty ? row.name : settings.name,
                                     displayName: settings.displayName, about: settings.about,
                                     instructions: settings.instructions, base: settings.base,
                                     status: settings.status, request: settings.request)
+        snapshot.spending = spending
         snapshot.revision = try AccountAgent.next(previous?.revision ?? "0")
         try await publish(snapshot, box: box, namespace: .v2, identity: identity, connection: connection, active: active)
+    }
+
+    // Share one signed read per account across all agents in a heartbeat. Never used for execution.
+    private func spendingState(_ model: AppModel, scope: WorkspaceBoundary, live: LocalAgentStateSnapshot,
+                               fresh: Bool) async -> (String, Date?) {
+        let config = live.provider
+        if config.spendingRevoked == true { return ("revoked", nil) }
+        if config.tinfoilGrantId == nil { return ("off", nil) }
+        do {
+            if fresh || spendingCache?.scope != scope.id || (spendingCache?.date.timeIntervalSinceNow ?? -60) <= -60 {
+                let payer = try await model.relayClient()
+                let origin = ManagedRelayPayerClient.origin
+                let account = try ManagedRelayAccount.parse(try await payer.account(origin: origin), payer: scope.signerNpub)
+                let history = try await payer.grants(origin: origin)
+                guard model.selectedWorkspaceBoundary == scope, !Task.isCancelled else { return ("unknown", nil) }
+                spendingCache = (scope.id, Date(), account, history)
+            }
+            guard let cache = spendingCache, cache.scope == scope.id else { return ("unknown", nil) }
+            let row = try RelayGrantRecord.resolve(cache.history, account: cache.account, payer: scope.signerNpub,
+                agent: live.health.agentNpub, workspace: scope.workspaceId, config: config)
+            return ("active", config.spendingTerm == nil ? row?.expiry : config.spendingUntil)
+        } catch let failure as SpendingFailure { return (failure.rawValue, config.spendingUntil) }
+        catch { return ("unknown", nil) }
+    }
+
+    private func spendingSnapshot(_ client: LocalAgentHostClient, state: AgentMailbox.State, previous: AccountAgent?,
+                                  owner: String, key: String, host: String, base: String,
+                                  active: () -> Bool) async throws -> AccountAgent.Spending? {
+        guard let model = spendingModel, let scope = model.selectedWorkspaceBoundary,
+              AmbulandoCore.NostrKeys.publicKeyHex(npub: scope.signerNpub) == owner, active() else { return nil }
+        var live = try await client.state()
+        guard live.provider.mode == .managedTinfoil, live.provider.managedBoundary == scope.id,
+              AmbulandoCore.NostrKeys.publicKeyHex(npub: live.health.agentNpub) == key else { return nil }
+
+        func authority(_ snapshot: LocalAgentStateSnapshot) throws -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let bindings = snapshot.bindings.sorted { $0.id < $1.id }.map { binding in
+                var copy = binding
+                copy.cursor = nil
+                return copy
+            }
+            let config = snapshot.provider
+            return WorkspaceBoundary.digest([scope.id, owner, host, key, config.spendingGeneration?.uuidString ?? "",
+                config.tinfoilGrantId ?? "", config.tinfoilPayerAccountId ?? "", try encoder.encode(bindings).base64EncodedString()])
+        }
+        let durations: [Int: SpendingTerm] = [86400: .day, 604800: .week, 1814400: .threeWeeks, 0: .forever]
+        let now = Int(Date().timeIntervalSince1970)
+        if let previous, previous.base == base,
+           let edit = state.records[AccountAgent.profileKey(agent: key)], let request = edit.spendingRequest,
+           state.records.values.filter({ $0.agent == key && $0.key == $0.id }).count == 1,
+           edit.acceptsSpending(snapshot: previous, authority: try authority(live),
+                                after: live.provider.spendingRevision ?? 0, now: now),
+           request.action != "renew" || (live.provider.spendingTerm == durations[request.duration] &&
+               live.provider.spendingRevoked != true),
+           request.action != "revoke" || request.duration == 0, active() {
+            if request.action == "renew" {
+                let (status, _) = await spendingState(model, scope: scope, live: live, fresh: true)
+                guard ["active", "expired"].contains(status), active() else { return nil }
+            }
+            try await model.updateSpending(client, state: live, scope: scope,
+                term: request.action == "revoke" ? nil : durations[request.duration], remote: request)
+            spendingCache = nil
+            live = try await client.state()
+        }
+        guard active(), model.selectedWorkspaceBoundary == scope else { return nil }
+        let config = live.provider
+        let generation = try authority(live)
+        let (status, until) = await spendingState(model, scope: scope, live: live,
+                                                 fresh: previous?.spending?.authority != generation)
+        guard active(), model.selectedWorkspaceBoundary == scope else { return nil }
+        return .init(payer: owner, state: status, authority: generation,
+                     duration: durations.first { $0.value == config.spendingTerm }?.key,
+                     expiresAt: until.map { Int($0.timeIntervalSince1970) },
+                     request: config.spendingReceipt)
     }
 
     private func publish(_ snapshot: AccountAgent, box: AgentMailbox, namespace: AgentMailbox.Namespace,

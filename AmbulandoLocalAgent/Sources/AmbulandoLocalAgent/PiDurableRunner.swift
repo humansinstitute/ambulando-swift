@@ -548,6 +548,13 @@ public actor PiDurableRunner {
                 request.setValue("Ambulando Mac Local Agent", forHTTPHeaderField: "X-Title")
 
             case .managedTinfoil:
+                let live = try db.providerConfig()
+                guard live.mode == .managedTinfoil, live.tinfoilGrantId == provider.tinfoilGrantId,
+                      live.managedBoundary == provider.managedBoundary,
+                      live.tinfoilPayerAccountId == provider.tinfoilPayerAccountId,
+                      live.permitsSpending(at: Date()), provider.permitsSpending(at: Date()) else {
+                    throw LocalAgentError.message("Spending permission expired or was revoked.")
+                }
                 guard let relayOrigin = provider.tinfoilRelayOrigin?.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
                       let grantId = provider.tinfoilGrantId, isLowercaseUUID(grantId),
                       let origin = URL(string: relayOrigin),

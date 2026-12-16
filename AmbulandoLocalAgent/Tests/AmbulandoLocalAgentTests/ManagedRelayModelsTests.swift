@@ -21,6 +21,9 @@ final class ManagedRelayModelsTests: XCTestCase {
         for invalid in ["", "-1", "0", "1.2", "+2", "1e3", "9007199254740992", "99999999999999999999"] {
             XCTAssertNil(ProviderConfiguration.parseManagedCalls(invalid))
         }
+        config.spendingTerm = .threeWeeks
+        config.automaticGrant = false
+        config.spendingUntil = Date(timeIntervalSince1970: 2000000000)
         config.modelId = "selected-model"
         config.tinfoilGrantId = "original"
         config.tinfoilPayerAccountId = "payer"
@@ -36,6 +39,8 @@ final class ManagedRelayModelsTests: XCTestCase {
         var restored = try db.providerConfig().switching(to: .managedTinfoil)
         XCTAssertEqual(restored.modelId, "selected-model")
         XCTAssertEqual(restored.tinfoilGrantId, "original")
+        XCTAssertEqual(restored.spendingTerm, .threeWeeks)
+        XCTAssertEqual(restored.spendingUntil, config.spendingUntil)
         XCTAssertEqual(restored.managedCallLimit, 5000)
         restored = restored.switching(to: .managedTinfoil)
         restored.tinfoilGrantId = "renewed"
@@ -101,7 +106,7 @@ extension ManagedRelayModelsTests {
         XCTAssertThrowsError(try ManagedRelayAccount.parse(data, payer: "another"))
     }
 
-    func testUnlimitedAndPrepaidGrantDecisions() throws {
+    func testSocratesLegacyGrantAndApprovalBoundaries() throws {
         let accountID = UUID().uuidString.lowercased()
         let id = UUID().uuidString.lowercased()
         var account = ManagedRelayAccount(accountId: accountID, availableDisplay: "", unlimited: true,
@@ -109,39 +114,95 @@ extension ManagedRelayModelsTests {
         var provider = ProviderConfiguration.managedDefault
         var record = ["grant_id": id, "account_id": accountID, "agent_npub": "agent", "payer_npub": "payer",
                       "workspace_id": "here", "state": "active", "expires_at": "2026-01-01T00:00:00Z"]
+        let end = try XCTUnwrap(ISO8601DateFormatter().date(from: record["expires_at"]!))
+        var now = end.addingTimeInterval(-1)
         func resolve(_ count: Int = 1) throws -> String? {
             let data = try JSONSerialization.data(withJSONObject: ["version": 1, "grants": Array(repeating: record, count: count)])
             return try RelayGrantRecord.resolve(data, account: account, payer: "payer", agent: "agent",
-                                                workspace: "here", config: provider)
+                                                workspace: "here", config: provider, now: now)?.grant_id
         }
-        XCTAssertNil(try resolve(0))
-        XCTAssertEqual(try resolve(), id)
-        XCTAssertThrowsError(try resolve(200))
-        provider.tinfoilGrantId = id
         XCTAssertThrowsError(try resolve(0))
-        record["state"] = "expired"
-        XCTAssertNil(try resolve())
-        record["state"] = "revoked"
         XCTAssertThrowsError(try resolve())
-        record["state"] = "expired"
-        record["revoked_at"] = "2026-01-02"
+        provider.tinfoilGrantId = id
         XCTAssertThrowsError(try resolve())
-        record["revoked_at"] = nil
-        for field in ["workspace_id", "payer_npub", "account_id", "agent_npub"] {
+        provider.tinfoilPayerAccountId = accountID
+        account.unlimited = false
+        XCTAssertNil(provider.automaticGrant)
+        XCTAssertEqual(try resolve(), id)
+        XCTAssertThrowsError(try resolve(0))
+        XCTAssertThrowsError(try resolve(2))
+        XCTAssertThrowsError(try resolve(200))
+        for field in ["workspace_id", "payer_npub", "account_id", "agent_npub", "expires_at"] {
             let value = record[field]
             record[field] = "another"
             XCTAssertThrowsError(try resolve())
             record[field] = value
         }
-        account.unlimited = false
-        XCTAssertThrowsError(try resolve())
-        record["state"] = "active"
         provider.automaticGrant = true
         XCTAssertThrowsError(try resolve())
-        provider.automaticGrant = false
-        XCTAssertEqual(try resolve(), id)
-        record["state"] = "expired"
+        provider.automaticGrant = nil
+        now = end
         XCTAssertThrowsError(try resolve())
+        now = end.addingTimeInterval(1)
+        XCTAssertThrowsError(try resolve())
+        provider.spendingTerm = .forever
+        XCTAssertThrowsError(try resolve())
+        provider.automaticGrant = false
+        XCTAssertNil(try resolve())
+        record["revoked_at"] = "2026-01-02"
+        XCTAssertThrowsError(try resolve())
+        record["revoked_at"] = nil
+        record["state"] = "revoked"
+        XCTAssertThrowsError(try resolve())
+        record["state"] = "active"
+        provider.spendingRevoked = true
+        XCTAssertThrowsError(try resolve())
+        provider.spendingRevoked = false
+        provider.spendingTerm = .threeWeeks
+        provider.spendingUntil = now
+        XCTAssertThrowsError(try resolve())
+        now = end.addingTimeInterval(-1)
+        account.admissionState = "insufficient_credit"
+        XCTAssertThrowsError(try resolve()) { XCTAssertTrue($0.localizedDescription.contains("Insufficient credit")) }
+    }
+
+    func testTimedPermissionAndRevocation() throws {
+        let start = Date(timeIntervalSince1970: 100)
+        var config = ProviderConfiguration.managedDefault
+        XCTAssertFalse(config.permitsSpending(at: start))
+        config.tinfoilGrantId = "verified"
+        config.automaticGrant = false
+        for (term, days) in [(SpendingTerm.day, 1), (.week, 7), (.threeWeeks, 21)] {
+            config.spendingTerm = term
+            config.spendingUntil = term.deadline(from: start)
+            let end = start.addingTimeInterval(Double(days * 86400))
+            XCTAssertTrue(config.permitsSpending(at: end.addingTimeInterval(-0.01)))
+            XCTAssertFalse(config.permitsSpending(at: end))
+            XCTAssertFalse(config.permitsSpending(at: end.addingTimeInterval(1)))
+        }
+        config.spendingTerm = .forever
+        config.spendingUntil = nil
+        XCTAssertTrue(config.permitsSpending(at: .distantFuture))
+        config.spendingRevoked = true
+        XCTAssertFalse(config.permitsSpending(at: start))
+    }
+
+    func testSocratesCursorMovementPreservesOnlySameAuthority() {
+        let original = WorkspaceEnrollmentBinding(origin: "origin", workspaceId: "w", appNpub: "app", agentNpub: "a")
+        var moved = original
+        moved.cursor = "next"
+        XCTAssertTrue(original.sameAuthority(as: moved))
+        let changes: [(inout WorkspaceEnrollmentBinding) -> Void] = [
+            { $0.enabled = false }, { $0.trustedAuthors = ["different"] }, { $0.authorNonce = "new" },
+            { $0.workspaceId = "other" }, { $0.appNpub = "other" }, { $0.agentNpub = "other" },
+            { $0.origin = "other" }, { $0.id = "other" }, { $0.consumerId = "other" },
+            { $0.subscriptionId = "other" }, { $0.cursorGap = "gap" }
+        ]
+        for change in changes {
+            var changed = moved
+            change(&changed)
+            XCTAssertFalse(original.sameAuthority(as: changed))
+        }
     }
 
     func testManagedJobRequiresScopedAnswerAndRejectsReplay() async throws {
@@ -158,6 +219,19 @@ extension ManagedRelayModelsTests {
         let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: url))
         let row = try await client.createAgent(name: "Kimi", baseFolder: nil)
         let scoped = client.scoped(to: row.id)
+        let snapshot = try await scoped.state()
+        var timed = snapshot.provider
+        timed.spendingUntil = Date(timeIntervalSince1970: 2000000000)
+        timed.spendingTerm = .week
+        timed.spendingGeneration = UUID()
+        timed.spendingRevision = 3
+        try await scoped.replaceProvider(timed, expected: snapshot.provider, bindings: snapshot.bindings)
+        let saved = try await scoped.state()
+        XCTAssertEqual(saved.provider, timed)
+        do {
+            try await scoped.replaceProvider(snapshot.provider, expected: snapshot.provider, bindings: snapshot.bindings)
+            XCTFail("Accepted stale provider write")
+        } catch {}
         async let job = scoped.runLocalTask(prompt: "test", folderPath: root.path)
         var pending: ManagedChallenge?
         for _ in 0..<50 {
@@ -169,7 +243,7 @@ extension ManagedRelayModelsTests {
         XCTAssertEqual(request.agent, row.agentNpub)
         let other = try await client.challenge()
         XCTAssertNil(other)
-        try await scoped.answer(request, provider: nil, failure: "Access revoked")
+        try await scoped.answer(request, provider: timed, failure: "Access revoked")
         let finished = try await job
         XCTAssertEqual(finished.errorCode, "managed_access")
         XCTAssertEqual(finished.result, "Access revoked")
@@ -177,5 +251,46 @@ extension ManagedRelayModelsTests {
             try await scoped.answer(request, provider: nil, failure: "replay")
             XCTFail("Accepted a stale answer")
         } catch {}
+    }
+}
+
+extension ManagedRelayModelsTests {
+    func testHostChecksLiveBindingDuringSocratesAuthorization() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
+        var binding = WorkspaceEnrollmentBinding(origin: "https://example.invalid", workspaceId: "w",
+                                                 appNpub: "app", agentNpub: "agent", trustedAuthors: ["owner"])
+        let job = LocalAgentJob(id: "test", bindingId: binding.id, kind: "chat", prompt: "", status: "queued",
+                                result: "", transcript: "", createdAt: 0, updatedAt: 0)
+        var provider = ProviderConfiguration.managedDefault
+        provider.tinfoilGrantId = UUID().uuidString.lowercased()
+        provider.tinfoilPayerAccountId = UUID().uuidString.lowercased()
+        provider.spendingUntil = Date().addingTimeInterval(1800)
+        try await host.setProviderConfig(provider)
+        for changeOwner in [false, true] {
+            try host.db.saveBinding(binding)
+            let initial = try host.db.providerConfig()
+            async let result = host.authorize(job, initial)
+            for _ in 0..<100 {
+                if await host.managedChallenge != nil { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let pending = await host.managedChallenge
+            let challenge = try XCTUnwrap(pending)
+            binding.cursor = UUID().uuidString
+            if changeOwner { binding.trustedAuthors = ["other"] }
+            try host.db.saveBinding(binding)
+            try await host.answerManaged(.init(nonce: challenge.nonce, provider: initial, failure: nil))
+            do {
+                let approved = try await result
+                XCTAssertFalse(changeOwner)
+                XCTAssertEqual(approved, initial)
+            } catch {
+                XCTAssertTrue(changeOwner)
+                XCTAssertTrue(error.localizedDescription.contains("settings changed"))
+            }
+        }
+        await host.shutdown()
     }
 }

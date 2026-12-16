@@ -41,7 +41,7 @@ final class MacLocalAgentBridge {
     /// Development preview relay (no checkout, no hosted subscription): the live managed relay in test billing mode.
     static let previewRelayDefault = ManagedRelayPayerClient.origin
     static let relayOriginKey = "localAgent.relayOrigin"
-    private(set) var relayStatus: String?
+    private(set) var canRenewSpending = false
     private(set) var relayAccount: ManagedRelayAccount?
     private(set) var relayError: String?
 
@@ -513,9 +513,6 @@ final class MacLocalAgentBridge {
                     throw LocalAgentError.message("Provider readback failed.")
                 }
                 try await model.verifyAgent(host, npub: created.agentNpub, scope: scope, link: true)
-                if config.mode == .managedTinfoil {
-                    try await provision(host, model: model, scope: scope, npub: created.agentNpub, config: config)
-                }
             } catch {
                 lastError = "Agent created. Check account linking and Model access. " + error.localizedDescription
             }
@@ -638,12 +635,12 @@ final class MacLocalAgentBridge {
         busy = true
         defer { busy = false }
         do {
-            let scope = personalModel?.selectedWorkspaceBoundary
-            try await client.setProvider(config)
-            lastError = nil
-            if config.mode == .managedTinfoil, let model = personalModel, let scope {
-                try await provision(client, model: model, scope: scope, npub: npub, config: config)
+            guard let state, config.spendingGeneration == state.provider.spendingGeneration,
+                  config.tinfoilGrantId == state.provider.tinfoilGrantId else {
+                throw LocalAgentError.message("Spending changed. Refresh before changing models.")
             }
+            try await client.replaceProvider(config, expected: state.provider, bindings: state.bindings)
+            lastError = nil
         } catch { lastError = Self.describe(error) }
         await refresh()
     }
@@ -691,51 +688,58 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    // MARK: Managed preview (real signed grant and metered inference; no checkout, no automatic funding)
+    // Reading settings never provisions access.
+    private(set) var spendingStatus: String?
+    private(set) var creditScope: String?
 
-    /// Reads the relay's public health and, with the human's signature, the human's own balance. Reports exact failures.
     func checkRelay(model: AppModel) async {
-        relayError = nil
+        guard let scope = model.selectedWorkspaceBoundary, let npub = agentNpub,
+              let provider = state?.provider else { return }
+        let key = scope.id + npub
+        creditScope = key
+        relayAccount = nil
+        spendingStatus = nil
+        canRenewSpending = false
         do {
-            let origin = try TowerOrigin(relayOrigin)
-            guard origin.description == Self.previewRelayDefault else { throw TowerError.unsafeOrigin }
-            var request = URLRequest(url: origin.url.appending(path: "health"))
-            request.timeoutInterval = 15
-            let (data, _) = try await URLSession.shared.data(for: request)
-            let health = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-            let enabled = health["relay_enabled"] as? Bool == true
-            let mode = health["payment_mode"] as? String ?? "unknown"
-            relayStatus = (enabled ? "Relay enabled" : "Relay not enabled (no service key)") + ", payment mode \(mode)"
-        } catch { relayStatus = nil; relayError = "Relay unreachable: \(Self.describe(error))"; return }
-        do { relayAccount = try await model.managedRelayAccount(relayOrigin: relayOrigin) }
-        catch { relayAccount = nil; relayError = "Account check failed: \(Self.describe(error))" }
-    }
-
-    private func provision(_ client: LocalAgentHostClient, model: AppModel, scope: WorkspaceBoundary,
-                           npub: String, config: ProviderConfiguration, days: Int? = nil) async throws {
-        let id = await client.agentId ?? "primary"
-        guard authorizing.insert(id).inserted else {
-            throw LocalAgentError.message("This agent is already checking managed access.")
-        }
-        defer { authorizing.remove(id) }
-        relayError = nil
-        do {
-            let next = try await model.managedAccess(client, npub: npub, scope: scope, provider: config, days: days)
-            if next != config { try await client.setProvider(next) }
+            let payer = try await model.relayClient()
+            let origin = ManagedRelayPayerClient.origin
+            let account = try ManagedRelayAccount.parse(try await payer.account(origin: origin), payer: scope.signerNpub)
+            guard creditScope == key, !Task.isCancelled else { return }
+            relayAccount = account
+            guard provider.tinfoilPayerAccountId == nil || provider.tinfoilPayerAccountId == account.accountId else {
+                spendingStatus = "Payer changed. Approve spending again."
+                return
+            }
+            guard provider.tinfoilGrantId != nil, provider.spendingRevoked != true else { return }
+            guard provider.managedBoundary == nil || provider.managedBoundary == scope.id else {
+                spendingStatus = "Payer or workspace changed. Approve again."
+                return
+            }
+            let row = try RelayGrantRecord.resolve(try await payer.grants(origin: origin), account: account,
+                payer: scope.signerNpub, agent: npub, workspace: scope.workspaceId, config: provider)
+            guard creditScope == key, !Task.isCancelled else { return }
+            canRenewSpending = true
+            if let until = provider.spendingUntil ?? row?.expiry, provider.spendingTerm != .forever {
+                spendingStatus = "Approved until " + until.formatted()
+            } else { spendingStatus = "Approved forever" }
         } catch {
-            relayError = error.localizedDescription
-            throw error
+            if creditScope == key, !Task.isCancelled {
+                canRenewSpending = (error as? SpendingFailure) == .expired
+                spendingStatus = error.localizedDescription
+            }
         }
     }
 
-    func setUpManagedPreview(model: AppModel, days: Int) async {
-        guard let client, let npub = agentNpub, let provider = state?.provider,
-              let scope = model.selectedWorkspaceBoundary, !busy else { return }
-        busy = true; defer { busy = false }
+    func changeSpending(_ term: SpendingTerm?, model: AppModel, key: String, expected: ProviderConfiguration) async {
+        guard let client, let state, let scope = model.selectedWorkspaceBoundary, !busy,
+              selectedAgent?.agentNpub == state.health.agentNpub, state.provider == expected,
+              scope.id + state.health.agentNpub == key else { return }
+        busy = true
+        defer { busy = false }
+        relayError = nil
         do {
-            try await provision(client, model: model, scope: scope, npub: npub, config: provider, days: days)
-            notice = "Managed preview grant created for \(days) days."
-        } catch { relayError = "Managed setup failed: \(Self.describe(error))" }
+            try await model.updateSpending(client, state: state, scope: scope, term: term)
+        } catch { relayError = error.localizedDescription }
         await refresh()
     }
 

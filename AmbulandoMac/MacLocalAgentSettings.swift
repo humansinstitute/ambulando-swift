@@ -369,26 +369,47 @@ struct MacLocalAgentSettingsSection: View {
         .id("\(state.health.agentNpub)-\(state.provider.managedCallLimit)")
         Text("Tool rounds and context summaries can each use another call. Changes apply to the next request. Usage is metered even with unlimited credit.")
             .font(.amb(.caption)).foregroundStyle(.secondary)
-        LabeledContent("Relay", value: agent.relayOrigin)
-        if let status = agent.relayStatus { Text(status).font(.amb(.caption)) }
-        if let account = agent.relayAccount {
-            LabeledContent("Available credit", value: account.unlimited ? "Unlimited" : account.availableDisplay)
-            LabeledContent("Relay admission", value: account.admissionState)
-            if account.admissionState != "ok" {
-                errorRow("The relay will refuse requests (\(account.admissionState)); it needs at least \(account.minimumDisplay ?? "its minimum") available. Test credit has to be allocated to your account; this build does not purchase credit.")
+        spendingControls(state)
+    }
+
+    @ViewBuilder private func spendingControls(_ state: LocalAgentStateSnapshot) -> some View {
+        let provider = state.provider
+        let key = (model.selectedWorkspaceBoundary?.id ?? "") + state.health.agentNpub
+        let currentCredit = agent.creditScope == key
+        let account = currentCredit ? agent.relayAccount : nil
+        LabeledContent("Paid by", value: "Owner (you)")
+        LabeledContent("Available credit", value: account.map { $0.unlimited ? "Unlimited" : $0.availableDisplay } ?? "Unavailable")
+            .task(id: key + (provider.tinfoilGrantId ?? "") + String(provider.spendingRevoked == true)) {
+                await agent.checkRelay(model: model)
             }
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let expired = provider.spendingUntil.map { $0 <= context.date } ?? false
+            let status = provider.spendingRevoked == true ? "Revoked" :
+                provider.tinfoilGrantId == nil ? "Off" : expired ? "Expired" :
+                (currentCredit ? agent.spendingStatus : nil) ?? "Checking…"
+            LabeledContent("Spending", value: status)
         }
+        if let account, account.admissionState != "ok" { errorRow("Check your credit balance. " + account.admissionState) }
         if let error = agent.relayError { errorRow(error) }
-        if state.provider.mode == .managedTinfoil, let grant = state.provider.tinfoilGrantId {
-            LabeledContent("Spending grant", value: shortNpub(grant))
-        } else {
-            Text("Unlimited access is checked automatically on selection and before each job. Prepaid access needs your approval.").font(.caption)
-        }
         HStack {
-            Button("Check relay and balance") { Task { await agent.checkRelay(model: model) } }
-            Button("Create 7-day spending grant") { Task { await agent.setUpManagedPreview(model: model, days: 7) } }
-                .disabled(agent.busy || !model.isUnlocked).accessibilityIdentifier("localAgent.managedGrant")
-        }
+            Button("Off") { Task { await agent.changeSpending(nil, model: model, key: key, expected: provider) } }
+                .disabled(provider.tinfoilGrantId == nil)
+            ForEach(SpendingTerm.allCases, id: \.self) { term in
+                Button(term.rawValue) { Task { await agent.changeSpending(term, model: model, key: key, expected: provider) } }
+            }
+        }.disabled(agent.busy || !model.isUnlocked)
+        HStack {
+            Button("Refresh credit") { Task { await agent.checkRelay(model: model) } }
+            if provider.tinfoilGrantId != nil {
+                if currentCredit, agent.canRenewSpending, provider.spendingRevoked != true {
+                    let term = provider.spendingTerm ?? .day
+                    Button("Renew · " + term.rawValue) {
+                        Task { await agent.changeSpending(term, model: model, key: key, expected: provider) }
+                    }
+                }
+                Button("Revoke spending", role: .destructive) { Task { await agent.changeSpending(nil, model: model, key: key, expected: provider) } }
+            }
+        }.disabled(agent.busy || !model.isUnlocked)
     }
 
     private func saveModel(_ state: LocalAgentStateSnapshot) {

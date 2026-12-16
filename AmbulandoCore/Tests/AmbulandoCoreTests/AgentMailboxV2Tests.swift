@@ -269,3 +269,62 @@ final class AgentMailboxV2Tests: XCTestCase {
         XCTAssertEqual(ownedOnly.sections, [.overview, .advanced])
     }
 }
+
+extension AgentMailboxV2Tests {
+    func testSpendingRequestIsSeparateScopedAndSingleUse() throws {
+        var host = try XCTUnwrap(Fixture.load().records["initial_snapshot"])
+        let authority = SHA256Hex.of("host authority")
+        host.spending = .init(payer: host.owner, state: "off", authority: authority, duration: nil,
+                              expiresAt: nil, request: nil)
+        var edit = try host.pending(after: "4", namespace: .v2)
+        edit.spendingRequest = .init(v: 1, duration: 86400, createdAt: 1000, owner: host.owner,
+                                     agent: host.agent, host: host.host, payer: host.owner, authority: authority,
+                                     request: edit.request, action: "approve", revision: "5")
+        let decoded = try JSONDecoder().decode(AccountAgent.self, from: JSONEncoder().encode(edit))
+        try decoded.validate(.v2)
+        XCTAssertTrue(decoded.acceptsSpending(snapshot: host, authority: authority, after: 4, now: 1179))
+        XCTAssertFalse(decoded.acceptsSpending(snapshot: host, authority: authority, after: 4, now: 1180))
+        XCTAssertFalse(decoded.acceptsSpending(snapshot: host, authority: authority, after: 4, now: 999))
+        XCTAssertFalse(decoded.acceptsSpending(snapshot: host, authority: authority, after: 5, now: 1000))
+        XCTAssertFalse(decoded.acceptsSpending(snapshot: host, authority: "changed", after: 4, now: 1000))
+        for field in [\AccountAgent.owner, \.agent, \.host, \.base, \.request, \.revision] {
+            var altered = decoded
+            altered[keyPath: field] = "changed"
+            XCTAssertFalse(altered.acceptsSpending(snapshot: host, authority: authority, after: 4, now: 1000))
+        }
+        var current = AgentMailbox.State()
+        current.records = [host.key: host, edit.key: edit]
+        let entry = try XCTUnwrap(OwnedAgentRoster.entries(legacy: .init(), current: current, currentKnown: true).first)
+        XCTAssertNil(entry.desired)
+        let profile = try entry.draft()
+        XCTAssertEqual(profile.revision, "6")
+        XCTAssertNil(profile.spendingRequest)
+        XCTAssertNil(profile.spending)
+    }
+}
+
+extension AgentMailboxV2Tests {
+    func testAndroidOwnerSpendingFixture() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("docs/fixtures/agents/spending-v2.json")
+        let fixture = try JSONDecoder().decode([String: AccountAgent].self, from: Data(contentsOf: url))
+        let snapshot = try XCTUnwrap(fixture["snapshot"])
+        let command = try XCTUnwrap(fixture["command"])
+        try snapshot.validate(.v2)
+        try command.validate(.v2)
+        let authority = try XCTUnwrap(snapshot.spending?.authority)
+        XCTAssertNil(snapshot.spending?.duration)
+        XCTAssertNil(snapshot.spending?.request)
+        XCTAssertTrue(command.acceptsSpending(snapshot: snapshot, authority: authority, after: 0, now: 1800000000))
+        XCTAssertFalse(command.acceptsSpending(snapshot: snapshot, authority: authority, after: 1, now: 1800000000))
+        XCTAssertFalse(command.acceptsSpending(snapshot: snapshot, authority: authority, after: 0, now: 1800000180))
+        var receipt = snapshot
+        receipt.revision = "2"
+        receipt.spending = .init(payer: snapshot.owner, state: "active", authority: String(repeating: "c", count: 64),
+                                 duration: 604800, expiresAt: 1800604800, request: command.request)
+        let decoded = try JSONDecoder().decode(AccountAgent.self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(decoded.spending, receipt.spending)
+        XCTAssertEqual(decoded.request, snapshot.request)
+    }
+}

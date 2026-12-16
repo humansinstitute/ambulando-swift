@@ -163,6 +163,12 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var tinfoilRelayOrigin: String?
     public var managedWorkspace: String?
     public var managedBoundary: String?
+    public var spendingGeneration: UUID?
+    public var spendingRevision: UInt64?
+    public var spendingReceipt: String?
+    public var spendingTerm: SpendingTerm?
+    public var spendingUntil: Date?
+    public var spendingRevoked: Bool?
     public var automaticGrant: Bool?
     public var tinfoilGrantId: String?
     public var tinfoilPayerAccountId: String?
@@ -215,6 +221,12 @@ public struct WorkspaceEnrollmentBinding: Codable, Sendable, Equatable, Identifi
     public var subscriptionId: String?
     public var trustedAuthors: [String]
     public var authorNonce: String?
+    public func sameAuthority(as other: Self) -> Bool {
+        var copy = self
+        copy.cursor = other.cursor
+        return copy == other
+    }
+
     public var cursor: String?
     public var cursorGap: String?
     public var enabled: Bool
@@ -358,5 +370,26 @@ public struct AuthorChange: Codable, Sendable {
         [["protocol", "ambulando-local-author-v1"], ["binding", binding.id], ["origin", binding.origin],
          ["workspace", binding.workspaceId], ["app", binding.appNpub], ["agent", binding.agentNpub],
          ["nonce", nonce], [allow ? "allow" : "revoke", author]]
+    }
+}
+
+public enum SpendingTerm: String, Codable, Sendable, CaseIterable {
+    case day = "24 hours", week = "7 days", threeWeeks = "21 days", forever = "Forever"
+
+    public func deadline(from now: Date) -> Date? {
+        switch self {
+        case .day: now.addingTimeInterval(86400)
+        case .week: now.addingTimeInterval(7 * 86400)
+        case .threeWeeks: now.addingTimeInterval(21 * 86400)
+        case .forever: nil
+        }
+    }
+}
+
+extension ProviderConfiguration {
+    public func permitsSpending(at now: Date) -> Bool {
+        guard spendingRevoked != true, tinfoilGrantId != nil else { return false }
+        if let spendingUntil { return now < spendingUntil }
+        return spendingTerm == .forever && automaticGrant == false
     }
 }

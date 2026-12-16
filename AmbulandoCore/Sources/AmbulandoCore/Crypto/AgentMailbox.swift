@@ -1,6 +1,43 @@
 import Foundation
 
 public struct AccountAgent: Codable, Identifiable, Sendable {
+    public struct Spending: Codable, Sendable, Equatable {
+        public let payer, state, authority: String
+        public let duration, expiresAt: Int?
+        public let request: String?
+
+        public init(payer: String, state: String, authority: String, duration: Int?, expiresAt: Int?, request: String?) {
+            self.payer = payer
+            self.state = state
+            self.authority = authority
+            self.duration = duration
+            self.expiresAt = expiresAt
+            self.request = request
+        }
+    }
+
+    public struct SpendingRequest: Codable, Sendable {
+        public let v, duration, createdAt: Int
+        public let owner, agent, host, payer, authority, request, action, revision: String
+    }
+
+    public var spending: Spending?
+    public var spendingRequest: SpendingRequest?
+
+    public func acceptsSpending(snapshot: Self, authority: String, after: UInt64, now: Int) -> Bool {
+        guard let change = spendingRequest, change.v == 1, status == "pending", key == profileKey,
+              let number = UInt64(revision), number > after, revision == change.revision,
+              owner == snapshot.owner, owner == change.owner, owner == change.payer,
+              agent == snapshot.agent, agent == change.agent, host == snapshot.host, host == change.host,
+              snapshot.status != "offline", base == snapshot.base, snapshot.spending?.payer == owner,
+              snapshot.spending?.authority == authority, change.authority == authority,
+              UUID(uuidString: request) != nil, request == change.request,
+              change.createdAt <= now, change.createdAt > now - 180,
+              ["approve", "renew", "revoke"].contains(change.action),
+              [0, 86400, 604800, 1814400].contains(change.duration) else { return false }
+        return true
+    }
+
     public var v = 1
     public var owner, key, revision, host, agent, name, displayName, about, instructions, base, status, request, machine: String
     /// `s_` host snapshot and receipt, in both namespaces.
@@ -34,6 +71,8 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
     /// A v1 `e_` edit, or with `.v2` the agent's `p_` desired profile targeting this snapshot's host.
     public func pending(after previous: String, namespace: AgentMailbox.Namespace = .v1) throws -> Self {
         var edit = self
+        edit.spending = nil
+        edit.spendingRequest = nil
         edit.key = pendingKey(namespace)
         edit.revision = try Self.next(previous)
         edit.request = UUID().uuidString.lowercased()

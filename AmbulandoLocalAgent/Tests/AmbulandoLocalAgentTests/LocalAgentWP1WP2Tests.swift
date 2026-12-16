@@ -606,6 +606,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
             tinfoilGrantId: UUID().uuidString.lowercased()
         )
         config.managedCallLimit = capped ? 1 : 12
+        config.spendingUntil = Date().addingTimeInterval(3600)
         try await engine.setProviderConfig(config)
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
@@ -659,10 +660,12 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         """.write(to: fixture, atomically: true, encoding: .utf8)
         let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
-        try await engine.setProviderConfig(ProviderConfiguration(
+        var authorized = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture", tinfoilRelayOrigin: "http://127.0.0.1:1",
             tinfoilGrantId: UUID().uuidString.lowercased()
-        ))
+        )
+        authorized.spendingUntil = Date().addingTimeInterval(3600)
+        try await engine.setProviderConfig(authorized)
         let job = try await engine.runLocalFolderTask(prompt: "idle", folderPath: root.path)
         XCTAssertEqual(job.status, "failed")
         XCTAssertEqual(job.errorCode, "worker_idle_timeout")
@@ -687,10 +690,12 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         }
         let paths = PiDurablePaths(nodeExecutable: runtime.nodeExecutable, workerScript: fixture, hostPrivateRoot: host)
         let engine = try LocalAgentHostEngine(privateRoot: host, secretStore: InMemorySecretStore(), piPaths: paths)
-        try await engine.setProviderConfig(ProviderConfiguration(
+        var authorized = ProviderConfiguration(
             mode: .managedTinfoil, modelId: "fixture-alternate-model", tinfoilRelayOrigin: relay.baseURL,
             tinfoilGrantId: UUID().uuidString.lowercased()
-        ))
+        )
+        authorized.spendingUntil = Date().addingTimeInterval(3600)
+        try await engine.setProviderConfig(authorized)
         let work = root.appendingPathComponent("work")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let job = try await engine.runLocalFolderTask(prompt: "test-private-prompt", folderPath: work.path)
@@ -760,12 +765,14 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         let workDir = root.appendingPathComponent("work", isDirectory: true)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host-private"), secretStore: secrets)
-        try await engine.setProviderConfig(ProviderConfiguration(
+        var authorized = ProviderConfiguration(
             mode: .managedTinfoil,
             modelId: "llama3-3-70b",
             tinfoilRelayOrigin: mockRelay.baseURL,
             tinfoilGrantId: grantId
-        ))
+        )
+        authorized.spendingUntil = Date().addingTimeInterval(3600)
+        try await engine.setProviderConfig(authorized)
 
         let job = try await engine.runLocalFolderTask(prompt: "Hello managed Tinfoil", folderPath: workDir.path)
         XCTAssertTrue(mockRelay.requests.contains { $0.method == "GET" })

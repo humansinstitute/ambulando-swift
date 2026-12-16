@@ -98,12 +98,13 @@ public enum OwnedAgentRoster {
             let legacyDrafts = legacy.queued.values.filter { $0.agent == agent }.sorted { $0.request < $1.request }
             if let hosts = v2[agent]?.sorted(by: { $0.host < $1.host }), let host = hosts.first {
                 let key = AccountAgent.profileKey(agent: agent)
-                let desired = current.records[key]
+                let record = current.records[key]
+                let desired = record?.spendingRequest == nil ? record : nil
                 let queued = current.queued[key]
                 var entry = OwnedAgentEntry(agent: agent, snapshot: host, hosts: hosts, namespace: .v2,
                                             seen: current.seen[host.id], desired: desired, queued: queued,
                                             legacyQueued: legacyDrafts, status: .upToDate, block: nil,
-                                            previousRevision: desired?.revision ?? "0")
+                                            previousRevision: record?.revision ?? "0")
                 let target = desired.flatMap { value in hosts.first { $0.host == value.host } }
                 entry.status = status(snapshot: target ?? host, desired: desired, queued: queued,
                                       staleTarget: desired != nil && target == nil)

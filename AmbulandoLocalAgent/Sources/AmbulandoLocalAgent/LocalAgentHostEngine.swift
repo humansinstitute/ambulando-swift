@@ -312,6 +312,15 @@ public actor LocalAgentHostEngine {
         return revoked
     }
 
+    func replaceProvider(_ update: ProviderUpdate) throws {
+        let current = try db.listBindings()
+        guard try db.providerConfig() == update.expected, current.count == update.bindings.count,
+              update.bindings.allSatisfy({ original in current.contains { $0.sameAuthority(as: original) } }) else {
+            throw LocalAgentError.message("Agent authority changed. Refresh and try again.")
+        }
+        try setProviderConfig(update.next)
+    }
+
     public func setProviderConfig(_ config: ProviderConfiguration) throws {
         try db.setProviderConfig(config)
         db.log("info", category: "provider", "Provider mode set to \(config.mode.rawValue) (\(config.modelId)).")
@@ -876,7 +885,7 @@ public actor LocalAgentHostEngine {
         managedAnswer = answer
     }
 
-    private func authorize(_ job: LocalAgentJob, _ config: ProviderConfiguration) async throws -> ProviderConfiguration {
+    func authorize(_ job: LocalAgentJob, _ config: ProviderConfiguration) async throws -> ProviderConfiguration {
         while managedChallenge != nil { try await Task.sleep(for: .milliseconds(100)) }
         let binding = try db.listBindings().first { $0.id == job.bindingId && $0.enabled }
         guard job.bindingId.isEmpty || binding != nil else { throw LocalAgentError.message("Workspace access unavailable.") }
@@ -891,9 +900,9 @@ public actor LocalAgentHostEngine {
             if let answer = managedAnswer, answer.nonce == request.nonce {
                 if let failure = answer.failure { throw LocalAgentError.message(failure) }
                 guard let next = answer.provider, next.mode == .managedTinfoil,
-                      next.modelId == config.modelId, next.tinfoilGrantId != nil,
+                      next.modelId == config.modelId, next.permitsSpending(at: Date()),
                       try db.providerConfig() == config,
-                      try binding.map({ try db.listBindings().contains($0) }) ?? true else {
+                      try binding.map({ original in try db.listBindings().contains { $0.sameAuthority(as: original) } }) ?? true else {
                     throw LocalAgentError.message("Agent settings changed. Try again.")
                 }
                 if next != config { try setProviderConfig(next) }
@@ -960,15 +969,16 @@ public actor LocalAgentHostEngine {
             if job.kind == "local", let path = explicitWorkDir, !folders.contains(where: { $0.canonicalPath == path }) {
                 throw LocalAgentError.message("The selected folder is no longer available.")
             }
+            let initialBinding = try db.listBindings().first { $0.id == job.bindingId }
             func bindingAvailable() throws -> Bool {
                 if job.bindingId.isEmpty { return true }
-                return try db.listBindings().contains { $0.id == job.bindingId && $0.enabled && $0.agentNpub == identity.npub }
+                guard let initialBinding, initialBinding.enabled, initialBinding.agentNpub == identity.npub else { return false }
+                return try db.listBindings().contains { $0.sameAuthority(as: initialBinding) }
             }
             guard try bindingAvailable() else { throw LocalAgentError.message("Workspace access unavailable.") }
             let internet = try db.internetGrant()
             let (workDir, prompt) = try sessionContext(job.prompt, explicitWorkDir: explicitWorkDir, folders: folders, metadata: metadata)
-            let originalProvider = try db.providerConfig()
-            var provider = originalProvider
+            var provider = try db.providerConfig()
 
             let cli: BYOCLIKind? = provider.mode == .byoCLISDK ? provider.cliKind ?? .claudeCode : nil
             db.recordRuntime(.init(stage: .job, reason: .started, provider: provider.mode, cli: cli))
@@ -989,7 +999,7 @@ public actor LocalAgentHostEngine {
                         var permit = ticket.signal.stream.makeAsyncIterator()
                         guard await permit.next() != nil else { throw CancellationError() }
                         try Task.checkCancellation()
-                        guard try bindingAvailable(), try db.providerConfig() == originalProvider,
+                        guard try bindingAvailable(), try db.providerConfig() == provider, provider.permitsSpending(at: Date()),
                               try db.folderGrants() == folders, try db.internetGrant() == internet else {
                             throw LocalAgentError.message("Agent access changed while waiting.")
                         }

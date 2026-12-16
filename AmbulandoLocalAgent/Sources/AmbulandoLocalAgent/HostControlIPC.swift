@@ -341,6 +341,11 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.setFolderGrants(grants)
                 return (200, encodeJSON(grants))
 
+            case ("POST", "/v1/provider/replace"):
+                let update = try decoder.decode(ProviderUpdate.self, from: body)
+                try await engine.replaceProvider(update)
+                return (200, encodeJSON(update.next))
+
             case ("POST", "/v1/provider"):
                 let cfg = try decoder.decode(ProviderConfiguration.self, from: body)
                 try await engine.setProviderConfig(cfg)
@@ -555,9 +560,15 @@ public actor LocalAgentHostClient {
         try await send("GET", path: "/v1/managed-access", as: ManagedChallenge?.self)
     }
 
+    private func encodeProvider<T: Encodable>(_ payload: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(payload)
+    }
+
     public func answer(_ challenge: ManagedChallenge, provider: ProviderConfiguration?, failure: String?) async throws {
         let reply = ManagedAnswer(nonce: challenge.nonce, provider: provider, failure: failure)
-        _ = try await send("POST", path: "/v1/managed-access", body: JSONEncoder().encode(reply), as: Bool.self)
+        _ = try await send("POST", path: "/v1/managed-access", body: encodeProvider(reply), as: Bool.self)
     }
 
     public func state() async throws -> LocalAgentStateSnapshot {
@@ -570,8 +581,15 @@ public actor LocalAgentHostClient {
         _ = try await send("POST", path: "/v1/permissions/folders", body: try encoder.encode(grants), as: [FolderGrant].self)
     }
 
+    public func replaceProvider(_ next: ProviderConfiguration, expected: ProviderConfiguration,
+                                bindings: [WorkspaceEnrollmentBinding]) async throws {
+        let update = ProviderUpdate(expected: expected, next: next, bindings: bindings)
+        _ = try await send("POST", path: "/v1/provider/replace", body: try encodeProvider(update),
+                           as: ProviderConfiguration.self)
+    }
+
     public func setProvider(_ config: ProviderConfiguration) async throws {
-        _ = try await send("POST", path: "/v1/provider", body: try JSONEncoder().encode(config), as: ProviderConfiguration.self)
+        _ = try await send("POST", path: "/v1/provider", body: try encodeProvider(config), as: ProviderConfiguration.self)
     }
 
     public func updateClaudeToken(_ token: String?) async throws {
@@ -629,3 +647,8 @@ public actor LocalAgentHostClient {
 
 private struct AvatarAuthorization: Codable { let npub: String; let hash: String }
 private struct ProfileRead: Codable { let profile: LocalAgentProfile? }
+
+struct ProviderUpdate: Codable, Sendable {
+    let expected, next: ProviderConfiguration
+    let bindings: [WorkspaceEnrollmentBinding]
+}

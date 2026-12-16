@@ -395,6 +395,9 @@ struct MacCreateAgentSheet: View {
                     LabeledContent("Subscription token", value: subscription == nil ? "None entered" : "Save for this agent")
                 }
                 if let cli { Text(cli.accessNotice) }
+                LabeledContent("Paid by", value: "Owner (you)")
+                Text("Spending starts off. Allow access to your shared credit in Model access.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("The agent can read AGENTS.md and installed skills here. Review workspace enrolment, trusted authors, folders and internet access in Access after creation.")
             } else {
                 VStack(alignment: .leading, spacing: 4) {
