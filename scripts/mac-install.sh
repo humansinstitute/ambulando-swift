@@ -113,6 +113,11 @@ print_dpk_setup_hint() {
 
 [[ $(uname -s) == Darwin ]] || fail "macOS is required."
 mkdir -p "$ROOT/build"
+# Local and universal installs share staging paths and the board editor.
+zmodload zsh/system
+touch "$ROOT/build/.mac-install.lock"
+zsystem flock -t 0 -f installer_fd "$ROOT/build/.mac-install.lock" \
+    || fail "Another Mac installer is running in this checkout."
 
 xcode_out=$(xcodebuild -version 2>&1) || {
     print -u2 "$xcode_out"
@@ -302,6 +307,24 @@ print "    This takes several minutes, longer the first time. To watch it: tail 
 typeset -a local_settings=()
 if (( local_only )); then
     local_settings=(SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO "ARCHS=$archs_requested")
+fi
+# Rescanning C inputs alone can leave Xcode treating absent PCMs as built.
+# Match the previous failure in this derived-data tree before invalidating
+# only its incremental build database. Never retry a failed build in a loop.
+intermediates=$DERIVED/Build/Intermediates.noindex
+build_db=$intermediates/XCBuildData/build.db
+if [[ -f $LOG && -f $build_db && ${build_db:A} == "$build_db" ]]; then
+    for scan in "$intermediates"/ExplicitPrecompiledModules/*.scan(N.); do
+        pcm=${scan:r}.pcm
+        [[ ! -e $pcm ]] || continue
+        grep -qF "fatal error: module file '$pcm' not found" "$LOG" || continue
+        if /usr/sbin/lsof -t "$build_db" >/dev/null 2>&1 || [[ -e $build_db-wal || -e $build_db-journal ]]; then
+            fail "Release build database may be in use. Wait for the other build to finish."
+        fi
+        print "==> Rebuilding Xcode's dependency database for missing ${pcm:t}"
+        rm "$build_db"
+        break
+    done
 fi
 build_rc=0
 xcodebuild -skipPackagePluginValidation -project Ambulando.xcodeproj -scheme AmbulandoMac -configuration Release \

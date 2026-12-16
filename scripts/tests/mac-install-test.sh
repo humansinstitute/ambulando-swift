@@ -396,6 +396,36 @@ start() { CASE=$1; STUB_ENV=("${@:2}"); setup "$CASE"; print -r -- "- $CASE" }
 # The xcodebuild stub sources this to create the built app.
 functions write_app > "$WORK/write_app.zsh"
 
+# A stale incremental database is discarded only for this matching missing PCM.
+for scenario in missing restored unrelated busy; do
+    start "pcm-$scenario" STUB_BUILD=noerror
+    enable_valid_dpk
+    tree=${ROOT:A}/build/mac-release/Build/Intermediates.noindex
+    db=$tree/XCBuildData/build.db
+    module=$tree/ExplicitPrecompiledModules/_Builtin_stddef-ABC
+    mkdir -p "${db:h}" "${module:h}"
+    touch "$db" "$module.scan" "$tree/keep"
+    diagnostic="fatal error: module file '$module.pcm' not found: module file not found"
+    case $scenario in
+        restored) touch "$module.pcm" ;;
+        unrelated) diagnostic="fatal error: module file '/elsewhere/Other.pcm' not found" ;;
+        busy) touch "$db-journal" ;;
+    esac
+    print -r -- "$diagnostic" > "$ROOT/build/mac-release.log"
+    run --no-open
+    check "preserves other intermediates" [ -f "$tree/keep" ]
+    if [[ $scenario == missing ]]; then
+        check "invalidates stale database" [ ! -e "$db" ]
+        check "runs build once" [ "$(grep -c 'xcodebuild -skipPackagePluginValidation' "$T/calls")" = 1 ]
+    else
+        check "keeps database" [ -f "$db" ]
+    fi
+    if [[ $scenario == busy ]]; then
+        check "stops before compilation" not called "xcodebuild -skipPackagePluginValidation"
+        check "preserves diagnostic" grep -qF "$diagnostic" "$ROOT/build/mac-release.log"
+    fi
+done
+
 # 1. The laptop report: a build failure whose log has no "error:" line used to exit silently after "Building".
 start build-fails-without-error-text STUB_BUILD=noerror
 enable_valid_dpk
