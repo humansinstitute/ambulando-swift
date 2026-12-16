@@ -237,6 +237,7 @@ public actor PiDurableRunner {
         internetGrant: InternetPermissionGrant,
         provider: ProviderConfiguration,
         routineOnly: Bool = false,
+        confineWritesToGrants: Bool = false,
         instructions: String? = nil,
         history: [[String: String]] = [],
         onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
@@ -259,10 +260,16 @@ public actor PiDurableRunner {
         }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()
         let readOnlyPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
+        // Unattended sessions may write only to this run's scratch and read-write grants,
+        // including through bash and its subprocesses.
+        let writeRoots = confineWritesToGrants
+            ? [scratch.path] + folders.filter { $0.mode == .readWrite }.map(\.canonicalPath)
+            : nil
         let profile = MinimalKernelPolicy.seatbeltProfile(
             internetAllowed: internetAllowedNow,
             readOnlyFolders: readOnlyPaths,
-            hostPrivateRoot: paths.hostPrivateRoot.path
+            hostPrivateRoot: paths.hostPrivateRoot.path,
+            writeRoots: writeRoots
         )
 
         try Task.checkCancellation()

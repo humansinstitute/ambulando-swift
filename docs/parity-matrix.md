@@ -301,6 +301,11 @@ run history. `mention:routine:<id>` opens the Routine. Editions match the shared
 canonical v6 fixture used by the agent CLI and Android. Approval rules are
 unchanged: the author cannot approve their own edition. Android follows on its own
 task. iPhone and web are pending parity.
+Mac 325 confines every unattended Pi Routine write, including bash, to read-write
+grants at kernel level. Real-sandbox tests cover Pi, Claude Code and Codex sessions
+in a synthetic workspace. Limitations shared with chat are listed in
+[Routine on Mac](routine-mac.md#supported-bounds). Android hosts have no local agent
+sandbox and are unaffected.
 
 ## CLI host bridge for local agents (Mac 321)
 

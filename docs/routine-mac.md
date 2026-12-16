@@ -96,6 +96,32 @@ remain in history. No local schedule change revokes a server binding.
   passed as data. The final reply becomes `<step>.result`; a JSON object with
   `result` and `data` is still accepted. Explicit
   `provider: "apple_on_device"` selects Foundation Models on macOS 26.
+- Unattended session sandbox, verified by `RoutineSandboxTests` under the real
+  `sandbox-exec` profile in a synthetic workspace:
+  - A Routine session is never wider than the same agent's chat job. Pi drops
+    unrestricted local execution. The Routine bridge signs only the base agent
+    routes for its own workspace; CLI read routes, record sync and other
+    workspaces are refused.
+  - Every provider gets kernel denial of writes to read-only grants and of
+    reads and writes to the host private root, Keychains and the identity vault.
+  - Pi tools read and write only explicit grants. The kernel confines every Pi
+    write, including bash, to read-write grants and the run's scratch directory.
+    With internet off, outbound sockets fail with `EPERM`. Without folder grants,
+    any tool attempt blocks and fails the step, even if the agent has internet.
+  - Codex launches are kernel-confined to the workspace, read-write grants and
+    temporary or Codex state directories.
+  - Known limitations, shared with chat:
+    - The kernel profile allows reads by default, so bash in Pi or a CLI can
+      read unprotected files outside grants.
+    - Claude Code writes outside grants are limited only by its own permission
+      mode, unless an approved subscription launch adds write roots. Unattended
+      CLI tools ("approve all") remove that limit.
+    - Installed CLIs always keep network access to reach their providers; the
+      agent's internet grant governs only Pi.
+    - Seatbelt treats this Mac's own addresses as local, so services listening
+      on the Mac stay reachable while internet is off.
+    - Mapped inputs are untrusted data that can steer a tool-capable agent.
+      Only a reviewer other than the edition's creator can approve it.
 - A read action has `kind`, target UUID, positive row `revision`, optional
   `whenTrue` boolean input name and exactly the matching permission
   (`document.read`, `html_artefact.read`, `napplet.read` or `file_data.read`).

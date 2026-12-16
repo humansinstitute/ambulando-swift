@@ -1718,7 +1718,8 @@ extension LocalAgentHostEngine {
             }
             guard let runner = makeWorkers().pi else { throw RoutineError.profileUnavailable }
             var scoped = original
-            // Always restrict Pi file/folder access strictly to explicit folderGrants.
+            // Pi tools read and write only explicit folder grants; the kernel additionally confines
+            // every write, including bash, to read-write grants and the run's scratch directory.
             scoped.unrestrictedLocalExecution = false
             let noFolders = folders.isEmpty
             let effectiveInternet = noFolders ? InternetPermissionGrant() : internet
@@ -1735,6 +1736,7 @@ extension LocalAgentHostEngine {
                     internetGrant: effectiveInternet,
                     provider: scoped,
                     routineOnly: noFolders,
+                    confineWritesToGrants: true,
                     instructions: instructions
                 )
             } onCancel: { Task { await runner.cancelActive() } }

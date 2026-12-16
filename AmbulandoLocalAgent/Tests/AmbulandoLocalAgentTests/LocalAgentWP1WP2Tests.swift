@@ -6,7 +6,7 @@ import XCTest
 
 // MARK: - Lightweight Local HTTP Test Server (NWListener, supports fake OpenAI/Tinfoil/NStack)
 
-private final class LocalHTTPTestServer: @unchecked Sendable {
+final class LocalHTTPTestServer: @unchecked Sendable {
     struct RecordedRequest: Sendable {
         let method: String
         let pathAndQuery: String
