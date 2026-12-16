@@ -290,6 +290,10 @@ public final class LocalAgentDatabase: @unchecked Sendable {
     }
 
     public func setProviderConfig(_ config: ProviderConfiguration) throws {
+        if config.mode == .byoCLISDK, let path = config.cliExecutablePath,
+           CLIExecutablePath.validated(path) != path {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         try saveJSON(config, key: "provider_config")
     }
 

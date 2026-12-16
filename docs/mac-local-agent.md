@@ -164,9 +164,11 @@ Activity shows when Codex launches. If no turn or work event arrives within 90 s
 
 Run `swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests` for local regression checks. To also send one arithmetic prompt using the signed-in CLI (normal provider usage applies), prefix the command with `AMBULANDO_TEST_CODEX="$(command -v codex)"`.
 
-### CLI discovery on Mac (build 272)
+### CLI discovery on Mac (build 312)
 
-In **Model access**, select a CLI and use **Choose executable…** to pin a trusted launcher for this agent. Press ⇧⌘G in the picker to enter a hidden path such as `~/.nvm/versions/node/v20.19.2/bin/claude`. If that file moves, choose it again or select **Use automatic discovery**. Changing CLI clears the pin.
+In **Model access**, select **Installed CLI** and choose the CLI. Type or paste an absolute path or a path starting with `~/`, such as `~/.bun/bin/codex`. Suggestions include hidden folders. Click a suggestion or use its displayed ⌥⌘ number shortcut. **Browse…** also shows hidden files by default.
+
+Press Return or click **Save path** to pin a trusted executable for this agent. A symlink keeps its original path. Invalid paths leave the current setting unchanged. If that file moves, choose it again or select **Use automatic discovery**. Changing CLI clears the pin.
 
 The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.bun/bin` and the OpenCode-specific location before checking `~/.nvm/versions/node/vMAJOR.MINOR.PATCH/bin` in descending numeric order. It puts the launcher directory first on its restricted PATH when it contains an executable Node runtime. It does not load shell profiles.
 

@@ -295,25 +295,14 @@ struct MacLocalAgentSettingsSection: View {
                         await agent.updateClaudeToken(token, for: state.health.agentNpub)
                     }.id(state.health.agentNpub).disabled(agent.busy)
                 }
-                LabeledContent("Executable", value: provider.cliExecutablePath ?? "Automatic")
-                HStack {
-                    Button("Choose executable…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = false
-                        panel.resolvesAliases = false
-                        panel.message = "Choose a trusted \(selected.title) executable. Press ⇧⌘G to enter a hidden path."
-                        guard panel.runModal() == .OK, let url = panel.url else { return }
-                        var next = provider
-                        next.cliKind = selected
-                        next.cliExecutablePath = url.path
-                        Task { await agent.setProvider(next, for: state.health.agentNpub) }
-                    }
-                    Button("Use automatic discovery") {
-                        var next = provider
-                        next.cliExecutablePath = nil
-                        Task { await agent.setProvider(next, for: state.health.agentNpub) }
-                    }.disabled(provider.cliExecutablePath == nil)
+                CLIPathEditor(kind: selected, saved: provider.cliExecutablePath) { path in
+                    var next = provider
+                    next.cliKind = selected
+                    next.cliExecutablePath = path
+                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
                 }
+                .id("\(state.health.agentNpub):\(selected.rawValue):\(provider.cliExecutablePath ?? "")")
+                .disabled(agent.busy)
                 if !state.installedCLIs.contains(selected) {
                     Text("\(selected.title) executable unavailable. Choose an executable or check the installation.")
                         .font(.amb(.caption)).foregroundStyle(Amb.destructive)
@@ -890,6 +879,89 @@ private struct ManagedCallEditor: View {
         if parsed == nil {
             Text("Enter a positive whole number up to 9007199254740991. Current limit is \(String(value)).")
                 .foregroundStyle(Amb.destructive)
+        }
+    }
+}
+
+private struct CLIPathEditor: View {
+    let kind: BYOCLIKind
+    let saved: String?
+    let save: (String?) -> Void
+    @State private var draft = ""
+    @State private var matches: [String] = []
+    @State private var invalid = false
+    @State private var pending: String?
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        LabeledContent("Current executable", value: saved ?? "Automatic")
+        TextField("Executable", text: $draft, prompt: Text("/path/to/tool or ~/.bun/bin/tool"))
+            .focused($editing)
+            .onAppear { draft = saved ?? "" }
+            .onChange(of: draft) {
+                pending = nil
+                invalid = false
+                matches = []
+            }
+            .onSubmit { pending = draft }
+            .task(id: pending) {
+                guard let input = pending else { return }
+                let result = await Task.detached { CLIExecutablePath.validated(input) }.value
+                guard !Task.isCancelled, input == draft else { return }
+                pending = nil
+                guard let path = result else { invalid = true; return }
+                invalid = false
+                editing = false
+                draft = path
+                if path != saved { save(path) }
+            }
+            .onKeyPress(.tab) {
+                guard let first = matches.first else { return .ignored }
+                draft = first
+                return .handled
+            }
+            .task(id: editing ? draft : "") {
+                guard editing, !draft.isEmpty else { matches = []; return }
+                let input = draft
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                let lookup = Task.detached(priority: .userInitiated) { CLIExecutablePath.completions(input) }
+                let results = await withTaskCancellationHandler {
+                    await lookup.value
+                } onCancel: { lookup.cancel() }
+                if !Task.isCancelled, draft == input { matches = results }
+            }
+        if editing, !matches.isEmpty {
+            VStack(alignment: .leading) {
+                ForEach(Array(matches.enumerated()), id: \.offset) { index, path in
+                    Button {
+                        draft = path
+                        editing = true
+                    } label: {
+                        Text("⌥⌘\(index + 1)  \(path)").lineLimit(1).truncationMode(.middle)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: [.option, .command])
+                }
+            }.buttonStyle(.link)
+        }
+        if invalid {
+            Text("Enter an executable file starting with / or ~/. Check the path and execute permission.")
+                .font(.amb(.caption)).foregroundStyle(Amb.destructive)
+        }
+        HStack {
+            Button("Browse…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = false
+                panel.showsHiddenFiles = true
+                panel.resolvesAliases = false
+                panel.message = "Choose a trusted \(kind.title) executable."
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                draft = url.path
+            }
+            Button("Save path") { pending = draft }.disabled(draft.isEmpty || draft == saved || pending != nil)
+            Button("Use automatic discovery") {
+                draft = ""
+                if saved != nil { save(nil) }
+            }.disabled(saved == nil && draft.isEmpty)
         }
     }
 }
