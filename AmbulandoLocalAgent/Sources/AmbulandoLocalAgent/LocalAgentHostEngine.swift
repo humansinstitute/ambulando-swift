@@ -836,6 +836,7 @@ public actor LocalAgentHostEngine {
         if let bound, let url = URL(string: bound.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
             var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [bound.workspaceId])
             policy.allowsCLIReadRoutes = true
+            policy.allowsCLIRecordSync = true
             sign = .init(identity: identity, policy: policy)
         }
         return launchBridge.open(context: context, agentId: agentKey, agentNpub: identity.npub, sign: sign) {

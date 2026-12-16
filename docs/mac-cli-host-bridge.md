@@ -1,4 +1,4 @@
-# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–322)
+# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–323)
 
 When Agent Host runs a local agent job with an **Installed CLI** (Claude Code, Codex,
 OpenCode or Antigravity), the standalone `ambulando-cli` inside that job can act as
@@ -94,7 +94,22 @@ The request is `{method, url, body_sha256, created_at}` and the response is
   - `/files/{id}` and `/files/{id}/object`
 
   Each `{id}` must be a lowercase UUID. The helper's own requests do not use this set.
-  Other routes, including approvals, search, record-sync and storage, return `operation_denied`.
+- From Mac build 323, bridge sessions also permit the CLI's own Tower record-sync protocol v2 cache
+  client (`core/remote-sync.mjs`). Every request must carry `protocol_version=2` and nothing broader:
+
+  | Operation | Method and path under `/record-sync` | Query and body |
+  |---|---|---|
+  | Register | `POST /clients/{client}` | Only `protocol_version`. `body_sha256` must be the SHA-256 of an empty body. |
+  | Page | `GET` (no subpath) | `client_id` is required. Optional `cursor` is a lowercase UUID, and `limit` is 1–200. Nothing else is allowed and there is no payload. |
+  | Acknowledge | `POST /clients/{client}/ack` | Only `protocol_version`, with a payload. |
+  | Checkpoint | `GET /clients/{client}` | Only `protocol_version`, with no payload. |
+  | Retire | `DELETE /clients/{client}` | Only `protocol_version`, with no payload. |
+
+  `{client}` and `client_id` are lowercase UUIDs other than the nil UUID. Query names cannot repeat, and
+  values cannot be percent-encoded. Tower keys record clients by workspace and actor, so these calls reach
+  only the agent's own cache checkpoints. Priority, repair, repair-manifest, context, adoption, large-record
+  chunks, the legacy `/sync` feed and protocol v1 stay denied, as they do for the helper's own requests.
+- Other routes, including approvals, search and storage, return `operation_denied`.
 - `body_sha256` is 64 lowercase hex characters. It is required for POST, PUT and PATCH, including the SHA-256 of an empty body.
 - `created_at` is an integer within 60 seconds of the helper clock.
 
@@ -129,7 +144,19 @@ swift test --package-path AmbulandoLocalAgent --filter HostLaunchBridgeTests
 # Interop with the CLI adapter (opt-in):
 AMBULANDO_TEST_CLI_HOST_MODULE=<cli package>/core/host.mjs AMBULANDO_TEST_NODE="$(command -v node)" \
   swift test --package-path AmbulandoLocalAgent --filter cliAdapterInterop
+# Real `ambulando sync` inside two sandboxed jobs, against the CLI repo's loopback NStack double (opt-in):
+AMBULANDO_TEST_CLI_ROOT=<cli package> AMBULANDO_TEST_NODE="$(command -v node)" \
+  swift test --package-path AmbulandoLocalAgent --filter cliRecordSyncInterop
 ```
+
+The record-sync interop runs `host status`, `sync` and `sync status` in two jobs. The first job registers
+and pages a snapshot and a delta. The second resumes from the committed cursor without registering again.
+The test then Schnorr-verifies every captured request as the agent with the app header. It reads the
+store's read-only SQL views and checks the scopes, channels, threads, messages, tasks and sync state,
+including an applied delete. It checks that the device npub and fingerprint match the pinned Routine
+installation key in both sessions. It also checks that repair, priority, protocol v1 and a register with a
+body are refused end to end. `ambulando query` itself is refused inside bridge jobs by the CLI router, so
+the SQL check uses the store's `queryDatabase` directly.
 
 The suite covers a real socket and a sandboxed helper-launched CLI whose child process uses the
 bridge. It also covers non-descendant and reused-pid peers, job and binding revocation, origin,
@@ -138,7 +165,8 @@ workspace and route denials, exact event tags and device-key reuse.
 ## Not covered
 
 - Pi Durable jobs, which already use typed host tools.
-- CLI routes beyond the read set above: approvals, search, record-sync, storage upload, edit leases and document or file writes. Widen it only with an explicit route list.
+- CLI routes beyond the read and record-sync sets above: approvals, search, storage upload, edit leases and document or file writes. Widen it only with an explicit route list.
+- Live record-sync against a real Tower workspace. The interop uses the CLI repo's NStack double, which does not verify Schnorr signatures itself; the test verifies them separately.
 - Publishing agent-to-device registration to NStack.
 - Claude subscription-token launches, which block shell tools, so the CLI cannot run there.
 - Live use on a MacBook. That needs a signed install and an enrolled workspace.

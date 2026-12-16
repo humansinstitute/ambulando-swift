@@ -29,12 +29,15 @@ struct HostLaunchBridgeTests {
             try? FileManager.default.removeItem(at: dir)
         }
 
-        func lease(bound: Bool = true, authorized: @escaping @Sendable () -> Bool = { true }) throws -> HostLaunchBridge.Lease {
+        func lease(bound: Bool = true, origin: String = HostLaunchBridgeTests.origin,
+                   authorized: @escaping @Sendable () -> Bool = { true }) throws -> HostLaunchBridge.Lease {
             let context = HostBridgeContext(origin: bound ? origin : nil, workspace_id: bound ? workspace : nil,
                                             app_npub: bound ? app : nil, channel_id: channel, thread_id: thread,
                                             job_id: UUID().uuidString.lowercased(), job_kind: bound ? "chat" : "local")
-            var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+            let normalized = try AgentSigningPolicy.normalizedOrigin(URL(string: origin)!)
+            var policy = AgentSigningPolicy(allowedNStackOrigins: [normalized], allowedWorkspaces: [workspace])
             policy.allowsCLIReadRoutes = true
+            policy.allowsCLIRecordSync = true
             let sign = bound ? HostLaunchBridge.Signer(identity: identity, policy: policy) : nil
             return try #require(bridge.open(context: context, agentId: "primary", agentNpub: identity.npub,
                                             sign: sign, authorized: authorized))
@@ -184,7 +187,7 @@ struct HostLaunchBridgeTests {
         let denied = [
             ("POST", "/scopes"), ("PATCH", "/docs/\(id)"), ("DELETE", "/files/\(id)"), ("POST", "/threads/\(id)"),
             ("GET", "/scopes/not-a-uuid/channels"), ("GET", "/docs/\(id.uppercased())"), ("GET", "/docs/\(id)/body/extra"),
-            ("GET", "/scopes/\(id)/members"), ("GET", "/approvals"), ("GET", "/search?q=x"), ("GET", "/record-sync"),
+            ("GET", "/scopes/\(id)/members"), ("GET", "/approvals"), ("GET", "/search?q=x"), ("GET", "/record-sync?protocol_version=1"),
             ("GET", "/storage/prepare"), ("GET", "/threads"),
         ]
         for (method, path) in denied { #expect(try code(method, path) == "operation_denied", "\(method) \(path)") }
@@ -193,6 +196,92 @@ struct HostLaunchBridgeTests {
         let helper = AgentSigningPolicy(allowedNStackOrigins: [Self.origin], allowedWorkspaces: [Self.workspace])
         #expect(throws: (any Error).self) { try helper.verifyNStackRequest(url: URL(string: base + "/scopes")!, method: "GET") }
         #expect(throws: (any Error).self) { try helper.verifyNStackRequest(url: URL(string: base + "/docs/\(id)")!, method: "GET") }
+    }
+
+    /// Exactly the CLI's `core/remote-sync.mjs` record-sync v2 calls, as `buildUrl` spells them.
+    @Test func cliRecordSyncIsExactlyTheCLIsOwnV2CacheClient() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let client = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let cursor = "12345678-9abc-4def-8123-456789abcdef"
+        let sync = "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/record-sync"
+        let empty = SHA256Hex.of(Data())
+        let ackBody = SHA256Hex.of(Data(#"{"cursor":"\#(cursor)","expected_revision":"3"}"#.utf8))
+        func code(_ method: String, _ url: String, _ hash: String? = nil) throws -> String {
+            var extra: [String: Any] = ["method": method, "url": url]
+            if let hash { extra["body_sha256"] = hash }
+            let reply = try Self.call(socket, Self.request(lease, "sign_nip98", extra))
+            return reply["ok"] as? Bool == true ? "ok" : (reply["code"] as? String ?? "?")
+        }
+        let allowed: [(String, String, String?)] = [
+            ("POST", "\(sync)/clients/\(client)?protocol_version=2", empty),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&cursor=\(cursor)&limit=200", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&limit=1", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)", nil),
+            ("POST", "\(sync)/clients/\(client)/ack?protocol_version=2", ackBody),
+            ("GET", "\(sync)/clients/\(client)?protocol_version=2", nil),
+            ("DELETE", "\(sync)/clients/\(client)?protocol_version=2", nil),
+        ]
+        for (method, url, hash) in allowed { #expect(try code(method, url, hash) == "ok", "\(method) \(url)") }
+
+        let nonEmpty = SHA256Hex.of(Data("{}".utf8))
+        let denied: [(String, String, String?)] = [
+            // Wrong or missing protocol, client or cursor spelling.
+            ("GET", "\(sync)?protocol_version=1&client_id=\(client)", nil),
+            ("GET", "\(sync)?client_id=\(client)", nil),
+            ("GET", "\(sync)?protocol_version=2", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client.uppercased())", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=00000000-0000-0000-0000-000000000000", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&cursor=p0", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&limit=0", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&limit=201", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&limit=050", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&large_records=manifest", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&extension=x", nil),
+            ("GET", "\(sync)?protocol_version=2&protocol_version=2&client_id=\(client)", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)&cursor=%31", nil),
+            ("GET", "\(sync)?protocol_version=2&client_id=\(client)", empty),
+            ("POST", "\(sync)?protocol_version=2&client_id=\(client)", empty),
+            // Client operations: exact methods and bodies only.
+            ("POST", "\(sync)/clients/\(client)?protocol_version=2", nonEmpty),
+            ("POST", "\(sync)/clients/\(client)?protocol_version=2&x=1", empty),
+            ("POST", "\(sync)/clients/\(client)", empty),
+            ("POST", "\(sync)/clients/not-a-uuid?protocol_version=2", empty),
+            ("PUT", "\(sync)/clients/\(client)?protocol_version=2", empty),
+            ("PATCH", "\(sync)/clients/\(client)?protocol_version=2", empty),
+            ("GET", "\(sync)/clients/\(client)?protocol_version=2", empty),
+            ("DELETE", "\(sync)/clients/\(client)?protocol_version=2", empty),
+            ("GET", "\(sync)/clients/\(client)/ack?protocol_version=2", nil),
+            ("DELETE", "\(sync)/clients/\(client)/ack?protocol_version=2", nil),
+            ("POST", "\(sync)/clients/\(client)/ack/?protocol_version=2", ackBody),
+            ("POST", "\(sync)/clients/\(client)/adoption?protocol_version=2", ackBody),
+            ("GET", "\(sync)/clients/\(client)/pages/\(cursor)/large-records/\(cursor)/chunks/0?protocol_version=2", nil),
+            ("GET", "\(sync)/clients?protocol_version=2", nil),
+            // Other record-sync surfaces stay out of reach.
+            ("GET", "\(sync)/priority?cursor=\(cursor)", nil),
+            ("GET", "\(sync)/repair-manifest", nil),
+            ("GET", "\(sync)/context?resource_type=channel&resource_id=\(cursor)", nil),
+            ("POST", "\(sync)/repair", nonEmpty),
+            ("GET", "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/sync?cursor=0", nil),
+        ]
+        for (method, url, hash) in denied { #expect(try code(method, url, hash) == "operation_denied", "\(method) \(url)") }
+        let other = "11111111-2222-4333-8444-555555555555"
+        #expect(try code("POST", "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(other)/record-sync/clients/\(client)?protocol_version=2", empty) == "workspace_denied")
+        #expect(try code("POST", "https://evil.example.test/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/record-sync/clients/\(client)?protocol_version=2", empty) == "origin_denied")
+
+        // The helper's own policy, and the read-route flag alone, keep record-sync denied.
+        let register = URL(string: "\(sync)/clients/\(client)?protocol_version=2")!
+        let helper = AgentSigningPolicy(allowedNStackOrigins: [Self.origin], allowedWorkspaces: [Self.workspace])
+        #expect(throws: (any Error).self) { try helper.verifyNStackRequest(url: register, method: "POST", payloadHash: empty) }
+        var readsOnly = helper
+        readsOnly.allowsCLIReadRoutes = true
+        #expect(throws: (any Error).self) { try readsOnly.verifyNStackRequest(url: register, method: "POST", payloadHash: empty) }
+        var withSync = helper
+        withSync.allowsCLIRecordSync = true
+        try withSync.verifyNStackRequest(url: register, method: "POST", payloadHash: empty)
+        #expect(throws: (any Error).self) { try withSync.verifyNStackRequest(url: register, method: "POST") }
     }
 
     @Test func signsExactStructuredMessageInstructions() throws {
@@ -464,6 +553,211 @@ struct HostLaunchBridgeTests {
         lease.close()
     }
 
+    /// Opt-in end to end: the real `ambulando` CLI inside two sandboxed jobs runs `sync` through this bridge
+    /// against the CLI repo's loopback NStack double (Tower record-sync v2 routes), then the store's read-only
+    /// SQL views are checked. Every captured request is Schnorr-verified as the agent.
+    /// `AMBULANDO_TEST_CLI_ROOT=<ambulando-skills> AMBULANDO_TEST_NODE="$(command -v node)" swift test --filter cliRecordSyncInterop`
+    @Test func cliRecordSyncInterop() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let cliRoot = env["AMBULANDO_TEST_CLI_ROOT"], let node = env["AMBULANDO_TEST_NODE"] else { return }
+        let fixture = try Fixture()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let work = root.appendingPathComponent("home")
+        let privateRoot = root.appendingPathComponent("private")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        let cli = URL(fileURLWithPath: cliRoot)
+        func moduleURL(_ path: String) -> String { String(reflecting: cli.appendingPathComponent(path).absoluteString) }
+
+        // Tower record-sync v2 double, outside the job sandbox. Cursors and client ids are UUIDs as in Tower.
+        let ready = root.appendingPathComponent("ready.json"), log = root.appendingPathComponent("requests.json")
+        let server = root.appendingPathComponent("server.mjs")
+        try """
+        import { writeFileSync } from 'node:fs';
+        import { randomUUID } from 'node:crypto';
+        const { startFakeNStack } = await import(\(moduleURL("test/remote-fixture.mjs")));
+        const [, , ready, log, ws] = process.argv;
+        const P = `/api/v4/flightdeck-pg/workspaces/${ws}/record-sync`;
+        const id = () => randomUUID();
+        const ids = { scope: id(), channel: id(), thread: id(), m1: id(), m2: id(), m3: id(), task: id() };
+        const c = [id(), id(), id(), id()];
+        const change = (family, rid, version, row, operation = 'upsert') => ({ family, id: rid, operation, version: String(version),
+          workspace_id: ws, scope_id: ids.scope, channel_id: family === 'scope' ? null : ids.channel, row: operation === 'delete' ? null : row });
+        const pages = {
+          [c[0]]: { mode: 'snapshot', next_cursor: c[1], has_more: true, snapshot_complete: true, changes: [
+            change('scope', ids.scope, 1, { id: ids.scope, name: 'Ops' }), change('channel', ids.channel, 1, { id: ids.channel, name: 'general' }),
+            change('thread', ids.thread, 1, { id: ids.thread, title: 'Launch' }),
+            change('message', ids.m1, 1, { id: ids.m1, thread_id: ids.thread, body: 'hello bridge' }),
+            change('message', ids.m2, 1, { id: ids.m2, thread_id: ids.thread, body: 'to delete' }),
+            change('task', ids.task, 1, { id: ids.task, title: 'Ship', state: 'todo' })] },
+          [c[1]]: { mode: 'delta', next_cursor: c[2], has_more: false, snapshot_complete: true, changes: [
+            change('task', ids.task, 2, { id: ids.task, title: 'Ship', state: 'review' }), change('message', ids.m2, 2, null, 'delete')] },
+          [c[2]]: { mode: 'delta', next_cursor: c[3], has_more: false, snapshot_complete: true, changes: [
+            change('message', ids.m3, 3, { id: ids.m3, thread_id: ids.thread, body: 'second job' })] },
+        };
+        const clients = new Map();
+        const routes = {
+          [`POST ${P}/clients/:id`]: ({ params, rawBody }) => {
+            if (rawBody !== '') return { status: 400, body: { error: 'invalid_body' } };
+            clients.set(params.id, 0n);
+            return { body: { protocol_version: 2, client_id: params.id, initial_cursor: c[0], checkpoint_cursor: null, checkpoint_revision: '0' } };
+          },
+          [`GET ${P}/clients/:id`]: ({ params }) => ({ body: { protocol_version: 2, client_id: params.id, checkpoint_revision: String(clients.get(params.id)) } }),
+          [`POST ${P}/clients/:id/ack`]: ({ params, body }) => {
+            if (!clients.has(params.id)) return { status: 409, body: { error: 'client_not_registered' } };
+            if (body.expected_revision !== String(clients.get(params.id))) return { status: 409, body: { error: 'checkpoint_conflict' } };
+            clients.set(params.id, clients.get(params.id) + 1n);
+            return { body: { protocol_version: 2, client_id: params.id, checkpoint_cursor: body.cursor, checkpoint_revision: String(clients.get(params.id)) } };
+          },
+          [`GET ${P}`]: ({ query }) => {
+            if (query.protocol_version !== '2' || !clients.has(query.client_id)) return { status: 409, body: { error: 'client_not_registered' } };
+            const page = pages[query.cursor];
+            if (!page) return { status: 409, body: { error: 'page_token_invalid' } };
+            return { body: { protocol_version: 2, client_id: query.client_id, checkpoint_revision: String(clients.get(query.client_id)),
+              actors: [], partitions_complete: [], ...page } };
+          },
+        };
+        const fake = await startFakeNStack(routes);
+        const dump = () => writeFileSync(log, JSON.stringify(fake.requests.map(r => ({ method: r.method, path: r.path, query: r.query,
+          app: r.headers['x-flightdeck-pg-app-npub'] ?? null, auth: r.auth.ok ? r.auth.event : { failed: r.auth.reason } }))));
+        process.on('SIGTERM', () => { dump(); process.exit(0); });
+        writeFileSync(ready, JSON.stringify({ backend: fake.backend }));
+        """.write(to: server, atomically: true, encoding: .utf8)
+        let serverProcess = Process()
+        serverProcess.executableURL = URL(fileURLWithPath: node)
+        serverProcess.arguments = [server.path, ready.path, log.path, Self.workspace]
+        try serverProcess.run()
+        defer { if serverProcess.isRunning { serverProcess.terminate() } }
+        var backend: String?
+        for _ in 0..<100 where backend == nil {
+            if let data = try? Data(contentsOf: ready) { backend = (try JSONSerialization.jsonObject(with: data) as? [String: String])?["backend"] }
+            else { try await Task.sleep(for: .milliseconds(100)) }
+        }
+        let origin = try #require(backend)
+
+        // Job script: the CLI and a direct adapter probe run as descendants of the sandboxed job root.
+        let store = work.appendingPathComponent("amb")
+        let probe = work.appendingPathComponent("probe.mjs")
+        try """
+        import { createHash } from 'node:crypto';
+        const host = await import(\(moduleURL("core/host.mjs")));
+        const session = await host.openHostSession(process.env);
+        const { origin, workspace_id: ws } = session.hello.context;
+        const sha = s => createHash('sha256').update(s).digest('hex');
+        const now = Math.floor(Date.now() / 1000);
+        const base = `${origin}/api/v4/flightdeck-pg/workspaces/${ws}/record-sync`;
+        const client = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+        const attempts = {
+          repair: ['POST', `${base}/repair`, sha('{"records":[]}')],
+          priority: ['GET', `${base}/priority`],
+          register_with_body: ['POST', `${base}/clients/${client}?protocol_version=2`, sha('{}')],
+          v1_page: ['GET', `${base}?protocol_version=1`],
+        };
+        const out = {};
+        for (const [name, [method, u, payload]] of Object.entries(attempts)) {
+          const tags = [['u', u], ['method', method], ...(payload ? [['payload', payload]] : [])];
+          try { await session.signEvent({ kind: 27235, created_at: now, content: '', tags }); out[name] = 'signed'; }
+          catch (error) { out[name] = error.code; }
+        }
+        console.log(JSON.stringify(out));
+        """.write(to: probe, atomically: true, encoding: .utf8)
+        let bin = cli.appendingPathComponent("bin/ambulando.mjs").path
+        func job(_ tag: String, probe runProbe: Bool) throws -> URL {
+            let script = root.appendingPathComponent("job-\(tag)")
+            let probeLine = runProbe ? "\"\(node)\" \"\(probe.path)\" > probe.json 2> probe.err || exit 13" : ""
+            try """
+            #!/bin/sh
+            export AMBULANDO_HOME="\(store.path)"
+            cd "\(work.path)" || exit 9
+            "\(node)" "\(bin)" host status --json > "host-\(tag).json" 2> "host-\(tag).err" || exit 10
+            "\(node)" "\(bin)" sync --json > "sync-\(tag).json" 2> "sync-\(tag).err" || exit 11
+            "\(node)" "\(bin)" sync status --json > "status-\(tag).json" 2> "status-\(tag).err" || exit 12
+            \(probeLine)
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+            """.write(to: script, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            return script
+        }
+        let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: .seconds(60))
+        func json(_ name: String) throws -> [String: Any] {
+            let data = try Data(contentsOf: work.appendingPathComponent(name))
+            return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any], "\(name)")
+        }
+        func errors(_ tag: String) -> String {
+            ["host", "sync", "status"].map { (try? String(contentsOf: work.appendingPathComponent("\($0)-\(tag).err"), encoding: .utf8)) ?? "" }.joined()
+        }
+        var devices: [[String: String]] = []
+        for (index, tag) in ["first", "second"].enumerated() {
+            let lease = try fixture.lease(origin: origin)
+            let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: try job(tag, probe: index == 0).path,
+                                               prompt: "sync", workDir: work.path, readOnlyFolders: [], bridge: lease)
+            #expect(output.exitCode == 0, "\(tag): \(errors(tag))")
+            lease.close()
+            devices.append(try #require(try json("host-\(tag).json")["device"] as? [String: String]))
+            let sync = try json("sync-\(tag).json")
+            #expect(sync["status"] as? String == "current", "\(sync)")
+            #expect(sync["pages"] as? Int == (index == 0 ? 2 : 1))
+            #expect(sync["changes"] as? Int == (index == 0 ? 8 : 1))
+            #expect(sync["cursor_committed"] as? Bool == true)
+            #expect(try json("status-\(tag).json")["status"] as? String == "current")
+        }
+        // The device is the pinned Routine installation key, identical across job sessions.
+        let machine = try RoutineMachine(store: fixture.store)
+        #expect(devices[0] == devices[1])
+        #expect(devices[0]["npub"] == NostrKeys.npub(publicKeyHex: machine.publicKey))
+        #expect(devices[0]["fingerprint"] == machine.fingerprint)
+        #expect(devices[0]["fingerprint"] == SHA256Hex.of(try #require(Data(hexString: machine.publicKey))))
+        // Routes outside the CLI's cache client are refused end to end.
+        #expect(try json("probe.json") as? [String: String] == ["repair": "operation_denied", "priority": "operation_denied",
+                                                                "register_with_body": "operation_denied", "v1_page": "operation_denied"])
+
+        serverProcess.terminate()
+        serverProcess.waitUntilExit()
+        // Verify captured requests and the local SQL views outside the sandbox.
+        let verify = root.appendingPathComponent("verify.mjs"), report = root.appendingPathComponent("report.json")
+        try """
+        import { readFileSync, writeFileSync } from 'node:fs';
+        const { verifyEvent } = await import(\(moduleURL("core/identity.mjs")));
+        const { queryDatabase, storePaths } = await import(\(moduleURL("core/store.mjs")));
+        const [, , log, out, home, npub, pubkey] = process.argv;
+        const requests = JSON.parse(readFileSync(log, 'utf8'));
+        const { dbPath } = storePaths({ root: home, npub });
+        const q = sql => queryDatabase({ dbPath, sql }).rows.map(row => ({ ...row }));
+        writeFileSync(out, JSON.stringify({
+          routes: requests.map(r => `${r.method} ${r.path.replace(/^.*\\/record-sync/, '')}`),
+          verified: requests.every(r => r.auth && !r.auth.failed && r.auth.pubkey === pubkey && verifyEvent(r.auth)),
+          apps: [...new Set(requests.map(r => r.app))],
+          tasks: q('SELECT title, state FROM tasks'),
+          messages: q('SELECT body FROM messages ORDER BY body').map(r => r.body),
+          names: [...q('SELECT name FROM scopes'), ...q('SELECT name FROM channels')].map(r => r.name),
+          threads: q('SELECT title FROM threads').map(r => r.title),
+          sync: q("SELECT cursor, complete FROM sync_state WHERE stream = 'records'"),
+          denied_write: (() => { try { q("DELETE FROM tasks"); return 'allowed'; } catch (e) { return e.code; } })(),
+        }));
+        """.write(to: verify, atomically: true, encoding: .utf8)
+        let verifier = Process()
+        verifier.executableURL = URL(fileURLWithPath: node)
+        verifier.arguments = [verify.path, log.path, report.path, store.path, fixture.identity.npub, fixture.identity.publicKeyHex]
+        try verifier.run()
+        verifier.waitUntilExit()
+        #expect(verifier.terminationStatus == 0)
+        let result = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: report)) as? [String: Any])
+        let client = "/clients/:id"
+        let routes = (result["routes"] as? [String] ?? []).map { $0.replacing(/\/clients\/[0-9a-f-]{36}/, with: client) }
+        #expect(routes == ["POST \(client)", "GET ", "POST \(client)/ack", "GET ", "POST \(client)/ack", "GET ", "POST \(client)/ack"])
+        #expect(result["verified"] as? Bool == true)
+        #expect(result["apps"] as? [String] == [Self.app])
+        #expect(result["tasks"] as? [[String: String]] == [["title": "Ship", "state": "review"]])
+        #expect(result["messages"] as? [String] == ["hello bridge", "second job"])
+        #expect(Set(result["names"] as? [String] ?? []) == ["Ops", "general"])
+        #expect(result["threads"] as? [String] == ["Launch"])
+        #expect((result["sync"] as? [[String: Any]])?.count == 1)
+        #expect(result["denied_write"] as? String != "allowed")
+    }
+
     @Test func engineBridgeFollowsJobStatusAndBindingAuthority() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -495,6 +789,10 @@ struct HostLaunchBridgeTests {
         let scopes = try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "GET",
             "url": "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/scopes?limit=200"]))
         #expect(scopes["ok"] as? Bool == true)
+        let register = try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "POST",
+            "url": "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/record-sync/clients/\(Self.channel)?protocol_version=2",
+            "body_sha256": SHA256Hex.of(Data())]))
+        #expect(register["ok"] as? Bool == true)
 
         binding.enabled = false
         try engine.db.saveBinding(binding)

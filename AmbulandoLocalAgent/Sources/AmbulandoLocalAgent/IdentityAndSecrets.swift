@@ -149,6 +149,9 @@ public struct AgentSigningPolicy: Sendable {
     /// Read-only navigation routes used by the standalone CLI through the host bridge.
     /// Off for the helper's own requests.
     public var allowsCLIReadRoutes = false
+    /// The standalone CLI's own NStack record-sync v2 cache client (register, page, ack, checkpoint, retire)
+    /// through the host bridge. Off for the helper's own requests.
+    public var allowsCLIRecordSync = false
 
     public init(allowedNStackOrigins: Set<String> = [], allowedWorkspaces: Set<String> = [], allowedRelayOrigin: String? = nil) {
         self.allowedNStackOrigins = allowedNStackOrigins
@@ -174,7 +177,9 @@ public struct AgentSigningPolicy: Sendable {
         return "\(scheme)://\(host)"
     }
 
-    public func verifyNStackRequest(url: URL, method: String) throws {
+    /// `payloadHash` is the NIP-98 payload digest that will be signed (nil when there is none); only the
+    /// record-sync routes depend on it.
+    public func verifyNStackRequest(url: URL, method: String, payloadHash: String? = nil) throws {
         let origin = try Self.normalizedOrigin(url)
         guard allowedNStackOrigins.contains(origin) else {
             throw LocalAgentError.message("Agent signer denied unapproved NStack origin: \(origin)")
@@ -215,7 +220,8 @@ public struct AgentSigningPolicy: Sendable {
             sub.hasPrefix("/channels/") ||
             sub.hasPrefix("/tasks/") ||
             Self.isAgentActivityWrite(method: method, sub: sub) ||
-            (allowsCLIReadRoutes && method == "GET" && Self.isCLIReadRoute(sub))
+            (allowsCLIReadRoutes && method == "GET" && Self.isCLIReadRoute(sub)) ||
+            (allowsCLIRecordSync && Self.isCLIRecordSync(method: method, sub: sub, url: url, payloadHash: payloadHash))
         guard allowed else {
             throw LocalAgentError.message("Agent signer denied unapproved workspace subpath: \(sub)")
         }
@@ -353,7 +359,7 @@ public final class LocalAgentIdentity: Sendable {
         createdAt: Int64? = nil
     ) throws -> String {
         let upper = method.uppercased()
-        try policy.verifyNStackRequest(url: url, method: upper)
+        try policy.verifyNStackRequest(url: url, method: upper, payloadHash: payloadHash)
         var tags: [[String]] = [["u", url.absoluteString], ["method", upper]]
         if includeNonce {
             tags.append(["nonce", try Self.randomNonceHex()])
@@ -496,6 +502,63 @@ extension AgentSigningPolicy {
             }
         default: return false
         }
+    }
+
+    static let emptyBodySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    /// Exactly the CLI's Tower record-sync protocol v2 calls (`core/remote-sync.mjs`), each with
+    /// `protocol_version=2` and nothing broader:
+    /// - `GET /record-sync?protocol_version=2&client_id={uuid}[&cursor={uuid}][&limit=1…200]` (page)
+    /// - `POST /record-sync/clients/{uuid}` with an empty body (register)
+    /// - `GET /record-sync/clients/{uuid}` with no body (checkpoint read)
+    /// - `POST /record-sync/clients/{uuid}/ack` with a body (acknowledge)
+    /// - `DELETE /record-sync/clients/{uuid}` with no body (retire)
+    /// Priority, repair, repair-manifest, context, adoption, large-record chunks and protocol v1 stay denied.
+    static func isCLIRecordSync(method: String, sub: String, url: URL, payloadHash: String?) -> Bool {
+        let parts = sub.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts[0].isEmpty, parts[1] == "record-sync",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.percentEncodedPath == components.path, !components.path.hasSuffix("/"),
+              let query = cliQuery(url) else { return false }
+        switch parts.count {
+        case 2:
+            guard method == "GET", payloadHash == nil,
+                  Set(query.keys).isSubset(of: ["protocol_version", "client_id", "cursor", "limit"]),
+                  query["protocol_version"] == "2", let client = query["client_id"], isRecordClientId(client)
+            else { return false }
+            if let cursor = query["cursor"], !isLowercaseUUID(cursor) { return false }
+            if let limit = query["limit"] {
+                guard limit.wholeMatch(of: /[1-9][0-9]{0,2}/) != nil, let value = Int(limit), value <= 200 else { return false }
+            }
+            return true
+        case 4, 5:
+            guard parts[2] == "clients", isRecordClientId(parts[3]),
+                  query.count == 1, query["protocol_version"] == "2" else { return false }
+            if parts.count == 5 { return parts[4] == "ack" && method == "POST" && payloadHash != nil }
+            switch method {
+            case "POST": return payloadHash == emptyBodySHA256
+            case "GET", "DELETE": return payloadHash == nil
+            default: return false
+            }
+        default: return false
+        }
+    }
+
+    /// Query items as a map, or nil when any name repeats, is empty or anything needs percent-decoding.
+    static func cliQuery(_ url: URL) -> [String: String]? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        var map: [String: String] = [:]
+        for item in components.percentEncodedQueryItems ?? [] {
+            guard !item.name.isEmpty, map[item.name] == nil, let value = item.value,
+                  !item.name.contains("%"), !value.contains("%"), !value.contains("+") else { return nil }
+            map[item.name] = value
+        }
+        return map
+    }
+
+    /// Tower record client ids are canonical lowercase UUIDs other than the nil UUID.
+    static func isRecordClientId(_ value: String) -> Bool {
+        isLowercaseUUID(value) && value != "00000000-0000-0000-0000-000000000000"
     }
 
     /// Exactly the two Tower agent-activity producer routes: `PUT /agent-activities/{uuid}` and `POST /agent-activities/{uuid}/lease`.
