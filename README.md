@@ -958,7 +958,7 @@ xcodebuild -skipPackagePluginValidation -project Ambulando.xcodeproj -scheme Amb
 
 # Mac app: build (Release, arm64 + x86_64), sign, install to /Applications and open; --package also writes a ZIP.
 # Needs Xcode and bun (docs/mac.md). Its regression tests use stub tools and install nothing.
-scripts/mac-install.sh
+scripts/mac-install.sh --local  # everyday Mac update, see docs/mac.md for universal builds
 zsh scripts/tests/mac-install-test.sh
 
 # Opt-in live checks (public descriptor + a signed discovery call made with the public test key)

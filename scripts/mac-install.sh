@@ -2,7 +2,8 @@
 # Builds the native Mac app (Release, Apple Silicon + Intel), signs it, installs it and optionally packages a ZIP.
 #
 #   scripts/mac-install.sh                     build, sign, verify, install to /Applications (or ~/Applications), open it
-#   scripts/mac-install.sh --package           also write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
+#   scripts/mac-install.sh --local             build only for this Mac (cannot be packaged)
+#   scripts/mac-install.sh --package           use whole-module compilation and write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
 #   scripts/mac-install.sh --no-install        build and sign without installing
 #   scripts/mac-install.sh --no-open           install without opening the app
 #   scripts/mac-install.sh --require-dp-keychain require stable signing + both provisioning profiles (Data Protection Keychain)
@@ -40,9 +41,10 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
+        --local) local_only=1 ;;
         --package) package=1 ;;
         --no-install) install=0 ;;
         --no-open) open_app=0 ;;
@@ -52,9 +54,23 @@ for arg in "$@"; do
     esac
 done
 
-DERIVED=$ROOT/build/mac-release
+archs_requested="arm64 x86_64"
+build_name=mac-release
+if (( local_only )); then
+    if (( package )); then
+        print -u2 -- "--local cannot be combined with --package. Omit --local for universal distribution."
+        exit 2
+    fi
+    archs_requested=$(uname -m)
+    # A shell running under Rosetta reports x86_64 even on Apple Silicon.
+    if [[ $(sysctl -n hw.optional.arm64 2>/dev/null || true) == 1 ]]; then
+        archs_requested=arm64
+    fi
+    build_name=mac-release-$archs_requested
+fi
+DERIVED=$ROOT/build/$build_name
 APP=$DERIVED/Build/Products/Release/Ambulando.app
-LOG=$ROOT/build/mac-release.log
+LOG=$ROOT/build/$build_name.log
 EDITOR_LOG=$ROOT/build/board-editor.log
 EXPECTED_APP_BUNDLE_ID="studio.otherstuff.ambulando.mac"
 EXPECTED_HELPER_BUNDLE_ID="studio.otherstuff.ambulando.mac.agent-host"
@@ -248,11 +264,18 @@ if (( install && ! dpk_enabled )) && [[ -d $dest ]] && dpk_bundle_uses_dpk "$des
 fi
 
 stage="building the app with xcodebuild"
-print "==> Building Ambulando for Mac (Release, arm64 + x86_64); log: $LOG"
+print "==> Building Ambulando for Mac (Release, $archs_requested); log: $LOG"
 print "    This takes several minutes, longer the first time. To watch it: tail -f $LOG"
+# Keep Release optimisation. Let Swift track dependencies across
+# local edits. Universal builds retain the project's whole-module settings.
+typeset -a local_settings=()
+if (( local_only )); then
+    local_settings=(SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO "ARCHS=$archs_requested")
+fi
 build_rc=0
 xcodebuild -skipPackagePluginValidation -project Ambulando.xcodeproj -scheme AmbulandoMac -configuration Release \
-    -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" ONLY_ACTIVE_ARCH=NO build >"$LOG" 2>&1 \
+    -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" ONLY_ACTIVE_ARCH=NO \
+    AMBULANDO_INSTALLER_STAGES_AGENT=YES "${local_settings[@]}" -showBuildTimingSummary build >"$LOG" 2>&1 \
     || build_rc=$?
 if (( build_rc )); then
     print -u2 "xcodebuild failed (exit $build_rc)."
@@ -272,11 +295,11 @@ fi
 [[ -d $APP ]] || fail "xcodebuild reported success but $APP does not exist."
 
 stage="staging and signing local Pi Durable agent host"
-print "==> Staging companion AmbulandoAgentHost.app (arm64 + x86_64) and Pi Durable 1.5.0 runtime"
+print "==> Staging companion AmbulandoAgentHost.app ($archs_requested) and Pi Durable 1.5.0 runtime"
 AMBULANDO_SIGN_IDENTITY_NAME="${identity_name:-$identity}" \
 AMBULANDO_REQUIRE_DP_KEYCHAIN="$dpk_enabled" \
 AMBULANDO_DISABLE_DP_KEYCHAIN="$(( 1 - dpk_enabled ))" \
-"$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "arm64 x86_64"
+"$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "$archs_requested"
 
 stage="signing the app"
 app_bundle_id=$(plist_value "$APP" CFBundleIdentifier) || app_bundle_id="$EXPECTED_APP_BUNDLE_ID"

@@ -7,6 +7,13 @@ set -euo pipefail
 unsetopt MONITOR 2>/dev/null || true
 trap '' TTIN TTOU
 
+# mac-install.sh always builds and signs these pieces after xcodebuild with
+# the final identity and profiles. Leave standalone Xcode builds self-contained.
+if [[ ${AMBULANDO_INSTALLER_STAGES_AGENT:-NO} == YES ]]; then
+    print "Deferring local agent staging to mac-install.sh"
+    exit 0
+fi
+
 # This phase invokes codesign itself. Honor Xcode's unsigned source-validation builds too.
 if [[ ${CODE_SIGNING_ALLOWED:-YES} == NO ]]; then
     print "Skipping local agent staging and signing for unsigned build"

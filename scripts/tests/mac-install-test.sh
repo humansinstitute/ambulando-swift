@@ -126,6 +126,7 @@ setup() {
 #!/bin/zsh
 set -euo pipefail
 APP=$1
+print -r -- "$3" > "${0:A:h:h}/agent-archs"
 IDENTITY=${2:--}
 mkdir -p "$APP/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS" \
          "$APP/Contents/Resources/LocalAgentRuntime/node/bin" \
@@ -474,6 +475,8 @@ check "no temp leftovers" no_dpk_temp_leftovers
 start adhoc-package-isolated-dist STUB_IDENTITIES=none
 STUB_ENV+=(AMBULANDO_DIST_DIR=$T/isolated-dist)
 run --no-install --package
+check "package keeps project compilation mode" not called "SWIFT_COMPILATION_MODE="
+check "package builds both helper slices" [ "$(<$ROOT/agent-archs)" = "arm64 x86_64" ]
 check "succeeds packaging ad-hoc" [ $RC -eq 0 ]
 check "writes ZIP to isolated dist dir" [ -f "$T/isolated-dist/Ambulando-mac-0.1.0-5.zip" ]
 check "writes SHA-256 to isolated dist dir" [ -f "$T/isolated-dist/Ambulando-mac-0.1.0-5.zip.sha256" ]
@@ -648,6 +651,24 @@ check "built line" has "Built Ambulando 0.1.0 (build 5)"
 check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 check "nothing opened" not called "open "
 check "verifies ad-hoc bundles" has "Verified ad-hoc/unprovisioned app"
+
+check "universal keeps whole-module compilation" not called "SWIFT_COMPILATION_MODE=singlefile"
+check "defers agent staging" called "AMBULANDO_INSTALLER_STAGES_AGENT=YES"
+check "default helper stays universal" [ "$(<$ROOT/agent-archs)" = "arm64 x86_64" ]
+
+start local-release
+stub sysctl 'print 1'
+run --local --no-install
+check "uses incremental Release compilation" called "SWIFT_COMPILATION_MODE=singlefile"
+check "local succeeds" [ $RC -eq 0 ]
+check "separate derived data" called "/build/mac-release-arm64 "
+check "Apple Silicon slice" called " ARCHS=arm64 "
+check "matching local helper" [ "$(<$ROOT/agent-archs)" = arm64 ]
+
+start local-package
+run --local --package
+check "rejects local distribution" [ $RC -eq 2 ]
+check "fails before building" not called "xcodebuild"
 
 # 19. build-board-editor.sh: bun install failure is explained (stub bun in a temporary HOME).
 CASE=board-editor-bun-install-failure; print -r -- "- $CASE"

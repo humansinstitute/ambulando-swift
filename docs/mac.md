@@ -16,9 +16,9 @@ the screens is shared:
 | | |
 | --- | --- |
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
-| Version | 0.1.0 (282) |
+| Version | 0.1.0 (see the installer output for the build number) |
 | Minimum macOS | 15.0 |
-| CPU | Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
+| CPU | Default universal build or `--local` for this Mac only. Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
 | Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed nested companion app `Contents/Helpers/AmbulandoAgentHost.app` (launched via LaunchServices and self-registered as a login item via `SMAppService.mainApp`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution. Bundled automatically by the Xcode `Local agent helper` build phase in Debug, Release, and Test builds as well as `scripts/mac-install.sh`. |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated); local agent host state under `~/Library/Application Support/AmbulandoLocalAgent/` |
 | Keychain & encrypted vaults | The personal and agent vaults use separate AES-256-GCM keys. On local ad-hoc builds, personal unlock grants the helper its own key in memory. Provisioned builds use separate Data Protection Keychain access groups. See [local agent recovery](mac-local-agent.md#helper-vault-recovery). |
@@ -125,6 +125,32 @@ Install bun if `bun --version` does not print a version (then open a new Termina
 curl -fsSL https://bun.sh/install | bash   # install
 bun upgrade                                # update an existing bun
 ```
+
+### Everyday updates on this Mac
+
+From the same checkout on `main`, run:
+
+```sh
+git pull --ff-only && zsh scripts/mac-install.sh --local
+```
+
+This builds, signs, verifies, installs and opens a Release app for this Mac's CPU only.
+For a build and signature check without installing, quitting or opening anything, use
+`zsh scripts/mac-install.sh --local --no-install`. Add `--local` to any personal update shortcut
+that calls the installer if you only need this Mac. Use a native Node installation for the bundled runtime.
+
+Keep the checkout and its `build/` directory between updates. The first run in each mode builds
+its own Xcode products (`build/mac-release-arm64` or `build/mac-release-x86_64` for local,
+`build/mac-release` for universal). The matching `.log` contains Xcode's timing summary.
+Changes to shared code, dependencies, build settings or Xcode can require more work than a single view edit.
+
+Only `--local` uses Swift's incremental compilation with Release optimisation (`-O`) and skips IDE
+indexing. Universal builds retain whole-module optimisation. Xcode and SwiftPM still check dependencies. The installer stages the agent and runtime once,
+after Xcode finishes, and signs and checks the nested components and app on every run. Direct Xcode
+builds keep their own staging phase. Omit `--local` for both CPU architectures. Distribution with
+`--package` rejects `--local`.
+
+### First universal build
 
 Clone the repository, then build, sign, install and open the Mac app:
 
