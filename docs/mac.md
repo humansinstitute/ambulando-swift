@@ -181,6 +181,12 @@ Applications, and which copy is running after it opens. A successful run ends wi
 If any step fails, it prints why (xcodebuild's errors and failed commands, the end of the build log, codesign's
 message) and a final `==> FAILED (exit N) while <step>` line that says whether anything in Applications changed.
 If the output ends without a `FAILED` or `Running:` line, the script is out of date: run `git pull --ff-only` again.
+
+If Clang reports a missing explicit module (`.pcm`), keep the build log and run the same installer command
+again. When the missing file matches a retained scan and the previous diagnostic in that build directory,
+the installer resets only Xcode’s incremental build database before building once. Let any active build
+using that directory finish first. The installer locks the checkout against simultaneous installs.
+
 To send the whole output and both logs for diagnosis:
 
 ```sh
