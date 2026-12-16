@@ -291,3 +291,11 @@ Mac adds workspace enrolment, group membership, revocation, proposal drafting
 and device-signed execution. Android, iPhone and web need separate client
 implementation and validation. Existing channel bindings and history retain
 their original identities. See [Mac setup](routine-mac.md).
+
+## CLI host bridge for local agents (Mac 321)
+
+Installed CLI jobs started by Mac Agent Host can let the standalone `ambulando-cli`
+sign as the agent through `ambulando.host-bridge.v1`. The CLI never receives the key.
+Only source and offline/interop checks exist. The bridge has not been installed or
+verified on Pete's MacBook. iPhone has no Agent Host and does not change. Android and
+web have no equivalent host. See [the contract](mac-cli-host-bridge.md).

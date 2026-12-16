@@ -95,6 +95,9 @@ struct AmbulandoAgentHostMain {
             let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent, secretStore: secretStore)
             try await registry.bootAll(installSystemObservers: true)
             try? await registry.listenForRoutines()
+            // Helper-launched CLI jobs reach this agent's signer only through per-job bridge sessions.
+            do { try HostLaunchBridge.shared.listen(store: secretStore) }
+            catch { fputs("AmbulandoAgentHost: CLI host bridge unavailable\n", stderr) }
             let ipcServer = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
             let descriptor = try await ipcServer.start()
 
@@ -130,6 +133,7 @@ struct AmbulandoAgentHostMain {
             term.cancel()
             intr.cancel()
             ipcServer.stop()
+            HostLaunchBridge.shared.stop()
             await registry.shutdownAll()
             exit(0)
         } catch {

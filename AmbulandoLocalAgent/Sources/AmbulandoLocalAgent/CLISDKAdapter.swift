@@ -124,6 +124,7 @@ public actor CLISDKAdapter {
         workDir: String,
         readOnlyFolders: [String],
         readWriteFolders: [String] = [],
+        bridge: HostLaunchBridge.Lease? = nil,
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
@@ -259,6 +260,8 @@ public actor CLISDKAdapter {
                 env["SSL_CERT_FILE"] = roots
             }
         }
+        // The standalone ambulando-cli reaches the helper signer only through this job's bridge session.
+        if let bridge { env.merge(bridge.environment) { _, new in new } }
         try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
@@ -267,6 +270,7 @@ public actor CLISDKAdapter {
             directory: canonicalFilesystemPath(workDir)
         )
         activeProcess = proc
+        bridge?.attach(pid: proc.pid)
         if kind == .antigravity {
             acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll)
         } else {

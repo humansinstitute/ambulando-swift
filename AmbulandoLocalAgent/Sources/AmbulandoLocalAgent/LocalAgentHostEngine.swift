@@ -818,6 +818,34 @@ public actor LocalAgentHostEngine {
         guard process.terminationStatus == 0 else { throw LocalAgentError.message("Finder could not open this home.") }
     }
 
+    var launchBridge: HostLaunchBridge = .shared
+
+    func useBridge(_ bridge: HostLaunchBridge) {
+        launchBridge = bridge
+    }
+
+    /// Opens this job's `ambulando.host-bridge.v1` session. The CLI signs only as this agent,
+    /// only for the admitted binding, and only while the job runs with unchanged authority.
+    func openBridge(_ job: LocalAgentJob, binding: WorkspaceEnrollmentBinding?) -> HostLaunchBridge.Lease? {
+        let trigger = (try? db.getJobTriggerJSON(job.id))
+            .flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) }
+        let bound = job.bindingId.isEmpty ? nil : binding
+        let context = HostBridgeContext.from(job: job, trigger: trigger, binding: bound)
+        let db = db, identity = identity, jobId = job.id
+        var sign: HostLaunchBridge.Signer?
+        if let bound, let url = URL(string: bound.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
+            let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [bound.workspaceId])
+            sign = .init(identity: identity, policy: policy)
+        }
+        return launchBridge.open(context: context, agentId: agentKey, agentNpub: identity.npub, sign: sign) {
+            guard (try? db.getJob(jobId))?.status == "running" else { return false }
+            guard let bound else { return true }
+            return (try? db.listBindings().contains {
+                $0.sameAuthority(as: bound) && $0.enabled && $0.agentNpub == identity.npub
+            }) == true
+        }
+    }
+
     // Snapshot only the authorized trigger's defaults at admission. Keep the header separate
     // from the request so local instructions can never displace it or parse user-supplied delimiters.
     static func chatDispatch(_ context: NotificationContextPayload, message: SignedTriggerMessage,
@@ -1051,6 +1079,8 @@ public actor LocalAgentHostEngine {
             case .byoCLISDK:
                 let cliKind = provider.cliKind ?? .claudeCode
                 let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
+                let lease = openBridge(job, binding: initialBinding)
+                defer { lease?.close() }
                 let output = try await worker.cli.run(
                     jobId: job.id,
                     kind: cliKind,
@@ -1060,6 +1090,7 @@ public actor LocalAgentHostEngine {
                     workDir: workDir,
                     readOnlyFolders: roPaths,
                     readWriteFolders: folders.filter { $0.mode == .readWrite }.map(\.canonicalPath),
+                    bridge: lease,
                     progress: progress?.continuation
                 )
                 finalStatus = output.status

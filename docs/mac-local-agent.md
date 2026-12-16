@@ -180,6 +180,10 @@ The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.b
 
 An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. macOS may prompt for approval or deny a request under the item’s access controls. Only enter tokens in their dedicated secure fields. Keep them out of messages.
 
+### Standalone CLI signing bridge (Mac build 321)
+
+Installed CLI jobs receive a per-job session for `ambulando.host-bridge.v1`, so an `ambulando-cli` started inside the job can act as this agent. The helper signs validated NIP-98 requests and kind 33358 message instructions for the job's own workspace binding. It exposes the Mac's Routine installation npub as the device identity, and never exports keys. The session ends with the job. See [the contract](mac-cli-host-bridge.md).
+
 ### Default Approve All (Mac build 317)
 
 Open **Agents → select a local agent → Advanced → Model access → Installed CLI**. **Default Approve All** starts off for new and existing agents. The helper saves it per agent on this Mac. It follows that agent across workspaces and installed CLI changes, including custom executables. Only enable it for trusted agents, authors and launchers. Tools can execute commands, send data over the network and modify writable files without review. Switching it off restores normal provider behavior at the next launch. Neither change interrupts running jobs or changes who may submit work.

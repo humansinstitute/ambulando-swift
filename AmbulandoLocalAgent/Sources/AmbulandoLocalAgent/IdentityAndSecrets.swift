@@ -335,17 +335,35 @@ public final class LocalAgentIdentity: Sendable {
         policy: AgentSigningPolicy,
         includeNonce: Bool = true
     ) throws -> String {
+        try nstackAuthorization(url: url, method: method, payloadHash: body.flatMap { $0.isEmpty ? nil : SHA256Hex.of($0) },
+                                policy: policy, includeNonce: includeNonce)
+    }
+
+    /// Same policy-checked NIP-98 header when only the body digest is known (host launch bridge).
+    public func nstackAuthorization(
+        url: URL,
+        method: String,
+        payloadHash: String?,
+        policy: AgentSigningPolicy,
+        includeNonce: Bool = true,
+        createdAt: Int64? = nil
+    ) throws -> String {
         let upper = method.uppercased()
         try policy.verifyNStackRequest(url: url, method: upper)
         var tags: [[String]] = [["u", url.absoluteString], ["method", upper]]
         if includeNonce {
             tags.append(["nonce", try Self.randomNonceHex()])
         }
-        if let body, !body.isEmpty {
-            tags.append(["payload", SHA256Hex.of(body)])
+        if let payloadHash {
+            guard payloadHash.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+                throw LocalAgentError.message("Invalid payload digest.")
+            }
+            tags.append(["payload", payloadHash])
         }
         let event = try withSecretScalar { scalar in
-            try NostrSerialization.sign(template: NostrEventTemplate(kind: 27235, tags: tags, content: ""), secretScalar: scalar)
+            try NostrSerialization.sign(template: NostrEventTemplate(kind: 27235, tags: tags, content: "",
+                                                                     createdAt: createdAt ?? Int64(Date().timeIntervalSince1970)),
+                                        secretScalar: scalar)
         }
         let encoded = try JSONEncoder().encode(event)
         return "Nostr " + encoded.base64EncodedString()
@@ -388,6 +406,34 @@ public final class LocalAgentIdentity: Sendable {
     func signProfile(content: String, createdAt: Int64) throws -> NostrEvent {
         try withSecretScalar { scalar in
             try NostrSerialization.sign(template: .init(kind: 0, tags: [], content: content, createdAt: createdAt), secretScalar: scalar)
+        }
+    }
+
+    /// Exact kind 33358 message instruction event requested through the CLI host bridge.
+    /// Content is the body byte-for-byte. Tags follow the shared order with optional fields omitted.
+    public func messageInstructionEvent(body: String, workspaceId: String, channelId: String, threadId: String?,
+                                        messageId: String?, revision: Int?, mentionsHash: String?,
+                                        createdAt: Int64) throws -> NostrEvent {
+        guard isLowercaseUUID(workspaceId), isLowercaseUUID(channelId),
+              [threadId, messageId].allSatisfy({ $0.map(isLowercaseUUID) ?? true }),
+              revision.map({ $0 >= 0 }) ?? true,
+              mentionsHash.map({ $0.wholeMatch(of: /[0-9a-f]{64}/) != nil }) ?? true,
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.utf8.count <= 64_000 else {
+            throw LocalAgentError.message("Chat instruction signer denied route or body.")
+        }
+        var tags: [[String]] = [
+            ["protocol", "flightdeck_pg_message_instruction"],
+            ["body_sha256", SHA256Hex.of(body)],
+            ["workspace_id", workspaceId],
+            ["channel_id", channelId],
+        ]
+        if let threadId { tags.append(["thread_id", threadId]) }
+        if let messageId { tags.append(["message_id", messageId]) }
+        if let revision { tags.append(["revision", String(revision)]) }
+        if let mentionsHash { tags.append(["mentions_sha256", mentionsHash]) }
+        return try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: body, createdAt: createdAt),
+                                        secretScalar: scalar)
         }
     }
 

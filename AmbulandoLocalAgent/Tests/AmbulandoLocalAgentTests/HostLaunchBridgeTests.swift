@@ -1,0 +1,463 @@
+import Darwin
+import Foundation
+import Testing
+@testable import AmbulandoLocalAgent
+
+/// `ambulando.host-bridge.v1` over a real unix socket: peer checks, session scoping,
+/// operation validation and device-key reuse. Synthetic keys only.
+@Suite(.serialized)
+struct HostLaunchBridgeTests {
+    static let origin = "https://nstack.example.test"
+    static let workspace = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
+    static let channel = "0617d526-88dc-4dc2-9876-08349ab60eca"
+    static let thread = "76a96978-0c52-496c-b962-5e2b0cccf02c"
+    static let app = NostrKeys.npub(publicKeyHex: String(repeating: "ab", count: 32))!
+
+    final class Fixture {
+        let dir: URL
+        let bridge = HostLaunchBridge()
+        let store = InMemorySecretStore()
+        let identity: LocalAgentIdentity
+        init() throws {
+            // Short path: sun_path is limited to 104 bytes.
+            dir = URL(fileURLWithPath: "/private/tmp/hb-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            identity = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: "agent-test")
+            try bridge.listen(directory: dir, store: store)
+        }
+        deinit {
+            bridge.stop()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        func lease(bound: Bool = true, authorized: @escaping @Sendable () -> Bool = { true }) throws -> HostLaunchBridge.Lease {
+            let context = HostBridgeContext(origin: bound ? origin : nil, workspace_id: bound ? workspace : nil,
+                                            app_npub: bound ? app : nil, channel_id: channel, thread_id: thread,
+                                            job_id: UUID().uuidString.lowercased(), job_kind: bound ? "chat" : "local")
+            let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+            let sign = bound ? HostLaunchBridge.Signer(identity: identity, policy: policy) : nil
+            return try #require(bridge.open(context: context, agentId: "primary", agentNpub: identity.npub,
+                                            sign: sign, authorized: authorized))
+        }
+    }
+
+    static func call(_ socket: String, _ request: [String: Any]) throws -> [String: Any] {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let name = Array(socket.utf8) + [0]
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: name) }
+        addr.sun_len = UInt8(MemoryLayout.size(ofValue: addr))
+        let size = socklen_t(addr.sun_len)
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) }
+        }
+        try #require(rc == 0)
+        try HostLaunchBridge.writeFrame(fd, JSONSerialization.data(withJSONObject: request))
+        return try HostLaunchBridge.readFrame(fd)
+    }
+
+    static func request(_ lease: HostLaunchBridge.Lease, _ op: String, _ extra: [String: Any] = [:]) -> [String: Any] {
+        var body: [String: Any] = ["v": 1, "session": lease.environment["AMBULANDO_HOST_SESSION"]!, "op": op]
+        if op.hasPrefix("sign_") { body["created_at"] = Int64(Date().timeIntervalSince1970) }
+        body.merge(extra) { _, new in new }
+        return body
+    }
+
+    static func messagesURL(workspace: String = workspace, origin: String = origin) -> String {
+        "\(origin)/api/v4/flightdeck-pg/workspaces/\(workspace)/channels/\(channel)/messages"
+    }
+
+    @Test func launchEnvironmentAndHelloCarryOnlyPublicSessionData() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let env = lease.environment
+        #expect(env["AMBULANDO_HOST_BRIDGE"] == "v1")
+        #expect(env["AMBULANDO_HOST_SOCKET"] == fixture.dir.appendingPathComponent("bridge.sock").path)
+        #expect(env["AMBULANDO_HOST_SESSION"]?.wholeMatch(of: /[A-Za-z0-9_-]{43}/) != nil)
+        #expect(env["AMBULANDO_AGENT_NPUB"] == fixture.identity.npub)
+
+        let socket = try #require(env["AMBULANDO_HOST_SOCKET"])
+        var info = stat()
+        #expect(lstat(fixture.dir.path, &info) == 0 && info.st_mode & 0o777 == 0o700)
+        #expect(lstat(socket, &info) == 0 && info.st_mode & 0o777 == 0o600)
+
+        let hello = try Self.call(socket, Self.request(lease, "hello"))
+        #expect(hello["ok"] as? Bool == true)
+        #expect((hello["agent"] as? [String: String])?["npub"] == fixture.identity.npub)
+        let context = try #require(hello["context"] as? [String: String])
+        #expect(context["origin"] == Self.origin && context["workspace_id"] == Self.workspace)
+        #expect(context["channel_id"] == Self.channel && context["thread_id"] == Self.thread)
+        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message"])
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: hello), as: UTF8.self)
+        #expect(!text.contains("nsec") && !text.contains(env["AMBULANDO_HOST_SESSION"]!))
+    }
+
+    @Test func deviceIsTheExistingRoutineKeyCreatedOnceAndNeverRegenerated() throws {
+        let fixture = try Fixture()
+        // A routine installation key that already exists must be reused unchanged.
+        let existing = try RoutineMachine(store: fixture.store)
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let first = try #require(try Self.call(socket, Self.request(lease, "hello"))["device"] as? [String: String])
+        let second = try #require(try Self.call(socket, Self.request(lease, "hello"))["device"] as? [String: String])
+        #expect(first["npub"] == NostrKeys.npub(publicKeyHex: existing.publicKey))
+        #expect(first["fingerprint"] == existing.fingerprint && first == second)
+        #expect(first["npub"] != fixture.identity.npub)
+
+        // First use on a fresh store creates and pins one key.
+        let fresh = try Fixture()
+        let other = try fresh.lease()
+        other.attach(pid: getpid())
+        let otherSocket = other.environment["AMBULANDO_HOST_SOCKET"]!
+        let created = try #require(try Self.call(otherSocket, Self.request(other, "hello"))["device"] as? [String: String])
+        let again = try #require(try Self.call(otherSocket, Self.request(other, "hello"))["device"] as? [String: String])
+        #expect(created == again)
+        #expect(try fresh.store.read(service: KeychainLocalAgentSecretStore.identityService,
+                                     account: "routine-installation-npub-v1") == Data(created["npub"]!.utf8))
+
+        // A pinned key whose scalar went missing fails closed instead of silently regenerating.
+        try fresh.store.delete(service: KeychainLocalAgentSecretStore.identityService, account: "routine-installation-v1")
+        let missing = try Self.call(otherSocket, Self.request(other, "hello"))
+        #expect(missing["ok"] as? Bool == true && missing["device"] == nil)
+        #expect(missing["device_error"] as? String == "device_unavailable")
+        #expect(try fresh.store.read(service: KeychainLocalAgentSecretStore.identityService,
+                                     account: "routine-installation-v1") == nil)
+    }
+
+    @Test func signsPolicyCheckedNIP98ForTheBoundWorkspace() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let body = Data(#"{"body":"hello"}"#.utf8)
+        let hash = SHA256Hex.of(body)
+        let created = Int64(Date().timeIntervalSince1970) - 30
+        let response = try Self.call(socket, Self.request(lease, "sign_nip98",
+            ["method": "POST", "url": Self.messagesURL(), "body_sha256": hash, "created_at": created]))
+        #expect(response["ok"] as? Bool == true)
+        #expect(response["app_npub"] as? String == Self.app)
+        let header = try #require(response["authorization"] as? String)
+        #expect(header.hasPrefix("Nostr "))
+        let event = try JSONDecoder().decode(NostrEvent.self, from: try #require(Data(base64Encoded: String(header.dropFirst(6)))))
+        #expect(NostrSerialization.verify(event))
+        #expect(event.kind == 27235 && event.pubkey == fixture.identity.publicKeyHex)
+        // Exactly the requested event so the CLI can compare it field by field.
+        #expect(event.tags == [["u", Self.messagesURL()], ["method", "POST"], ["payload", hash]])
+        #expect(event.created_at == created && event.content.isEmpty)
+
+        let get = try Self.call(socket, Self.request(lease, "sign_nip98",
+            ["method": "GET", "url": "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/me"]))
+        #expect(get["ok"] as? Bool == true)
+        let getEvent = try JSONDecoder().decode(NostrEvent.self,
+            from: Data(base64Encoded: String((get["authorization"] as! String).dropFirst(6)))!)
+        #expect(getEvent.tags == [["u", "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/me"], ["method", "GET"]])
+    }
+
+    @Test func signsExactStructuredMessageInstructions() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let otherChannel = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let message = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        let mentions = SHA256Hex.of("[]")
+        let created = Int64(Date().timeIntervalSince1970)
+        let body = "  Reply with leading space\n"
+        let response = try Self.call(socket, Self.request(lease, "sign_message", [
+            "workspace_id": Self.workspace, "channel_id": otherChannel, "thread_id": Self.thread,
+            "message_id": message, "revision": 0, "mentions_sha256": mentions, "body": body, "created_at": created,
+        ]))
+        #expect(response["ok"] as? Bool == true)
+        let raw = try JSONSerialization.data(withJSONObject: try #require(response["event"]))
+        let event = try JSONDecoder().decode(NostrEvent.self, from: raw)
+        #expect(NostrSerialization.verify(event))
+        #expect(event.kind == 33358 && event.pubkey == fixture.identity.publicKeyHex && event.created_at == created)
+        #expect(event.content == body)
+        #expect(event.tags == [["protocol", "flightdeck_pg_message_instruction"], ["body_sha256", SHA256Hex.of(body)],
+                               ["workspace_id", Self.workspace], ["channel_id", otherChannel], ["thread_id", Self.thread],
+                               ["message_id", message], ["revision", "0"], ["mentions_sha256", mentions]])
+
+        let minimal = try Self.call(socket, Self.request(lease, "sign_message",
+            ["workspace_id": Self.workspace, "channel_id": Self.channel, "body": "hi"]))
+        let small = try JSONDecoder().decode(NostrEvent.self,
+            from: JSONSerialization.data(withJSONObject: try #require(minimal["event"])))
+        #expect(small.tags.map(\.[0]) == ["protocol", "body_sha256", "workspace_id", "channel_id"])
+
+        func code(_ extra: [String: Any]) throws -> String? {
+            var fields: [String: Any] = ["workspace_id": Self.workspace, "channel_id": Self.channel, "body": "hi"]
+            fields.merge(extra) { _, new in new }
+            return try Self.call(socket, Self.request(lease, "sign_message", fields))["code"] as? String
+        }
+        #expect(try code(["workspace_id": "11111111-2222-4333-8444-555555555555"]) == "workspace_denied")
+        #expect(try code(["workspace_id": Self.workspace.uppercased()]) == "bad_request")
+        #expect(try code(["channel_id": NSNull()]) == "bad_request")
+        #expect(try code(["thread_id": "not-a-uuid"]) == "bad_request")
+        #expect(try code(["revision": -1]) == "bad_request")
+        #expect(try code(["revision": 1.5]) == "bad_request")
+        #expect(try code(["revision": true]) == "bad_request")
+        #expect(try code(["mentions_sha256": "abc"]) == "bad_request")
+        #expect(try code(["body": "   "]) == "bad_request")
+        #expect(try code(["created_at": Int64(Date().timeIntervalSince1970) - 120]) == "bad_request")
+        #expect(try code(["created_at": "now"]) == "bad_request")
+    }
+
+    @Test func rejectsOperationsOutsideTheSessionAndPolicy() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        func code(_ extra: [String: Any], op: String = "sign_nip98") throws -> String? {
+            try Self.call(socket, Self.request(lease, op, extra))["code"] as? String
+        }
+        let otherWorkspace = "11111111-2222-4333-8444-555555555555"
+        let empty = SHA256Hex.of(Data())
+        #expect(try code(["method": "POST", "url": Self.messagesURL(origin: "https://evil.example.test"), "body_sha256": empty]) == "origin_denied")
+        #expect(try code(["method": "POST", "url": Self.messagesURL(origin: "http://nstack.example.test"), "body_sha256": empty]) == "origin_denied")
+        #expect(try code(["method": "POST", "url": Self.messagesURL(workspace: otherWorkspace), "body_sha256": empty]) == "workspace_denied")
+        #expect(try code(["method": "POST", "url": "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/authority-changes", "body_sha256": empty]) == "operation_denied")
+        #expect(try code(["method": "POST", "url": Self.messagesURL()]) == "bad_request")
+        #expect(try code(["method": "PATCH", "url": Self.messagesURL()]) == "bad_request")
+        #expect(try code(["method": "GET", "url": Self.messagesURL(), "created_at": Int64(Date().timeIntervalSince1970) + 61]) == "bad_request")
+        #expect(try code(["method": "GET", "url": Self.messagesURL(), "created_at": NSNull()]) == "bad_request")
+        #expect(try code(["method": "GET", "url": "\(Self.origin)/api/v4/user/devices"]) == "operation_denied")
+        #expect(try code(["method": "POST", "url": Self.messagesURL(), "body_sha256": "ABC"]) == "bad_request")
+        #expect(try code(["method": "TRACE", "url": Self.messagesURL()]) == "bad_request")
+        #expect(try code(["method": "POST", "url": "https://user:pw@nstack.example.test/api/v4/flightdeck-pg/workspaces"]) == "bad_request")
+        #expect(try code([:], op: "sign_event") == "unsupported_op")
+        #expect(try code([:], op: "nip44_encrypt") == "unsupported_op")
+        #expect(try code([:], op: "export_key") == "unsupported_op")
+
+        var forged = Self.request(lease, "hello")
+        forged["session"] = String(repeating: "A", count: 43)
+        #expect(try Self.call(socket, forged)["code"] as? String == "unauthenticated")
+        forged["session"] = nil
+        #expect(try Self.call(socket, forged)["code"] as? String == "unauthenticated")
+    }
+
+    @Test func localJobsHaveContextButNoSigner() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease(bound: false)
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let hello = try Self.call(socket, Self.request(lease, "hello"))
+        #expect((hello["context"] as? [String: String])?["workspace_id"] == nil)
+        let sign = try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "GET", "url": Self.messagesURL()]))
+        #expect(sign["code"] as? String == "no_workspace_binding")
+    }
+
+    @Test func sessionRequiresAttachedRootLiveAuthorityAndEndsOnClose() throws {
+        let fixture = try Fixture()
+        final class Flag: @unchecked Sendable { var on = true }
+        let flag = Flag()
+        let lease = try fixture.lease(authorized: { flag.on })
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        // Not attached yet: no process may use the token.
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["code"] as? String == "unauthenticated")
+
+        // Attached to an unrelated process: this test process is not its descendant.
+        let other = Process()
+        other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        other.arguments = ["30"]
+        try other.run()
+        defer { other.terminate() }
+        lease.attach(pid: other.processIdentifier)
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["code"] as? String == "unauthenticated")
+
+        lease.attach(pid: getpid())
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["ok"] as? Bool == true)
+        flag.on = false
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["code"] as? String == "session_expired")
+        flag.on = true
+        lease.close()
+        #expect(fixture.bridge.activeSessionCount == 0)
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["code"] as? String == "unauthenticated")
+    }
+
+    @Test func reusedRootPidIsRejected() throws {
+        let root = HostLaunchBridge.Root(pid: getpid(), start: 1)
+        #expect(!HostLaunchBridge.descends(getpid(), from: root))
+        let real = try #require(HostLaunchBridge.processInfo(getpid()))
+        #expect(HostLaunchBridge.descends(getpid(), from: .init(pid: getpid(), start: real.start)))
+    }
+
+    @Test func refusesASharedOrForeignSocketDirectory() throws {
+        let dir = URL(fileURLWithPath: "/private/tmp/hb-open-\(UUID().uuidString.prefix(6))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(throws: (any Error).self) { try HostLaunchBridge().listen(directory: dir, store: InMemorySecretStore()) }
+        #expect(HostLaunchBridge().open(context: .init(job_id: "x", job_kind: "local"), agentId: "a", agentNpub: "n",
+                                        sign: nil, authorized: { true }) == nil)
+    }
+
+    @Test func contextSnapshotKeepsOnlyUUIDRoutingFields() {
+        let job = LocalAgentJob(id: "job-1", bindingId: "b", kind: "chat", prompt: "", status: "running", result: "",
+                                transcript: "", errorCode: nil, createdAt: 0, updatedAt: 0)
+        let metadata = #"{"source":{"scope_id":"76d518f7-c477-4374-bf74-5d36fda570ed","channel_id":"x"}}"#
+        let binding = WorkspaceEnrollmentBinding(origin: Self.origin + "/", workspaceId: Self.workspace, appNpub: Self.app,
+                                                 agentNpub: "npub1agent")
+        let context = HostBridgeContext.from(job: job, trigger: [
+            "channel_id": Self.channel, "thread_id": "../../etc", "message_id": Self.thread.uppercased(),
+            "dispatch_metadata": metadata,
+        ], binding: binding)
+        #expect(context.origin == Self.origin && context.workspace_id == Self.workspace && context.app_npub == Self.app)
+        #expect(context.scope_id == "76d518f7-c477-4374-bf74-5d36fda570ed" && context.channel_id == Self.channel)
+        #expect(context.thread_id == nil && context.trigger_message_id == nil && context.task_id == nil)
+        #expect(context.job_id == "job-1" && context.job_kind == "chat")
+    }
+
+    /// End to end: the production CLI launcher passes the session to a sandboxed child,
+    /// whose own descendant (the stand-in `ambulando-cli`) can use it.
+    @Test func launchedCLIDescendantReachesTheBridgeUnderSeatbelt() async throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") else { return }
+        let fixture = try Fixture()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let work = root.appendingPathComponent("home")
+        let privateRoot = root.appendingPathComponent("private")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        let client = work.appendingPathComponent("client.py")
+        try """
+        import json, os, socket, struct, sys, time
+        def recv(s, n):
+            data = b""
+            while len(data) < n:
+                chunk = s.recv(n - len(data))
+                if not chunk: raise SystemExit(3)
+                data += chunk
+            return data
+        def call(req):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(os.environ["AMBULANDO_HOST_SOCKET"])
+            req.update(v=1, session=os.environ["AMBULANDO_HOST_SESSION"])
+            raw = json.dumps(req).encode()
+            s.sendall(struct.pack(">I", len(raw)) + raw)
+            return json.loads(recv(s, struct.unpack(">I", recv(s, 4))[0]))
+        out = {"hello": call({"op": "hello"}),
+               "sign": call({"op": "sign_nip98", "method": "GET", "url": sys.argv[2], "created_at": int(time.time())})}
+        open(sys.argv[1], "w").write(json.dumps(out))
+        """.write(to: client, atomically: true, encoding: .utf8)
+        let result = work.appendingPathComponent("result.json")
+        let cli = root.appendingPathComponent("fake")
+        try """
+        #!/bin/sh
+        /usr/bin/python3 -I "\(client.path)" "\(result.path)" "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/me" || exit 9
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+
+        let lease = try fixture.lease()
+        let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: .seconds(20))
+        let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: cli.path,
+                                           prompt: "bridge", workDir: work.path, readOnlyFolders: [], bridge: lease)
+        #expect(output.exitCode == 0 && output.text == "done")
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: [String: Any]])
+        #expect(object["hello"]?["ok"] as? Bool == true)
+        #expect((object["hello"]?["agent"] as? [String: String])?["npub"] == fixture.identity.npub)
+        #expect(object["sign"]?["ok"] as? Bool == true)
+        #expect((object["sign"]?["authorization"] as? String)?.hasPrefix("Nostr ") == true)
+        lease.close()
+    }
+
+    /// Opt-in interop with the standalone CLI adapter:
+    /// `AMBULANDO_TEST_CLI_HOST_MODULE=<ambulando-skills>/core/host.mjs AMBULANDO_TEST_NODE="$(command -v node)" swift test --filter cliAdapterInterop`
+    @Test func cliAdapterInterop() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let module = env["AMBULANDO_TEST_CLI_HOST_MODULE"], let node = env["AMBULANDO_TEST_NODE"] else { return }
+        let fixture = try Fixture()
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let work = root.appendingPathComponent("home")
+        let privateRoot = root.appendingPathComponent("private")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        try fm.createDirectory(at: privateRoot, withIntermediateDirectories: true)
+        let result = work.appendingPathComponent("interop.json")
+        let script = work.appendingPathComponent("interop.mjs")
+        let moduleURL = URL(fileURLWithPath: module).absoluteString
+        try """
+        import { createHash } from 'node:crypto';
+        import { writeFileSync } from 'node:fs';
+        const host = await import(\(String(reflecting: moduleURL)));
+        const session = await host.openHostSession(process.env);
+        const now = Math.floor(Date.now() / 1000);
+        const ws = session.hello.context.workspace_id;
+        const url = `${session.hello.context.origin}/api/v4/flightdeck-pg/workspaces/${ws}/channels/${session.hello.context.channel_id}/messages`;
+        const body = JSON.stringify({ body: 'hi' });
+        const sha = s => createHash('sha256').update(s).digest('hex');
+        const nip98 = await session.signEvent({ kind: 27235, created_at: now, content: '',
+          tags: [['u', url], ['method', 'POST'], ['payload', sha(body)]] });
+        const message = await session.signEvent({ kind: 33358, created_at: now, content: 'hi',
+          tags: [['protocol', 'flightdeck_pg_message_instruction'], ['body_sha256', sha('hi')], ['workspace_id', ws],
+                 ['channel_id', session.hello.context.channel_id], ['thread_id', session.hello.context.thread_id]] });
+        let denied = null;
+        try {
+          await session.signEvent({ kind: 27235, created_at: now, content: '',
+            tags: [['u', `${session.hello.context.origin}/api/v4/flightdeck-pg/workspaces/${ws}/authority-changes`], ['method', 'POST'], ['payload', sha('')]] });
+        } catch (error) { denied = error.code; }
+        writeFileSync(process.argv[2], JSON.stringify({ device: session.hello.device, context: session.hello.context,
+          ops: session.hello.operations, nip98: nip98.pubkey, message: message.pubkey, denied }));
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let cli = root.appendingPathComponent("fake")
+        try """
+        #!/bin/sh
+        "\(node)" "\(script.path)" "\(result.path)" || exit 9
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let lease = try fixture.lease()
+        let db = try LocalAgentDatabase(path: privateRoot.appendingPathComponent("test.sqlite").path)
+        let adapter = CLISDKAdapter(db: db, hostPrivateRoot: privateRoot, startupTimeout: .seconds(30))
+        let output = try await adapter.run(jobId: UUID().uuidString, kind: .codex, executableOverride: cli.path,
+                                           prompt: "interop", workDir: work.path, readOnlyFolders: [], bridge: lease)
+        #expect(output.exitCode == 0)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: result)) as? [String: Any])
+        #expect(object["nip98"] as? String == fixture.identity.publicKeyHex)
+        #expect(object["message"] as? String == fixture.identity.publicKeyHex)
+        #expect(object["denied"] as? String == "operation_denied")
+        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message"])
+        #expect((object["device"] as? [String: String])?["npub"] != nil)
+        lease.close()
+    }
+
+    @Test func engineBridgeFollowsJobStatusAndBindingAuthority() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try Fixture()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
+        await engine.useBridge(fixture.bridge)
+        var binding = WorkspaceEnrollmentBinding(origin: Self.origin, workspaceId: Self.workspace, appNpub: Self.app,
+                                                 agentNpub: engine.identity.npub)
+        try engine.db.saveBinding(binding)
+        let trigger = String(decoding: try JSONEncoder().encode(["target_kind": "chat", "channel_id": Self.channel,
+                                                                 "thread_id": Self.thread]), as: UTF8.self)
+        let jobId = try #require(try engine.db.admitNotification(bindingId: binding.id, notificationId: UUID().uuidString,
+            instructionDigest: String(repeating: "0", count: 64), kind: "chat", triggerJSON: trigger, prompt: "p"))
+        let job = try #require(try engine.db.getJob(jobId))
+        let lease = try #require(await engine.openBridge(job, binding: binding))
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        // Queued, not running: the session is not usable yet.
+        #expect(try Self.call(socket, Self.request(lease, "hello"))["code"] as? String == "session_expired")
+        #expect(try engine.db.claimQueuedJob(jobId))
+        let hello = try Self.call(socket, Self.request(lease, "hello"))
+        #expect((hello["agent"] as? [String: String])?["npub"] == engine.identity.npub)
+        #expect((hello["context"] as? [String: String])?["thread_id"] == Self.thread)
+        let signed = try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "POST", "url": Self.messagesURL(),
+                                                                             "body_sha256": SHA256Hex.of("x")]))
+        let header = try #require(signed["authorization"] as? String)
+        let event = try JSONDecoder().decode(NostrEvent.self, from: Data(base64Encoded: String(header.dropFirst(6)))!)
+        #expect(event.pubkey == engine.identity.publicKeyHex && NostrSerialization.verify(event))
+
+        binding.enabled = false
+        try engine.db.saveBinding(binding)
+        #expect(try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "GET", "url": Self.messagesURL()]))["code"]
+                as? String == "session_expired")
+        lease.close()
+    }
+}
