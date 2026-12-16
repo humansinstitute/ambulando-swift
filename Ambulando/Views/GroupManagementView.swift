@@ -176,6 +176,10 @@ struct GroupMembershipDetail: View {
                     NavigationLink("Where it has access") {
                         MacAccessReview(workspace: workspace, connection: connection, subject: group, isGroup: true)
                     }
+                    if canManage, let scope = model.selectedWorkspaceBoundary,
+                       scope.workspaceId == workspace.id, connection.id == model.connection?.id {
+                        RoutineDevicesPanel(scope: scope, group: group).id(scope.id + group.id)
+                    }
                     Text("Members").font(.title2.bold())
                     #endif
                     GroupQuickAdd(workspace: workspace, connection: connection, group: group, groups: currentGroups, members: currentMembers, people: currentPeople, canEdit: canManage)

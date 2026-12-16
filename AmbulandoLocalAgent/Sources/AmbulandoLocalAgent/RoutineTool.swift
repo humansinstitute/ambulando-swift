@@ -5,8 +5,9 @@ enum RoutineTool: String, CaseIterable {
     case draft = "routine_draft"
     case propose = "routine_propose"
 
+    static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+
     static func verifyProfile(_ profile: RoutineObject) throws {
-        let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
         guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",
             profile["ready"] as? Bool == true, profile["manifest_version"] as? String == "6",
             profile["storage_manifest_version"] as? String == "6",

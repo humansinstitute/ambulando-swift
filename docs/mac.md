@@ -221,11 +221,12 @@ option remains available. For a build-only check use `--local --no-install`.
 For an isolated upgrade, set `AMBULANDO_INSTALL_DIR` to a disposable directory
 and add `--local --isolated`. This never opens the copy or quits a running app.
 
-Unlock Ambulando and turn on Agents. Open **Routines → Machine setup** and
-verify the full fingerprint, workspace, channel and executor before enrolment.
-The encrypted Agent vault holds one Nostr installation key separate from each
-agent. The human signs enrolment. Agent Host signs execution requests with
-the enrolled executor and proves possession of the installation key separately.
+Unlock Ambulando and turn on Agents. Open **Routines → Devices** without
+selecting a channel. A workspace manager confirms the device name and
+installation fingerprint and chooses **Enrol in workspace**. The encrypted
+Agent vault reuses one Nostr installation key across workspaces. Each workspace
+has its own device binding and group grants. The human signs enrolment and
+the installation signs execution. The agent keeps its own identity.
 See [setup and migration](routine-mac.md).
 
 `--preflight` and `--require-dp-keychain` still check the optional strict signing

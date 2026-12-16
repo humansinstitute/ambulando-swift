@@ -64,6 +64,9 @@ enum WorkRoute: Hashable {
 @Observable
 final class AppModel {
     #if os(macOS)
+    var routineDraft: (WorkspaceBoundary, ChatTarget, String)?
+    #endif
+    #if os(macOS)
     let dataRefresh = MacDataRefresh()
     @ObservationIgnored var macIdentityVault: MacIdentityVaultStore?
     #endif

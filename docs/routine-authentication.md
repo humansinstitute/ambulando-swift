@@ -7,30 +7,41 @@ vault. The sandboxed desktop and host check each other's audit token, UID
 and exact code hash on the Routine socket. The host only accepts typed requests.
 It never returns a secret key or signs arbitrary client-supplied event templates.
 
-The human authorizes enrolment. The scoped executor signs subsequent HTTP
-requests. The installation key signs a second event of kind 27236 with empty
-tags. Its content is the lowercase SHA-256 digest of compact, recursively
-sorted UTF-8 JSON containing
-`["nstack.execution.v1", serviceNpub, workspaceID, appNpub, httpSignerNpub, intent]`.
-Enrolment includes the suite, lowercase x-only public key and SHA-256 of
-its raw 32 bytes. Later intents omit the suite. See [setup and migration](routine-mac.md).
-This path supports inline results only. Multipart publication remains unavailable.
+## Workspace devices from Mac build 320
 
-## Shared authority checks
+The manager authorises enrolment via NIP-98 at the workspace app's
+`execution/devices` route. The installation signs the exact name, suite,
+public key, fingerprint, action and single-use server challenge. The human
+request and device proof cover the same intent. The challenge expires after
+120 seconds. Refresh the directory after an uncertain response.
 
-The Mac must source the trusted origin, service, workspace,
-app, channel, identities, approved snapshot digest, edition row and decision
-pins from verified state. Resolve the binding to the actual helper actor.
-Recheck this authority and the ledger head throughout signing. Map only
-assignment or completion to ready, and only unexpired claim or renewal to
-leased. Deny missing, uncertain, cancelled or revoked state. Never infer
-authority from a run row. The offline harness supplies these inputs.
+The helper signs each `execution/device` request with a fresh 32-byte nonce.
+The wrapper intent contains `binding_id`, `nonce`, `manifest_sha256`, `path`
+and `body`. The manifest digest comes from the Mac's reviewed v6 profile.
+An unsupported manifest fails closed. The device event has kind 27236,
+empty tags and the SHA-256 digest of recursively sorted compact UTF-8 JSON
+`["nstack.device.v1",serviceNpub,workspaceID,appNpub,installationNpub,intent]`.
+Enrolment and inner claim, renew and complete proofs retain the
+`nstack.execution.v1` domain with the human npub for enrolment and the
+installation npub for workspace device transitions. Only enrolment includes
+the suite. The host constructs each operation and never exposes a general
+request signer to the desktop, agent or Fx helper.
 
-Require explicit local consent matching the authority, operation and
-occurrence before either signature and again before returning. POST only
-to the pinned app's `execution` for claim, renew and complete, or
-`execution/storage` for final multipart completion. No preliminary uploads,
-administration, arbitrary request signing or changes to the GET reader.
+Discovery, admissions, ledger queries, pinned input reads and inline results
+use the device wrapper. The desktop reads human-visible history and reviews
+proposals separately. The server checks current access on each device request.
+The host resolves the exact agent in the reviewed edition, checks its local
+binding and invokes only the approved tool-free steps. An absent grant,
+revoked key or changed decision stops the run. A retry needs new signatures
+and a current ledger head. The host retains the schedule cursor on failure.
+
+## Legacy channel bindings
+
+Older schedules lack the workspace-device marker. For these bindings the
+executor signs the HTTP request, with a second installation proof over the
+intent. Preserve the original pairing, decision, edition, lease and history.
+Never move a failed device request onto this route. See [setup and migration](routine-mac.md).
+The live Mac adapter supports inline results only.
 
 ## Legacy P-256 proof
 

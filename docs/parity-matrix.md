@@ -284,3 +284,10 @@ Mac Agents merges local, owned and current-workspace agents into one row per pub
 | iPhone/iPad | Pending scheduled catch-up. The shared Core logic is compiled and tested on macOS. The iPhone Agents screen still shows the read-only workspace list, and no iPhone build was run because the iOS 26.2 platform is not installed on this build host. |
 | Web | Pending scheduled catch-up. Must use `docs/fixtures/agents/ambulando-agents-v2.json`. |
 | Android | Delivered separately, first in order, on its own task. Not part of this repository. |
+
+## Workspace Routine Devices (Mac 320)
+
+Mac adds workspace enrolment, group membership, revocation, proposal drafting
+and device-signed execution. Android, iPhone and web need separate client
+implementation and validation. Existing channel bindings and history retain
+their original identities. See [Mac setup](routine-mac.md).

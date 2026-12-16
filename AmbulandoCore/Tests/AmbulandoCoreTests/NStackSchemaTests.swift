@@ -233,6 +233,29 @@ extension NStackSchemaTests {
 
 #if os(macOS)
 extension NStackSchemaTests {
+    func testWorkspaceDeviceDirectoryRequiresConsistentKeyAndBinding() throws {
+        let binding = UUID().uuidString.lowercased(), group = UUID().uuidString.lowercased()
+        let key = String(repeating: "0a", count: 32)
+        let npub = try XCTUnwrap(NostrKeys.npub(publicKeyHex: key))
+        let row: [String: CoreJSON] = [
+            "binding_id": .string(binding), "executor_id": .string(binding), "name": .string("Desk"),
+            "public_key": .string(key), "signer_npub": .string(npub), "device_suite": .string("nostr-v1"),
+            "verified_fingerprint": .string(SHA256Hex.of(Data(repeating: 10, count: 32))),
+            "group_ids": .array([.string(group)]), "revoked": .bool(false)
+        ]
+        let device = try WorkspaceRoutineDevice(.object(row))
+        XCTAssertEqual(device.groups, [group])
+        XCTAssertEqual(device.id, binding)
+        let invalid: [String: CoreJSON] = ["executor_id": .string(group), "public_key": .string("00"),
+            "verified_fingerprint": .string(key), "signer_npub": .string("bad"), "group_ids": .array([.null]),
+            "revoked": .integer(0), "device_suite": .string("p256-sha256-v2")]
+        for (field, value) in invalid {
+            var changed = row
+            changed[field] = value
+            XCTAssertThrowsError(try WorkspaceRoutineDevice(.object(changed)), field)
+        }
+    }
+
     func testRoutineReassignmentRequiresReviewedHeadAndNewDecision() throws {
         let id = UUID().uuidString.lowercased()
         let old = UUID().uuidString.lowercased(), next = UUID().uuidString.lowercased()

@@ -136,12 +136,13 @@ struct ScopedRoutineActions: RoutineActionDriver {
     let ledger: RoutineLedger
     let children: [String: (engine: ManualRoutine, edition: Data)]
     let current: @Sendable () throws -> Bool
+    var device: RoutineMachine? = nil
 
     func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
               inputs: Data) async throws -> (target: String, revision: Int, result: RoutineResult) {
         guard scope == ledger.scope, try current(), try await ledger.head() == lease
         else { throw RoutineError.unsupportedAuthority }
-        let bytes = try await client.routineAsset(action, scope: scope, binding: binding, current: current)
+        let bytes = try await client.routineAsset(action, scope: scope, binding: binding, device: device, current: current)
         return (action.target, action.revision, try action.decode(bytes, scope: scope, inputs: inputs))
     }
 

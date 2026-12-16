@@ -858,15 +858,52 @@ extension NStackAgentClient {
 }
 
 extension NStackAgentClient {
+    func discoverDevice(_ device: RoutineMachine, scope: RoutineAuthority,
+                        current: @Sendable () throws -> Bool) async throws {
+        let request = try device.request(.discover, scope: scope)
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let discovery = try await discover(origin: scope.origin)
+        guard discovery.originMatchesRequested, discovery.towerNpub == scope.service, try current()
+        else { throw RoutineError.unsupportedAuthority }
+        let data = try await deviceExchange(request, current: current)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+              let channels = object["channel_ids"] as? [String], channels.contains(scope.channel)
+        else { throw RoutineError.unsupportedAuthority }
+    }
+
+    private func deviceExchange(_ request: URLRequest, current: @Sendable () throws -> Bool) async throws -> Data {
+        try Task.checkCancellation()
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())
+        guard response.url == request.url, (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= 1048576 else { throw RoutineError.writeUnconfirmed }
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < 1048576 else { throw RoutineError.invalidResult }
+            data.append(byte)
+        }
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        return data
+    }
+
     func ledger(_ scope: RoutineAuthority, executorID: String, binding: WorkspaceEnrollmentBinding,
+                device: RoutineMachine? = nil,
                 current: @escaping @Sendable () throws -> Bool,
                 authorize: @escaping @Sendable (RoutineConsent, RoutineAuthority.Head, Data?) throws -> RoutineAuthorization
     ) -> RoutineLedger {
         RoutineLedger(scope: scope, executorID: executorID, query: { action in
-            try await self.ledgerExchange(scope, binding: binding, current: current, action: action)
+            if scope.workspaceDevice == true {
+                guard let device else { throw RoutineError.unsupportedAuthority }
+                return try await self.deviceExchange(device.request(.query(action), scope: scope), current: current)
+            }
+            return try await self.ledgerExchange(scope, binding: binding, current: current, action: action)
         }, transition: { consent, head, inline in
             guard consent.scope == scope, try current() else { throw RoutineError.unsupportedAuthority }
             let auth = try authorize(consent, head, inline)
+            if scope.workspaceDevice == true {
+                guard let device else { throw RoutineError.unsupportedAuthority }
+                return try await self.deviceExchange(device.request(.transition(auth), scope: scope), current: current)
+            }
             return try await self.ledgerExchange(scope, binding: binding, current: current, authorization: auth)
         })
     }
@@ -924,9 +961,16 @@ extension NStackAgentClient {
 
 extension NStackAgentClient {
     func routineAsset(_ action: RoutineAction, scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                      device: RoutineMachine? = nil,
                       current: @Sendable () throws -> Bool) async throws -> Data {
         guard try current() else { throw RoutineError.unsupportedAuthority }
-        let request = try identity.assetRequest(action, scope: scope, binding: binding)
+        let request: URLRequest
+        if scope.workspaceDevice == true {
+            guard let device else { throw RoutineError.unsupportedAuthority }
+            request = try device.request(.input(action), scope: scope)
+        } else {
+            request = try identity.assetRequest(action, scope: scope, binding: binding)
+        }
         let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())
         guard response.url == request.url, (response as? HTTPURLResponse)?.statusCode == 200,
               response.expectedContentLength <= 131072 else { throw RoutineError.invalidResult }

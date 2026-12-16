@@ -52,6 +52,92 @@ struct RoutineAuthenticationTests {
                            currentHead: head, now: { time })
     }
 
+    @Test func upgradeAdoptsExistingInstallationAndRejectsKeyLoss() throws {
+        let store = InMemorySecretStore()
+        let service = KeychainLocalAgentSecretStore.identityService
+        let account = "routine-installation-v1"
+        let original = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: account)
+        let old = try RoutineMachine(store: store)
+        #expect(old.publicKey == original.publicKeyHex)
+        #expect(throws: Error.self) { try RoutineMachine.replaceMissing(in: store, revoked: old.fingerprint) }
+        try store.delete(service: service, account: account)
+        #expect(throws: Error.self) { try RoutineMachine(store: store) }
+        #expect(try store.read(service: service, account: account) == nil)
+        #expect(try RoutineMachine.missingFingerprint(in: store) == old.fingerprint)
+        #expect(throws: Error.self) { try RoutineMachine.replaceMissing(in: store, revoked: "different") }
+        let replacement = try RoutineMachine.replaceMissing(in: store, revoked: old.fingerprint)
+        #expect(replacement.publicKey != old.publicKey)
+        #expect(try RoutineMachine(store: store).publicKey == replacement.publicKey)
+        try store.delete(service: service, account: account)
+        _ = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: account)
+        #expect(throws: Error.self) { try RoutineMachine.replaceMissing(in: store, revoked: replacement.fingerprint) }
+        #expect(throws: Error.self) { try RoutineMachine(store: store) }
+    }
+
+    @Test func workspaceDeviceProofBindsNonceScopeAndEveryTransition() throws {
+        let store = InMemorySecretStore()
+        let machine = try RoutineMachine(store: store)
+        let point = try #require(Data(hexString: machine.publicKey))
+        var s = try scope(suite: RoutineMachine.suite, point: point)
+        #expect(throws: Error.self) { try machine.request(.discover, scope: s) }
+        s.workspaceDevice = true
+        let device = try #require(NostrKeys.npub(publicKeyHex: machine.publicKey))
+        let challenge = String(repeating: "b", count: 64)
+        let enrollment = WorkspaceDeviceEnrollment(service: s.service, workspace: s.workspace, app: s.app,
+            signer: s.owner, name: "Desk Mac", fingerprint: machine.fingerprint, nonce: challenge)
+        func verify(_ data: Data, signer: String) throws -> RoutineObject {
+            let fields = try #require(JSONSerialization.jsonObject(with: data) as? RoutineObject)
+            let intent = try #require(fields["intent"] as? RoutineObject)
+            let event = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: fields["proof"]!))
+            #expect(event.pubkey == machine.publicKey && event.kind == 27236 && event.tags.isEmpty)
+            #expect(NostrSerialization.verify(event))
+            let domain = intent["path"] == nil ? "nstack.execution.v1" : "nstack.device.v1"
+            let canonical: [Any] = [domain, s.service, s.workspace, s.app, signer, intent]
+            let data = try JSONSerialization.data(withJSONObject: canonical, options: [.sortedKeys, .withoutEscapingSlashes])
+            #expect(event.content == SHA256Hex.of(data))
+            let other: [Any] = [domain, s.service, id(9), s.app, signer, intent]
+            #expect(try event.content != SHA256Hex.of(Data(routineJSON(other).utf8)))
+            return intent
+        }
+        let enroll = try verify(machine.enrollWorkspace(enrollment), signer: s.owner)
+        #expect(enroll["nonce"] as? String == challenge)
+        #expect(enroll["channel_id"] == nil && enroll["executor_id"] == nil)
+        let wrong = try RoutineMachine(store: InMemorySecretStore())
+        #expect(throws: Error.self) { try wrong.enrollWorkspace(enrollment) }
+        #expect(throws: Error.self) { try wrong.request(.discover, scope: s) }
+        var nonces = Set<String>()
+        func inspect(_ operation: RoutineMachine.Operation, path: String) throws -> RoutineObject {
+            let request = try machine.request(operation, scope: s)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+            #expect(request.url?.path == "/api/v5/workspaces/\(s.workspace)/apps/\(s.app)/execution/device")
+            let intent = try verify(#require(request.httpBody), signer: device)
+            #expect(intent["path"] as? String == path && intent["binding_id"] as? String == s.binding)
+            #expect(intent["manifest_sha256"] as? String == RoutineTool.digest)
+            let nonce = try #require(intent["nonce"] as? String)
+            #expect(nonce.count == 64 && nonces.insert(nonce).inserted)
+            return try #require(intent["body"] as? RoutineObject)
+        }
+        _ = try inspect(.discover, path: "discover")
+        _ = try inspect(.discover, path: "discover")
+        _ = try inspect(.query(.binding), path: "execution")
+        _ = try inspect(.query(.pending), path: "execution/admission")
+        let doc = try inspect(.input(.init(kind: .document, target: id(9), revision: 7)), path: "doc")
+        #expect(doc["revision"] as? String == "7" && doc["channel_id"] as? String == s.channel)
+        let result = Data(#"{"outputs":{"answer":"HELLO"},"steps":{}}"#.utf8)
+        let operations: [(RoutineOperation, Head, Data?)] = [(.claim, ready, nil), (.renew, lease, nil),
+            (.complete(resultSHA256: SHA256Hex.of(result)), lease, result)]
+        for (operation, head, inline) in operations {
+            let auth = try RoutineAuthentication.offline(scope: s, head: head).authorize(operation,
+                occurrence: id(8), requested: s, inline: inline, installation: machine,
+                executor: { _ in throw RoutineError.unsupportedAuthority },
+                consent: { .init(scope: s, operation: operation, occurrence: id(8)) },
+                currentHead: { head }, now: { 1000 })
+            let body = try inspect(.transition(auth), path: "execution")
+            _ = try verify(JSONSerialization.data(withJSONObject: body), signer: device)
+            #expect(auth.authorization.isEmpty)
+        }
+    }
+
     @Test func machineProofSurvivesRestartAndBindsEachIntent() throws {
         let store = InMemorySecretStore()
         let machine = try RoutineMachine(store: store)

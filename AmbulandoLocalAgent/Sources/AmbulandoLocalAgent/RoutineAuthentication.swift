@@ -8,6 +8,9 @@ struct RoutineAuthority: Codable, Equatable {
     let owner, executor, installation, suite, fingerprint: String
     let routine, binding, decision, edition, grant, snapshot: String
 
+    // Absent in pre-workspace schedules. Never infer this from a failed request.
+    var workspaceDevice: Bool? = nil
+
     enum Head: Equatable {
         case ready(previous: String)
         case leased(previous: String, occurrence: String, expires: Int64)
@@ -144,8 +147,12 @@ final class RoutineAuthentication {
         let proof: RoutineObject
         if let machine {
             guard size == nil else { throw Failure.denied }
-            proof = try machine.proof(service: s.service, workspace: s.workspace, app: s.app,
-                signer: s.executor, intent: intent, timestamp: stamp)
+            if s.workspaceDevice == true {
+                proof = try machine.transitionProof(scope: s, intent: intent, timestamp: stamp)
+            } else {
+                proof = try machine.proof(service: s.service, workspace: s.workspace, app: s.app,
+                    signer: s.executor, intent: intent, timestamp: stamp)
+            }
         } else {
             let key = try P256.Signing.PublicKey(x963Representation: point)
             var random = SystemRandomNumberGenerator()
@@ -174,6 +181,10 @@ final class RoutineAuthentication {
         let body = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes])
         let tags = [["u", endpoint.absoluteString], ["method", "POST"], ["payload", SHA256Hex.of(body)]]
         try recheck()
+        if s.workspaceDevice == true {
+            guard machine != nil, size == nil else { throw Failure.denied }
+            return .init(url: endpoint, body: body, authorization: "")
+        }
         let actor = try executor(.init(kind: 27235, tags: tags, content: "", createdAt: stamp))
         guard actor.pubkey == NostrKeys.publicKeyHex(npub: s.executor), actor.kind == 27235,
               actor.created_at == stamp, actor.content.isEmpty, actor.tags == tags,

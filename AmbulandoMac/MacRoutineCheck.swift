@@ -8,6 +8,10 @@
     static let enabled =
       Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test"
       && ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRoutineCheck")
+    static let deviceState = MacRegressionMemory<String>()
+    static let key = String(repeating: "0a", count: 32)
+    static let fingerprint = AmbulandoCore.SHA256Hex.of(Data(repeating: 10, count: 32))
+    static let challenge = String(repeating: "f", count: 64)
     static let decision = MacRegressionMemory<CoreJSON>()
     static let scenario = MacRegressionMemory<String>()
     static func id(_ n: Int) -> String { "32200000-0000-4000-8000-00000000000\(n)" }
@@ -50,6 +54,36 @@
         "routines", "routine_versions", "routine_editions", "routine_assignments",
         "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
       ]
+      if path.hasSuffix("/execution/devices") {
+        guard mode != "denied", request.httpMethod == "POST",
+              let auth = request.value(forHTTPHeaderField: "Authorization"),
+              let data = Data(base64Encoded: String(auth.dropFirst(6))),
+              let tags = try CoreJSON.parse(data)["tags"]?.values,
+              tags.contains(where: { $0.values?.first?.text == "nonce" }),
+              let bytes = request.httpBody,
+              tags.contains(.array([.string("payload"), .string(AmbulandoCore.SHA256Hex.of(bytes))])),
+              let intent = try CoreJSON.parse(bytes)["intent"] else { return try answer([:], 403) }
+        switch intent["action"]?.text {
+        case "challenge": return try answer(["nonce": challenge])
+        case "enroll":
+          guard intent["nonce"]?.text == challenge, intent["channel_id"] == nil,
+                intent["public_key"]?.text == key else { return try answer([:], 403) }
+          deviceState.save("enrolled")
+        case "add_group", "remove_group":
+          guard intent["binding_id"]?.text == id(8), intent["group_id"]?.text == id(9)
+          else { return try answer([:], 403) }
+          deviceState.save(intent["action"]?.text)
+        case "revoke": deviceState.save("revoked")
+        case "list": break
+        default: return try answer([:], 400)
+        }
+        guard let state = deviceState.load() else { return try answer(["devices": []]) }
+        let device: Row = ["binding_id": id(8), "executor_id": id(8), "name": "Desk",
+          "public_key": key, "device_suite": "nostr-v1", "verified_fingerprint": fingerprint,
+          "signer_npub": AmbulandoCore.NostrKeys.npub(publicKeyHex: key)!,
+          "group_ids": state == "add_group" ? [id(9)] : [], "revoked": state == "revoked"]
+        return try answer(["devices": [device]])
+      }
       if path.hasSuffix("/capabilities") {
         let tables: [Row] = names.map {
           ["name": $0, "binding": ["state": "active", "verified": true] as Row]
@@ -193,6 +227,24 @@
         do { _ = try await load(mode) } catch { continue }
         throw Failure(description: "Read accepted \(mode)")
       }
+      for mode in ["encrypted", "denied"] {
+        F.scenario.save(mode)
+        do { _ = try await runtime.routineDevices(.list) } catch { continue }
+        throw Failure(description: "Device list accepted \(mode)")
+      }
+      F.scenario.save("ready")
+      let enrolled = try await runtime.routineDevices(.enroll(name: "Desk", fingerprint: F.fingerprint)) { nonce in
+        try CoreJSON.object(["intent": .object(["name": .string("Desk"), "action": .string("enroll"),
+          "nonce": .string(nonce), "public_key": .string(F.key), "device_suite": .string("nostr-v1"),
+          "verified_fingerprint": .string(F.fingerprint)]), "proof": .object(["pubkey": .string(F.key)])]).canonicalData()
+      }
+      try require(enrolled.first?.id == F.id(8), "workspace enrolment readback")
+      for add in [true, false] {
+        let rows = try await runtime.routineDevices(.membership(device: F.id(8), group: F.id(9), add: add))
+        try require(rows.first?.groups.contains(F.id(9)) == add, "device group readback")
+      }
+      let revoked = try await runtime.routineDevices(.revoke(device: F.id(8)))
+      try require(revoked.first?.revoked == true, "device revocation")
       let empty = try await load("empty")
       try require(empty.runs.isEmpty && empty.proposals.isEmpty, "empty library")
       for mode in ["agent", "stale", "foreign", "missing", "tampered"] {
@@ -224,6 +276,14 @@
       try press(window, "sidebar.loops")
       try await waitFor(window, "routine.item." + F.id(3), "Routines list")
       try require(model.loopsSelected, "original loops route")
+      try press(window, "routines.devices")
+      try await waitFor(window, "routine.device." + F.id(8), "revoked workspace device")
+      try snapshot(window, model: model, name: "devices")
+      for tab in ["all", "schedule", "functions", "overview"] {
+        try press(window, "routines." + tab)
+        await settle()
+      }
+      try await waitFor(window, "routine.item." + F.id(3), "overview after tab changes")
       try snapshot(window, model: model, name: "routines")
       try press(window, "routine.item." + F.id(3))
       try await waitFor(window, "routine.run." + F.id(7), "individual history")

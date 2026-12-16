@@ -14,14 +14,37 @@ and turn on Agents. The host must be running and its vault unlocked.
 An ordinary ad hoc build can enrol a new machine without provisioning profiles.
 Existing protected vaults retain their [signing requirements](mac.md#routines-and-mac-signing).
 
+## Enrol this Mac once per workspace
+
+In build 320, open **Routines → Devices** from the workspace sidebar.
+No channel selection is required. A workspace manager checks the server,
+workspace, device name and fingerprint and confirms **Enrol in workspace**.
+The host reuses the encrypted installation key. No copying is required.
+A new binding starts with no access. A missing device service, sign-in or
+permission leaves the directory unconfirmed. Refresh before retrying.
+
+Open **Groups**, select a custom group and find **Routine Devices**, or
+manage membership from **Routines → Devices**. Give the group explicit
+channel read and write permission. For inputs also grant document or file
+read permission. Check nested groups when removing access. Device membership
+is maintained separately from the people count and ordinary agent list.
+Refresh to see changes from another Mac. The server checks live permission
+at execution time. Removing the device from one group leaves other grants intact.
+
+Use **Revoke** to end this workspace binding. Fresh enrolment requires a
+new confirmation and creates a different binding with no inherited access.
+A missing installation key blocks execution. Revoke the matching lost
+device in each workspace before using **Replace lost key**. The app checks
+revocation in the selected workspace only. Replacement affects this Mac
+across workspaces. Locked, corrupt or mismatched keys need separate recovery.
+
 ## Migration and interrupted runs
 
-For a P-256 assignment, preserve the original binding and history. Enrol the
-new installation using **Machine setup**. Ask for a new edition of the same
-Routine with the new binding UUID. After independent approval, the custodian
-selects **Assign approved edition**, reviews the predecessor and destination
-and confirms **Reassign**. A changed head requires another review. An existing
-P-256 binding can still run manually with its original service and key.
+Existing channel-bound P-256 and Nostr assignments keep their original
+keys and history. Stop the old schedule and reconcile any effects before
+migrating. Have the custodian retire the old binding. Enrol the workspace
+device, propose a new edition, review it and confirm reassignment against
+the current predecessor. Enable its schedule separately.
 
 If a schedule reports a blocked claim, check **Recent Runs** and the effects
 of the earlier attempt. A matching completion advances the local cursor
@@ -32,45 +55,18 @@ remain in history. No local schedule change revokes a server binding.
 
 ## Roles and first run
 
-A single owner cannot bootstrap approval alone. The channel custodian needs
-`channel.grants.manage` and channel read access. In the originating channel
-open Routines → Machine setup. Grant reviewer access to a different human
-member with channel access. The reviewer must be independent of the edition
-author. An existing valid grant can be reused.
-
-1. Opening Machine setup prepares the local installation key if absent.
-   A repeat visit reuses the existing key. Setup alone grants no authority.
-   Independently check the full public fingerprint, suite, agent npub,
-   server, workspace and channel before confirming enrolment. Save the
-   returned binding UUID. Reopen setup to check persistence. Reconcile any
-   uncertain response before another attempt.
-2. Configure the local Pi agent with its approved OpenRouter provider.
-   Ask it in channel chat to validate then propose the following draft after
-   substituting the binding UUID. Do not substitute the registry device ID.
-   No folder, shell, web or host tools are needed during execution.
-
-```json
-{
-  "name": "Hello test",
-  "summary": "Uppercase a harmless agent response",
-  "device": "replace-with-binding-uuid",
-  "inputs": [],
-  "outputs": {"answer":"upper.data"},
-  "steps": [
-    {
-      "key":"ask", "title":"Say hello", "prompt":"Return exactly {\"result\":\"Greeting\",\"data\":\"hello\"}",
-      "dependencies":[], "permissions":[], "inputs":{}
-    },
-    {
-      "key":"upper", "title":"Uppercase", "prompt":"Convert text",
-      "dependencies":["ask"], "permissions":[], "inputs":{"text":"ask.data"},
-      "functionSource":"{\"input\":\"text\",\"label\":\"Answer\",\"operation\":\"uppercase\"}"
-    }
-  ]
-}
-```
-
-3. The reviewer opens the proposal in the same channel, checks the binding,
+1. Configure a local Pi agent on the assigned Mac with an approved OpenRouter
+   provider and workspace access. In **Routines → Overview → New Routine**,
+   select the destination, enrolled machine, agent and optional saved channel
+   input. Choose a daily schedule if needed. **Review in chat** prepares an
+   unsent request in that channel. Check the draft before sending. For a
+   simple test ask the agent to return a greeting with data `hello` and
+   add an Fx uppercase step mapping the greeting data to `answer`.
+2. A channel custodian opens the proposal and uses **Reviewer access** to
+   grant review to another human with channel access. The server requires an
+   independent reviewer. A personal workspace without one needs another
+   authorised human. Refresh after granting access.
+3. The reviewer opens the proposal in **All Routines**, checks the binding,
    digest, permissions, effects and mappings, then selects **Approve Routine**.
    The custodian refreshes and selects **Assign approved edition**. This
    operation requires explicit confirmation of any previous assignment.

@@ -112,7 +112,93 @@
     }
   }
 
+  public struct WorkspaceRoutineDevice: Identifiable, Sendable, Equatable {
+    public let id, name, fingerprint, npub: String
+    public let groups: Set<String>
+    public let revoked: Bool
+
+    init(_ row: CoreJSON) throws {
+      guard let id = row["binding_id"]?.text, UUID(uuidString: id)?.uuidString.lowercased() == id,
+        row["executor_id"]?.text == id, row["device_suite"]?.text == "nostr-v1",
+        let name = row["name"]?.text, !name.isEmpty, let key = row["public_key"]?.text,
+        let npub = row["signer_npub"]?.text, NostrKeys.publicKeyHex(npub: npub) == key,
+        let bytes = Data(hex: key), let digest = row["verified_fingerprint"]?.text,
+        SHA256Hex.of(bytes) == digest, case let .bool(revoked) = row["revoked"],
+        let values = row["group_ids"]?.values, values.allSatisfy({
+          guard let value = $0.text else { return false }
+          return UUID(uuidString: value)?.uuidString.lowercased() == value
+        }) else { throw FreshCoreError("invalid_device") }
+      self.id = id
+      self.name = name
+      self.npub = npub
+      self.fingerprint = digest
+      self.revoked = revoked
+      groups = Set(values.compactMap(\.text))
+    }
+  }
+
+  public enum RoutineDeviceCommand: Sendable {
+    case list
+    case enroll(name: String, fingerprint: String)
+    case membership(device: String, group: String, add: Bool)
+    case revoke(device: String)
+  }
+
   extension TypedInboxRuntime {
+    public func routineDevices(_ command: RoutineDeviceCommand,
+      proof: (@Sendable (String) async throws -> Data)? = nil) async throws -> [WorkspaceRoutineDevice] {
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        func send(_ intent: [String: CoreJSON], signed: Data? = nil) async throws -> CoreJSON {
+          let body = try signed ?? CoreJSON.object(["intent": .object(intent)]).canonicalData()
+          let response = try await routinePost(body, devices: true)
+          guard response.status == 200 else { throw FreshCoreError("device_request_denied") }
+          return try CoreJSON.parse(response.body)
+        }
+        switch command {
+        case .list: break
+        case let .enroll(name, fingerprint):
+          guard let proof, let nonce = try await send(["action": .string("challenge")])["nonce"]?.text,
+            nonce.wholeMatch(of: /[0-9a-f]{64}/) != nil else { throw FreshCoreError("invalid_challenge") }
+          let body = try await proof(nonce)
+          let request = try CoreJSON.parse(body)
+          guard let key = request["intent"]?["public_key"]?.text, let bytes = Data(hex: key),
+            bytes.count == 32, SHA256Hex.of(bytes) == fingerprint, request["proof"]?["pubkey"]?.text == key,
+            request["intent"] == .object(["action": .string("enroll"), "name": .string(name),
+              "verified_fingerprint": .string(fingerprint), "device_suite": .string("nostr-v1"),
+              "public_key": .string(key), "nonce": .string(nonce)])
+          else { throw FreshCoreError("invalid_enrollment") }
+          _ = try await send([:], signed: body)
+        case let .membership(device, group, add):
+          guard UUID(uuidString: device) != nil, UUID(uuidString: group) != nil else { throw TowerError.unsafePath }
+          _ = try await send(["action": .string(add ? "add_group" : "remove_group"),
+            "binding_id": .string(device), "group_id": .string(group)])
+        case let .revoke(device):
+          guard UUID(uuidString: device) != nil else { throw TowerError.unsafePath }
+          _ = try await send(["action": .string("revoke"), "binding_id": .string(device)])
+        }
+        guard let rows = try await send(["action": .string("list")])["devices"]?.values
+        else { throw FreshCoreError("device_list_unavailable") }
+        let result = try rows.map(WorkspaceRoutineDevice.init)
+        guard Set(result.map(\.id)).count == result.count else { throw FreshCoreError("invalid_device") }
+        let confirmed: Bool
+        switch command {
+        case .list: confirmed = true
+        case let .enroll(name, fingerprint):
+          confirmed = result.contains { !$0.revoked && $0.fingerprint == fingerprint && $0.name == name }
+        case let .membership(device, group, add):
+          confirmed = result.contains { !$0.revoked && $0.id == device && $0.groups.contains(group) == add }
+        case let .revoke(device):
+          confirmed = result.contains { $0.id == device && $0.revoked && $0.groups.isEmpty }
+        }
+        guard confirmed else { throw FreshCoreError("device_change_unconfirmed") }
+        return result
+      }
+    }
+
     private func verifyRoutines(_ tables: TypedInboxTables) async throws {
       let client = tables.client
       let workspace = boundary.workspaceId
@@ -134,23 +220,34 @@
     }
 
     // Keep ordinary clients and the general URL allowlist closed. Only the
-    // Mac custodian and history commands below can select these two POSTs.
-    private func routinePost(_ body: Data, history: Bool = false) async throws -> (status: Int, body: Data) {
+    // Mac custodian and history commands below can select these POSTs.
+    private func routinePost(_ body: Data, history: Bool = false, devices: Bool = false) async throws -> (status: Int, body: Data) {
       let base = "/api/v5/workspaces/\(boundary.workspaceId)/apps/\(boundary.appNpub)"
       let origin = try TowerOrigin(boundary.origin)
       guard TowerOrigin.typedManifestBaseIsValid(base), origin.url.scheme == "https",
         body.count <= 8192, let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
       let intent = history ? CoreJSON.object(fields) : fields["intent"]
-      guard let action = intent?["action"]?.text, UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+      guard let action = intent?["action"]?.text else { throw TowerError.unsafePath }
+      if devices {
+        guard !history, ["challenge", "list", "enroll", "add_group", "remove_group", "revoke"].contains(action)
+        else { throw TowerError.unsafePath }
+      } else {
+        guard UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
         history ? action == "history" : ["binding","inspect","enroll","assign"].contains(action)
       else { throw TowerError.unsafePath }
-      let url = origin.url.appendingPathComponent(String(base.dropFirst()) + (history ? "/execution/admission" : "/execution"))
+      }
+      let suffix = devices ? "/execution/devices" : history ? "/execution/admission" : "/execution"
+      let url = origin.url.appendingPathComponent(String(base.dropFirst()) + suffix)
       var request = URLRequest(url: url)
       request.httpMethod = "POST"
       request.httpBody = body
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.setValue("6", forHTTPHeaderField: AppDataTransport.profileHeader)
-      request.setValue(try await NIP98.authorization(url: url, method: "POST", body: body, signer: signer),
+      // Identical membership operations can occur in the same second. Each
+      // human action must have a distinct audit event, even after a retry.
+      let tags = NIP98.tags(url: url, method: "POST", body: body) + [["nonce", UUID().uuidString.lowercased()]]
+      let event = try await signer.sign(NostrEventTemplate(kind: NIP98.kind, tags: tags, content: ""))
+      request.setValue("Nostr " + (try JSONEncoder().encode(event)).base64EncodedString(),
                        forHTTPHeaderField: "Authorization")
       try Task.checkCancellation()
       let (bytes, response) = try await transport.send(request)
@@ -248,10 +345,12 @@
         let members = try await TowerAPI(client: client).members(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)
         let binding = try await exchange(["action": .string("binding"), "channel_id": .string(proposal.channel),
           "binding_id": .string(device)])
+        let workspaceDevice = binding["executor_id"]?.text == device
         guard binding["action"]?.text == "enroll", binding["binding_id"]?.text == device,
           binding["channel_id"]?.text == proposal.channel, ["nostr-v1", "p256-sha256-v2"].contains(binding["device_suite"]?.text ?? ""),
           members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "agent" &&
-            $0.npub == agent && $0.actorId == binding["executor_id"]?.text }),
+            $0.npub == agent && (workspaceDevice ? binding["device_suite"]?.text == "nostr-v1"
+              : $0.actorId == binding["executor_id"]?.text) }),
           members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.actorId == reviewer })
         else { throw FreshCoreError("binding_mismatch") }
         let pins: [String: CoreJSON] = [
@@ -277,7 +376,7 @@
         guard let intent = head?["intent"], ["assign","complete"].contains(intent["action"]?.text ?? ""),
           pins.allSatisfy({ intent[$0.key] == $0.value }) else { throw FreshCoreError("assignment_unavailable") }
         return .object(["creator": .string(creator), "reviewer": .string(reviewer), "grant": .string(grant),
-          "agent": .string(agent), "binding": binding, "approved_at": decision["created_at"] ?? .null])
+          "agent": .string(agent), "binding": binding, "workspace_device": .bool(workspaceDevice), "approved_at": decision["created_at"] ?? .null])
       }
     }
 

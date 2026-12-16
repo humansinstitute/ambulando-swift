@@ -489,7 +489,7 @@ extension LocalAgentIdentity {
     }
 }
 
-// This account is never enrolled as a workspace actor. The host exposes only
+// The installation has a separate workspace device principal. The host exposes only
 // typed enrollment and execution operations, never a generic signing RPC.
 struct RoutineMachine: InstallationProver, Sendable {
     static let suite = "nostr-v1"
@@ -497,8 +497,40 @@ struct RoutineMachine: InstallationProver, Sendable {
     var publicKey: String { identity.publicKeyHex }
     var fingerprint: String { SHA256Hex.of(Data(hexString: publicKey)!) }
 
+    private static let account = "routine-installation-v1"
+    private static let pin = "routine-installation-npub-v1"
+
+    // Only a missing scalar is recoverable here. Never erase a mismatched
+    // or unreadable key. The authenticated desktop verifies revocation first.
+    static func missingFingerprint(in store: LocalAgentSecretStore) throws -> String? {
+        let service = KeychainLocalAgentSecretStore.identityService
+        guard let saved = try store.read(service: service, account: pin),
+              let key = NostrKeys.publicKeyHex(npub: String(decoding: saved, as: UTF8.self)),
+              let bytes = Data(hexString: key),
+              try store.read(service: service, account: account) == nil else { return nil }
+        return SHA256Hex.of(bytes)
+    }
+
+    static func replaceMissing(in store: LocalAgentSecretStore, revoked: String) throws -> RoutineMachine {
+        guard try missingFingerprint(in: store) == revoked else { throw RoutineError.unsupportedAuthority }
+        try store.delete(service: KeychainLocalAgentSecretStore.identityService, account: pin)
+        return try RoutineMachine(store: store)
+    }
+
     init(store: LocalAgentSecretStore) throws {
-        identity = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: "routine-installation-v1")
+        // Adopt the original build 318 key in place. Once pinned, a missing
+        // or replaced scalar must never silently create a new installation.
+        let service = KeychainLocalAgentSecretStore.identityService
+        let pin = Self.pin
+        let saved = try store.read(service: service, account: pin)
+        identity = try LocalAgentIdentity.loadOrCreate(
+            existingNpub: saved.map { String(decoding: $0, as: UTF8.self) },
+            secretStore: store, account: Self.account)
+        let expected = Data(identity.npub.utf8)
+        if saved == nil { try store.insert(service: service, account: pin, data: expected) }
+        guard try store.read(service: service, account: pin) == expected else {
+            throw RoutineError.unsupportedAuthority
+        }
     }
 
     func prove(_ challenge: InstallationChallenge, recheck: () throws -> Void) throws -> Data {
@@ -511,7 +543,13 @@ struct RoutineMachine: InstallationProver, Sendable {
         guard ["enroll", "claim", "renew", "complete"].contains(intent["action"]),
               [service, app, signer].allSatisfy(NostrKeys.isValidNpub),
               signer != identity.npub, isLowercaseUUID(workspace) else { throw RoutineError.unsupportedAuthority }
-        let canonical: [Any] = ["nstack.execution.v1", service, workspace, app, signer, intent]
+        return try signedProof(service: service, workspace: workspace, app: app, signer: signer,
+                               intent: intent, timestamp: timestamp)
+    }
+
+    private func signedProof(service: String, workspace: String, app: String, signer: String,
+                             intent: RoutineObject, timestamp: Int64, wrapper: Bool = false) throws -> RoutineObject {
+        let canonical: [Any] = [wrapper ? "nstack.device.v1" : "nstack.execution.v1", service, workspace, app, signer, intent]
         let content = SHA256Hex.of(Data(try routineJSON(canonical).utf8))
         let event = try identity.signMachineProof(content, timestamp: timestamp)
         guard event.pubkey == publicKey, NostrSerialization.verify(event),
@@ -537,5 +575,97 @@ extension LocalAgentIdentity {
             try NostrSerialization.sign(template: .init(kind: 27236, tags: [], content: content, createdAt: timestamp),
                                         secretScalar: $0)
         }
+    }
+}
+
+public struct WorkspaceDeviceEnrollment: Codable, Sendable {
+    let service, workspace, app, signer, name, fingerprint, nonce: String
+
+    public init(service: String, workspace: String, app: String, signer: String, name: String, fingerprint: String, nonce: String) {
+        self.service = service
+        self.workspace = workspace
+        self.app = app
+        self.signer = signer
+        self.name = name
+        self.fingerprint = fingerprint
+        self.nonce = nonce
+    }
+}
+
+extension RoutineMachine {
+    func enrollWorkspace(_ request: WorkspaceDeviceEnrollment) throws -> Data {
+        guard request.fingerprint == fingerprint, !request.name.isEmpty, request.name.utf16.count <= 80,
+              request.nonce.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              request.name == request.name.trimmingCharacters(in: .whitespacesAndNewlines),
+              request.name.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw RoutineError.unsupportedAuthority
+        }
+        let intent = ["action": "enroll", "name": request.name, "public_key": publicKey, "nonce": request.nonce,
+                      "verified_fingerprint": fingerprint, "device_suite": Self.suite]
+        let proof = try proof(service: request.service, workspace: request.workspace, app: request.app,
+                              signer: request.signer, intent: intent, timestamp: Int64(Date().timeIntervalSince1970))
+        return Data(try routineJSON(["intent": intent, "proof": proof]).utf8)
+    }
+
+    private func checkDevice(_ scope: RoutineAuthority) throws {
+        guard scope.workspaceDevice == true, scope.suite == Self.suite, scope.installation == publicKey,
+              scope.fingerprint == fingerprint, identity.npub != scope.owner, identity.npub != scope.executor,
+              [scope.service, scope.app, scope.owner, scope.executor].allSatisfy(NostrKeys.isValidNpub),
+              [scope.workspace, scope.channel, scope.binding].allSatisfy(isLowercaseUUID)
+        else { throw RoutineError.unsupportedAuthority }
+    }
+
+    func transitionProof(scope: RoutineAuthority, intent: [String: String], timestamp: Int64) throws -> RoutineObject {
+        try checkDevice(scope)
+        try scope.checkPins(intent)
+        guard ["claim", "renew", "complete"].contains(intent["action"]) else { throw RoutineError.unsupportedAuthority }
+        return try signedProof(service: scope.service, workspace: scope.workspace, app: scope.app,
+                               signer: identity.npub, intent: intent, timestamp: timestamp)
+    }
+
+    enum Operation {
+        case discover, query(LedgerQuery), transition(RoutineAuthorization), input(RoutineAction)
+    }
+
+    func request(_ operation: Operation, scope: RoutineAuthority) throws -> URLRequest {
+        try checkDevice(scope)
+        let (base, _) = try LedgerQuery.inspect.request(scope)
+        let path: String
+        let body: RoutineObject
+        switch operation {
+        case .discover:
+            path = "discover"
+            body = [:]
+        case .query(let query):
+            let (url, data) = try query.request(scope)
+            path = url == base ? "execution" : "execution/admission"
+            guard let fields = try JSONSerialization.jsonObject(with: data) as? RoutineObject
+            else { throw RoutineError.unsupportedAuthority }
+            body = fields
+        case .transition(let auth):
+            guard auth.authorization.isEmpty, auth.url == base,
+                  let fields = try JSONSerialization.jsonObject(with: auth.body) as? RoutineObject,
+                  let intent = fields["intent"] as? RoutineObject,
+                  ["claim", "renew", "complete"].contains(intent["action"] as? String)
+            else { throw RoutineError.unsupportedAuthority }
+            try scope.checkPins(intent)
+            path = "execution"
+            body = fields
+        case .input(let action):
+            guard action.kind != .trigger_routine, isLowercaseUUID(action.target), action.revision > 0
+            else { throw RoutineError.unsupportedAuthority }
+            path = action.kind == .document ? "doc" : "file"
+            body = ["channel_id": scope.channel, "id": action.target, "revision": String(action.revision)]
+        }
+        let nonce = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
+        let intent: RoutineObject = ["binding_id": scope.binding, "path": path, "body": body,
+                                     "manifest_sha256": RoutineTool.digest, "nonce": nonce]
+        let proof = try signedProof(service: scope.service, workspace: scope.workspace, app: scope.app,
+                                    signer: identity.npub, intent: intent, timestamp: Int64(Date().timeIntervalSince1970), wrapper: true)
+        var request = URLRequest(url: base.appendingPathComponent("device"))
+        request.httpMethod = "POST"
+        request.httpBody = Data(try routineJSON(["intent": intent, "proof": proof]).utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
     }
 }

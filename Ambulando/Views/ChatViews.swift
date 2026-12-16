@@ -1664,6 +1664,14 @@ struct Composer: View {
             let composerModel = ComposerModel(target: target, store: store)
             replyComposer = composerModel
             await composerModel.restore()
+            #if os(macOS)
+            if !Task.isCancelled, editing == nil, let (boundary, recipient, text) = model.routineDraft,
+               boundary == model.selectedWorkspaceBoundary, target == recipient, replyComposer === composerModel {
+                model.routineDraft = nil
+                composerModel.text += (composerModel.text.isEmpty ? "" : "\n") + text
+                focused = true
+            }
+            #endif
             // After the draft is back: finished uploads land in it and interrupted ones can be retried.
             model.uploads?.attach(composerModel)
             let workspaceId = target.workspaceId

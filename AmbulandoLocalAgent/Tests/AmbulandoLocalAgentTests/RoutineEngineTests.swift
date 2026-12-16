@@ -162,6 +162,15 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
         } catch RoutineError.staleVersion {}
     }
 
+    func testApprovedEditionCannotSubstituteWorkspaceAgent() throws {
+        let plan = try RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true)
+        let edition = Data(try routineJSON(plan.payload()).utf8)
+        try RoutineEditionReview.validate(edition, routine: plan.routine, version: plan.version,
+            channel: channel, agent: npub(4), digest: plan.digest())
+        XCTAssertThrowsError(try RoutineEditionReview.validate(edition, routine: plan.routine,
+            version: plan.version, channel: channel, agent: npub(5), digest: plan.digest()))
+    }
+
     func testBadGraphsAndMappings() throws {
         for bad in [
             draft(dependencies: ["unknown"]), draft(dependencies: ["choose"]),
@@ -490,12 +499,16 @@ extension RoutineEngineTests {
 private actor LedgerFixture {
     private let expiry = Date().addingTimeInterval(100)
     let scope: RoutineAuthority
-    let executor = id(), occurrence = id()
+    let executor: String
+    let occurrence = id()
     var assignment = id(), claim: String?, completion: String?
     var admission: RoutineObject?
     var stored: RoutineObject?
     var claims = 0
-    init(_ authority: RoutineAuthority) { scope = authority }
+    init(_ authority: RoutineAuthority) {
+        scope = authority
+        executor = authority.workspaceDevice == true ? authority.binding : id()
+    }
 
     var pins: [String: String] {
         ["channel_id": scope.channel, "binding_id": scope.binding, "subject_id": scope.routine,
@@ -628,7 +641,7 @@ extension RoutineEngineTests {
             app: npub(2), channel: channel, owner: npub(3), executor: npub(4), point: machine.publicKey,
             fingerprint: machine.fingerprint, routine: plan.routine, binding: device, decision: id(),
             version: plan.version, grant: id(), digest: plan.digest(), creator: id(), reviewer: id(),
-            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id(), workspaceDevice: true)
         _ = try request.graph()
         let scope = request.scope
         let slot = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-14T08:00:00Z"))
@@ -662,10 +675,22 @@ extension RoutineEngineTests {
         await restarted.shutdownAll()
         XCTAssertEqual(try saved.request.validate().draft.schedule?.due(after: saved.cursor, now: slot), slot)
         XCTAssertNil(try Data(contentsOf: reopened.url).range(of: Data("Say hello".utf8)))
+        XCTAssertEqual(saved.request.scope.workspaceDevice, true)
+        let installed = try RoutineMachine(store: reopened)
         let server = LedgerFixture(scope)
         let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
-            try await server.query($0)
-        }, transition: { try await server.send($0, $1, $2) })
+            let request = try installed.request(.query($0), scope: scope)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return try await server.query($0)
+        }, transition: { consent, head, inline in
+            let auth = try RoutineAuthentication.offline(scope: scope, head: head).authorize(
+                consent.operation, occurrence: consent.occurrence, requested: scope, inline: inline,
+                installation: installed, executor: { _ in throw RoutineError.unsupportedAuthority },
+                consent: { consent }, currentHead: { head })
+            let request = try installed.request(.transition(auth), scope: scope)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return try await server.send(consent, head, inline)
+        })
         let reviewer = Fixture(scope: scope)
         let edition = saved.request.edition
         let source = try RoutineWake.source(origin: scope.origin, service: scope.service, workspace: workspace,

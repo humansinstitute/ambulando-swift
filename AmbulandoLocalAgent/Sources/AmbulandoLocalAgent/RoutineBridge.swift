@@ -19,11 +19,12 @@ public struct RoutineLaunch: Codable, Sendable {
                 owner: String, executor: String, point: String, fingerprint: String, routine: String,
                 binding: String, decision: String, version: String, grant: String, digest: String,
                 creator: String, reviewer: String, edition: Data, inputs: Data, source: String,
-                trigger: String = "manual", subject: String? = nil, sourceVersion: String? = nil, slot: Date? = nil) {
+                trigger: String = "manual", subject: String? = nil, sourceVersion: String? = nil, slot: Date? = nil,
+                workspaceDevice: Bool = false) {
         self.scope = RoutineAuthority(origin: origin, service: service, workspace: workspace, app: app,
             channel: channel, owner: owner, executor: executor, installation: point, suite: point.count == 64 ? RoutineMachine.suite : InstallationChallenge.suite,
             fingerprint: fingerprint, routine: routine, binding: binding, decision: decision,
-            edition: version, grant: grant, snapshot: digest)
+            edition: version, grant: grant, snapshot: digest, workspaceDevice: workspaceDevice ? true : nil)
         self.creator = creator
         self.reviewer = reviewer
         self.edition = edition
@@ -52,7 +53,7 @@ public struct RoutineLaunch: Codable, Sendable {
                   node.scope.workspace == scope.workspace, node.scope.app == scope.app,
                   node.scope.channel == scope.channel, node.scope.executor == scope.executor,
                   node.scope.binding == scope.binding, node.scope.owner == scope.owner,
-                  node.scope.installation == scope.installation
+                  node.scope.workspaceDevice == scope.workspaceDevice, node.scope.installation == scope.installation
             else { throw RoutineError.invalidDependency }
             verified[node.scope.routine] = node.scope
             for (step, child) in zip(steps, node.children) {
@@ -86,6 +87,9 @@ struct RoutineFrame: Codable {
     var scheduleKey: String?
     var enable: Bool?
     var fingerprintOnly: Bool?
+    var missingKey: Bool?
+    var revokedFingerprint: String?
+    var workspaceEnrollment: WorkspaceDeviceEnrollment?
     var enrollment: RoutineEnrollment?
     var request: RoutineLaunch?
     var intent: [String: String]?
@@ -171,8 +175,15 @@ extension LocalAgentRegistry {
             if let key = frame.scheduleKey, frame.enable != true {
                 return try updateSchedule(key: key, enable: frame.enable, request: nil)
             }
+            if frame.missingKey == true {
+                return Data(try (RoutineMachine.missingFingerprint(in: secretStore) ?? "").utf8)
+            }
+            if let revoked = frame.revokedFingerprint {
+                return Data(try RoutineMachine.replaceMissing(in: secretStore, revoked: revoked).fingerprint.utf8)
+            }
             let machine = try RoutineMachine(store: secretStore)
             if frame.fingerprintOnly == true { return Data(machine.fingerprint.utf8) }
+            if let request = frame.workspaceEnrollment { return try machine.enrollWorkspace(request) }
             if let enrollment = frame.enrollment { return try machine.enroll(enrollment) }
             guard let scope = frame.request?.scope, scope.suite == RoutineMachine.suite,
                   scope.installation == machine.publicKey, scope.fingerprint == machine.fingerprint
@@ -216,10 +227,24 @@ extension LocalAgentRegistry {
             prover = machine
         } else if let pipe { prover = pipe }
         else { throw RoutineError.unsupportedAuthority }
-        let actor = try await engine.nstackClient.routineActor(binding, scope: scope)
-        let ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, current: current) {
+        let device = scope.workspaceDevice == true ? prover as? RoutineMachine : nil
+        let actor: String
+        if scope.workspaceDevice == true {
+            guard let device else { throw RoutineError.unsupportedAuthority }
+            try await engine.nstackClient.discoverDevice(device, scope: scope, current: current)
+            actor = scope.binding
+        } else {
+            actor = try await engine.nstackClient.routineActor(binding, scope: scope)
+        }
+        let ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, device: device, current: current) {
             consent, head, inline in
             guard try current(), consent.scope == scope else { throw RoutineError.unsupportedAuthority }
+            if let device {
+                return try RoutineAuthentication(scope: scope, head: head).authorize(
+                    consent.operation, occurrence: consent.occurrence, requested: scope, inline: inline,
+                    installation: device, executor: { _ in throw RoutineError.unsupportedAuthority },
+                    consent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
+            }
             return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
@@ -229,7 +254,7 @@ extension LocalAgentRegistry {
             children[child.scope.routine] = (runner, child.edition)
         }
         let actions = ScopedRoutineActions(client: engine.nstackClient, binding: binding, ledger: ledger,
-                                           children: children, current: current)
+                                           children: children, current: current, device: device)
         let provider = plan.order.first(where: { $0.functionSource == nil && $0.action == nil })?.provider
         let driver = LedgerRoutineDriver(ledger: ledger, authority: {
             guard try current() else { throw RoutineError.unsupportedAuthority }
@@ -362,12 +387,27 @@ public enum AgentRoutineSetup {
         guard let value = await fingerprint() else {
             return ("", "Unlock Ambulando and turn on Agents. If the host was updated, reopen Ambulando and retry.")
         }
-        return (value, "Verify this fingerprint before enrolling the selected agent.")
+        return (value, "Installation key ready in the encrypted Agent vault.")
     }
 
     public static func fingerprint() async -> String? {
         guard let data = try? await exchange(.init(fingerprintOnly: true)), data.count == 64 else { return nil }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func missingKeyFingerprint() async -> String? {
+        guard let data = try? await exchange(.init(missingKey: true)), data.count == 64 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func replaceMissingKey(revoked: String) async throws -> String {
+        let data = try await exchange(.init(revokedFingerprint: revoked))
+        guard data.count == 64 else { throw RoutineError.unsupportedAuthority }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func workspaceEnrollment(_ request: WorkspaceDeviceEnrollment) async throws -> Data {
+        try await exchange(.init(workspaceEnrollment: request))
     }
 
     public static func enrollment(_ request: RoutineEnrollment) async throws -> Data {
