@@ -48,3 +48,15 @@ permission, web renderer, iPhone simulator, real account or bot dispatch is used
 Sample acceptance does not establish production Keychain behavior, authenticated Tower acceptance, Intel execution,
 or installation on Pete's MacBook. Signed universal build and GitHub main delivery evidence is recorded on the release
 task separately from the installed app and running app versions. Never quit the normal app for unattended testing.
+
+### Mac draft mentions
+
+In an unsent draft, the picker searches from the active `@` to the caret. Choosing a result
+preserves the following text and uses an existing space when present. The toolbar inserts
+`@` at the selection. Drafts keep readable labels and selected identities separately, even
+when choosing a result leaves the visible text unchanged. Revisions still use canonical tokens.
+
+Run the isolated AmbulandoMacTest executable with
+`-AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalMentionCheck -AmbulandoMacDraftMentionCheck`.
+This branch checks Tab, toolbar insertion, picker selection and the saved SQLite draft using
+synthetic data. It exits before the goal navigation scenario and never submits the draft.

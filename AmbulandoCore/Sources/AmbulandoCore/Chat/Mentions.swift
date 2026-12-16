@@ -257,3 +257,28 @@ public struct MessageRevisionDraft: Sendable, Equatable {
         "edit-message-\(messageId)-v\(rowVersion)"
     }
 }
+
+#if os(macOS)
+/// Mac drafts display labels and store identities separately. Revisions use canonical CommentMentions instead.
+public enum MacDraftMentions {
+    public static func query(in text: String, selection: NSRange, excluding picked: [Mention]) -> CommentMentions.Query? {
+        guard selection.location >= 0, let query = CommentMentions.query(in: text, selection: selection),
+              let range = Range(query.range, in: text) else { return nil }
+        // Check the entire draft so a caret inside a picked multiword name doesn't reopen the picker.
+        guard !picked.contains(where: { MentionCodec.visibleRange(of: $0, in: text)?.lowerBound == range.lowerBound })
+        else { return nil }
+        return query
+    }
+
+    public static func complete(_ text: String, selection: NSRange, excluding picked: [Mention],
+                                with mention: Mention) -> (text: String, caret: NSRange)? {
+        guard let query = query(in: text, selection: selection, excluding: picked),
+              let range = Range(query.range, in: text) else { return nil }
+        let suffix = text[range.upperBound...]
+        let separator = suffix.first.map { $0.isWhitespace || $0.isPunctuation } == true ? "" : " "
+        let replacement = mention.visible + separator
+        let offset = query.range.location + replacement.utf16.count + (suffix.first == " " ? 1 : 0)
+        return (text.replacingCharacters(in: range, with: replacement), NSRange(location: offset, length: 0))
+    }
+}
+#endif

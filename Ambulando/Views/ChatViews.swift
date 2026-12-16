@@ -1173,6 +1173,23 @@ final class ComposerModel {
 
     func removeUploaded(_ objectId: String) { text = StorageMarkdown.removingInline(objectId: objectId, from: text) }
 
+    #if os(macOS)
+    func pick(_ mention: Mention, at selection: NSRange) -> NSRange? {
+        guard let next = MacDraftMentions.complete(text, selection: selection, excluding: mentions, with: mention)
+        else { return nil }
+        if !mentions.contains(mention) { mentions.append(mention) }
+        if text == next.text {
+            // Exact visible matches still change the structured draft.
+            edited = true
+            changedAt = Date()
+            scheduleSave()
+        } else {
+            text = next.text
+        }
+        return next.caret
+    }
+    #endif
+
     func pick(_ mention: Mention) {
         if !mentions.contains(mention) { mentions.append(mention) }
         visibleText = MentionCodec.complete(visibleText, with: mention)
@@ -1348,6 +1365,16 @@ struct Composer: View {
     @State private var replyComposer: ComposerModel?
     @State private var revisionComposer: ComposerModel?
     @State private var savingRevision = false
+    #if os(macOS)
+    @State private var completionCaret: NSRange?
+    #endif
+    private var observedSelection: Binding<NSRange>? {
+        #if os(macOS)
+        $selection
+        #else
+        editing == nil ? nil : $selection
+        #endif
+    }
     @State private var selection = NSRange(location: 0, length: 0)
     private var composer: ComposerModel? { editing == nil ? replyComposer : revisionComposer }
 
@@ -1438,7 +1465,11 @@ struct Composer: View {
     private var activeQuery: String? {
         guard let composer else { return nil }
         if editing != nil { return focused ? CommentMentions.query(in: composer.text, selection: selection)?.text : nil }
+        #if os(macOS)
+        return MacDraftMentions.query(in: composer.visibleText, selection: selection, excluding: composer.mentions)?.text
+        #else
         return MentionCodec.activeQuery(in: composer.visibleText, excluding: composer.mentions)
+        #endif
     }
 
     /// Records matching the active `@` query, read off the main actor as it changes.
@@ -1573,7 +1604,10 @@ struct Composer: View {
                                  focused: $focused, placeholder: placeholder, plainKeyboard: model.fixture?.plainKeyboard == true,
                                  onPasteItems: pasteItems, onSubmit: send, onPickerKey: mentionKey, pickerOpen: !suggestions.isEmpty,
                                  mentionTokens: composer?.presentMentions.map(\.visible) ?? [], onPasteText: pasteText, limitsInline: true,
-                                 insertion: $insertion, selection: editing == nil ? nil : $selection)
+                                 insertion: $insertion, selection: observedSelection)
+                    #if os(macOS)
+                    .completionCaret($completionCaret)
+                    #endif
                     .id(editing?.id) // A revision has its own undo history; Undo cannot pull in an unsent reply.
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .frame(maxHeight: .infinity, alignment: .top)
@@ -1831,7 +1865,7 @@ struct Composer: View {
         }
         Button {
             guard let composer else { return }
-            if editing != nil {
+            if observedSelection != nil {
                 // Use the native text input path at the caret, preserving any suffix and undo.
                 let prefix = (composer.text as NSString).substring(to: min(selection.location, (composer.text as NSString).length))
                 insertion = (prefix.last.map { $0.isWhitespace } ?? true) ? "@" : " @"
@@ -1894,7 +1928,15 @@ struct Composer: View {
         if editing != nil {
             guard let next = CommentMentions.complete(composer.text, selection: selection, with: mention) else { return }
             composer.text = next
-        } else { composer.pick(mention) }
+        } else {
+            #if os(macOS)
+            guard let caret = composer.pick(mention, at: selection) else { return }
+            selection = caret
+            completionCaret = caret
+            #else
+            composer.pick(mention)
+            #endif
+        }
         focused = true
     }
 

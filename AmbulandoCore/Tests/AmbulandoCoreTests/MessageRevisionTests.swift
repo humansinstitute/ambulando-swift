@@ -109,3 +109,38 @@ final class MessageRevisionTests: XCTestCase {
         }
     }
 }
+
+#if os(macOS)
+extension MessageRevisionTests {
+    func testMacDraftMentionAtCaret() throws {
+        let prefix = "this is a sentene here @rick"
+        let text = prefix + " is a second part"
+        let cursor = NSRange(location: prefix.utf16.count, length: 0)
+        XCTAssertEqual(MacDraftMentions.query(in: text, selection: cursor, excluding: [])?.text, "rick")
+        let result = try XCTUnwrap(MacDraftMentions.complete(text, selection: cursor, excluding: [], with: bot))
+        XCTAssertEqual(result.text, "this is a sentene here @Rick is a second part")
+        XCTAssertEqual(result.caret.location, cursor.location + 1)
+        XCTAssertNil(MacDraftMentions.query(in: result.text, selection: result.caret, excluding: [bot]))
+        XCTAssertNil(MacDraftMentions.complete(text, selection: NSRange(location: 25, length: 2), excluding: [], with: bot))
+        let revision = try XCTUnwrap(CommentMentions.complete(text, selection: cursor, with: bot))
+        XCTAssertEqual(MessageRevisionDraft(body: revision).mentions, [bot])
+        XCTAssertTrue(revision.contains(bot.token))
+    }
+
+    func testMacDraftMultipleMentionsAndUnicode() throws {
+        let ana = Mention(type: .person, npub: TestKeys.npub, label: "Ana Lima")
+        let prefix = "👩🏽‍💻\n@ri"
+        let cursor = NSRange(location: prefix.utf16.count, length: 0)
+        for (suffix, expected) in [(" ", " "), ("!\n", "!\n"), ("\n", "\n"), ("word", " word")] {
+            let result = try XCTUnwrap(MacDraftMentions.complete(prefix + suffix + "@Ana Lima", selection: cursor,
+                                                                excluding: [ana], with: bot))
+            XCTAssertEqual(result.text, "👩🏽‍💻\n@Rick" + expected + "@Ana Lima")
+            let wire = MentionCodec.encode(text: result.text, selected: [ana, bot])
+            XCTAssertTrue(wire.body.contains(bot.token) && wire.body.contains(ana.token))
+            XCTAssertEqual(Set(wire.mentions), [ana, bot])
+        }
+        XCTAssertNil(MacDraftMentions.query(in: "@Ana Lima", selection: NSRange(location: 3, length: 0), excluding: [ana]))
+        XCTAssertNil(MacDraftMentions.query(in: prefix, selection: NSRange(location: 1, length: 0), excluding: []))
+    }
+}
+#endif

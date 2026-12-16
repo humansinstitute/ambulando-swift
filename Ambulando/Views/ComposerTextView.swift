@@ -355,8 +355,14 @@ struct ComposerTextView: NSViewRepresentable {
     var fixedHeight: CGFloat? = nil
     /// Text to put in at the caret once (for example a picked photo's upload placeholder), then cleared.
     var insertion: Binding<String?>? = nil
-    /// Optional caret observation for content-field mention completion; chat retains its existing behavior.
     var selection: Binding<NSRange>? = nil
+    var requestedCaret: Binding<NSRange?>? = nil
+
+    func completionCaret(_ caret: Binding<NSRange?>) -> Self {
+        var copy = self
+        copy.requestedCaret = caret
+        return copy
+    }
     /// A multiline field in a form: Return is a newline, ⌘Return runs `onSubmit`, Tab and Shift-Tab move focus, and
     /// Escape runs `onCancel`. Chat keeps its composer keys.
     var formField = false
@@ -426,9 +432,18 @@ struct ComposerTextView: NSViewRepresentable {
             }
             context.coordinator.reported = text
         }
+        // An exact label match can leave the string unchanged while advancing over an existing space.
+        if let request = requestedCaret, let caret = request.wrappedValue, view.string == text,
+           Range(caret, in: text) != nil {
+            view.setSelectedRange(caret)
+            DispatchQueue.main.async {
+                if request.wrappedValue == caret { request.wrappedValue = nil }
+            }
+        }
         if let pending = insertion?.wrappedValue, !pending.isEmpty {
             let binding = insertion
             DispatchQueue.main.async {
+                guard binding?.wrappedValue == pending else { return }
                 binding?.wrappedValue = nil
                 view.insertText(pending, replacementRange: view.selectedRange())
             }
@@ -477,7 +492,13 @@ struct ComposerTextView: NSViewRepresentable {
             reported = view.string
             reporting = true
             parent.text = reported
-            reportSelection(view)
+            // An already visible suggestion can be picked in this same event turn. Publish the
+            // final typing caret alongside the draft so completion cannot use the previous query.
+            if parent.requestedCaret != nil, let selection = parent.selection {
+                selection.wrappedValue = view.selectedRange()
+            } else {
+                reportSelection(view)
+            }
             reporting = false
             parent.styleMentions(view)
             view.needsDisplay = true

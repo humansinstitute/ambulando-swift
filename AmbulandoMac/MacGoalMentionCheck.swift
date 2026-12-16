@@ -14,6 +14,45 @@ extension MacThreadRegression {
               let tower = model.fixture?.tower.goals, let workspace = model.selectedWorkspace, let store = model.store else {
             throw Failure(description: "Goal mention check requires the isolated Goals fixture")
         }
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacDraftMentionCheck") {
+            if let fixture = model.fixture { print("DRAFT_FIXTURE_DIRECTORY \(fixture.directory.path)") }
+            model.selectContext(.home)
+            model.openInChat(channelId: FixtureTower.generalChannel)
+            try await waitFor(window, "chat.inbox.new", "inbox")
+            try press(window, "chat.inbox.new")
+            try await waitFor(window, "composer.field", "composer")
+            await settle(); await settle()
+            let field = try textView(window)
+            let prefix = "this is a sentene here "
+            try type(window, prefix + " is a second part")
+            field.setSelectedRange(NSRange(location: prefix.utf16.count, length: 0))
+            try type(window, "@rick")
+            try await waitFor(window, "mention.rick", "mid-draft agent")
+            field.doCommand(by: #selector(NSResponder.insertTab(_:)))
+            await settle()
+            try require(field.string == prefix + "@rick is a second part" &&
+                        field.selectedRange().location == prefix.utf16.count + 6 &&
+                        find(window, "mention.rick") == nil, "Tab picks once and advances past existing space")
+            guard let connection = model.connection else { throw Failure(description: "Missing fixture connection") }
+            let target = ChatTarget(connectionId: connection.id, workspaceId: workspace.id, channelId: FixtureTower.generalChannel)
+            let saved = try await store.reader.draft(target)
+            try require(saved?.mentions.map(\.label) == ["rick"], "exact match persists identity without changing text")
+            field.setSelectedRange(NSRange(location: 4, length: 0))
+            await settle()
+            try press(window, "composer.mention")
+            await settle()
+            try require(field.string.hasPrefix("this @ is"), "toolbar inserts at caret")
+            try type(window, "Ana")
+            try await waitFor(window, "mention.Ana Lima", "second mention")
+            try press(window, "mention.Ana Lima")
+            await settle()
+            try require(field.string == "this @Ana Lima is a sentene here @rick is a second part", "second pick preserves suffix")
+            let final = try await store.reader.draft(target)
+            try require(final?.text == field.string && final?.mentions.map(\.label) == ["rick", "Ana Lima"],
+                        "SQLite draft retains both selected identities")
+            print("MAC_DRAFT_MENTIONS_PASS Tab, toolbar, click and two mentions")
+            return
+        }
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacInstantMentionCheck") {
             try await instantMentionCheck(window, model: model)
             return
