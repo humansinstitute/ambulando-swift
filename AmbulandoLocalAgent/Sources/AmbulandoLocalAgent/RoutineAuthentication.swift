@@ -73,12 +73,16 @@ final class RoutineAuthentication {
               [s.service, s.app, s.owner, s.executor].allSatisfy({ value in
                   NostrKeys.publicKeyHex(npub: value).flatMap(NostrKeys.npub(publicKeyHex:)) == value
               }),
-              s.owner != s.executor, Self.digest(s.snapshot), s.suite == InstallationChallenge.suite,
-              let point = Data(hexString: s.installation), point.count == 65, point.first == 4,
-              point.hexString == s.installation, SHA256Hex.of(point) == s.fingerprint,
-              let key = try? P256.Signing.PublicKey(x963Representation: point),
-              key.x963Representation == point
-        else { throw Failure.denied }
+              s.owner != s.executor, Self.digest(s.snapshot),
+              let point = Data(hexString: s.installation), point.hexString == s.installation,
+              SHA256Hex.of(point) == s.fingerprint else { throw Failure.denied }
+        let machine = installation as? RoutineMachine
+        if let machine {
+            guard s.suite == RoutineMachine.suite, machine.publicKey == s.installation else { throw Failure.denied }
+        } else {
+            guard s.suite == InstallationChallenge.suite, point.count == 65, point.first == 4,
+                  (try? P256.Signing.PublicKey(x963Representation: point)) != nil else { throw Failure.denied }
+        }
 
         var size: Int64?
         var intent = ["channel_id": s.channel, "subject_field": "routine_id", "subject_id": s.routine,
@@ -137,10 +141,18 @@ final class RoutineAuthentication {
             if case let .leased(_, _, expires) = head, time >= expires { throw Failure.denied }
         }
         try recheck()
-        var random = SystemRandomNumberGenerator()
-        let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &random) })
-        let challenge = try InstallationChallenge(scope: s, timestamp: stamp, nonce: nonce, intent: intent, size: size)
-        let proof = try challenge.proof(der: installation.prove(challenge, recheck: recheck), key: key)
+        let proof: RoutineObject
+        if let machine {
+            guard size == nil else { throw Failure.denied }
+            proof = try machine.proof(service: s.service, workspace: s.workspace, app: s.app,
+                signer: s.executor, intent: intent, timestamp: stamp)
+        } else {
+            let key = try P256.Signing.PublicKey(x963Representation: point)
+            var random = SystemRandomNumberGenerator()
+            let nonce = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &random) })
+            let challenge = try InstallationChallenge(scope: s, timestamp: stamp, nonce: nonce, intent: intent, size: size)
+            proof = try challenge.proof(der: installation.prove(challenge, recheck: recheck), key: key)
+        }
         var payload: [String: Any] = intent
         var envelope: [String: Any] = ["proof": proof]
         let endpoint: URL

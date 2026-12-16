@@ -6,12 +6,13 @@ import CryptoKit
 /// URLs beyond the enrolled origin, signing templates, or installation secrets.
 public struct RoutineLaunch: Codable, Sendable {
     let scope: RoutineAuthority
-    let creator, reviewer, source: String
+    let creator, reviewer: String
+    var source: String
     let edition, inputs: Data
-    let trigger: String
+    var trigger: String
     let sourceSubject: String?
     let sourceVersion: String?
-    let slot: Date?
+    var slot: Date?
     public var children: [RoutineLaunch] = []
 
     public init(origin: String, service: String, workspace: String, app: String, channel: String,
@@ -20,7 +21,7 @@ public struct RoutineLaunch: Codable, Sendable {
                 creator: String, reviewer: String, edition: Data, inputs: Data, source: String,
                 trigger: String = "manual", subject: String? = nil, sourceVersion: String? = nil, slot: Date? = nil) {
         self.scope = RoutineAuthority(origin: origin, service: service, workspace: workspace, app: app,
-            channel: channel, owner: owner, executor: executor, installation: point, suite: InstallationChallenge.suite,
+            channel: channel, owner: owner, executor: executor, installation: point, suite: point.count == 64 ? RoutineMachine.suite : InstallationChallenge.suite,
             fingerprint: fingerprint, routine: routine, binding: binding, decision: decision,
             edition: version, grant: grant, snapshot: digest)
         self.creator = creator
@@ -82,6 +83,10 @@ public struct RoutineLaunch: Codable, Sendable {
 }
 
 struct RoutineFrame: Codable {
+    var scheduleKey: String?
+    var enable: Bool?
+    var fingerprintOnly: Bool?
+    var enrollment: RoutineEnrollment?
     var request: RoutineLaunch?
     var intent: [String: String]?
     var timestamp: Int64?
@@ -147,11 +152,12 @@ extension LocalAgentRegistry {
                 DispatchQueue.global(qos: .utility).async {
                     let pipe = RoutinePipe(fd: fd)
                     do {
-                        try AgentKeyChannel.authenticate(fd, expected: peer)
-                        guard let request = try pipe.read().request else { throw RoutineError.invalidDefinition }
+                        let desktop = (try? AgentKeyChannel.authenticate(fd, expected: app)) != nil
+                        if !desktop { try AgentKeyChannel.authenticate(fd, expected: peer) }
+                        let frame = try pipe.read()
                         Task {
                             defer { close(fd); slots.signal() }
-                            let output = try? await self.executeRoutine(request, pipe: pipe)
+                            let output = try? await self.handleRoutine(frame, desktop: desktop, pipe: pipe)
                             try? pipe.write(.init(output: output))
                         }
                     } catch { close(fd); slots.signal() }
@@ -160,7 +166,28 @@ extension LocalAgentRegistry {
         }
     }
 
-    private func prepareRoutine(_ request: RoutineLaunch, pipe: RoutinePipe) async throws -> (ManualRoutine, RoutineLedger) {
+    private func handleRoutine(_ frame: RoutineFrame, desktop: Bool, pipe: RoutinePipe) async throws -> Data {
+        if desktop {
+            if let key = frame.scheduleKey, frame.enable != true {
+                return try updateSchedule(key: key, enable: frame.enable, request: nil)
+            }
+            let machine = try RoutineMachine(store: secretStore)
+            if frame.fingerprintOnly == true { return Data(machine.fingerprint.utf8) }
+            if let enrollment = frame.enrollment { return try machine.enroll(enrollment) }
+            guard let scope = frame.request?.scope, scope.suite == RoutineMachine.suite,
+                  scope.installation == machine.publicKey, scope.fingerprint == machine.fingerprint
+            else { throw RoutineError.unsupportedAuthority }
+            if let key = frame.scheduleKey {
+                return try updateSchedule(key: key, enable: true, request: frame.request)
+            }
+        } else {
+            guard frame.request?.scope.suite == InstallationChallenge.suite else { throw RoutineError.unsupportedAuthority }
+        }
+        guard let request = frame.request else { throw RoutineError.invalidDefinition }
+        return try await executeRoutine(request, pipe: pipe)
+    }
+
+    private func prepareRoutine(_ request: RoutineLaunch, pipe: RoutinePipe?) async throws -> (ManualRoutine, RoutineLedger) {
         let scope = request.scope
         let plan = try request.validate()
         let matches = engines.values.filter { $0.identity.npub == scope.executor }
@@ -171,19 +198,29 @@ extension LocalAgentRegistry {
         }
         guard bindings.count == 1, let binding = bindings.first else { throw RoutineError.unsupportedAuthority }
         let current: @Sendable () throws -> Bool = {
-            var descriptor = pollfd(fd: pipe.fd, events: Int16(POLLHUP | POLLERR), revents: 0)
-            guard poll(&descriptor, 1, 0) == 0, try engine.db.desiredState() == .enabled else { return false }
+            if let pipe {
+                var descriptor = pollfd(fd: pipe.fd, events: Int16(POLLHUP | POLLERR), revents: 0)
+                guard poll(&descriptor, 1, 0) == 0 else { return false }
+            }
+            guard !Task.isCancelled, try engine.db.desiredState() == .enabled else { return false }
             return try engine.db.listBindings().contains {
                 $0.id == binding.id && $0.enabled && $0.origin == binding.origin && $0.workspaceId == binding.workspaceId &&
                 $0.agentNpub == binding.agentNpub && $0.appNpub == binding.appNpub && $0.trustedAuthors == binding.trustedAuthors
             }
         }
         guard try current() else { throw RoutineError.unsupportedAuthority }
+        let prover: any InstallationProver & Sendable
+        if scope.suite == RoutineMachine.suite {
+            let machine = try RoutineMachine(store: secretStore)
+            guard machine.publicKey == scope.installation else { throw RoutineError.unsupportedAuthority }
+            prover = machine
+        } else if let pipe { prover = pipe }
+        else { throw RoutineError.unsupportedAuthority }
         let actor = try await engine.nstackClient.routineActor(binding, scope: scope)
         let ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, current: current) {
             consent, head, inline in
             guard try current(), consent.scope == scope else { throw RoutineError.unsupportedAuthority }
-            return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: pipe,
+            return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
         var children = [String: (engine: ManualRoutine, edition: Data)]()
@@ -210,7 +247,10 @@ extension LocalAgentRegistry {
         return (runner, ledger)
     }
 
-    private func executeRoutine(_ request: RoutineLaunch, pipe: RoutinePipe) async throws -> Data {
+    func executeRoutine(_ request: RoutineLaunch, pipe: RoutinePipe?) async throws -> Data {
+        try Task.checkCancellation()
+        activeRoutineCount += 1
+        defer { activeRoutineCount -= 1 }
         _ = try request.graph()
         let (runner, ledger) = try await prepareRoutine(request, pipe: pipe)
         let scope = request.scope
@@ -227,6 +267,13 @@ extension LocalAgentRegistry {
                 edition: request.edition)
         }
         if let slot = request.slot {
+            if pipe == nil {
+                let head = try await ledger.read(.inspect)["head"] as? RoutineObject
+                let intent = head?["intent"] as? RoutineObject
+                if let action = intent?["action"] as? String, ["claim", "renew", "cancel"].contains(action) {
+                    throw ScheduleRecovery.fenced
+                }
+            }
             guard try RoutineWake.source(origin: scope.origin, service: scope.service, workspace: scope.workspace,
                 app: scope.app, channel: scope.channel, routine: scope.routine, version: scope.edition, slot: slot) == request.source,
                 let schedule = plan.draft.schedule, try schedule.due(after: slot.addingTimeInterval(-1), now: slot) == slot,
@@ -240,5 +287,95 @@ extension LocalAgentRegistry {
         guard request.trigger == "manual" || request.trigger == "schedule" else { throw RoutineError.unsupportedAuthority }
         return try await runner.run(edition: request.edition, occurrence: request.source,
                                     inputs: request.inputs, scheduledAt: request.slot)
+    }
+}
+
+// Closing the desktop session withdraws consent from in-flight session
+// watches. Shutdown wakes a blocked read without racing descriptor reuse.
+private final class RoutineConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var socket: Int32?
+    private var cancelled = false
+
+    func attach(_ fd: Int32) throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            socket = fd
+        }
+    }
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let socket { shutdown(socket, SHUT_RDWR) }
+        }
+    }
+    func finish() { lock.withLock { socket = nil } }
+}
+
+public enum AgentRoutineSetup {
+    private static func exchange(_ frame: RoutineFrame) async throws -> Data {
+        try Task.checkCancellation()
+        let connection = RoutineConnection()
+        let worker = Task.detached(priority: .utility) {
+            guard let home = getpwuid(getuid())?.pointee.pw_dir else { throw RoutineError.unsupportedAuthority }
+            let root = URL(fileURLWithPath: String(cString: home))
+                .appendingPathComponent("Library/Application Support/AmbulandoLocalAgent")
+            let host = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/AmbulandoAgentHost.app")
+            let fd = try AgentKeyChannel.socketAt(root, server: false, name: "routine.sock")
+            defer { connection.finish(); close(fd) }
+            try connection.attach(fd)
+            try AgentKeyChannel.authenticate(fd, expected: host)
+            let pipe = RoutinePipe(fd: fd)
+            try pipe.write(frame)
+            guard let output = try pipe.read().output else { throw RoutineError.writeUnconfirmed }
+            return output
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: { connection.cancel() }
+    }
+
+    public static func scheduleKey(origin: String, service: String, workspace: String, app: String,
+        owner: String, channel: String, edition: String, digest: String) throws -> String {
+        try HostSchedule.key(origin: origin, service: service, workspace: workspace, app: app, owner: owner,
+            channel: channel, edition: edition, digest: digest)
+    }
+
+    public static func schedule(_ key: String, enable: Bool? = nil, request: RoutineLaunch? = nil) async throws -> Bool {
+        let result = try await exchange(.init(scheduleKey: key, enable: enable, request: request))
+        guard result.count == 1, let state = result.first, state <= 3 else { throw RoutineError.writeUnconfirmed }
+        return state != 0
+    }
+
+    public static func scheduleStatus(_ key: String) async throws -> (enabled: Bool, message: String) {
+        let value = try await exchange(.init(scheduleKey: key))
+        switch value {
+        case Data([0]): return (false, "")
+        case Data([1]): return (true, "Scheduled in Agent Host.")
+        case Data([2]): return (true, "Waiting for verified access. Check Agents and Recent Runs.")
+        case Data([3]): return (true, "Claim blocked. Check Recent Runs. If interrupted, stop this schedule and assign a newly approved edition after the lease expires.")
+        default: throw RoutineError.writeUnconfirmed
+        }
+    }
+
+    public static func ensureMachine() async -> (String, String) {
+        guard let value = await fingerprint() else {
+            return ("", "Unlock Ambulando and turn on Agents. If the host was updated, reopen Ambulando and retry.")
+        }
+        return (value, "Verify this fingerprint before enrolling the selected agent.")
+    }
+
+    public static func fingerprint() async -> String? {
+        guard let data = try? await exchange(.init(fingerprintOnly: true)), data.count == 64 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func enrollment(_ request: RoutineEnrollment) async throws -> Data {
+        try await exchange(.init(enrollment: request))
+    }
+
+    public static func execute(_ request: RoutineLaunch) async throws -> Data {
+        _ = try request.graph()
+        return try await exchange(.init(request: request))
     }
 }

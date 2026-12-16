@@ -14,6 +14,8 @@ protocol FxStorage: ManualRoutineDriver {
 struct FxWorker: Sendable {
     var executable = Bundle.main.bundleURL.appendingPathComponent(
         "Contents/Helpers/AmbulandoFxHelper.app/Contents/MacOS/AmbulandoFxHelper")
+    var expectedIdentifier = Bundle.main.object(forInfoDictionaryKey: "AmbulandoFxIdentifier") as? String
+        ?? "studio.otherstuff.ambulando.mac.fx"
     var timeout: Duration = .seconds(3)
 
     func execute(_ source: String, inputs: Data, driver: any ManualRoutineDriver,
@@ -57,7 +59,7 @@ struct FxWorker: Sendable {
               let code, SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
               SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let fields = info as? [String: Any],
-              fields[kSecCodeInfoIdentifier as String] as? String == "studio.otherstuff.ambulando.mac.fx",
+              fields[kSecCodeInfoIdentifier as String] as? String == expectedIdentifier,
               fields[kSecCodeInfoEntitlementsDict as String] as? [String: Bool] == ["com.apple.security.app-sandbox": true]
         else { throw FxError.unavailable }
 

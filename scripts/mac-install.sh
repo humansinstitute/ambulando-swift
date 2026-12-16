@@ -5,6 +5,7 @@
 #   scripts/mac-install.sh --local             build only for this Mac (cannot be packaged)
 #   scripts/mac-install.sh --package           use whole-module compilation and write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
 #   scripts/mac-install.sh --no-install        build and sign without installing (may be unprovisioned)
+#   scripts/mac-install.sh --isolated       require AMBULANDO_INSTALL_DIR, never quit or open an app
 #   scripts/mac-install.sh --no-open           install without opening the app
 #   scripts/mac-install.sh --require-dp-keychain require stable signing + all three provisioning profiles (Data Protection Keychain)
 #
@@ -16,7 +17,7 @@
 #
 # Signing and encrypted local vaults:
 #   --preflight checks signing for the desktop, agent host and Routine XPC without building.
-#   --allow-unprovisioned is optional. Local installs work without Routines. Explicit
+#   --allow-unprovisioned is optional. Local installs use the Agent vault. Explicit
 #   AMBULANDO_SIGN_IDENTITY=- also selects ad hoc development. Strict mode always wins.
 #   AMBULANDO_SIGN_IDENTITY pins a certificate name or SHA-1. Otherwise search
 #   Developer ID Application and Apple Development identities for all three profiles.
@@ -33,7 +34,7 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-preflight=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+isolated=0 preflight=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
         --preflight) preflight=1 ;;
@@ -41,6 +42,7 @@ for arg in "$@"; do
         --local) local_only=1 ;;
         --package) package=1 ;;
         --no-install) install=0 ;;
+        --isolated) isolated=1; open_app=0 ;;
         --no-open) open_app=0 ;;
         --require-dp-keychain) require_dp_keychain=1 ;;
         -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
@@ -152,6 +154,9 @@ if (( install )); then
         target=/Applications
     else
         target=$HOME/Applications
+    fi
+    if (( isolated )) && [[ -z ${AMBULANDO_INSTALL_DIR:-} || ${target:A} == /Applications || ${target:A} == ${HOME:A}/Applications ]]; then
+        fail "--isolated needs a disposable AMBULANDO_INSTALL_DIR outside Applications."
     fi
     dest=$target/Ambulando.app
 fi
@@ -274,7 +279,7 @@ fi
 
 routine_enabled=$(( dpk_enabled && routine_prof_ok ))
 if (( ! routine_enabled )); then
-    print -u2 "WARNING: Routines unavailable. Run ./scripts/mac-install.sh --preflight to check signing and profiles."
+    print "==> Routines: unlock Ambulando, turn on Agents and enrol this Mac in Routines."
 fi
 if (( preflight )); then
     print "Signing preflight passed. Final signatures are checked during installation."
@@ -488,7 +493,11 @@ elif [[ ! -w /Applications ]]; then
 fi
 
 stage="quitting the running Ambulando"
-if [[ -n $(running_copies) ]]; then
+if (( isolated )); then
+    while read -r pid running; do
+        [[ -z $running || ${running:A} != ${dest:A} ]] || fail "Isolated destination is running."
+    done < <(running_copies)
+elif [[ -n $(running_copies) ]]; then
     print "==> Quitting the running Ambulando (unsent messages and changes stay queued and are sent next launch)"
     osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
     for _ in {1..40}; do [[ -z $(running_copies) ]] && break; sleep 0.25; done

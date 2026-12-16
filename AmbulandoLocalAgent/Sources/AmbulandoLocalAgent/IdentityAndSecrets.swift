@@ -488,3 +488,54 @@ extension LocalAgentIdentity {
         return request
     }
 }
+
+// This account is never enrolled as a workspace actor. The host exposes only
+// typed enrollment and execution operations, never a generic signing RPC.
+struct RoutineMachine: InstallationProver, Sendable {
+    static let suite = "nostr-v1"
+    private let identity: LocalAgentIdentity
+    var publicKey: String { identity.publicKeyHex }
+    var fingerprint: String { SHA256Hex.of(Data(hexString: publicKey)!) }
+
+    init(store: LocalAgentSecretStore) throws {
+        identity = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: "routine-installation-v1")
+    }
+
+    func prove(_ challenge: InstallationChallenge, recheck: () throws -> Void) throws -> Data {
+        // A Nostr installation must never sign a legacy DER challenge.
+        throw RoutineError.unsupportedAuthority
+    }
+
+    func proof(service: String, workspace: String, app: String, signer: String,
+               intent: [String: String], timestamp: Int64) throws -> RoutineObject {
+        guard ["enroll", "claim", "renew", "complete"].contains(intent["action"]),
+              [service, app, signer].allSatisfy(NostrKeys.isValidNpub),
+              signer != identity.npub, isLowercaseUUID(workspace) else { throw RoutineError.unsupportedAuthority }
+        let canonical: [Any] = ["nstack.execution.v1", service, workspace, app, signer, intent]
+        let content = SHA256Hex.of(Data(try routineJSON(canonical).utf8))
+        let event = try identity.signMachineProof(content, timestamp: timestamp)
+        guard event.pubkey == publicKey, NostrSerialization.verify(event),
+              let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? RoutineObject
+        else { throw RoutineError.unsupportedAuthority }
+        return object
+    }
+
+    func enroll(_ request: RoutineEnrollment) throws -> Data {
+        guard request.fingerprint == fingerprint, isLowercaseUUID(request.channel),
+              isLowercaseUUID(request.actor) else { throw RoutineError.unsupportedAuthority }
+        let intent = ["action": "enroll", "channel_id": request.channel, "executor_id": request.actor,
+                      "device_suite": Self.suite, "public_key": publicKey, "verified_fingerprint": fingerprint]
+        let event = try proof(service: request.service, workspace: request.workspace, app: request.app,
+            signer: request.signer, intent: intent, timestamp: Int64(Date().timeIntervalSince1970))
+        return try JSONSerialization.data(withJSONObject: ["intent": intent, "proof": event], options: .sortedKeys)
+    }
+}
+
+extension LocalAgentIdentity {
+    fileprivate func signMachineProof(_ content: String, timestamp: Int64) throws -> NostrEvent {
+        try withSecretScalar {
+            try NostrSerialization.sign(template: .init(kind: 27236, tags: [], content: content, createdAt: timestamp),
+                                        secretScalar: $0)
+        }
+    }
+}

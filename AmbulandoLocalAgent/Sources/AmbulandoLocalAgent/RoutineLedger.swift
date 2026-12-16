@@ -53,7 +53,7 @@ extension RoutineAuthority {
         guard isLowercaseUUID(executorID), response["executor_id"] as? String == executorID,
               response["channel_id"] as? String == channel, response["action"] as? String == "enroll",
               response["binding_id"] as? String == binding, response["public_key"] as? String == installation,
-              suite == InstallationChallenge.suite, response["device_suite"] as? String == suite,
+              [InstallationChallenge.suite, RoutineMachine.suite].contains(suite), response["device_suite"] as? String == suite,
               response["verified_fingerprint"] as? String == fingerprint
         else { throw RoutineError.unsupportedAuthority }
     }
@@ -82,6 +82,8 @@ extension RoutineAuthority {
         }
     }
 }
+
+enum ScheduleRecovery: Error { case completed, fenced }
 
 struct RoutineLedger: Sendable {
     let scope: RoutineAuthority
@@ -116,10 +118,24 @@ struct RoutineLedger: Sendable {
         guard case .ready = try await head() else { throw RoutineError.unsupportedAuthority }
         if trigger != "api" {
             let reply = try await read(.admit(trigger: trigger, source: source, inputs: inputs))
-            guard let id = reply["occurrence_id"] as? String, isLowercaseUUID(id),
-                  let row = try await read(.read(id))["admission"] as? RoutineObject,
+            guard let id = reply["occurrence_id"] as? String,
+                  isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
+            let receipt = try await read(.read(id))
+            guard let row = receipt["admission"] as? RoutineObject,
                   try validate(row, trigger: trigger, source: source, inputs: inputs) == id
             else { throw RoutineError.writeUnconfirmed }
+            if trigger == "schedule" {
+                if let event = receipt["completion"] as? String {
+                    guard isLowercaseUUID(event), let intent = receipt["intent"] as? RoutineObject,
+                          intent["action"] as? String == "complete", intent["occurrence_id"] as? String == id,
+                          let result = receipt["result"] as? RoutineObject,
+                          SHA256Hex.of(Data(try routineJSON(result).utf8)) == intent["result_sha256"] as? String
+                    else { throw ScheduleRecovery.fenced }
+                    try scope.checkPins(intent)
+                    throw ScheduleRecovery.completed
+                }
+                if receipt["claim_id"] is String { throw ScheduleRecovery.fenced }
+            }
             return id
         }
         // An executor cannot substitute its own identity for the API caller.

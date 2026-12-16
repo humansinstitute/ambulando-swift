@@ -560,11 +560,11 @@ private struct MachineSetup: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       Text("Routine machine setup").font(.title2.bold())
-      Text("This Mac uses a Secure Enclave key. Creating a key does not enrol this machine or approve a Routine.")
+      Text("This Mac keeps a separate Nostr key in the encrypted Agent vault. Creating a key does not enrol this machine or approve a Routine.")
       if fingerprint.isEmpty {
         Button("Retry setup") { Task { await inspect() } }
       } else {
-        Text("p256-sha256-v2").bold()
+        Text("nostr-v1").bold()
         Text(verbatim: fingerprint).font(.body.monospaced()).textSelection(.enabled)
         if let channel, let scope = model.selectedWorkspaceBoundary {
           Text(verbatim: scope.origin + "\nWorkspace " + scope.workspaceId + "\nChannel " + channel)
@@ -613,7 +613,7 @@ private struct MachineSetup: View {
     working = true
     defer { working = false }
     message = "Checking this Mac and preparing a local key if needed…"
-    (fingerprint, message) = await RoutineSetup.ensureMachine()
+    (fingerprint, message) = await AgentRoutineSetup.ensureMachine()
   }
 
   private func enroll(_ channel: String, _ scope: WorkspaceBoundary) {
@@ -627,7 +627,7 @@ private struct MachineSetup: View {
       defer { working = false }
       do {
         let id = try await runtime.enrollRoutineMachine(channel: channel, agent: executor, fingerprint: digest) { actor in
-          try await RoutineSetup.enrollment(.init(service: service, workspace: scope.workspaceId, app: scope.appNpub,
+          try await AgentRoutineSetup.enrollment(.init(service: service, workspace: scope.workspaceId, app: scope.appNpub,
             signer: scope.signerNpub, channel: channel, actor: actor, fingerprint: digest))
         }
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
@@ -646,14 +646,17 @@ enum MacRoutineExecution {
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
                      inputs: Data, source: String, assigning: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
-                     sourceVersion: String? = nil) async throws -> Data {
+                     sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.decision != nil
     else { throw FreshCoreError("workspace_unavailable") }
-    let record = try await runtime.routineExecution(proposal, assigning: assigning, validate: validator)
+    let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous, validate: validator)
     if assigning { return Data() }
-    guard let binding = record["binding"], let digest = await RoutineSetup.fingerprint(),
+    guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
+    let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
+    let local = legacy ? await RoutineSetup.fingerprint() : await AgentRoutineSetup.fingerprint()
+    guard let digest = local,
       digest == binding["verified_fingerprint"]?.text, target.isCurrent, model.isUnlocked,
       model.agentAccount != nil else { throw FreshCoreError("binding_mismatch") }
     try Task.checkCancellation()
@@ -680,7 +683,13 @@ enum MacRoutineExecution {
     }
     let request = try await prepare(proposal, record, depth: 0)
     guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
-    return try await RoutineSetup.execute(request)
+    if let scheduleKey {
+      guard try await AgentRoutineSetup.schedule(scheduleKey, enable: true, request: request)
+      else { throw FreshCoreError("schedule_unconfirmed") }
+      return Data()
+    }
+    if legacy { return try await RoutineSetup.execute(request) }
+    return try await AgentRoutineSetup.execute(request)
   }
 }
 
@@ -689,29 +698,107 @@ private struct RoutineRunPanel: View {
   let proposal: RoutineProposal
   @State private var inputs = "{}"
   @State private var assigning = false
+  @State private var predecessor: String?
+  @State private var assignmentDetail = ""
   @State private var running = false
   @State private var working = false
   @State private var status = ""
   @State private var attempted = false
   @State private var watch = false
+  @State private var confirmSchedule = false
+  @State private var enabledKey: String?
+
+  private var scheduleKey: String? {
+    guard proposal.payload["triggers"]?.values?.contains(where: { $0.label("kind") == "schedule" }) == true,
+          let scope = model.selectedWorkspaceBoundary, let service = model.connection?.towerNpub else { return nil }
+    return try? AgentRoutineSetup.scheduleKey(origin: scope.origin, service: service, workspace: scope.workspaceId,
+      app: scope.appNpub, owner: scope.signerNpub, channel: proposal.channel, edition: proposal.version, digest: proposal.digest)
+  }
+
+  private func reviewAssignment() {
+    guard let scope = model.selectedWorkspaceBoundary,
+          let target = model.personalInboxTarget(workspaceId: scope.workspaceId), let runtime = target.typed else { return }
+    working = true
+    Task {
+      defer { working = false }
+      do {
+        let head = try await runtime.routineExecution(proposal, assigning: true, previewAssignment: true,
+          validate: MacRoutineExecution.validator)
+        guard target.isCurrent, scope == model.selectedWorkspaceBoundary else { return }
+        predecessor = head["id"]?.text
+        if head != .null {
+          guard let predecessor, let intent = head["intent"] else { throw FreshCoreError("invalid_head") }
+          guard intent["decision_id"]?.text != proposal.decision else {
+            status = "Already assigned. For an interrupted claim, check Recent Runs and approve a new edition before reassignment."
+            return
+          }
+          assignmentDetail = "Replace " + intent.label("action") + " " + predecessor
+            + " on binding " + intent.label("binding_id") + ". Check Recent Runs for earlier effects. History is preserved."
+        } else { assignmentDetail = "Create the initial assignment." }
+        assignmentDetail += "\nApproved binding " + proposal.payload.label("assigned_device_id") + "\nEdition " + proposal.version
+        assigning = true
+      } catch { status = "Could not verify the assignment. Check approval and channel access." }
+    }
+  }
+
+  private func changeSchedule(_ key: String, enable: Bool) {
+    guard key == scheduleKey, let scope = model.selectedWorkspaceBoundary,
+          let target = model.personalInboxTarget(workspaceId: scope.workspaceId) else { return }
+    working = true
+    Task {
+      defer { working = false }
+      do {
+        if enable {
+          _ = try await MacRoutineExecution.launch(proposal, target: target, model: model, inputs: Data("{}".utf8),
+            source: UUID().uuidString.lowercased(), scheduleKey: key)
+        } else {
+          guard try await !AgentRoutineSetup.schedule(key, enable: false) else { throw FreshCoreError("stop_unconfirmed") }
+        }
+        guard scheduleKey == key else { return }
+        enabledKey = enable ? key : nil
+        status = enable ? "Agent Host will run this schedule with empty JSON inputs. Check Recent Runs for results." : "Schedule stopped."
+      } catch { status = "Schedule change unconfirmed. Check Agents and the current machine assignment." }
+    }
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Run on this Mac").font(.headline)
-      Text("Requires a signed Release build, verified binding and running local agent. Pi uses the configured OpenRouter model. Apple on-device steps require macOS 26 and Apple Intelligence. No agent tools.")
+      Text("Requires a verified binding and running local agent. Pi uses the configured OpenRouter model. Apple on-device steps require macOS 26 and Apple Intelligence. No agent tools. Results are inline up to 64 KiB. Attachment uploads are unavailable.")
       TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
       HStack {
-        Button("Assign approved edition…") { assigning = true }
-          .confirmationDialog("Create the initial assignment for this approved edition?", isPresented: $assigning) {
-            Button("Assign") { execute(true) }
-          }
+        Button("Assign approved edition…") { reviewAssignment() }
+          .confirmationDialog("Assign this approved edition?", isPresented: $assigning) {
+            Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
+          } message: { Text(verbatim: assignmentDetail) }
         Button("Run once…") { running = true }.disabled(attempted)
           .confirmationDialog("Run this edition and store the inputs and results in this channel?", isPresented: $running) {
             Button("Run once") { execute(false) }
           } message: { Text(verbatim: proposal.digest + "\n" + inputs) }
       }
+      if let key = scheduleKey {
+        Group {
+          if enabledKey == key {
+            Button("Stop Agent Host schedule") { changeSchedule(key, enable: false) }
+          } else {
+            Button("Enable Agent Host schedule…") { confirmSchedule = true }
+              .confirmationDialog("Run this edition with empty inputs whenever due, including after restart and while Ambulando is closed?",
+                isPresented: $confirmSchedule) {
+                Button("Enable schedule on this Mac") { changeSchedule(key, enable: true) }
+              }
+          }
+        }.task(id: key) {
+          do {
+            let state = try await AgentRoutineSetup.scheduleStatus(key)
+            if !Task.isCancelled && !working {
+              enabledKey = state.enabled ? key : nil
+              status = state.message
+            }
+          } catch { status = "Cannot check this schedule. Unlock Ambulando and start Agents." }
+        }
+      }
       if let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
-        ["schedule", "api", "nstack_event"].contains($0.label("kind"))
+        ["api", "nstack_event"].contains($0.label("kind"))
       }) == true {
         let key = scope.id + proposal.digest
         let watches = MacRoutineWatches.shared
@@ -720,7 +807,7 @@ private struct RoutineRunPanel: View {
           Text(watches.messages[key] ?? "Checking access…")
         } else {
           Button("Enable automatic runs…") { watch = true }
-            .confirmationDialog("Allow this approved edition to run its listed triggers until lock or quit?",
+            .confirmationDialog("Allow API and event triggers until lock or quit?",
               isPresented: $watch) {
               Button("Enable on this Mac") { watches.start(proposal, model: model, key: key) }
             }
@@ -741,11 +828,11 @@ private struct RoutineRunPanel: View {
       defer { working = false }
       do {
         let result = try await MacRoutineExecution.launch(proposal, target: target, model: model,
-          inputs: Data(inputs.utf8), source: source, assigning: assign)
+          inputs: Data(inputs.utf8), source: source, assigning: assign, previous: assign ? predecessor : nil)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         status = assign ? "Assignment verified." : "Stored result\n" + String(decoding: result, as: UTF8.self)
       } catch {
-        status = assign ? "Assignment unconfirmed. Check custodian access and any existing assignment."
+        status = assign ? "Assignment unconfirmed. Refresh and check custodian access, the latest decision and any active lease."
           : "Run unconfirmed. Check Recent Runs before starting another run. Source " + source
       }
     }
@@ -774,12 +861,11 @@ final class MacRoutineWatches {
   func start(_ proposal: RoutineProposal, model: AppModel, key: String) {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
-      let runtime = target.typed, let service = target.entry.connection.towerNpub,
+      let runtime = target.typed, target.entry.connection.towerNpub != nil,
       !active(key) else { return }
     let start = Date()
     let triggers = proposal.payload["triggers"]?.values ?? []
     watches[key] = Task {
-      var cursor = start
       var seen = Set<String>()
       while !Task.isCancelled && model.isUnlocked && target.isCurrent {
         do {
@@ -789,15 +875,8 @@ final class MacRoutineWatches {
             let raw = Data(trigger.label("config_json").utf8)
             let config = try CoreJSON.parse(raw)
             var source = UUID().uuidString.lowercased()
-            var slot: Date?
             switch kind {
             case "api": break
-            case "schedule":
-              guard let due = try RoutineWake.due(config: raw, cursor: cursor, now: Date()) else { continue }
-              slot = due
-              source = try RoutineWake.source(origin: scope.origin, service: service, workspace: scope.workspaceId,
-                app: scope.appNpub, channel: proposal.channel, routine: proposal.payload.label("routine_id"),
-                version: proposal.version, slot: due)
             case "nstack_event":
               var pageCursor: String?
               var event: String?
@@ -820,10 +899,9 @@ final class MacRoutineWatches {
             default: continue
             }
             _ = try await MacRoutineExecution.launch(proposal, target: target, model: model,
-              inputs: Data("{}".utf8), source: source, trigger: kind, slot: slot,
+              inputs: Data("{}".utf8), source: source, trigger: kind,
               subject: config[kind == "api" ? "actor_id" : "subject_id"]?.text,
               sourceVersion: config["version_id"]?.text)
-            if let slot { cursor = slot }
             if kind == "nstack_event" { seen.insert(source) }
           }
           try Task.checkCancellation()

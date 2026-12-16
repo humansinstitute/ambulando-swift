@@ -183,6 +183,21 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
             snapshot: try plan.digest())
     }
 
+    func testScheduleBackoffReleasesCapacityAndRotates() {
+        let keys = (1...9).map(String.init)
+        let now = ContinuousClock.now
+        var queue = HostScheduleDispatch()
+        let due = Date()
+        let first = queue.select(keys: keys.reversed(), active: [], now: now) { _ in due }
+        XCTAssertEqual(first.map { $0.0 }, Array(keys.prefix(8)))
+        for (key, _) in first { queue.failed(key, now: now) }
+        let next = queue.select(keys: keys, active: [], now: now.advanced(by: .seconds(15))) { _ in due }
+        XCTAssertEqual(next.map { $0.0 }, ["9"])
+        let retry = queue.select(keys: keys, active: ["9"], now: now.advanced(by: .seconds(45))) { _ in due }
+        XCTAssertEqual(retry.count, 7)
+        XCTAssertEqual(queue.select(keys: keys, active: [], now: now.advanced(by: .seconds(60))) { _ in due }.first?.0, "8")
+    }
+
     func testScheduleClock() throws {
         let clock = ISO8601DateFormatter()
         let monday = try XCTUnwrap(clock.date(from: "2026-12-14T00:00:00Z"))
@@ -382,7 +397,12 @@ extension RoutineEngineTests {
         guard let path = ProcessInfo.processInfo.environment["FX_TEST_HELPER"] else {
             throw XCTSkip("Set FX_TEST_HELPER to the signed nested executable")
         }
-        return FxWorker(executable: URL(fileURLWithPath: path))
+        let executable = URL(fileURLWithPath: path)
+        let host = (0..<5).reduce(executable) { url, _ in url.deletingLastPathComponent() }
+        let info = host.appendingPathComponent("Info.plist")
+        let fields = try PropertyListSerialization.propertyList(from: Data(contentsOf: info), format: nil) as? [String: Any]
+        return FxWorker(executable: executable, expectedIdentifier: fields?["AmbulandoFxIdentifier"] as? String
+            ?? "studio.otherstuff.ambulando.mac.fx")
     }
 
     func testFxScopedTransform() async throws {
@@ -580,6 +600,89 @@ extension RoutineEngineTests {
         let output = try await run()
         XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":"HELLO"}"#)
         do { _ = try await run(); XCTFail("replayed") } catch RoutineError.staleVersion {}
+        let claims = await server.claims
+        XCTAssertEqual(claims, 1)
+        XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))
+    }
+
+    func testScheduledMachineUpgradeAgentToFxAndReceipt() async throws {
+        var spec = RoutineDraft(base: nil, name: "Transform", summary: "Test", device: device, inputs: [],
+            outputs: ["answer":"choose.data"], steps: [
+                .init(key: "ask", title: "Ask", prompt: "Say hello", dependencies: [], permissions: [],
+                      inputs: [:], provider: "apple_on_device"),
+                .init(key: "choose", title: "Uppercase", prompt: "Transform", dependencies: ["ask"],
+                      permissions: [], inputs: ["text":"ask.data"],
+                      functionSource: #"{"input":"text","label":"Answer","operation":"uppercase"}"#)
+            ])
+        spec.schedule = RoutineSchedule(timezone: "UTC", weekdays: [1,2,3,4,5,6,7], hour: 8, minute: 0)
+        let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wrapping = SyntheticAgentWrappingKeyStore(status: .loginKeychainOnly(
+            bundleIdentifier: AgentDataProtectionWrappingKeyStore.helperBundleIdentifier, reason: "ad hoc"))
+        let vault = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: wrapping)
+        let agent = try LocalAgentIdentity.loadOrCreate(secretStore: vault)
+        let machine = try RoutineMachine(store: vault)
+        XCTAssertNotEqual(agent.publicKeyHex, machine.publicKey)
+        let request = try RoutineLaunch(origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
+            app: npub(2), channel: channel, owner: npub(3), executor: npub(4), point: machine.publicKey,
+            fingerprint: machine.fingerprint, routine: plan.routine, binding: device, decision: id(),
+            version: plan.version, grant: id(), digest: plan.digest(), creator: id(), reviewer: id(),
+            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+        _ = try request.graph()
+        let scope = request.scope
+        let slot = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-14T08:00:00Z"))
+        let entry = HostSchedule(request: request, cursor: slot.addingTimeInterval(-60))
+        let key = try entry.key
+        let host = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"), secretStore: vault)
+        let enabled = try await host.updateSchedule(key: key, enable: true, request: request)
+        XCTAssertEqual(enabled, Data([1]))
+        XCTAssertNotNil(try HostSchedule.load(vault)[key])
+        await host.shutdownAll()
+        // Reopen an overdue slot without a matching local executor. The
+        // host must leave its cursor intact and expose the failure.
+        try HostSchedule.save([key:entry], to: vault)
+        let reopened = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: wrapping)
+        XCTAssertEqual(try RoutineMachine(store: reopened).publicKey, machine.publicKey)
+        XCTAssertEqual(try LocalAgentIdentity.loadOrCreate(secretStore: reopened).npub, agent.npub)
+        let restarted = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"), secretStore: reopened)
+        let loop = Task { await restarted.runHostSchedules() }
+        for _ in 0..<100 {
+            if try HostSchedule.load(reopened)[key]?.failure != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        loop.cancel()
+        await loop.value
+        let saved = try XCTUnwrap(HostSchedule.load(reopened)[key])
+        XCTAssertEqual(saved.failure, 2)
+        XCTAssertEqual(saved.cursor, entry.cursor)
+        let stopped = try await restarted.updateSchedule(key: key, enable: false, request: nil)
+        XCTAssertEqual(stopped, Data([0]))
+        XCTAssertNil(try HostSchedule.load(reopened)[key])
+        await restarted.shutdownAll()
+        XCTAssertEqual(try saved.request.validate().draft.schedule?.due(after: saved.cursor, now: slot), slot)
+        XCTAssertNil(try Data(contentsOf: reopened.url).range(of: Data("Say hello".utf8)))
+        let server = LedgerFixture(scope)
+        let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
+            try await server.query($0)
+        }, transition: { try await server.send($0, $1, $2) })
+        let reviewer = Fixture(scope: scope)
+        let edition = saved.request.edition
+        let source = try RoutineWake.source(origin: scope.origin, service: scope.service, workspace: workspace,
+            app: scope.app, channel: channel, routine: plan.routine, version: plan.version, slot: slot)
+        func run() async throws -> Data {
+            let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() },
+                provider: "apple_on_device", agent: { _, _ in
+                    try routineAgentResult(Data(#"{"result":"Hello","data":"hello"}"#.utf8))
+                })
+            return try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
+                localDevice: device, fx: signedWorker()).run(edition: edition, occurrence: source, inputs: Data("{}".utf8), scheduledAt: slot)
+        }
+        let output = try await run()
+        XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":"HELLO"}"#)
+        do { _ = try await run(); XCTFail("replayed") } catch ScheduleRecovery.completed {}
+        let receipt = try await ledger.read(.read(server.occurrence))
+        XCTAssertNotNil(receipt["completion"])
         let claims = await server.claims
         XCTAssertEqual(claims, 1)
         XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))

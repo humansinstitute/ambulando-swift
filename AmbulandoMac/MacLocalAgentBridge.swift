@@ -117,8 +117,8 @@ final class MacLocalAgentBridge {
     private func helperHasRunningWork(_ helper: LocalAgentHostClient) async -> Bool {
         if taskRunning || state?.recentJobs.contains(where: { $0.status == "running" }) == true { return true }
         for row in agents where row.id != selectedAgentId {
-            let snapshot = try? await helper.scoped(to: row.id).state()
-            if snapshot?.recentJobs.contains(where: { $0.status == "running" }) == true { return true }
+            guard let snapshot = try? await helper.scoped(to: row.id).state() else { return true }
+            if snapshot.recentJobs.contains(where: { $0.status == "running" }) == true { return true }
         }
         return false
     }
@@ -135,13 +135,28 @@ final class MacLocalAgentBridge {
         }
         guard optedIn, !Task.isCancelled, clientPort == originalPort, needsStaleHelperReplacement,
               personalModel?.isUnlocked != false else { return }
-        let stalePort = clientPort
-        try? await staleClient.quitHelper()
-        // Wait briefly for the previous helper process to release control-endpoint.json before launching this bundle's helper.
-        for _ in 0..<20 {
-            let current = Self.loadDescriptor()
-            if current == nil || current?.port != stalePort { break }
+        guard let original = Self.loadDescriptor(), original.port == originalPort,
+              original.pid == state?.health.pid else { return }
+        let previousApp = NSRunningApplication(processIdentifier: original.pid)
+        func exited() -> Bool {
+            previousApp?.isTerminated == true || (kill(original.pid, 0) != 0 && errno == ESRCH)
+        }
+        do { try await staleClient.quitHelper() }
+        catch {
+            lastError = "Could not stop the previous Agent Host. Wait for active jobs to finish, then reopen Ambulando."
+            return
+        }
+        // The endpoint disappears before shutdown releases the host lock.
+        // LaunchServices can otherwise hand us the exiting process.
+        for _ in 0..<100 {
+            guard optedIn, !Task.isCancelled, personalModel?.isUnlocked != false else { return }
+            if let next = Self.loadDescriptor(), next != original { await refresh(); return }
+            if exited() { break }
             try? await Task.sleep(for: .milliseconds(150))
+        }
+        guard exited() else {
+            lastError = "The previous Agent Host is still shutting down. Reopen Ambulando after it exits."
+            return
         }
         rootClient = nil; clientPort = 0; connectedHelperBundlePath = nil; state = nil
         await launchHelper()
@@ -317,7 +332,8 @@ final class MacLocalAgentBridge {
             if reachability != .connected {
                 await launchHelper()
                 await waitForHost(seconds: 20)
-            } else if needsStaleHelperReplacement {
+            }
+            if needsStaleHelperReplacement {
                 await replaceStaleHelperIfNeeded()
                 if let rootClient { loginItem = try? await rootClient.setLoginItem(enabled: true) }
                 await refresh()

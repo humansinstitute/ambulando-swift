@@ -230,3 +230,27 @@ extension NStackSchemaTests {
     }
 }
 #endif
+
+#if os(macOS)
+extension NStackSchemaTests {
+    func testRoutineReassignmentRequiresReviewedHeadAndNewDecision() throws {
+        let id = UUID().uuidString.lowercased()
+        let old = UUID().uuidString.lowercased(), next = UUID().uuidString.lowercased()
+        func head(_ action: String, expiry: String = "") -> CoreJSON {
+            .object(["id": .string(id), "expires_at": .string(expiry),
+                "intent": .object(["action": .string(action), "decision_id": .string(old)])])
+        }
+        XCTAssertEqual(try RoutineAssignment.predecessor(.null, expected: nil, decision: next), .null)
+        XCTAssertThrowsError(try RoutineAssignment.predecessor(.null, expected: id, decision: next))
+        XCTAssertThrowsError(try RoutineAssignment.predecessor(head("assign"), expected: nil, decision: next))
+        XCTAssertThrowsError(try RoutineAssignment.predecessor(head("complete"), expected: id, decision: old))
+        XCTAssertThrowsError(try RoutineAssignment.predecessor(head("renew"), expected: id, decision: next))
+        XCTAssertThrowsError(try RoutineAssignment.predecessor(head("claim", expiry: "2099-10-01T00:00:00.000Z"),
+            expected: id, decision: next))
+        for action in ["assign","complete","cancel","claim","renew"] {
+            XCTAssertEqual(try RoutineAssignment.predecessor(head(action, expiry: "2020-10-01T00:00:00.000Z"),
+                expected: id, decision: next), .string(id))
+        }
+    }
+}
+#endif

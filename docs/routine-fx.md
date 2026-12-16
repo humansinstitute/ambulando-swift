@@ -49,6 +49,13 @@ paths, credentials, subprocesses, network, loops or dynamic evaluation.
 App Sandbox itself permits access to its own container. The expression
 language provides no way to use that access.
 
+An ad hoc rebuild can change the helper’s code signature. To keep a stateless
+transform from needing access to an earlier build’s sandbox, the local installer
+derives the Fx bundle suffix from its executable, Info.plist and entitlement
+inputs. The signed Agent Host pins this identifier and verifies it and the
+sandbox-only entitlement before launching the helper. Certificate-signed builds
+retain the original identifier. No Agent identity or schedule lives in Fx.
+
 Limits are 8 KiB source, 64 KiB mapped arguments, 32 KiB file input,
 32 KiB JSON result, 32,768 UTF-16 result units and 192 KiB per pipe message.
 The child sets a two-second CPU limit and four-second alarm. The host kills

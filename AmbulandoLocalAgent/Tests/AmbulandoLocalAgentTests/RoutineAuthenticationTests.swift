@@ -52,6 +52,44 @@ struct RoutineAuthenticationTests {
                            currentHead: head, now: { time })
     }
 
+    @Test func machineProofSurvivesRestartAndBindsEachIntent() throws {
+        let store = InMemorySecretStore()
+        let machine = try RoutineMachine(store: store)
+        let key = try #require(Data(hexString: machine.publicKey))
+        let s = try scope(suite: RoutineMachine.suite, point: key)
+        let restarted = try RoutineMachine(store: store)
+        #expect(restarted.publicKey == machine.publicKey)
+        let other = try RoutineMachine(store: InMemorySecretStore())
+        let enrollment = RoutineEnrollment(service: s.service, workspace: s.workspace, app: s.app,
+            signer: s.owner, channel: s.channel, actor: id(8), fingerprint: s.fingerprint)
+        #expect(throws: Error.self) { try other.enroll(enrollment) }
+        func verify(_ body: Data, signer: String) throws {
+            let payload = try #require(JSONSerialization.jsonObject(with: body) as? RoutineObject)
+            let intent = try #require(payload["intent"] as? [String: String])
+            let event = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: payload["proof"]!))
+            #expect(event.pubkey == machine.publicKey)
+            #expect(event.kind == 27236 && event.tags.isEmpty)
+            #expect(NostrSerialization.verify(event))
+            let canonical: [Any] = ["nstack.execution.v1", s.service, s.workspace, s.app, signer, intent]
+            let data = try JSONSerialization.data(withJSONObject: canonical, options: [.sortedKeys, .withoutEscapingSlashes])
+            #expect(event.content == SHA256Hex.of(data))
+            #expect((intent["device_suite"] != nil) == (intent["action"] == "enroll"))
+        }
+        try verify(restarted.enroll(enrollment), signer: s.owner)
+        let operations: [(RoutineOperation, Head)] = [(.claim, ready), (.renew, lease),
+            (.complete(resultSHA256: String(repeating: "a", count: 64)), lease)]
+        for (operation, head) in operations {
+            func authorize(_ device: RoutineMachine) throws -> Data {
+                try RoutineAuthentication.offline(scope: s, head: head).authorize(operation,
+                    occurrence: id(8), requested: s, installation: device, executor: { try sign($0, 4) },
+                    consent: { .init(scope: s, operation: operation, occurrence: id(8)) },
+                    currentHead: { head }, now: { 1000 }).body
+            }
+            try verify(authorize(restarted), signer: s.executor)
+            #expect(throws: Error.self) { try authorize(other) }
+        }
+    }
+
     @Test func enrollmentAndInlineCompletion() throws {
         let s = try scope()
         let point = try Device().signer.publicKey.x963Representation

@@ -43,7 +43,7 @@ public struct LocalAgentSummary: Codable, Sendable, Equatable, Identifiable {
 /// identity and provider key. The registry file lists the agents and which device runs them; it holds no secrets.
 public actor LocalAgentRegistry {
     public nonisolated let hostRoot: URL
-    private let secretStore: LocalAgentSecretStore
+    let secretStore: LocalAgentSecretStore
     private let baseParent: URL
     private let urlSession: URLSession?
     nonisolated let capacity = AgentCapacityPool()
@@ -51,6 +51,9 @@ public actor LocalAgentRegistry {
     private var device: LocalDeviceIdentity
     private var records: [LocalAgentRecord]
     private(set) var engines: [String: LocalAgentHostEngine] = [:]
+    var activeRoutineCount = 0
+    var scheduleDispatch = HostScheduleDispatch()
+    var scheduleRuns = [String: Task<Void, Never>]()
     private var scheduleTask: Task<Void, Never>?
     private var observersInstalled = false
 
@@ -126,7 +129,7 @@ public actor LocalAgentRegistry {
 
     /// Boots every configured agent. Orphaned workers from a previous crash are swept once, up front.
     public func bootAll(installSystemObservers: Bool = true, sweepOrphans: Bool = true) async throws {
-        // No production authority adapter is available yet.
+        // Normal host boot restores only previously confirmed local schedules.
         try await bootAll(installSystemObservers: installSystemObservers, sweepOrphans: sweepOrphans,
                           scheduleSource: nil)
     }
@@ -175,14 +178,27 @@ public actor LocalAgentRegistry {
             if swept > 0 { engine.db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on host boot.") }
         }
         observersInstalled = installSystemObservers
+        if scheduleSource == nil, scheduleTask == nil, installSystemObservers {
+            scheduleTask = Task { await runHostSchedules() }
+        }
         if let scheduleSource, scheduleTask == nil {
             scheduleTask = Task { await scheduleLoop(source: scheduleSource) }
         }
     }
 
+    func prepareForUpgrade() -> Bool {
+        guard activeRoutineCount == 0 else { return false }
+        scheduleTask?.cancel()
+        for run in scheduleRuns.values { run.cancel() }
+        return true
+    }
+
     public func shutdownAll() async {
         scheduleTask?.cancel()
         scheduleTask = nil
+        for run in scheduleRuns.values { run.cancel() }
+        scheduleRuns.removeAll()
+        scheduleDispatch = HostScheduleDispatch()
         for engine in engines.values { await engine.shutdown() }
     }
 

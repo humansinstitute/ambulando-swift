@@ -1,6 +1,24 @@
 #if os(macOS)
   import Foundation
 
+  enum RoutineAssignment {
+    static func predecessor(_ head: CoreJSON, expected: String?, decision: String, now: Date = Date()) throws -> CoreJSON {
+      if head == .null && expected == nil { return .null }
+      guard let expected, UUID(uuidString: expected)?.uuidString.lowercased() == expected,
+        head["id"]?.text == expected, let intent = head["intent"], let action = intent["action"]?.text,
+        ["assign", "complete", "claim", "renew", "cancel"].contains(action),
+        intent["decision_id"]?.text != decision else { throw FreshCoreError("assignment_changed") }
+      if action == "claim" || action == "renew" {
+        let format = ISO8601DateFormatter()
+        let raw = head["expires_at"]?.text ?? ""
+        let seconds = format.date(from: raw)
+        format.formatOptions.insert(.withFractionalSeconds)
+        guard let expiry = seconds ?? format.date(from: raw), expiry <= now else { throw FreshCoreError("live_lease") }
+      }
+      return .string(expected)
+    }
+  }
+
   public struct RoutineProposal: Equatable, Sendable {
     public let payload: CoreJSON
     public let digest: String
@@ -179,7 +197,7 @@
         else { throw FreshCoreError("routine_scope_mismatch") }
         let body = try await proof(actor)
         guard let fields = try CoreJSON.parse(body)["intent"], fields["action"]?.text == "enroll",
-          fields["device_suite"]?.text == "p256-sha256-v2", fields["channel_id"]?.text == channel,
+          ["nostr-v1", "p256-sha256-v2"].contains(fields["device_suite"]?.text ?? ""), fields["channel_id"]?.text == channel,
           fields["executor_id"]?.text == actor, fields["verified_fingerprint"]?.text == fingerprint
         else { throw FreshCoreError("routine_scope_mismatch") }
         try Task.checkCancellation()
@@ -199,6 +217,7 @@
     }
 
     public func routineExecution(_ proposal: RoutineProposal, assigning: Bool,
+      previewAssignment: Bool = false, replacing previous: String? = nil,
       validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
       let library = try await routineLibrary(validate: validate)
       let p = proposal.payload
@@ -230,7 +249,7 @@
         let binding = try await exchange(["action": .string("binding"), "channel_id": .string(proposal.channel),
           "binding_id": .string(device)])
         guard binding["action"]?.text == "enroll", binding["binding_id"]?.text == device,
-          binding["channel_id"]?.text == proposal.channel, binding["device_suite"]?.text == "p256-sha256-v2",
+          binding["channel_id"]?.text == proposal.channel, ["nostr-v1", "p256-sha256-v2"].contains(binding["device_suite"]?.text ?? ""),
           members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "agent" &&
             $0.npub == agent && $0.actorId == binding["executor_id"]?.text }),
           members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.actorId == reviewer })
@@ -244,10 +263,12 @@
                                         "channel_id": .string(proposal.channel)]
         var head = try await exchange(inspect)["head"]
         if assigning {
-          guard head == .null else { throw FreshCoreError("existing_assignment") }
+          guard let headValue = head else { throw FreshCoreError("assignment_unavailable") }
+          if previewAssignment { return headValue }
+          let predecessor = try RoutineAssignment.predecessor(headValue, expected: previous, decision: decisionID)
           var assign = pins
           assign["action"] = .string("assign")
-          assign["previous_id"] = .null
+          assign["previous_id"] = predecessor
           try Task.checkCancellation()
           let event = try await exchange(assign)
           head = try await exchange(inspect)["head"]

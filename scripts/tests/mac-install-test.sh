@@ -490,7 +490,7 @@ start local-adhoc-308 STUB_IDENTITIES=none
 write_app "$T/Applications/Ambulando.app" 0.1.0 308
 run --local
 check "local ad-hoc upgrade succeeds" [ $RC -eq 0 ]
-check "explains Routines" has "Routines unavailable"
+check "explains Routines" has "Routines: unlock Ambulando, turn on Agents and enrol this Mac"
 check "upgrades unprovisioned 308" [ "$(installed_build)" = 5 ]
 
 start reject-stripped-xpc STUB_XPC_STRIP=1
@@ -546,7 +546,7 @@ check "protected installation upgraded" [ "$(installed_build)" = 5 ]
 check "app protected" [ -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
 check "host protected" [ -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
 check "XPC has no protected group" called "ENTITLEMENTS[studio.otherstuff.ambulando.mac.routines.xpc]=none"
-check "warning points to signing check" has "Routines unavailable. Run ./scripts/mac-install.sh --preflight"
+check "points to machine setup" has "Routines: unlock Ambulando, turn on Agents and enrol this Mac"
 STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/missing)
 run --no-open
 check "invalid pinned Routine profile fails" [ $RC -ne 0 ]
@@ -711,6 +711,18 @@ check "asked it to quit politely" called "tell application id \"studio.otherstuf
 check "existing app untouched" [ "$(installed_build)" = 2 ]
 
 # 14. A running copy elsewhere is quit too; a Debug build (other bundle id) is ignored.
+start isolated-upgrade STUB_QUIT=no
+write_app "$T/home/Applications/Ambulando.app" 0.1.0 317
+write_app "$T/Applications/Ambulando.app" 0.1.0 317
+print -r -- "777 $T/home/Applications/Ambulando.app/Contents/MacOS/Ambulando" > "$T/procs"
+run --isolated --local
+check "isolated upgrade succeeds" [ $RC -eq 0 ]
+check "isolated upgrade leaves other copies running" not called osascript
+check "isolated upgrade never opens" not called "open "
+print -r -- "777 $T/Applications/Ambulando.app/Contents/MacOS/Ambulando" > "$T/procs"
+run --isolated --local
+check "rejects active destination" [ $RC -ne 0 ]
+
 start running-copy-elsewhere-quits
 enable_valid_dpk
 write_app "$T/home/Applications/Ambulando.app" 0.1.0 2
@@ -1062,7 +1074,7 @@ prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
 write_profile "$prof_dir/01-only-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
 run --no-open --allow-unprovisioned
 check "succeeds consistently in non-DPK mode" [ $RC -eq 0 ]
-check "warns about Routines" has "Routines unavailable"
+check "explains local setup" has "Routines: unlock Ambulando, turn on Agents and enrol this Mac"
 check "does not embed stale app profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
 check "does not embed helper profile" [ ! -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
 check "app has no unprovisioned DPK entitlements" called "ENTITLEMENTS[Ambulando.app]=none"

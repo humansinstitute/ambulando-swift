@@ -1,20 +1,22 @@
 # Mac Routine execution authentication
 
-A provisioned Release build uses a dedicated sandboxed XPC service for
-installation custody. The Agent Host owns the executor identity, current
-workspace binding, constrained Pi worker and execution transport. Neither
-the general agent URL policy nor the desktop's ordinary client accepts
-arbitrary execution requests. See [signing preflight](mac.md#routines-and-mac-signing) and [setup and acceptance](routine-mac.md).
+## Agent Host installation proof
 
-## Current contract
+For `nostr-v1`, Agent Host owns a dedicated secp256k1 key in its encrypted
+vault. The sandboxed desktop and host check each other's audit token, UID
+and exact code hash on the Routine socket. The host only accepts typed requests.
+It never returns a secret key or signs arbitrary client-supplied event templates.
 
-NStack 6f32008 defines the legacy execution ledger. f4b2729 adds
-multipart publication. The Swift device policy targets the additive
-`p256-sha256-v2` contract only. An absent suite identifies legacy enrolment
-on the server and is ineligible here. Never retry with v1 on rejection.
-A custodian must independently compare the suite, scope, executor and
-full SHA-256 fingerprint of the uncompressed 65-byte SEC1 public key.
-The custodian cannot self-grant reviewer authority.
+The human authorizes enrolment. The scoped executor signs subsequent HTTP
+requests. The installation key signs a second event of kind 27236 with empty
+tags. Its content is the lowercase SHA-256 digest of compact, recursively
+sorted UTF-8 JSON containing
+`["nstack.execution.v1", serviceNpub, workspaceID, appNpub, httpSignerNpub, intent]`.
+Enrolment includes the suite, lowercase x-only public key and SHA-256 of
+its raw 32 bytes. Later intents omit the suite. See [setup and migration](routine-mac.md).
+This path supports inline results only. Multipart publication remains unavailable.
+
+## Shared authority checks
 
 The Mac must source the trusted origin, service, workspace,
 app, channel, identities, approved snapshot digest, edition row and decision
@@ -30,7 +32,9 @@ to the pinned app's `execution` for claim, renew and complete, or
 `execution/storage` for final multipart completion. No preliminary uploads,
 administration, arbitrary request signing or changes to the GET reader.
 
-The device signs the UTF-8 message in [the portable vectors](routine-proof-v2.json)
+## Legacy P-256 proof
+
+The provisioned XPC service signs the UTF-8 message in [the portable vectors](routine-proof-v2.json)
 using ECDSA with SHA-256 once. Each vector contains a synthetic public key,
 exact message, digest, derived replay ID, DER signature and four-field wire
 proof. The claim exercises high S and leading-zero padding. Verify the
@@ -60,14 +64,14 @@ renewal and reconciliation remain integration work. For ambiguous delivery
 the server supports receipt recovery with the original proof. Resolve that
 outcome before authorizing a new completion.
 
-## Custody gate
+## Legacy hardware custody
 
 [Nostr events](https://github.com/nostr-protocol/nips/blob/master/01.md)
 use BIP340 on secp256k1. Apple's [Secure Enclave SecKey interface](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
 supports NIST P-256. A wrapped software scalar would still be exposed to
 the signing process. Use a dedicated helper-owned device-only key with privateKeyUsage,
 restricted access and authenticated IPC. SecKey's ecdsaSignatureMessageX962SHA256
-takes the message directly. Software keys are confined to synthetic tests.
+takes the message directly. Software P-256 keys are confined to synthetic tests.
 Possession alone cannot attest hardware custody.
 
 Before relying on execution, confirm server rollout and non-exporting custody. Verify device binding and key loss recovery on

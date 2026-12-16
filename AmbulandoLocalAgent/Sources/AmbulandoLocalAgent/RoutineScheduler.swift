@@ -116,3 +116,138 @@ public enum RoutineWake {
                                String(Int64(slot.timeIntervalSince1970))])
     }
 }
+
+// A separate explicit opt-in, independent of the desktop's unlocked-session watches.
+// Only approved snapshots and the last completed slot are cached. The normal
+// ledger still verifies binding, grant, decision and lease on every execution.
+struct HostSchedule: Codable, Sendable {
+    let request: RoutineLaunch
+    var cursor: Date
+    var failure: UInt8?
+
+    static func key(origin: String, service: String, workspace: String, app: String, owner: String,
+                    channel: String, edition: String, digest: String) throws -> String {
+        SHA256Hex.of(Data(try routineJSON([origin, service, workspace, app, owner, channel, edition, digest]).utf8))
+    }
+
+    var key: String {
+        get throws {
+            let s = request.scope
+            return try Self.key(origin: s.origin, service: s.service, workspace: s.workspace, app: s.app,
+                owner: s.owner, channel: s.channel, edition: s.edition, digest: s.snapshot)
+        }
+    }
+
+    static func load(_ store: LocalAgentSecretStore) throws -> [String: Self] {
+        guard let bytes = try store.read(service: LocalAgentHostEngine.receiptService, account: "routine-schedules-v1")
+        else { return [:] }
+        return try JSONDecoder().decode([String: Self].self, from: bytes)
+    }
+
+    static func save(_ entries: [String: Self], to store: LocalAgentSecretStore) throws {
+        try store.upsert(service: LocalAgentHostEngine.receiptService, account: "routine-schedules-v1",
+                         data: JSONEncoder().encode(entries))
+    }
+}
+
+// Retry delays never occupy a worker. Rotate even when successful
+// catch-up-all schedules have another due occurrence on every pass.
+struct HostScheduleDispatch {
+    private var last: String?
+    private var retryAfter: [String: ContinuousClock.Instant] = [:]
+
+    mutating func failed(_ key: String, now: ContinuousClock.Instant = .now) {
+        retryAfter[key] = now.advanced(by: .seconds(45))
+    }
+
+    mutating func forget(_ key: String) { retryAfter[key] = nil }
+
+    mutating func select(keys: [String], active: Set<String>, now: ContinuousClock.Instant = .now,
+                         due: (String) -> Date?) -> [(String, Date)] {
+        retryAfter = retryAfter.filter { $0.value > now }
+        let sorted = keys.sorted()
+        let pivot = sorted.firstIndex { $0 > (last ?? "") } ?? sorted.startIndex
+        var slots: [(String, Date)] = []
+        for key in sorted[pivot...] + sorted[..<pivot] {
+            guard slots.count + active.count < 8 else { break }
+            guard retryAfter[key] == nil, !active.contains(key), let slot = due(key) else { continue }
+            slots.append((key, slot))
+            last = key
+        }
+        return slots
+    }
+}
+
+extension LocalAgentRegistry {
+    func updateSchedule(key: String, enable: Bool?, request: RoutineLaunch?) throws -> Data {
+        var entries = try HostSchedule.load(secretStore)
+        if let enable {
+            if enable {
+                guard let request, request.trigger == "manual", request.inputs == Data("{}".utf8),
+                      request.scope.suite == RoutineMachine.suite,
+                      try request.validate().draft.schedule != nil, try request.validate().draft.inputs.isEmpty else { throw RoutineError.invalidDefinition }
+                _ = try request.graph()
+                let entry = HostSchedule(request: request, cursor: Date())
+                guard try entry.key == key else { throw RoutineError.unsupportedAuthority }
+                if entries[key] == nil { entries[key] = entry }
+            } else {
+                entries[key] = nil
+            }
+            try HostSchedule.save(entries, to: secretStore)
+            if !enable {
+                scheduleDispatch.forget(key)
+                scheduleRuns.removeValue(forKey: key)?.cancel()
+            }
+        }
+        return Data([entries[key] == nil ? 0 : entries[key]?.failure ?? 1])
+    }
+
+    func runHostSchedules() async {
+        while !Task.isCancelled {
+            if let entries = try? HostSchedule.load(secretStore) {
+                let now = Date()
+                let slots = scheduleDispatch.select(keys: Array(entries.keys), active: Set(scheduleRuns.keys)) { key in
+                    guard let entry = entries[key], (try? entry.key) == key,
+                          let schedule = try? entry.request.validate().draft.schedule else { return nil }
+                    return try? schedule.due(after: entry.cursor, now: now)
+                }
+                for (key, slot) in slots {
+                    guard let entry = entries[key] else { continue }
+                    scheduleRuns[key] = Task {
+                        defer { if !Task.isCancelled { scheduleRuns[key] = nil } }
+                        do {
+                            var launch = entry.request
+                            let s = launch.scope
+                            launch.trigger = "schedule"
+                            launch.slot = slot
+                            launch.source = try RoutineWake.source(origin: s.origin, service: s.service,
+                                workspace: s.workspace, app: s.app, channel: s.channel, routine: s.routine,
+                                version: s.edition, slot: slot)
+                            try Task.checkCancellation()
+                            do { _ = try await executeRoutine(launch, pipe: nil) }
+                            catch ScheduleRecovery.completed { /* immutable receipt verified */ }
+                            try Task.checkCancellation()
+                            var latest = try HostSchedule.load(secretStore)
+                            guard latest[key]?.cursor == entry.cursor else { return }
+                            latest[key]?.cursor = slot
+                            latest[key]?.failure = nil
+                            try HostSchedule.save(latest, to: secretStore)
+                        } catch {
+                            // Preserve the cursor. Recheck the same occurrence after reconnect,
+                            // but never take over a claim, including one from an earlier boot.
+                            guard !Task.isCancelled else { return }
+                            let failure: UInt8 = error as? ScheduleRecovery == .fenced ? 3 : 2
+                            if var latest = try? HostSchedule.load(secretStore),
+                               latest[key]?.cursor == entry.cursor, latest[key]?.failure != failure {
+                                latest[key]?.failure = failure
+                                try? HostSchedule.save(latest, to: secretStore)
+                            }
+                            scheduleDispatch.failed(key)
+                        }
+                    }
+                }
+            }
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+        }
+    }
+}

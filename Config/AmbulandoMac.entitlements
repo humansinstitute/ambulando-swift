@@ -22,6 +22,7 @@
 	<key>com.apple.security.temporary-exception.sbpl</key>
 	<array>
 		<string>(allow network-outbound (home-literal "/Library/Application Support/AmbulandoLocalAgent/key.sock"))</string>
+        <string>(allow network-outbound (home-literal "/Library/Application Support/AmbulandoLocalAgent/routine.sock"))</string>
 	</array>
 </dict>
 </plist>

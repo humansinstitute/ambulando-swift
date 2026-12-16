@@ -215,25 +215,23 @@ on the same Mac has no quarantine flag, so Gatekeeper does not ask.
 
 Run `./scripts/mac-install.sh` or `./scripts/mac-install.sh --local` for ordinary updates.
 Without an Apple signing identity the installer signs ad hoc. With a certificate but no matching
-app and Agent Host profile pair it uses local signing. Either way, the installer warns that Routines
-are unavailable. The old `--allow-unprovisioned` option is accepted for compatibility.
+app and Agent Host profile pair it uses local signing. Both modes support the
+Agent Host Routine runner on a compatible NStack. The old `--allow-unprovisioned`
+option remains available. For a build-only check use `--local --no-install`.
+For an isolated upgrade, set `AMBULANDO_INSTALL_DIR` to a disposable directory
+and add `--local --isolated`. This never opens the copy or quits a running app.
 
-For Routines, run `./scripts/mac-install.sh --preflight` to check signing without building or installing.
-The installer searches Developer ID Application and Apple Development identities for three matching
-profiles. If only the app and Agent Host profiles match, both keep their protected vaults and the
-Routine service is signed without a profile. To require all three during a build or install, add
-`--require-dp-keychain`. Invalid pinned identities or profiles stop installation. Pinning a Routine
-profile also requires the full set. Preflight cannot test XPC launch, Keychain access or Secure Enclave availability.
+Unlock Ambulando and turn on Agents. Open **Routines → Machine setup** and
+verify the full fingerprint, workspace, channel and executor before enrolment.
+The encrypted Agent vault holds one Nostr installation key separate from each
+agent. The human signs enrolment. Agent Host signs execution requests with
+the enrolled executor and proves possession of the installation key separately.
+See [setup and migration](routine-mac.md).
 
-Open **Routines → Machine setup** on an unlocked Mac with Secure Enclave.
-This action prepares one local installation key on first use and shows the same fingerprint on later visits.
-Verify the full SHA-256 independently, choose the channel and executor and confirm enrolment.
-Routine approval remains separate. If key state is ambiguous, preserve the existing key and request recovery.
-For service or entitlement failures, verify the running build in Settings → About and reinstall the provisioned release.
-
-The agent registry stores a routing UUID. Agent signing identifies an executor, and local CLI access
-authorises local work. Routine claims additionally require a fresh challenge signed by the enrolled
-P-256 installation key. Only the Routine XPC service can access that key through its isolated group.
+`--preflight` and `--require-dp-keychain` still check the optional strict signing
+configuration, including the legacy Routine XPC profile. Existing protected
+vaults cannot be downgraded. Invalid pinned identities and profiles stop the
+installer. Keep the old signing setup to run existing P-256 bindings.
 
 ### Encrypted local vaults and signing modes
 

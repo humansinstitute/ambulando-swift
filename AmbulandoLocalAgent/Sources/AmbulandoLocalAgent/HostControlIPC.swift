@@ -199,6 +199,9 @@ public final class HostControlServer: @unchecked Sendable {
                     let status = try LocalAgentLoginItem.set(enabled: try decoder.decode(Req.self, from: body).enabled)
                     return (200, Data("{\"status\":\"\(status.rawValue)\"}".utf8))
                 case ("POST", "/v1/quit"):
+                    guard await registry.prepareForUpgrade() else {
+                        return (409, Data(#"{"error":"routine_running"}"#.utf8))
+                    }
                     // Answer first, then leave; the process manager sees a normal exit and nothing relaunches it.
                     DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { kill(getpid(), SIGTERM) }
                     return (200, Data("{\"ok\":true}".utf8))

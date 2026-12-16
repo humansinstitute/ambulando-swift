@@ -7,43 +7,28 @@ and results. Do not put credentials in prompts or inputs.
 
 ## Build and verify the machine
 
-1. Use Xcode 26 with its macOS SDK, Bun and Node 22.19 or newer. In Xcode
-   Settings → Accounts select the Apple team and download its manual profiles.
-   Use an existing signing certificate and matching macOS profiles for
-   `studio.otherstuff.ambulando.mac`, `studio.otherstuff.ambulando.mac.agent-host`
-   and `studio.otherstuff.ambulando.mac.routines`. Each bundle needs its own
-   Data Protection Keychain group, exactly `TEAMID.bundleIdentifier`. If the
-   third App ID or profile is absent, the team administrator needs to supply
-   it before testing custody. Keep library validation and hardened runtime
-   enabled for the XPC service. Use an unlocked Secure Enclave Mac.
-2. In a checkout on main, use the [signing preflight](mac.md#routines-and-mac-signing)
-   and local Release installer. It discovers installed certificates and profiles.
-   The installer replaces the local app. Add `--no-install --require-dp-keychain`
-   to the final command for a strict build only.
+Use Xcode 26 with its macOS SDK, Bun and Node 22.19 or newer.
+Run `scripts/mac-install.sh --local` on the target Mac. For a build without
+installation add `--no-install`. Verify the build in About. Unlock Ambulando
+and turn on Agents. The host must be running and its vault unlocked.
+An ordinary ad hoc build can enrol a new machine without provisioning profiles.
+Existing protected vaults retain their [signing requirements](mac.md#routines-and-mac-signing).
 
-```sh
-git pull --ff-only origin main &&
-scripts/mac-install.sh --preflight &&
-scripts/mac-install.sh --local
-```
+## Migration and interrupted runs
 
-   If any profile is missing, follow [profile setup](mac.md#provisioning-profiles-for-routines).
-   The same page lists all three path overrides. Omit `--local` for a universal build.
+For a P-256 assignment, preserve the original binding and history. Enrol the
+new installation using **Machine setup**. Ask for a new edition of the same
+Routine with the new binding UUID. After independent approval, the custodian
+selects **Assign approved edition**, reviews the predecessor and destination
+and confirms **Reassign**. A changed head requires another review. An existing
+P-256 binding can still run manually with its original service and key.
 
-3. Check the build in About and use the installed app path printed by the
-   installer. For a system installation verify the service with these commands.
-
-```sh
-service=/Applications/Ambulando.app/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc
-codesign --verify --strict "$service"
-codesign -d --entitlements :- "$service"
-```
-
-4. Confirm App Sandbox, the isolated group and the absence of debugger or
-   library-validation exceptions. An unsigned, ad-hoc, Debug or unprovisioned
-   app cannot exercise custody. Restart the local agent after installing
-   so the running host matches the signed bundle. Enable the enrolled local
-   agent in this workspace and ensure the operator is a trusted author.
+If a schedule reports a blocked claim, check **Recent Runs** and the effects
+of the earlier attempt. A matching completion advances the local cursor
+without repeating steps. Never reclaim an expired lease. Stop the old schedule,
+wait for any live lease to expire and use the reassignment procedure with a
+newly approved edition. Enable its schedule separately. Past occurrences
+remain in history. No local schedule change revokes a server binding.
 
 ## Roles and first run
 
@@ -88,7 +73,7 @@ author. An existing valid grant can be reused.
 3. The reviewer opens the proposal in the same channel, checks the binding,
    digest, permissions, effects and mappings, then selects **Approve Routine**.
    The custodian refreshes and selects **Assign approved edition**. This
-   operation only creates a first assignment. It refuses an existing head.
+   operation requires explicit confirmation of any previous assignment.
 4. On the assigned Mac select **Run once** with `{}`. Expect a verified stored
    answer of `HELLO`. Refresh **Recent Runs** and expand the entry. Confirm
    both step results, the mapped output and the occurrence after reopening.
@@ -112,9 +97,13 @@ author. An existing valid grant can be reused.
   `{"kind":"routine","source":"parent-uuid"}`. The graph uses one executor,
   channel and binding, at most eight levels and sixteen distinct subjects.
   A parent holds its run reservation while releasing the worker permit.
-- **Enable automatic runs** authorizes the exact edition for this unlocked
-  app session. Re-enable after quitting or locking. Scheduled and event
-  launches take empty inputs. Schedule catch-up starts when enabled.
+- **Enable Agent Host schedule** persists consent for this approved edition
+  and its cursor in the encrypted Agent vault. Scheduling can continue after
+  the app quits and resumes after host restart and vault unlock. Use **Stop
+  Agent Host schedule** to withdraw local consent. Only empty JSON inputs
+  are supported. Catch-up starts when enabled.
+- **Enable automatic runs** authorizes API and event triggers for this unlocked
+  app session. Re-enable after quitting or locking. Event launches take empty inputs.
   An `nstack_event` trigger pins source Routine and version UUIDs and watches
   completions of admissions since activation. An `api` trigger pins the caller
   actor UUID. The caller uses its own signed admission with a stable source

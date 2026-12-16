@@ -27,13 +27,14 @@ struct RoutineReview: Sendable {
 
     func verify(_ plan: RoutinePlan, expected: RoutineAuthority, localDevice: String) throws {
         guard plan.proposed, authority == expected, authority.executor == plan.agent,
-            authority.owner != authority.executor, authority.suite == InstallationChallenge.suite,
+            authority.owner != authority.executor,
             NostrKeys.isValidNpub(authority.owner), NostrKeys.isValidNpub(authority.app),
             NostrKeys.isValidNpub(authority.service), isLowercaseUUID(authority.workspace),
             let url = URL(string: authority.origin), url.scheme == "https",
             try AgentSigningPolicy.normalizedOrigin(url) == authority.origin,
             let point = Data(hexString: authority.installation), SHA256Hex.of(point) == authority.fingerprint,
-            (try? P256.Signing.PublicKey(x963Representation: point)) != nil,
+            (authority.suite == InstallationChallenge.suite && (try? P256.Signing.PublicKey(x963Representation: point)) != nil)
+                || (authority.suite == RoutineMachine.suite && point.count == 32 && point.hexString == authority.installation),
             authority.channel == plan.channel,
             authority.routine == plan.routine, authority.edition == plan.version,
             version == plan.version, grant == authority.grant, digest == authority.snapshot,

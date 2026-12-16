@@ -199,6 +199,16 @@ if [[ -n "$APP_BUILD_VER" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$FX_APP/Contents/Info.plist"
 fi
 lipo -create $fx_bins -output "$FX_APP/Contents/MacOS/AmbulandoFxHelper"
+# An ad hoc code change cannot inherit the prior sandbox container's
+# signing identity. Fx is stateless. Pin a container for these exact inputs
+# in the signed parent instead of prompting for access to earlier builds.
+if [[ $IDENTITY == "-" ]]; then
+    fx_hash=$(cat "$FX_APP/Contents/MacOS/AmbulandoFxHelper" "$FX_APP/Contents/Info.plist" \
+        "$ROOT/Config/FxHelper.entitlements" | shasum -a 256 | cut -c1-32)
+    fx_id="studio.otherstuff.ambulando.mac.fx.local-$fx_hash"
+    plutil -replace CFBundleIdentifier -string "$fx_id" "$FX_APP/Contents/Info.plist"
+    plutil -insert AmbulandoFxIdentifier -string "$fx_id" "$HELPER_APP/Contents/Info.plist"
+fi
 codesign --force --options runtime $timestamp --entitlements "$ROOT/Config/FxHelper.entitlements" --sign "$IDENTITY" "$FX_APP"
 codesign --verify --strict "$FX_APP"
 
