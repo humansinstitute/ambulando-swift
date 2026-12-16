@@ -553,7 +553,6 @@ private struct MachineSetup: View {
   @State private var reviewer = ""
   @State private var granting = false
   @State private var message = ""
-  @State private var creating = false
   @State private var enrolling = false
   @State private var working = false
   @State private var attempted = false
@@ -563,7 +562,7 @@ private struct MachineSetup: View {
       Text("Routine machine setup").font(.title2.bold())
       Text("This Mac uses a Secure Enclave key. Creating a key does not enrol this machine or approve a Routine.")
       if fingerprint.isEmpty {
-        Button("Create installation key…") { creating = true }
+        Button("Retry setup") { Task { await inspect() } }
       } else {
         Text("p256-sha256-v2").bold()
         Text(verbatim: fingerprint).font(.body.monospaced()).textSelection(.enabled)
@@ -606,18 +605,15 @@ private struct MachineSetup: View {
       Button("Done") { dismiss() }
     }.disabled(working).padding(24).frame(width: 560)
       .interactiveDismissDisabled(working)
-      .task { await inspect(false) }
-      .confirmationDialog("Create a non-exportable installation key on this Mac?", isPresented: $creating) {
-        Button("Create key") { Task { await inspect(true) } }
-      }
+      .task { await inspect() }
   }
 
-  private func inspect(_ create: Bool) async {
+  private func inspect() async {
+    guard !working else { return }
     working = true
     defer { working = false }
-    fingerprint = await RoutineSetup.fingerprint(create: create) ?? ""
-    message = fingerprint.isEmpty
-      ? "No accessible key. Check the signed Release app, Routine service profile and unlocked Secure Enclave." : ""
+    message = "Checking this Mac and preparing a local key if needed…"
+    (fingerprint, message) = await RoutineSetup.ensureMachine()
   }
 
   private func enroll(_ channel: String, _ scope: WorkspaceBoundary) {
@@ -657,7 +653,7 @@ enum MacRoutineExecution {
     else { throw FreshCoreError("workspace_unavailable") }
     let record = try await runtime.routineExecution(proposal, assigning: assigning, validate: validator)
     if assigning { return Data() }
-    guard let binding = record["binding"], let digest = await RoutineSetup.fingerprint(create: false),
+    guard let binding = record["binding"], let digest = await RoutineSetup.fingerprint(),
       digest == binding["verified_fingerprint"]?.text, target.isCurrent, model.isUnlocked,
       model.agentAccount != nil else { throw FreshCoreError("binding_mismatch") }
     try Task.checkCancellation()

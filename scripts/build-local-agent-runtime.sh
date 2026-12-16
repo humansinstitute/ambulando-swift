@@ -211,9 +211,11 @@ if [[ -n "$APP_BUILD_VER" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD_VER" "$ROUTINE_XPC/Contents/Info.plist"
 fi
 lipo -create $routine_bins -output "$ROUTINE_XPC/Contents/MacOS/AmbulandoRoutineService"
+routine_required=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+[[ -n ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} ]] && routine_required=1
 dpk_prepare_bundle "$ROUTINE_XPC" "studio.otherstuff.ambulando.mac.routines" \
     "$ROOT/Config/RoutineService.entitlements" "$IDENTITY" "$IDENTITY_NAME" \
-    "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:+1}"
+    "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "$routine_required"
 codesign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$IDENTITY" "$ROUTINE_XPC"
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 codesign --verify --strict "$ROUTINE_XPC"
@@ -238,6 +240,11 @@ codesign --force --options runtime $timestamp \
     --sign "$IDENTITY" "$HELPER_APP"
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 
+if [[ ${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0} == 1 ]]; then
+    signing=$(dpk_resolve_identity "$IDENTITY" "$IDENTITY_NAME")
+    dpk_verify_signed_bundle "$ROUTINE_XPC" studio.otherstuff.ambulando.mac.routines "${signing##*|}" "${signing%%|*}" 0
+    dpk_verify_signed_bundle "$HELPER_APP" studio.otherstuff.ambulando.mac.agent-host "${signing##*|}" "${signing%%|*}" 0
+fi
 codesign --verify --strict --verbose=1 "$HELPER_APP"
 codesign --verify --strict --verbose=1 "$RUNTIME_DST/node/bin/node"
 print "==> Staged and signed AmbulandoAgentHost ($HOST_ARCHS) + Pi Durable 1.5.0 inside $APP"

@@ -56,8 +56,7 @@ final class RoutineInstallation<Store: InstallationCustody> {
         try check()
     }
 
-    /// Separate local setup approval bound to this session and a single
-    /// pending creation. A failed return can leave an unbound key. Never retry.
+    /// One intentional setup request. Always reconcile persisted state before creation.
     func setup(approved: () throws -> InstallationSession?) throws -> Data {
         try begin()
         guard try approved() == expected else { throw Failure.denied }
@@ -102,10 +101,67 @@ final class RoutineInstallation<Store: InstallationCustody> {
     }
 }
 
+enum MachineIssue: String, Error {
+    case signing, profile, entitlement, service, locked, hardware, custody, ambiguous
+    var message: String {
+        switch self {
+        case .signing: "Desktop and Routine service need matching Apple team signatures. Ad hoc builds cannot use Routines. Run scripts/mac-install.sh --preflight and install the signed release."
+        case .profile: "Missing app or Routine service provisioning profile. Run scripts/mac-install.sh --preflight and reinstall."
+        case .entitlement: "Missing or invalid app or service entitlements. Reinstall with scripts/mac-install.sh --require-dp-keychain."
+        case .service: "Routine XPC service missing, rejected or timed out. Reopen the signed release and verify its embedded service."
+        case .locked: "Keychain interaction is restricted. Unlock this Mac and try again."
+        case .hardware: "Secure Enclave unavailable. Unlock and retry on a supported Mac."
+        case .custody: "Could not verify the installation key. Unlock and retry. Keep existing keys intact."
+        case .ambiguous: "Installation key state is ambiguous. Keep existing keys and request recovery before continuing."
+        }
+    }
+
+    static func security(_ code: OSStatus) -> Self {
+        switch code {
+        case errSecMissingEntitlement: .entitlement
+        case errSecInteractionNotAllowed, errSecAuthFailed: .locked
+        default: .custody
+        }
+    }
+}
+
+// Serialize even across overlapping XPC processes. A persisted creation flag
+// prevents a second generation if creation succeeded but readback failed.
+enum InstallationSetup {
+    static func ensure(at path: String, lookup: () throws -> Data?,
+                       create: (() throws -> Void) throws -> Data) throws -> Data {
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw MachineIssue.custody }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw MachineIssue.custody }
+        if let existing = try lookup() {
+            // Cover keys from earlier versions as well as newly created keys.
+            guard ftruncate(fd, 1) == 0 else { throw MachineIssue.custody }
+            return existing
+        }
+        guard lseek(fd, 0, SEEK_END) == 0 else { throw MachineIssue.ambiguous }
+        // Reserve immediately before the permanent Keychain operation. A crash,
+        // uncertain failure or failed readback must reconcile before any retry.
+        let point: Data
+        do {
+            point = try create {
+                guard ftruncate(fd, 1) == 0, fsync(fd) == 0 else { throw MachineIssue.custody }
+            }
+        } catch let issue as MachineIssue where issue == .locked || issue == .entitlement {
+            // Keychain explicitly refused creation. Only clear the reservation.
+            guard ftruncate(fd, 0) == 0 else { throw MachineIssue.custody }
+            throw issue
+        }
+        guard try lookup() == point else { throw MachineIssue.custody }
+        return point
+    }
+}
+
 /// File-private to the dedicated service. The signed
 /// helper must supply its dedicated entitlement group from trusted build data.
 private struct EnclaveCustody: InstallationCustody {
     let accessGroup: String
+    var onCreation: () -> Void = {}
     private typealias Failure = RoutineAuthentication.Failure
     private let tag = Data("studio.otherstuff.ambulando.routines.installation.v2".utf8)
 
@@ -124,8 +180,9 @@ private struct EnclaveCustody: InstallationCustody {
         var value: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &value)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let keys = value as? [SecKey], keys.count == 1 else {
-            throw Failure.denied
+        guard status == errSecSuccess else { throw MachineIssue.security(status) }
+        guard let keys = value as? [SecKey], keys.count == 1 else {
+            throw MachineIssue.ambiguous
         }
         return keys[0]
     }
@@ -143,8 +200,17 @@ private struct EnclaveCustody: InstallationCustody {
     }
 
     func createPublicPoint(recheck: () throws -> Void) throws -> Data {
-        guard try lookup() == nil,
-              let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        try InstallationSetup.ensure(at: NSHomeDirectory() + "/.routine-installation-v2", lookup: {
+            try recheck()
+            return try lookup().map(publicPoint)
+        }, create: { reserve in
+            guard SecureEnclave.isAvailable else { throw MachineIssue.hardware }
+            return try generate(recheck: recheck, reserve: reserve)
+        })
+    }
+
+    private func generate(recheck: () throws -> Void, reserve: () throws -> Void) throws -> Data {
+        guard let acl = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                                                         .privateKeyUsage, nil) else { throw Failure.denied }
         let attributes: [CFString: Any] = [
             kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
@@ -157,9 +223,15 @@ private struct EnclaveCustody: InstallationCustody {
             ] as [CFString: Any]
         ]
         try recheck()
-        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, nil),
-              let saved = try lookup(), try publicPoint(saved) == publicPoint(key) else { throw Failure.denied }
-        return try publicPoint(saved)
+        try reserve()
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            guard let failure = error?.takeRetainedValue() else { throw MachineIssue.custody }
+            guard CFErrorGetDomain(failure) == kCFErrorDomainOSStatus else { throw MachineIssue.custody }
+            throw MachineIssue.security(OSStatus(clamping: CFErrorGetCode(failure)))
+        }
+        onCreation()
+        return try publicPoint(key)
     }
 
     func signature(for challenge: InstallationChallenge, matching point: Data, recheck: () throws -> Void) throws -> Data {
@@ -329,12 +401,20 @@ private final class SetupEndpoint: NSObject, RoutineSetupIPC, @unchecked Sendabl
         let current = { self.lock.withLock { self.live ? self.session : nil } }
         do {
             if create {
-                let helper = RoutineInstallation(store: store, expected: session, authenticated: current)
-                reply(try Self.setupLock.withLock { try helper.setup(approved: current) })
+                var created = false
+                var custody = store
+                custody.onCreation = { created = true }
+                let helper = RoutineInstallation(store: custody, expected: session, authenticated: current)
+                let point = try Self.setupLock.withLock { try helper.setup(approved: current) }
+                // Local setup response only. Execution and enrolment always use the raw point.
+                reply(created ? Data([1]) + point : point)
             } else if let key = try store.lookup(), current() != nil {
                 reply(try store.publicPoint(key))
             } else { reply(nil) }
-        } catch { reply(nil) }
+        } catch {
+            let issue = error as? MachineIssue ?? .custody
+            reply(Data(issue.rawValue.utf8))
+        }
     }
 }
 
@@ -382,8 +462,61 @@ public enum RoutineSetup {
         }
     }
 
-    public static func fingerprint(create: Bool) async -> String? {
-        guard let point = await exchange(create: create), point.count == 65,
+    static func prerequisites(team: String?, profiles: Bool, service: Bool, matchingSigner: Bool, group: Bool) -> MachineIssue? {
+        guard let team, team.wholeMatch(of: /[A-Z0-9]{10}/) != nil else { return .signing }
+        guard service else { return .service }
+        guard matchingSigner else { return .signing }
+        guard profiles else { return .profile }
+        return group ? nil : .entitlement
+    }
+
+    // These checks explain a broken install. XPC still authenticates both
+    // running peers independently before any access to service custody.
+    private static func signingInfo(_ bundle: URL) -> [String: Any] {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess
+        else { return [:] }
+        return info as? [String: Any] ?? [:]
+    }
+
+    public static func ensureMachine() async -> (fingerprint: String, message: String) {
+        let app = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        let xpc = app.appendingPathComponent("XPCServices/\(serviceID).xpc")
+        let desktop = signingInfo(Bundle.main.bundleURL)
+        let service = signingInfo(xpc)
+        let team = desktop[kSecCodeInfoTeamIdentifier as String] as? String
+        func isolated(_ info: [String: Any], _ identifier: String) -> Bool {
+            guard let team, let ent = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else { return false }
+            let group = team + "." + identifier
+            return ent["com.apple.developer.team-identifier"] as? String == team &&
+                ent["com.apple.application-identifier"] as? String == group &&
+                ent["keychain-access-groups"] as? [String] == [group] &&
+                ent["com.apple.security.app-sandbox"] as? Bool == true &&
+                ent["com.apple.security.get-task-allow"] == nil
+        }
+        let files = FileManager.default
+        if let issue = prerequisites(team: team,
+            profiles: [app, xpc.appendingPathComponent("Contents")].allSatisfy {
+                files.fileExists(atPath: $0.appendingPathComponent("embedded.provisionprofile").path)
+            }, service: files.isExecutableFile(atPath: xpc.appendingPathComponent("Contents/MacOS/AmbulandoRoutineService").path),
+            matchingSigner: service[kSecCodeInfoTeamIdentifier as String] as? String == team,
+            group: isolated(desktop, "studio.otherstuff.ambulando.mac") && isolated(service, serviceID)) {
+            return ("", issue.message)
+        }
+        guard let data = await exchange(create: true) else { return ("", MachineIssue.service.message) }
+        if let issue = MachineIssue(rawValue: String(decoding: data, as: UTF8.self)) { return ("", issue.message) }
+        let created = data.count == 66 && data.first == 1
+        let point = created ? Data(data.dropFirst()) : data
+        guard point.count == 65, (try? P256.Signing.PublicKey(x963Representation: point)) != nil
+        else { return ("", MachineIssue.custody.message) }
+        let status = created ? "Created this Mac’s first installation key." : "Reused this Mac’s installation key."
+        return (SHA256Hex.of(point), status + " Verify the fingerprint independently before enrolment.")
+    }
+
+    public static func fingerprint() async -> String? {
+        guard let point = await exchange(create: false), point.count == 65,
               (try? P256.Signing.PublicKey(x963Representation: point)) != nil else { return nil }
         return SHA256Hex.of(point)
     }

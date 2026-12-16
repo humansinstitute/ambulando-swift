@@ -4,9 +4,9 @@
 #   scripts/mac-install.sh                     build, sign, verify, install to /Applications (or ~/Applications), open it
 #   scripts/mac-install.sh --local             build only for this Mac (cannot be packaged)
 #   scripts/mac-install.sh --package           use whole-module compilation and write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
-#   scripts/mac-install.sh --no-install        build and sign without installing
+#   scripts/mac-install.sh --no-install        build and sign without installing (may be unprovisioned)
 #   scripts/mac-install.sh --no-open           install without opening the app
-#   scripts/mac-install.sh --require-dp-keychain require stable signing + both provisioning profiles (Data Protection Keychain)
+#   scripts/mac-install.sh --require-dp-keychain require stable signing + all three provisioning profiles (Data Protection Keychain)
 #
 # Needs Xcode (selected with xcode-select) and bun (https://bun.sh) for the embedded board editor; see docs/mac.md.
 # Every step says what it is doing; if one fails the script prints why, the relevant log lines and whether anything
@@ -15,19 +15,11 @@
 # app, reports which copy is actually running.
 #
 # Signing and encrypted local vaults:
-#   AMBULANDO_SIGN_IDENTITY if set (display name, 40-char SHA-1, or "-" for ad-hoc), otherwise the first
-#   "Developer ID Application", then "Apple Development" identity in your keychain, falling back to ad-hoc ("-")
-#   when no Apple signing certificate is installed. Only the identity's public certificate metadata (name, SHA-1,
-#   and Subject OU Team ID) is read; no private keys are exported.
-#   - Provisioned mode (automatic when a stable signing identity AND valid, unexpired, certificate-matching macOS
-#     provisioning profiles for BOTH studio.otherstuff.ambulando.mac and studio.otherstuff.ambulando.mac.agent-host
-#     are present, or strictly enforced via --require-dp-keychain): embeds both profiles and isolates each bundle
-#     to its own Data Protection Keychain access group (0 Keychain prompts across rebuilds).
-#   - Ordinary local ad-hoc / unprovisioned mode (default when no Apple certificate or profiles are present):
-#     builds, signs, verifies, and installs both Ambulando.app and AmbulandoAgentHost.app without provisioning.
-#     The personal vault protects the distinct local agent key. Only the personal login Keychain key (default
-#     per-executable ACL) can request automatic approval. Refuses to overwrite an existing Data Protection
-#     Keychain installation so protected vaults are never silently downgraded.
+#   --preflight checks signing for the desktop, agent host and Routine XPC without building.
+#   --allow-unprovisioned permits local development without Routines. Explicit
+#   AMBULANDO_SIGN_IDENTITY=- also selects ad hoc development. Strict mode always wins.
+#   AMBULANDO_SIGN_IDENTITY pins a certificate name or SHA-1. Otherwise search
+#   Developer ID Application and Apple Development identities for all three profiles.
 #   The app is not notarized by this script.
 #
 # AMBULANDO_INSTALL_DIR installs into that folder instead of /Applications.
@@ -41,9 +33,11 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+preflight=0 allow_dev=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
+        --preflight) preflight=1 ;;
+        --allow-unprovisioned) allow_dev=1 ;;
         --local) local_only=1 ;;
         --package) package=1 ;;
         --no-install) install=0 ;;
@@ -72,6 +66,7 @@ DERIVED=$ROOT/build/$build_name
 APP=$DERIVED/Build/Products/Release/Ambulando.app
 LOG=$ROOT/build/$build_name.log
 EDITOR_LOG=$ROOT/build/board-editor.log
+EXPECTED_ROUTINE_BUNDLE_ID="studio.otherstuff.ambulando.mac.routines"
 EXPECTED_APP_BUNDLE_ID="studio.otherstuff.ambulando.mac"
 EXPECTED_HELPER_BUNDLE_ID="studio.otherstuff.ambulando.mac.agent-host"
 
@@ -108,10 +103,11 @@ print_dpk_setup_hint() {
     print -u2 "    To enable provisioned Data Protection Keychain signing (0 prompts across rebuilds), you need:"
     print -u2 "      1. A valid Developer ID Application or Apple Development signing certificate in your keychain"
     print -u2 "         (inspect with: security find-identity -v -p codesigning)."
-    print -u2 "      2. Two unexpired macOS provisioning profiles that include that signing certificate:"
+    print -u2 "      2. Three unexpired macOS provisioning profiles that include that signing certificate:"
     print -u2 "         - $EXPECTED_APP_BUNDLE_ID (AMBULANDO_MAC_PROVISIONING_PROFILE)"
     print -u2 "         - $EXPECTED_HELPER_BUNDLE_ID (AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE)"
-    print -u2 "         or install both .provisionprofile files in ~/Library/Developer/Xcode/UserData/Provisioning Profiles."
+    print -u2 "         - $EXPECTED_ROUTINE_BUNDLE_ID (AMBULANDO_ROUTINE_PROVISIONING_PROFILE)"
+    print -u2 "         or install all three .provisionprofile files in ~/Library/Developer/Xcode/UserData/Provisioning Profiles."
     print -u2 "    See docs/mac.md for step-by-step profile setup and failure recovery."
 }
 
@@ -139,24 +135,6 @@ if [[ $xcode_major == <-> ]] && (( xcode_major < 26 )); then
     print -u2 "warning: this project is built and tested with Xcode 26; $xcode_line may fail to compile it."
 fi
 
-# The app targets also run this from an Xcode build phase, where a failure is easy to miss in the log; running it
-# first shows its result directly. Xcode's run then finds it up to date.
-stage="preparing the board editor (scripts/build-board-editor.sh, needs bun)"
-print "==> Preparing the board editor; log: $EDITOR_LOG"
-editor_rc=0
-"$ROOT/scripts/build-board-editor.sh" >"$EDITOR_LOG" 2>&1 || editor_rc=$?
-if (( editor_rc )); then
-    show_tail "$EDITOR_LOG" 30
-    if grep -q "bun is required" "$EDITOR_LOG"; then
-        print -u2 "Install bun (https://bun.sh): curl -fsSL https://bun.sh/install | bash"
-        print -u2 "then open a new Terminal window and run this again."
-    elif grep -q "cannot read BoardEditor/bun.lock" "$EDITOR_LOG"; then
-        print -u2 "Upgrade bun, then run this installer again: bun upgrade"
-    fi
-    fail "the board editor did not build (exit $editor_rc); the lines above say why."
-fi
-grep -E "^(Using bun|Board editor)" "$EDITOR_LOG" | sed 's/^/    /' || true
-
 stage="checking signing identity and vault signing mode"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"
 
@@ -176,7 +154,7 @@ fi
 explicit_identity_set=0
 [[ -n ${AMBULANDO_SIGN_IDENTITY:-} ]] && explicit_identity_set=1
 explicit_profiles_set=0
-[[ -n ${AMBULANDO_MAC_PROVISIONING_PROFILE:-} || -n ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-} ]] && explicit_profiles_set=1
+[[ -n ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} || -n ${AMBULANDO_MAC_PROVISIONING_PROFILE:-} || -n ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-} ]] && explicit_profiles_set=1
 
 identity=${AMBULANDO_SIGN_IDENTITY:-}
 identity_name=""
@@ -184,13 +162,27 @@ identity_sha1=""
 identity_team=""
 dpk_enabled=0
 
+if (( preflight )) || [[ -n ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} ]]; then
+    require_dp_keychain=1
+fi
+
+# Select by hash even when display names collide. Remember a fallback for
+# explicit development builds and for per-bundle failure diagnostics.
 if [[ -z $identity ]]; then
     identities=$(security find-identity -v -p codesigning 2>/dev/null) || identities=""
     for kind in "Developer ID Application" "Apple Development"; do
         for line in ${(f)identities}; do
-            if [[ $line =~ "\"($kind:[^\"]*)\"" ]]; then identity=$match[1]; break; fi
+            [[ $line == *"${kind}:"* && $line =~ '([0-9a-fA-F]{40})' ]] || continue
+            candidate=$match[1]
+            [[ -n $identity ]] || identity=$candidate
+            resolved=$(dpk_resolve_identity "$candidate" 2>/dev/null) || continue
+            team=${resolved##*|}
+            dpk_find_profile "$EXPECTED_APP_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_MAC_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
+            dpk_find_profile "$EXPECTED_HELPER_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
+            dpk_find_profile "$EXPECTED_ROUTINE_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
+            identity=$candidate
+            break 2
         done
-        [[ -n $identity ]] && break
     done
 fi
 if [[ $identity == - ]]; then
@@ -239,11 +231,20 @@ else
             helper_prof_ok=1
         fi
 
-        if (( app_prof_ok && helper_prof_ok )); then
+        routine_prof_ok=0
+        if routine_prof_out=$(dpk_find_profile "$EXPECTED_ROUTINE_BUNDLE_ID" "$identity_team" "$identity_sha1" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" 2>&1); then
+            routine_prof_ok=1
+        fi
+        if (( app_prof_ok && helper_prof_ok && routine_prof_ok )); then
+            identity=$identity_sha1
+            export AMBULANDO_MAC_PROVISIONING_PROFILE=${app_prof_out%%|*}
+            export AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=${helper_prof_out%%|*}
+            export AMBULANDO_ROUTINE_PROVISIONING_PROFILE=${routine_prof_out%%|*}
             dpk_enabled=1
-            print "==> Signing mode: Provisioned Data Protection Keychain (verified profiles for $EXPECTED_APP_BUNDLE_ID and $EXPECTED_HELPER_BUNDLE_ID)"
+            print "==> Signing mode: Provisioned Data Protection Keychain (verified profiles for $EXPECTED_APP_BUNDLE_ID, $EXPECTED_HELPER_BUNDLE_ID and $EXPECTED_ROUTINE_BUNDLE_ID)"
         else
-            if (( require_dp_keychain || explicit_profiles_set )); then
+            if (( require_dp_keychain || explicit_profiles_set || (install && !allow_dev) )); then
+                (( ! routine_prof_ok )) && print -u2 "Routine service provisioning profile check failed: $routine_prof_out"
                 (( ! app_prof_ok )) && print -u2 "app provisioning profile check failed: $app_prof_out"
                 (( ! helper_prof_ok )) && print -u2 "helper provisioning profile check failed: $helper_prof_out"
                 print_dpk_setup_hint
@@ -262,6 +263,36 @@ if (( install && ! dpk_enabled )) && [[ -d $dest ]] && dpk_bundle_uses_dpk "$des
     print_dpk_setup_hint
     fail "existing installation at $dest uses macOS Data Protection Keychain signing/provisioning; refusing to downgrade it with an ad-hoc or unprovisioned build."
 fi
+
+if (( ! dpk_enabled )); then
+    print -u2 "WARNING: Routines unavailable without Apple signing and three matching profiles."
+    if (( install && ! allow_dev )) && [[ ${AMBULANDO_SIGN_IDENTITY:-} != - ]]; then
+        print_dpk_setup_hint
+        fail "For development without Routines use --allow-unprovisioned."
+    fi
+fi
+if (( preflight )); then
+    print "Signing preflight passed. Final signatures are checked during installation."
+    exit 0
+fi
+
+# The app targets also run this from an Xcode build phase, where a failure is easy to miss in the log; running it
+# first shows its result directly. Xcode's run then finds it up to date.
+stage="preparing the board editor (scripts/build-board-editor.sh, needs bun)"
+print "==> Preparing the board editor; log: $EDITOR_LOG"
+editor_rc=0
+"$ROOT/scripts/build-board-editor.sh" >"$EDITOR_LOG" 2>&1 || editor_rc=$?
+if (( editor_rc )); then
+    show_tail "$EDITOR_LOG" 30
+    if grep -q "bun is required" "$EDITOR_LOG"; then
+        print -u2 "Install bun (https://bun.sh): curl -fsSL https://bun.sh/install | bash"
+        print -u2 "then open a new Terminal window and run this again."
+    elif grep -q "cannot read BoardEditor/bun.lock" "$EDITOR_LOG"; then
+        print -u2 "Upgrade bun, then run this installer again: bun upgrade"
+    fi
+    fail "the board editor did not build (exit $editor_rc); the lines above say why."
+fi
+grep -E "^(Using bun|Board editor)" "$EDITOR_LOG" | sed 's/^/    /' || true
 
 stage="building the app with xcodebuild"
 print "==> Building Ambulando for Mac (Release, $archs_requested); log: $LOG"
@@ -362,13 +393,19 @@ if [[ $app_bundle_id == $helper_bundle_id ]]; then
     fail "app and helper must use distinct bundle identifiers (both are '$app_bundle_id')."
 fi
 
+ROUTINE_XPC="$APP/Contents/XPCServices/$EXPECTED_ROUTINE_BUNDLE_ID.xpc"
+[[ -x "$ROUTINE_XPC/Contents/MacOS/AmbulandoRoutineService" ]] || fail "Routine service executable missing."
+[[ $app_bundle_id == $EXPECTED_APP_BUNDLE_ID ]] || fail "Unexpected desktop bundle identifier."
 if (( dpk_enabled )); then
+    dpk_verify_signed_bundle "$ROUTINE_XPC" "$EXPECTED_ROUTINE_BUNDLE_ID" "$identity_team" "$identity_sha1" 0 \
+        || fail "Routine service signing verification failed."
     dpk_verify_signed_bundle "$APP" "$app_bundle_id" "$identity_team" "$identity_sha1" 1 \
         || fail "independent Data Protection Keychain verification failed for $APP; refusing to package or install."
     dpk_verify_signed_bundle "$HELPER_APP" "$helper_bundle_id" "$identity_team" "$identity_sha1" 0 \
         || fail "independent Data Protection Keychain verification failed for $HELPER_APP; refusing to package or install."
     print "==> Verified Data Protection Keychain readiness for app ($identity_team.$app_bundle_id) and helper ($identity_team.$helper_bundle_id)"
 else
+    dpk_verify_non_dpk_bundle "$ROUTINE_XPC" "$EXPECTED_ROUTINE_BUNDLE_ID" 0 || fail "Routine service verification failed."
     dpk_verify_non_dpk_bundle "$APP" "$app_bundle_id" 1 \
         || fail "independent non-provisioned bundle verification failed for $APP; refusing to package or install."
     dpk_verify_non_dpk_bundle "$HELPER_APP" "$helper_bundle_id" 0 \

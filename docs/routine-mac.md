@@ -16,17 +16,19 @@ and results. Do not put credentials in prompts or inputs.
    third App ID or profile is absent, the team administrator needs to supply
    it before testing custody. Keep library validation and hardened runtime
    enabled for the XPC service. Use an unlocked Secure Enclave Mac.
-2. From a clean checkout run the following with actual profile paths.
-   The install step replaces the local app. Use `--no-install` for a build only.
+2. In a checkout on main, use the [signing preflight](mac.md#routines-and-mac-signing)
+   and local Release installer. It discovers installed certificates and profiles.
+   The installer replaces the local app. Add `--no-install --require-dp-keychain`
+   to the final command for a strict build only.
 
 ```sh
-git switch main
-git pull --ff-only origin main
-export AMBULANDO_MAC_PROVISIONING_PROFILE="/path/to/desktop.provisionprofile"
-export AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE="/path/to/host.provisionprofile"
-export AMBULANDO_ROUTINE_PROVISIONING_PROFILE="/path/to/routines.provisionprofile"
-scripts/mac-install.sh --require-dp-keychain
+git pull --ff-only origin main &&
+scripts/mac-install.sh --preflight &&
+scripts/mac-install.sh --local
 ```
+
+   If any profile is missing, follow [profile setup](mac.md#provisioning-profiles-for-routines).
+   The same page lists all three path overrides. Omit `--local` for a universal build.
 
 3. Check the build in About and use the installed app path printed by the
    installer. For a system installation verify the service with these commands.
@@ -51,7 +53,8 @@ open Routines → Machine setup. Grant reviewer access to a different human
 member with channel access. The reviewer must be independent of the edition
 author. An existing valid grant can be reused.
 
-1. With separate permission for the test, create the installation key once.
+1. Opening Machine setup prepares the local installation key if absent.
+   A repeat visit reuses the existing key. Setup alone grants no authority.
    Independently check the full public fingerprint, suite, agent npub,
    server, workspace and channel before confirming enrolment. Save the
    returned binding UUID. Reopen setup to check persistence. Reconcile any

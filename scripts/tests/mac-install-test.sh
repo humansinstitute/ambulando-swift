@@ -139,6 +139,16 @@ chmod +x "$APP/Contents/Resources/LocalAgentRuntime/node/bin/node"
 print 'export {};' > "$APP/Contents/Resources/LocalAgentRuntime/worker.mjs"
 print '{}' > "$APP/Contents/Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json"
 source "${0:A:h}/mac-dp-keychain-sign.sh"
+rid=studio.otherstuff.ambulando.mac.routines
+xpc="$APP/Contents/XPCServices/$rid.xpc"
+mkdir -p "$xpc/Contents/MacOS"
+cp "$APP/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS/AmbulandoAgentHost" "$xpc/Contents/MacOS/AmbulandoRoutineService"
+sed 's/mac.agent-host/mac.routines/' "$APP/Contents/Helpers/AmbulandoAgentHost.app/Contents/Info.plist" > "$xpc/Contents/Info.plist"
+print '<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>' > "$xpc/base.plist"
+dpk_prepare_bundle "$xpc" "$rid" "$xpc/base.plist" "$IDENTITY" "${AMBULANDO_SIGN_IDENTITY_NAME:-$IDENTITY}" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}"
+codesign --force --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$IDENTITY" "$xpc"
+if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
+if [[ ${STUB_XPC_STRIP:-0} == 1 ]]; then rm -f "$xpc/Contents/embedded.provisionprofile"; fi
 dpk_prepare_bundle \
     "$APP/Contents/Helpers/AmbulandoAgentHost.app" \
     "studio.otherstuff.ambulando.mac.agent-host" \
@@ -235,8 +245,8 @@ case ${STUB_IDENTITIES:-none} in
         print "  1) '"$CERT_SHA1_NO_OU"' \"Apple Development: Tester (USER999999)\""
         print "     1 valid identities found" ;;
     ambiguous)
-        print "  1) '"$CERT_SHA1_DEVID"' \"Developer ID Application: Tester (TEAM123456)\""
-        print "  2) '"$CERT_SHA1_OTHER"' \"Developer ID Application: Tester (TEAM123456)\""
+        print "  1) '"$CERT_SHA1_OTHER"' \"Developer ID Application: Tester (TEAM123456)\""
+        print "  2) '"$CERT_SHA1_DEVID"' \"Developer ID Application: Tester (TEAM123456)\""
         print "     2 valid identities found" ;;
     broken) print -u2 "security: SecKeychainSearchCopyNext: The specified keychain could not be found."; exit 50 ;;
 esac'
@@ -245,6 +255,12 @@ print -r -- "codesign $*" >> '"$T"'/calls
 meta_dir="'"$T"'/cs-meta"
 target=${argv[-1]}
 key=${target:t}
+
+# Exercise the real macOS requirement parser for the pinned signing leaf.
+if [[ $* == *" -R "* ]]; then
+    req_idx=${@[(i)-R]}
+    /usr/bin/csreq -r "${@[req_idx+1]}" || exit 1
+fi
 
 # Handle codesign -d --entitlements ...
 if [[ $1 == -d && $* == *--entitlements* ]]; then
@@ -342,6 +358,8 @@ print -r -- "4242 $app/Contents/MacOS/Ambulando" >> '"$T"'/procs'
 # Configures valid Developer ID signing + valid matching app & helper provisioning profiles for the current test case.
 enable_valid_dpk() {
     write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+    write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines"
+    STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
     write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host"
     STUB_ENV+=(
         STUB_IDENTITIES=devid
@@ -402,7 +420,7 @@ check "no install dir change" [ ! -e "$T/Applications/Ambulando.app" ]
 
 # 3. Missing bun stops before xcodebuild, with the install command.
 start board-editor-without-bun STUB_EDITOR=nobun
-run
+run --allow-unprovisioned
 check "exits non-zero" [ $RC -ne 0 ]
 check "explains bun is required" has "bun is required"
 check "gives the bun install command" has "curl -fsSL https://bun.sh/install | bash"
@@ -411,7 +429,7 @@ check "does not start the app build" not called "xcodebuild -skipPackagePluginVa
 
 # 3b. An installed Bun that is too old gets a specific recovery command.
 start board-editor-old-bun STUB_EDITOR=oldbun
-run
+run --allow-unprovisioned
 check "exits non-zero" [ $RC -ne 0 ]
 check "explains the incompatible lockfile" has "cannot read BoardEditor/bun.lock"
 check "gives the upgrade command" has "Upgrade bun, then run this installer again: bun upgrade"
@@ -419,7 +437,7 @@ check "does not start the app build" not called "xcodebuild -skipPackagePluginVa
 
 # 4. A board editor failure without "error:" text is still reported.
 start board-editor-vite-failure STUB_EDITOR=vite
-run
+run --allow-unprovisioned
 check "exits non-zero" [ $RC -ne 0 ]
 check "shows the editor log" has "error during build:"
 check "reports the exit code" has "the board editor did not build (exit 1)"
@@ -438,10 +456,53 @@ check "succeeds" [ $RC -eq 0 ]
 check "warns about Xcode 26" has "built and tested with Xcode 26"
 check "uses ad-hoc local build mode" has "Signing mode: Ad-hoc local build"
 
-# 7a. RESTORED: Ordinary local pull/build/install ad-hoc with NO Apple certificate and NO provisioning profiles succeeds!
+start reject-adhoc-308 STUB_IDENTITIES=none
+write_app "$T/Applications/Ambulando.app" 0.1.0 308
+run
+check "reject unprovisioned default" [ $RC -ne 0 ]
+check "explains Routines" has "Routines unavailable"
+check "existing 308 untouched" [ "$(installed_build)" = 308 ]
+
+start reject-stripped-xpc STUB_XPC_STRIP=1
+enable_valid_dpk
+run --require-dp-keychain
+check "reject final XPC without profile" [ $RC -ne 0 ]
+check "names Routine service" has "Routine service signing verification failed"
+
+start signed-local
+enable_valid_dpk
+run --local --require-dp-keychain --no-open
+check "signed local installation succeeds" [ $RC -eq 0 ]
+check "signed build installed" [ "$(installed_build)" = 5 ]
+
+start restricted-profile
+enable_valid_dpk
+stub system_profiler 'print -r -- "{\"SPHardwareDataType\":[{\"provisioning_UDID\":\"LOCAL\"}]}"'
+plutil -insert ProvisionedDevices -json '["OTHER"]' "$T/routine.provisionprofile"
+run --preflight
+check "reject unregistered Mac" [ $RC -ne 0 ]
+check "explains device registration" has "Register this Mac"
+plutil -replace ProvisionedDevices -json '["OTHER","LOCAL"]' "$T/routine.provisionprofile"
+run --preflight
+check "accept registered Mac" [ $RC -eq 0 ]
+
+start preflight-three
+enable_valid_dpk
+run --preflight
+check "preflight succeeds with three profiles" [ $RC -eq 0 ]
+check "preflight skips compilation" not called "xcodebuild -skipPackagePluginValidation"
+
+start reject-two-profiles
+enable_valid_dpk
+rm "$T/routine.provisionprofile"
+run --require-dp-keychain --no-install
+check "reject missing third profile" [ $RC -ne 0 ]
+check "names missing profile" has "Routine service provisioning profile check failed"
+
+# Explicit development remains available.
 start default-install-adhoc-no-cert-no-profiles STUB_IDENTITIES=none
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
-run
+run --allow-unprovisioned
 check "succeeds ad-hoc without cert or profiles" [ $RC -eq 0 ]
 check "reports ad-hoc signing" has "no Developer ID Application or Apple Development identity found"
 check "reports ad-hoc local vault mode" has "Signing mode: Ad-hoc local build (no Apple provisioning)"
@@ -461,7 +522,7 @@ check "no temp leftovers" no_dpk_temp_leftovers
 # 7b. Local signed build (cert present, no provisioning profiles) installs cleanly in login-Keychain vault mode.
 start default-install-signed-without-profiles STUB_IDENTITIES=devid
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
-run --no-open
+run --no-open --allow-unprovisioned
 check "succeeds without profiles when --require-dp-keychain is not set" [ $RC -eq 0 ]
 check "uses Developer ID" has "Signing with: Developer ID Application: Tester (TEAM123456)"
 check "reports non-DPK local signed mode" has "Signing mode: Local signed build without Data Protection Keychain profiles"
@@ -702,12 +763,15 @@ check "does not try to install" not has "unexpected bun command: install"
 # 21. Data Protection Keychain provisioning profiles embed separately for app and helper with isolated access groups.
 start dpk-separate-profiles STUB_IDENTITIES=devid
 write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_DEVID" "<array><string>TEAM123456.*</string></array>"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines" "2099-01-01T00:00:00Z" "$CERT_B64_DEVID" "<array><string>TEAM123456.*</string></array>"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host" "2099-01-01T00:00:00Z" "$CERT_B64_DEVID" "<array><string>TEAM123456.*</string></array>"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 run --no-install --require-dp-keychain
 check "succeeds with matching team-wildcard profiles" [ $RC -eq 0 ]
 check "enables DP Keychain for app" has "Data Protection Keychain enabled for app (isolated access group: TEAM123456.studio.otherstuff.ambulando.mac)"
 check "enables DP Keychain for helper" has "Data Protection Keychain enabled for helper (isolated access group: TEAM123456.studio.otherstuff.ambulando.mac.agent-host)"
+check "signs XPC with isolated group" called "ENTITLEMENTS[studio.otherstuff.ambulando.mac.routines.xpc]=TEAM123456.studio.otherstuff.ambulando.mac.routines"
 check "signs app with app-only access group" called "ENTITLEMENTS[Ambulando.app]=TEAM123456.studio.otherstuff.ambulando.mac"
 check "signs helper with helper-only access group" called "ENTITLEMENTS[AmbulandoAgentHost.app]=TEAM123456.studio.otherstuff.ambulando.mac.agent-host"
 check "embeds app provisioning profile" [ -f "$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/embedded.provisionprofile" ]
@@ -818,6 +882,8 @@ check "existing working app untouched" [ "$(installed_build)" = 2 ]
 # 29. SHA-1 signing identity (AMBULANDO_SIGN_IDENTITY=<40-hex>) resolves display name, uses --timestamp, and installs.
 start sha1-signing-identity STUB_IDENTITIES=ambiguous AMBULANDO_SIGN_IDENTITY=$CERT_SHA1_DEVID
 write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 run --no-open
@@ -827,11 +893,12 @@ check "enables secure timestamp for Developer ID SHA-1" called "--timestamp --en
 check "installs build 5" [ "$(installed_build)" = 5 ]
 
 # 30. Auto-discovery skips expired/wrong-cert profiles in Xcode directory and picks the valid one.
-start auto-discovery-skips-bad-profiles STUB_IDENTITIES=devid
+start auto-discovery-skips-bad-profiles STUB_IDENTITIES=ambiguous
 prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
 write_profile "$prof_dir/01-expired-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2020-01-01T00:00:00Z"
 write_profile "$prof_dir/02-wrong-cert-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_OTHER"
 write_profile "$prof_dir/03-valid-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
+write_profile "$prof_dir/05-routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines"
 write_profile "$prof_dir/04-valid-helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host"
 run --no-open
 check "succeeds via auto-discovery" [ $RC -eq 0 ]
@@ -849,6 +916,8 @@ check "two temp calls produce distinct names" [ "$f1" != "$f2" ]
 # 32. Apple Development certificate with distinct display-name user suffix (USER999999) vs Subject OU Team ID (TEAM123456).
 start appledev-distinct-user-suffix-vs-team STUB_IDENTITIES=appledev
 write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 run --no-open
@@ -863,6 +932,8 @@ check "installs build 5" [ "$(installed_build)" = 5 ]
 # 33. Profile mistakenly keyed to Apple Development display-name user suffix (USER999999) is rejected.
 start appledev-rejects-user-suffix-team-profile STUB_IDENTITIES=appledev
 write_profile "$T/mac.provisionprofile" "USER999999" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 run --no-open
@@ -873,6 +944,8 @@ check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 # 34. Exact SHA-1 matching disambiguates multiple certs sharing the same CN with different OU teams (and exercises -a -p fallback).
 start appledev-sha1-disambiguates-same-cn-different-ou STUB_IDENTITIES=appledev_same_cn STUB_FIND_CERT_CN_MISS=1 AMBULANDO_SIGN_IDENTITY=$CERT_SHA1_APPLEDEV
 write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 run --no-open
@@ -893,6 +966,8 @@ check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 # 36. Signed bundle TeamIdentifier mismatch (e.g. codesign -dvv reports wrong TeamIdentifier) is caught before install.
 start signed-bundle-wrong-team-caught-before-install STUB_IDENTITIES=appledev STUB_CODESIGN_WRONG_TEAM=USER999999
 write_profile "$T/mac.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+write_profile "$T/routine.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.routines" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/routine.provisionprofile)
 write_profile "$T/helper.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac.agent-host" "2099-01-01T00:00:00Z" "$CERT_B64_APPLEDEV"
 STUB_ENV+=(AMBULANDO_MAC_PROVISIONING_PROFILE=$T/mac.provisionprofile AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=$T/helper.provisionprofile)
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
@@ -932,7 +1007,7 @@ check "no temp leftovers" no_dpk_temp_leftovers
 start partial-autodiscovered-profiles-stay-consistent STUB_IDENTITIES=devid
 prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
 write_profile "$prof_dir/01-only-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
-run --no-open
+run --no-open --allow-unprovisioned
 check "succeeds consistently in non-DPK mode" [ $RC -eq 0 ]
 check "notes missing helper profile" has "helper profile not found"
 check "does not embed stale app profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]

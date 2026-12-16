@@ -4,7 +4,7 @@ A provisioned Release build uses a dedicated sandboxed XPC service for
 installation custody. The Agent Host owns the executor identity, current
 workspace binding, constrained Pi worker and execution transport. Neither
 the general agent URL policy nor the desktop's ordinary client accepts
-arbitrary execution requests. See [setup and acceptance](routine-mac.md).
+arbitrary execution requests. See [signing preflight](mac.md#routines-and-mac-signing) and [setup and acceptance](routine-mac.md).
 
 ## Current contract
 
@@ -89,8 +89,9 @@ user. Its own Keychain group must be isolated. A separate authenticated
 socket connects the service and bundled host using kernel audit tokens
 and the expected code hashes. HTTP control tokens cannot start a Routine.
 An explicit launch pins the edition tree. The service reconstructs a
-bounded claim/completion sequence and rejects unrelated subjects. Key
-creation and enrolment each need a separate confirmation. The host
+bounded claim/completion sequence and rejects unrelated subjects. Opening
+Machine setup requests local key creation or reuse. Enrolment requires a
+separate confirmation after independent fingerprint verification. The host
 checks the live ledger and the server fences the write. A lost completion
 reply triggers a scoped read of stored results.
 
@@ -104,9 +105,10 @@ public fingerprint and redacted outcomes. Stop on any unexpected success.
    connection to a fresh helper session. Deny unsigned, debug, other-team,
    wrong-user, worker, Fx and disconnected peers before any key access.
    Confirm other processes cannot read the item. Check for prompts throughout.
-2. Confirm launch, signing without a key and declined setup create nothing.
-   Serialize approved setup across connections. Create once with separate
-   explicit consent. Verify token, accessibility, privateKeyUsage, group,
+2. Confirm launch and signing without a key create nothing.
+   Open Machine setup concurrently and verify one installation key.
+   Reopen after an interrupted reply and verify reuse. An unresolved
+   creation reservation with no readable key must block generation. Verify token, accessibility, privateKeyUsage, group,
    persistence, non-sync and failed private export. Confirm lookup returns
    the expected attributes on this OS. Reject duplicates and substituted
    keys. Compare the full public fingerprint independently. Verify v2
@@ -115,7 +117,7 @@ public fingerprint and redacted outcomes. Stop on any unexpected success.
    lock after unlock, sleep during each signature and helper termination.
    Invalidate the epoch immediately on interruption. Require fresh verified
    authority and reconciliation on wake or restart. Confirm no stale output,
-   UI prompt, automatic creation, retry or alternate signer. An interrupted
+   UI prompt, background key creation, retry or alternate signer. An interrupted
    setup may leave an unbound item. Inspect it before any further action.
 4. Withdraw consent, revoke the binding, cancel and expire the lease at
    every boundary. Confirm no request escapes. Remove the test key and

@@ -264,6 +264,25 @@ dpk_validate_profile() {
             return 1
         fi
 
+        # Device-limited development profiles must admit this Mac. Apple
+        # Silicon provisioning UDIDs differ from the hardware UUID.
+        if plutil -extract ProvisionedDevices xml1 -o - "$decoded" >/dev/null 2>&1; then
+            local mac_udid device device_idx=0 registered=0
+            mac_udid=$(system_profiler SPHardwareDataType -json 2>/dev/null |
+                plutil -extract SPHardwareDataType.0.provisioning_UDID raw -o - - 2>/dev/null) || mac_udid=""
+            while device=$(plutil -extract "ProvisionedDevices.$device_idx" raw -o - "$decoded" 2>/dev/null); do
+                if [[ -n $mac_udid && ${(U)device} == ${(U)mac_udid} ]]; then
+                    registered=1
+                    break
+                fi
+                (( ++device_idx ))
+            done
+            if (( ! registered )); then
+                print -u2 "cannot confirm this Mac's provisioning UDID in profile for $expected_bundle. Register this Mac and refresh its profile."
+                return 1
+            fi
+        fi
+
         # Strictly verify Entitlements:keychain-access-groups by exact element match (never substring match).
         local grp_idx=0 grp_val grp_ok=0
         while grp_val=$(plutil -extract "Entitlements.keychain-access-groups.$grp_idx" raw -o - "$decoded" 2>/dev/null); do
@@ -371,7 +390,7 @@ dpk_prepare_bundle() {
         fi
         if (( require_dpk )); then
             print -u2 "error: Data Protection Keychain required, but $found_out."
-            print -u2 "       Provide AMBULANDO_MAC_PROVISIONING_PROFILE and AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE or install matching profiles in Xcode."
+            print -u2 "       Provide AMBULANDO_MAC_PROVISIONING_PROFILE, AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE and AMBULANDO_ROUTINE_PROVISIONING_PROFILE or install matching profiles in Xcode."
             return 1
         fi
         return 0
@@ -473,16 +492,32 @@ dpk_verify_signed_bundle() {
         print -u2 "$app_bundle code signature has no signing Authority"
         return 1
     fi
-    if [[ -n $sig_id && $sig_id != $expected_bundle_id ]]; then
+    if [[ $sig_id != $expected_bundle_id ]]; then
         print -u2 "$app_bundle code signature Identifier '$sig_id' does not match expected '$expected_bundle_id'"
         return 1
     fi
 
+    if ! codesign --verify --strict -R "=anchor apple generic and certificate leaf = H\"$expected_cert_sha1\"" "$app_bundle" >/dev/null 2>&1; then
+        print -u2 "$app_bundle was not signed by the selected Apple certificate."
+        return 1
+    fi
     local ent_tmp
     ent_tmp=$(dpk_mktemp "ambulando-verify-ent") || { print -u2 "could not create temporary file for entitlements verification"; return 1; }
     {
         if ! codesign -d --entitlements - --xml "$app_bundle" >"$ent_tmp" 2>/dev/null; then
             print -u2 "could not read signed entitlements from $app_bundle"
+            return 1
+        fi
+        if [[ $expected_bundle_id == studio.otherstuff.ambulando.mac.routines ]]; then
+            if [[ $(/usr/libexec/PlistBuddy -c "Print :com.apple.security.app-sandbox" "$ent_tmp" 2>/dev/null) != true ]] ||
+               /usr/libexec/PlistBuddy -c "Print :com.apple.security.cs.disable-library-validation" "$ent_tmp" >/dev/null 2>&1; then
+                print -u2 "Routine service requires the sandbox and library validation."
+                return 1
+            fi
+        fi
+        if [[ $expected_bundle_id != studio.otherstuff.ambulando.mac.agent-host ]] &&
+           /usr/libexec/PlistBuddy -c "Print :com.apple.security.get-task-allow" "$ent_tmp" >/dev/null 2>&1; then
+            print -u2 "$app_bundle carries get-task-allow and cannot authenticate Routine XPC."
             return 1
         fi
         local ent_app_id ent_team ent_grp0 ent_grp1
@@ -516,12 +551,13 @@ dpk_bundle_uses_dpk() {
     [[ -d "$app_bundle" ]] || return 1
 
     local helper_bundle="$app_bundle/Contents/Helpers/AmbulandoAgentHost.app"
-    if [[ -f "$app_bundle/Contents/embedded.provisionprofile" || -f "$helper_bundle/Contents/embedded.provisionprofile" ]]; then
+    local routine_bundle="$app_bundle/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc"
+    if [[ -f "$routine_bundle/Contents/embedded.provisionprofile" || -f "$app_bundle/Contents/embedded.provisionprofile" || -f "$helper_bundle/Contents/embedded.provisionprofile" ]]; then
         return 0
     fi
 
     local target ent_tmp ent_app_id ent_grp0
-    for target in "$app_bundle" "$helper_bundle"; do
+    for target in "$app_bundle" "$helper_bundle" "$routine_bundle"; do
         [[ -d "$target" ]] || continue
         ent_tmp=$(dpk_mktemp "ambulando-check-dpk") || return 1
         {

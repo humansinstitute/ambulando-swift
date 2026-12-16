@@ -89,7 +89,12 @@ complete() {
        && -f "$app/Contents/Resources/LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json" ]]
 }
 
-if [[ -f "$stamp_file" && "$(<$stamp_file)" == "$stamp" ]] && complete \
+# Provisioning can change or expire without a source or pathname change.
+# Re-stage signed products and only reuse verified ad hoc development output.
+if [[ $sign_id == - && ${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0} == 0 &&
+      -z ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} && -z ${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-} &&
+      -f "$stamp_file" && "$(<$stamp_file)" == "$stamp" ]] && complete \
+   && codesign --verify --strict "$app/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc" >/dev/null 2>&1 \
    && codesign --verify --strict "$app/Contents/Helpers/AmbulandoAgentHost.app" >/dev/null 2>&1; then
     print "Local agent helper and Pi Durable runtime up to date ($target_archs)"
     exit 0

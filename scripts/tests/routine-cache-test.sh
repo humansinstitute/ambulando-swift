@@ -1,0 +1,51 @@
+#!/bin/zsh
+# Exercise the real Xcode stamp path with fake products and no signing credentials.
+set -euo pipefail
+repo=${0:A:h:h:h}
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+cd "$root"
+mkdir -p scripts Config LocalAgentRuntime AmbulandoLocalAgent/Sources home/.local/bin
+cp "$repo/scripts/local-agent-xcode.sh" scripts/
+touch scripts/mac-dp-keychain-sign.sh AmbulandoLocalAgent/{Package.swift,Package.resolved} \
+      LocalAgentRuntime/{package.json,package-lock.json,worker.mjs,managed.mjs,inactivity.mjs} \
+      Config/{AmbulandoAgentHost-Info.plist,AmbulandoFxHelper-Info.plist,RoutineService-Info.plist} \
+      Config/{RoutineService,FxHelper,LocalAgentHost,LocalAgentNode}.entitlements
+cat > scripts/build-local-agent-runtime.sh <<'STUB'
+set -eu
+print staged >> "$1/stages"
+helper=Helpers/AmbulandoAgentHost.app/Contents
+runtime=Resources/LocalAgentRuntime
+for f in XPCServices/studio.otherstuff.ambulando.mac.routines.xpc/Contents/MacOS/AmbulandoRoutineService \
+    $helper/MacOS/AmbulandoAgentHost $helper/Info.plist \
+    $helper/Helpers/AmbulandoFxHelper.app/Contents/MacOS/AmbulandoFxHelper \
+    $runtime/node/bin/node $runtime/{worker,managed,inactivity}.mjs \
+    $runtime/node_modules/{tinfoil,@earendil-works/pi-durable}/package.json; do
+    mkdir -p "$1/Contents/${f:h}"
+    touch "$1/Contents/$f"
+    chmod +x "$1/Contents/$f"
+done
+STUB
+cat > home/.local/bin/codesign <<'STUB'
+#!/bin/zsh
+[[ $* != *routines.xpc* || ! -f "$HOME/broken" ]]
+STUB
+chmod +x home/.local/bin/codesign
+mkdir app
+stage() {
+    env -i HOME="$root/home" PATH=/usr/bin:/bin CODESIGNING_FOLDER_PATH="$root/app" \
+        CURRENT_PROJECT_VERSION=310 CODE_SIGN_IDENTITY=- "$@" zsh scripts/local-agent-xcode.sh
+}
+stage
+stage
+[[ $(wc -l < app/stages) -eq 1 ]]
+touch home/broken
+stage
+[[ $(wc -l < app/stages) -eq 2 ]]
+rm home/broken
+stage AMBULANDO_REQUIRE_DP_KEYCHAIN=1
+[[ $(wc -l < app/stages) -eq 3 ]]
+stage EXPANDED_CODE_SIGN_IDENTITY=apple
+stage EXPANDED_CODE_SIGN_IDENTITY=apple
+[[ $(wc -l < app/stages) -eq 5 ]]
+print "Routine XPC staging cache checks passed"
