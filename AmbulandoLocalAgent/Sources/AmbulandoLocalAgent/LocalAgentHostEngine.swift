@@ -834,7 +834,8 @@ public actor LocalAgentHostEngine {
         let db = db, identity = identity, jobId = job.id
         var sign: HostLaunchBridge.Signer?
         if let bound, let url = URL(string: bound.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
-            let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [bound.workspaceId])
+            var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [bound.workspaceId])
+            policy.allowsCLIReadRoutes = true
             sign = .init(identity: identity, policy: policy)
         }
         return launchBridge.open(context: context, agentId: agentKey, agentNpub: identity.npub, sign: sign) {

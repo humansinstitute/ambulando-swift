@@ -1,4 +1,4 @@
-# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac build 321)
+# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–322)
 
 When Agent Host runs a local agent job with an **Installed CLI** (Claude Code, Codex,
 OpenCode or Antigravity), the standalone `ambulando-cli` inside that job can act as
@@ -85,7 +85,16 @@ The request is `{method, url, body_sha256, created_at}` and the response is
 - The origin must equal the binding origin, and a workspace path must use the session workspace.
 - The method and path must pass the helper's existing `AgentSigningPolicy` allowlist. It permits `/me`, `/members`,
   `/agent-notifications*`, `/channels/…`, `/tasks/…`, agent-activity writes and `GET /api/v4/flightdeck-pg/workspaces`.
-  Other routes return `operation_denied`.
+- From Mac build 322, bridge sessions also permit these GET-only CLI read routes:
+  - `/scopes`
+  - `/scopes/{id}/channels` and `/scopes/{id}/tasks`
+  - `/threads/{id}`
+  - `/messages/{id}`
+  - `/docs/{id}`, `/docs/{id}/body` and `/docs/{id}/comments`
+  - `/files/{id}` and `/files/{id}/object`
+
+  Each `{id}` must be a lowercase UUID. The helper's own requests do not use this set.
+  Other routes, including approvals, search, record-sync and storage, return `operation_denied`.
 - `body_sha256` is 64 lowercase hex characters. It is required for POST, PUT and PATCH, including the SHA-256 of an empty body.
 - `created_at` is an integer within 60 seconds of the helper clock.
 
@@ -129,7 +138,7 @@ workspace and route denials, exact event tags and device-key reuse.
 ## Not covered
 
 - Pi Durable jobs, which already use typed host tools.
-- Read-only routes beyond the existing allowlist (scopes, threads, docs, files). Widen it only with an explicit route list.
+- CLI routes beyond the read set above: approvals, search, record-sync, storage upload, edit leases and document or file writes. Widen it only with an explicit route list.
 - Publishing agent-to-device registration to NStack.
 - Claude subscription-token launches, which block shell tools, so the CLI cannot run there.
 - Live use on a MacBook. That needs a signed install and an enrolled workspace.

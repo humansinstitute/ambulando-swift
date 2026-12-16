@@ -299,3 +299,4 @@ sign as the agent through `ambulando.host-bridge.v1`. The CLI never receives the
 Only source and offline/interop checks exist. The bridge has not been installed or
 verified on Pete's MacBook. iPhone has no Agent Host and does not change. Android and
 web have no equivalent host. See [the contract](mac-cli-host-bridge.md).
+Mac 322 adds GET-only CLI reads for bridge sessions only: scopes, scope channels and tasks, threads, messages, docs and files.

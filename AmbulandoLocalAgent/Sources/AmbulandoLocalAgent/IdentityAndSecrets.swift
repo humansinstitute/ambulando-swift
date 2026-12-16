@@ -146,6 +146,9 @@ public struct AgentSigningPolicy: Sendable {
     public var allowedWorkspaces: Set<String>
     var routineApp: String?
     public var allowedRelayOrigin: String?
+    /// Read-only navigation routes used by the standalone CLI through the host bridge.
+    /// Off for the helper's own requests.
+    public var allowsCLIReadRoutes = false
 
     public init(allowedNStackOrigins: Set<String> = [], allowedWorkspaces: Set<String> = [], allowedRelayOrigin: String? = nil) {
         self.allowedNStackOrigins = allowedNStackOrigins
@@ -211,7 +214,8 @@ public struct AgentSigningPolicy: Sendable {
             sub.hasPrefix("/agent-notifications") ||
             sub.hasPrefix("/channels/") ||
             sub.hasPrefix("/tasks/") ||
-            Self.isAgentActivityWrite(method: method, sub: sub)
+            Self.isAgentActivityWrite(method: method, sub: sub) ||
+            (allowsCLIReadRoutes && method == "GET" && Self.isCLIReadRoute(sub))
         guard allowed else {
             throw LocalAgentError.message("Agent signer denied unapproved workspace subpath: \(sub)")
         }
@@ -474,6 +478,26 @@ public final class LocalAgentIdentity: Sendable {
 
 
 extension AgentSigningPolicy {
+    /// GET-only workspace routes for scope, thread, message, document and file reads.
+    /// Every identifier must be a lowercase UUID.
+    static func isCLIReadRoute(_ sub: String) -> Bool {
+        let parts = sub.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, parts[0].isEmpty else { return false }
+        switch parts.count {
+        case 2: return parts[1] == "scopes"
+        case 3: return ["threads", "messages", "docs", "files"].contains(parts[1]) && isLowercaseUUID(parts[2])
+        case 4:
+            guard isLowercaseUUID(parts[2]) else { return false }
+            switch parts[1] {
+            case "scopes": return ["channels", "tasks"].contains(parts[3])
+            case "docs": return ["body", "comments"].contains(parts[3])
+            case "files": return parts[3] == "object"
+            default: return false
+            }
+        default: return false
+        }
+    }
+
     /// Exactly the two Tower agent-activity producer routes: `PUT /agent-activities/{uuid}` and `POST /agent-activities/{uuid}/lease`.
     static func isAgentActivityWrite(method: String, sub: String) -> Bool {
         let parts = sub.split(separator: "/", omittingEmptySubsequences: false).map(String.init)

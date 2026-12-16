@@ -33,7 +33,8 @@ struct HostLaunchBridgeTests {
             let context = HostBridgeContext(origin: bound ? origin : nil, workspace_id: bound ? workspace : nil,
                                             app_npub: bound ? app : nil, channel_id: channel, thread_id: thread,
                                             job_id: UUID().uuidString.lowercased(), job_kind: bound ? "chat" : "local")
-            let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+            var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+            policy.allowsCLIReadRoutes = true
             let sign = bound ? HostLaunchBridge.Signer(identity: identity, policy: policy) : nil
             return try #require(bridge.open(context: context, agentId: "primary", agentNpub: identity.npub,
                                             sign: sign, authorized: authorized))
@@ -154,6 +155,44 @@ struct HostLaunchBridgeTests {
         let getEvent = try JSONDecoder().decode(NostrEvent.self,
             from: Data(base64Encoded: String((get["authorization"] as! String).dropFirst(6)))!)
         #expect(getEvent.tags == [["u", "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/me"], ["method", "GET"]])
+    }
+
+    /// The exact read URLs `ambulando-cli` builds for navigation and reading (core/remote.mjs).
+    @Test func cliReadRoutesAreGetOnlyAndBridgeScoped() throws {
+        let fixture = try Fixture()
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let socket = lease.environment["AMBULANDO_HOST_SOCKET"]!
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let base = "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)"
+        func code(_ method: String, _ path: String) throws -> String {
+            var extra: [String: Any] = ["method": method, "url": base + path]
+            if method != "GET" { extra["body_sha256"] = SHA256Hex.of(Data()) }
+            let reply = try Self.call(socket, Self.request(lease, "sign_nip98", extra))
+            return reply["ok"] as? Bool == true ? "ok" : (reply["code"] as? String ?? "?")
+        }
+        let reads = [
+            "/me", "/members?limit=200", "/scopes?limit=200", "/scopes/\(id)/channels?limit=200",
+            "/scopes/\(id)/tasks?state=review&limit=200", "/channels/\(Self.channel)",
+            "/channels/\(Self.channel)/threads?limit=200", "/threads/\(Self.thread)",
+            "/channels/\(Self.channel)/messages?thread_id=\(Self.thread)&effective_transcript=true&limit=200",
+            "/messages/\(id)", "/channels/\(Self.channel)/tasks?limit=200", "/tasks/\(id)", "/tasks/\(id)/comments?limit=200",
+            "/channels/\(Self.channel)/docs?limit=200", "/docs/\(id)", "/docs/\(id)/body", "/docs/\(id)/comments?limit=200",
+            "/channels/\(Self.channel)/files?limit=200", "/files/\(id)", "/files/\(id)/object",
+        ]
+        for path in reads { #expect(try code("GET", path) == "ok", "\(path)") }
+        let denied = [
+            ("POST", "/scopes"), ("PATCH", "/docs/\(id)"), ("DELETE", "/files/\(id)"), ("POST", "/threads/\(id)"),
+            ("GET", "/scopes/not-a-uuid/channels"), ("GET", "/docs/\(id.uppercased())"), ("GET", "/docs/\(id)/body/extra"),
+            ("GET", "/scopes/\(id)/members"), ("GET", "/approvals"), ("GET", "/search?q=x"), ("GET", "/record-sync"),
+            ("GET", "/storage/prepare"), ("GET", "/threads"),
+        ]
+        for (method, path) in denied { #expect(try code(method, path) == "operation_denied", "\(method) \(path)") }
+
+        // The helper's own requests keep the original allowlist.
+        let helper = AgentSigningPolicy(allowedNStackOrigins: [Self.origin], allowedWorkspaces: [Self.workspace])
+        #expect(throws: (any Error).self) { try helper.verifyNStackRequest(url: URL(string: base + "/scopes")!, method: "GET") }
+        #expect(throws: (any Error).self) { try helper.verifyNStackRequest(url: URL(string: base + "/docs/\(id)")!, method: "GET") }
     }
 
     @Test func signsExactStructuredMessageInstructions() throws {
@@ -453,6 +492,9 @@ struct HostLaunchBridgeTests {
         let header = try #require(signed["authorization"] as? String)
         let event = try JSONDecoder().decode(NostrEvent.self, from: Data(base64Encoded: String(header.dropFirst(6)))!)
         #expect(event.pubkey == engine.identity.publicKeyHex && NostrSerialization.verify(event))
+        let scopes = try Self.call(socket, Self.request(lease, "sign_nip98", ["method": "GET",
+            "url": "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(Self.workspace)/scopes?limit=200"]))
+        #expect(scopes["ok"] as? Bool == true)
 
         binding.enabled = false
         try engine.db.saveBinding(binding)
