@@ -313,8 +313,10 @@ public actor LocalAgentHostEngine {
     }
 
     func replaceProvider(_ update: ProviderUpdate) throws {
-        let current = try db.listBindings()
-        guard try db.providerConfig() == update.expected, current.count == update.bindings.count,
+        // Match the same nonce-bearing projection returned through stateSnapshot.
+        let current = try db.listBindings().map(editableBinding)
+        guard Set(update.bindings.map(\.id)).count == current.count,
+              try db.providerConfig() == update.expected, current.count == update.bindings.count,
               update.bindings.allSatisfy({ original in current.contains { $0.sameAuthority(as: original) } }) else {
             throw LocalAgentError.message("Agent authority changed. Refresh and try again.")
         }
@@ -879,8 +881,25 @@ public actor LocalAgentHostEngine {
     private var managedAnswer: ManagedAnswer?
 
     func answerManaged(_ answer: ManagedAnswer) throws {
-        guard managedChallenge?.nonce == answer.nonce, managedAnswer == nil else {
+        guard let request = managedChallenge, request.nonce == answer.nonce, managedAnswer == nil else {
             throw LocalAgentError.message("This managed request has ended.")
+        }
+        // A successful IPC reply must acknowledge persistence, not just queue an answer.
+        if answer.failure == nil {
+            do {
+                guard let next = answer.provider, next.mode == .managedTinfoil,
+                      next.modelId == request.provider.modelId, next.permitsSpending(at: Date()),
+                      try db.providerConfig() == request.provider,
+                      try request.binding.map({ original in
+                          try db.listBindings().map(editableBinding).contains { $0.sameAuthority(as: original) }
+                      }) ?? true else {
+                    throw LocalAgentError.message("Agent settings changed. Try again.")
+                }
+                if next != request.provider { try setProviderConfig(next) }
+            } catch {
+                managedAnswer = .init(nonce: request.nonce, provider: nil, failure: error.localizedDescription)
+                throw error
+            }
         }
         managedAnswer = answer
     }
@@ -889,7 +908,7 @@ public actor LocalAgentHostEngine {
         while managedChallenge != nil { try await Task.sleep(for: .milliseconds(100)) }
         let binding = try db.listBindings().first { $0.id == job.bindingId && $0.enabled }
         guard job.bindingId.isEmpty || binding != nil else { throw LocalAgentError.message("Workspace access unavailable.") }
-        let request = ManagedChallenge(nonce: UUID(), agent: identity.npub, binding: binding, provider: config)
+        let request = ManagedChallenge(nonce: UUID(), agent: identity.npub, binding: binding.map(editableBinding), provider: config)
         managedAnswer = nil
         managedChallenge = request
         defer {
@@ -901,11 +920,10 @@ public actor LocalAgentHostEngine {
                 if let failure = answer.failure { throw LocalAgentError.message(failure) }
                 guard let next = answer.provider, next.mode == .managedTinfoil,
                       next.modelId == config.modelId, next.permitsSpending(at: Date()),
-                      try db.providerConfig() == config,
+                      try db.providerConfig() == next,
                       try binding.map({ original in try db.listBindings().contains { $0.sameAuthority(as: original) } }) ?? true else {
                     throw LocalAgentError.message("Agent settings changed. Try again.")
                 }
-                if next != config { try setProviderConfig(next) }
                 return next
             }
             if tick % 30 == 0 {

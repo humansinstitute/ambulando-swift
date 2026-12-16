@@ -219,7 +219,16 @@ extension ManagedRelayModelsTests {
         let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: url))
         let row = try await client.createAgent(name: "Kimi", baseFolder: nil)
         let scoped = client.scoped(to: row.id)
+        let host = try await registry.engine(id: row.id)
+        let owner = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "12", count: 32)))
+        var binding = WorkspaceEnrollmentBinding(origin: "https://example.invalid", workspaceId: "w",
+            appNpub: "app", agentNpub: row.agentNpub, subscriptionId: "sub", trustedAuthors: [owner])
+        try host.db.saveBinding(binding)
         let snapshot = try await scoped.state()
+        XCTAssertNotNil(snapshot.bindings.first?.authorNonce)
+        XCTAssertNil(try host.db.listBindings().first?.authorNonce)
+        binding.cursor = "advanced"
+        try host.db.saveBinding(binding)
         var timed = snapshot.provider
         timed.spendingUntil = Date(timeIntervalSince1970: 2000000000)
         timed.spendingTerm = .week
@@ -232,6 +241,19 @@ extension ManagedRelayModelsTests {
             try await scoped.replaceProvider(snapshot.provider, expected: snapshot.provider, bindings: snapshot.bindings)
             XCTFail("Accepted stale provider write")
         } catch {}
+        var stale = saved.bindings
+        stale[0].authorNonce = UUID().uuidString
+        for expected in [stale, saved.bindings] {
+            if expected == saved.bindings {
+                binding.subscriptionId = "changed"
+                try host.db.saveBinding(binding)
+            }
+            do {
+                try await scoped.replaceProvider(snapshot.provider, expected: timed, bindings: expected)
+                XCTFail("Accepted stale binding")
+            } catch {}
+            XCTAssertEqual(try host.db.providerConfig(), timed)
+        }
         async let job = scoped.runLocalTask(prompt: "test", folderPath: root.path)
         var pending: ManagedChallenge?
         for _ in 0..<50 {
@@ -260,7 +282,7 @@ extension ManagedRelayModelsTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let host = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
         var binding = WorkspaceEnrollmentBinding(origin: "https://example.invalid", workspaceId: "w",
-                                                 appNpub: "app", agentNpub: "agent", trustedAuthors: ["owner"])
+                                                 appNpub: "app", agentNpub: "agent", trustedAuthors: [try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "12", count: 32)))])
         let job = LocalAgentJob(id: "test", bindingId: binding.id, kind: "chat", prompt: "", status: "queued",
                                 result: "", transcript: "", createdAt: 0, updatedAt: 0)
         var provider = ProviderConfiguration.managedDefault
@@ -281,16 +303,135 @@ extension ManagedRelayModelsTests {
             binding.cursor = UUID().uuidString
             if changeOwner { binding.trustedAuthors = ["other"] }
             try host.db.saveBinding(binding)
-            try await host.answerManaged(.init(nonce: challenge.nonce, provider: initial, failure: nil))
+            XCTAssertNotNil(challenge.binding?.authorNonce)
+            var renewal = initial
+            renewal.tinfoilGrantId = UUID().uuidString.lowercased()
+            do {
+                try await host.answerManaged(.init(nonce: challenge.nonce, provider: renewal, failure: nil))
+                XCTAssertFalse(changeOwner)
+            } catch { XCTAssertTrue(changeOwner) }
+            XCTAssertEqual(try host.db.providerConfig(), changeOwner ? initial : renewal)
             do {
                 let approved = try await result
                 XCTAssertFalse(changeOwner)
-                XCTAssertEqual(approved, initial)
+                XCTAssertEqual(approved, renewal)
             } catch {
                 XCTAssertTrue(changeOwner)
                 XCTAssertTrue(error.localizedDescription.contains("settings changed"))
             }
         }
         await host.shutdown()
+    }
+}
+
+extension ManagedRelayModelsTests {
+    @MainActor
+    func testReplacementCommitAndCompensationOrdering() async throws {
+        enum Fault: Error, CaseIterable { case write, lostReply, unreadable, rollback, retire, none }
+        var old = ProviderConfiguration.managedDefault
+        old.tinfoilGrantId = UUID().uuidString
+        old.tinfoilPayerAccountId = UUID().uuidString
+        old.managedBoundary = "scope"
+        var next = old
+        next.tinfoilGrantId = UUID().uuidString
+        for fault in Fault.allCases {
+            var durable = old
+            var actions = [String]()
+            do {
+                try await ManagedGrantReplacement.commit(previous: old, candidate: next, save: {
+                    actions.append("save")
+                    if [.write, .unreadable, .rollback].contains(fault) { throw Fault.write }
+                    durable = next
+                    if fault == .lostReply { throw fault }
+                }, read: {
+                    actions.append("read")
+                    if fault == .unreadable { throw fault }
+                    return durable
+                }, rollback: {
+                    actions.append("withdraw new")
+                    if fault == .rollback { throw fault }
+                }, retire: {
+                    actions.append("withdraw old")
+                    if fault == .retire { throw fault }
+                })
+                XCTAssertTrue(fault == .none || fault == .lostReply)
+            } catch let failure as Fault { XCTAssertEqual(failure, fault) }
+            switch fault {
+            case .write, .rollback: XCTAssertEqual(actions, ["save", "read", "withdraw new"])
+            case .unreadable: XCTAssertEqual(actions, ["save", "read"])
+            case .lostReply: XCTAssertEqual(actions, ["save", "read", "withdraw old"])
+            case .none, .retire: XCTAssertEqual(actions, ["save", "withdraw old"])
+            }
+            XCTAssertEqual(durable, actions.contains("withdraw old") ? next : old)
+        }
+    }
+
+    func testOverlappingGrantsAndNewerRevocations() throws {
+        let account = ManagedRelayAccount(accountId: UUID().uuidString, availableDisplay: "", unlimited: true,
+            availablePicoUSD: "0", admissionState: "ok", topupOptionsUSDCents: [])
+        let old = UUID().uuidString, new = UUID().uuidString
+        var config = ProviderConfiguration.managedDefault
+        config.tinfoilPayerAccountId = account.accountId
+        func row(_ id: String, _ state: String) -> [String: String] {
+            ["grant_id": id, "account_id": account.accountId, "agent_npub": "agent", "payer_npub": "payer",
+             "workspace_id": "w", "state": state, "expires_at": "2030-01-01T00:00:00Z"]
+        }
+        func resolve(_ id: String, _ newer: String, _ older: String, cleanup: Set<String> = []) throws -> String? {
+            config.tinfoilGrantId = id
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "grants": [row(new, newer), row(old, older)]])
+            return try RelayGrantRecord.resolve(data, account: account, payer: "payer", agent: "agent",
+                workspace: "w", config: config, rolledBack: cleanup, now: Date(timeIntervalSince1970: 1800000000))?.grant_id
+        }
+        XCTAssertEqual(try resolve(new, "active", "active"), new)
+        XCTAssertEqual(try resolve(old, "active", "active"), old)
+        XCTAssertEqual(try resolve(new, "active", "revoked"), new)
+        XCTAssertThrowsError(try resolve(old, "revoked", "active"))
+        XCTAssertThrowsError(try resolve(old, "revoked", "active", cleanup: [UUID().uuidString]))
+        XCTAssertEqual(try resolve(old, "revoked", "active", cleanup: [new]), old)
+        XCTAssertThrowsError(try resolve(old, "revoked", "revoked", cleanup: [new, old]))
+    }
+}
+
+extension ManagedRelayModelsTests {
+    func testForeverRequiresFreshHostSnapshotAfterReopen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let host = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let owner = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "12", count: 32)))
+        let binding = WorkspaceEnrollmentBinding(origin: "https://example.invalid", workspaceId: "w",
+            appNpub: "app", agentNpub: host.identity.npub, subscriptionId: "sub", trustedAuthors: [owner])
+        try host.db.saveBinding(binding)
+        var old = ProviderConfiguration.managedDefault
+        old.spendingTerm = .week
+        old.spendingUntil = Date(timeIntervalSince1970: 2000000000)
+        old.automaticGrant = false
+        old.tinfoilGrantId = UUID().uuidString
+        old.tinfoilPayerAccountId = UUID().uuidString
+        try await host.setProviderConfig(old)
+        let prior = try await host.stateSnapshot()
+        let raw = try XCTUnwrap(host.db.listBindings().first)
+        // The original compare-and-swap rejected this unchanged enrollment.
+        XCTAssertFalse(raw.sameAuthority(as: try XCTUnwrap(prior.bindings.first)))
+        await host.shutdown()
+
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        let fresh = try await reopened.stateSnapshot()
+        XCTAssertNotEqual(fresh.bindings.first?.authorNonce, prior.bindings.first?.authorNonce)
+        var forever = old
+        forever.spendingTerm = .forever
+        forever.spendingUntil = nil
+        forever.tinfoilGrantId = UUID().uuidString
+        forever.spendingGeneration = UUID()
+        do {
+            try await reopened.replaceProvider(.init(expected: old, next: forever, bindings: prior.bindings))
+            XCTFail("Accepted a nonce from an earlier host")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("authority changed")) }
+        XCTAssertEqual(try reopened.db.providerConfig(), old)
+        try await reopened.replaceProvider(.init(expected: old, next: forever, bindings: fresh.bindings))
+        await reopened.shutdown()
+        let restored = try LocalAgentHostEngine(privateRoot: root, secretStore: secrets)
+        XCTAssertEqual(try restored.db.providerConfig(), forever)
+        await restored.shutdown()
     }
 }

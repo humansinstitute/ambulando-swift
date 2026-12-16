@@ -66,7 +66,8 @@ extension AppModel {
             let history = try await payer.grants(origin: origin)
             let account = try ManagedRelayAccount.parse(try await payer.account(origin: origin), payer: scope.signerNpub)
             let id = try RelayGrantRecord.resolve(history, account: account, payer: scope.signerNpub,
-                                                  agent: npub, workspace: scope.workspaceId, config: config, approving: approving)
+                                                  agent: npub, workspace: scope.workspaceId, config: config, approving: approving,
+                                                  rolledBack: Self.rolledBackGrants(config, npub: npub, scope: scope))
             try await verify()
             return (id, account.accountId)
         }
@@ -90,10 +91,6 @@ extension AppModel {
         }
         let now = Date()
         if let term {
-            if provider.tinfoilPayerAccountId == accountID, provider.managedBoundary == scope.id {
-                try await withdraw(provider, npub: npub, scope: scope)
-                try await verify()
-            }
             next.spendingTerm = term
             next.spendingUntil = term.deadline(from: approvedAt)
             next.spendingRevoked = false
@@ -106,8 +103,8 @@ extension AppModel {
         guard expiry > Date() else { throw changed }
         let body = try ManagedRelayGrant.requestBody(grantId: id, agentNpub: npub, workspaceId: scope.workspaceId,
                                                      expiresAt: expiry)
-        let response = try await payer.createGrant(origin: origin, body: body)
         do {
+            let response = try await payer.createGrant(origin: origin, body: body)
             let grant = try JSONDecoder().decode(RelayGrantRecord.self, from: response)
             guard grant.grant_id == id, grant.agent_npub == npub, grant.account_id == accountID,
                   grant.payer_npub == scope.signerNpub, grant.workspace_id == scope.workspaceId,
@@ -117,13 +114,46 @@ extension AppModel {
             guard try await resolve(next, approving: false).0?.grant_id == id else { throw changed }
             return next
         } catch {
-            do { try await payer.revokeGrant(origin: origin, id: issued) }
-            catch { throw LocalAgentError.message("Could not verify or withdraw the new grant. Review relay access before retrying.") }
+            do {
+                try await payer.revokeGrant(origin: origin, id: issued)
+                rememberRollback(id, previous: provider, npub: npub, scope: scope)
+            } catch { throw LocalAgentError.message("Could not verify or withdraw the new grant. Review relay access before retrying.") }
             throw error
         }
     }
 
-    func withdraw(_ config: ProviderConfiguration, npub: String, scope: WorkspaceBoundary) async throws {
+    // Newer revocations normally invalidate older approvals. Remember only our
+    // own confirmed compensation for this exact predecessor across app restarts.
+    private static func rollbackKey(_ config: ProviderConfiguration, npub: String, scope: WorkspaceBoundary) -> String? {
+        guard let prior = config.tinfoilGrantId, let account = config.tinfoilPayerAccountId else { return nil }
+        return "managed.rollback." + WorkspaceBoundary.digest([scope.id, npub, account, prior])
+    }
+
+    static func rolledBackGrants(_ config: ProviderConfiguration, npub: String, scope: WorkspaceBoundary) -> Set<String> {
+        guard let key = rollbackKey(config, npub: npub, scope: scope) else { return [] }
+        return Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+
+    private func rememberRollback(_ id: String, previous: ProviderConfiguration, npub: String, scope: WorkspaceBoundary) {
+        guard let key = Self.rollbackKey(previous, npub: npub, scope: scope) else { return }
+        let ids = Self.rolledBackGrants(previous, npub: npub, scope: scope)
+        UserDefaults.standard.set(Array(ids.union([id])), forKey: key)
+    }
+
+    func commitManaged(_ client: LocalAgentHostClient, previous: ProviderConfiguration, next: ProviderConfiguration,
+                       npub: String, scope: WorkspaceBoundary, save: () async throws -> Void) async throws {
+        try await ManagedGrantReplacement.commit(previous: previous, candidate: next, save: save, read: {
+            try await client.state().provider
+        }, rollback: {
+            try await self.withdraw(next, npub: npub, scope: scope, requireActive: true)
+            if let id = next.tinfoilGrantId { self.rememberRollback(id, previous: previous, npub: npub, scope: scope) }
+        }, retire: {
+            do { try await self.withdraw(previous, npub: npub, scope: scope) }
+            catch { throw LocalAgentError.message("New approval saved. Could not confirm withdrawal of the previous grant. Review relay access.") }
+        })
+    }
+
+    func withdraw(_ config: ProviderConfiguration, npub: String, scope: WorkspaceBoundary, requireActive: Bool = false) async throws {
         guard let value = config.tinfoilGrantId, let id = UUID(uuidString: value) else { return }
         let payer = try await relayClient()
         let origin = ManagedRelayPayerClient.origin
@@ -137,7 +167,7 @@ extension AppModel {
               config.tinfoilPayerAccountId == account.accountId else { throw IdentityError.locked }
         if row.state == "active", row.revoked_at == nil {
             try await payer.revokeGrant(origin: origin, id: id)
-        }
+        } else if requireActive { throw IdentityError.locked }
     }
 
     func updateSpending(_ client: LocalAgentHostClient, state: LocalAgentStateSnapshot,
@@ -156,15 +186,10 @@ extension AppModel {
         next.spendingGeneration = UUID()
         next.spendingReceipt = remote?.request
         if let remote { next.spendingRevision = UInt64(remote.revision) }
-        do {
+        try await commitManaged(client, previous: config, next: next, npub: npub, scope: scope) {
             guard selectedWorkspaceBoundary == scope, !Task.isCancelled,
                   remote == nil || Date().timeIntervalSince(start) < 180 else { throw IdentityError.locked }
             try await client.replaceProvider(next, expected: config, bindings: state.bindings)
-        } catch {
-            if term != nil, let live = try? await client.state(), live.provider.tinfoilGrantId != next.tinfoilGrantId {
-                try await withdraw(next, npub: npub, scope: scope)
-            }
-            throw error
         }
         if term == nil { try await withdraw(config, npub: npub, scope: scope) }
     }

@@ -102,7 +102,8 @@ public struct RelayGrantRecord: Decodable, Sendable {
     public let workspace_id, expires_at, revoked_at: String?
 
     public static func resolve(_ data: Data, account: ManagedRelayAccount, payer: String, agent: String,
-                               workspace: String, config: ProviderConfiguration, approving: Bool = false, now: Date = Date()) throws -> RelayGrantRecord? {
+                               workspace: String, config: ProviderConfiguration, approving: Bool = false,
+                               rolledBack: Set<String> = [], now: Date = Date()) throws -> RelayGrantRecord? {
         struct List: Decodable { let version: Int; let grants: [RelayGrantRecord] }
         let list = try JSONDecoder().decode(List.self, from: data)
         let invalid = LocalAgentError.message("Cannot verify grant history for this account and workspace. Check managed access.")
@@ -134,7 +135,9 @@ public struct RelayGrantRecord: Decodable, Sendable {
               rows.filter({ $0.grant_id == id }).count == 1,
               let row = rows.first(where: { $0.grant_id == id }) else { throw invalid }
         guard row.state != "revoked", row.revoked_at == nil,
-              !rows.prefix(while: { $0.grant_id != id }).contains(where: { $0.state == "revoked" || $0.revoked_at != nil })
+              !rows.prefix(while: { $0.grant_id != id }).contains(where: {
+                  !rolledBack.contains($0.grant_id) && ($0.state == "revoked" || $0.revoked_at != nil)
+              })
         else { throw revoked }
         guard let end = row.expiry else { throw invalid }
         if let term = config.spendingTerm {
@@ -162,5 +165,39 @@ public struct RelayGrantRecord: Decodable, Sendable {
         if let date = formatter.date(from: expires_at) { return date }
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.date(from: expires_at)
+    }
+}
+
+/// Only a confirmed host commit can retire a previous grant. An IPC error can
+/// also mean a lost acknowledgement, so read back before compensating.
+@MainActor
+public enum ManagedGrantReplacement {
+    public static func commit(previous: ProviderConfiguration, candidate: ProviderConfiguration,
+                              save: () async throws -> Void,
+                              read: () async throws -> ProviderConfiguration,
+                              rollback: () async throws -> Void,
+                              retire: () async throws -> Void) async throws {
+        let replacing = candidate.tinfoilGrantId != nil && candidate.tinfoilGrantId != previous.tinfoilGrantId
+        do {
+            try await save()
+        } catch {
+            guard replacing else { throw error }
+            let live = try await read()
+            if live.tinfoilGrantId != candidate.tinfoilGrantId {
+                try await rollback()
+                throw error
+            }
+            // The IPC and SQLite ISO-8601 encoders persist whole seconds.
+            var persisted = candidate
+            persisted.spendingUntil = candidate.spendingUntil.map {
+                Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.down))
+            }
+            guard live == persisted || live == candidate else { throw error }
+        }
+        if replacing, previous.tinfoilGrantId != nil,
+           previous.managedBoundary == candidate.managedBoundary,
+           previous.tinfoilPayerAccountId == candidate.tinfoilPayerAccountId {
+            try await retire()
+        }
     }
 }

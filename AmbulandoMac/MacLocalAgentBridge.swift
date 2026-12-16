@@ -268,7 +268,9 @@ final class MacLocalAgentBridge {
             guard let scope = model.selectedWorkspaceBoundary else { throw IdentityError.locked }
             let next = try await model.managedAccess(client, npub: row.agentNpub, scope: scope,
                                                      provider: request.provider, challenge: request)
-            try await client.answer(request, provider: next, failure: nil)
+            try await model.commitManaged(client, previous: request.provider, next: next, npub: row.agentNpub, scope: scope) {
+                try await client.answer(request, provider: next, failure: nil)
+            }
         } catch {
             try? await client.answer(request, provider: nil, failure: "Managed access failed. " + error.localizedDescription)
         }
@@ -732,7 +734,8 @@ final class MacLocalAgentBridge {
                 return
             }
             let row = try RelayGrantRecord.resolve(try await payer.grants(origin: origin), account: account,
-                payer: scope.signerNpub, agent: npub, workspace: scope.workspaceId, config: provider)
+                payer: scope.signerNpub, agent: npub, workspace: scope.workspaceId, config: provider,
+                rolledBack: AppModel.rolledBackGrants(provider, npub: npub, scope: scope))
             guard creditScope == key, !Task.isCancelled else { return }
             canRenewSpending = true
             if let until = provider.spendingUntil ?? row?.expiry, provider.spendingTerm != .forever {
