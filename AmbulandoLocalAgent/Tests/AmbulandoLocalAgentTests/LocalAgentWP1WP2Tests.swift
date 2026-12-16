@@ -1796,6 +1796,33 @@ final class LocalAgentActivityTests: XCTestCase {
         }
     }
 
+    func testApprovalAppliesAtLaunchAndCanBeDisabledForQueuedJob() async throws {
+        let rig = try await engineRig(cliSeconds: 0, events: """
+            while [ "$#" -gt 1 ]; do
+                if [ "$1" = "--permission-mode" ]; then
+                    printf '{"type":"result","result":"%s"}\\n' "$2"
+                    exit 0
+                fi
+                shift
+            done
+            exit 1
+            """)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let db = rig.engine.db
+        let first = try XCTUnwrap(db.getJob(db.createLocalJob(prompt: "First")))
+        let second = try XCTUnwrap(db.getJob(db.createLocalJob(prompt: "Second")))
+        var config = try db.providerConfig()
+        config.defaultApproveAll = true
+        try await rig.engine.setProviderConfig(config)
+        await rig.engine.executeJob(first)
+        config.defaultApproveAll = false
+        try await rig.engine.setProviderConfig(config)
+        await rig.engine.executeJob(second)
+        XCTAssertEqual(try db.getJob(first.id)?.result, "bypassPermissions")
+        XCTAssertEqual(try db.getJob(second.id)?.result, "dontAsk")
+        await rig.engine.shutdown()
+    }
+
     func testChatJobPublishesWorkingWithLeaseRenewalsThenCompletedAndTaskJobsPublishNone() async throws {
         let rig = try await engineRig(cliSeconds: 0.6, includeTask: true)
         defer { try? FileManager.default.removeItem(at: rig.root) }

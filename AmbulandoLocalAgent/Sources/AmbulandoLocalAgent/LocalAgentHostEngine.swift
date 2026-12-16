@@ -1036,6 +1036,7 @@ public actor LocalAgentHostEngine {
                 let output = try await worker.cli.run(
                     jobId: job.id,
                     kind: cliKind,
+                    approveAll: provider.defaultApproveAll,
                     executableOverride: provider.cliExecutablePath,
                     prompt: prompt,
                     workDir: workDir,

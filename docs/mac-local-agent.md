@@ -178,14 +178,27 @@ The helper searches `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.b
 
 An available executable can still require authentication. For Claude, check `claude auth status` using the same launcher in Terminal. macOS may prompt for approval or deny a request under the item’s access controls. Only enter tokens in their dedicated secure fields. Keep them out of messages.
 
+### Default Approve All (Mac build 317)
+
+Open **Agents → select a local agent → Advanced → Model access → Installed CLI**. **Default Approve All** starts off for new and existing agents. The helper saves it per agent on this Mac. It follows that agent across workspaces and installed CLI changes, including custom executables. Only enable it for trusted agents, authors and launchers. Tools can execute commands, send data over the network and modify writable files without review. Switching it off restores normal provider behavior at the next launch. Neither change interrupts running jobs or changes who may submit work.
+
+The helper keeps the same sandbox and read-only protections in both modes. The checkbox changes these launch options, verified against installed CLI help.
+
+- Claude Code 2.1.347 uses `--permission-mode bypassPermissions` when enabled. Ordinary sign-in retains the CLI tool set including Bash. Isolated token launches keep the file-only tool list and process restrictions described below.
+- Codex 0.177.3 receives `--ask-for-approval never` before `exec`. Noninteractive execution can already run commands by default. A blocked command fails without escalation.
+- OpenCode 1.17.10 receives `run --dangerously-skip-permissions`. Explicit denials still apply.
+- Antigravity 1.5.30 receives `acp --dangerously-skip-permissions`. If ACP still asks, the helper selects only an offered `allow_once` for the active session.
+
+Older versions and custom launchers may reject or ignore flags. There is no retry outside the sandbox. The checkbox is disabled for OpenRouter and managed Tinfoil because their bundled Pi Durable worker already executes enabled tools including Bash unattended under existing grants. iPhone does not host these Mac processes.
+
 ### CLI sandbox and diagnostics (Mac build 273)
 
 The helper launches installed CLIs through one macOS Seatbelt policy. The policy applies to subprocesses and denies direct file access to Keychain directories (with the narrow Claude exception below), the helper’s private root and the protected personal vault paths. Read-only grants remain protected. There is no retry outside Seatbelt. Use trusted CLIs and trusted agent authors. Installed CLIs have direct network access for model calls and their subprocesses inherit it. Pi’s Internet grant controls Pi tools separately.
 
 - Codex runs with `--sandbox danger-full-access` **inside the helper policy only** to avoid a second Seatbelt sandbox. The helper restricts writes to the workspace, read-write grants, the user’s Codex state directory and temporary storage. It also protects each workspace root’s `.git`, `.agents`, `.codex` and `.aws` directories. Reads elsewhere remain broad except for protected paths. Codex approval settings are separate.
 - **Installed CLI → Claude Code** uses your real home for ordinary CLI sign-in. For a recognized installation, Claude and all descendants can request Keychain services subject to macOS permissions, including access beyond Claude’s login. Any descendant can invoke Apple’s `/usr/bin/security`. Only that executable gets direct read access to the encrypted `~/Library/Keychains/login.keychain-db` file and its metadata. The exception covers the whole file. Direct file writes and reads of other Keychain databases remain blocked. Service operations are governed separately by macOS. Trust the CLI, its tools and agent authors. The helper does not retrieve or forward Claude credentials. Unrecognized overrides, login probes, other providers and Pi retain the service and file blocks.
-- Claude Code receives session-only `sandbox.enabled=false` and retains `dontAsk` and strict MCP configuration.
-- Antigravity uses `agy acp --sandbox=false` and still declines ACP approval requests. OpenCode uses its regular permission rules without requesting another sandbox.
+- Claude Code receives session-only `sandbox.enabled=false` and strict MCP configuration. The default permission mode is `dontAsk`.
+- Antigravity uses `agy acp --sandbox=false` and declines ACP approval requests by default. OpenCode uses its regular permission rules without requesting another sandbox.
 
 After reproducing a problem, export diagnostics from Settings while unlocked. The Mac local agent runtime section includes helper build, current provider or CLI, connection, activity and Pi availability. Each of the first 12 agents has up to 12 recent timestamped events. Agent numbers follow registry order. Names, keys, IDs, paths, raw logs, messages, prompts and command output are excluded from this section. The app reads the running helper’s authenticated loopback `GET /v1/runtime-diagnostics` endpoint with a two-second request timeout. A missing or older helper is reported as unavailable. Export does not start it.
 
@@ -225,9 +238,9 @@ The working directory can be an ordinary agent home. The helper uses the install
 
 | CLI | Command | Reply and permission handling |
 | --- | --- | --- |
-| Claude Code | `claude -p` | Uses the successful stream JSON result. Requests requiring approval are denied and external MCP configuration is excluded. |
+| Claude Code | `claude -p` | Uses the successful stream JSON result. By default requests requiring approval are denied and external MCP configuration is excluded. |
 | OpenCode | `opencode run --format json` | Uses text from the final step ending in `stop`. Keeps the CLI’s permission rules. |
-| Antigravity | `agy acp` | Opens a fresh ACP session, declines permission requests and accepts the last assistant message only after `end_turn`. |
+| Antigravity | `agy acp` | Opens a fresh ACP session, declines permission requests by default and accepts the last assistant message only after `end_turn`. |
 
 These three adapters stop the process family after 90 seconds without recognized activity. Stop also requests cancellation for an active ACP prompt. Activity uses fixed labels. Error replies omit raw provider diagnostics.
 

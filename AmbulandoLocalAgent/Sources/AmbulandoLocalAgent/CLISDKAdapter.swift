@@ -118,6 +118,7 @@ public actor CLISDKAdapter {
     public func run(
         jobId: String,
         kind: BYOCLIKind,
+        approveAll: Bool = false,
         executableOverride: String?,
         prompt: String,
         workDir: String,
@@ -133,7 +134,7 @@ public actor CLISDKAdapter {
             throw LocalAgentError.message("Installed CLI for \(kind.title) was not found.")
         }
         // Every child must be launched through the host sandbox below. Disable only
-        // the CLI's extra Seatbelt profile. Do not bypass tool permission prompts.
+        // the CLI's extra Seatbelt profile. Approval never changes the host policy.
         var writeRoots: [String]?
         var protected = readOnlyFolders
         var isolated: URL?
@@ -155,6 +156,7 @@ public actor CLISDKAdapter {
             subscription = token
             writeRoots = [root.path, canonicalFilesystemPath(workDir)] + readWriteFolders
         }
+        let skipPermissions = approveAll ? ["--dangerously-skip-permissions"] : []
         let args: [String]
         switch kind {
         case .claudeCode:
@@ -171,14 +173,14 @@ public actor CLISDKAdapter {
                     && directory.boolValue && seen.insert(path).inserted
             }
             let grants = directories.isEmpty ? [] : ["--add-dir"] + directories
-            args = isolation + grants + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk",
+            args = isolation + grants + ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", approveAll ? "bypassPermissions" : "dontAsk",
                     "--strict-mcp-config", "--settings", settings, "--", prompt]
         case .openCode:
-            args = ["run", "--format", "json", "--", prompt]
+            args = ["run", "--format", "json"] + skipPermissions + ["--", prompt]
         case .antigravity:
-            args = ["acp", "--sandbox=false"]
+            args = ["acp", "--sandbox=false"] + skipPermissions
         case .codex:
-            args = ["exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--", prompt]
+            args = (approveAll ? ["--ask-for-approval", "never"] : []) + ["exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access", "--", prompt]
             let workspaces = [canonicalFilesystemPath(workDir)] + readWriteFolders
             writeRoots = workspaces + [home + "/.codex", FileManager.default.temporaryDirectory.path, "/private/tmp"]
             for root in workspaces {
@@ -266,7 +268,7 @@ public actor CLISDKAdapter {
         )
         activeProcess = proc
         if kind == .antigravity {
-            acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt)
+            acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll)
         } else {
             // Codex reads supplemental stdin even with an argv prompt.
             proc.closeInput()

@@ -172,6 +172,12 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var automaticGrant: Bool?
     public var tinfoilGrantId: String?
     public var tinfoilPayerAccountId: String?
+    // Missing on existing agents. Keep the legacy encoding when disabled.
+    private var approveAll: Bool?
+    public var defaultApproveAll: Bool {
+        get { approveAll == true }
+        set { approveAll = newValue ? true : nil }
+    }
     public var unrestrictedLocalExecution: Bool
     // Optional storage keeps older local configurations decodable.
     private var configuredManagedCallLimit: Int?

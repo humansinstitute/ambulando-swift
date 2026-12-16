@@ -264,6 +264,29 @@ struct MacLocalAgentSettingsSection: View {
                 Text("Installed CLI").tag(ProviderMode.byoCLISDK)
                 Text("Managed Tinfoil (development preview)").tag(ProviderMode.managedTinfoil)
             }
+            Toggle("Default Approve All", isOn: Binding(
+                get: { provider.defaultApproveAll },
+                set: { enabled in
+                    var next = provider
+                    next.defaultApproveAll = enabled
+                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
+                }
+            ))
+            .toggleStyle(.checkbox)
+            .disabled(provider.mode != .byoCLISDK)
+            .accessibilityIdentifier("localAgent.defaultApproveAll")
+            Text("From the next launch, this agent can run tools and commands without asking in every workspace, including for trusted authors. Installed CLIs have network access and may reach files outside granted folders. Helper sandbox and read-only limits still apply. Turn off to restore CLI defaults on the next launch.")
+                .font(.amb(.caption))
+            if provider.mode != .byoCLISDK {
+                Text("Pi already runs its enabled tools unattended. This preference only affects installed CLIs.")
+                    .font(.amb(.caption))
+            } else if provider.cliKind == .codex {
+                Text("Codex can already run commands unattended. Approval failures stop the command without escalation.")
+                    .font(.amb(.caption))
+            } else if (provider.cliKind ?? .claudeCode) == .claudeCode {
+                Text("Isolated Claude subscription tokens allow file tools only. Shell commands stay blocked.")
+                    .font(.amb(.caption))
+            }
             switch provider.mode {
             case .byoOpenRouter:
                 TextField("Model", text: $modelId, prompt: Text(provider.modelId))

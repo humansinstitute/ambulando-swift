@@ -5,7 +5,7 @@ import Testing
 @Suite(.serialized)
 struct CLISDKAdapterTests {
     private func run(kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
-                     readOnly: [String]? = nil, readWrite: [String] = [],
+                     approveAll: Bool = false, readOnly: [String]? = nil, readWrite: [String] = [],
                      timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -41,7 +41,7 @@ struct CLISDKAdapterTests {
         }
         defer { pair.continuation.finish() }
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
-            executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
+            approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
             readWriteFolders: readWrite, progress: pair.continuation)
         pair.continuation.finish()
@@ -573,6 +573,67 @@ struct CLISDKAdapterTests {
         read -r line; case "$line" in *-test*) ;; *) exit 44;; esac
 
         """
+
+    @Test func approvalPersistsOnlyForSelectedAgent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func open(_ name: String) throws -> LocalAgentDatabase {
+            try LocalAgentDatabase(path: root.appendingPathComponent(name).path)
+        }
+        let legacy = ProviderConfiguration(mode: .byoCLISDK)
+        #expect(!String(decoding: try JSONEncoder().encode(legacy), as: UTF8.self).contains("approveAll"))
+        try open("a").setProviderConfig(legacy)
+        var config = try open("a").providerConfig()
+        #expect(!config.defaultApproveAll)
+        config.defaultApproveAll = true
+        try open("a").setProviderConfig(config)
+        config = try open("a").providerConfig()
+        #expect(config.defaultApproveAll)
+        #expect(!((try open("b").providerConfig()).defaultApproveAll))
+        config.defaultApproveAll = false
+        try open("a").setProviderConfig(config)
+        #expect(try open("a").providerConfig() == legacy)
+    }
+
+    @Test(arguments: BYOCLIKind.allCases)
+    func approvalLaunchKeepsReadOnly(kind: BYOCLIKind) async throws {
+        let probe = """
+        touch allowed || exit 50
+        if touch readonly/blocked 2>/dev/null; then exit 51; fi
+
+        """
+        let script: String
+        switch kind {
+        case .claudeCode:
+            script = """
+            case "$*" in *"--permission-mode bypassPermissions --strict-mcp-config"*) ;; *) exit 52;; esac
+            echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+            """
+        case .codex:
+            script = """
+            [ "$*" = "--ask-for-approval never exec --json --skip-git-repo-check --sandbox danger-full-access -- -test" ] || exit 52
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+            """
+        case .openCode:
+            script = """
+            [ "$*" = "run --format json --dangerously-skip-permissions -- -test" ] || exit 52
+            echo '{"type":"text","part":{"text":"ok"}}'
+            echo '{"type":"step_finish","part":{"reason":"stop"}}'
+            """
+        case .antigravity:
+            script = handshake.replacingOccurrences(of: "--sandbox=false", with: "--sandbox=false --dangerously-skip-permissions") + """
+            for session in other s; do
+              echo '{"id":9,"method":"session/request_permission","params":{"sessionId":"'"$session"'","options":[{"kind":"allow_always","optionId":"always"},{"kind":"allow_once","optionId":"single"}]}}'
+              read -r line; case "$session-$line" in other-*cancelled*|s-*single*) ;; *) exit 53;; esac
+            done
+            echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+            echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+            """
+        }
+        let (result, _) = try await run(kind: kind, script: probe + script, approveAll: true)
+        #expect(result.text == "ok")
+    }
 
     @Test func antigravityFinalMessageAndDeniedPermission() async throws {
         let (result, updates) = try await run(kind: .antigravity, script: handshake + """

@@ -6,13 +6,15 @@ struct AntigravityTurn {
     let process: ManagedProcess
     let directory: String
     let prompt: String
+    let approveAll: Bool
     private(set) var session: String?
     private var messageID: String?
     private(set) var answer = ""
     private(set) var finished = false
     private(set) var failed = false
 
-    init(process: ManagedProcess, directory: String, prompt: String) {
+    init(process: ManagedProcess, directory: String, prompt: String, approveAll: Bool) {
+        self.approveAll = approveAll
         self.process = process
         self.directory = directory
         self.prompt = prompt
@@ -44,7 +46,17 @@ struct AntigravityTurn {
         if let method = frame["method"] as? String {
             if let id = frame["id"] {
                 if method == "session/request_permission" || method == "requestPermission" {
-                    send(["id": id, "result": ["outcome": ["outcome": "cancelled"]]])
+                    // Some ACP versions still delegate individual decisions to the client.
+                    var outcome = ["outcome": "cancelled"]
+                    if approveAll, expected == 3, !finished, !failed, let session,
+                       let params = frame["params"] as? Object,
+                       params["sessionId"] as? String == session,
+                       let options = params["options"] as? [Object],
+                       let once = options.first(where: { $0["kind"] as? String == "allow_once" }),
+                       let option = once["optionId"] as? String, !option.isEmpty {
+                        outcome = ["outcome": "selected", "optionId": option]
+                    }
+                    send(["id": id, "result": ["outcome": outcome]])
                 } else {
                     send(["id": id, "error": ["code": -32601, "message": "Unsupported"] as Object])
                 }
