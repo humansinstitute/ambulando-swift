@@ -486,6 +486,26 @@ struct CLISDKAdapterTests {
         }
     }
 
+    @Test func subscriptionGlobAllowsOnlySelfSpawn() throws {
+        #expect(ClaudeSubscription.isolationArguments == [
+            "--setting-sources", "", "--tools", "Read,Edit,Write,Glob",
+            "--no-session-persistence", "--disable-slash-commands"
+        ])
+        // Stand in for the verified executable so we can attempt both child launches.
+        let executable = "/bin/zsh"
+        let profile = "(version 1)\n(allow default)\n" + ClaudeSubscription.processPolicy(executable: executable)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", profile, executable, "-fc", """
+            /bin/zsh -fc 'exit 0' || exit 1
+            /usr/bin/true 2>/dev/null && exit 2
+            exit 0
+            """]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
     @Test func claudeGrantedParents() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

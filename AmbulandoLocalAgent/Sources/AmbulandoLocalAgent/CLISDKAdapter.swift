@@ -158,10 +158,7 @@ public actor CLISDKAdapter {
         let args: [String]
         switch kind {
         case .claudeCode:
-            let isolation = subscription == nil ? [] : [
-                "--setting-sources", "", "--tools", "Read,Edit,Write",
-                "--no-session-persistence", "--disable-slash-commands"
-            ]
+            let isolation = subscription == nil ? [] : ClaudeSubscription.isolationArguments
             let settings = subscription == nil ? #"{"sandbox":{"enabled":false}}"#
                 : #"{"sandbox":{"enabled":false},"disableAllHooks":true,"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#
             // Claude checks Read against its working directories even under dontAsk.
@@ -239,8 +236,7 @@ public actor CLISDKAdapter {
         let target = kind == .claudeCode ? login?.trustedTarget(executable) : nil
         var profile = policy(trustedClaude: target != nil)
         if isolated != nil {
-            // Only sandbox-exec's initial exec is needed. Never pass OAuth to child tools.
-            profile += "(deny process-fork)\n(deny process-exec (require-not (literal \"\(executable)\")))\n"
+            profile += ClaudeSubscription.processPolicy(executable: executable)
         }
         let pairedNode = !bin.contains(":") && FileManager.default.isExecutableFile(atPath: bin + "/node")
         if kind == .claudeCode {

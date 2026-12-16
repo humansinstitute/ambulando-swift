@@ -4,6 +4,18 @@ import Security
 enum ClaudeSubscription {
     static let key = "CLAUDE_CODE_OAUTH_TOKEN"
 
+    static let isolationArguments = [
+        "--setting-sources", "", "--tools", "Read,Edit,Write,Glob",
+        "--no-session-persistence", "--disable-slash-commands"
+    ]
+
+    // Glob runs embedded ripgrep by spawning the same verified, write-protected
+    // binary. Only that process may fork and only that binary may execute.
+    static func processPolicy(executable: String) -> String {
+        "(deny process-fork (require-not (process-path \"\(executable)\")))\n" +
+        "(deny process-exec (require-not (literal \"\(executable)\")))\n"
+    }
+
     static func account(_ agentKey: String) -> String { "claude-subscription-" + agentKey }
 
     static func validated(_ token: String) throws -> String {
