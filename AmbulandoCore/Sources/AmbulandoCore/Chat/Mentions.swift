@@ -4,7 +4,7 @@ import Foundation
 /// record references carried by their body token only, as the web's `@` picker writes them (sol `searchMentions`):
 /// `doc`, `task`, `channel`, `scope`, and `chat` for a conversation (`<channel id>#<root message id>`, the web's FD Ref).
 public enum MentionType: String, Sendable, Codable, Hashable, CaseIterable {
-    case agent, person, doc, task, chat, channel, scope, file
+    case agent, person, doc, task, chat, channel, scope, file, routine
 
     /// A person or agent: routed to, and sent in the structured `mentions` list.
     public var isActor: Bool { self == .agent || self == .person }
@@ -20,6 +20,7 @@ public enum MentionType: String, Sendable, Codable, Hashable, CaseIterable {
         case .channel: "Channel"
         case .scope: "Scope"
         case .file: "File"
+        case .routine: "Routine"
         }
     }
 }

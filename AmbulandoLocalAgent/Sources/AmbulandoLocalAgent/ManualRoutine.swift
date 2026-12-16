@@ -45,6 +45,39 @@ struct RoutineReview: Sendable {
     }
 }
 
+struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
+    let step: String
+    let code: String
+    let message: String
+    let fatalAuthority: Bool
+
+    var errorDescription: String? { "\(step): \(message)" }
+
+    static func classify(_ error: Error, step: String) -> Self {
+        if error is CancellationError {
+            return .init(step: step, code: "cancelled", message: "Cancelled before step completed.", fatalAuthority: true)
+        }
+        if let existing = error as? RoutineStepFailure {
+            return existing
+        }
+        if let routine = error as? RoutineError {
+            let fatal: Bool = switch routine {
+            case .unsupportedAuthority, .writeUnconfirmed, .staleVersion: true
+            case .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult: false
+            }
+            return .init(step: step, code: routine.rawValue,
+                         message: SecretRedactor.redact(routine.localizedDescription), fatalAuthority: fatal)
+        }
+        if error is ScheduleRecovery {
+            return .init(step: step, code: "schedule_recovery",
+                         message: "Schedule occurrence already handled or fenced.", fatalAuthority: true)
+        }
+        let safe = SecretRedactor.redact(error.localizedDescription).trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = safe.isEmpty ? "Step execution failed." : String(safe.prefix(1000))
+        return .init(step: step, code: "step_failed", message: bounded, fatalAuthority: false)
+    }
+}
+
 /// Every adapter must verify installation-bound authority. Never fall back to chat.
 protocol ManualRoutineDriver: Sendable {
     func review() async throws -> RoutineReview
@@ -53,11 +86,40 @@ protocol ManualRoutineDriver: Sendable {
     func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data, scheduledAt: Date?) async throws
     func claim(_ consent: RoutineConsent, step: String) async throws -> RoutineAuthority.Head
     func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
+    func runAgentStep(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: RoutineDraft.Step,
+                      agent: String, inputs: Data) async throws -> RoutineResult
+    func activeLease() async -> RoutineAuthority.Head?
     // Commit only against the same current lease. No automatic replay.
     func complete(
         _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
         result: RoutineResult, finalOutputs: Data?) async throws
+    func fail(
+        _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+        failure: RoutineStepFailure) async throws
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) async
+}
+
+extension ManualRoutineDriver {
+    func runAgentStep(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: RoutineDraft.Step,
+                      agent: String, inputs: Data) async throws -> RoutineResult {
+        try await restrictedAgent(scope: scope, lease: lease, prompt: step.prompt,
+                                  inputs: inputs, permissions: step.permissions)
+    }
+
+    func activeLease() async -> RoutineAuthority.Head? { nil }
+
+    func fail(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+              failure: RoutineStepFailure) async throws {
+        if case let .leased(_, occurrence, _) = lease {
+            await interrupted(scope, occurrence: occurrence, step: step)
+        }
+    }
+}
+
+private struct RoutineStepWrappedError: Error {
+    let step: String
+    let lease: RoutineAuthority.Head?
+    let underlying: Error
 }
 
 struct ManualRoutine: Sendable {
@@ -84,15 +146,15 @@ struct ManualRoutine: Sendable {
         if let ledger = driver as? LedgerRoutineDriver {
             guard plan.order.allSatisfy({ step in
                 if step.functionSource != nil || step.action != nil { return true }
-                return step.permissions.isEmpty && step.provider == ledger.provider
+                return step.permissions.isEmpty && (ledger.supportsPerStepAgent || step.provider == ledger.provider)
             }) else { throw RoutineError.unsupportedAuthority }
         }
         var results = [String: RoutineResult]()
-        func mapped(_ mapping: [String: String]) throws -> Data {
+        func mapped(_ mapping: [String: String], using completed: [String: RoutineResult]) throws -> Data {
             let fields: RoutineObject = try mapping.mapValues { path in
                 let parts = path.components(separatedBy: ".")
                 guard parts.count == 2 else { throw RoutineError.invalidMapping }
-                let source = try parts[0] == "input" ? values : results[parts[0]]?.fields()
+                let source = try parts[0] == "input" ? values : completed[parts[0]]?.fields()
                 guard let value = source?[parts[1]] else { throw RoutineError.invalidMapping }
                 return value
             }
@@ -100,9 +162,17 @@ struct ManualRoutine: Sendable {
             guard data.count <= 65536 else { throw RoutineError.invalidMapping }
             return data
         }
-        func verify() async throws {
+        @Sendable func verify() async throws {
             try Task.checkCancellation()
             try await driver.review().verify(plan, expected: scope, localDevice: localDevice)
+        }
+        @Sendable func checkLease(_ fallback: RoutineAuthority.Head, occurrence: String) async throws -> RoutineAuthority.Head {
+            let live = await driver.activeLease() ?? fallback
+            guard case .leased(let previous, let active, let expires) = live,
+                isLowercaseUUID(previous), active == occurrence,
+                expires > Int64(Date().timeIntervalSince1970)
+            else { throw RoutineError.unsupportedAuthority }
+            return live
         }
         try await verify()
         let key = [scope.origin, scope.service, scope.workspace, scope.app, scope.channel, scope.routine]
@@ -119,57 +189,114 @@ struct ManualRoutine: Sendable {
             try await driver.begin(scope, occurrence: occurrence, inputs: inputs, scheduledAt: scheduledAt)
         }
         guard isLowercaseUUID(occurrence) else { throw RoutineError.unsupportedAuthority }
-        for step in plan.order {
-            do {
-                let arguments = try mapped(step.inputs)
-                let ticket = AgentCapacityPool.Ticket(
-                    lane: [
-                        scope.origin, scope.workspace, scope.app,
-                        scope.executor, scope.channel, scope.routine, occurrence,
-                    ], interactive: false,
-                    created: Date().timeIntervalSince1970)
-                let waiting = step.action?.kind == .trigger_routine
-                if !waiting { try pool.submitRoutine(ticket, function: step.functionSource != nil) }
-                defer { if !waiting { pool.finish(ticket) } }
-                var permits = ticket.signal.stream.makeAsyncIterator()
-                if !waiting { guard await permits.next() != nil else { throw CancellationError() } }
-                try await verify()
-                let lease = try await driver.claim(
-                    .init(scope: scope, operation: .claim, occurrence: occurrence), step: step.key)
-                func checkLease() throws {
-                    guard case .leased(let previous, let active, let expires) = lease,
-                        isLowercaseUUID(previous), active == occurrence,
-                        expires > Int64(Date().timeIntervalSince1970)
-                    else { throw RoutineError.unsupportedAuthority }
-                }
-                try await verify()
-                try checkLease()
-                let result: RoutineResult
-                if let action = step.action {
-                    result = try await perform(action, step: step.key, inputs: arguments, lease: lease,
-                                               ancestors: invocation?.ancestors ?? [], occurrence: occurrence)
-                } else if let source = step.functionSource {
-                    result = try await fx.execute(source, inputs: arguments, driver: driver,
-                        scope: scope, lease: lease, step: step.key) {
-                        try await verify()
-                        try checkLease()
+
+        var remaining = plan.order
+        var inFlight = Set<String>()
+        var latestLease: RoutineAuthority.Head?
+        let ancestors = invocation?.ancestors ?? []
+
+        do {
+            return try await withThrowingTaskGroup(of: (String, RoutineResult, RoutineAuthority.Head).self) { group in
+                func enqueueReady() throws {
+                    let ready = remaining.filter { step in
+                        !inFlight.contains(step.key) && step.dependencies.allSatisfy { results[$0] != nil }
                     }
-                } else {
-                    result = try await driver.restrictedAgent(scope: scope, lease: lease,
-                        prompt: step.prompt, inputs: arguments, permissions: step.permissions)
+                    for step in ready {
+                        inFlight.insert(step.key)
+                        let arguments: Data
+                        do {
+                            arguments = try mapped(step.inputs, using: results)
+                        } catch {
+                            throw RoutineStepWrappedError(step: step.key, lease: latestLease, underlying: error)
+                        }
+                        let stepAgent = plan.effectiveAgent(for: step)
+                        group.addTask {
+                            var claimedLease: RoutineAuthority.Head?
+                            do {
+                                let ticket = AgentCapacityPool.Ticket(
+                                    lane: [
+                                        scope.origin, scope.workspace, scope.app,
+                                        stepAgent, scope.channel, scope.routine, occurrence, step.key,
+                                    ], interactive: false,
+                                    created: Date().timeIntervalSince1970)
+                                let waiting = step.action?.kind == .trigger_routine
+                                if !waiting { try pool.submitRoutine(ticket, function: step.functionSource != nil) }
+                                defer { if !waiting { pool.finish(ticket) } }
+                                var permits = ticket.signal.stream.makeAsyncIterator()
+                                if !waiting { guard await permits.next() != nil else { throw CancellationError() } }
+                                try await verify()
+                                let lease = try await driver.claim(
+                                    .init(scope: scope, operation: .claim, occurrence: occurrence), step: step.key)
+                                claimedLease = lease
+                                try await verify()
+                                let active = try await checkLease(lease, occurrence: occurrence)
+                                claimedLease = active
+                                let result: RoutineResult
+                                if let action = step.action {
+                                    result = try await perform(action, step: step.key, inputs: arguments, lease: active,
+                                                               ancestors: ancestors, occurrence: occurrence)
+                                } else if let source = step.functionSource {
+                                    result = try await fx.execute(source, inputs: arguments, driver: driver,
+                                        scope: scope, lease: active, step: step.key) {
+                                        try await verify()
+                                        _ = try await checkLease(active, occurrence: occurrence)
+                                    }
+                                } else {
+                                    result = try await driver.runAgentStep(scope: scope, lease: active,
+                                        step: step, agent: stepAgent, inputs: arguments)
+                                }
+                                _ = try result.fields()
+                                let refreshed = try await checkLease(active, occurrence: occurrence)
+                                return (step.key, result, refreshed)
+                            } catch {
+                                throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
+                            }
+                        }
+                    }
                 }
-                _ = try result.fields()
-                results[step.key] = result
-                let final = try results.count == plan.order.count ? mapped(plan.draft.outputs) : nil
-                try await verify()
-                try checkLease()
-                try await driver.complete(scope, lease: lease, step: step.key, result: result, finalOutputs: final)
-                if let final { return final }
-            } catch {
-                await driver.interrupted(scope, occurrence: occurrence, step: step.key)
-                throw error
+
+                try enqueueReady()
+                while !inFlight.isEmpty {
+                    do {
+                        guard let (stepKey, result, stepLease) = try await group.next() else { break }
+                        inFlight.remove(stepKey)
+                        remaining.removeAll { $0.key == stepKey }
+                        results[stepKey] = result
+                        latestLease = stepLease
+                        do {
+                            let final = try results.count == plan.order.count ? mapped(plan.draft.outputs, using: results) : nil
+                            try await verify()
+                            let live = try await checkLease(stepLease, occurrence: occurrence)
+                            latestLease = live
+                            try await driver.complete(scope, lease: live, step: stepKey, result: result, finalOutputs: final)
+                            if let final { return final }
+                            try enqueueReady()
+                        } catch {
+                            throw RoutineStepWrappedError(step: stepKey, lease: latestLease, underlying: error)
+                        }
+                    } catch {
+                        group.cancelAll()
+                        while (try? await group.next()) != nil {}
+                        throw error
+                    }
+                }
+                throw RoutineError.invalidDefinition
             }
+        } catch let wrapped as RoutineStepWrappedError {
+            let failure = RoutineStepFailure.classify(wrapped.underlying, step: wrapped.step)
+            let candidateLease = await driver.activeLease() ?? wrapped.lease ?? latestLease
+            if !failure.fatalAuthority, let candidateLease {
+                do {
+                    try await verify()
+                    let live = try await checkLease(candidateLease, occurrence: occurrence)
+                    try await driver.fail(scope, lease: live, step: wrapped.step, failure: failure)
+                } catch {
+                    await driver.interrupted(scope, occurrence: occurrence, step: wrapped.step)
+                }
+            } else {
+                await driver.interrupted(scope, occurrence: occurrence, step: wrapped.step)
+            }
+            throw wrapped.underlying
         }
-        throw RoutineError.invalidDefinition
     }
 }

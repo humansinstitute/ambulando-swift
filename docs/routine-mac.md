@@ -55,13 +55,20 @@ remain in history. No local schedule change revokes a server binding.
 
 ## Roles and first run
 
-1. Configure a local Pi agent on the assigned Mac with an approved OpenRouter
-   provider and workspace access. In **Routines → Overview → New Routine**,
-   select the destination, enrolled machine, agent and optional saved channel
-   input. Choose a daily schedule if needed. **Review in chat** prepares an
-   unsent request in that channel. Check the draft before sending. For a
-   simple test ask the agent to return a greeting with data `hello` and
-   add an Fx uppercase step mapping the greeting data to `answer`.
+1. Set up each local agent the Routine uses on the assigned Mac, with workspace
+   access and any folder or tool grants it needs. In **Routines → Overview →
+   New Routine**, the visual builder asks for a name, channel, enrolled Routine
+   Device, schedule (daily 06:00 in this Mac's timezone by default) and the
+   first agent's opening prompt. **Add step** offers **Agent**; **Function** is
+   shown as coming soon. Each step picks its own agent. Select an earlier
+   step's **Final reply** (`<step>.result`) to pass it on. Several steps
+   receiving the same reply run in parallel. A step selecting several replies
+   waits for all of them (a join). Validation blocks cycles, broken references
+   and unsupported kinds. The preview shows the waves and resolved inputs.
+   **Save & propose** writes the canonical edition in one atomic batch and
+   returns `@[Name](mention:routine:<id>)`. Editing saves a new version and
+   keeps unknown configuration keys and triggers. The same definitions are
+   written by the agent CLI.
 2. A channel custodian opens the proposal and uses **Reviewer access** to
    grant review to another human with channel access. The server requires an
    independent reviewer. A personal workspace without one needs another
@@ -70,18 +77,25 @@ remain in history. No local schedule change revokes a server binding.
    digest, permissions, effects and mappings, then selects **Approve Routine**.
    The custodian refreshes and selects **Assign approved edition**. This
    operation requires explicit confirmation of any previous assignment.
-4. On the assigned Mac select **Run once** with `{}`. Expect a verified stored
-   answer of `HELLO`. Refresh **Recent Runs** and expand the entry. Confirm
-   both step results, the mapped output and the occurrence after reopening.
+4. On the assigned Mac select **Test run** with `{}`. The Routine's history
+   lists every step with its agent, final reply or error. A failed step is
+   recorded with `failed_step`, `error` and `error_code`; later joins do not
+   start. Confirm the results again after reopening.
    If unconfirmed, check history before retrying. A second manual launch
    is a new request. A failed or expired claim needs custodian reconciliation.
 
 ## Supported bounds
 
-- Tool-free Pi uses the configured OpenRouter model. Managed relay and CLI
-  providers cannot be substituted. Explicit `provider: "apple_on_device"` on
-  an agent step selects Foundation Models on macOS 26 with Apple Intelligence
-  available. A model must return just a JSON object with `result` and `data`.
+- Each Agent step runs on the local agent named by its `config_json.agent`,
+  through that agent's own enabled binding for the same workspace, app and
+  trusted owner. The first agent step's agent must be the approved executor.
+  A missing, stopped or unbound agent fails the run before it starts.
+- Agent steps run as real local sessions (CLI, OpenRouter Pi or managed relay)
+  limited to that agent's existing explicit folder, internet and unattended-tool
+  grants. An agent without folder grants stays tool-free. Mapped inputs are
+  passed as data. The final reply becomes `<step>.result`; a JSON object with
+  `result` and `data` is still accepted. Explicit
+  `provider: "apple_on_device"` selects Foundation Models on macOS 26.
 - A read action has `kind`, target UUID, positive row `revision`, optional
   `whenTrue` boolean input name and exactly the matching permission
   (`document.read`, `html_artefact.read`, `napplet.read` or `file_data.read`).
@@ -105,7 +119,11 @@ remain in history. No local schedule change revokes a server binding.
   actor UUID. The caller uses its own signed admission with a stable source
   UUID. The executor reads pending admissions. The server deduplicates
   occurrences across restarts. A watch checks every 30 seconds.
-- The live adapter uses one short lease per run, no automatic renewal, a
-  120-second service timeout and a 64 KiB inline result ceiling. A missing
+- **Disable Routine** sets the workspace `routines.state` to `paused` from any
+  client. Agent Host schedules stay installed and skip their slots while paused
+  (status "Paused in workspace"); **Enable Routine** resumes them. Skipped
+  slots are not caught up later.
+- The live adapter uses one lease per run, renewed while steps run, and a
+  64 KiB inline result ceiling. A missing
   grant, revoked binding, changed edition or uncertain result fails closed.
   There is no automatic failover. Use a new approved edition for changes.

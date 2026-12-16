@@ -292,6 +292,16 @@ and device-signed execution. Android, iPhone and web need separate client
 implementation and validation. Existing channel bindings and history retain
 their original identities. See [Mac setup](routine-mac.md).
 
+## Visual Routine builder and multi-agent runs (Mac 324)
+
+Mac replaces the chat prompt generator with a native builder (Add step: Agent;
+Function coming soon), per-step agents, parallel recipients, joins, validation,
+flow and resolved-input preview, save/edit, enable/disable, test run and per-step
+run history. `mention:routine:<id>` opens the Routine. Editions match the shared
+canonical v6 fixture used by the agent CLI and Android. Approval rules are
+unchanged: the author cannot approve their own edition. Android follows on its own
+task. iPhone and web are pending parity.
+
 ## CLI host bridge for local agents (Mac 321)
 
 Installed CLI jobs started by Mac Agent Host can let the standalone `ambulando-cli`

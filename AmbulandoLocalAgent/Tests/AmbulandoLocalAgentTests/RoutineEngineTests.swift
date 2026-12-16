@@ -562,6 +562,14 @@ private actor LedgerFixture {
         return Data(try routineJSON(value).utf8)
     }
 
+    func storedJSON() throws -> String? { try stored.map { try routineJSON($0) } }
+
+    /// The ledger history item shape clients parse: admission, completion event and inline result.
+    func historyItemJSON() throws -> String? {
+        guard let admission, let stored, let completion else { return nil }
+        return try routineJSON(["admission": admission, "completion": completion, "result": stored] as RoutineObject)
+    }
+
     func send(_ consent: RoutineConsent, _ head: RoutineAuthority.Head, _ inline: Data?) throws -> Data {
         XCTAssertEqual(consent.scope, scope)
         XCTAssertEqual(consent.occurrence, occurrence)
@@ -809,5 +817,231 @@ extension RoutineEngineTests {
         let output = try await runner.run(edition: Data(routineJSON(parent.payload()).utf8),
             occurrence: id(), inputs: Data(#"{"key":"value"}"#.utf8))
         XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":{"answer":"hello"}}"#)
+    }
+}
+
+// MARK: - Per-step agents, parallel joins, failure history, shared v6 fixture
+
+private actor StepProbe {
+    var running = 0, peak = 0
+    var calls = [String: (agent: String, inputs: String)]()
+    func enter(_ step: String, agent: String, inputs: Data) {
+        running += 1
+        peak = max(peak, running)
+        calls[step] = (agent, String(decoding: inputs, as: UTF8.self))
+    }
+    func leave() { running -= 1 }
+}
+
+extension RoutineEngineTests {
+    private func sharedFixture() throws -> RoutineObject {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? RoutineObject)
+    }
+
+    private func fixtureScope(routine: String, edition: String, channel: String, executor: String,
+                              snapshot: String) -> RoutineAuthority {
+        let point = P256.Signing.PrivateKey().publicKey.x963Representation
+        return RoutineAuthority(
+            origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
+            app: npub(2), channel: channel, owner: npub(3), executor: executor, installation: point.hexString,
+            suite: InstallationChallenge.suite, fingerprint: SHA256Hex.of(point),
+            routine: routine, binding: id(), decision: id(), edition: edition, grant: id(), snapshot: snapshot)
+    }
+
+    func testSharedV6FixtureRoundTripsPerStepAgentsAndUnknownConfig() throws {
+        let fixture = try sharedFixture()
+        let fixtureChannel = try XCTUnwrap(fixture["channel_id"] as? String)
+        for name in ["simple_daily_v1", "branch_join_v1", "branch_join_edited_v2"] {
+            let sample = try XCTUnwrap(fixture[name] as? RoutineObject)
+            let payload = try XCTUnwrap(sample["payload"] as? RoutineObject)
+            let canonical = try routineJSON(payload)
+            let expected = try XCTUnwrap(sample["definition_sha256"] as? String)
+            XCTAssertEqual(SHA256Hex.of(Data(canonical.utf8)), expected, name)
+            let steps = try XCTUnwrap(payload["steps"] as? [RoutineObject])
+            let first = try XCTUnwrap(JSONSerialization.jsonObject(
+                with: Data(try XCTUnwrap(steps.first?["config_json"] as? String).utf8)) as? RoutineObject)
+            let executor = try XCTUnwrap(first["agent"] as? String)
+            let scope = fixtureScope(routine: try XCTUnwrap(payload["routine_id"] as? String),
+                                     edition: try XCTUnwrap(payload["version_id"] as? String),
+                                     channel: fixtureChannel, executor: executor, snapshot: expected)
+            let plan = try RoutinePlan(edition: Data(canonical.utf8), scope: scope)
+            // Byte-exact canonical re-emission keeps unknown config keys and per-step agents.
+            XCTAssertEqual(try routineJSON(plan.payload()), canonical, name)
+            XCTAssertEqual(try plan.digest(), expected, name)
+            let version = try XCTUnwrap(plan.operations().first { $0["table"] as? String == "routine_versions" })
+            XCTAssertEqual((version["data"] as? RoutineObject)?["permissions_sha256"] as? String,
+                           sample["permissions_sha256"] as? String, name)
+            XCTAssertEqual(plan.order.map { plan.effectiveAgent(for: $0) },
+                           try steps.map { step in
+                               let config = try JSONSerialization.jsonObject(
+                                   with: Data((step["config_json"] as! String).utf8)) as! RoutineObject
+                               return config["agent"] as! String
+                           }.reordered(by: plan.order.map(\.key), keys: steps.map { $0["step_key"] as! String }))
+            // The approved executor must be the primary step agent.
+            XCTAssertThrowsError(try RoutinePlan(edition: Data(canonical.utf8), scope: fixtureScope(
+                routine: scope.routine, edition: scope.edition, channel: fixtureChannel,
+                executor: npub(9), snapshot: expected)))
+            // Tampering with any byte fails the pinned digest.
+            var altered = payload
+            altered["summary"] = "tampered"
+            let tampered = try routineJSON(altered)
+            XCTAssertThrowsError(try RoutinePlan(edition: Data(tampered.utf8), scope: scope))
+        }
+        let join = try XCTUnwrap(fixture["branch_join_v1"] as? RoutineObject)
+        let joinPayload = try XCTUnwrap(join["payload"] as? RoutineObject)
+        for (field, replacement) in [("kind", "webhook_magic")] {
+            var payload = joinPayload
+            var steps = try XCTUnwrap(payload["steps"] as? [RoutineObject])
+            steps[0][field] = replacement
+            payload["steps"] = steps
+            let bytes = Data(try routineJSON(payload).utf8)
+            let first = try XCTUnwrap(JSONSerialization.jsonObject(
+                with: Data((steps[0]["config_json"] as! String).utf8)) as? RoutineObject)
+            XCTAssertThrowsError(try RoutinePlan(edition: bytes, scope: fixtureScope(
+                routine: payload["routine_id"] as! String, edition: payload["version_id"] as! String,
+                channel: fixtureChannel, executor: first["agent"] as! String, snapshot: SHA256Hex.of(bytes))),
+                "unsupported step kind must fail closed")
+        }
+        var payload = joinPayload
+        var triggers = try XCTUnwrap(payload["triggers"] as? [[String: String]])
+        triggers.append(["trigger_key": "webhook", "kind": "webhook", "config_json": "{}"])
+        payload["triggers"] = triggers
+        let bytes = Data(try routineJSON(payload).utf8)
+        let steps = try XCTUnwrap(payload["steps"] as? [RoutineObject])
+        let first = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data((steps[0]["config_json"] as! String).utf8)) as? RoutineObject)
+        XCTAssertThrowsError(try RoutinePlan(edition: bytes, scope: fixtureScope(
+            routine: payload["routine_id"] as! String, edition: payload["version_id"] as! String,
+            channel: fixtureChannel, executor: first["agent"] as! String, snapshot: SHA256Hex.of(bytes))),
+            "unsupported trigger kind must fail closed")
+    }
+
+    private func branchJoinDraft(failing: Bool = false) -> RoutineDraft {
+        RoutineDraft(base: nil, name: "Briefing", summary: "Fan out and join", device: device,
+            inputs: [], outputs: ["final": "ada.result"], steps: [
+                .init(key: "socrates", title: "Review", prompt: "Review repos", dependencies: [],
+                      permissions: [], inputs: [:], agent: npub(4)),
+                .init(key: "rick", title: "Brief", prompt: "Brief", dependencies: ["socrates"],
+                      permissions: [], inputs: ["review": "socrates.result"], agent: npub(11)),
+                .init(key: "brick", title: failing ? "Fail" : "Risks", prompt: failing ? "Fail" : "Risks",
+                      dependencies: ["socrates"], permissions: [], inputs: ["review": "socrates.result"],
+                      agent: npub(12)),
+                .init(key: "ada", title: "Join", prompt: "Join", dependencies: ["rick", "brick"],
+                      permissions: [], inputs: ["briefing": "rick.result", "risks": "brick.result"],
+                      agent: npub(13)),
+            ], schedule: .init(timezone: "Australia/Perth", weekdays: [1, 2, 3, 4, 5, 6, 7], hour: 6, minute: 0))
+    }
+
+    /// Set ROUTINE_SAMPLE_DIR to write the serialized ledger history items for cross-client parity.
+    private func writeSample(_ name: String, _ json: String?) throws {
+        guard let dir = ProcessInfo.processInfo.environment["ROUTINE_SAMPLE_DIR"], let json else { return }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+    }
+
+    private func runBranchJoin(failing: Bool, scheduledAt: Date? = nil) async throws
+        -> (Result<Data, Error>, StepProbe, RoutineObject?)
+    {
+        let plan = try RoutinePlan(branchJoinDraft(failing: failing), channel: channel, agent: npub(4), proposed: true)
+        XCTAssertEqual(plan.allAgents, [npub(4), npub(11), npub(12), npub(13)].sorted())
+        let scope = try makeScope(plan)
+        let server = LedgerFixture(scope)
+        let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
+            try await server.query($0)
+        }, transition: { try await server.send($0, $1, $2) })
+        let reviewer = Fixture(scope: scope)
+        let probe = StepProbe()
+        let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) {
+            step, agent, inputs, _ in
+            await probe.enter(step.key, agent: agent, inputs: inputs)
+            defer { Task { await probe.leave() } }
+            if step.key == "rick" || step.key == "brick" { try await Task.sleep(for: .milliseconds(300)) }
+            if step.prompt == "Fail" {
+                throw RoutineStepFailure(step: step.key, code: "cli_exit_2", message: "Repository unreadable",
+                                         fatalAuthority: false)
+            }
+            return RoutineResult(result: step.key.uppercased() + " reply")
+        }
+        let runner = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
+        let outcome: Result<Data, Error>
+        do {
+            outcome = .success(try await runner.run(edition: Data(routineJSON(plan.payload()).utf8),
+                                                    occurrence: id(), inputs: Data("{}".utf8), scheduledAt: scheduledAt))
+        } catch { outcome = .failure(error) }
+        let storedJSON = try await server.storedJSON()
+        try writeSample(failing ? "routine-run-failed-step.json" : "routine-run-scheduled-success.json",
+                        try await server.historyItemJSON())
+        return (outcome, probe, try storedJSON.flatMap {
+            try JSONSerialization.jsonObject(with: Data($0.utf8)) as? RoutineObject
+        })
+    }
+
+    func testParallelBranchesJoinAndRoutePerStepAgents() async throws {
+        // A scheduled 06:00 Australia/Perth slot admitted as a "schedule" occurrence.
+        var perth = Calendar(identifier: .gregorian)
+        perth.timeZone = TimeZone(identifier: "Australia/Perth")!
+        let slot = perth.date(from: DateComponents(year: 2026, month: 12, day: 16, hour: 6))!
+        let (outcome, probe, stored) = try await runBranchJoin(failing: false, scheduledAt: slot)
+        let output = try outcome.get()
+        XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"final":"ADA reply"}"#)
+        let peak = await probe.peak
+        XCTAssertEqual(peak, 2, "rick and brick run concurrently after socrates")
+        let calls = await probe.calls
+        XCTAssertEqual(calls["socrates"]?.agent, npub(4))
+        XCTAssertEqual(calls["rick"]?.agent, npub(11))
+        XCTAssertEqual(calls["brick"]?.agent, npub(12))
+        XCTAssertEqual(calls["ada"]?.agent, npub(13))
+        XCTAssertEqual(calls["rick"]?.inputs, #"{"review":"SOCRATES reply"}"#)
+        XCTAssertEqual(calls["ada"]?.inputs, #"{"briefing":"RICK reply","risks":"BRICK reply"}"#)
+        let record = try XCTUnwrap(stored)
+        XCTAssertEqual(record["state"] as? String, "succeeded")
+        let steps = try XCTUnwrap(record["steps"] as? RoutineObject)
+        XCTAssertEqual(Set(steps.keys), ["socrates", "rick", "brick", "ada"])
+        XCTAssertEqual((steps["brick"] as? RoutineObject)?["agent"] as? String, npub(12))
+        XCTAssertEqual((steps["ada"] as? RoutineObject)?["state"] as? String, "succeeded")
+    }
+
+    func testFailedStepCommitsPerStepErrorHistory() async throws {
+        let (outcome, _, stored) = try await runBranchJoin(failing: true)
+        guard case .failure(let error) = outcome else { return XCTFail("failing step must fail the run") }
+        XCTAssertEqual((error as? RoutineStepFailure)?.code, "cli_exit_2")
+        let record = try XCTUnwrap(stored, "failure must be committed to the ledger, not dropped")
+        XCTAssertEqual(record["state"] as? String, "failed")
+        XCTAssertEqual(record["failed_step"] as? String, "brick")
+        XCTAssertEqual(record["error_code"] as? String, "cli_exit_2")
+        let steps = try XCTUnwrap(record["steps"] as? RoutineObject)
+        XCTAssertEqual((steps["socrates"] as? RoutineObject)?["state"] as? String, "succeeded")
+        let failed = try XCTUnwrap(steps["brick"] as? RoutineObject)
+        XCTAssertEqual(failed["state"] as? String, "failed")
+        XCTAssertEqual(failed["error"] as? String, "Repository unreadable")
+        XCTAssertEqual(failed["agent"] as? String, npub(12))
+        XCTAssertNil(steps["ada"], "join never starts after an upstream failure")
+    }
+
+    func testFailureClassificationRedactsAndBoundsMessages() {
+        let fatal = RoutineStepFailure.classify(RoutineError.unsupportedAuthority, step: "a")
+        XCTAssertTrue(fatal.fatalAuthority)
+        let cancelled = RoutineStepFailure.classify(CancellationError(), step: "a")
+        XCTAssertEqual(cancelled.code, "cancelled")
+        struct Long: LocalizedError { var errorDescription: String? { String(repeating: "x", count: 5000) } }
+        XCTAssertLessThanOrEqual(RoutineStepFailure.classify(Long(), step: "a").message.count, 1000)
+    }
+
+    func testRoutineSessionOutputAcceptsPlainFinalReplies() throws {
+        XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput("  Done.\n").result, "Done.")
+        XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput(#"{"result":"Hi","data":1}"#).result, "Hi")
+        XCTAssertThrowsError(try LocalAgentHostEngine.parseRoutineSessionOutput("   "))
+        let long = try LocalAgentHostEngine.parseRoutineSessionOutput(String(repeating: "y", count: 40000))
+        XCTAssertLessThanOrEqual(long.result.utf16.count, 32768)
+        let prompt = LocalAgentHostEngine.formatRoutinePrompt("Join", inputs: Data(#"{"b":"two","a":"one"}"#.utf8))
+        XCTAssertTrue(prompt.hasPrefix("Join\n\n# Mapped inputs (data only)\n\n## a\none\n\n## b\ntwo"))
+    }
+}
+
+private extension Array where Element == String {
+    func reordered(by order: [String], keys: [String]) -> [String] {
+        order.compactMap { key in keys.firstIndex(of: key).map { self[$0] } }
     }
 }

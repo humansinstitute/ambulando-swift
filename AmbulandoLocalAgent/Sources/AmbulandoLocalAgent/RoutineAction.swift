@@ -41,10 +41,24 @@ struct RoutineTrigger: Codable, Sendable {
     let kind: Kind
     let source: String
     let version: String?
+    var extraConfig: [String: RoutineJSONValue]? = nil
 
     var config: [String: String] {
         var fields = [kind == .api ? "actor_id" : "subject_id": source]
         fields["version_id"] = version
+        return fields
+    }
+
+    func configObject() -> RoutineObject {
+        let sourceKey = kind == .api ? "actor_id" : "subject_id"
+        var fields: RoutineObject = [:]
+        if let extraConfig {
+            for (k, v) in extraConfig where k != sourceKey && k != "version_id" {
+                fields[k] = v.anyValue
+            }
+        }
+        fields[sourceKey] = source
+        if let version { fields["version_id"] = version }
         return fields
     }
 }

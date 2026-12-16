@@ -64,7 +64,12 @@ enum WorkRoute: Hashable {
 @Observable
 final class AppModel {
     #if os(macOS)
+    struct RoutineLinkTarget: Equatable, Sendable {
+        let workspaceId: String
+        let routineId: String
+    }
     var routineDraft: (WorkspaceBoundary, ChatTarget, String)?
+    var pendingRoutineTarget: RoutineLinkTarget?
     #endif
     #if os(macOS)
     let dataRefresh = MacDataRefresh()
@@ -117,6 +122,7 @@ final class AppModel {
                 chiefOfStaffModels = [:]
             }
             clearFileNappletForContextLoss()
+            clearMacRoutineTarget()
             wikiContextEpoch &+= 1
             // window.nostr follows the identity: locking cancels and refuses every request; removing it forgets sites.
             if identity.npub != oldValue.npub { taskListFilter = ""; browser.accountChanged() }
@@ -138,10 +144,16 @@ final class AppModel {
     /// Why an existing identity cannot be opened (sealed while the iPhone is locked, or a damaged file).
     private(set) var vaultProblem: VaultReadProblem?
     private(set) var connection: ConnectionRecord? {
-        didSet { if connection != oldValue { taskListFilter = ""; clearFileNappletForContextLoss(); wikiContextEpoch &+= 1 } }
+        didSet { if connection != oldValue { taskListFilter = ""; clearFileNappletForContextLoss(); clearMacRoutineTarget(); wikiContextEpoch &+= 1 } }
     }
     private(set) var selectedWorkspaceId: String? {
-        didSet { if selectedWorkspaceId != oldValue { taskListFilter = ""; searchPath = nil; chatInboxRoute = nil; clearFileNappletForContextLoss(); wikiContextEpoch &+= 1 } }
+        didSet { if selectedWorkspaceId != oldValue { taskListFilter = ""; searchPath = nil; chatInboxRoute = nil; clearFileNappletForContextLoss(); clearMacRoutineTarget(); wikiContextEpoch &+= 1 } }
+    }
+
+    private func clearMacRoutineTarget() {
+        #if os(macOS)
+        pendingRoutineTarget = nil
+        #endif
     }
     /// Invalidates delayed wiki navigation even when an account/workspace switches away and back during a wait.
     @ObservationIgnored private(set) var wikiContextEpoch = 0 {

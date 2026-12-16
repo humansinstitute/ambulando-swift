@@ -83,7 +83,7 @@ extension RoutineAuthority {
     }
 }
 
-enum ScheduleRecovery: Error { case completed, fenced }
+enum ScheduleRecovery: Error { case completed, fenced, paused }
 
 struct RoutineLedger: Sendable {
     let scope: RoutineAuthority
@@ -147,16 +147,24 @@ struct RoutineLedger: Sendable {
 }
 
 /// One instance per run. Intermediate steps stay private until the single
-/// signed completion commits their outputs together.
+/// signed completion commits their outputs (or terminal step failure) together.
 actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDriver {
+    typealias StepAgentHandler = @Sendable (RoutineDraft.Step, String, Data, String) async throws -> RoutineResult
+
     let ledger: RoutineLedger
     let authority: @Sendable () async throws -> RoutineReview
     let provider: String?
-    let agent: @Sendable (String, Data) async throws -> RoutineResult
+    let supportsPerStepAgent: Bool
+    private let legacyAgent: (@Sendable (String, Data) async throws -> RoutineResult)?
+    private let stepAgent: StepAgentHandler?
     let actions: (any RoutineActionDriver)?
     private var occurrence: String?
     private var lease: RoutineAuthority.Head?
+    private var claiming: Task<RoutineAuthority.Head, Error>?
+    private var renewing: Task<Void, Never>?
+    private var renewalLoop: Task<Void, Never>?
     private var outputs: [String: RoutineResult] = [:]
+    private var stepAgents: [String: String] = [:]
     private var started = false
     private var ended = false
 
@@ -167,7 +175,36 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         self.authority = authority
         self.actions = actions
         self.provider = provider
-        self.agent = agent
+        self.supportsPerStepAgent = false
+        self.legacyAgent = agent
+        self.stepAgent = nil
+    }
+
+    init(ledger: RoutineLedger, authority: @escaping @Sendable () async throws -> RoutineReview,
+         actions: (any RoutineActionDriver)? = nil,
+         stepAgent: @escaping StepAgentHandler) {
+        self.ledger = ledger
+        self.authority = authority
+        self.actions = actions
+        self.provider = nil
+        self.supportsPerStepAgent = true
+        self.legacyAgent = nil
+        self.stepAgent = stepAgent
+    }
+
+    deinit {
+        renewalLoop?.cancel()
+        renewing?.cancel()
+    }
+
+    func activeLease() -> RoutineAuthority.Head? { lease }
+
+    private func sameOccurrence(_ candidate: RoutineAuthority.Head) -> Bool {
+        guard case let .leased(_, active, _) = lease,
+              case let .leased(_, requested, _) = candidate,
+              let occurrence, active == occurrence, requested == occurrence
+        else { return false }
+        return true
     }
 
     func review() async throws -> RoutineReview {
@@ -216,51 +253,135 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         guard consent.scope == ledger.scope, consent.occurrence == occurrence,
               consent.operation == .claim, !ended else { throw RoutineError.unsupportedAuthority }
         if let lease { return lease }
-        let head = try await ledger.head()
-        guard case .ready = head else { throw RoutineError.unsupportedAuthority }
-        let event = try await ledger.transition(consent, head, nil)
-        let active = try await ledger.head()
-        guard case let .leased(previous, id, _) = active, id == occurrence,
-              let reply = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
-              reply["id"] as? String == previous else { throw RoutineError.writeUnconfirmed }
+        if let pending = claiming { return try await pending.value }
+        let task = Task<RoutineAuthority.Head, Error> {
+            let head = try await ledger.head()
+            guard case .ready = head else { throw RoutineError.unsupportedAuthority }
+            let event = try await ledger.transition(consent, head, nil)
+            let active = try await ledger.head()
+            guard case let .leased(previous, id, _) = active, id == occurrence,
+                  let reply = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
+                  reply["id"] as? String == previous else { throw RoutineError.writeUnconfirmed }
+            return active
+        }
+        claiming = task
+        defer { claiming = nil }
+        let active = try await task.value
         lease = active
+        startLeaseHeartbeat()
         return active
+    }
+
+    private func startLeaseHeartbeat() {
+        guard renewalLoop == nil else { return }
+        renewalLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delay = await self.nextRenewalDelay()
+                guard let delay else { return }
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                await self.renewIfNeeded()
+            }
+        }
+    }
+
+    private func nextRenewalDelay() -> Int64? {
+        guard !ended, case let .leased(_, _, expires) = lease else { return nil }
+        let remaining = expires - Int64(Date().timeIntervalSince1970)
+        guard remaining > 0 else { return nil }
+        return remaining > 45 ? min(remaining - 45, 10) : 0
+    }
+
+    private func renewIfNeeded() async {
+        guard !ended, renewing == nil, let occurrence, case let .leased(_, active, expires) = lease,
+              active == occurrence else { return }
+        let remaining = expires - Int64(Date().timeIntervalSince1970)
+        guard remaining > 0, remaining <= 45 else { return }
+        let currentLease = lease!
+        let task = Task<Void, Never> { [ledger, authority] in
+            do {
+                _ = try await authority()
+                let consent = RoutineConsent(scope: ledger.scope, operation: .renew, occurrence: occurrence)
+                let event = try await ledger.transition(consent, currentLease, nil)
+                let refreshed = try await ledger.head()
+                if case let .leased(previous, id, newExpires) = refreshed, id == occurrence,
+                   newExpires > expires,
+                   let reply = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
+                   reply["id"] as? String == previous {
+                    self.acceptRenewedLease(refreshed, expected: currentLease)
+                }
+            } catch {
+                // Leave lease untouched; subsequent verify/checkLease fails closed if expired.
+            }
+        }
+        renewing = task
+        await task.value
+        renewing = nil
+    }
+
+    private func acceptRenewedLease(_ refreshed: RoutineAuthority.Head, expected: RoutineAuthority.Head) {
+        guard !ended, lease == expected else { return }
+        lease = refreshed
     }
 
     func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String,
                          inputs: Data, permissions: [String]) async throws -> RoutineResult {
-        guard permissions.isEmpty, scope == ledger.scope, self.lease == lease, !ended
+        guard permissions.isEmpty, scope == ledger.scope, sameOccurrence(lease), !ended,
+              let legacyAgent
         else { throw RoutineError.unsupportedAuthority }
-        return try await agent(prompt, inputs)
+        return try await legacyAgent(prompt, inputs)
+    }
+
+    func runAgentStep(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: RoutineDraft.Step,
+                      agent: String, inputs: Data) async throws -> RoutineResult {
+        guard step.permissions.isEmpty, scope == ledger.scope, sameOccurrence(lease), !ended,
+              let occurrence
+        else { throw RoutineError.unsupportedAuthority }
+        stepAgents[step.key] = agent
+        if let stepAgent {
+            return try await stepAgent(step, agent, inputs, occurrence)
+        }
+        guard let legacyAgent else { throw RoutineError.unsupportedAuthority }
+        return try await legacyAgent(step.prompt, inputs)
     }
 
     func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
               inputs: Data) async throws -> (target: String, revision: Int, result: RoutineResult) {
-        guard let actions, scope == ledger.scope, self.lease == lease, !ended else { throw RoutineError.unsupportedAuthority }
-        return try await actions.read(action, scope: scope, lease: lease, inputs: inputs)
+        guard let actions, scope == ledger.scope, sameOccurrence(lease), !ended,
+              let live = self.lease else { throw RoutineError.unsupportedAuthority }
+        return try await actions.read(action, scope: scope, lease: live, inputs: inputs)
     }
 
     func child(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
                step: String) async throws -> (engine: ManualRoutine, edition: Data) {
-        guard let actions, scope == ledger.scope, self.lease == lease, !ended else { throw RoutineError.unsupportedAuthority }
-        return try await actions.child(action, scope: scope, lease: lease, step: step)
+        guard let actions, scope == ledger.scope, sameOccurrence(lease), !ended,
+              let live = self.lease else { throw RoutineError.unsupportedAuthority }
+        return try await actions.child(action, scope: scope, lease: live, step: step)
     }
 
-    func complete(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
-                  result: RoutineResult, finalOutputs: Data?) async throws {
-        guard !ended, scope == ledger.scope, let occurrence, self.lease == lease, outputs[step] == nil
+    private func stopHeartbeat() async {
+        renewalLoop?.cancel()
+        renewalLoop = nil
+        if let pending = renewing {
+            await pending.value
+            renewing = nil
+        }
+    }
+
+    private func commitTerminalResult(_ fields: RoutineObject, scope: RoutineAuthority,
+                                      occurrence: String) async throws {
+        await stopHeartbeat()
+        guard let liveLease = self.lease, case let .leased(_, active, _) = liveLease, active == occurrence
         else { throw RoutineError.unsupportedAuthority }
-        outputs[step] = result
-        guard let finalOutputs else { return }
-        ended = true
-        let fields: RoutineObject = ["outputs": try JSONSerialization.jsonObject(with: finalOutputs),
-                                     "steps": try outputs.mapValues { try $0.fields() }]
         let inline = Data(try routineJSON(fields).utf8)
-        guard inline.count <= 65536, try await ledger.head() == lease else { throw RoutineError.invalidResult }
+        guard inline.count <= 65536, try await ledger.head() == liveLease else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
         let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
         // A dropped reply may still mean success. Reconcile once, never resend.
-        do { _ = try await ledger.transition(consent, lease, inline) }
+        do { _ = try await ledger.transition(consent, liveLease, inline) }
         catch { try Task.checkCancellation() }
         let receipt = try await ledger.read(.read(occurrence))
         guard let event = receipt["completion"] as? String, isLowercaseUUID(event),
@@ -271,5 +392,84 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         try scope.checkPins(intent)
     }
 
-    func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) { ended = true }
+    private func stepRecord(for key: String, result: RoutineResult, compact: Bool = false) throws -> RoutineObject {
+        var entry = try result.fields()
+        entry["state"] = "succeeded"
+        if let agent = stepAgents[key] { entry["agent"] = agent }
+        if compact {
+            if let text = entry["result"] as? String, text.count > 1024 {
+                entry["result"] = String(text.prefix(1020)) + "…"
+            }
+            entry["data"] = NSNull()
+        }
+        return entry
+    }
+
+    func complete(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+                  result: RoutineResult, finalOutputs: Data?) async throws {
+        guard !ended, scope == ledger.scope, let occurrence, sameOccurrence(lease), outputs[step] == nil
+        else { throw RoutineError.unsupportedAuthority }
+        outputs[step] = result
+        guard let finalOutputs else { return }
+        ended = true
+        var stepMap = RoutineObject()
+        for (key, value) in outputs {
+            stepMap[key] = try stepRecord(for: key, result: value)
+        }
+        let fields: RoutineObject = [
+            "state": "succeeded",
+            "outputs": try JSONSerialization.jsonObject(with: finalOutputs),
+            "steps": stepMap,
+        ]
+        try await commitTerminalResult(fields, scope: scope, occurrence: occurrence)
+    }
+
+    func fail(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+              failure: RoutineStepFailure) async throws {
+        guard !ended, scope == ledger.scope, let occurrence, sameOccurrence(lease)
+        else { throw RoutineError.unsupportedAuthority }
+        ended = true
+        func buildFailurePayload(compact: Bool) throws -> RoutineObject {
+            var stepMap = RoutineObject()
+            for (key, value) in outputs {
+                stepMap[key] = try stepRecord(for: key, result: value, compact: compact)
+            }
+            var failedEntry: RoutineObject = [
+                "state": "failed",
+                "error": failure.message,
+                "error_code": failure.code,
+            ]
+            if let agent = stepAgents[step] { failedEntry["agent"] = agent }
+            stepMap[step] = failedEntry
+            return [
+                "state": "failed",
+                "error": failure.message,
+                "error_code": failure.code,
+                "failed_step": step,
+                "outputs": RoutineObject(),
+                "steps": stepMap,
+            ]
+        }
+        var payload = try buildFailurePayload(compact: false)
+        if Data(try routineJSON(payload).utf8).count > 65536 {
+            payload = try buildFailurePayload(compact: true)
+        }
+        if Data(try routineJSON(payload).utf8).count > 65536 {
+            // Preserve the failed step error even if dozens of prior steps existed.
+            payload = [
+                "state": "failed",
+                "error": String(failure.message.prefix(1000)),
+                "error_code": failure.code,
+                "failed_step": step,
+                "outputs": RoutineObject(),
+                "steps": [step: ["state": "failed", "error": String(failure.message.prefix(1000)), "error_code": failure.code] as RoutineObject] as RoutineObject,
+            ]
+        }
+        try await commitTerminalResult(payload, scope: scope, occurrence: occurrence)
+    }
+
+    func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) async {
+        ended = true
+        await stopHeartbeat()
+    }
 }

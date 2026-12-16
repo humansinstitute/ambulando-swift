@@ -248,6 +248,12 @@ extension LocalAgentRegistry {
             return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
+        if request.trigger == "schedule" {
+            // Workspace pause/resume (from any client) governs host schedules. Only an
+            // authoritative "active" row lets a scheduled occurrence start.
+            let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
+            guard state == "active" else { throw ScheduleRecovery.paused }
+        }
         var children = [String: (engine: ManualRoutine, edition: Data)]()
         for child in request.children {
             let (runner, _) = try await prepareRoutine(child, pipe: pipe)
@@ -255,7 +261,26 @@ extension LocalAgentRegistry {
         }
         let actions = ScopedRoutineActions(client: engine.nstackClient, binding: binding, ledger: ledger,
                                            children: children, current: current, device: device)
-        let provider = plan.order.first(where: { $0.functionSource == nil && $0.action == nil })?.provider
+        // Each Agent step runs on the local agent named by its config_json.agent, under that
+        // agent's own enabled binding for the same workspace/app and trusted owner. A step
+        // whose agent is absent, duplicated or unbound fails closed before the run starts.
+        var stepEngines = [String: (engine: LocalAgentHostEngine, binding: WorkspaceEnrollmentBinding)]()
+        for step in plan.order where step.functionSource == nil && step.action == nil && step.provider == nil {
+            let agentNpub = plan.effectiveAgent(for: step)
+            if stepEngines[agentNpub] != nil { continue }
+            if agentNpub == scope.executor { stepEngines[agentNpub] = (engine, binding); continue }
+            let candidates = engines.values.filter { $0.identity.npub == agentNpub }
+            guard candidates.count == 1, let stepEngine = candidates.first else { throw RoutineError.unsupportedAuthority }
+            let stepBindings = try stepEngine.db.listBindings().filter {
+                $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspace &&
+                $0.appNpub == scope.app && $0.agentNpub == agentNpub && $0.trustedAuthors.contains(scope.owner)
+            }
+            guard stepBindings.count == 1, let stepBinding = stepBindings.first,
+                  try stepEngine.db.desiredState() == .enabled
+            else { throw RoutineError.unsupportedAuthority }
+            stepEngines[agentNpub] = (stepEngine, stepBinding)
+        }
+        let routedEngines = stepEngines
         let driver = LedgerRoutineDriver(ledger: ledger, authority: {
             guard try current() else { throw RoutineError.unsupportedAuthority }
             // Pending revalidates the current grant, immutable decision,
@@ -263,10 +288,12 @@ extension LocalAgentRegistry {
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
             return request.review
-        }, actions: actions, provider: provider, agent: { prompt, data in
+        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence in
             guard try current() else { throw RoutineError.unsupportedAuthority }
-            if provider == "apple_on_device" { return try await restrictedRoutineAgent(prompt, data) }
-            return try await engine.routineAgent(prompt, inputs: data, binding: binding)
+            if step.provider == "apple_on_device" { return try await restrictedRoutineAgent(step.prompt, data) }
+            guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
+            return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
+                                                        routineScope: scope, stepKey: step.key, occurrence: occurrence)
         })
         let runner = ManualRoutine(pool: capacity, driver: driver, scope: scope, localDevice: scope.binding)
         return (runner, ledger)
@@ -368,7 +395,7 @@ public enum AgentRoutineSetup {
 
     public static func schedule(_ key: String, enable: Bool? = nil, request: RoutineLaunch? = nil) async throws -> Bool {
         let result = try await exchange(.init(scheduleKey: key, enable: enable, request: request))
-        guard result.count == 1, let state = result.first, state <= 3 else { throw RoutineError.writeUnconfirmed }
+        guard result.count == 1, let state = result.first, state <= 4 else { throw RoutineError.writeUnconfirmed }
         return state != 0
     }
 
@@ -378,6 +405,7 @@ public enum AgentRoutineSetup {
         case Data([0]): return (false, "")
         case Data([1]): return (true, "Scheduled in Agent Host.")
         case Data([2]): return (true, "Waiting for verified access. Check Agents and Recent Runs.")
+        case Data([4]): return (true, "Paused in workspace. Resume the Routine to run future schedules.")
         case Data([3]): return (true, "Claim blocked. Check Recent Runs. If interrupted, stop this schedule and assign a newly approved edition after the lease expires.")
         default: throw RoutineError.writeUnconfirmed
         }

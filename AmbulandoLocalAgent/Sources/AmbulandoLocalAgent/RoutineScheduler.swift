@@ -7,6 +7,73 @@ struct RoutineSchedule: Codable, Sendable {
     let hour, minute: Int
     var missed: String?
     var runs: Int?
+    var extraConfig: [String: RoutineJSONValue]? = nil
+
+    private struct DynamicKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    private static let knownKeys: Set<String> = ["timezone", "weekdays", "hour", "minute", "missed", "runs"]
+
+    init(timezone: String, weekdays: [Int], hour: Int, minute: Int, missed: String? = nil,
+         runs: Int? = nil, extraConfig: [String: RoutineJSONValue]? = nil) {
+        self.timezone = timezone
+        self.weekdays = weekdays
+        self.hour = hour
+        self.minute = minute
+        self.missed = missed
+        self.runs = runs
+        self.extraConfig = extraConfig
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicKey.self)
+        timezone = try container.decode(String.self, forKey: DynamicKey(stringValue: "timezone")!)
+        weekdays = try container.decode([Int].self, forKey: DynamicKey(stringValue: "weekdays")!)
+        hour = try container.decode(Int.self, forKey: DynamicKey(stringValue: "hour")!)
+        minute = try container.decode(Int.self, forKey: DynamicKey(stringValue: "minute")!)
+        missed = try container.decodeIfPresent(String.self, forKey: DynamicKey(stringValue: "missed")!)
+        runs = try container.decodeIfPresent(Int.self, forKey: DynamicKey(stringValue: "runs")!)
+        var extra = [String: RoutineJSONValue]()
+        for key in container.allKeys where !Self.knownKeys.contains(key.stringValue) {
+            extra[key.stringValue] = try container.decode(RoutineJSONValue.self, forKey: key)
+        }
+        extraConfig = extra.isEmpty ? nil : extra
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: DynamicKey.self)
+        if let extraConfig {
+            for (k, v) in extraConfig where !Self.knownKeys.contains(k) {
+                try container.encode(v, forKey: DynamicKey(stringValue: k)!)
+            }
+        }
+        try container.encode(timezone, forKey: DynamicKey(stringValue: "timezone")!)
+        try container.encode(weekdays, forKey: DynamicKey(stringValue: "weekdays")!)
+        try container.encode(hour, forKey: DynamicKey(stringValue: "hour")!)
+        try container.encode(minute, forKey: DynamicKey(stringValue: "minute")!)
+        if let missed { try container.encode(missed, forKey: DynamicKey(stringValue: "missed")!) }
+        if let runs { try container.encode(runs, forKey: DynamicKey(stringValue: "runs")!) }
+    }
+
+    func configObject() -> RoutineObject {
+        var fields: RoutineObject = [:]
+        if let extraConfig {
+            for (k, v) in extraConfig where !Self.knownKeys.contains(k) {
+                fields[k] = v.anyValue
+            }
+        }
+        fields["timezone"] = timezone
+        fields["weekdays"] = weekdays
+        fields["hour"] = hour
+        fields["minute"] = minute
+        if let missed { fields["missed"] = missed }
+        if let runs { fields["runs"] = runs }
+        return fields
+    }
 
     func validate() throws {
         guard TimeZone.knownTimeZoneIdentifiers.contains(timezone) || timezone == "UTC",
@@ -224,13 +291,15 @@ extension LocalAgentRegistry {
                                 workspace: s.workspace, app: s.app, channel: s.channel, routine: s.routine,
                                 version: s.edition, slot: slot)
                             try Task.checkCancellation()
+                            var paused = false
                             do { _ = try await executeRoutine(launch, pipe: nil) }
                             catch ScheduleRecovery.completed { /* immutable receipt verified */ }
+                            catch ScheduleRecovery.paused { paused = true /* skip, never catch up later */ }
                             try Task.checkCancellation()
                             var latest = try HostSchedule.load(secretStore)
                             guard latest[key]?.cursor == entry.cursor else { return }
                             latest[key]?.cursor = slot
-                            latest[key]?.failure = nil
+                            latest[key]?.failure = paused ? 4 : nil
                             try HostSchedule.save(latest, to: secretStore)
                         } catch {
                             // Preserve the cursor. Recheck the same occurrence after reconnect,

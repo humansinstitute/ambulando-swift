@@ -2123,6 +2123,7 @@ struct MentionIcon: View {
         case .channel: "number"
         case .scope: "square.stack.3d.up"
         case .file: "target"
+        case .routine: "repeat"
         }
     }
 

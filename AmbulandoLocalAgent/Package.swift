@@ -31,7 +31,8 @@ let package = Package(
         ),
         .testTarget(
             name: "AmbulandoLocalAgentTests",
-            dependencies: ["AmbulandoLocalAgent"]
+            dependencies: ["AmbulandoLocalAgent"],
+            exclude: ["Fixtures"]
         ),
     ]
 )

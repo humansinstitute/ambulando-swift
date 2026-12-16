@@ -756,8 +756,34 @@ extension RoutineMachine {
                                signer: identity.npub, intent: intent, timestamp: timestamp)
     }
 
+    private static let readableRoutineTables: Set<String> = ["routines"]
+
     enum Operation {
-        case discover, query(LedgerQuery), transition(RoutineAuthorization), input(RoutineAction)
+        case discover
+        case query(LedgerQuery)
+        case transition(RoutineAuthorization)
+        case input(RoutineAction)
+        case tableRow(table: String, id: String)
+    }
+
+    func workspaceRequest(origin: String, service: String, workspace: String, app: String,
+                          binding: String, path: String, body: RoutineObject) throws -> URLRequest {
+        guard let originURL = URL(string: origin), originURL.scheme == "https",
+              try AgentSigningPolicy.normalizedOrigin(originURL) == origin,
+              [service, app].allSatisfy(NostrKeys.isValidNpub),
+              [workspace, binding].allSatisfy(isLowercaseUUID)
+        else { throw RoutineError.unsupportedAuthority }
+        let base = originURL.appendingPathComponent("api/v5/workspaces/\(workspace)/apps/\(app)/execution")
+        let nonce = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
+        let intent: RoutineObject = ["binding_id": binding, "path": path, "body": body,
+                                     "manifest_sha256": RoutineTool.digest, "nonce": nonce]
+        let proof = try signedProof(service: service, workspace: workspace, app: app,
+                                    signer: identity.npub, intent: intent, timestamp: Int64(Date().timeIntervalSince1970), wrapper: true)
+        var request = URLRequest(url: base.appendingPathComponent("device"))
+        request.httpMethod = "POST"
+        request.httpBody = Data(try routineJSON(["intent": intent, "proof": proof]).utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
     }
 
     func request(_ operation: Operation, scope: RoutineAuthority) throws -> URLRequest {
@@ -789,16 +815,13 @@ extension RoutineMachine {
             else { throw RoutineError.unsupportedAuthority }
             path = action.kind == .document ? "doc" : "file"
             body = ["channel_id": scope.channel, "id": action.target, "revision": String(action.revision)]
+        case let .tableRow(table, id):
+            guard Self.readableRoutineTables.contains(table), isLowercaseUUID(id)
+            else { throw RoutineError.unsupportedAuthority }
+            path = "tables/\(table)/rows/\(id)"
+            body = [:]
         }
-        let nonce = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
-        let intent: RoutineObject = ["binding_id": scope.binding, "path": path, "body": body,
-                                     "manifest_sha256": RoutineTool.digest, "nonce": nonce]
-        let proof = try signedProof(service: scope.service, workspace: scope.workspace, app: scope.app,
-                                    signer: identity.npub, intent: intent, timestamp: Int64(Date().timeIntervalSince1970), wrapper: true)
-        var request = URLRequest(url: base.appendingPathComponent("device"))
-        request.httpMethod = "POST"
-        request.httpBody = Data(try routineJSON(["intent": intent, "proof": proof]).utf8)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        return request
+        return try workspaceRequest(origin: scope.origin, service: scope.service, workspace: scope.workspace,
+                                    app: scope.app, binding: scope.binding, path: path, body: body)
     }
 }

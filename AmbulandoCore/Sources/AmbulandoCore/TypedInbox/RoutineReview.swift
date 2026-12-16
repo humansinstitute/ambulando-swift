@@ -44,12 +44,35 @@
     public typealias Validator =
       @Sendable (Data, String, String, String, String, String) throws -> Void
     static let names = [
-      "routines", "routine_versions", "routine_editions", "routine_assignments",
+      "routines", "routine_versions", "routine_steps", "routine_triggers",
+      "routine_editions", "routine_assignments",
       "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
     ]
     public let rows: [String: [CoreJSON]]
     public let proposals: [String: RoutineProposal]
+    public let definitions: [String: RoutineDefinition]
     public let runs: [CoreJSON]
+
+    static func stepAgents(from payload: CoreJSON) -> (primary: String, all: [String])? {
+      guard let steps = payload["steps"]?.values, !steps.isEmpty else { return nil }
+      var primary: String?
+      var all = Set<String>()
+      for step in steps {
+        guard let raw = step["config_json"]?.text,
+          let config = try? CoreJSON.parse(Data(raw.utf8))
+        else { return nil }
+        let kind = step["kind"]?.text ?? ""
+        if let agent = config["agent"]?.text, !agent.isEmpty {
+          guard NostrKeys.isValidNpub(agent) else { return nil }
+          if primary == nil { primary = agent }
+          all.insert(agent)
+        } else if kind == "agent" {
+          return nil
+        }
+      }
+      guard let first = primary else { return nil }
+      return (first, all.sorted())
+    }
 
     init(
       scope: String, workspace: String, tables: [String: [CoreJSON]], reviewer: String?,
@@ -88,9 +111,8 @@
             { header[$0] == p[$0] }),
           let number = p["version_no"]?.number, let bytes = try? p.canonicalData(),
           let digest = header["definition_sha256"]?.text, SHA256Hex.of(bytes) == digest,
-          let config = p["steps"]?.values?.first?["config_json"]?.text,
-          let agent = (try? CoreJSON.parse(Data(config.utf8)))?["agent"]?.text,
-          (try? validate(bytes, routine, version, channel, agent, digest)) != nil
+          let agents = Self.stepAgents(from: p),
+          (try? validate(bytes, routine, version, channel, agents.primary, digest)) != nil
         else { continue }
         let current =
           header["state"]?.text == "proposed"
@@ -109,6 +131,32 @@
           decision: decisions.first?["id"]?.text, scope: scope, grant: grant)
       }
       proposals = checked
+      var parsed = [String: RoutineDefinition]()
+      for (versionId, proposal) in checked {
+        if let def = try? RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel) {
+          parsed[versionId] = def
+        }
+      }
+      for version in live["routine_versions", default: []] {
+        guard let versionId = version["id"]?.text, parsed[versionId] == nil,
+          let channel = version["container_id"]?.text,
+          let routineId = version["routine_id"]?.text,
+          let parent = parents[routineId], parent["container_id"]?.text == channel
+        else { continue }
+        let versionSteps = live["routine_steps", default: []].filter {
+          $0["version_id"]?.text == versionId && $0["container_id"]?.text == channel
+        }
+        let versionTriggers = live["routine_triggers", default: []].filter {
+          $0["version_id"]?.text == versionId && $0["container_id"]?.text == channel
+        }
+        if !versionSteps.isEmpty,
+          let def = try? RoutineDefinition.fromDraftRows(
+            routine: parent, version: version, steps: versionSteps, triggers: versionTriggers)
+        {
+          parsed[versionId] = def
+        }
+      }
+      definitions = parsed
     }
   }
 
@@ -320,8 +368,7 @@
       let p = proposal.payload
       guard library.proposals[proposal.version] == proposal, let decisionID = proposal.decision,
         let routine = p["routine_id"]?.text, let device = p["assigned_device_id"]?.text,
-        let config = p["steps"]?.values?.first?["config_json"]?.text,
-        let agent = try CoreJSON.parse(Data(config.utf8))["agent"]?.text,
+        let stepAgents = RoutineLibrary.stepAgents(from: p),
         let version = library.rows["routine_versions"]?.first(where: { $0["id"]?.text == proposal.version }),
         version["state"]?.text == "proposed", let creator = version["created_by_actor_id"]?.text,
         library.rows["routine_versions"]?.allSatisfy({
@@ -346,11 +393,21 @@
         let binding = try await exchange(["action": .string("binding"), "channel_id": .string(proposal.channel),
           "binding_id": .string(device)])
         let workspaceDevice = binding["executor_id"]?.text == device
+        let agent = stepAgents.primary
+        let allAgentsAuthorized: Bool
+        if workspaceDevice {
+          allAgentsAuthorized = binding["device_suite"]?.text == "nostr-v1" && stepAgents.all.allSatisfy { npub in
+            members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "agent" && $0.npub == npub })
+          }
+        } else {
+          allAgentsAuthorized = stepAgents.all.count == 1 && members.contains(where: {
+            $0.workspaceId == boundary.workspaceId && $0.kind == "agent"
+              && $0.npub == agent && $0.actorId == binding["executor_id"]?.text
+          })
+        }
         guard binding["action"]?.text == "enroll", binding["binding_id"]?.text == device,
           binding["channel_id"]?.text == proposal.channel, ["nostr-v1", "p256-sha256-v2"].contains(binding["device_suite"]?.text ?? ""),
-          members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "agent" &&
-            $0.npub == agent && (workspaceDevice ? binding["device_suite"]?.text == "nostr-v1"
-              : $0.actorId == binding["executor_id"]?.text) }),
+          allAgentsAuthorized,
           members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human" && $0.actorId == reviewer })
         else { throw FreshCoreError("binding_mismatch") }
         let pins: [String: CoreJSON] = [
@@ -487,6 +544,142 @@
           else { throw FreshCoreError("decision_unconfirmed") }
         }
         return library
+      }
+    }
+
+    private static func rowVersionString(_ row: CoreJSON) -> String? {
+      if let text = row["row_version"]?.text, !text.isEmpty { return text }
+      if let num = row["row_version"]?.number { return String(num) }
+      return nil
+    }
+
+    public func saveRoutine(
+      _ definition: RoutineDefinition,
+      propose: Bool,
+      initialState: String = "active",
+      validate: @escaping RoutineLibrary.Validator
+    ) async throws -> RoutineSaveReceipt {
+      let issues = definition.validate().filter { $0.severity == .error }
+      guard issues.isEmpty else { throw FreshCoreError("routine_validation_failed") }
+      let client = TowerClient(
+        origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let workspace = boundary.workspaceId
+      let tables = TypedInboxTables(
+        client: client, workspaceId: workspace, appNpub: boundary.appNpub,
+        profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        let members = try await TowerAPI(client: client).members(
+          workspaceId: workspace, appNpub: boundary.appNpub)
+        guard members.contains(where: {
+          $0.workspaceId == workspace && $0.kind == "human" && $0.npub == boundary.signerNpub
+        }) else { throw FreshCoreError("routine_scope_mismatch") }
+        let validAgents = Set(members.filter { $0.workspaceId == workspace && $0.kind == "agent" }.map(\.npub))
+        let memberIssues = definition.validate(allowedAgents: validAgents).filter { $0.severity == .error }
+        guard memberIssues.isEmpty else { throw FreshCoreError("routine_agent_unavailable") }
+
+        let deviceListBody = try CoreJSON.object(["intent": .object(["action": .string("list")])]).canonicalData()
+        if let deviceResp = try? await routinePost(deviceListBody, devices: true),
+          deviceResp.status == 200,
+          let rows = try? CoreJSON.parse(deviceResp.body)["devices"]?.values
+        {
+          let parsedDevices = try rows.map(WorkspaceRoutineDevice.init)
+          if let matched = parsedDevices.first(where: { $0.id == definition.assignedDeviceId }), matched.revoked {
+            throw FreshCoreError("device_revoked")
+          }
+        }
+
+        var existingRowVersion: String?
+        if let baseVersionId = definition.baseVersionId {
+          guard let routineId = definition.routineId,
+            let priorVersion = try await tables.read("routine_versions", baseVersionId),
+            priorVersion["workspace_id"]?.text == workspace,
+            priorVersion["container_id"]?.text == definition.channelId,
+            priorVersion["deleted_at"] == .null,
+            priorVersion["id"]?.text == baseVersionId,
+            priorVersion["routine_id"]?.text == routineId,
+            priorVersion["version_no"]?.number == Int64(definition.baseVersionNo),
+            ["draft", "proposed"].contains(priorVersion["state"]?.text ?? "")
+          else { throw FreshCoreError("stale_routine_version") }
+          guard let parentRow = try await tables.read("routines", routineId),
+            parentRow["workspace_id"]?.text == workspace,
+            parentRow["container_id"]?.text == definition.channelId,
+            parentRow["deleted_at"] == .null,
+            let rv = Self.rowVersionString(parentRow)
+          else { throw FreshCoreError("stale_routine_version") }
+          existingRowVersion = rv
+        }
+
+        let compiled = try definition.compile(
+          propose: propose, existingRoutineRowVersion: existingRowVersion, initialState: initialState)
+        if propose {
+          let bytes = try compiled.payload.canonicalData()
+          try validate(
+            bytes, compiled.routineId, compiled.versionId, definition.channelId,
+            compiled.primaryAgent, compiled.definitionSHA256)
+        }
+        try Task.checkCancellation()
+        let writeResult = try await tables.batch(mutationId: compiled.versionId, compiled.ops)
+        switch writeResult {
+        case .committed(let rows, _):
+          guard rows.count == compiled.ops.count else { throw FreshCoreError("routine_write_unconfirmed") }
+          for (saved, op) in zip(rows, compiled.ops) {
+            guard saved.table == op.table,
+              saved.row["workspace_id"]?.text == workspace,
+              saved.row["container_id"]?.text == definition.channelId,
+              saved.row["id"]?.text == op.key,
+              saved.row["deleted_at"] == .null,
+              op.data.fields?.allSatisfy({ saved.row[$0.key] == $0.value }) == true
+            else { throw FreshCoreError("routine_write_unconfirmed") }
+          }
+          let ref = Mention(type: .routine, npub: compiled.routineId, label: definition.name).token
+          return RoutineSaveReceipt(
+            routineId: compiled.routineId,
+            versionId: compiled.versionId,
+            versionNo: compiled.versionNo,
+            state: propose ? "proposed" : "draft",
+            digest: compiled.definitionSHA256,
+            reference: ref
+          )
+        case .conflict(let code, _):
+          throw FreshCoreError(code ?? "routine_conflict")
+        case .failed(let status, let code):
+          throw FreshCoreError(code ?? "routine_save_failed", status: status)
+        }
+      }
+    }
+
+    public func setRoutineState(routineId: String, channel: String, active: Bool) async throws -> String {
+      guard UUID(uuidString: routineId)?.uuidString.lowercased() == routineId,
+        UUID(uuidString: channel)?.uuidString.lowercased() == channel
+      else { throw FreshCoreError("routine_scope_mismatch") }
+      let targetState = active ? "active" : "paused"
+      let client = TowerClient(
+        origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let workspace = boundary.workspaceId
+      let tables = TypedInboxTables(
+        client: client, workspaceId: workspace, appNpub: boundary.appNpub,
+        profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        guard let current = try await tables.read("routines", routineId),
+          current["workspace_id"]?.text == workspace,
+          current["container_id"]?.text == channel,
+          current["deleted_at"] == .null,
+          let rowVersion = Self.rowVersionString(current)
+        else { throw FreshCoreError("routine_unavailable") }
+        if current["state"]?.text == targetState { return targetState }
+        let op = TypedRowOp("routines", routineId, "update", rowVersion, .object(["state": .string(targetState)]))
+        try Task.checkCancellation()
+        let result = try await tables.write(op, mutationId: UUID().uuidString.lowercased())
+        guard case .committed = result,
+          let saved = try await tables.read("routines", routineId),
+          saved["workspace_id"]?.text == workspace,
+          saved["container_id"]?.text == channel,
+          saved["deleted_at"] == .null,
+          saved["state"]?.text == targetState
+        else { throw FreshCoreError("routine_state_unconfirmed") }
+        return targetState
       }
     }
   }

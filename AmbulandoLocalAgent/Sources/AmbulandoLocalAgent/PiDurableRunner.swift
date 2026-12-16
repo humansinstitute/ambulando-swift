@@ -253,7 +253,8 @@ public actor PiDurableRunner {
 
         if routineOnly {
             guard folders.isEmpty, !internetGrant.isCurrentlyAllowed(), !provider.unrestrictedLocalExecution,
-                  onHostTool == nil, history.isEmpty, provider.mode == .byoOpenRouter
+                  onHostTool == nil, history.isEmpty,
+                  provider.mode == .byoOpenRouter || provider.mode == .managedTinfoil
             else { throw RoutineError.unsupportedAuthority }
         }
         let internetAllowedNow = internetGrant.isCurrentlyAllowed()

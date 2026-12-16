@@ -982,4 +982,34 @@ extension NStackAgentClient {
         guard try current() else { throw RoutineError.unsupportedAuthority }
         return data
     }
+
+    /// Reads the authoritative `routines.state` ("active", "paused", or "archived") from NStack.
+    func routineRecordState(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                            device: RoutineMachine? = nil,
+                            current: @Sendable () throws -> Bool) async throws -> String {
+        try Task.checkCancellation()
+        guard try current() else { throw RoutineError.unsupportedAuthority }
+        let object: RoutineObject
+        if scope.workspaceDevice == true {
+            guard let device else { throw RoutineError.unsupportedAuthority }
+            let data = try await deviceExchange(device.request(.tableRow(table: "routines", id: scope.routine), scope: scope), current: current)
+            guard let parsed = try JSONSerialization.jsonObject(with: data) as? RoutineObject else {
+                throw RoutineError.writeUnconfirmed
+            }
+            object = parsed
+        } else {
+            let base = "/api/v5/workspaces/\(scope.workspace)/apps/\(scope.app)"
+            object = try await routineRequest(binding, path: base + "/tables/routines/rows/\(scope.routine)", current: current)
+        }
+        guard let row = object["row"] as? RoutineObject,
+              row["id"] as? String == scope.routine,
+              row["workspace_id"] as? String == scope.workspace,
+              row["container_id"] as? String == scope.channel,
+              row["deleted_at"] is NSNull,
+              let state = row["state"] as? String,
+              ["active", "paused", "archived"].contains(state)
+        else { throw RoutineError.unsupportedAuthority }
+        return state
+    }
+
 }

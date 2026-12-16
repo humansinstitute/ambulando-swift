@@ -40,7 +40,7 @@ public struct MentionQuery: Sendable, Equatable {
 
     static let prefixes: [(String, MentionType?)] = [
         ("file:", .file), ("artefact:", .file), ("whiteboard:", .file), ("goal:", .file), ("doc:", .doc), ("task:", .task), ("channel:", .channel), ("chat:", .channel), ("thread:", .chat), ("scope:", .scope),
-        ("agent:", .agent), ("person:", .person), ("flow:", nil), ("opportunity:", nil),
+        ("routine:", .routine), ("agent:", .agent), ("person:", .person), ("flow:", nil), ("opportunity:", nil),
     ]
 
     public func allows(_ type: MentionType) -> Bool {
@@ -184,7 +184,7 @@ extension StoreReader {
 
 public enum MentionRanking {
     /// Display order of the kinds (sol `searchMentions`: people, docs, tasks, channels, scopes; conversations follow tasks).
-    static let order: [MentionType] = [.agent, .person, .doc, .task, .chat, .channel, .scope, .file]
+    static let order: [MentionType] = [.agent, .person, .doc, .task, .chat, .channel, .scope, .file, .routine]
 
     /// The mentions a stored body carries, in order. People, agents and the picker's record kinds only; the web's
     /// `document` spelling counts as `doc`.

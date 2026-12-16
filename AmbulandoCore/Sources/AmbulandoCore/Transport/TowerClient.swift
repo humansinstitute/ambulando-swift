@@ -102,7 +102,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         if rest.count >= 3, rest[0] == "tables", RoutineLibrary.names.contains(rest[1]) {
             if rest.count == 3 { return rest[2] == "query" }
             guard rest[2] == "rows", UUID(uuidString: rest[3]) != nil else { return false }
-            if rest.count == 4 { return ["devices", "routine_decisions"].contains(rest[1]) }
+            if rest.count == 4 { return ["devices", "routine_decisions", "routines", "routine_versions"].contains(rest[1]) }
             return rest.count == 6 && rest[1] == "artifact_refs" && rest[4] == "objects" && UUID(uuidString: rest[5]) != nil
         }
         #endif

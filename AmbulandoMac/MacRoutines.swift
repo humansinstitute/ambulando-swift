@@ -1,6 +1,13 @@
 import AmbulandoCore
 import AmbulandoLocalAgent
+import AppKit
 import SwiftUI
+
+private struct RoutineBuilderSheet: Identifiable {
+  let id = UUID()
+  let initial: RoutineDefinition?
+  let defaultChannelId: String
+}
 
 extension CoreJSON {
   fileprivate func label(_ key: String) -> String {
@@ -39,7 +46,8 @@ struct MacRoutines: View {
   @State private var busy = true
   @State private var notice = ""
   @State private var setup = false
-  @State private var authoring = false
+  @State private var builderSheet: RoutineBuilderSheet?
+  @State private var togglingState = false
   @State private var devices: [WorkspaceRoutineDevice] = []
   @State private var ledgerPages: [String: CoreJSON] = [:]
   @State private var historyError = ""
@@ -102,9 +110,20 @@ struct MacRoutines: View {
     }
     .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(Amb.background)
-    .sheet(isPresented: $authoring) {
+    .sheet(item: $builderSheet) { item in
       if let scope = model.selectedWorkspaceBoundary {
-        RoutineProposalForm(scope: scope, devices: devices.filter { !$0.revoked })
+        MacRoutineBuilder(
+          scope: scope,
+          devices: devices,
+          initial: item.initial,
+          defaultChannelId: item.defaultChannelId
+        ) { receipt in
+          notice = "Saved v\(receipt.versionNo) (\(receipt.state)). Reference: \(receipt.reference)"
+          model.pendingRoutineTarget = AppModel.RoutineLinkTarget(
+            workspaceId: scope.workspaceId, routineId: receipt.routineId)
+          refresh = UUID()
+        }
+        .environment(model)
       }
     }
     .sheet(isPresented: $setup) {
@@ -112,6 +131,21 @@ struct MacRoutines: View {
     }
     .task(id: recent) {
       if recent, let library { await ledgerHistory(library) }
+    }
+    .task(id: routine?.key) {
+      if let routine, let library, let channel = routine["container_id"]?.text,
+        ledgerPages[channel] == nil
+      {
+        await ledgerHistory(library, channelOnly: channel)
+      }
+    }
+    .onChange(of: model.pendingRoutineTarget) { _, target in
+      guard let target, target.workspaceId == model.selectedWorkspaceBoundary?.workspaceId else { return }
+      if let library, openLinkedRoutine(target.routineId, in: library) {
+        model.pendingRoutineTarget = nil
+      } else {
+        refresh = UUID()
+      }
     }
     .task(id: refresh) { await load() }
     .alert(
@@ -127,6 +161,17 @@ struct MacRoutines: View {
     } message: { proposal in
       Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)\nRunning requires separate consent.")
     }
+  }
+
+  private func openLinkedRoutine(_ routineId: String, in data: RoutineLibrary) -> Bool {
+    guard let match = data.rows["routines", default: []].first(where: {
+      $0.key.lowercased() == routineId.lowercased()
+        && (chat == nil || $0.label("container_id") == chat?.channelId)
+    }) else { return false }
+    page = .overview
+    run = nil
+    routine = match
+    return true
   }
 
   private func select(_ destination: Page) {
@@ -179,8 +224,18 @@ struct MacRoutines: View {
         run = fresh.runs.first { $0.key == old.key && $0["container_id"] == old["container_id"] }
       }
       library = fresh
+      if let targetLink = model.pendingRoutineTarget, targetLink.workspaceId == scope.workspaceId {
+        if !openLinkedRoutine(targetLink.routineId, in: fresh) {
+          notice = "Routine not found or access denied in this workspace."
+        }
+        model.pendingRoutineTarget = nil
+      }
       busy = false
-      if recent { await ledgerHistory(fresh) }
+      if recent {
+        await ledgerHistory(fresh)
+      } else if let activeRoutine = routine, let channel = activeRoutine["container_id"]?.text {
+        await ledgerHistory(fresh, channelOnly: channel)
+      }
       if let rows = try? await target.runtime.engine.perform("routine-device-directory", priority: .user, {
         try await runtime.routineDevices(.list)
       }), !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope {
@@ -205,18 +260,19 @@ struct MacRoutines: View {
     }
   }
 
-  private func ledgerHistory(_ data: RoutineLibrary, more: String? = nil) async {
+  private func ledgerHistory(_ data: RoutineLibrary, more: String? = nil, channelOnly: String? = nil) async {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
       let runtime = target.typed else { return }
     let channels = Set(data.rows["routines", default: []].compactMap { $0["container_id"]?.text })
     historyError = ""
     for channel in channels.sorted() where (chat == nil || channel == chat?.channelId)
-      && (more == nil || more == channel) {
+      && (more == nil || more == channel)
+      && (channelOnly == nil || channelOnly == channel) {
       let previous = more == nil ? nil : ledgerPages[channel]
       do {
         let page = try await runtime.routineHistory(channel: channel, cursor: previous?["next_cursor"]?.text)
-        guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope, recent else { return }
+        guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         ledgerPages[channel] = .object([
           "items": .array((previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])),
           "next_cursor": page["next_cursor"] ?? .null
@@ -227,27 +283,125 @@ struct MacRoutines: View {
     }
   }
 
-  @ViewBuilder private func ledgerList(_ data: RoutineLibrary) -> some View {
-    if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
-    ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
-      let items = ledgerPages[channel]?["items"]?.values ?? []
-      ForEach(items.indices, id: \.self) { index in
-        let item = items[index]
-        if let record = item["admission"] {
-          let name = data.proposals[record.label("version_id")]?.payload.label("name") ?? record.label("subject_id")
-          let state = item["completion"]?.text != nil ? "Completed" : item["claim_id"]?.text != nil ? "Claimed" : "Admitted"
-          DisclosureGroup(name + " · " + state + " · " + record.stamp("recorded_at")) {
-            VStack(alignment: .leading) {
-              Text(record.label("kind") + " · " + record.label("occurrence_id"))
-              if let parent = item["parent_occurrence_id"]?.text { Text("Parent run " + parent) }
-              if let result = item["result"], result != .null {
-                Text(verbatim: result.json).font(.body.monospaced())
+  @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary) -> some View {
+    let badgeColor: Color = parsed.isFailed ? .red
+      : parsed.state == "succeeded" ? .green
+      : parsed.state == "claimed" ? .orange : .secondary
+    let stateLabel = parsed.state.capitalized
+    let stamp = ChatTime.date(parsed.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? parsed.recordedAt
+
+    DisclosureGroup {
+      VStack(alignment: .leading, spacing: 8) {
+        Text("\(parsed.kind.capitalized) trigger · Occurrence \(parsed.occurrenceId)")
+          .font(.caption.monospaced())
+          .foregroundStyle(.secondary)
+        if let parent = parsed.parentOccurrenceId {
+          Text("Parent run \(parent)").font(.caption.monospaced()).foregroundStyle(.secondary)
+        }
+        if let err = parsed.error, !err.isEmpty {
+          HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.octagon.fill").foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(parsed.failedStep.map { "Failed at step \($0)" } ?? "Run failed")
+                .font(.caption.bold()).foregroundStyle(.red)
+              Text(verbatim: err).font(.callout)
+              if let code = parsed.errorCode, !code.isEmpty {
+                Text("Error code: \(code)").font(.caption2.monospaced()).foregroundStyle(.secondary)
               }
-            }.textSelection(.enabled)
+            }
+          }
+          .padding(8)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+        if !parsed.steps.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            ForEach(parsed.steps) { step in
+              GroupBox {
+                VStack(alignment: .leading, spacing: 5) {
+                  HStack {
+                    Text(verbatim: step.stepKey).font(.callout.bold())
+                    Text(step.state.capitalized)
+                      .font(.caption2.bold())
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background((step.state == "failed" ? Color.red : Color.green).opacity(0.14), in: Capsule())
+                      .foregroundStyle(step.state == "failed" ? .red : .green)
+                    Spacer()
+                  }
+                  if let reply = step.result, !reply.isEmpty {
+                    Text(verbatim: reply).font(.body)
+                  }
+                  if let err = step.error, !err.isEmpty {
+                    Text(verbatim: err + (step.errorCode.map { " (\($0))" } ?? ""))
+                      .font(.callout)
+                      .foregroundStyle(.red)
+                  }
+                  if let rawData = step.dataJSON, !rawData.isEmpty {
+                    DisclosureGroup("Supporting data") {
+                      Text(verbatim: rawData).font(.caption.monospaced())
+                    }
+                    .font(.caption)
+                  }
+                  if !step.files.isEmpty {
+                    Text("Files: " + step.files.joined(separator: ", "))
+                      .font(.caption).foregroundStyle(.secondary)
+                  }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+              }
+            }
           }
         }
+        if let raw = parsed.rawResultJSON {
+          DisclosureGroup("Raw result JSON") {
+            Text(verbatim: raw).font(.caption.monospaced())
+          }
+          .font(.caption)
+        }
       }
-      if ledgerPages[channel]?["next_cursor"]?.text != nil {
+      .padding(.top, 4)
+      .textSelection(.enabled)
+    } label: {
+      HStack(spacing: 8) {
+        Text(verbatim: name).font(.callout.bold())
+        Text(stateLabel)
+          .font(.caption2.bold())
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(badgeColor.opacity(0.14), in: Capsule())
+          .foregroundStyle(badgeColor)
+        if !parsed.steps.isEmpty {
+          Text("\(parsed.steps.count) \(parsed.steps.count == 1 ? "step" : "steps")")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Text(stamp).font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  @ViewBuilder private func ledgerList(_ data: RoutineLibrary, routineFilter: String? = nil) -> some View {
+    if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
+    ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
+      let items = (ledgerPages[channel]?["items"]?.values ?? []).filter { item in
+        routineFilter == nil || item["admission"]?["subject_id"]?.text == routineFilter
+      }
+      ForEach(items.indices, id: \.self) { index in
+        let item = items[index]
+        let versionId = item["admission"]?["version_id"]?.text ?? ""
+        let stepOrder = data.definitions[versionId]?.steps.map(\.stepKey)
+          ?? data.proposals[versionId]?.payload["steps"]?.values?.map(\.stepKey) ?? []
+        if let parsed = RoutineLedgerRun.parse(item, stepOrder: stepOrder) {
+          let name = data.proposals[parsed.versionId]?.payload.label("name")
+            ?? data.definitions[parsed.versionId]?.name
+            ?? data.rows["routines"]?.first(where: { $0.key == parsed.subjectId })?.label("name")
+            ?? parsed.subjectId
+          ledgerRunCard(parsed, name: name, data: data)
+        }
+      }
+      if routineFilter == nil && ledgerPages[channel]?["next_cursor"]?.text != nil {
         Button("Earlier runs") { Task { await ledgerHistory(data, more: channel) } }
       }
     }
@@ -257,24 +411,33 @@ struct MacRoutines: View {
     let items = data.rows["routines", default: []].filter { item in
       guard chat == nil || item.label("container_id") == chat?.channelId else { return false }
       guard page == .schedule || page == .functions else { return true }
-      guard let version = versions(item, data).first, let payload = data.proposals[version.key]?.payload
-      else { return false }
-      return page == .schedule
-        ? payload["triggers"]?.values?.contains { $0.label("kind") == "schedule" } == true
-        : payload["steps"]?.values?.contains { $0.label("kind") == "function" } == true
+      guard let version = versions(item, data).first else { return false }
+      if let payload = data.proposals[version.key]?.payload {
+        return page == .schedule
+          ? payload["triggers"]?.values?.contains { $0.label("kind") == "schedule" } == true
+          : payload["steps"]?.values?.contains { $0.label("kind") == "function" } == true
+      }
+      if let def = data.definitions[version.key] {
+        return page == .schedule
+          ? def.scheduleEnabled
+          : def.steps.contains { $0.kind == "function" }
+      }
+      return false
     }
     let runs = data.runs.filter { chat == nil || $0.label("container_id") == chat?.channelId }
-    if page == .overview {
+    if page == .overview || page == .all {
       let routineCount = items.count == 1 ? "1 routine" : "\(items.count) routines"
       let runCount = runs.count == 1 ? "1 recorded run" : "\(runs.count) recorded runs"
       Text("\(routineCount) · \(runCount)").font(.headline)
       HStack {
-        Button("Manage Routine Devices") { select(.devices) }
-        if chat == nil && devices.contains(where: { !$0.revoked }) {
-          Button("New Routine…") { authoring = true }.buttonStyle(.borderedProminent)
+        Button("New Routine") {
+          builderSheet = RoutineBuilderSheet(initial: nil, defaultChannelId: chat?.channelId ?? "")
         }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("routines.new")
+        Button("Manage Routine Devices") { select(.devices) }
       }
-      Text("A channel custodian grants reviewer access. A separate human approves each version before assignment.")
+      Text("Build Routines visually or ask an agent via CLI. Channel approval rules still govern execution.")
         .font(.callout).foregroundStyle(.secondary)
     }
     if recent {
@@ -285,7 +448,7 @@ struct MacRoutines: View {
     } else if items.isEmpty {
       Text(page == .schedule ? "No schedules in the latest versions."
         : page == .functions ? "No Fx functions in the latest versions."
-        : "No visible Routines. Ask an agent in chat to propose one.").foregroundStyle(.secondary)
+        : "No visible Routines yet. Click New Routine to build one, or ask an agent via CLI.").foregroundStyle(.secondary)
     } else {
       if page == .schedule { Text("Latest schedules · Enable each schedule in Routine details.") }
       if page == .functions { Text("Fx functions · Open a Routine to review the source.") }
@@ -293,28 +456,42 @@ struct MacRoutines: View {
         let latest = runs.first { $0.belongs(to: item, by: "routine_id") }
         let version = versions(item, data).first
         let proposal = data.proposals[version?.key ?? ""]
+        let definition = data.definitions[version?.key ?? ""]
+        let routineState = item.label("state").isEmpty ? "active" : item.label("state")
         Button {
           routine = item
         } label: {
           GroupBox {
             HStack {
               VStack(alignment: .leading, spacing: 5) {
-                Text(verbatim: proposal?.payload.label("name") ?? item.label("name")).font(
-                  .headline)
+                HStack(spacing: 8) {
+                  Text(verbatim: proposal?.payload.label("name") ?? item.label("name")).font(
+                    .headline)
+                  Text(routineState == "paused" ? "Paused" : "Active")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((routineState == "paused" ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                    .foregroundStyle(routineState == "paused" ? .orange : .green)
+                }
                 Text(
                   proposal?.decision != nil
                     ? "Approved version"
                     : version?.label("state") == "proposed"
-                      ? "Review proposal" : item.label("state")
+                      ? "Review proposal"
+                      : version?.label("state") == "draft" ? "Draft" : routineState.capitalized
                 )
                 .foregroundStyle(Color.accentColor)
-                if let proposal {
+                if let definition {
+                  Text(definition.scheduleEnabled ? definition.schedule.displaySummary : "Manual only")
+                    .font(.callout)
+                } else if let proposal {
                   Text(schedule(proposal.payload)).font(.callout)
-                  if page == .functions {
-                    ForEach(proposal.payload["steps"]?.values ?? [], id: \.stepKey) { step in
-                      if step.label("kind") == "function" {
-                        Label(step.label("title"), systemImage: "function")
-                      }
+                }
+                if page == .functions, let proposal {
+                  ForEach(proposal.payload["steps"]?.values ?? [], id: \.stepKey) { step in
+                    if step.label("kind") == "function" {
+                      Label(step.label("title"), systemImage: "function")
                     }
                   }
                 }
@@ -370,7 +547,52 @@ struct MacRoutines: View {
 
   @ViewBuilder private func history(_ item: CoreJSON, _ data: RoutineLibrary) -> some View {
     let list = versions(item, data)
-    Text(verbatim: item.label("name")).font(.title.bold())
+    let latestVersion = list.first
+    let latestDef = latestVersion.flatMap { data.definitions[$0.key] }
+    let currentState = item.label("state").isEmpty ? "active" : item.label("state")
+    let isPaused = currentState == "paused"
+
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .center, spacing: 10) {
+        Text(verbatim: item.label("name")).font(.title.bold())
+        Text(isPaused ? "Paused" : "Active")
+          .font(.caption.bold())
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background((isPaused ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+          .foregroundStyle(isPaused ? .orange : .green)
+        Spacer()
+      }
+      HStack(spacing: 8) {
+        if let latestDef {
+          Button {
+            builderSheet = RoutineBuilderSheet(initial: latestDef, defaultChannelId: item.label("container_id"))
+          } label: {
+            Label("Edit Routine", systemImage: "pencil")
+          }
+          .buttonStyle(.borderedProminent)
+          .accessibilityIdentifier("routine.edit." + item.key)
+        }
+        Button {
+          toggleRoutineState(item, data: data, enable: isPaused)
+        } label: {
+          Label(isPaused ? "Enable Routine" : "Disable Routine", systemImage: isPaused ? "play.circle" : "pause.circle")
+        }
+        .disabled(togglingState)
+        .accessibilityIdentifier("routine.toggleState." + item.key)
+
+        Button {
+          let token = Mention(type: .routine, npub: item.key, label: item.label("name")).token
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(token, forType: .string)
+          notice = "Copied Routine reference: \(token)"
+        } label: {
+          Label("Copy reference", systemImage: "link")
+        }
+        .accessibilityIdentifier("routine.copyRef." + item.key)
+      }
+    }
+
     if chat == nil { executionHistory(item, data) }
     Divider()
     Text("Configuration and approvals").font(.headline)
@@ -380,6 +602,26 @@ struct MacRoutines: View {
           review(proposal, data)
         } else {
           DisclosureGroup("Version \(version.label("version_no"))") { review(proposal, data) }
+        }
+      } else if let draftDef = data.definitions[version.key] {
+        GroupBox {
+          VStack(alignment: .leading, spacing: 8) {
+            HStack {
+              Text("Version \(version.label("version_no")) · \(version.label("state").capitalized)").font(.headline)
+              Spacer()
+              Button("Edit & propose") {
+                builderSheet = RoutineBuilderSheet(initial: draftDef, defaultChannelId: draftDef.channelId)
+              }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+            }
+            Text(draftDef.scheduleEnabled ? draftDef.schedule.displaySummary : "Manual only").font(.callout)
+            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Drafts must be proposed and approved before running.")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(6)
         }
       } else {
         Text(
@@ -391,10 +633,39 @@ struct MacRoutines: View {
     if chat != nil { executionHistory(item, data) }
   }
 
+  private func toggleRoutineState(_ item: CoreJSON, data: RoutineLibrary, enable: Bool) {
+    guard let scope = model.selectedWorkspaceBoundary,
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+      target.isCurrent, let runtime = target.typed
+    else { return }
+    let channel = item.label("container_id")
+    togglingState = true
+    Task {
+      defer { togglingState = false }
+      do {
+        // The workspace row is the single pause switch for every client. Agent Host schedules stay
+        // installed and skip slots while paused, so Enable resumes them without reassignment.
+        let state = try await runtime.setRoutineState(routineId: item.key, channel: channel, active: enable)
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        notice = state == "paused" ? "Routine disabled. Future scheduled runs are paused." : "Routine enabled."
+        refresh = UUID()
+      } catch {
+        notice = "Could not update Routine state. Check channel permissions and connection."
+      }
+    }
+  }
+
   @ViewBuilder private func executionHistory(_ item: CoreJSON, _ data: RoutineLibrary) -> some View
   {
     Text("Execution history").font(.headline)
-    runList(data.runs.filter { $0.belongs(to: item, by: "routine_id") }, data)
+    ledgerList(data, routineFilter: item.key)
+    let recordedRuns = data.runs.filter { $0.belongs(to: item, by: "routine_id") }
+    let hasLedger = ledgerPages[item.label("container_id")]?["items"]?.values?.contains {
+      $0["admission"]?["subject_id"]?.text == item.key
+    } == true
+    if !recordedRuns.isEmpty || !hasLedger {
+      runList(recordedRuns, data)
+    }
   }
 
   @ViewBuilder private func review(_ proposal: RoutineProposal, _ data: RoutineLibrary) -> some View
@@ -449,7 +720,9 @@ struct MacRoutines: View {
       DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
       if let decision = proposal.decision {
         Text("Approval recorded · \(decision)")
-        RoutineRunPanel(model: model, proposal: proposal).id(proposal.version)
+        RoutineRunPanel(model: model, proposal: proposal) {
+          refresh = UUID()
+        }.id(proposal.version)
       } else if !proposal.canApprove {
         Text(
           "Approval unavailable. Requires the latest proposal and a separate authorised human reviewer."
@@ -549,8 +822,16 @@ struct MacRoutines: View {
     if steps.isEmpty { Text("No visible step results.") }
     ForEach(steps, id: \.key) { step in
       VStack(alignment: .leading, spacing: 7) {
-        Text("\(step.stepKey) · Attempt \(step.label("attempt")) · \(step.label("state"))").bold()
-        Text(verbatim: step.label("result")).accessibilityIdentifier("routine.result")
+        let stepState = step.label("state")
+        HStack(spacing: 6) {
+          Text("\(step.stepKey) · Attempt \(step.label("attempt")) · \(stepState)").bold()
+          if stepState == "failed" {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+          }
+        }
+        Text(verbatim: step.label("result"))
+          .foregroundStyle(stepState == "failed" ? .red : .primary)
+          .accessibilityIdentifier("routine.result")
         if let raw = step["data_json"]?.text {
           DisclosureGroup("Supporting data") {
             Text(verbatim: raw).font(.body.monospaced()).accessibilityIdentifier(
@@ -589,112 +870,6 @@ struct MacRoutines: View {
 
 extension CoreJSON {
   fileprivate var stepKey: String { label("step_key") }
-}
-
-private struct RoutineProposalForm: View {
-  let scope: WorkspaceBoundary
-  let devices: [WorkspaceRoutineDevice]
-  @Environment(AppModel.self) private var model
-  @Environment(\.dismiss) private var dismiss
-  @State private var channel = ""
-  @State private var agent = ""
-  @State private var machine = ""
-  @State private var instructions = ""
-  @State private var agents: [MemberRecord] = []
-  @State private var sources: [Source] = []
-  @State private var input = ""
-  @State private var ready = false
-  @State private var scheduled = false
-  @State private var time = Date()
-
-  private struct Source: Identifiable {
-    let id, label, kind: String
-    let revision: Int
-  }
-
-  private var channels: [ChannelRecord] {
-    model.navigation.value.groups.flatMap(\.channels).filter { $0.workspaceId == scope.workspaceId }
-  }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Text("New Routine").font(.title2.bold())
-      Text("Prepare a request for a local Pi agent. Review it in chat before sending. A different human reviewer must approve the proposal before assignment.")
-      Form {
-        Picker("Destination", selection: $channel) {
-          Text("Choose a channel").tag("")
-          ForEach(channels) { Text(model.navigation.value.label($0)).tag($0.id) }
-        }
-        Picker("Routine Device", selection: $machine) {
-          Text("Choose an enrolled machine").tag("")
-          ForEach(devices) { Text($0.name + " · " + $0.fingerprint.prefix(8)).tag($0.id) }
-        }
-        Picker("Agent", selection: $agent) {
-          Text("Choose a workspace agent").tag("")
-          ForEach(agents) { Text($0.label).tag($0.npub) }
-        }
-        Picker("Input", selection: $input) {
-          Text("No document or file").tag("")
-          ForEach(sources) { Text($0.label + " · revision " + String($0.revision)).tag($0.id) }
-        }
-        Toggle("Run daily", isOn: $scheduled)
-        if scheduled { DatePicker("Local time", selection: $time, displayedComponents: .hourAndMinute) }
-      }
-      Text("Inputs are saved channel records. Device group access is checked at execution. Results go to this channel’s run history.")
-        .font(.callout).foregroundStyle(.secondary)
-      TextField("What should the Routine do?", text: $instructions, axis: .vertical).lineLimit(3...6)
-      if ready && agents.isEmpty { Text("Add an agent to this workspace first.") }
-      HStack {
-        Button("Cancel") { dismiss() }
-        Spacer()
-        Button("Review in chat") { prepare() }
-          .disabled(channel.isEmpty || agent.isEmpty || machine.isEmpty || instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-          .buttonStyle(.borderedProminent)
-      }
-    }.padding(24).frame(width: 540)
-    .task {
-      guard let store = model.store else { return }
-      agents = ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? []).filter { $0.kind == "agent" }
-      ready = true
-    }
-    .task(id: channel) {
-      input = ""
-      sources = []
-      guard !channel.isEmpty, let store = model.store else { return }
-      let selected = channel
-      let docs = (try? await store.reader.docs(workspaceId: scope.workspaceId)) ?? []
-      let files = (try? await store.reader.files(workspaceId: scope.workspaceId, channelId: selected)) ?? []
-      guard !Task.isCancelled, selected == channel else { return }
-      sources = docs.filter { !$0.archived && $0.channelId == selected && $0.storageObjectId != nil }.map {
-        Source(id: $0.id, label: $0.title, kind: "document", revision: $0.rowVersion)
-      } + files.filter { !$0.archived && $0.channelId == selected && $0.storageObjectId != nil && ($0.sizeBytes ?? 0) <= 32768 }.map {
-        Source(id: $0.id, label: $0.displayName, kind: "file_data", revision: $0.rowVersion)
-      }
-    }
-  }
-
-  private func prepare() {
-    guard model.selectedWorkspaceBoundary == scope, let connection = model.connection,
-          let destination = channels.first(where: { $0.id == channel }),
-          let member = agents.first(where: { $0.npub == agent }),
-          devices.contains(where: { $0.id == machine && !$0.revoked }) else { return }
-    var text = Mention(member: member).token + " Please validate and propose a Routine here using routine_validate and routine_propose. Use device \"\(machine)\". Keep outputs in run history. "
-    if !input.isEmpty {
-      guard let source = sources.first(where: { $0.id == input }) else { return }
-      text += "Read \(source.kind) target \(source.id) revision \(source.revision) with \(source.kind).read. "
-    }
-    if scheduled {
-      let calendar = Calendar.current
-      text += "Schedule daily at hour \(calendar.component(.hour, from: time)), minute \(calendar.component(.minute, from: time)) in \(calendar.timeZone.identifier). "
-    }
-    text += instructions
-    let target = ChatTarget(connectionId: connection.id, workspaceId: scope.workspaceId, channelId: channel)
-    model.routineDraft = (scope, target, text)
-    dismiss()
-    model.selectContext(WorkContext(scopeId: destination.scopeId, channelId: channel))
-    model.show(.chat)
-    model.chatPath = [.channel(workspaceId: scope.workspaceId, channelId: channel)]
-  }
 }
 
 struct RoutineDevicesPanel: View {
@@ -998,6 +1173,7 @@ enum MacRoutineExecution {
 private struct RoutineRunPanel: View {
   let model: AppModel
   let proposal: RoutineProposal
+  var onCompleted: () -> Void = {}
   @State private var inputs = "{}"
   @State private var assigning = false
   @State private var predecessor: String?
@@ -1066,16 +1242,19 @@ private struct RoutineRunPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Run on this Mac").font(.headline)
-      Text("Requires a verified binding and running local agent. Pi uses the configured OpenRouter model. Apple on-device steps require macOS 26 and Apple Intelligence. No agent tools. Results are inline up to 64 KiB. Attachment uploads are unavailable.")
+      Text("Runs approved editions using each step’s local agent session and its explicit folder/tool grants. Results are stored inline (up to 64 KiB) in channel run history.")
+        .font(.callout).foregroundStyle(.secondary)
       TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
       HStack {
         Button("Assign approved edition…") { reviewAssignment() }
           .confirmationDialog("Assign this approved edition?", isPresented: $assigning) {
             Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
           } message: { Text(verbatim: assignmentDetail) }
-        Button("Run once…") { running = true }.disabled(attempted)
-          .confirmationDialog("Run this edition and store the inputs and results in this channel?", isPresented: $running) {
-            Button("Run once") { execute(false) }
+        Button("Test run…") { running = true }.disabled(attempted)
+          .buttonStyle(.borderedProminent)
+          .accessibilityIdentifier("routine.testRun." + proposal.version)
+          .confirmationDialog("Run this approved edition now and record per-step results in this channel?", isPresented: $running) {
+            Button("Run now") { execute(false) }
           } message: { Text(verbatim: proposal.digest + "\n" + inputs) }
       }
       if let key = scheduleKey {
@@ -1132,10 +1311,18 @@ private struct RoutineRunPanel: View {
         let result = try await MacRoutineExecution.launch(proposal, target: target, model: model,
           inputs: Data(inputs.utf8), source: source, assigning: assign, previous: assign ? predecessor : nil)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        status = assign ? "Assignment verified." : "Stored result\n" + String(decoding: result, as: UTF8.self)
+        if assign {
+          status = "Assignment verified."
+        } else {
+          status = "Test run completed.\n" + String(decoding: result, as: UTF8.self)
+          onCompleted()
+        }
       } catch {
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         status = assign ? "Assignment unconfirmed. Refresh and check custodian access, the latest decision and any active lease."
-          : "Run unconfirmed. Check Recent Runs before starting another run. Source " + source
+          : "Test run did not complete. Per-step results and errors are in Run history below. Source " + source
+        // A failed step is committed to the ledger; reload so its per-step error shows.
+        if !assign { onCompleted() }
       }
     }
   }

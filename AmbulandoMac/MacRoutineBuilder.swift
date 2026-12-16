@@ -1,0 +1,986 @@
+import AmbulandoCore
+import AmbulandoLocalAgent
+import SwiftUI
+
+struct MacRoutineBuilder: View {
+  let scope: WorkspaceBoundary
+  let devices: [WorkspaceRoutineDevice]
+  let initial: RoutineDefinition?
+  let onSaved: (RoutineSaveReceipt) -> Void
+
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+
+  @State private var draft: RoutineDefinition
+  @State private var agents: [MemberRecord] = []
+  @State private var ready = false
+  @State private var saving = false
+  @State private var saveError = ""
+  @State private var showResolvedPreview = true
+  @State private var showScheduleOptions = false
+  @State private var showStepChooser = false
+
+  private var isEditing: Bool { initial?.baseVersionId != nil }
+
+  private var channels: [ChannelRecord] {
+    model.navigation.value.groups.flatMap(\.channels).filter { $0.workspaceId == scope.workspaceId }
+  }
+
+  private var activeDevices: [WorkspaceRoutineDevice] {
+    devices.filter { !$0.revoked }
+  }
+
+  private var agentNames: [String: String] {
+    Dictionary(agents.map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  private var validationIssues: [RoutineValidationIssue] {
+    let allowedAgents = ready ? Set(agents.map(\.npub)) : nil
+    let enrolled = activeDevices.isEmpty ? nil : Set(activeDevices.map(\.id))
+    return draft.validate(enrolledDevices: enrolled, allowedAgents: allowedAgents)
+  }
+
+  private var validationErrors: [RoutineValidationIssue] {
+    validationIssues.filter { $0.severity == .error }
+  }
+
+  private var validationWarnings: [RoutineValidationIssue] {
+    validationIssues.filter { $0.severity == .warning }
+  }
+
+  private var hasBrokenRefs: Bool {
+    validationErrors.contains {
+      $0.id.hasPrefix("step.deps.missing.") || $0.id.hasPrefix("step.deps.self.")
+        || $0.id.hasPrefix("step.input.unbound.") || $0.id.hasPrefix("outputs.")
+    }
+  }
+
+  private var hasOrderWarnings: Bool {
+    validationWarnings.contains { $0.id.hasPrefix("step.order.") }
+  }
+
+  private var scheduleDateBinding: Binding<Date> {
+    Binding(
+      get: {
+        var comps = DateComponents()
+        comps.hour = draft.schedule.hour
+        comps.minute = draft.schedule.minute
+        return Calendar.current.date(from: comps) ?? Date()
+      },
+      set: { date in
+        let cal = Calendar.current
+        draft.schedule.hour = cal.component(.hour, from: date)
+        draft.schedule.minute = cal.component(.minute, from: date)
+      }
+    )
+  }
+
+  private var commonTimezones: [String] {
+    var zones = [
+      TimeZone.current.identifier,
+      draft.schedule.timezone,
+      "UTC",
+      "Australia/Perth",
+      "Australia/Sydney",
+      "America/Los_Angeles",
+      "America/New_York",
+      "Europe/London",
+      "Europe/Berlin",
+      "Asia/Singapore",
+      "Asia/Tokyo",
+    ]
+    var seen = Set<String>()
+    zones = zones.filter { !$0.isEmpty && seen.insert($0).inserted }
+    return zones
+  }
+
+  init(
+    scope: WorkspaceBoundary,
+    devices: [WorkspaceRoutineDevice],
+    initial: RoutineDefinition? = nil,
+    defaultChannelId: String = "",
+    onSaved: @escaping (RoutineSaveReceipt) -> Void
+  ) {
+    self.scope = scope
+    self.devices = devices
+    self.initial = initial
+    self.onSaved = onSaved
+    let firstDevice = devices.first(where: { !$0.revoked })?.id ?? ""
+    _draft = State(
+      initialValue: initial
+        ?? RoutineDefinition.defaultNew(
+          channelId: defaultChannelId,
+          deviceId: firstDevice,
+          agentNpub: "",
+          timezone: TimeZone.current.identifier
+        ))
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      headerBar
+      Divider()
+      GeometryReader { geo in
+        let wide = geo.size.width >= 820
+        ScrollView {
+          if wide {
+            HStack(alignment: .top, spacing: 20) {
+              editorColumn.frame(maxWidth: .infinity, alignment: .topLeading)
+              previewColumn.frame(width: min(360, max(290, geo.size.width * 0.36)), alignment: .topLeading)
+            }
+            .padding(20)
+          } else {
+            VStack(alignment: .leading, spacing: 18) {
+              editorColumn
+              previewColumn
+            }
+            .padding(18)
+          }
+        }
+      }
+    }
+    .frame(minWidth: 740, idealWidth: 980, minHeight: 580, idealHeight: 740)
+    .background(Amb.background)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("routine.builder")
+    .task {
+      guard let store = model.store else {
+        ready = true
+        return
+      }
+      agents = ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? [])
+        .filter { $0.kind == "agent" }
+        .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+      if draft.channelId.isEmpty, let first = channels.first {
+        draft.channelId = first.id
+      }
+      if draft.assignedDeviceId.isEmpty, let firstDevice = activeDevices.first {
+        draft.assignedDeviceId = firstDevice.id
+      }
+      if let defaultAgent = agents.first?.npub {
+        for idx in draft.steps.indices where draft.steps[idx].kind == "agent" && draft.steps[idx].agentNpub.isEmpty {
+          draft.steps[idx].agentNpub = defaultAgent
+        }
+      }
+      ready = true
+    }
+  }
+
+  private var headerBar: some View {
+    HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(isEditing ? "Edit Routine · v\(draft.baseVersionNo + 1)" : "New Routine")
+          .font(.title3.bold())
+        Text(
+          isEditing
+            ? "Saving creates a new version and preserves existing advanced configuration. Approval still applies before running."
+            : "Start with a scheduled agent session, then add sequential, parallel, or joined steps."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
+      Spacer()
+      if saving {
+        ProgressView().controlSize(.small)
+      }
+      Button("Cancel") { dismiss() }
+        .disabled(saving)
+        .accessibilityIdentifier("routine.builder.cancel")
+      Button("Save draft") { save(propose: false) }
+        .disabled(saving || !validationErrors.isEmpty)
+        .accessibilityIdentifier("routine.builder.saveDraft")
+      Button("Save & propose") { save(propose: true) }
+        .buttonStyle(.borderedProminent)
+        .disabled(saving || !validationErrors.isEmpty)
+        .accessibilityIdentifier("routine.builder.savePropose")
+    }
+    .padding(.horizontal, 20)
+    .padding(.vertical, 14)
+  }
+
+  private var editorColumn: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      if !saveError.isEmpty {
+        HStack(alignment: .top, spacing: 8) {
+          Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+          Text(saveError).font(.callout).textSelection(.enabled)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+      }
+
+      if !validationIssues.isEmpty {
+        validationBanner
+      }
+
+      basicsCard
+      connectorLine
+      scheduleCard
+
+      let (waves, _) = draft.topologicalWaves()
+      let badgeMap = Dictionary(
+        waves.flatMap { wave in
+          wave.steps.enumerated().map { idx, step in (step.stepKey, wave.badge(for: idx)) }
+        },
+        uniquingKeysWith: { first, _ in first }
+      )
+      let parallelKeys = Set(waves.filter { $0.steps.count > 1 }.flatMap { $0.steps.map(\.stepKey) })
+
+      ForEach(Array(draft.steps.enumerated()), id: \.element.id) { index, step in
+        connectorLine
+        stepCard(
+          index: index,
+          step: $draft.steps[index],
+          badge: badgeMap[step.stepKey] ?? "\(index + 1)",
+          isParallel: parallelKeys.contains(step.stepKey),
+          badgeMap: badgeMap
+        )
+      }
+
+      connectorLine
+      addStepCard
+    }
+  }
+
+  private var validationBanner: some View {
+    let hasErr = !validationErrors.isEmpty
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Label(
+          hasErr
+            ? "\(validationErrors.count) validation \(validationErrors.count == 1 ? "issue" : "issues")"
+            : "\(validationWarnings.count) ordering \(validationWarnings.count == 1 ? "note" : "notes")",
+          systemImage: hasErr ? "exclamationmark.octagon.fill" : "exclamationmark.triangle"
+        )
+        .font(.callout.bold())
+        .foregroundStyle(hasErr ? .red : .orange)
+        Spacer()
+        if hasBrokenRefs {
+          Button("Remove broken references") {
+            draft.cleanBrokenReferences()
+          }
+          .controlSize(.small)
+          .accessibilityIdentifier("routine.builder.fixBrokenRefs")
+        }
+        if hasOrderWarnings {
+          Button("Sort by execution order") {
+            draft.sortByExecutionOrder()
+          }
+          .controlSize(.small)
+        }
+      }
+      ForEach(validationIssues.prefix(6)) { issue in
+        Text("• " + issue.message)
+          .font(.caption)
+          .foregroundStyle(issue.severity == .error ? .red : .secondary)
+      }
+      if validationIssues.count > 6 {
+        Text("… and \(validationIssues.count - 6) more")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background((hasErr ? Color.red : Color.orange).opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("routine.builder.validation")
+  }
+
+  private var basicsCard: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Label("Routine", systemImage: "repeat").font(.headline)
+          Spacer()
+          if isEditing {
+            Text("Base v\(draft.baseVersionNo)")
+              .font(.caption.monospaced())
+              .foregroundStyle(.secondary)
+          }
+        }
+        TextField("Routine name (e.g. Daily repo review)", text: $draft.name)
+          .textFieldStyle(.roundedBorder)
+          .accessibilityIdentifier("routine.builder.name")
+        TextField("Optional summary", text: $draft.summary)
+          .textFieldStyle(.roundedBorder)
+          .accessibilityIdentifier("routine.builder.summary")
+        HStack(spacing: 12) {
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Channel").font(.caption).foregroundStyle(.secondary)
+            Picker("Channel", selection: $draft.channelId) {
+              Text("Choose a channel").tag("")
+              ForEach(channels) { channel in
+                Text(model.navigation.value.label(channel)).tag(channel.id)
+              }
+            }
+            .labelsHidden()
+            .disabled(isEditing)
+            .accessibilityIdentifier("routine.builder.channel")
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Run on device").font(.caption).foregroundStyle(.secondary)
+            Picker("Run on device", selection: $draft.assignedDeviceId) {
+              Text("Choose an enrolled Mac").tag("")
+              ForEach(activeDevices) { device in
+                Text("\(device.name) · \(device.fingerprint.prefix(8))").tag(device.id)
+              }
+              if !draft.assignedDeviceId.isEmpty
+                && !activeDevices.contains(where: { $0.id == draft.assignedDeviceId })
+              {
+                Text("Current device (\(draft.assignedDeviceId.prefix(8))…)").tag(draft.assignedDeviceId)
+              }
+            }
+            .labelsHidden()
+            .accessibilityIdentifier("routine.builder.device")
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if activeDevices.isEmpty {
+          Text("No enrolled Routine Devices found. Enrol this Mac under the Devices tab before running.")
+            .font(.caption)
+            .foregroundStyle(.orange)
+        }
+        if !draft.inputs.isEmpty || draft.hasExplicitOutputs {
+          Text("Preserves declared routine inputs (\(draft.inputs.count)) and outputs (\(draft.outputs.count)).")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .padding(6)
+    }
+  }
+
+  private var scheduleCard: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Label("Schedule", systemImage: "clock").font(.headline)
+          Spacer()
+          Toggle("Run on a schedule", isOn: $draft.scheduleEnabled)
+            .toggleStyle(.switch)
+            .accessibilityIdentifier("routine.builder.scheduleToggle")
+        }
+        if draft.scheduleEnabled {
+          HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+              Text("Start time").font(.caption).foregroundStyle(.secondary)
+              DatePicker("Start time", selection: scheduleDateBinding, displayedComponents: .hourAndMinute)
+                .labelsHidden()
+                .accessibilityIdentifier("routine.builder.time")
+            }
+            VStack(alignment: .leading, spacing: 4) {
+              Text("Timezone").font(.caption).foregroundStyle(.secondary)
+              Picker("Timezone", selection: $draft.schedule.timezone) {
+                ForEach(commonTimezones, id: \.self) { tz in
+                  Text(tz).tag(tz)
+                }
+              }
+              .labelsHidden()
+              .accessibilityIdentifier("routine.builder.timezone")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }
+
+          VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+              Text("Days").font(.caption).foregroundStyle(.secondary)
+              Spacer()
+              Button("Every day") { draft.schedule.weekdays = [1, 2, 3, 4, 5, 6, 7] }.controlSize(.mini)
+              Button("Weekdays") { draft.schedule.weekdays = [1, 2, 3, 4, 5] }.controlSize(.mini)
+              Button("Weekends") { draft.schedule.weekdays = [6, 7] }.controlSize(.mini)
+            }
+            HStack(spacing: 6) {
+              let dayLabels = [(1, "Mon"), (2, "Tue"), (3, "Wed"), (4, "Thu"), (5, "Fri"), (6, "Sat"), (7, "Sun")]
+              ForEach(dayLabels, id: \.0) { day, label in
+                let selected = draft.schedule.weekdays.contains(day)
+                Button(label) {
+                  if selected {
+                    if draft.schedule.weekdays.count > 1 {
+                      draft.schedule.weekdays.removeAll { $0 == day }
+                    }
+                  } else {
+                    draft.schedule.weekdays = (draft.schedule.weekdays + [day]).sorted()
+                  }
+                }
+                .buttonStyle(.bordered)
+                .tint(selected ? .accentColor : .secondary)
+                .controlSize(.small)
+              }
+            }
+          }
+
+          DisclosureGroup("Schedule options", isExpanded: $showScheduleOptions) {
+            HStack(spacing: 14) {
+              Picker("Missed run", selection: $draft.schedule.missed) {
+                Text("Catch up once").tag("catch_up_once")
+                Text("Skip missed").tag("skip")
+                Text("Catch up all").tag("catch_up_all")
+              }
+              Stepper("Max concurrent: \(draft.schedule.runs)", value: $draft.schedule.runs, in: 1...10)
+            }
+            .padding(.top, 4)
+          }
+          .font(.caption)
+        } else {
+          Text("Manual only. Run on demand from Routine details after approval.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+
+        if !draft.extraTriggers.isEmpty {
+          HStack(spacing: 6) {
+            Image(systemName: "lock.shield").foregroundStyle(.secondary)
+            Text(
+              "Preserved triggers: "
+                + draft.extraTriggers.map { "\($0.kind) (\($0.triggerKey))" }.joined(separator: ", ")
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          }
+        }
+      }
+      .padding(6)
+    }
+  }
+
+  @ViewBuilder
+  private func stepCard(
+    index: Int,
+    step: Binding<RoutineStepDraft>,
+    badge: String,
+    isParallel: Bool,
+    badgeMap: [String: String]
+  ) -> some View {
+    let current = step.wrappedValue
+    let otherSteps = draft.steps.filter { $0.id != current.id }
+    let stepIssues = validationIssues.filter { $0.stepKey == current.stepKey }
+
+    GroupBox {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 8) {
+          Text(badge)
+            .font(.callout.bold())
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+          Text(current.kind == "agent" ? "Agent session" : current.kind.capitalized)
+            .font(.headline)
+          if isParallel {
+            Text("Parallel")
+              .font(.caption.bold())
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(Color.accentColor.opacity(0.12), in: Capsule())
+              .foregroundStyle(Color.accentColor)
+          }
+          if current.dependsOn.count >= 2 {
+            Text("Joins \(current.dependsOn.count) steps")
+              .font(.caption.bold())
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(Color.blue.opacity(0.12), in: Capsule())
+              .foregroundStyle(.blue)
+          }
+          Spacer()
+          Text(current.stepKey).font(.caption.monospaced()).foregroundStyle(.secondary)
+          Button {
+            draft.moveStep(id: current.id, direction: -1)
+          } label: {
+            Image(systemName: "arrow.up")
+          }
+          .buttonStyle(.borderless)
+          .disabled(index == 0)
+          .help("Move step up")
+          .accessibilityIdentifier("routine.builder.step.up." + current.stepKey)
+
+          Button {
+            draft.moveStep(id: current.id, direction: 1)
+          } label: {
+            Image(systemName: "arrow.down")
+          }
+          .buttonStyle(.borderless)
+          .disabled(index >= draft.steps.count - 1)
+          .help("Move step down")
+          .accessibilityIdentifier("routine.builder.step.down." + current.stepKey)
+
+          Button(role: .destructive) {
+            draft.removeStep(id: current.id)
+          } label: {
+            Image(systemName: "trash")
+          }
+          .buttonStyle(.borderless)
+          .help("Remove step")
+          .accessibilityIdentifier("routine.builder.step.remove." + current.stepKey)
+        }
+
+        if !stepIssues.isEmpty {
+          VStack(alignment: .leading, spacing: 2) {
+            ForEach(stepIssues) { issue in
+              Text(issue.message)
+                .font(.caption)
+                .foregroundStyle(issue.severity == .error ? .red : .orange)
+            }
+          }
+        }
+
+        if current.kind == "agent" {
+          HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+              Text("Agent").font(.caption).foregroundStyle(.secondary)
+              Picker("Agent", selection: step.agentNpub) {
+                Text("Choose an agent").tag("")
+                ForEach(agents) { member in
+                  Text(member.label).tag(member.npub)
+                }
+                if !current.agentNpub.isEmpty && !agents.contains(where: { $0.npub == current.agentNpub }) {
+                  Text(String(current.agentNpub.prefix(16)) + "…").tag(current.agentNpub)
+                }
+              }
+              .labelsHidden()
+              .accessibilityIdentifier("routine.builder.step.agent." + current.stepKey)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+              Text("Step label").font(.caption).foregroundStyle(.secondary)
+              TextField("Step title", text: step.title)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("routine.builder.step.title." + current.stepKey)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }
+
+          if ready && agents.isEmpty {
+            Text("Add an agent to this workspace first.").font(.caption).foregroundStyle(.orange)
+          }
+
+          if !otherSteps.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+              Text("Input from earlier steps (Final reply · result.result)")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+              FlowLayout(spacing: 6) {
+                ForEach(otherSteps) { upstream in
+                  let active = current.isReceivingFinalReply(from: upstream.stepKey)
+                  let upName = agentNames[upstream.agentNpub] ?? upstream.title
+                  let upBadge = badgeMap[upstream.stepKey] ?? upstream.stepKey
+                  Button {
+                    var updated = step.wrappedValue
+                    updated.setFinalReply(from: upstream.stepKey, enabled: !active)
+                    step.wrappedValue = updated
+                  } label: {
+                    HStack(spacing: 4) {
+                      Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                      Text("\(upBadge) · \(upName) → Final reply")
+                    }
+                    .font(.caption)
+                  }
+                  .buttonStyle(.bordered)
+                  .tint(active ? .accentColor : .secondary)
+                  .controlSize(.small)
+                  .accessibilityIdentifier("routine.builder.step.input.\(current.stepKey).\(upstream.stepKey)")
+                }
+              }
+              DisclosureGroup("How does this work?") {
+                Text(
+                  "Select one earlier step to pass its final reply (`<step_key>.result` / `result.result`) into this session, or select multiple steps to wait for all of them and join their replies."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+              }
+              .font(.caption)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+          }
+
+          VStack(alignment: .leading, spacing: 4) {
+            Text(current.dependsOn.isEmpty ? "Opening prompt" : "Instructions")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            TextField(
+              current.dependsOn.isEmpty
+                ? "What should this agent do? (e.g. Review activity across repos in /Users/pw/code since yesterday.)"
+                : "What should this agent do with the received reply?",
+              text: step.prompt,
+              axis: .vertical
+            )
+            .lineLimit(3...8)
+            .textFieldStyle(.roundedBorder)
+            .accessibilityIdentifier("routine.builder.step.prompt." + current.stepKey)
+          }
+
+          HStack(spacing: 8) {
+            if current.finalReplySources.isEmpty {
+              Button {
+                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? current.agentNpub
+                draft.addAgentStep(agentNpub: nextAgent, after: [current.stepKey])
+              } label: {
+                Label("Add follow-up agent", systemImage: "arrow.turn.down.right")
+              }
+              .controlSize(.small)
+              .accessibilityIdentifier("routine.builder.step.followup." + current.stepKey)
+            } else {
+              Button {
+                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? current.agentNpub
+                draft.addAgentStep(agentNpub: nextAgent, after: current.finalReplySources)
+              } label: {
+                Label("Add parallel recipient", systemImage: "arrow.triangle.branch")
+              }
+              .controlSize(.small)
+              .accessibilityIdentifier("routine.builder.step.parallel." + current.stepKey)
+            }
+            Spacer()
+            if !current.extraConfig.isEmpty || !current.permissions.isEmpty {
+              Text(
+                "Preserves \(current.extraConfig.count) advanced config field(s) & \(current.permissions.count) permission(s)"
+              )
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+            }
+          }
+        } else {
+          VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: current.title).font(.subheadline.bold())
+            if !RoutineDefinition.supportedStepKinds.contains(current.kind) {
+              Text("Unsupported step kind '\(current.kind)'. Saving is blocked to prevent silent data loss.")
+                .font(.caption)
+                .foregroundStyle(.red)
+            } else {
+              Text("Preserved \(current.kind) step from existing definition.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            if !current.prompt.isEmpty {
+              Text(verbatim: current.prompt).font(.caption).foregroundStyle(.secondary)
+            }
+            if !current.functionSource.isEmpty {
+              Text(verbatim: current.functionSource)
+                .font(.caption.monospaced())
+                .lineLimit(6)
+            }
+          }
+        }
+      }
+      .padding(6)
+    }
+    .accessibilityIdentifier("routine.builder.step." + current.stepKey)
+  }
+
+  private var addStepCard: some View {
+    GroupBox {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Button {
+            showStepChooser.toggle()
+          } label: {
+            Label("Add step", systemImage: "plus.circle.fill")
+          }
+          .buttonStyle(.borderedProminent)
+          .accessibilityIdentifier("routine.builder.addStep")
+          .popover(isPresented: $showStepChooser, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+              Text("Choose a step type").font(.headline)
+              Button {
+                showStepChooser = false
+                addNewAgentStep()
+              } label: {
+                HStack(spacing: 10) {
+                  Image(systemName: "person.crop.circle.badge.checkmark")
+                    .foregroundStyle(Color.accentColor)
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("Agent").font(.body.bold())
+                    Text("Start an agent session with a prompt and optional upstream replies.")
+                      .font(.caption).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                }
+                .padding(8)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .accessibilityIdentifier("routine.builder.chooser.agent")
+
+              Divider()
+
+              Button {} label: {
+                HStack(spacing: 10) {
+                  Image(systemName: "function").foregroundStyle(.secondary)
+                  VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                      Text("Function").font(.body.bold())
+                      Text("Coming soon")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                    }
+                    Text("Run a deterministic Fx function step.")
+                      .font(.caption).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                }
+                .padding(8)
+                .opacity(0.55)
+              }
+              .buttonStyle(.plain)
+              .disabled(true)
+              .accessibilityIdentifier("routine.builder.chooser.function")
+            }
+            .padding(14)
+            .frame(width: 320)
+          }
+
+          Divider().frame(height: 20)
+
+          Button {
+            addNewAgentStep()
+          } label: {
+            Label("Agent", systemImage: "person.crop.circle")
+          }
+          .buttonStyle(.bordered)
+          .accessibilityIdentifier("routine.builder.addAgent")
+
+          Button {} label: {
+            Label("Function (Coming soon)", systemImage: "function")
+          }
+          .buttonStyle(.bordered)
+          .disabled(true)
+          .accessibilityIdentifier("routine.builder.addFunction")
+
+          Spacer()
+        }
+        Text("Add sequential follow-ups, parallel recipients from the same reply, or a step joining multiple replies.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .padding(6)
+    }
+  }
+
+  private func addNewAgentStep() {
+    let defaultAgent = agents.first?.npub ?? draft.steps.last?.agentNpub ?? ""
+    let previous = draft.steps.last?.stepKey
+    draft.addAgentStep(agentNpub: defaultAgent, after: previous.map { [$0] } ?? [])
+  }
+
+  private var previewColumn: some View {
+    let (waves, cyclic) = draft.topologicalWaves()
+    let previews = draft.preview(agentNames: agentNames)
+    let deviceLabel = activeDevices.first(where: { $0.id == draft.assignedDeviceId })?.name ?? "No device selected"
+
+    return GroupBox {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack {
+          Text("Routine preview").font(.headline)
+          Spacer()
+          Text("\(draft.steps.count) \(draft.steps.count == 1 ? "session" : "sessions")")
+            .font(.caption.bold())
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+        }
+        Divider()
+
+        previewNode(
+          title: draft.scheduleEnabled ? draft.schedule.displaySummary : "Manual trigger",
+          subtitle: deviceLabel,
+          accent: false
+        )
+
+        if !cyclic.isEmpty {
+          Label("Dependency cycle: \(cyclic.joined(separator: ", "))", systemImage: "exclamationmark.triangle.fill")
+            .font(.caption)
+            .foregroundStyle(.red)
+        } else {
+          ForEach(waves) { wave in
+            connectorLine
+            if wave.id > 0 {
+              let incoming = Array(Set(wave.steps.flatMap(\.finalReplySources))).sorted()
+              if !incoming.isEmpty {
+                let label = wave.steps.count > 1 ? "Final reply · sent in parallel" : (incoming.count > 1 ? "Joined final replies" : "Final reply")
+                Text(label)
+                  .font(.caption.bold())
+                  .foregroundStyle(Color.accentColor)
+                  .frame(maxWidth: .infinity)
+                  .padding(.vertical, 4)
+                  .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                connectorLine
+              }
+            }
+            if wave.steps.count > 1 {
+              HStack(alignment: .top, spacing: 8) {
+                ForEach(Array(wave.steps.enumerated()), id: \.element.id) { idx, step in
+                  let label = agentNames[step.agentNpub] ?? (step.agentNpub.isEmpty ? "Choose agent" : "Agent")
+                  previewNode(title: "\(wave.badge(for: idx)) · \(label)", subtitle: step.title, accent: true)
+                }
+              }
+            } else if let step = wave.steps.first {
+              let label = agentNames[step.agentNpub] ?? (step.agentNpub.isEmpty ? "Choose agent" : "Agent")
+              previewNode(title: "\(wave.badge(for: 0)) · \(label)", subtitle: step.title, accent: false)
+            }
+          }
+        }
+
+        Divider()
+        Toggle("Preview resolved inputs", isOn: $showResolvedPreview)
+          .font(.callout.bold())
+          .accessibilityIdentifier("routine.builder.previewToggle")
+
+        if showResolvedPreview {
+          VStack(alignment: .leading, spacing: 10) {
+            Text("Illustrative preview · No agents run yet")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            ForEach(previews) { item in
+              VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                  Text("\(item.badge) · \(item.agentLabel)")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color.accentColor)
+                  if item.isParallel {
+                    Text("Parallel").font(.caption2).foregroundStyle(.secondary)
+                  }
+                  if item.isJoin {
+                    Text("Join").font(.caption2).foregroundStyle(.blue)
+                  }
+                }
+                if !item.resolvedInputs.isEmpty {
+                  ForEach(item.resolvedInputs) { input in
+                    Text("Receives \(input.friendlySource) (`\(input.sourceToken)`)")
+                      .font(.caption2)
+                      .foregroundStyle(.secondary)
+                  }
+                }
+                Text(verbatim: item.renderedPrompt)
+                  .font(.caption)
+                  .textSelection(.enabled)
+                  .padding(8)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+              }
+              .padding(.leading, 8)
+              .overlay(alignment: .leading) {
+                Rectangle().fill(Color.accentColor.opacity(0.5)).frame(width: 2)
+              }
+            }
+          }
+          .accessibilityIdentifier("routine.builder.resolvedPreview")
+        }
+
+        Divider()
+        Text("Outputs stay in this channel’s run history.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .padding(8)
+    }
+    .accessibilityIdentifier("routine.builder.preview")
+  }
+
+  private func previewNode(title: String, subtitle: String, accent: Bool) -> some View {
+    VStack(spacing: 2) {
+      Text(verbatim: title).font(.callout.bold()).multilineTextAlignment(.center)
+      if !subtitle.isEmpty {
+        Text(verbatim: subtitle).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+      }
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .frame(maxWidth: .infinity)
+    .background(
+      (accent ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.09)),
+      in: RoundedRectangle(cornerRadius: 9)
+    )
+  }
+
+  private var connectorLine: some View {
+    Rectangle()
+      .fill(Color.accentColor.opacity(0.35))
+      .frame(width: 2, height: 14)
+      .frame(maxWidth: .infinity)
+  }
+
+  private func save(propose: Bool) {
+    guard let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+      target.boundary == scope, target.isCurrent, let runtime = target.typed
+    else {
+      saveError = "Workspace unavailable. Sign in to a standard Routines v6 workspace."
+      return
+    }
+    saving = true
+    saveError = ""
+    let toSave = draft
+    Task {
+      defer { saving = false }
+      do {
+        let receipt = try await runtime.saveRoutine(
+          toSave, propose: propose, validate: MacRoutineExecution.validator)
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        onSaved(receipt)
+        dismiss()
+      } catch let err as FreshCoreError {
+        switch err.code {
+        case "stale_routine_version":
+          saveError = "This Routine was updated elsewhere. Refresh and reopen before saving."
+        case "device_revoked":
+          saveError = "Selected Routine Device is revoked. Pick an active enrolled device."
+        case "routine_agent_unavailable":
+          saveError = "One or more selected agents are not active members of this workspace."
+        case "routine_validation_failed":
+          saveError = "Fix the highlighted validation issues before saving."
+        default:
+          saveError = "Could not save Routine (\(err.code)). Check channel permissions and connection."
+        }
+      } catch {
+        saveError = "Could not save Routine. Check channel permissions and connection."
+      }
+    }
+  }
+}
+
+private struct FlowLayout: Layout {
+  var spacing: CGFloat = 6
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let maxWidth = proposal.width ?? .infinity
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var rowHeight: CGFloat = 0
+    for view in subviews {
+      let size = view.sizeThatFits(.unspecified)
+      if x > 0 && x + size.width > maxWidth {
+        x = 0
+        y += rowHeight + spacing
+        rowHeight = 0
+      }
+      rowHeight = max(rowHeight, size.height)
+      x += size.width + spacing
+    }
+    return CGSize(width: min(maxWidth, x), height: y + rowHeight)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var x = bounds.minX
+    var y = bounds.minY
+    var rowHeight: CGFloat = 0
+    for view in subviews {
+      let size = view.sizeThatFits(.unspecified)
+      if x > bounds.minX && x + size.width > bounds.maxX {
+        x = bounds.minX
+        y += rowHeight + spacing
+        rowHeight = 0
+      }
+      view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+      rowHeight = max(rowHeight, size.height)
+      x += size.width + spacing
+    }
+  }
+}

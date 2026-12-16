@@ -14,6 +14,9 @@
     static let challenge = String(repeating: "f", count: 64)
     static let decision = MacRegressionMemory<CoreJSON>()
     static let scenario = MacRegressionMemory<String>()
+    /// Builder saves (atomic batch) and the workspace pause switch, as Tower would store them.
+    static let savedBatch = MacRegressionMemory<CoreJSON>()
+    static let routineState = MacRegressionMemory<String>()
     static func id(_ n: Int) -> String { "32200000-0000-4000-8000-00000000000\(n)" }
 
     static func response(_ request: URLRequest, viewer: String) throws -> (Data, HTTPURLResponse)? {
@@ -51,8 +54,8 @@
       else { return nil }
       let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
       let names = [
-        "routines", "routine_versions", "routine_editions", "routine_assignments",
-        "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
+        "routines", "routine_versions", "routine_steps", "routine_triggers", "routine_editions",
+        "routine_assignments", "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
       ]
       if path.hasSuffix("/execution/devices") {
         guard mode != "denied", request.httpMethod == "POST",
@@ -105,6 +108,41 @@
           Data("sample".utf8),
           HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         )
+      }
+      if path.hasSuffix("/batch"), request.httpMethod == "POST", let body = request.httpBody {
+        let batch = try CoreJSON.parse(body)
+        guard let ops = batch["ops"]?.values, !ops.isEmpty,
+          ops.allSatisfy({ $0["kind"]?.text == "insert" && $0["container_id"]?.text == FixtureTower.generalChannel
+            && $0["expected_row_version"]?.text == "0" && names.contains($0["table"]?.text ?? "") })
+        else { return try answer(["code": "invalid_batch"], 422) }
+        savedBatch.save(batch)
+        let results: [Row] = try ops.map { op in
+          var fields = try JSONSerialization.jsonObject(with: op["data"]!.canonicalData()) as? Row ?? [:]
+          fields["id"] = op["key"]?.text
+          fields["workspace_id"] = workspace
+          fields["container_id"] = FixtureTower.generalChannel
+          fields["row_version"] = "1"
+          fields["created_by_actor_id"] = id(1)
+          fields["deleted_at"] = NSNull()
+          return ["row": fields]
+        }
+        return try answer(["status": "committed", "results": results])
+      }
+      if path.hasSuffix("/tables/routines/rows/" + id(3)) {
+        func current() -> Row {
+          ["id": id(3), "workspace_id": workspace, "container_id": FixtureTower.generalChannel,
+           "name": "Morning priorities", "state": routineState.load() ?? "active",
+           "row_version": routineState.load() == nil ? "1" : "2", "created_by_actor_id": id(2), "deleted_at": NSNull()]
+        }
+        if request.httpMethod == "PATCH", let body = request.httpBody {
+          let op = try CoreJSON.parse(body)
+          guard let state = op["data"]?["state"]?.text, ["active", "paused"].contains(state),
+            op["data"]?.fields?.count == 1, op["expected_row_version"]?.text == current()["row_version"] as? String
+          else { return try answer(["code": "conflict"], 409) }
+          routineState.save(state)
+          return try answer(["row": current()])
+        }
+        return try answer(["row": current()])
       }
       if path.contains("/tables/routine_decisions/rows/") {
         if request.httpMethod == "POST", let body = request.httpBody {
@@ -169,7 +207,7 @@
         "summary": "Three priorities selected.",
       ]
       let records: [String: [Row]] = [
-        "routines": [row(3, ["name": "Morning priorities"])],
+        "routines": [row(3, ["name": "Morning priorities", "state": routineState.load() ?? "active"])],
         "routine_versions": mode == "stale"
           ? [version, row(8, ["routine_id": id(3), "version_no": 2, "state": "draft"])] : [version],
         "routine_editions": [row(4, ["payload": payload])],
@@ -293,6 +331,77 @@
       try press(window, "routine.run." + F.id(7))
       try await waitFor(window, "routine.result", "step result")
       try snapshot(window, model: model, name: "result")
+      // Native visual builder: opens from New Routine, Add step offers Agent and a disabled Function.
+      try press(window, "routines.overview")
+      await settle()
+      try press(window, "routines.new")
+      try await waitFor(window, "routine.builder", "visual builder")
+      try await waitFor(window, "routine.builder.preview", "live flow preview")
+      try press(window, "routine.builder.addAgent")
+      await settle()
+      try await waitFor(window, "routine.builder.step.step_2", "added agent step")
+      func ids(_ object: Any, depth: Int = 0, into out: inout [String]) {
+        guard depth < 60 else { return }
+        if let id = value(object, "AXIdentifier") as? String, id.hasPrefix("routine.builder") { out.append(id) }
+        for child in children(object) { ids(child, depth: depth + 1, into: &out) }
+      }
+      var seen = [String]()
+      ids(window, into: &seen)
+      print("BUILDER_AX " + seen.joined(separator: " "))
+      let builderWindow = window.attachedSheet ?? window
+      try snapshot(builderWindow, model: model, name: "builder")
+      try require(seen.contains("routine.builder.addFunction"), "disabled Function choice shown")
+      try require(seen.contains("routine.builder.step.prompt.step_1") && seen.contains("routine.builder.step.prompt.step_2"),
+        "opening prompt and follow-up instructions")
+      try require(seen.contains("routine.builder.step.input.step_2.step_1"), "Final reply picker")
+      try require(seen.contains("routine.builder.savePropose") && seen.contains("routine.builder.saveDraft"),
+        "save actions exposed")
+      try press(window, "routine.builder.cancel")
+      await settle()
+
+      // Save a fan-out + join edition through the same canonical writer the builder uses.
+      var definition = RoutineDefinition.defaultNew(
+        channelId: FixtureTower.generalChannel, deviceId: F.id(5), agentNpub: FixtureTower.rick,
+        timezone: "Australia/Perth")
+      definition.name = "Repo review"
+      definition.steps[0].stepKey = "review"
+      definition.steps[0].prompt = "Review repositories changed since yesterday."
+      let left = definition.addAgentStep(agentNpub: FixtureTower.rick, after: ["review"])
+      let right = definition.addAgentStep(agentNpub: FixtureTower.rick, after: ["review"])
+      let join = definition.addAgentStep(agentNpub: FixtureTower.rick, after: [left.stepKey, right.stepKey])
+      for i in definition.steps.indices where definition.steps[i].prompt.isEmpty { definition.steps[i].prompt = "Continue." }
+      try require(definition.topologicalWaves().waves.map(\.steps.count) == [1, 2, 1], "fan-out and join waves")
+      F.scenario.save("ready")
+      let receipt = try await runtime.saveRoutine(definition, propose: true) {
+        try RoutineEditionReview.validate($0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
+      }
+      let ops = F.savedBatch.load()?["ops"]?.values ?? []
+      try require(ops.compactMap { $0["table"]?.text } == [
+        "routines", "routine_versions", "routine_steps", "routine_steps", "routine_steps", "routine_steps",
+        "routine_triggers", "routine_triggers", "routine_editions",
+      ], "atomic canonical save")
+      let edition = ops.last?["data"]?["payload"]
+      try require(edition?["steps"]?.values?.last?["depends_on"]?.values?.compactMap(\.text)
+        == [left.stepKey, right.stepKey], "join depends on both upstreams")
+      try require(receipt.state == "proposed" && receipt.reference == "@[Repo review](mention:routine:\(receipt.routineId))",
+        "native routine reference")
+      try require(ops.first(where: { $0["table"]?.text == "routine_versions" })?["data"]?["created_by_actor_id"] == nil,
+        "no client-side approval or creator spoofing")
+      _ = join
+
+      // Disable / enable flips only the workspace pause switch (Agent Host schedules honour it).
+      try press(window, "routine.item." + F.id(3))
+      try await waitFor(window, "routine.toggleState." + F.id(3), "pause control")
+      try press(window, "routine.toggleState." + F.id(3))
+      for _ in 0..<50 where F.routineState.load() != "paused" { try await Task.sleep(for: .milliseconds(100)) }
+      try require(F.routineState.load() == "paused", "routine paused")
+      await settle()
+      try await waitFor(window, "routine.toggleState." + F.id(3), "resume control")
+      try snapshot(window, model: model, name: "paused")
+      try press(window, "routine.toggleState." + F.id(3))
+      for _ in 0..<50 where F.routineState.load() != "active" { try await Task.sleep(for: .milliseconds(100)) }
+      try require(F.routineState.load() == "active", "routine resumed")
+
       guard let connection = model.connection else {
         throw Failure(description: "missing connection")
       }
@@ -314,7 +423,7 @@
       try press(sheet, "routine.change." + F.id(4))
       await settle()
       try require(draft.load()?.contains(F.id(4)) == true, "exact change request draft")
-      print("PASS Routines scoped reads, permission checks, history and results")
+      print("PASS Routines scoped reads, permission checks, history, results, visual builder, canonical save and pause/resume")
     }
   }
 #endif

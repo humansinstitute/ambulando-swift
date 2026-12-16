@@ -255,6 +255,16 @@ extension AppModel {
         sidebarOpen = false
         switch kind {
         case "channel": openInChat(channelId: id)
+        case "routine":
+            let record = id.lowercased()
+            guard UUID(uuidString: record)?.uuidString.lowercased() == record else {
+                notice = "Invalid Routine reference."
+                return
+            }
+            #if os(macOS)
+            pendingRoutineTarget = RoutineLinkTarget(workspaceId: workspace, routineId: record)
+            #endif
+            openLoops()
         case "thread": focusThread(ThreadFocus(workspaceId: workspace, channelId: nil, threadId: id))
         case "task": mode = .tasks; tasksPath.append(.task(workspaceId: workspace, taskId: id))
         case "doc": mode = .docs; docsPath.append(.doc(workspaceId: workspace, docId: id))
@@ -276,6 +286,15 @@ extension AppModel {
         case "scope":
             // A scope mention makes that scope the context (as choosing it in the sidebar does).
             if navigation.value.scope(record) != nil { selectContext(WorkContext(scopeId: record, channelId: nil)) }
+        case "routine":
+            guard UUID(uuidString: record)?.uuidString.lowercased() == record else {
+                notice = "Invalid Routine reference."
+                return
+            }
+            #if os(macOS)
+            pendingRoutineTarget = RoutineLinkTarget(workspaceId: workspace, routineId: record)
+            #endif
+            openLoops()
         case "thread":
             followLink(.threadById(workspaceId: workspace, threadId: record))
         case "chat", "message":
