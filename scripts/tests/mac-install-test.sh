@@ -156,7 +156,7 @@ dpk_prepare_bundle \
     "$IDENTITY" \
     "${AMBULANDO_SIGN_IDENTITY_NAME:-$IDENTITY}" \
     "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" \
-    "${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}"
+    "${AMBULANDO_REQUIRE_AGENT_HOST_DP_KEYCHAIN:-0}"
 if [[ $DPK_MODE == enabled ]]; then
     print "    Data Protection Keychain enabled for helper (isolated access group: $DPK_ACCESS_GROUP)"
 else
@@ -420,7 +420,7 @@ check "no install dir change" [ ! -e "$T/Applications/Ambulando.app" ]
 
 # 3. Missing bun stops before xcodebuild, with the install command.
 start board-editor-without-bun STUB_EDITOR=nobun
-run --allow-unprovisioned
+run
 check "exits non-zero" [ $RC -ne 0 ]
 check "explains bun is required" has "bun is required"
 check "gives the bun install command" has "curl -fsSL https://bun.sh/install | bash"
@@ -456,12 +456,12 @@ check "succeeds" [ $RC -eq 0 ]
 check "warns about Xcode 26" has "built and tested with Xcode 26"
 check "uses ad-hoc local build mode" has "Signing mode: Ad-hoc local build"
 
-start reject-adhoc-308 STUB_IDENTITIES=none
+start local-adhoc-308 STUB_IDENTITIES=none
 write_app "$T/Applications/Ambulando.app" 0.1.0 308
-run
-check "reject unprovisioned default" [ $RC -ne 0 ]
+run --local
+check "local ad-hoc upgrade succeeds" [ $RC -eq 0 ]
 check "explains Routines" has "Routines unavailable"
-check "existing 308 untouched" [ "$(installed_build)" = 308 ]
+check "upgrades unprovisioned 308" [ "$(installed_build)" = 5 ]
 
 start reject-stripped-xpc STUB_XPC_STRIP=1
 enable_valid_dpk
@@ -499,7 +499,30 @@ run --require-dp-keychain --no-install
 check "reject missing third profile" [ $RC -ne 0 ]
 check "names missing profile" has "Routine service provisioning profile check failed"
 
-# Explicit development remains available.
+# The second identity matches the vault profiles. Keep it when neither has all three.
+start vault-pair-only STUB_IDENTITIES=ambiguous
+write_app "$T/Applications/Ambulando.app" 0.1.0 308
+write_profile "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" TEAM123456 studio.otherstuff.ambulando.mac
+prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
+write_profile "$prof_dir/app.provisionprofile" TEAM123456 studio.otherstuff.ambulando.mac
+write_profile "$prof_dir/helper.provisionprofile" TEAM123456 studio.otherstuff.ambulando.mac.agent-host
+run --require-dp-keychain --allow-unprovisioned
+check "strict still needs Routine profile" [ $RC -ne 0 ]
+run --preflight
+check "Routine preflight rejects pair" [ $RC -ne 0 ]
+run --no-open
+check "pair installs by default" [ $RC -eq 0 ]
+check "protected installation upgraded" [ "$(installed_build)" = 5 ]
+check "app protected" [ -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
+check "host protected" [ -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
+check "XPC has no protected group" called "ENTITLEMENTS[studio.otherstuff.ambulando.mac.routines.xpc]=none"
+check "warning points to signing check" has "Routines unavailable. Run ./scripts/mac-install.sh --preflight"
+STUB_ENV+=(AMBULANDO_ROUTINE_PROVISIONING_PROFILE=$T/missing)
+run --no-open
+check "invalid pinned Routine profile fails" [ $RC -ne 0 ]
+check "names invalid pin" has "Routine service provisioning profile check failed"
+
+# Pete's ordinary install without signing credentials.
 start default-install-adhoc-no-cert-no-profiles STUB_IDENTITIES=none
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
 run --allow-unprovisioned
@@ -522,7 +545,7 @@ check "no temp leftovers" no_dpk_temp_leftovers
 # 7b. Local signed build (cert present, no provisioning profiles) installs cleanly in login-Keychain vault mode.
 start default-install-signed-without-profiles STUB_IDENTITIES=devid
 write_app "$T/Applications/Ambulando.app" 0.1.0 2
-run --no-open --allow-unprovisioned
+run --no-open
 check "succeeds without profiles when --require-dp-keychain is not set" [ $RC -eq 0 ]
 check "uses Developer ID" has "Signing with: Developer ID Application: Tester (TEAM123456)"
 check "reports non-DPK local signed mode" has "Signing mode: Local signed build without Data Protection Keychain profiles"
@@ -1009,7 +1032,7 @@ prof_dir="$T/home/Library/Developer/Xcode/UserData/Provisioning Profiles"
 write_profile "$prof_dir/01-only-app.provisionprofile" "TEAM123456" "studio.otherstuff.ambulando.mac"
 run --no-open --allow-unprovisioned
 check "succeeds consistently in non-DPK mode" [ $RC -eq 0 ]
-check "notes missing helper profile" has "helper profile not found"
+check "warns about Routines" has "Routines unavailable"
 check "does not embed stale app profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
 check "does not embed helper profile" [ ! -f "$T/Applications/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
 check "app has no unprovisioned DPK entitlements" called "ENTITLEMENTS[Ambulando.app]=none"

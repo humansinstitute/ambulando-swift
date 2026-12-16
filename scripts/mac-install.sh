@@ -16,7 +16,7 @@
 #
 # Signing and encrypted local vaults:
 #   --preflight checks signing for the desktop, agent host and Routine XPC without building.
-#   --allow-unprovisioned permits local development without Routines. Explicit
+#   --allow-unprovisioned is optional. Local installs work without Routines. Explicit
 #   AMBULANDO_SIGN_IDENTITY=- also selects ad hoc development. Strict mode always wins.
 #   AMBULANDO_SIGN_IDENTITY pins a certificate name or SHA-1. Otherwise search
 #   Developer ID Application and Apple Development identities for all three profiles.
@@ -33,11 +33,11 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-preflight=0 allow_dev=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+preflight=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
         --preflight) preflight=1 ;;
-        --allow-unprovisioned) allow_dev=1 ;;
+        --allow-unprovisioned) : ;; # compatibility with 310–312
         --local) local_only=1 ;;
         --package) package=1 ;;
         --no-install) install=0 ;;
@@ -161,6 +161,7 @@ identity_name=""
 identity_sha1=""
 identity_team=""
 dpk_enabled=0
+routine_prof_ok=0
 
 if (( preflight )) || [[ -n ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} ]]; then
     require_dp_keychain=1
@@ -169,6 +170,7 @@ fi
 # Select by hash even when display names collide. Remember a fallback for
 # explicit development builds and for per-bundle failure diagnostics.
 if [[ -z $identity ]]; then
+    vault_identity=""
     identities=$(security find-identity -v -p codesigning 2>/dev/null) || identities=""
     for kind in "Developer ID Application" "Apple Development"; do
         for line in ${(f)identities}; do
@@ -179,11 +181,13 @@ if [[ -z $identity ]]; then
             team=${resolved##*|}
             dpk_find_profile "$EXPECTED_APP_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_MAC_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
             dpk_find_profile "$EXPECTED_HELPER_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
+            [[ -n $vault_identity ]] || vault_identity=$candidate
             dpk_find_profile "$EXPECTED_ROUTINE_BUNDLE_ID" "$team" "$candidate" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" >/dev/null 2>&1 || continue
-            identity=$candidate
+            vault_identity=$candidate
             break 2
         done
     done
+    identity=${vault_identity:-$identity}
 fi
 if [[ $identity == - ]]; then
     print "==> Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
@@ -231,19 +235,20 @@ else
             helper_prof_ok=1
         fi
 
-        routine_prof_ok=0
         if routine_prof_out=$(dpk_find_profile "$EXPECTED_ROUTINE_BUNDLE_ID" "$identity_team" "$identity_sha1" "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" 2>&1); then
             routine_prof_ok=1
         fi
-        if (( app_prof_ok && helper_prof_ok && routine_prof_ok )); then
+        if (( app_prof_ok && helper_prof_ok && (routine_prof_ok || ! require_dp_keychain) )); then
             identity=$identity_sha1
             export AMBULANDO_MAC_PROVISIONING_PROFILE=${app_prof_out%%|*}
             export AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE=${helper_prof_out%%|*}
-            export AMBULANDO_ROUTINE_PROVISIONING_PROFILE=${routine_prof_out%%|*}
+            if (( routine_prof_ok )); then
+                export AMBULANDO_ROUTINE_PROVISIONING_PROFILE=${routine_prof_out%%|*}
+            fi
             dpk_enabled=1
-            print "==> Signing mode: Provisioned Data Protection Keychain (verified profiles for $EXPECTED_APP_BUNDLE_ID, $EXPECTED_HELPER_BUNDLE_ID and $EXPECTED_ROUTINE_BUNDLE_ID)"
+            print "==> Signing mode: Provisioned Data Protection Keychain (verified profiles for $EXPECTED_APP_BUNDLE_ID, $EXPECTED_HELPER_BUNDLE_ID)"
         else
-            if (( require_dp_keychain || explicit_profiles_set || (install && !allow_dev) )); then
+            if (( require_dp_keychain || explicit_profiles_set )); then
                 (( ! routine_prof_ok )) && print -u2 "Routine service provisioning profile check failed: $routine_prof_out"
                 (( ! app_prof_ok )) && print -u2 "app provisioning profile check failed: $app_prof_out"
                 (( ! helper_prof_ok )) && print -u2 "helper provisioning profile check failed: $helper_prof_out"
@@ -251,8 +256,6 @@ else
                 fail "Data Protection Keychain prerequisites failed; refusing to continue."
             fi
             print "==> Signing mode: Local signed build without Data Protection Keychain profiles (personal unlock for separate vaults)."
-            (( ! app_prof_ok )) && print "    note: app profile not found ($app_prof_out)"
-            (( ! helper_prof_ok )) && print "    note: helper profile not found ($helper_prof_out)"
         fi
     fi
 fi
@@ -264,12 +267,9 @@ if (( install && ! dpk_enabled )) && [[ -d $dest ]] && dpk_bundle_uses_dpk "$des
     fail "existing installation at $dest uses macOS Data Protection Keychain signing/provisioning; refusing to downgrade it with an ad-hoc or unprovisioned build."
 fi
 
-if (( ! dpk_enabled )); then
-    print -u2 "WARNING: Routines unavailable without Apple signing and three matching profiles."
-    if (( install && ! allow_dev )) && [[ ${AMBULANDO_SIGN_IDENTITY:-} != - ]]; then
-        print_dpk_setup_hint
-        fail "For development without Routines use --allow-unprovisioned."
-    fi
+routine_enabled=$(( dpk_enabled && routine_prof_ok ))
+if (( ! routine_enabled )); then
+    print -u2 "WARNING: Routines unavailable. Run ./scripts/mac-install.sh --preflight to check signing and profiles."
 fi
 if (( preflight )); then
     print "Signing preflight passed. Final signatures are checked during installation."
@@ -328,7 +328,8 @@ fi
 stage="staging and signing local Pi Durable agent host"
 print "==> Staging companion AmbulandoAgentHost.app ($archs_requested) and Pi Durable 1.5.0 runtime"
 AMBULANDO_SIGN_IDENTITY_NAME="${identity_name:-$identity}" \
-AMBULANDO_REQUIRE_DP_KEYCHAIN="$dpk_enabled" \
+AMBULANDO_REQUIRE_AGENT_HOST_DP_KEYCHAIN="$dpk_enabled" \
+AMBULANDO_REQUIRE_DP_KEYCHAIN="$routine_enabled" \
 AMBULANDO_DISABLE_DP_KEYCHAIN="$(( 1 - dpk_enabled ))" \
 "$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "$archs_requested"
 
@@ -396,16 +397,19 @@ fi
 ROUTINE_XPC="$APP/Contents/XPCServices/$EXPECTED_ROUTINE_BUNDLE_ID.xpc"
 [[ -x "$ROUTINE_XPC/Contents/MacOS/AmbulandoRoutineService" ]] || fail "Routine service executable missing."
 [[ $app_bundle_id == $EXPECTED_APP_BUNDLE_ID ]] || fail "Unexpected desktop bundle identifier."
-if (( dpk_enabled )); then
+if (( routine_enabled )); then
     dpk_verify_signed_bundle "$ROUTINE_XPC" "$EXPECTED_ROUTINE_BUNDLE_ID" "$identity_team" "$identity_sha1" 0 \
         || fail "Routine service signing verification failed."
+else
+    dpk_verify_non_dpk_bundle "$ROUTINE_XPC" "$EXPECTED_ROUTINE_BUNDLE_ID" 0 || fail "Routine service verification failed."
+fi
+if (( dpk_enabled )); then
     dpk_verify_signed_bundle "$APP" "$app_bundle_id" "$identity_team" "$identity_sha1" 1 \
         || fail "independent Data Protection Keychain verification failed for $APP; refusing to package or install."
     dpk_verify_signed_bundle "$HELPER_APP" "$helper_bundle_id" "$identity_team" "$identity_sha1" 0 \
         || fail "independent Data Protection Keychain verification failed for $HELPER_APP; refusing to package or install."
     print "==> Verified Data Protection Keychain readiness for app ($identity_team.$app_bundle_id) and helper ($identity_team.$helper_bundle_id)"
 else
-    dpk_verify_non_dpk_bundle "$ROUTINE_XPC" "$EXPECTED_ROUTINE_BUNDLE_ID" 0 || fail "Routine service verification failed."
     dpk_verify_non_dpk_bundle "$APP" "$app_bundle_id" 1 \
         || fail "independent non-provisioned bundle verification failed for $APP; refusing to package or install."
     dpk_verify_non_dpk_bundle "$HELPER_APP" "$helper_bundle_id" 0 \

@@ -213,6 +213,11 @@ fi
 lipo -create $routine_bins -output "$ROUTINE_XPC/Contents/MacOS/AmbulandoRoutineService"
 routine_required=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 [[ -n ${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-} ]] && routine_required=1
+host_required=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+if [[ ${AMBULANDO_REQUIRE_AGENT_HOST_DP_KEYCHAIN:-0} == 1 ]]; then
+    host_required=1
+fi
+AMBULANDO_DISABLE_DP_KEYCHAIN="$(( host_required && ! routine_required ? 1 : ${AMBULANDO_DISABLE_DP_KEYCHAIN:-0} ))" \
 dpk_prepare_bundle "$ROUTINE_XPC" "studio.otherstuff.ambulando.mac.routines" \
     "$ROOT/Config/RoutineService.entitlements" "$IDENTITY" "$IDENTITY_NAME" \
     "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "$routine_required"
@@ -227,7 +232,7 @@ dpk_prepare_bundle \
     "$IDENTITY" \
     "$IDENTITY_NAME" \
     "${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}" \
-    "${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}"
+    "$host_required"
 if [[ $DPK_MODE == enabled ]]; then
     print "    Data Protection Keychain enabled for helper (isolated access group: $DPK_ACCESS_GROUP)"
 else
@@ -240,9 +245,11 @@ codesign --force --options runtime $timestamp \
     --sign "$IDENTITY" "$HELPER_APP"
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 
-if [[ ${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0} == 1 ]]; then
+if (( host_required )); then
     signing=$(dpk_resolve_identity "$IDENTITY" "$IDENTITY_NAME")
-    dpk_verify_signed_bundle "$ROUTINE_XPC" studio.otherstuff.ambulando.mac.routines "${signing##*|}" "${signing%%|*}" 0
+    if (( routine_required )); then
+        dpk_verify_signed_bundle "$ROUTINE_XPC" studio.otherstuff.ambulando.mac.routines "${signing##*|}" "${signing%%|*}" 0
+    fi
     dpk_verify_signed_bundle "$HELPER_APP" studio.otherstuff.ambulando.mac.agent-host "${signing##*|}" "${signing%%|*}" 0
 fi
 codesign --verify --strict --verbose=1 "$HELPER_APP"

@@ -131,7 +131,7 @@ bun upgrade                                # update an existing bun
 From the same checkout on `main`, run:
 
 ```sh
-git pull --ff-only && zsh scripts/mac-install.sh --preflight && zsh scripts/mac-install.sh --local
+git pull --ff-only && ./scripts/mac-install.sh --local
 ```
 
 This builds, signs, verifies, installs and opens a Release app for this Mac's CPU only.
@@ -157,7 +157,7 @@ Clone the repository, then build, sign, install and open the Mac app:
 ```sh
 git clone https://github.com/humansinstitute/ambulando-swift.git
 cd ambulando-swift
-zsh scripts/mac-install.sh --preflight && zsh scripts/mac-install.sh
+./scripts/mac-install.sh
 ```
 
 Alternatively, use the committed source ZIP supplied with the release. It includes the project, core package and
@@ -207,14 +207,17 @@ on the same Mac has no quarantine flag, so Gatekeeper does not ask.
 
 ### Routines and Mac signing
 
-Normal installation needs a signing identity with its private key and three matching profiles.
-Run `zsh scripts/mac-install.sh --preflight` to check signing inputs without building or replacing the app.
-The installer tries Developer ID Application and then Apple Development certificates until one matches
-all three profiles. Pin a specific identity with `AMBULANDO_SIGN_IDENTITY` if needed.
-Use `--require-dp-keychain` for the same strict checks on build-only runs.
-Preflight cannot test XPC launch, Keychain access or Secure Enclave availability.
-For development without Routines, use `--allow-unprovisioned` or explicitly set
-`AMBULANDO_SIGN_IDENTITY=-`. Strict checks take precedence.
+Run `./scripts/mac-install.sh` or `./scripts/mac-install.sh --local` for ordinary updates.
+Without an Apple signing identity the installer signs ad hoc. With a certificate but no matching
+app and Agent Host profile pair it uses local signing. Either way, the installer warns that Routines
+are unavailable. The old `--allow-unprovisioned` option is accepted for compatibility.
+
+For Routines, run `./scripts/mac-install.sh --preflight` to check signing without building or installing.
+The installer searches Developer ID Application and Apple Development identities for three matching
+profiles. If only the app and Agent Host profiles match, both keep their protected vaults and the
+Routine service is signed without a profile. To require all three during a build or install, add
+`--require-dp-keychain`. Invalid pinned identities or profiles stop installation. Pinning a Routine
+profile also requires the full set. Preflight cannot test XPC launch, Keychain access or Secure Enclave availability.
 
 Open **Routines → Machine setup** on an unlocked Mac with Secure Enclave.
 This action prepares one local installation key on first use and shows the same fingerprint on later visits.
@@ -232,8 +235,8 @@ Both `Ambulando.app` and `AmbulandoAgentHost.app` store their secrets in separat
 (`Identity/mac-secrets-vault.v1.json` and `~/Library/Application Support/AmbulandoLocalAgent/vault/agent-secrets-vault.v1.json`),
 each wrapped by a single device-only random 256-bit key:
 
-- **Explicit development install without Routines:**
-  `zsh scripts/mac-install.sh --allow-unprovisioned` permits builds signed (ad-hoc `-`, or local certificate without profiles) and installs
+- **Local install without matching app and Agent Host profiles:**
+  The installer signs ad hoc or with a local certificate and installs
   both `Ambulando.app` and `AmbulandoAgentHost.app` with **no Apple developer provisioning required**.
   The personal vault uses a device-only login Keychain key with the default executable ACL. It stores the independent
   agent key in an authenticated, insert-only slot. The app supplies only that key to its verified companion.
@@ -242,8 +245,7 @@ each wrapped by a single device-only random 256-bit key:
   - If macOS requires permission to read the original agent key, choose **Agents → On this Mac → Import previous
     local agent key…**. This separate action may request Keychain approval. Cancelling leaves the agent vault and
     original Keychain items intact. Keep them for recovery. See [agent startup and migration](mac-local-agent.md#helper-vault-recovery).
-- **Provisioned Data Protection Keychain install (automatic when a stable signing identity and all three valid macOS
-  provisioning profiles are present, or strictly enforced via `--require-dp-keychain`):**
+- **Provisioned Data Protection Keychain install (automatic with matching app and Agent Host profiles):**
   embeds separate `Contents/embedded.provisionprofile` files and isolates each bundle to its own Data Protection Keychain
   access group (`<TeamID>.studio.otherstuff.ambulando.mac` vs `<TeamID>.studio.otherstuff.ambulando.mac.agent-host`),
   checking expiry, signing-certificate membership in `DeveloperCertificates`, Team ID, exact `application-identifier`,
