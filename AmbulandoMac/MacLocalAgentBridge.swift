@@ -676,12 +676,6 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    func saveOpenRouterKey(_ key: String) async {
-        guard let client else { return }
-        do { try await client.setOpenRouterKey(key); lastError = nil } catch { lastError = Self.describe(error) }
-        await refresh()
-    }
-
     func clearOpenRouterKey() async {
         guard let client else { return }
         do { try await client.clearOpenRouterKey(); lastError = nil } catch { lastError = Self.describe(error) }

@@ -516,8 +516,19 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(probe.chord, "1.5.0")
         XCTAssertFalse(probe.envKeys.contains("OPENROUTER_API_KEY"))
 
-        // 2. Configure BYO OpenRouter (account-free!) pointing at mockOpenRouter, internet OFF, one RW + one RO folder.
-        try await engine.setOpenRouterAPIKey(fakeSecretKey)
+        // Use the same scope-checked IPC grant as a signed-in Mac, with a synthetic account.
+        let descriptor = root.appendingPathComponent("control.json")
+        let host = try HostControlServer(engine: engine, descriptorURL: descriptor)
+        _ = try await host.start()
+        defer { host.stop() }
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptor))
+        let owner = String(repeating: "ab", count: 32)
+        let agent = engine.identity.publicKeyHex
+        let origin = "https://owner.test"
+        _ = try await client.accountSettings(owner: owner, origin: origin, agent: agent, link: true)
+        try await engine.setProviderConfig(.init(mode: .byoOpenRouter))
+        try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: 1, token: fakeSecretKey)
+        XCTAssertFalse(secrets.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: "openrouter"))
         try await engine.setProviderConfig(ProviderConfiguration(
             mode: .byoOpenRouter,
             modelId: "deepseek/deepseek-chat",
@@ -544,7 +555,8 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: roDir.appendingPathComponent("pwned.txt").path))
 
         // Verify bash tool saw NET_BLOCKED (kernel denied external socket while loopback gateway succeeded!).
-        let secondReqBody = String(decoding: mockOpenRouter.requests[1].body, as: UTF8.self)
+        XCTAssertFalse(mockOpenRouter.requests.contains { String(decoding: $0.body, as: UTF8.self).contains(fakeSecretKey) })
+        let secondReqBody = String(decoding: try XCTUnwrap(mockOpenRouter.requests.dropFirst().first).body, as: UTF8.self)
         XCTAssertTrue(secondReqBody.contains("NET_BLOCKED"), "Expected kernel network-off denial in bash output, got: \(secondReqBody.prefix(1200))")
         XCTAssertFalse(secondReqBody.contains("EXTERNAL_REACHED"), "External socket must be blocked by kernel when internet is OFF!")
 
@@ -552,6 +564,19 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         let logs = try engine.db.recentLogs(limit: 100)
         XCTAssertFalse(logs.contains(where: { $0.message.contains(fakeSecretKey) }))
         XCTAssertFalse(job.transcript.contains(fakeSecretKey))
+        try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: 2, token: nil)
+        do {
+            try await client.grantRouter(owner: owner, origin: origin, agent: agent, revision: 1, token: fakeSecretKey)
+            XCTFail("Stale grant accepted")
+        } catch {}
+        do {
+            try await client.grantRouter(owner: owner, origin: "https://other.test", agent: agent, revision: 3, token: fakeSecretKey)
+            XCTFail("Wrong server accepted")
+        } catch {}
+        let count = mockOpenRouter.requests.count
+        let denied = try await engine.runLocalFolderTask(prompt: "Blocked after removal", folderPath: workDir.path)
+        XCTAssertEqual(denied.status, "queued")
+        XCTAssertEqual(mockOpenRouter.requests.count, count)
         await engine.shutdown()
     }
 
@@ -932,7 +957,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         try await client.setFolders([FolderGrant(path: folder.path, mode: .readWrite)])
         _ = try await client.setInternet(.days7)
         try await client.setProvider(ProviderConfiguration(mode: .byoOpenRouter, modelId: "example/model"))
-        try await client.setOpenRouterKey("sk-or-v1-secret-value-1234567890")
+        try await engine.setOpenRouterAPIKey("sk-or-v1-secret-value-1234567890")
 
         var state = try await client.state()
         XCTAssertEqual(state.folders.count, 1)

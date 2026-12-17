@@ -128,3 +128,35 @@ extension AgentMailboxTests {
         XCTAssertEqual(acknowledged.records[snapshot.id]?.request, edit.request)
     }
 }
+
+#if os(macOS)
+extension AgentMailboxTests {
+    func testRouterReconnectRotationAndRemoval() async throws {
+        let identity = try await makeIdentity()
+        let owner = try await identity.publicKeyHex()
+        let service = PrivateService()
+        func device(_ origin: String = "https://a.test") throws -> OpenRouterRecord {
+            OpenRouterRecord(origin: try TowerOrigin(origin), owner: owner, identity: identity, transport: service)
+        }
+        let a = try device(), b = try device()
+        do { _ = try await a.read(); XCTFail() } catch is URLError {}
+        await service.reconnect()
+        do { try await a.replace("synthetic-one", expected: 0); XCTFail() } catch is URLError {}
+        let first = try await b.read()
+        XCTAssertEqual(first.token, "synthetic-one")
+        let wire = await service.items["key"]?.ciphertext
+        XCTAssertFalse(try XCTUnwrap(wire).contains("synthetic-one"))
+        do { _ = try await device("https://other.test").read(); XCTFail() } catch TowerError.malformed {}
+        try await b.replace("synthetic-two", expected: first.revision)
+        let second = try await a.read()
+        XCTAssertEqual(second.token, "synthetic-two")
+        do { try await a.replace(nil, expected: 1); XCTFail() } catch TowerError.malformed {}
+        try await a.replace(nil, expected: second.revision)
+        let removed = try await device().read()
+        XCTAssertNil(removed.token)
+        XCTAssertEqual(removed.revision, 3)
+        await service.misbindRecords()
+        do { _ = try await b.read(); XCTFail() } catch TowerError.malformed {}
+    }
+}
+#endif

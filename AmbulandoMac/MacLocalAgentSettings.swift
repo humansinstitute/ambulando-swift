@@ -11,11 +11,10 @@ struct MacLocalAgentSettingsSection: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
     let tab: MacAgentTab
-    @State private var modelId = ""
+    @State private var confirmRouter = false
     @State private var managedModels: [String]?
     @State private var catalogueError: String?
     @State private var catalogueRefresh = 0
-    @State private var apiKey = ""
     @State private var taskPrompt = "List the files in this folder and summarise what it is for."
     @State private var taskFolder = ""
 
@@ -53,6 +52,7 @@ struct MacLocalAgentSettingsSection: View {
                     enrolSection(state)
                     foldersSection(state)
                     internetSection(state)
+                    Section("OpenRouter") { RouterKeyControls() }
                 case .activity: taskSection(state)
                 case .advanced:
                     Section("Technical details") {
@@ -77,6 +77,7 @@ struct MacLocalAgentSettingsSection: View {
         Section {
             LabeledContent("Status", value: statusText).accessibilityIdentifier("localAgent.status")
             if let state = agent.state {
+                LabeledContent("Inference", value: state.provider.mode == .byoOpenRouter ? "OpenRouter · " + state.provider.modelId : (state.provider.mode == .managedTinfoil ? "Tinfoil" : "Installed CLI"))
                 LabeledContent("Starts at login", value: loginText)
                 if let error = state.health.lastError { errorRow(error) }
             }
@@ -255,15 +256,6 @@ struct MacLocalAgentSettingsSection: View {
     @ViewBuilder private func providerSection(_ state: LocalAgentStateSnapshot) -> some View {
         let provider = state.provider
         Section {
-            Picker("Model access", selection: Binding(get: { provider.mode }, set: { mode in
-                var next = provider.switching(to: mode)
-                if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = next.cliExecutablePath == nil ? state.installedCLIs.first : .claudeCode }
-                Task { await agent.setProvider(next, for: state.health.agentNpub) }
-            })) {
-                Text("My OpenRouter key").tag(ProviderMode.byoOpenRouter)
-                Text("Installed CLI").tag(ProviderMode.byoCLISDK)
-                Text("Managed Tinfoil (development preview)").tag(ProviderMode.managedTinfoil)
-            }
             Toggle("Default Approve All", isOn: Binding(
                 get: { provider.defaultApproveAll },
                 set: { enabled in
@@ -287,19 +279,30 @@ struct MacLocalAgentSettingsSection: View {
                 Text("Isolated Claude subscription tokens allow file tools only. Shell commands stay blocked.")
                     .font(.amb(.caption))
             }
+            Picker("Provider", selection: Binding(get: { provider.mode }, set: { mode in
+                if mode == .byoOpenRouter { confirmRouter = true; return }
+                var next = provider.switching(to: mode)
+                if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = next.cliExecutablePath == nil ? state.installedCLIs.first : .claudeCode }
+                Task { await agent.setProvider(next, for: state.health.agentNpub); ui.accountAgents.requestRefresh() }
+            })) {
+                Text("OpenRouter").tag(ProviderMode.byoOpenRouter)
+                Text("Installed CLI").tag(ProviderMode.byoCLISDK)
+                Text("Tinfoil").tag(ProviderMode.managedTinfoil)
+            }
+            .pickerStyle(.segmented)
+            .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
+                Button("Use OpenRouter") {
+                    Task {
+                        await agent.setProvider(provider.switching(to: .byoOpenRouter), for: state.health.agentNpub)
+                        ui.accountAgents.requestRefresh()
+                    }
+                }
+            } message: {
+                Text("Prompts and context go to OpenRouter and its selected provider. Retention may differ from Tinfoil. OpenRouter bills you directly. The next request uses \(provider.switching(to: .byoOpenRouter).modelId) once connected.")
+            }
             switch provider.mode {
             case .byoOpenRouter:
-                TextField("Model", text: $modelId, prompt: Text(provider.modelId))
-                    .onSubmit { saveModel(state) }.onAppear { modelId = provider.modelId }
-                if state.openRouterKeyStored {
-                    LabeledContent("API key", value: "Stored in the helper's Keychain")
-                    Button("Remove key", role: .destructive) { Task { await agent.clearOpenRouterKey() } }
-                } else {
-                    SecureField("OpenRouter API key", text: $apiKey)
-                    Button("Save key") { let key = apiKey; apiKey = ""; Task { await agent.saveOpenRouterKey(key) } }
-                        .disabled(apiKey.trimmingCharacters(in: .whitespaces).isEmpty).accessibilityIdentifier("localAgent.saveKey")
-                }
-                Button("Use model") { saveModel(state) }.disabled(modelId.isEmpty || modelId == provider.modelId)
+                RouterControls(state: state).id(state.health.agentNpub)
             case .byoCLISDK:
                 let selected = provider.cliKind ?? .claudeCode
                 Picker("CLI", selection: Binding(get: { selected }, set: { kind in
@@ -336,7 +339,7 @@ struct MacLocalAgentSettingsSection: View {
                 managedPreview(state)
             }
         } header: { Text("Model access") } footer: {
-            Text("Your own key or an installed CLI needs no Ambulando account. Keys stay in this Mac's Keychain.")
+            Text("Provider and model changes apply to this agent’s next request on this Mac.")
                 .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -433,11 +436,6 @@ struct MacLocalAgentSettingsSection: View {
                 Button("Revoke spending", role: .destructive) { Task { await agent.changeSpending(nil, model: model, key: key, expected: provider) } }
             }
         }.disabled(agent.busy || !model.isUnlocked)
-    }
-
-    private func saveModel(_ state: LocalAgentStateSnapshot) {
-        var next = state.provider; next.modelId = modelId.trimmingCharacters(in: .whitespaces)
-        Task { await agent.setProvider(next, for: state.health.agentNpub) }
     }
 
     // MARK: Activity

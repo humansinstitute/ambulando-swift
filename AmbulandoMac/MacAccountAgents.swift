@@ -37,6 +37,7 @@ final class MacAccountAgents {
     private var generation = UUID()
     private var spendingCache: (scope: String, date: Date, account: ManagedRelayAccount, history: Data)?
     private weak var spendingModel: AppModel?
+    let router = MacRouterAccount()
     private var refreshRequested = false
 
     struct Boxes {
@@ -47,6 +48,7 @@ final class MacAccountAgents {
     func requestRefresh() { refreshRequested = true }
 
     func run(_ model: AppModel) async {
+        router.reset()
         spendingCache = nil
         spendingModel = model
         let token = UUID()
@@ -72,6 +74,7 @@ final class MacAccountAgents {
         func active() -> Bool { !Task.isCancelled && generation == token && model.agentAccount == account }
         while model.sync == nil && active() { try? await Task.sleep(for: .seconds(1)) }
         guard active(), let sync = model.sync else { return }
+        router.record = OpenRouterRecord(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport)
         let boxes = Boxes(
             legacy: AgentMailbox(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport, namespace: .v1),
             current: AgentMailbox(origin: origin, owner: owner, identity: sync.identity, transport: sync.transport, namespace: .v2))
@@ -170,6 +173,12 @@ final class MacAccountAgents {
         let previouslyLinked = linked
         if linked != verified { linked = verified }
         if unbound != available { unbound = available }
+
+        let destinations = locals.filter { $0.0.providerMode == .byoOpenRouter }.map {
+            MacRouterAccount.Target(client: $0.1, owner: owner, origin: connection.origin, agent: $0.2)
+        }
+        await router.refresh(destinations, active: active)
+        guard active() else { return }
 
         // v2 first, so legacy drafts for agents whose host already moved stay local for review.
         var fresh = current
@@ -279,13 +288,15 @@ final class MacAccountAgents {
         }
         let spending = try? await spendingSnapshot(client, state: state, previous: previous, owner: owner,
                                                    key: key, host: host, base: settings.base, active: active)
-        guard heartbeat || previous?.spending != spending || previous == nil || previous?.base != settings.base || previous?.request != settings.request ||
+        let usesRouter = row.providerMode == .byoOpenRouter
+        guard heartbeat || previous?.usesOpenRouter != usesRouter || previous?.spending != spending || previous == nil || previous?.base != settings.base || previous?.request != settings.request ||
               previous?.status != settings.status else { return }
         var snapshot = AccountAgent(owner: owner, host: host, agent: key, machine: row.deviceName,
                                     name: settings.name.isEmpty ? row.name : settings.name,
                                     displayName: settings.displayName, about: settings.about,
                                     instructions: settings.instructions, base: settings.base,
                                     status: settings.status, request: settings.request)
+        snapshot.usesOpenRouter = usesRouter
         snapshot.spending = spending
         snapshot.revision = try AccountAgent.next(previous?.revision ?? "0")
         try await publish(snapshot, box: box, namespace: .v2, identity: identity, connection: connection, active: active)

@@ -127,7 +127,7 @@ final class LocalAgentRegistryTests: XCTestCase {
             let saved = try await scoped.state()
             XCTAssertEqual(saved.provider, config)
         }
-        try await scoped.setOpenRouterKey("sk-or-v1-abcdefghijklmnop")
+        try await registry.engine(id: created.id).setOpenRouterAPIKey("sk-or-v1-abcdefghijklmnop")
         try await scoped.updateClaudeToken("synthetic-subscription-token")
         let withToken = try await scoped.state()
         XCTAssertEqual(withToken.claudeTokenStored, true)

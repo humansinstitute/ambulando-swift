@@ -140,6 +140,7 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     // Optional for configurations saved before the provider picker remembered separate models.
     private var previousTinfoilModel: String?
     private var previousOpenRouterModel: String?
+    public var routerContext: Int?
 
     public func switching(to target: ProviderMode) -> Self {
         guard target != mode else { return self }

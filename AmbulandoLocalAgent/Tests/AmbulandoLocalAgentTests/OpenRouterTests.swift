@@ -1,0 +1,33 @@
+import XCTest
+@testable import AmbulandoLocalAgent
+
+final class OpenRouterTests: XCTestCase {
+    func testLeaseRotationAndLock() async throws {
+        let access = RouterAccess()
+        _ = try await access.replace("a", revision: 1)
+        let first = await access.current()
+        XCTAssertEqual(first, "a")
+        _ = try await access.replace("b", revision: 2)
+        let second = await access.current()
+        XCTAssertEqual(second, "b")
+        _ = try await access.replace(nil, revision: 2)
+        let locked = await access.current()
+        XCTAssertNil(locked)
+        let restarted = await RouterAccess().current()
+        XCTAssertNil(restarted)
+    }
+
+    func testCatalogueFiltersToolsAndText() throws {
+        let data = Data(#"""
+        {"data":[
+          {"id":"example/chat","name":"Chat","context_length":32768,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"pricing":{"prompt":"0.000001","completion":"0.000002"},"supported_parameters":["tools"]},
+          {"id":"example/unsupported","name":"No tools","context_length":32768,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":[]}
+        ]}
+        """#.utf8)
+        let models = try RouterModel.catalogue(data)
+        XCTAssertEqual(models.map(\.id), ["example/chat"])
+        let first = try XCTUnwrap(models.first)
+        XCTAssertTrue(first.vision)
+        XCTAssertTrue(first.details.contains("$1 in / $2 out"))
+    }
+}

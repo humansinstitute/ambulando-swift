@@ -363,10 +363,8 @@ public final class HostControlServer: @unchecked Sendable {
                 try await engine.updateClaudeToken(nil)
                 return (200, Data("{\"ok\":true}".utf8))
 
-            case ("POST", "/v1/provider/openrouter-key"):
-                struct Req: Decodable { let apiKey: String }
-                let req = try decoder.decode(Req.self, from: body)
-                try await engine.setOpenRouterAPIKey(req.apiKey)
+            case ("POST", "/v1/provider/openrouter-access"):
+                try await engine.grantRouter(decoder.decode(RouterGrant.self, from: body))
                 return (200, Data("{\"ok\":true}".utf8))
 
             case ("POST", "/v1/jobs/run-local"):
@@ -602,9 +600,10 @@ public actor LocalAgentHostClient {
         _ = try await send("POST", path: path, body: body, as: Ack.self)
     }
 
-    public func setOpenRouterKey(_ apiKey: String) async throws {
+    public func grantRouter(owner: String, origin: String, agent: String, revision: UInt64, token: String?) async throws {
         struct Ack: Decodable { let ok: Bool }
-        _ = try await send("POST", path: "/v1/provider/openrouter-key", body: try JSONEncoder().encode(["apiKey": apiKey]), as: Ack.self)
+        let grant = RouterGrant(owner: owner, origin: origin, agent: agent, revision: revision, token: token)
+        _ = try await send("POST", path: "/v1/provider/openrouter-access", body: try JSONEncoder().encode(grant), as: Ack.self)
     }
 
     public func clearOpenRouterKey() async throws {

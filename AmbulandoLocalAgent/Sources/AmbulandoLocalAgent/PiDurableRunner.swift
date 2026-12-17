@@ -167,6 +167,8 @@ public actor PiDurableRunner {
     private let identity: LocalAgentIdentity
     private let db: LocalAgentDatabase
     private let providerAccount: String
+    private let routerKey: (@Sendable () async -> String?)?
+    private var usingRouter = false
     private let session: URLSession
     private var activeProcess: ManagedProcess?
     private var activeRunHadInternet = false
@@ -177,9 +179,11 @@ public actor PiDurableRunner {
         identity: LocalAgentIdentity,
         db: LocalAgentDatabase,
         providerAccount: String = "openrouter",
+        routerKey: (@Sendable () async -> String?)? = nil,
         urlSession: URLSession? = nil
     ) {
         self.providerAccount = providerAccount
+        self.routerKey = routerKey
         self.paths = paths
         self.secretStore = secretStore
         self.identity = identity
@@ -239,6 +243,12 @@ public actor PiDurableRunner {
             }
         }
         throw LocalAgentError.message("Pi Durable probe exited without result: \(proc.stderrDiagnostic)")
+    }
+
+    var isRunningRouter: Bool { usingRouter && activeProcess != nil }
+
+    func cancelRouter() async {
+        if usingRouter { await cancelActive() }
     }
 
     public func cancelActive() async {
@@ -313,6 +323,7 @@ public actor PiDurableRunner {
             environment: cleanChildEnvironment(scratchDir: scratch),
             directory: workDir
         )
+        usingRouter = provider.mode == .byoOpenRouter
         activeProcess = proc
         activeRunHadInternet = internetAllowedNow
 
@@ -340,7 +351,7 @@ public actor PiDurableRunner {
             "managedCallLimit": provider.managedCallLimit,
             "model": [
                 "id": provider.modelId,
-                "contextWindow": 128_000,
+                "contextWindow": provider.mode == .byoOpenRouter ? (provider.routerContext ?? 128_000) : 128_000,
                 "maxTokens": 4096,
             ],
             "workDir": canonicalFilesystemPath(workDir),
@@ -580,19 +591,25 @@ public actor PiDurableRunner {
 
             switch provider.mode {
             case .byoOpenRouter:
-                let base = provider.openRouterBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                guard let url = URL(string: base + "/chat/completions") else {
-                    throw LocalAgentError.message("Invalid OpenRouter base URL.")
+                let live = try db.providerConfig()
+                var endpoint = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+                var credential = await routerKey?()
+                // Loopback fixtures may use only an explicitly seeded, in-memory test secret.
+                if let fixture = secretStore as? InMemorySecretStore,
+                   let url = URL(string: provider.openRouterBaseURL + "/chat/completions"),
+                   url.scheme == "http", url.host == "127.0.0.1" {
+                    endpoint = url
+                    if credential == nil {
+                        credential = try fixture.read(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
+                            .map { String(decoding: $0, as: UTF8.self) }
+                    }
                 }
-                guard let keyData = try secretStore.read(
-                    service: KeychainLocalAgentSecretStore.providerService,
-                    account: providerAccount
-                ), let apiKey = String(data: keyData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !apiKey.isEmpty else {
-                    sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "OpenRouter API key is not configured in host Keychain."], to: proc)
+                guard !Task.isCancelled, activeProcess === proc, live.mode == .byoOpenRouter, live.modelId == provider.modelId,
+                      let apiKey = credential, !apiKey.isEmpty else {
+                    sendFrame(["t": "gw_error", "id": reqId, "status": 401, "code": "missing_openrouter_key", "message": "Unlock Ambulando and check this agent’s OpenRouter access."], to: proc)
                     return "missing_openrouter_key"
                 }
-                request = URLRequest(url: url)
+                request = URLRequest(url: endpoint)
                 request.httpMethod = "POST"
                 request.httpBody = Data((frame["body"] ?? "{}").utf8)
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -669,7 +686,7 @@ public actor PiDurableRunner {
             }
 
             localReason = nil
-            let (bytes, response) = try await session.bytes(for: request, delegate: provider.mode == .managedTinfoil ? RelayNoRedirect() : nil)
+            let (bytes, response) = try await session.bytes(for: request, delegate: RelayNoRedirect())
             guard let http = response as? HTTPURLResponse else {
                 if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "non-http response") }
                 sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": "bad_gateway", "message": "Invalid upstream response."], to: proc)
@@ -695,8 +712,8 @@ public actor PiDurableRunner {
                     code = reason == .http ? "upstream_http_\(http.statusCode)" : reason.rawValue
                     message = event.managedMessage
                 } else {
-                    code = parsed?.error ?? "upstream_http_\(http.statusCode)"
-                    message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
+                    code = "upstream_http_\(http.statusCode)"
+                    message = OpenRouterAPI.failure(http.statusCode)
                 }
                 var failure = try ManagedResponseJournal.failureFrame(
                     id: reqId, call: journalId, status: http.statusCode, code: code, message: message, db: db)
@@ -735,7 +752,7 @@ public actor PiDurableRunner {
         } catch {
             if let journalId { try? db.updateSideEffect(id: journalId, status: "uncertain", result: "transport error") }
             if managed { managedFailure = .init(stage: stage, reason: localReason ?? RuntimeEvent.transport(error)) }
-            let safe = managedFailure?.managedMessage ?? SecretRedactor.redact(error.localizedDescription)
+            let safe = managedFailure?.managedMessage ?? "OpenRouter connection failed. Check your network."
             let code = managedFailure?.reason.rawValue ?? "gateway_transport_error"
             sendFrame(["t": "gw_error", "id": reqId, "status": 502, "code": code, "message": safe], to: proc)
             return code
@@ -743,7 +760,7 @@ public actor PiDurableRunner {
     }
 }
 
-private final class RelayNoRedirect: NSObject, URLSessionTaskDelegate {
+final class RelayNoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,

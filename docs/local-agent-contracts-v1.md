@@ -14,7 +14,7 @@ Architecture-reference note: the hosted latest Wingman Suite whiteboard remained
 - **Keychain custody**:
   - Human identity stays in `Ambulando.app`'s vault (`studio.otherstuff.ambulando.mac.identity-vault.v1`).
   - Agent Nostr signing key lives exclusively in the host's own Keychain service (`studio.otherstuff.ambulando.mac.agent-host.identity.v1`, `WhenUnlockedThisDeviceOnly`, non-synchronizable).
-  - Provider secrets (BYO OpenRouter API key) live in `studio.otherstuff.ambulando.mac.agent-host.providers.v1` and are attached only inside the Swift host inference gateway.
+  - The Mac owner self-encrypts the OpenRouter key in NStack private records. The host accepts a short-lived in-memory grant and attaches it only inside the Swift host inference gateway.
   - Neither signing keys, backup passwords, nor provider credentials ever enter the Pi Durable worker environment, CLI arguments, prompts, logs, or transcripts.
 
 ## 2. Host Control IPC & Status Snapshot (WP1 -> WP6 Seam)
@@ -29,7 +29,7 @@ Core operations:
 - `permissions.get` / `permissions.set_folders` / `permissions.set_internet { mode: "off"|"always"|"24h"|"7d" }` / `permissions.revoke_internet`
 - `provider.get` / `provider.set { mode: "managed_tinfoil"|"byo_openrouter"|"byo_cli_sdk", model_id, relay_origin?, cli_tool?, payer_account_id?, spend_grant_id? }` (secrets set via dedicated `provider.set_secret` and never returned raw; only masked status returned).
 - `connections.list` / `connections.enroll` / `connections.revoke`
-- Mac WP6 seam as built (source build 234, `docs/mac-local-agent.md`): `GET /v1/state` (health + folders + internet + provider + `openRouterKeyStored` + bindings + recent jobs + installed CLIs; never secrets), `POST /v1/enroll { origin, workspaceId, appNpub, trustedAuthors }`, `POST /v1/enroll/revoke`, `POST /v1/provider/openrouter-key[/clear]`, `POST /v1/jobs/run-local`.
+- Mac host controls (source build 334, `docs/mac-local-agent.md`): `GET /v1/state` (health + folders + internet + provider + `openRouterKeyStored` + bindings + recent jobs + installed CLIs; never secrets), `POST /v1/enroll { origin, workspaceId, appNpub, trustedAuthors }`, `POST /v1/enroll/revoke`, `POST /v1/provider/openrouter-access` (scoped grant or withdrawal), `POST /v1/provider/openrouter-key/clear` (legacy cleanup), `POST /v1/jobs/run-local`.
 - `jobs.list` / `jobs.logs { job_id }` / `jobs.reconcile { job_id, action }` / `jobs.run_local { prompt, folder_path }` (supports WP6 first useful folder task).
 
 ## 3. Pi Durable Worker Bridge Protocol (`pi_durable_bridge.v1`)

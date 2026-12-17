@@ -21,6 +21,7 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
         public let owner, agent, host, payer, authority, request, action, revision: String
     }
 
+    public var usesOpenRouter: Bool?
     public var spending: Spending?
     public var spendingRequest: SpendingRequest?
 
@@ -253,3 +254,54 @@ public actor AgentMailbox {
         guard result.key == item.key, result.revision == item.revision, result.ciphertext == item.ciphertext else { throw Self.invalid }
     }
 }
+
+#if os(macOS)
+/// Private account record. A removal advances the same CAS revision with an encrypted tombstone.
+/// Access is online-only. Never restore a usable key from the roster cache.
+public actor OpenRouterRecord {
+    private struct Value: Codable {
+        let domain, owner, revision: String
+        let token: String?
+    }
+    private let owner, domain: String
+    private let identity: IdentityService
+    private let client: TowerClient
+    private static let path = "/api/v4/user/private/ambulando-openrouter-v1"
+    private var highest: UInt64 = 0
+
+    public init(origin: TowerOrigin, owner: String, identity: IdentityService, transport: HTTPTransport) {
+        self.owner = owner
+        domain = origin.description + Self.path + "/key"
+        self.identity = identity
+        client = TowerClient(origin: origin, transport: transport, signer: AccountSigner(identity: identity, owner: owner))
+    }
+
+    public func read() async throws -> (revision: UInt64, token: String?) {
+        let data = try await client.request(path: Self.path)
+        let page = try JSONDecoder().decode(AgentMailbox.Page.self, from: data)
+        guard page.next_after == nil, page.items.count <= 1 else { throw AgentMailbox.invalid }
+        guard let item = page.items.first else {
+            guard highest == 0 else { throw AgentMailbox.invalid }
+            return (0, nil)
+        }
+        let json = try await identity.nip44(.decrypt(peer: owner, payload: item.ciphertext), expectedPublicKey: owner)
+        let value = try JSONDecoder().decode(Value.self, from: Data(json.utf8))
+        guard item.key == "key", value.domain == domain, value.owner == owner, value.revision == item.revision,
+              let revision = UInt64(item.revision), revision > 0, revision >= highest else { throw AgentMailbox.invalid }
+        highest = revision
+        return (revision, value.token)
+    }
+
+    public func replace(_ token: String?, expected: UInt64) async throws {
+        guard expected == highest, expected < UInt64.max else { throw AgentMailbox.invalid }
+        let value = Value(domain: domain, owner: owner, revision: String(expected + 1), token: token)
+        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        let cipher = try await identity.nip44(.encrypt(peer: owner, plaintext: json), expectedPublicKey: owner)
+        let body = try JSONEncoder().encode(["expected_revision": String(expected), "ciphertext": cipher])
+        let data = try await client.request(method: "PUT", path: Self.path + "/key", jsonBody: body)
+        let result = try JSONDecoder().decode(AgentMailbox.Item.self, from: data)
+        guard result.key == "key", result.ciphertext == cipher, result.revision == value.revision else { throw AgentMailbox.invalid }
+        highest = max(highest, expected + 1)
+    }
+}
+#endif

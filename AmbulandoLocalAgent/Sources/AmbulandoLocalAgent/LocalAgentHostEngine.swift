@@ -20,6 +20,8 @@ public actor LocalAgentHostEngine {
     /// every other agent has its own identity and provider-key accounts.
     public nonisolated let agentKey: String
     private let claudeAccount: String
+    private let routerAccess = RouterAccess()
+    private var routerExpiry: Task<Void, Never>?
     public nonisolated let providerAccount: String
     public nonisolated let identityAccount: String
 
@@ -94,11 +96,12 @@ public actor LocalAgentHostEngine {
 
         let resolvedPaths = piPaths ?? PiDurablePaths.locateDefault(hostPrivateRoot: protectedRoot ?? privateRoot)
         self.capacity = capacity
+        let access = routerAccess
         let account = providerAccount
         self.makeWorkers = {
             let pi = resolvedPaths.map {
                 PiDurableRunner(paths: $0, secretStore: resolvedSecretStore, identity: localIdentity,
-                                db: localDB, providerAccount: account, urlSession: urlSession)
+                                db: localDB, providerAccount: account, routerKey: { await access.current() }, urlSession: urlSession)
             }
             let cli = CLISDKAdapter(db: localDB, hostPrivateRoot: protectedRoot ?? privateRoot) {
                 try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
@@ -108,7 +111,7 @@ public actor LocalAgentHostEngine {
         }
         capacity.register(localDB)
         if let resolvedPaths {
-            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, urlSession: urlSession)
+            self.piRunner = PiDurableRunner(paths: resolvedPaths, secretStore: resolvedSecretStore, identity: localIdentity, db: localDB, providerAccount: providerAccount, routerKey: { await access.current() }, urlSession: urlSession)
         } else {
             self.piRunner = nil
         }
@@ -171,6 +174,7 @@ public actor LocalAgentHostEngine {
     }
 
     public func handleSystemWake() async {
+        await invalidateRouter()
         let desired = (try? db.desiredState()) ?? .enabled
         guard desired == .enabled, !isShutDown else {
             db.log("info", category: "lifecycle", "Ignored system wake because durable state is stopped.")
@@ -183,6 +187,7 @@ public actor LocalAgentHostEngine {
     public func handleNetworkPathChange(satisfied: Bool) async {
         let wasSatisfied = networkSatisfied
         networkSatisfied = satisfied
+        if !satisfied { await invalidateRouter() }
         let desired = (try? db.desiredState()) ?? .enabled
         guard desired == .enabled, !isShutDown else { return }
         if !satisfied {
@@ -219,6 +224,7 @@ public actor LocalAgentHostEngine {
     }
 
     public func shutdown() async {
+        await invalidateRouter()
         isShutDown = true
         loopTask?.cancel()
         loopTask = nil
@@ -338,7 +344,40 @@ public actor LocalAgentHostEngine {
         try secretStore.upsert(service: service, account: claudeAccount, data: Data(trimmed.utf8))
     }
 
-    public func setOpenRouterAPIKey(_ key: String) throws {
+    func grantRouter(_ grant: RouterGrant) async throws {
+        let command = SettingsCommand(owner: grant.owner, origin: grant.origin, agent: grant.agent, link: false, edit: nil)
+        guard try accountSettings(command) != nil else { throw LocalAgentError.message("Link this agent first.") }
+        guard grant.token == nil || (networkSatisfied && !isShutDown && (try? db.providerConfig())?.mode == .byoOpenRouter) else {
+            throw LocalAgentError.message("OpenRouter access unavailable.")
+        }
+        let changed = try await routerAccess.replace(grant.token, revision: grant.revision)
+        routerExpiry?.cancel()
+        if grant.token != nil {
+            routerExpiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(45))
+                guard !Task.isCancelled else { return }
+                await self?.invalidateRouter(expiredOnly: true)
+            }
+        }
+        if changed { await cancelRouterWorkers() }
+    }
+
+    private func invalidateRouter(expiredOnly: Bool = false) async {
+        if await routerAccess.invalidate(expiredOnly: expiredOnly) { await cancelRouterWorkers() }
+    }
+
+    private func cancelRouterWorkers() async {
+        for (id, worker) in workers {
+            if await worker.pi?.isRunningRouter == true {
+                tasks[id]?.cancel()
+                await worker.pi?.cancelRouter()
+            }
+        }
+        await piRunner?.cancelRouter()
+    }
+
+    func setOpenRouterAPIKey(_ key: String) throws {
+        guard secretStore is InMemorySecretStore else { throw LocalAgentError.message("Use identity access.") }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw LocalAgentError.message("API key cannot be empty.") }
         try secretStore.upsert(
@@ -996,6 +1035,14 @@ public actor LocalAgentHostEngine {
             var permit = ticket.signal.stream.makeAsyncIterator()
             guard await permit.next() != nil, !Task.isCancelled,
                   (try? db.getJob(job.id))?.status == "queued" else { return }
+            // Release the capacity permit without claiming the durable job. The next
+            // pump retries after the unlocked app has verified account access.
+            if let config = try? db.providerConfig(), config.mode == .byoOpenRouter,
+               await routerAccess.current() == nil,
+               !(secretStore is InMemorySecretStore && config.openRouterBaseURL.hasPrefix("http://127.0.0.1:") &&
+                 secretStore.hasSecret(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)) {
+                return
+            }
             let worker = makeWorkers()
             workers[job.id] = worker
             await perform(job, directory, worker, ticket)
