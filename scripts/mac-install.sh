@@ -326,6 +326,9 @@ fi
 # Interrupted runtime staging can leave unsigned nested code that prevents
 # Xcode from signing its intermediate product. Both are regenerated below.
 for nested in "$APP/Contents/Helpers/AmbulandoAgentHost.app" "$APP/Contents/XPCServices/$EXPECTED_ROUTINE_BUNDLE_ID.xpc"; do
+    # Staging creates missing bundles, so validate their parents first.
+    [[ ! -L ${nested:h} && ${nested:h:A} == "${nested:h}" && ! -L $nested ]] ||
+        fail "Refusing linked build output: $nested"
     [[ -d $nested ]] || continue
     [[ ${nested:A} == "$nested" ]] || fail "Refusing linked build output: $nested"
     if ! codesign --verify --strict "$nested" >/dev/null 2>&1; then

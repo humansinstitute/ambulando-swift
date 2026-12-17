@@ -435,6 +435,27 @@ for state in unsigned valid linked; do
     esac
 done
 
+for parent in Helpers XPCServices; do
+    for state in linked dangling empty missing; do
+        start "generated-$parent-$state" STUB_BUILD=noerror AMBULANDO_SIGN_IDENTITY=-
+        dir=$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/$parent
+        mkdir -p "${dir:h}"
+        case $state in
+            linked) mkdir "$T/external"; ln -s "$T/external" "$dir" ;;
+            dangling) ln -s "$T/external" "$dir" ;;
+            empty) mkdir "$dir" ;;
+        esac
+        run --no-install
+        case $state in
+            linked|dangling)
+                check "rejects linked parent before staging" has "Refusing linked build output"
+                check "stops before compilation" not called "xcodebuild -skipPackagePluginValidation" ;;
+            empty|missing)
+                check "allows absent generated bundle" called "xcodebuild -skipPackagePluginValidation" ;;
+        esac
+    done
+done
+
 # A stale incremental database is discarded only for this matching missing PCM.
 for scenario in missing restored unrelated busy; do
     start "pcm-$scenario" STUB_BUILD=noerror
