@@ -284,6 +284,8 @@ public struct RoutineDefinition: Equatable, Sendable {
   public static let supportedInputFields: Set<String> = ["result", "data", "files", "dir"]
 
   public var routineId: String?
+  public let originalChannelId: String
+  public var movesChannel: Bool { baseVersionId != nil && originalChannelId != channelId }
   public var baseVersionId: String?
   public var baseVersionNo: Int
   public var channelId: String
@@ -323,6 +325,7 @@ public struct RoutineDefinition: Equatable, Sendable {
     self.routineId = routineId
     self.baseVersionId = baseVersionId
     self.baseVersionNo = baseVersionNo
+    self.originalChannelId = channelId
     self.channelId = channelId
     self.name = name
     self.summary = summary
@@ -813,6 +816,21 @@ public struct RoutineDefinition: Equatable, Sendable {
     return issues
   }
 
+  public var terminalKeys: [String] {
+    let dependencies = Set(steps.flatMap(\.dependsOn))
+    return steps.map(\.stepKey).filter { !dependencies.contains($0) }
+  }
+
+  public var postScheduledResults: Bool {
+    get { manualTriggerConfig["post_to_chat"].map { $0 == .bool(true) } ?? true }
+    set { manualTriggerConfig["post_to_chat"] = .bool(newValue) }
+  }
+
+  public var outputStepID: String {
+    get { manualTriggerConfig["output_step_id"]?.text ?? "" }
+    set { manualTriggerConfig["output_step_id"] = newValue.isEmpty ? nil : .string(newValue) }
+  }
+
   public func effectiveOutputs() -> [String: String] {
     if hasExplicitOutputs { return outputs }
     let referencedAsDep = Set(steps.flatMap(\.dependsOn))
@@ -1052,7 +1070,15 @@ public struct RoutineDefinition: Equatable, Sendable {
         "max_concurrent_runs": .integer(Int64(effectiveRuns)),
         "missed_schedule": .string(effectiveMissed),
       ]
-      ops.append(TypedRowOp("routines", routineID, "update", existingRoutineRowVersion, .object(routineFields)))
+      if movesChannel {
+        guard manualTriggerConfig["channel_id"] == .string(channelId),
+          UUID(uuidString: manualTriggerConfig["scope_id"]?.text ?? "") != nil
+        else { throw FreshCoreError("routine_scope_mismatch") }
+        ops.append(TypedRowOp("routines", routineID, "update", existingRoutineRowVersion,
+          .object(["name": .string(finalName), "state": .string("paused")]), container: channelId))
+      } else {
+        ops.append(TypedRowOp("routines", routineID, "update", existingRoutineRowVersion, .object(routineFields)))
+      }
     }
 
     var versionFields: [String: CoreJSON] = [
@@ -1114,6 +1140,9 @@ public struct RoutineDefinition: Equatable, Sendable {
 public struct RoutineLedgerStepResult: Equatable, Sendable, Identifiable {
   public var id: String { stepKey }
   public let stepKey: String
+  public let inputsJSON: String?
+  public let startedAt: String?
+  public let finishedAt: String?
   public let state: String
   public let result: String?
   public let error: String?
@@ -1138,6 +1167,16 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
   public let failedStep: String?
   public let steps: [RoutineLedgerStepResult]
   public let rawResultJSON: String?
+
+  public var displayState: String {
+    if isFailed { return "Failed" }
+    switch state {
+    case "admitted": return "Starting"
+    case "claimed": return "Running"
+    case "succeeded": return "Completed"
+    default: return state.capitalized
+    }
+  }
 
   public static func parse(_ item: CoreJSON, stepOrder: [String] = []) -> RoutineLedgerRun? {
     guard let admission = item["admission"],
@@ -1188,6 +1227,9 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
         let files = entry["files"]?.values?.compactMap(\.text) ?? []
         parsedSteps.append(RoutineLedgerStepResult(
           stepKey: key,
+          inputsJSON: entry["inputs"].flatMap { try? String(decoding: $0.canonicalData(), as: UTF8.self) },
+          startedAt: entry["started_at"]?.text,
+          finishedAt: entry["finished_at"]?.text,
           state: stepState,
           result: entry["result"]?.text,
           error: stepError,
@@ -1215,5 +1257,38 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
       steps: parsedSteps,
       rawResultJSON: rawResult
     )
+  }
+}
+
+/// Chat metadata is a locator only. Resolve it through the current viewer's history.
+public struct RoutineRunLink: Equatable, Sendable, Identifiable {
+  public let workspace, scope, channel, routine, version, occurrence: String
+  public var id: String { occurrence }
+
+  public init?(_ message: MessageRecord) {
+    guard !message.deleted, message.raw.range(of: Data("\"routine_run\"".utf8)) != nil,
+      let envelope = try? CoreJSON.parse(message.raw),
+      let reference = envelope["metadata"]?["routine_run"] else { return nil }
+    func uuid(_ key: String) -> String? {
+      guard let value = reference[key]?.text, UUID(uuidString: value)?.uuidString.lowercased() == value else { return nil }
+      return value
+    }
+    guard let w = uuid("workspace_id"), w == message.workspaceId,
+      let c = uuid("channel_id"), c == message.channelId, let s = uuid("scope_id"),
+      let r = uuid("routine_id"), let v = uuid("version_id"), let o = uuid("run_id") else { return nil }
+    workspace = w
+    channel = c
+    scope = s
+    routine = r
+    version = v
+    occurrence = o
+  }
+
+  public func matches(_ item: CoreJSON) -> Bool {
+    guard let admission = item["admission"] else { return false }
+    return admission["workspace_id"]?.text == workspace && admission["channel_id"]?.text == channel
+      && admission["subject_id"]?.text == routine && admission["version_id"]?.text == version
+      && admission["occurrence_id"]?.text == occurrence
+      && (admission["scope_id"] == nil || admission["scope_id"]?.text == scope)
   }
 }

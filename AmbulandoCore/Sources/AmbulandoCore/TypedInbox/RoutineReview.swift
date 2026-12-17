@@ -549,12 +549,18 @@
           }
         }
 
+        if let pin = definition.manualTriggerConfig["scope_id"] {
+          guard let scope = pin.text, definition.manualTriggerConfig["channel_id"] == .string(definition.channelId),
+            try await TowerAPI(client: client).channels(workspaceId: workspace, scopeId: scope, appNpub: boundary.appNpub)
+              .contains(where: { $0.id == definition.channelId && $0.scopeId == scope && $0.workspaceId == workspace })
+          else { throw FreshCoreError("routine_scope_mismatch") }
+        }
         var existingRowVersion: String?
         if let baseVersionId = definition.baseVersionId {
           guard let routineId = definition.routineId,
             let priorVersion = try await tables.read("routine_versions", baseVersionId),
             priorVersion["workspace_id"]?.text == workspace,
-            priorVersion["container_id"]?.text == definition.channelId,
+            priorVersion["container_id"]?.text == definition.originalChannelId,
             priorVersion["deleted_at"] == .null,
             priorVersion["id"]?.text == baseVersionId,
             priorVersion["routine_id"]?.text == routineId,
@@ -563,11 +569,15 @@
           else { throw FreshCoreError("stale_routine_version") }
           guard let parentRow = try await tables.read("routines", routineId),
             parentRow["workspace_id"]?.text == workspace,
-            parentRow["container_id"]?.text == definition.channelId,
+            parentRow["container_id"]?.text == definition.originalChannelId,
             parentRow["deleted_at"] == .null,
             ["active", "paused"].contains(parentRow["state"]?.text ?? ""),
             let rv = Self.rowVersionString(parentRow)
           else { throw FreshCoreError("stale_routine_version") }
+          guard try await tables.rows("routine_versions").allSatisfy({
+            $0["routine_id"]?.text != routineId || $0["id"]?.text == baseVersionId ||
+              ($0["version_no"]?.number ?? .max) < Int64(definition.baseVersionNo)
+          }) else { throw FreshCoreError("stale_routine_version") }
           existingRowVersion = rv
         }
 
@@ -580,6 +590,8 @@
             compiled.primaryAgent, compiled.definitionSHA256)
         }
         try Task.checkCancellation()
+        // Only the atomic server mutation may decide whether the old head permits a move.
+        // Never send cancellation as a side effect of saving.
         let writeResult = try await tables.batch(mutationId: compiled.versionId, compiled.ops)
         switch writeResult {
         case .committed(let rows, _):
@@ -607,6 +619,27 @@
         case .failed(let status, let code):
           throw FreshCoreError(code ?? "routine_save_failed", status: status)
         }
+      }
+    }
+
+    public func cancelForMove(_ definition: RoutineDefinition) async throws {
+      guard definition.movesChannel, let routine = definition.routineId,
+        let version = definition.baseVersionId else { throw FreshCoreError("stale_routine_version") }
+      let channel = definition.originalChannelId
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        let inspect = try CoreJSON.object(["intent": .object(["action": .string("inspect"),
+          "subject_id": .string(routine), "channel_id": .string(channel)])]).canonicalData()
+        let response = try await routinePost(inspect)
+        guard response.status == 200, let head = try CoreJSON.parse(response.body)["head"],
+          head["intent"]?["version_id"]?.text == version,
+          ["assign", "complete"].contains(head["intent"]?["action"]?.text ?? ""),
+          let cancel = try RoutineAssignment.cancellation(head, channel: channel, routine: routine),
+          try await routinePost(cancel.canonicalData()).status == 200
+        else { throw FreshCoreError("move_cancel_unconfirmed") }
       }
     }
 

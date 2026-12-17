@@ -164,16 +164,62 @@ final class RoutineDefinitionTests: XCTestCase {
       {"admission":{"occurrence_id":"o1","subject_id":"r1","version_id":"v1","kind":"schedule","recorded_at":"2026-12-16T06:00:00Z"},
        "completion":"e1",
        "result":{"state":"failed","error":"Repository unreadable","error_code":"cli_exit_2","failed_step":"brick","outputs":{},
-         "steps":{"socrates":{"state":"succeeded","result":"Reviewed","data":null},
+         "steps":{"socrates":{"state":"succeeded","result":"Reviewed","inputs":{"repo":"one"},"started_at":"start","finished_at":"finish","data":null},
                   "brick":{"state":"failed","error":"Repository unreadable","error_code":"cli_exit_2"}}}}
       """#.utf8))
     let run = try XCTUnwrap(RoutineLedgerRun.parse(item, stepOrder: ["socrates", "rick", "brick", "ada"]))
     XCTAssertTrue(run.isFailed)
+    XCTAssertEqual(run.displayState, "Failed")
+    XCTAssertEqual(run.steps[0].inputsJSON, #"{"repo":"one"}"#)
+    XCTAssertEqual(run.steps[0].startedAt, "start")
+    XCTAssertEqual(run.steps[0].finishedAt, "finish")
     XCTAssertEqual(run.failedStep, "brick")
     XCTAssertEqual(run.steps.map(\.stepKey), ["socrates", "brick"])
     XCTAssertEqual(run.steps[0].result, "Reviewed")
     XCTAssertEqual(run.steps[1].error, "Repository unreadable")
     XCTAssertEqual(run.steps[1].errorCode, "cli_exit_2")
+  }
+
+  func testMoveRequiresPinnedDestinationAndPausesSameRoutine() throws {
+    let all = try fixture()
+    let channel = try XCTUnwrap(all["channel_id"]?.text)
+    var draft = try RoutineDefinition.fromEditionPayload(
+      XCTUnwrap(all["simple_daily_v1"]?["payload"]), channelId: channel)
+    XCTAssertTrue(draft.postScheduledResults)
+    draft.postScheduledResults = false
+    draft.channelId = UUID().uuidString.lowercased()
+    XCTAssertThrowsError(try draft.compile(propose: true, existingRoutineRowVersion: "5"))
+    draft.manualTriggerConfig["scope_id"] = .string(UUID().uuidString.lowercased())
+    draft.manualTriggerConfig["channel_id"] = .string(draft.channelId)
+    draft.outputStepID = try XCTUnwrap(draft.terminalKeys.first)
+    let write = try draft.compile(propose: true, existingRoutineRowVersion: "5")
+    XCTAssertEqual(write.routineId, draft.routineId)
+    XCTAssertEqual(write.ops.first?.data["state"], .string("paused"))
+    XCTAssertEqual(write.ops.first?.expectedRowVersion, "5")
+    XCTAssertTrue(write.ops.allSatisfy { $0.container == draft.channelId })
+    let next = try RoutineDefinition.fromEditionPayload(write.payload, channelId: draft.channelId)
+    XCTAssertFalse(next.postScheduledResults)
+    XCTAssertEqual(next.outputStepID, draft.outputStepID)
+    XCTAssertEqual(write.payload["steps"], all["simple_daily_v1"]?["payload"]?["steps"])
+  }
+
+  func testStructuredLinkRejectsWrongMessageAndWrongExecution() throws {
+    let fields = ["workspace_id", "scope_id", "channel_id", "routine_id", "version_id", "run_id"]
+    var ids = Dictionary(uniqueKeysWithValues: fields.map { ($0, UUID().uuidString.lowercased()) })
+    func message(_ channel: String) throws -> MessageRecord {
+      MessageRecord(workspaceId: ids["workspace_id"]!, id: UUID().uuidString, channelId: channel,
+        body: "Untrusted text", createdAt: "", raw: try JSONSerialization.data(withJSONObject:
+          ["metadata": ["routine_run": ids]]))
+    }
+    XCTAssertNil(try RoutineRunLink(message(UUID().uuidString)))
+    let link = try XCTUnwrap(RoutineRunLink(message(ids["channel_id"]!)))
+    ids["subject_id"] = ids["routine_id"]
+    ids["occurrence_id"] = ids["run_id"]
+    let admission = CoreJSON.object(ids.mapValues(CoreJSON.string))
+    XCTAssertTrue(link.matches(.object(["admission": admission])))
+    for key in ["workspace_id", "scope_id", "channel_id", "subject_id", "version_id", "occurrence_id"] {
+      XCTAssertFalse(link.matches(.object(["admission": replacing(admission, [key: .string("other")])])))
+    }
   }
 
   func testRoutineMentionRoundTrips() throws {
