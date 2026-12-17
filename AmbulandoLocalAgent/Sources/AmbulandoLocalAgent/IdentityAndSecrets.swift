@@ -149,6 +149,8 @@ public struct AgentSigningPolicy: Sendable {
     /// Read-only navigation routes used by the standalone CLI through the host bridge.
     /// Off for the helper's own requests.
     public var allowsCLIReadRoutes = false
+    // Only set on a request-local copy after an authenticated message read.
+    var verifiedAttachment: VerifiedAttachment?
     /// The standalone CLI's own NStack record-sync v2 cache client (register, page, ack, checkpoint, retire)
     /// through the host bridge. Off for the helper's own requests.
     public var allowsCLIRecordSync = false
@@ -201,6 +203,9 @@ public struct AgentSigningPolicy: Sendable {
             }
             if method == "POST", path == base + "/batch" { return }
         }
+        if allowsCLIReadRoutes, method == "GET", payloadHash == nil,
+           let attachment = verifiedAttachment, allowedWorkspaces == [attachment.workspace],
+           url.absoluteString == attachment.contentURL { return }
         let prefix = "/api/v4/flightdeck-pg/workspaces/"
         guard path.hasPrefix(prefix) else {
             throw LocalAgentError.message("Agent signer denied non-workspace NStack route: \(path)")

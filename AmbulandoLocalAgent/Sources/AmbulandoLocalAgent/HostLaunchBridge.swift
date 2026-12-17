@@ -252,7 +252,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
         case "hello":
             return hello(session, store: store)
         case "sign_nip98":
-            return signNIP98(session, request)
+            return signNIP98(session, request, token: token)
         case "sign_message":
             return signMessage(session, request)
         default:
@@ -300,7 +300,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
         }
     }
 
-    private func signNIP98(_ session: Session, _ request: [String: Any]) -> [String: Any] {
+    private func signNIP98(_ session: Session, _ request: [String: Any], token: String) -> [String: Any] {
         guard let signer = session.sign, let origin = session.context.origin, let workspace = session.context.workspace_id
         else { return Self.failure("no_workspace_binding", "This job has no workspace binding.") }
         guard let method = (request["method"] as? String), Self.methods.contains(method),
@@ -329,9 +329,22 @@ public final class HostLaunchBridge: @unchecked Sendable {
             guard id == workspace else { return Self.failure("workspace_denied", "URL is not this job's workspace.") }
         }
         do {
+            var policy = signer.policy
+            if request["source_message_id"] != nil || url.path.hasPrefix("/api/v4/storage/") {
+                guard method == "GET", hash == nil, let message = request["source_message_id"] as? String,
+                      let app = session.context.app_npub,
+                      let verified = try VerifiedAttachment.check(raw: raw, origin: bound, workspace: workspace,
+                                                                  app: app, message: message, signer: signer)
+                else { return Self.failure("operation_denied", "Attachment membership could not be verified.") }
+                guard lock.withLock({ sessions[SHA256Hex.of(token)] === session }),
+                      session.authorized(), Self.createdAt(request["created_at"]) != nil else {
+                    return Self.failure("session_expired", "Attachment request expired.")
+                }
+                policy.verifiedAttachment = verified
+            }
             // Exactly the requested event: tags u, method and payload when present, no nonce.
             let header = try signer.identity.nstackAuthorization(url: url, method: method, payloadHash: hash,
-                                                                 policy: signer.policy, includeNonce: false, createdAt: created)
+                                                                 policy: policy, includeNonce: false, createdAt: created)
             var response: [String: Any] = ["v": Self.version, "ok": true, "authorization": header]
             if let app = session.context.app_npub { response["app_npub"] = app }
             return response

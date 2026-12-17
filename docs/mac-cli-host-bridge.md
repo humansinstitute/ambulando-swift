@@ -1,4 +1,4 @@
-# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–323)
+# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–323 and 335)
 
 When Agent Host runs a local agent job with an **Installed CLI** (Claude Code, Codex,
 OpenCode or Antigravity), the standalone `ambulando-cli` inside that job can act as
@@ -12,7 +12,7 @@ CLI adapter: `core/host.mjs` in the Ambulando CLI package.
 
 | Party | Owns |
 |---|---|
-| Agent Host | Agent key, device key, job admission, the bridge session and signing policy |
+| Agent Host | Agent key, device key, job admission, bridge session, signing policy and independent attachment membership check |
 | `ambulando-cli` | HTTP to NStack, local state, command routing and verification of every signed result |
 | NStack | Authority over what the agent may read and write |
 | User | Approvals, enrolment and trusted authors, in Ambulando |
@@ -78,7 +78,7 @@ whether they are permitted.
 
 ### `sign_nip98`
 
-The request is `{method, url, body_sha256, created_at}` and the response is
+The request is `{method, url, body_sha256, created_at, source_message_id?}` and the response is
 `{authorization: "Nostr <base64 event>", app_npub}`.
 
 - `method` must be one of GET, POST, PUT, PATCH or DELETE. The URL must be absolute, with no userinfo or fragment.
@@ -109,7 +109,16 @@ The request is `{method, url, body_sha256, created_at}` and the response is
   values cannot be percent-encoded. Tower keys record clients by workspace and actor, so these calls reach
   only the agent's own cache checkpoints. Priority, repair, repair-manifest, context, adoption, large-record
   chunks, the legacy `/sync` feed and protocol v1 stay denied, as they do for the helper's own requests.
-- Other routes, including approvals, search and storage, return `operation_denied`.
+- From Mac build 335, only `GET /api/v4/storage/{object}/content` accepts and requires
+  `source_message_id`. Both IDs must be lowercase UUIDs. The exact bound origin and path
+  are required, with no query, fragment or payload digest. The helper signs its own fresh
+  message GET in the bound workspace as the agent and checks the returned workspace,
+  message ID and attachment list. It rejects redirects, responses over 4 MiB and lost
+  session authority. It never caches permission. Older clients that omit the field fail closed.
+  Membership requires the top-level `message.attachments` array. Legacy records with only
+  `message.metadata.attachments` are unsupported. The CLI accepts omitted `size_bytes` and
+  checks numeric values against downloaded bytes. A string-encoded size fails that check.
+- Other routes, including approvals, search and other storage operations, return `operation_denied`.
 - `body_sha256` is 64 lowercase hex characters. It is required for POST, PUT and PATCH, including the SHA-256 of an empty body.
 - `created_at` is an integer within 60 seconds of the helper clock.
 
@@ -144,6 +153,10 @@ swift test --package-path AmbulandoLocalAgent --filter HostLaunchBridgeTests
 # Interop with the CLI adapter (opt-in):
 AMBULANDO_TEST_CLI_HOST_MODULE=<cli package>/core/host.mjs AMBULANDO_TEST_NODE="$(command -v node)" \
   swift test --package-path AmbulandoLocalAgent --filter cliAdapterInterop
+# Real attachment download using the Swift socket and loopback HTTP fixture
+AMBULANDO_TEST_CLI_ROOT=/path/to/ambulando-skills AMBULANDO_TEST_NODE="$(command -v node)" \
+  swift test --package-path AmbulandoLocalAgent --filter storageRequiresFreshBoundAttachment
+
 # Real `ambulando sync` inside two sandboxed jobs, against the CLI repo's loopback NStack double (opt-in):
 AMBULANDO_TEST_CLI_ROOT=<cli package> AMBULANDO_TEST_NODE="$(command -v node)" \
   swift test --package-path AmbulandoLocalAgent --filter cliRecordSyncInterop
