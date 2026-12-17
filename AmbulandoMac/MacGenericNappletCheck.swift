@@ -190,7 +190,7 @@ extension MacThreadRegression {
         model.mode = .toolbox; model.toolboxPath = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        defer { window.orderOut(nil); MacRemindersFixture.slowTransport.save(false); fixture.offline = false }
+        defer { window.orderOut(nil); MacTransportFixture.slowTransport.save(false); fixture.offline = false }
         func mount() async throws -> Double {
             let start = ProcessInfo.processInfo.systemUptime
             window.contentView = NSHostingView(rootView: GenericAppsSection(workspace: workspace, store: store, cards: true)
@@ -203,7 +203,7 @@ extension MacThreadRegression {
             try require(find(window, "generic.app." + id) != nil, "verified cached File card renders before delayed pin refresh")
             return (ProcessInfo.processInfo.systemUptime - start) * 1000
         }
-        MacRemindersFixture.slowTransport.save(true)
+        MacTransportFixture.slowTransport.save(true)
         await sync.refreshPins(c, workspace, force: true)
         for _ in 0..<50 {
             if model.syncStatus.running.contains(WorkspaceSync.pinsKey(workspace.id)) { break }
@@ -214,7 +214,7 @@ extension MacThreadRegression {
         try press(window, "generic.app." + id)
         try require(model.toolboxPath.last == .file(workspaceId: workspace.id, fileId: id), "cached card opens existing native File route")
         model.toolboxPath = []
-        MacRemindersFixture.slowTransport.save(false)
+        MacTransportFixture.slowTransport.save(false)
         await sync.engine.cancel(WorkspaceSync.pinsKey(workspace.id))
         fixture.offline = true
         let offlineMs = try await mount()

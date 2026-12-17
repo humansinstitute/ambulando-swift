@@ -17,6 +17,8 @@ final class MacSelfDeckRequests: @unchecked Sendable {
 extension MacThreadRegression {
     /// Exercise the production sidebar with isolated sample records, without a member account.
     static func sidebarCheck(model: AppModel) async throws {
+        try require(AppMode(stored: "reminders") == .deck && AppMode(stored: "tasks") == .tasks,
+                    "Retired section falls back to Deck without changing Tasks")
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", model.fixture != nil else {
             throw Failure(description: "Isolated fixture required")
         }
@@ -28,7 +30,7 @@ extension MacThreadRegression {
         model.sidebarOpen = true; await settle()
         for width in [900, 1440] {
             appWindow.setContentSize(NSSize(width: width, height: 800)); await settle()
-            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.reminders", "reminders"), ("sidebar.loops", "routines"), ("sidebar.apps", "apps"), ("sidebar.agents", "agents")] {
+            for (id, name) in [("sidebar.home", "home"), ("sidebar.goals", "goals"), ("sidebar.loops", "routines"), ("sidebar.apps", "apps"), ("sidebar.agents", "agents")] {
                 try press(appWindow, id); await settle()
                 if id == "sidebar.agents" {
                     try require(model.mode == .agents, "Agents sidebar row opens the Agents section")
@@ -110,7 +112,7 @@ extension MacThreadRegression {
         await settle()
         let groups = model.navigation.value.groups.filter { !$0.isDirectMessages }
         try require(groups.count >= 2, "Fixture needs two scopes")
-        let ids = ["sidebar.home", "sidebar.goals", "sidebar.reminders", "sidebar.loops", "sidebar.apps", "sidebar.agents", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
+        let ids = ["sidebar.home", "sidebar.goals", "sidebar.loops", "sidebar.apps", "sidebar.agents", "sidebar.chiefOfStaff.dm", "sidebar.self", "sidebar.chiefOfStaff.topics", "sidebar.workspace"]
         for id in ids { try require(find(window, id) != nil, "Fixed control \(id)") }
         let downIsIncreasing = frame(of: find(window, "sidebar.goals")!).minY > frame(of: find(window, "sidebar.home")!).minY
         let agentsBelowApps = frame(of: find(window, "sidebar.agents")!).minY > frame(of: find(window, "sidebar.apps")!).minY
@@ -126,8 +128,7 @@ extension MacThreadRegression {
             try press(window, "sidebar.goals"); await settle()
             try require(model.workspaceGoalsSelected, "Goals keeps workspace route")
             try snapshot(window, model: model, name: "sidebar-columns-\(width)-goals")
-            try press(window, "sidebar.reminders"); await settle()
-            try require(model.remindersSelected, "Reminders keeps route")
+            try require(find(window, "sidebar.reminders") == nil, "Retired Reminders shortcut")
             try press(window, "sidebar.loops"); await settle()
             try require(model.loopsSelected, "Routines keeps loops route")
             try snapshot(window, model: model, name: "sidebar-columns-\(width)-routines")

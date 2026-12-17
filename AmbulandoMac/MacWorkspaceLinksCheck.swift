@@ -54,15 +54,7 @@ extension MacThreadRegression {
         try require(model.loopsSelected && containsText(window, "Execution disabled"), "Routines preserves loops route and execution boundary")
         try press(window, "sidebar.home"); await settle()
         try require(model.workspaceHomeSelected, "Home restores original Home")
-        guard let manager = model.manager, let connection = model.connection else { throw Failure(description: "fixture management") }
-        let selfBoard = try await manager.createDirectMessage(connection, workspace, scopeId: FixtureTower.scopeDMs, participantNpub: connection.signerNpub)
-        try press(window, "sidebar.reminders")
-        for _ in 0..<30 {
-            if model.remindersSelected { break }
-            await settle()
-        }
-        try require(model.remindersSelected,
-            "Reminders opens local assigned list; notice=\(String(describing: model.notice))")
+        try require(find(window, "sidebar.reminders") == nil, "Retired Reminders shortcut")
         model.openInChat(channelId: FixtureTower.generalChannel)
         try await waitFor(window, "chat.inbox.new", "conversation inbox")
         try press(window, "chat.inbox.new")
@@ -82,7 +74,7 @@ extension MacThreadRegression {
         try await waitFor(window, "board.editor", "same File opens Excalidraw editor", seconds: 25)
         let opened = try await store.reader.file(workspaceId: workspace.id, id: f.board)
         try require(opened?.id == f.board, "authorized File was read")
-        print("WORKSPACE_LINKS_PASS Home, combined Goals/shared detail/back, honest Loops, existing Reminders, File autocomplete/insert/send/render/open; isolated synthetic Tower, no live MacBook claim")
+        print("WORKSPACE_LINKS_PASS Home, combined Goals/shared detail/back, honest Loops, File autocomplete/insert/send/render/open; isolated synthetic Tower, no live MacBook claim")
     }
 }
 #endif

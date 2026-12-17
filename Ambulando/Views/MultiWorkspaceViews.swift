@@ -175,7 +175,6 @@ private struct WorkspaceNavigationGroup: View {
         [
             ("Inbox", "tray", model.personalInboxSelected, { model.openPersonalInbox() }),
             ("Goals", "target", model.workspaceGoalsSelected, { model.openGoals() }),
-            ("Reminders", "bookmark", model.remindersSelected, { model.showReminders() }),
             ("Routines", "repeat", model.loopsSelected, { model.openLoops() }),
             ("Apps", "square.grid.2x2", model.mode == .toolbox, { model.popToRoot(.toolbox); model.show(.toolbox) })
         ]

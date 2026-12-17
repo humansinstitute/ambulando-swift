@@ -3,6 +3,10 @@ import AppKit
 import SwiftUI
 import AmbulandoCore
 
+enum MacTransportFixture {
+    static let slowTransport = MacRegressionMemory<Bool>()
+}
+
 class MacRegressionMemory<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value?
@@ -94,6 +98,33 @@ enum MacThreadRegression {
                 model.sidebarOpen = true; await settle()
                 try await selfDeckCheck(window, appWindow: window, model: model); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacMessageActionsCheck") {
+                guard model.fixture != nil, let workspace = model.selectedWorkspace,
+                      let sync = model.sync, let connection = model.connection else {
+                    throw Failure(description: "Message actions require an isolated workspace")
+                }
+                model.sidebarOpen = true
+                try await waitFor(window, "sidebar.self", "Note to self")
+                try require(find(window, "sidebar.reminders") == nil, "Retired sidebar shortcut")
+                model.sidebarOpen = false
+                let thread = FixtureTower.threadReview
+                await sync.refreshThread(connection, workspace, channelId: FixtureTower.generalChannel, threadId: thread)
+                model.focusThread(ThreadFocus(workspaceId: workspace.id, channelId: FixtureTower.generalChannel, threadId: thread))
+                for id in ["message.actions", "thread.focus.actions"] {
+                    try await waitFor(window, id, id)
+                    await settle()
+                    guard let view = window.contentView, let button = nativeActionsButton(view, id: id),
+                          let actions = button.target as? NativeMessageActions.Coordinator else {
+                        throw Failure(description: "Missing native menu for " + id)
+                    }
+                    let titles = actions.items.map(\.title)
+                    try require(titles.contains("Get it done") && !titles.contains("Remind me"), id + " task actions")
+                }
+                model.showWorkspaceHome()
+                try require(model.workspaceHomeSelected, "Return to workspace Home")
+                print("MESSAGE_ACTIONS_PASS sidebar, message, thread and Home")
+                fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSidebarCheck") {
                 try await sidebarCheck(model: model); fflush(stdout); exit(0)
             }
@@ -145,9 +176,6 @@ enum MacThreadRegression {
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacBriefingCheck") {
                 try await briefingCheck(window, model: model); fflush(stdout); exit(0)
-            }
-            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRemindersCheck") {
-                try await remindersCheck(window, model: model); fflush(stdout); exit(0)
             }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacWorkspaceLinksCheck") {
                 try await workspaceLinksCheck(window, model: model); fflush(stdout); exit(0)

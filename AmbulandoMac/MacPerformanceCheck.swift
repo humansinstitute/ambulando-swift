@@ -652,8 +652,8 @@ extension MacThreadRegression {
         var failures: [String] = []
         for network in ["normal", "delayed", "offline"] {
             fixture.offline = network == "offline"
-            MacRemindersFixture.slowTransport.save(network == "delayed")
-            defer { fixture.offline = false; MacRemindersFixture.slowTransport.save(false) }
+            MacTransportFixture.slowTransport.save(network == "delayed")
+            defer { fixture.offline = false; MacTransportFixture.slowTransport.save(false) }
             for screen in ["deck", "deck-channel", "plain", "large"] {
                 for attempt in 0..<3 {
                     model.focusedThread = nil
@@ -735,8 +735,8 @@ extension MacThreadRegression {
         let rounds = min(30, max(1, ProcessInfo.processInfo.environment["AMBULANDO_NAV_ROUNDS"].flatMap(Int.init) ?? 30))
         for network in ["normal", "delayed", "offline"] {
             fixture.offline = network == "offline"
-            MacRemindersFixture.slowTransport.save(network == "delayed")
-            defer { fixture.offline = false; MacRemindersFixture.slowTransport.save(false) }
+            MacTransportFixture.slowTransport.save(network == "delayed")
+            defer { fixture.offline = false; MacTransportFixture.slowTransport.save(false) }
             for round in 0..<rounds {
                 for channel in [selected[0], selected[1], selected[0], selected[2]] {
                     let start = ContinuousClock.now

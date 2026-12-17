@@ -606,7 +606,6 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         if MacRoutineFixture.enabled, let response = try MacRoutineFixture.response(request, viewer: actorNpub) { return response }
         if let response = try await MacInstanceFixture.response(request) { return response }
         if let response = try await MacFreshCoreFixture.response(request) { return response }
-        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacRemindersCheck") { MacRemindersFixture.reads.record(request) }
         if let status = MacGoalMentionFixture.fileStatus.load(),
            request.url?.path.hasSuffix("/channels/\(FixtureTower.generalChannel)/files") == true {
             return (try JSONSerialization.data(withJSONObject: ["code": "unavailable"]), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
@@ -614,7 +613,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         if MacGoalMentionFixture.slowFiles.load() == true, request.url?.path.hasSuffix("/files") == true {
             try await Task.sleep(for: .seconds(3))
         }
-        if MacRemindersFixture.slowTransport.load() == true { try await Task.sleep(for: .milliseconds(1500)) }
+        if MacTransportFixture.slowTransport.load() == true { try await Task.sleep(for: .milliseconds(1500)) }
         #endif
         let delayedSecondDescriptor = ProcessInfo.processInfo.arguments.contains("-AmbulandoMacMultiWorkspaceCheck")
             && request.url?.host == "fixture-second.ambulando.invalid" && request.url?.path == "/.well-known/nstack.json"

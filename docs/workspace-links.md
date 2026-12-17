@@ -1,6 +1,6 @@
 # Workspace Home links
 
-Home, Goals, Reminders and Loops are peer links in each workspace sidebar. In stacked navigation each link first
+Home, Goals and Loops are peer links in each workspace sidebar. In stacked navigation each link first
 activates its own workspace, checks that boundary again, and then opens its destination. The shared screens and
 sidebar also compile for iPhone; separate device interaction validation remains necessary.
 
@@ -13,7 +13,7 @@ Saved discovery is never proof of current completeness or write permission. Deni
 cached content is invalidated. Unreadable content is disclosed. Partial channel failures show readable goals with a
 warning; root and total channel failures offer retry rather than a successful empty list. Workspace switches and access invalidation fence in-flight results.
 
-Reminders opens the existing personal Note to Self task board and reuses its actions and records. Loops is an
+Loops is an
 explicit placeholder describing regular work delegated to agents; it does not configure or imply a scheduler.
 Goals and Loops use workspace-bound navigation routes, so goal detail can return to the combined list and section
 navigation restores within the same workspace.

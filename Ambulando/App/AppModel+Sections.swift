@@ -24,7 +24,10 @@ enum AppMode: String, CaseIterable, Codable {
 
     /// A saved section from any build. Builds 3–8 had an Inbox tab; Deck's Inbox card replaces it.
     init(stored: String?) {
-        if stored == "inbox" { self = .deck } else { self = stored.flatMap(AppMode.init(rawValue:)) ?? .chat }
+        switch stored {
+        case "inbox", "reminders": self = .deck
+        default: self = stored.flatMap(AppMode.init(rawValue:)) ?? .chat
+        }
     }
 
     var title: String {

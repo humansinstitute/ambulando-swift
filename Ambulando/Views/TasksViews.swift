@@ -205,13 +205,12 @@ struct TasksView: View {
                             context: WorkContext(scopeId: row.task.scopeId, channelId: row.task.channelId), parentTaskId: row.id, parentChannelId: row.task.channelId)
         }
         .refreshable { model.openTasks(workspace, scopeId: scopeId, force: true) }
-        .task(id: model.tasksPath.first == .reminders(workspaceId: workspace.id) ? nil : model.context) {
-            // The navigation root may mount underneath Note to Self. It must not start a workspace task scan.
-            guard model.mode == .tasks, model.tasksPath.first != .reminders(workspaceId: workspace.id) else { snapshot.stop(); return }
+        .task(id: model.context) {
+            guard model.mode == .tasks else { snapshot.stop(); return }
             start(); model.openTasks(workspace, scopeId: scopeId)
         }
         .onChange(of: model.identity) { _, state in
-            if case .unlocked = state, model.mode == .tasks, model.tasksPath.first != .reminders(workspaceId: workspace.id) {
+            if case .unlocked = state, model.mode == .tasks {
                 model.openTasks(workspace, scopeId: scopeId)
             }
         }

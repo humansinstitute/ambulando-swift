@@ -773,22 +773,10 @@ struct WorkspacePeerLinks: View {
     @Environment(AppModel.self) private var model
     var body: some View {
         #if os(macOS)
-        SidebarShortcut(title: "Reminders", selected: model.remindersSelected, identifier: "sidebar.reminders") {
-            Image(systemName: "bookmark")
-        } action: { model.showReminders() }
         SidebarShortcut(title: "Routines", selected: model.loopsSelected, identifier: "sidebar.loops") {
             Image(systemName: "repeat")
         } action: { model.openLoops() }
         #else
-        Button { model.showReminders() } label: {
-            Label("Reminders", systemImage: "bookmark")
-                .font(.amb(.subheadline).weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading).padding(.horizontal, 10)
-        }
-        .buttonStyle(.plain)
-        .background(model.remindersSelected ? Amb.selectedFill : Color.clear, in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-        .accessibilityAddTraits(model.remindersSelected ? .isSelected : [])
-        .accessibilityIdentifier("sidebar.reminders")
         Button { model.openLoops() } label: {
             Label("Routines", systemImage: "repeat")
                 .font(.amb(.subheadline).weight(.semibold))

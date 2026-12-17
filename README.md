@@ -39,9 +39,9 @@ every page, and late cancelled or revoked responses cannot restore removed files
 Pushed source is separate from installation and live testing on Pete’s MacBook. Physical iPhone delivery remains a
 nightly parity gap; shared-source compile checks do not establish device delivery.
 
-# Personal Reminders (Mac source build 175)
+# Personal tasks
 
-**Reminders** opens a lightweight list of the current human's existing Note to Self channel tasks, including unassigned and all normal open states. Show completed reveals Done tasks. Entry refreshes only that channel, reuses successful reads for 60 seconds, and preserves the sidebar context. Original task details, completion and scheduling remain intact. See [Reminders](docs/reminders.md) for the navigation regression and access/cache boundaries. Pushed source is separate from installation and live verification on Pete's MacBook; iPhone/Web parity remains unvalidated.
+[Reminders is retired](docs/reminders.md) on Mac and iPhone. Previously saved tasks remain in the existing Note to Self conversation. Use Get it done to create a task from a message.
 
 # Ambulando for iPhone and Mac (native)
 

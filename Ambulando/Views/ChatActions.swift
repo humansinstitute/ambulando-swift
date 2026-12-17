@@ -48,7 +48,6 @@ struct MessageCell: View, Equatable {
         guard !message.deleted, pendingDelete == nil, pendingEdit == nil else { return nil }
         return MessageDisplayCache.shared.display(message).routineRun
     }
-    @State private var reminding = false
     @State private var tagging = false
     @State private var autopilot: URL?
     @Environment(\.openURL) private var openURL
@@ -151,7 +150,6 @@ struct MessageCell: View, Equatable {
         .sheet(item: $linkedRun) { link in
             LinkedRoutineRun(link: link, boundary: model.selectedWorkspaceBoundary).environment(model)
         }
-        .sheet(isPresented: $reminding) { ReminderSheet(message: message, workspace: workspace, title: threadTitle) }
         .sheet(isPresented: $gettingItDone) { GetItDoneSheet(message: message, workspace: workspace) }
         .confirmationDialog("Delete this message for everyone?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
@@ -174,8 +172,6 @@ struct MessageCell: View, Equatable {
         } label: { Label("React", systemImage: "face.smiling") }
             .accessibilityIdentifier("message.react") }
         if !message.deleted {
-            Button { reminding = true } label: { Label("Remind me", systemImage: "bookmark") }
-                .accessibilityIdentifier("message.remind")
             Button { gettingItDone = true } label: { Label("Get it done", systemImage: "checkmark.circle") }
                 .accessibilityIdentifier("message.getitdone")
         }
@@ -272,7 +268,6 @@ struct MessageCell: View, Equatable {
             items.append(NativeMessageAction("Edit Routine", "pencil") { RoutineMessageActions.open(link, model: model, edit: true) })
         }
         if !message.deleted {
-            items.append(NativeMessageAction("Remind me", "bookmark") { reminding = true })
             items.append(NativeMessageAction("Get it done", "checkmark.circle") { gettingItDone = true })
         }
         if message.threadId != nil && !message.deleted {
