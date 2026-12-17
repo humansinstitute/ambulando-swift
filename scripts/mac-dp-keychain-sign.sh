@@ -641,10 +641,40 @@ dpk_verify_non_dpk_bundle() {
     return 0
 }
 
+# Capture before the runtime's find loop replaces stdin with a filename pipe.
+mac_sign_terminal=0
+[[ -t 0 ]] && mac_sign_terminal=1
+
+_mac_sign_recover() (
+    unsetopt multios
+    local answer manager unlock=0
+    [[ $mac_sign_terminal == 1 && -z ${CI:-} ]] || return 1
+    exec </dev/tty >/dev/tty 2>&1 || return 1
+    manager=$(/bin/launchctl managername 2>/dev/null) || manager=""
+    if [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-} ||
+          ( -n $manager && $manager != Aqua ) ]]; then
+        print "This session may lack signing access. Only macOS security should ask for a password."
+        print -n "Unlock the login keychain with /usr/bin/security and retry this signature? [y/N] "
+        unlock=1
+    else
+        print "If locked, unlock the signing keychain in Keychain Access. Never type a password here."
+        print -n "Retry the same signature now? [y/N] "
+    fi
+    # Consume the whole confirmation line before handing the terminal to security.
+    IFS= read -r -t 120 answer || return 1
+    [[ ${(L)answer} == y || ${(L)answer} == yes ]] || return 1
+    if (( unlock )); then
+        /usr/bin/security unlock-keychain "$HOME/Library/Keychains/login.keychain-db" || {
+            print -u2 "Login keychain unlock failed."
+            return 1
+        }
+    fi
+)
+
 # A listed certificate does not prove this session can use its private key.
 # Keep the target and options identical on every Security retry.
 mac_sign() {
-    local signer=${argv[-2]} output rc attempt answer
+    local signer=${argv[-2]} output rc attempt diagnostic
     for attempt in 1 2 3; do
         if output=$(codesign "$@" 2>&1); then
             [[ -z $output ]] || print -u2 -r -- "$output"
@@ -654,7 +684,14 @@ mac_sign() {
         fi
         print -u2 -r -- "$output"
         [[ $signer != - ]] || return "$rc"
-        if [[ $output == *": errSecInternalComponent" || $output == *errSecInteractionNotAllowed* ]]; then
+        diagnostic=${output##*$'\n'}
+        diagnostic=${diagnostic#"$argv[-1]: "}
+        if [[ ${(L)diagnostic} == *timestamp* || ${(L)diagnostic} == *"time stamp"* ]]; then
+            print -u2 "Signing timestamp failed. Check connectivity to Apple's timestamp service."
+            return "$rc"
+        fi
+        if [[ $output == *": errSecInternalComponent" || $output == *errSecInteractionNotAllowed* ||
+              $diagnostic == *-25308* || ${(L)output} == *"user interaction is not allowed"* ]]; then
             if (( attempt == 1 )); then
                 print -u2 "Retrying codesign once with the same identity ($signer)."
                 sleep 2
@@ -662,18 +699,11 @@ mac_sign() {
             fi
             print -u2 "macOS may need keychain interaction. Check the matching private key in Keychain Access → My Certificates."
             print -u2 "Use Terminal in the unlocked Mac desktop session. SSH and background sessions may lack access."
-            # Keep the staged build while the builder restores access in macOS.
-            # Never read credentials or wait for input in unattended builds.
-            if (( attempt == 2 )) && [[ -t 0 && -t 2 && -z ${CI:-} ]]; then
-                print -u2 "If locked, unlock the signing keychain in Keychain Access. Never type a password here."
-                if read -q -t 120 -u 0 'answer?Retry the same signature now? [y/N] '; then
-                    print -u2
-                    continue
-                fi
-                print -u2
+            if (( attempt == 2 )) && _mac_sign_recover; then
+                continue
             fi
         fi
-        print -u2 "Signing failed with $signer. Check the matching private key and Developer ID timestamp connectivity. Test with ./scripts/mac-install.sh --check-signing."
+        print -u2 "Signing failed with $signer. Check the matching private key. Test with ./scripts/mac-install.sh --check-signing."
         return "$rc"
     done
 }

@@ -770,26 +770,8 @@ run --check-signing
 check "no false pass for ad-hoc" [ $RC -ne 0 ]
 
 # Drive a separate PTY with a fake signer. No real keychain or terminal is used.
-for choice in y n; do
-    start "interactive-retry-$choice"
-    OUT=$( (sleep 0.3; print "$choice"; sleep 0.2) | env -u CI /usr/bin/script -q /dev/null /bin/zsh -c '
-        source "$1"
-        sleep() { :; }
-        codesign() {
-            print -r -- "$*" >> "$2.calls"
-            [[ $(wc -l < "$2.calls") -ge 3 ]] && return 0
-            print -u2 "probe: errSecInternalComponent"
-            return 1
-        }
-        mac_sign --sign "$2" probe && print recovered
-    ' _ "$ROOT/scripts/mac-dp-keychain-sign.sh" "$T/signer")
-    check "offers one retry" has "Retry the same signature"
-    expected=2
-    [[ $choice == y ]] && expected=3
-    check "honours choice" [ "$(wc -l < "$T/signer.calls")" -eq $expected ]
-    check "same arguments" [ "$(sort -u "$T/signer.calls" | wc -l)" -eq 1 ]
-    if [[ $choice == y ]]; then check "resumes" has recovered; else check "stops" not has recovered; fi
-done
+start interactive-signing-recovery
+check "terminal consent, native unlock and exact retry" /bin/zsh "$REPO/scripts/tests/mac-sign-recovery-test.sh"
 
 # 9b. Explicit ad-hoc signing (AMBULANDO_SIGN_IDENTITY=-): works for install, fails with --require-dp-keychain or explicit profiles.
 start explicit-ad-hoc-install-succeeds STUB_IDENTITIES=devid AMBULANDO_SIGN_IDENTITY=-

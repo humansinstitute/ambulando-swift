@@ -189,21 +189,29 @@ a certificate and uses the normal profile selection. The separate `--preflight`
 requires all three provisioning profiles. Developer ID needs network access for
 Apple’s secure timestamp.
 
-If macOS reports `errSecInternalComponent` or `errSecInteractionNotAllowed`, the
-installer retries once after two seconds. If that fails in an interactive terminal,
-it gives you two minutes to check **Keychain Access → My Certificates**. Confirm
-the certificate has a matching private key and unlock its keychain there if needed.
-Type only **y** at the retry prompt to repeat the failed signature once and continue
-the same build. Never enter a password in the installer. Declining, timing out or
-failing again stops the install. CI and redirected input or stderr skip the prompt.
+For `errSecInternalComponent`, `errSecInteractionNotAllowed` or `-25308`, the
+installer retries once after two seconds. If access still fails, you have two
+minutes to respond in the terminal. Press **Return** to decline.
 
-If Console shows `SecKeyCreateSignature failed` with `-25308`, macOS could not
-perform the required keychain interaction. SSH and background sessions can see a
-certificate without being able to use its key. Try the signing check from Terminal
-on the Mac desktop. The installer keeps the same identity and timestamp options
-on retry and leaves keychain permissions alone. A failed identity lookup stops
-the build. If no certificate is visible, automatic ad-hoc signing cannot replace
-a certificate-signed install.
+- **SSH or a non-Aqua session** (including Background) can list a certificate
+  while macOS blocks its private key. Type **yes** and press **Return** to let
+  `/usr/bin/security unlock-keychain` unlock your login keychain. Enter your
+  password only at the native tool's prompt. Its input and output go directly
+  to the controlling terminal, even with `2>&1 | tee`.
+- **Mac desktop (Aqua)** users can check the matching private key under
+  **Keychain Access → My Certificates**, unlock the keychain there if needed,
+  then type **y** and press **Return** to retry.
+
+After consent and any required unlock, the installer repeats the exact signing
+command once and continues the same build on success. Declining, timing out,
+a failed unlock or another signing failure stops the install. CI and redirected
+stdin skip the prompt. If access still fails, try `--check-signing` in Terminal
+on the unlocked Mac desktop. Unlocking cannot grant missing private key
+permissions. The installer leaves those permissions unchanged. For timestamp
+errors, check connectivity to Apple's timestamp service.
+
+A failed identity lookup stops the build. If no certificate is visible,
+automatic ad-hoc signing cannot replace a certificate-signed install.
 
 After interrupted signing, the next build clears invalid generated Agent Host and Routine bundles
 from its Release product before Xcode signs it. The staging step recreates both bundles.
