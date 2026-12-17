@@ -582,6 +582,9 @@ public final class LocalAgentDatabase: @unchecked Sendable {
                 "UPDATE side_effect_journal SET status=?, result=?, updated_at=? WHERE id=?",
                 [status, SecretRedactor.redact(result), now, id]
             )
+            guard sqlite3_changes(db) == 1 else {
+                throw LocalAgentError.message("Could not confirm side effect journal update.")
+            }
         }
     }
 

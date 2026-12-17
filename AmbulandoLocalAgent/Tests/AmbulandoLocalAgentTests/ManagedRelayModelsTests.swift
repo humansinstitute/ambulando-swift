@@ -4,6 +4,18 @@ import XCTest
 /// Fixtures mirror ambulando-web `docs/contracts/ai-service-v1.md` §3/§6 and `services/ai/src` `account` and `grant_json`
 /// (read at ambulando-web d36edba). They are contract fixtures, not a live relay response.
 final class ManagedRelayModelsTests: XCTestCase {
+    func testRetryFrameRequiresCommittedRejection() throws {
+        let db = try LocalAgentDatabase(path: ":memory:")
+        func frame(_ call: String) throws -> [String: Any] {
+            try ManagedResponseJournal.failureFrame(id: 12, call: call, status: 429,
+                                                     code: "rate_limited", message: "Rate limited", db: db)
+        }
+        XCTAssertThrowsError(try frame("missing"))
+        let call = try db.recordSideEffectIntent(jobId: "job", bindingId: "binding", operationKey: "post", digest: "digest")
+        XCTAssertEqual(try frame(call)["status"] as? Int, 429)
+        XCTAssertEqual(try db.listSideEffects(status: "rejected").map(\.id), [call])
+    }
+
     func testRateLimitJournalRequiresMatchingAuthenticatedResponse() throws {
         XCTAssertEqual(ManagedResponseJournal.rejectionStatus(429), "rejected")
         XCTAssertEqual(ManagedResponseJournal.rejectionStatus(503), "uncertain")

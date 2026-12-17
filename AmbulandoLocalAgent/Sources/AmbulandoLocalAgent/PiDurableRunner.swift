@@ -9,6 +9,15 @@ struct ManagedResponseJournal {
         [400, 402, 403, 429].contains(status) ? "rejected" : "uncertain"
     }
 
+    // A 429 frame authorizes a retry. Never release it before the write commits.
+    static func failureFrame(id: Int, call: String?, status: Int, code: String, message: String,
+                             db: LocalAgentDatabase) throws -> [String: Any] {
+        if let call {
+            try db.updateSideEffect(id: call, status: rejectionStatus(status), result: "\(status) \(code)")
+        }
+        return ["t": "gw_error", "id": id, "status": status, "code": code, "message": message]
+    }
+
     mutating func received(id: Int, call: String, status: Int, encrypted: Bool, db: LocalAgentDatabase) throws {
         try db.updateSideEffect(id: call, status: "uncertain", result: "HTTP \(status)")
         if encrypted && ((200...299).contains(status) || status == 429) {
@@ -377,8 +386,15 @@ public actor PiDurableRunner {
                 _ = proc.send(String(decoding: startData, as: UTF8.self))
 
             case "managed_rejected":
-                if let id = frame["id"] as? Int {
-                    _ = try pendingVerification.confirm(id: id, rejected: true, db: db)
+                do {
+                    guard let id = frame["id"] as? Int,
+                          try pendingVerification.confirm(id: id, rejected: true, db: db) else {
+                        throw LocalAgentError.message("Unconfirmed managed relay rejection.")
+                    }
+                } catch {
+                    // Stop before consuming any queued retry from this worker.
+                    _ = await proc.terminate(grace: 1)
+                    throw error
                 }
             case "managed_verified":
                 if let id = frame["id"] as? Int, try pendingVerification.confirm(id: id, rejected: false, db: db) {
@@ -682,11 +698,8 @@ public actor PiDurableRunner {
                     code = parsed?.error ?? "upstream_http_\(http.statusCode)"
                     message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
                 }
-                if let journalId {
-                    let state = ManagedResponseJournal.rejectionStatus(http.statusCode)
-                    try? db.updateSideEffect(id: journalId, status: state, result: "\(http.statusCode) \(code)")
-                }
-                var failure: [String: Any] = ["t": "gw_error", "id": reqId, "status": http.statusCode, "code": code, "message": message]
+                var failure = try ManagedResponseJournal.failureFrame(
+                    id: reqId, call: journalId, status: http.statusCode, code: code, message: message, db: db)
                 if managed, http.statusCode == 429, let delay = http.value(forHTTPHeaderField: "Retry-After") {
                     failure["retryAfter"] = delay
                 }
