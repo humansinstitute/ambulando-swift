@@ -648,14 +648,22 @@ mac_sign_terminal=0
 _mac_sign_recover() (
     unsetopt multios
     local answer manager unlock=0
-    [[ $mac_sign_terminal == 1 && -z ${CI:-} ]] || return 1
-    exec </dev/tty >/dev/tty 2>&1 || return 1
     manager=$(/bin/launchctl managername 2>/dev/null) || manager=""
     if [[ -n ${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-} ||
           ( -n $manager && $manager != Aqua ) ]]; then
+        unlock=1
+        print -u2 "SSH or non-Aqua session detected. Retry from an interactive login shell or the unlocked Mac desktop."
+    else
+        print -u2 "Check signing access in Terminal on the unlocked Mac desktop."
+    fi
+    if [[ $mac_sign_terminal != 1 || -n ${CI:-} ]]; then
+        print -u2 "No unlock attempted. Noninteractive builds need signing access before startup."
+        return 1
+    fi
+    exec </dev/tty >/dev/tty 2>&1 || return 1
+    if (( unlock )); then
         print "This session may lack signing access. Only macOS security should ask for a password."
         print -n "Unlock the login keychain with /usr/bin/security and retry this signature? [y/N] "
-        unlock=1
     else
         print "If locked, unlock the signing keychain in Keychain Access. Never type a password here."
         print -n "Retry the same signature now? [y/N] "
@@ -690,22 +698,29 @@ mac_sign() {
             print -u2 "Signing timestamp failed. Check connectivity to Apple's timestamp service."
             return "$rc"
         fi
-        if [[ $output == *": errSecInternalComponent" || $output == *errSecInteractionNotAllowed* ||
-              $diagnostic == *-25308* || ${(L)output} == *"user interaction is not allowed"* ]]; then
-            if (( attempt == 1 )); then
-                print -u2 "Retrying codesign once with the same identity ($signer)."
-                sleep 2
-                continue
+        if [[ $output == *errSecInteractionNotAllowed* || $diagnostic == *-25308* ||
+              ${(L)output} == *"user interaction is not allowed"* ]]; then
+            # An explicit interaction denial cannot be answered in batch mode.
+            if [[ $mac_sign_terminal != 1 || -n ${CI:-} ]]; then
+                _mac_sign_recover || true
+                break
             fi
-            print -u2 "macOS may need keychain interaction. Check the matching private key in Keychain Access → My Certificates."
-            print -u2 "Use Terminal in the unlocked Mac desktop session. SSH and background sessions may lack access."
-            if (( attempt == 2 )) && _mac_sign_recover; then
-                continue
-            fi
+        elif [[ $output != *": errSecInternalComponent" ]]; then
+            break
         fi
-        print -u2 "Signing failed with $signer. Check the matching private key. Test with ./scripts/mac-install.sh --check-signing."
-        return "$rc"
+        if (( attempt == 1 )); then
+            print -u2 "Retrying codesign once with the same identity ($signer)."
+            sleep 2
+            continue
+        fi
+        print -u2 "macOS may need keychain interaction. Check the matching private key in Keychain Access → My Certificates."
+        if (( attempt == 2 )) && _mac_sign_recover; then
+            continue
+        fi
+        break
     done
+    print -u2 "Signing failed with $signer. Check the matching private key. Test with ./scripts/mac-install.sh --check-signing."
+    return "$rc"
 }
 
 mac_probe_signing() (

@@ -205,7 +205,9 @@ minutes to respond in the terminal. Press **Return** to decline.
 After consent and any required unlock, the installer repeats the exact signing
 command once and continues the same build on success. Declining, timing out,
 a failed unlock or another signing failure stops the install. CI and redirected
-stdin skip the prompt. If access still fails, try `--check-signing` in Terminal
+stdin skip the prompt and fail immediately on explicit interaction denials.
+The generic internal error still gets one automatic retry in case it was transient.
+If access still fails, try `--check-signing` in Terminal
 on the unlocked Mac desktop. Unlocking cannot grant missing private key
 permissions. The installer leaves those permissions unchanged. For timestamp
 errors, check connectivity to Apple's timestamp service.

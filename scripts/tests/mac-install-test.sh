@@ -118,7 +118,8 @@ setup() {
     ROOT=$T/repo BIN=$T/bin
     mkdir -p "$ROOT/scripts" "$ROOT/Config" "$ROOT/Ambulando.xcodeproj" "$BIN" "$T/home" "$T/Applications" "$T/cs-meta"
     cp "$REPO/scripts/mac-install.sh" "$ROOT/scripts/"
-    cp "$REPO/scripts/mac-dp-keychain-sign.sh" "$ROOT/scripts/"
+    # No test fixture may invoke the native login-keychain prompt.
+    sed 's|/usr/bin/security|/usr/bin/false|g' "$REPO/scripts/mac-dp-keychain-sign.sh" > "$ROOT/scripts/mac-dp-keychain-sign.sh"
     print '<plist version="1.0"><dict/></plist>' > "$ROOT/Config/AmbulandoMac.entitlements"
     print '<plist version="1.0"><dict/></plist>' > "$ROOT/Config/LocalAgentHost.entitlements"
     : > "$T/calls"; : > "$T/procs"; : > "$T/mdfind"
@@ -389,7 +390,7 @@ enable_valid_dpk() {
 # Runs the installer in the current case: run [args...]; sets OUT and RC.
 run() {
     OUT=$(cd "$T" && env -i PATH=$BIN:/usr/bin:/bin:/usr/sbin HOME=$T/home TMPDIR=$T AMBULANDO_INSTALL_DIR=$T/Applications \
-        ${STUB_ENV[@]} zsh "$ROOT/scripts/mac-install.sh" "$@" 2>&1)
+        ${STUB_ENV[@]} zsh "$ROOT/scripts/mac-install.sh" "$@" </dev/null 2>&1)
     RC=$?
 }
 
