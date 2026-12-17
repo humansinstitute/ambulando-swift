@@ -13,6 +13,9 @@ public struct RoutineLaunch: Codable, Sendable {
     let sourceSubject: String?
     let sourceVersion: String?
     var slot: Date?
+    public var scopeID: String?
+    public var postToChat: Bool?
+    public var outputStepID: String?
     public var children: [RoutineLaunch] = []
 
     public init(origin: String, service: String, workspace: String, app: String, channel: String,
@@ -100,6 +103,7 @@ struct RoutineFrame: Codable {
     var timestamp: Int64?
     var nonce: String?
     var signature: Data?
+    var failure: String?
     var output: Data?
 }
 
@@ -165,8 +169,12 @@ extension LocalAgentRegistry {
                         let frame = try pipe.read()
                         Task {
                             defer { close(fd); slots.signal() }
-                            let output = try? await self.handleRoutine(frame, desktop: desktop, pipe: pipe)
-                            try? pipe.write(.init(output: output))
+                            do {
+                                let output = try await self.handleRoutine(frame, desktop: desktop, pipe: pipe)
+                                try pipe.write(.init(output: output))
+                            } catch {
+                                try? pipe.write(.init(failure: RoutineLaunchFailure.describe(error)))
+                            }
                         }
                     } catch { close(fd); slots.signal() }
                 }
@@ -205,6 +213,14 @@ extension LocalAgentRegistry {
     private func prepareRoutine(_ request: RoutineLaunch, pipe: RoutinePipe?) async throws -> (ManualRoutine, RoutineLedger) {
         let scope = request.scope
         let plan = try request.validate()
+        let delivery = try RoutineDelivery(request, plan: plan)
+        let (engine, binding, device, current, ledger) = try await connectLedger(scope, pipe: pipe)
+        return try await buildRunner(request, pipe: pipe, plan: plan, delivery: delivery, engine: engine,
+                                     binding: binding, device: device, current: current, ledger: ledger)
+    }
+
+    private func connectLedger(_ scope: RoutineAuthority, pipe: RoutinePipe?, deliveryOnly: Bool = false) async throws ->
+        (LocalAgentHostEngine, WorkspaceEnrollmentBinding, RoutineMachine?, @Sendable () throws -> Bool, RoutineLedger) {
         let matches = engines.values.filter { $0.identity.npub == scope.executor }
         guard matches.count == 1, let engine = matches.first else { throw RoutineError.unsupportedAuthority }
         let bindings = try engine.db.listBindings().filter {
@@ -224,12 +240,13 @@ extension LocalAgentRegistry {
             }
         }
         guard try current() else { throw RoutineError.unsupportedAuthority }
-        let prover: any InstallationProver & Sendable
+        let prover: (any InstallationProver & Sendable)?
         if scope.suite == RoutineMachine.suite {
             let machine = try RoutineMachine(store: secretStore)
             guard machine.publicKey == scope.installation else { throw RoutineError.unsupportedAuthority }
             prover = machine
-        } else if let pipe { prover = pipe }
+        } else if deliveryOnly && scope.suite == InstallationChallenge.suite { prover = nil }
+        else if let pipe { prover = pipe }
         else { throw RoutineError.unsupportedAuthority }
         let device = scope.workspaceDevice == true ? prover as? RoutineMachine : nil
         let actor: String
@@ -242,7 +259,7 @@ extension LocalAgentRegistry {
         }
         let ledger = await engine.nstackClient.ledger(scope, executorID: actor, binding: binding, device: device, current: current) {
             consent, head, inline in
-            guard try current(), consent.scope == scope else { throw RoutineError.unsupportedAuthority }
+            guard !deliveryOnly, let prover, try current(), consent.scope == scope else { throw RoutineError.unsupportedAuthority }
             if let device {
                 return try RoutineAuthentication(scope: scope, head: head).authorize(
                     consent.operation, occurrence: consent.occurrence, requested: scope, inline: inline,
@@ -252,6 +269,29 @@ extension LocalAgentRegistry {
             return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
+        return (engine, binding, device, current, ledger)
+    }
+
+    func retryDeliveries() async {
+        while !Task.isCancelled {
+            if let items = try? await DeliveryOutbox.shared.pending(secretStore) {
+                for item in items {
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let ledger = try await connectLedger(item.scope, pipe: nil, deliveryOnly: true).4
+                        try await DeliveryOutbox.shared.flush(item, ledger: ledger, store: secretStore)
+                    } catch { continue }
+                }
+            }
+            try? await Task.sleep(for: .seconds(60))
+        }
+    }
+
+    private func buildRunner(_ request: RoutineLaunch, pipe: RoutinePipe?, plan: RoutinePlan,
+                             delivery: RoutineDelivery, engine: LocalAgentHostEngine, binding: WorkspaceEnrollmentBinding,
+                             device: RoutineMachine?, current: @escaping @Sendable () throws -> Bool,
+                             ledger: RoutineLedger) async throws -> (ManualRoutine, RoutineLedger) {
+        let scope = request.scope
         do {
             // Workspace pause/resume (from any client) governs host schedules. Only an
             // authoritative "active" row lets any occurrence start.
@@ -291,13 +331,15 @@ extension LocalAgentRegistry {
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
             return request.review
-        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence in
+        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope in
             guard try current() else { throw RoutineError.unsupportedAuthority }
             if step.provider == "apple_on_device" { return try await restrictedRoutineAgent(step.prompt, data) }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
-                                                        routineScope: scope, stepKey: step.key, occurrence: occurrence)
+                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence)
         })
+        let journal = try pipe != nil && request.trigger == "manual" ? AttemptJournal(root: hostRoot, scope: scope) : nil
+        await driver.configure(delivery: delivery, store: secretStore, journal: journal)
         let runner = ManualRoutine(pool: capacity, driver: driver, scope: scope, localDevice: scope.binding)
         return (runner, ledger)
     }
@@ -382,7 +424,9 @@ public enum AgentRoutineSetup {
             try AgentKeyChannel.authenticate(fd, expected: host)
             let pipe = RoutinePipe(fd: fd)
             try pipe.write(frame)
-            guard let output = try pipe.read().output else { throw RoutineError.writeUnconfirmed }
+            let reply = try pipe.read()
+            if let failure = reply.failure { throw RoutineLaunchFailure(message: failure) }
+            guard let output = reply.output else { throw RoutineError.writeUnconfirmed }
             return output
         }
         return try await withTaskCancellationHandler {
@@ -446,7 +490,10 @@ public enum AgentRoutineSetup {
     }
 
     public static func execute(_ request: RoutineLaunch) async throws -> Data {
-        _ = try request.graph()
-        return try await exchange(.init(request: request))
+        let journal = try AttemptJournal(root: AttemptJournal.root(), scope: request.scope)
+        return try await journal.perform(request.source) {
+            _ = try request.graph()
+            return try await exchange(.init(request: request))
+        }
     }
 }

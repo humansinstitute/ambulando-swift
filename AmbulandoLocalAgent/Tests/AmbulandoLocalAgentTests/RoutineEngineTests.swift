@@ -522,11 +522,15 @@ private actor LedgerFixture {
     let scope: RoutineAuthority
     let executor: String
     let occurrence = id()
+    let admittedScope: String
     var assignment = id(), claim: String?, completion: String?
     var admission: RoutineObject?
     var stored: RoutineObject?
+    var messages = Set<String>()
+    var deliveries = 0
     var claims = 0
-    init(_ authority: RoutineAuthority) {
+    init(_ authority: RoutineAuthority, scopeID: String = id()) {
+        admittedScope = scopeID
         scope = authority
         executor = authority.workspaceDevice == true ? authority.binding : id()
     }
@@ -553,13 +557,23 @@ private actor LedgerFixture {
             intent["occurrence_id"] = occurrence
             value = ["head": ["id": completion ?? claim ?? assignment, "intent": intent,
                 "expires_at": ISO8601DateFormatter().string(from: expiry)] as RoutineObject]
-        case .admit(let trigger, _, _):
+        case .deliver(let requested):
+            XCTAssertEqual(requested, occurrence)
+            XCTAssertEqual(request["action"] as? String, "deliver")
+            XCTAssertNotNil(completion)
+            XCTAssertNotNil(stored?["delivery"])
+            deliveries += 1
+            messages.insert(requested)
+            if deliveries == 1 { throw URLError(.networkConnectionLost) }
+            value = ["message_id": occurrence]
+        case .admit(let trigger, _, _, _):
             XCTAssertTrue(url.path.hasSuffix("/execution/admission"))
             var row = request
             row["workspace_id"] = scope.workspace
             row["app_npub"] = scope.app
             row["decision_id"] = scope.decision
             row["occurrence_id"] = occurrence
+            row["scope_id"] = admittedScope
             row["kind"] = trigger
             if let admission {
                 guard try routineJSON(admission) == routineJSON(row) else { throw RoutineError.unsupportedAuthority }
@@ -641,7 +655,7 @@ extension RoutineEngineTests {
         }
         let output = try await run()
         XCTAssertEqual(String(decoding: output, as: UTF8.self), #"{"answer":"HELLO"}"#)
-        do { _ = try await run(); XCTFail("replayed") } catch RoutineError.staleVersion {}
+        do { _ = try await run(); XCTFail("replayed") } catch let error as RoutineLaunchFailure { XCTAssertTrue(error.message.contains("already exists")) }
         let claims = await server.claims
         XCTAssertEqual(claims, 1)
         XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))
@@ -729,6 +743,10 @@ extension RoutineEngineTests {
                 provider: "apple_on_device", agent: { _, _ in
                     try routineAgentResult(Data(#"{"result":"Hello","data":"hello"}"#.utf8))
                 })
+            var scheduled = saved.request
+            scheduled.trigger = "schedule"
+            scheduled.slot = slot
+            await driver.configure(delivery: try RoutineDelivery(scheduled, plan: plan), store: reopened, journal: nil)
             return try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
                 localDevice: device, fx: signedWorker()).run(edition: edition, occurrence: source, inputs: Data("{}".utf8), scheduledAt: slot)
         }
@@ -737,6 +755,11 @@ extension RoutineEngineTests {
         do { _ = try await run(); XCTFail("replayed") } catch ScheduleRecovery.completed {}
         let receipt = try await ledger.read(.read(server.occurrence))
         XCTAssertNotNil(receipt["completion"])
+        let terminal = try XCTUnwrap(receipt["result"] as? RoutineObject)
+        let steps = try XCTUnwrap(terminal["steps"] as? RoutineObject)
+        let function = try XCTUnwrap(steps["choose"] as? RoutineObject)
+        XCTAssertEqual((terminal["delivery"] as? RoutineObject)?["body"] as? String, function["result"] as? String)
+        XCTAssertEqual(terminal["post_to_chat"] as? Bool, true)
         let claims = await server.claims
         XCTAssertEqual(claims, 1)
         XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))
@@ -975,7 +998,7 @@ extension RoutineEngineTests {
         let reviewer = Fixture(scope: scope)
         let probe = StepProbe()
         let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) {
-            step, agent, inputs, _ in
+            step, agent, inputs, _, _ in
             await probe.enter(step.key, agent: agent, inputs: inputs)
             defer { Task { await probe.leave() } }
             if step.key == "rick" || step.key == "brick" { try await Task.sleep(for: .milliseconds(300)) }
@@ -1036,6 +1059,9 @@ extension RoutineEngineTests {
         XCTAssertEqual((steps["socrates"] as? RoutineObject)?["state"] as? String, "succeeded")
         let failed = try XCTUnwrap(steps["brick"] as? RoutineObject)
         XCTAssertEqual(failed["state"] as? String, "failed")
+        XCTAssertNotNil(failed["started_at"])
+        XCTAssertNotNil(failed["finished_at"])
+        XCTAssertNotNil(failed["inputs"])
         XCTAssertEqual(failed["error"] as? String, "Repository unreadable")
         XCTAssertEqual(failed["agent"] as? String, npub(12))
         XCTAssertNil(steps["ada"], "join never starts after an upstream failure")
@@ -1048,6 +1074,110 @@ extension RoutineEngineTests {
         XCTAssertEqual(cancelled.code, "cancelled")
         struct Long: LocalizedError { var errorDescription: String? { String(repeating: "x", count: 5000) } }
         XCTAssertLessThanOrEqual(RoutineStepFailure.classify(Long(), step: "a").message.count, 1000)
+    }
+
+    func testLocalAgentLaunchAndDeliveryRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = InMemorySecretStore()
+        let machine = try RoutineMachine(store: store)
+        let engine = try LocalAgentHostEngine(privateRoot: root.appendingPathComponent("host"), secretStore: store)
+        try engine.db.setDesiredState(.enabled)
+        let binding = WorkspaceEnrollmentBinding(origin: "https://fixture.invalid", workspaceId: workspace,
+            appNpub: npub(2), agentNpub: engine.identity.npub, trustedAuthors: [npub(3)])
+        try engine.db.saveBinding(binding)
+        let cli = root.appendingPathComponent("fixture-cli")
+        try """
+        #!/bin/sh
+        echo '{"type":"result","result":"Fixture final turn"}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        try await engine.setProviderConfig(.init(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode,
+                                                 cliExecutablePath: cli.path))
+        let scopeID = id()
+        let spec = RoutineDraft(base: nil, name: "Fixture", summary: "Local only", device: device, inputs: [],
+            outputs: ["final": "ask.result"], steps: [
+                .init(key: "ask", title: "Ask", prompt: "Say hello", dependencies: [], permissions: [], inputs: [:])
+            ], manualTriggerExtra: ["scope_id": .string(scopeID), "channel_id": .string(channel)])
+        let plan = try RoutinePlan(spec, channel: channel, agent: engine.identity.npub, proposed: true)
+        var launch = try RoutineLaunch(origin: binding.origin, service: npub(1), workspace: workspace,
+            app: npub(2), channel: channel, owner: npub(3), executor: engine.identity.npub, point: machine.publicKey,
+            fingerprint: machine.fingerprint, routine: plan.routine, binding: device, decision: id(),
+            version: plan.version, grant: plan.version, digest: plan.digest(), creator: id(), reviewer: id(),
+            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id(), workspaceDevice: true)
+        let scope = launch.scope
+        _ = try launch.graph()
+        XCTAssertFalse(try RoutineDelivery(launch, plan: plan).enabled)
+        launch.trigger = "schedule"
+        XCTAssertTrue(try RoutineDelivery(launch, plan: plan).enabled)
+        launch.trigger = "manual"
+        launch.scopeID = id()
+        XCTAssertThrowsError(try RoutineDelivery(launch, plan: plan))
+        launch.scopeID = scopeID
+        launch.postToChat = true
+        let parallel = RoutineDraft(base: nil, name: "Parallel", summary: "Test", device: device, inputs: [],
+            outputs: ["one":"rick.result","two":"brick.result"], steps: Array(branchJoinDraft().steps.dropLast()))
+        let graph = try RoutinePlan(parallel, channel: channel, agent: npub(4), proposed: true)
+        XCTAssertThrowsError(try RoutineDelivery(launch, plan: graph))
+        launch.outputStepID = "socrates"
+        XCTAssertThrowsError(try RoutineDelivery(launch, plan: graph))
+        launch.outputStepID = "brick"
+        XCTAssertEqual(try RoutineDelivery(launch, plan: graph).output, "brick")
+        launch.outputStepID = nil
+        let request = launch
+        let delivery = try RoutineDelivery(request, plan: plan)
+        XCTAssertLessThanOrEqual(try delivery.message(result: String(repeating: "👋", count: 3000), failed: false)["body"]!.utf8.count, 8000)
+        XCTAssertFalse(try delivery.message(result: "private", failed: true)["body"]!.contains("private"))
+        XCTAssertFalse(try delivery.message(result: " ", failed: false)["body"]!.isEmpty)
+        let journal = try AttemptJournal(root: root, scope: scope)
+        let server = LedgerFixture(scope, scopeID: scopeID)
+        let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
+            _ = try machine.request(.query($0), scope: scope)
+            return try await server.query($0)
+        }, transition: { consent, head, inline in
+            let auth = try RoutineAuthentication.offline(scope: scope, head: head).authorize(
+                consent.operation, occurrence: consent.occurrence, requested: scope, inline: inline,
+                installation: machine, executor: { _ in throw RoutineError.unsupportedAuthority },
+                consent: { consent }, currentHead: { head })
+            _ = try machine.request(.transition(auth), scope: scope)
+            return try await server.send(consent, head, inline)
+        })
+        let driver = LedgerRoutineDriver(ledger: ledger, authority: { request.review }) { step, _, data, occurrence, admittedScope in
+            XCTAssertEqual(admittedScope, scopeID)
+            XCTAssertEqual(try journal.list().first?.state, "running")
+            return try await engine.routineAgent(step.prompt, inputs: data, binding: binding, routineScope: scope,
+                                                 scopeID: scopeID, stepKey: step.key, occurrence: occurrence)
+        }
+        await driver.configure(delivery: delivery, store: store, journal: journal)
+        let result = try await journal.perform(request.source) {
+            XCTAssertEqual(try journal.list().first?.state, "starting")
+            return try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
+                localDevice: device).run(edition: request.edition, occurrence: request.source, inputs: request.inputs)
+        }
+        XCTAssertEqual(String(decoding: result, as: UTF8.self), #"{"final":"Fixture final turn"}"#)
+        let reopened = try AttemptJournal(root: root, scope: scope)
+        XCTAssertEqual(try reopened.list().first?.state, "completed")
+        XCTAssertEqual(try reopened.list().first?.occurrenceID, server.occurrence)
+        XCTAssertThrowsError(try reopened.begin(request.source))
+        try journal.begin(id())
+        XCTAssertTrue(try reopened.list().first?.error?.contains("interrupted") == true)
+        XCTAssertTrue(try AttemptJournal(root: root, boundary: [id()]).list().isEmpty)
+        let receipt = try await ledger.read(.read(server.occurrence))
+        let record = try XCTUnwrap(receipt["result"] as? RoutineObject)
+        XCTAssertEqual(record["delivery"] as? [String:String], ["body":"Fixture final turn","scope_id":scopeID])
+        let restarted = DeliveryOutbox()
+        let pending = try await restarted.pending(store)
+        XCTAssertEqual(pending.count, 1)
+        for item in pending { try await restarted.flush(item, ledger: ledger, store: store) }
+        let after = try await restarted.pending(store)
+        XCTAssertTrue(after.isEmpty)
+        let calls = await server.deliveries, messages = await server.messages, claims = await server.claims
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertEqual(claims, 1)
+        do { _ = try await journal.perform(id()) { throw RoutineError.profileUnavailable }; XCTFail() }
+        catch { XCTAssertTrue(error.localizedDescription.contains("profile")) }
+        XCTAssertEqual(try reopened.list().first?.state, "failed")
     }
 
     func testRoutineSessionOutputAcceptsPlainFinalReplies() throws {

@@ -1,0 +1,143 @@
+import Foundation
+import Darwin
+
+public struct RoutineAttempt: Codable, Sendable {
+    public let source: String
+    public var occurrenceID: String?
+    public var state: String
+    public var error: String?
+    public let startedAt: Date
+    public var updatedAt: Date
+}
+
+struct RoutineLaunchFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+
+    static func describe(_ error: Error) -> String {
+        if let failure = error as? Self { return failure.message }
+        if let step = error as? RoutineStepFailure { return String(SecretRedactor.redact(step.localizedDescription).prefix(1000)) }
+        if let routine = error as? RoutineError { return routine.localizedDescription }
+        if error as? ScheduleRecovery == .paused { return "Resume the Routine before running it." }
+        if error is CancellationError { return "Run interrupted. Check Recent Runs before trying again." }
+        return "Check the local agent host and network, then check Recent Runs before retrying."
+    }
+}
+
+// Cross-process journal. Never persist inputs, outputs or signing material here.
+struct AttemptJournal: Sendable {
+    let directory: URL
+
+    static func root() throws -> URL {
+        guard let home = getpwuid(getuid())?.pointee.pw_dir else { throw RoutineError.unsupportedAuthority }
+        return URL(fileURLWithPath: String(cString: home))
+            .appendingPathComponent("Library/Application Support/AmbulandoLocalAgent")
+    }
+
+    init(root: URL, boundary: [String]) throws {
+        directory = root.appendingPathComponent("routine-attempts")
+            .appendingPathComponent(SHA256Hex.of(try JSONEncoder().encode(boundary)))
+    }
+
+    init(root: URL, scope: RoutineAuthority) throws {
+        try self.init(root: root, boundary: [scope.origin, scope.service, scope.workspace, scope.app,
+                                            scope.owner, scope.channel, scope.routine, scope.edition])
+    }
+
+    func file(_ source: String) throws -> URL {
+        guard isLowercaseUUID(source) else { throw RoutineError.invalidMapping }
+        return directory.appendingPathComponent(source).appendingPathExtension("json")
+    }
+
+    func list() throws -> [RoutineAttempt] {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        // A process exit releases the launch lock. An abandoned local attempt must
+        // never be relaunched automatically. Verified server history takes precedence.
+        let lock = try acquire()
+        defer { if let lock { close(lock) } }
+        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+            .map { url in
+                var row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: url))
+                if lock != nil && ["starting", "running"].contains(row.state) {
+                    row.state = "failed"
+                    row.error = "Launch interrupted. Check Recent Runs before trying again."
+                    row.updatedAt = Date()
+                    try JSONEncoder().encode(row).write(to: url, options: .atomic)
+                }
+                return row
+            }
+            .sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private func acquire() throws -> Int32? {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appendingPathComponent(".launch").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw RoutineError.writeUnconfirmed }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        let busy = errno == EWOULDBLOCK
+        close(fd)
+        guard busy else { throw RoutineError.writeUnconfirmed }
+        return nil
+    }
+
+    func begin(_ source: String, failure: String? = nil) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let now = Date()
+        let row = RoutineAttempt(source: source, state: failure == nil ? "starting" : "failed",
+                                 error: failure, startedAt: now, updatedAt: now)
+        let temporary = directory.appendingPathComponent(UUID().uuidString)
+        try JSONEncoder().encode(row).write(to: temporary, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        do { try FileManager.default.linkItem(at: temporary, to: file(source)) }
+        catch CocoaError.fileWriteFileExists {
+            throw RoutineLaunchFailure(message: "This run was already requested. Open Recent Runs.")
+        }
+    }
+
+    func update(_ source: String, _ state: String, occurrence: String? = nil, error: Error? = nil) throws {
+        let url = try file(source)
+        var row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: url))
+        guard row.source == source, ["starting", "running"].contains(row.state) else { return }
+        row.state = state
+        row.updatedAt = Date()
+        row.occurrenceID = occurrence ?? row.occurrenceID
+        row.error = error.map(RoutineLaunchFailure.describe)
+        try JSONEncoder().encode(row).write(to: url, options: .atomic)
+    }
+
+    func perform(_ source: String, operation: @Sendable () async throws -> Data) async throws -> Data {
+        guard let lock = try acquire() else {
+            throw RoutineLaunchFailure(message: "A run is already starting or running. Open Recent Runs.")
+        }
+        defer { close(lock) }
+        try begin(source)
+        do {
+            let value = try await operation()
+            try update(source, "completed")
+            return value
+        } catch {
+            try update(source, "failed", error: error)
+            throw RoutineLaunchFailure(message: RoutineLaunchFailure.describe(error))
+        }
+    }
+}
+
+extension AgentRoutineSetup {
+    public static func recordFailure(origin: String, service: String, workspace: String, app: String,
+                                     owner: String, channel: String, routine: String, version: String,
+                                     source: String, message: String) async throws {
+        let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: [origin, service, workspace, app,
+                                                                               owner, channel, routine, version])
+        do { try journal.begin(source, failure: String(SecretRedactor.redact(message).prefix(1000))) }
+        catch is RoutineLaunchFailure { return } // Existing attempts own their terminal status.
+    }
+
+    public static func attempts(origin: String, service: String, workspace: String, app: String,
+                                owner: String, channel: String, routine: String, version: String) async throws -> [RoutineAttempt] {
+        try AttemptJournal(root: AttemptJournal.root(), boundary: [origin, service, workspace, app,
+                                                                  owner, channel, routine, version]).list()
+    }
+}

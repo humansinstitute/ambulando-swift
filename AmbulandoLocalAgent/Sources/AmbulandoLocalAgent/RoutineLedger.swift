@@ -7,8 +7,8 @@ protocol LedgerAdmission: ManualRoutineDriver {
 /// The executor can only inspect its pinned ledger or request admission.
 /// Assignment, enrolment and device proofs never use this signing path.
 enum LedgerQuery: Sendable {
-    case inspect, binding, pending, read(String)
-    case admit(trigger: String, source: String, inputs: Data)
+    case inspect, binding, pending, read(String), deliver(String)
+    case admit(trigger: String, source: String, inputs: Data, post: Bool? = nil)
 
     func request(_ scope: RoutineAuthority) throws -> (URL, Data) {
         guard let origin = URL(string: scope.origin), origin.scheme == "https",
@@ -32,7 +32,13 @@ enum LedgerQuery: Sendable {
             url.appendPathComponent("admission")
             fields["action"] = "read"
             fields["occurrence_id"] = id
-        case let .admit(trigger, source, inputs):
+        case .deliver(let id):
+            guard isLowercaseUUID(id) else { throw RoutineError.invalidDefinition }
+            url.appendPathComponent("admission")
+            fields["action"] = "deliver"
+            fields["occurrence_id"] = id
+        case let .admit(trigger, source, inputs, post):
+            if let post { fields["post_to_chat"] = post }
             guard ["manual","schedule","nstack_event","routine"].contains(trigger),
                   isLowercaseUUID(source), inputs.count <= 16384,
                   let object = try JSONSerialization.jsonObject(with: inputs) as? RoutineObject
@@ -114,16 +120,20 @@ struct RoutineLedger: Sendable {
         return id
     }
 
-    func admit(trigger: String, source: String, inputs: Data) async throws -> String {
+    func admit(trigger: String, source: String, inputs: Data, post: Bool? = nil) async throws -> (id: String, scopeID: String?) {
         guard case .ready = try await head() else { throw RoutineError.unsupportedAuthority }
         if trigger != "api" {
-            let reply = try await read(.admit(trigger: trigger, source: source, inputs: inputs))
+            let reply = try await read(.admit(trigger: trigger, source: source, inputs: inputs, post: post))
             guard let id = reply["occurrence_id"] as? String,
                   isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
             let receipt = try await read(.read(id))
             guard let row = receipt["admission"] as? RoutineObject,
                   try validate(row, trigger: trigger, source: source, inputs: inputs) == id
             else { throw RoutineError.writeUnconfirmed }
+            if let post, row["post_to_chat"] as? Bool != post { throw RoutineError.unsupportedAuthority }
+            if trigger != "schedule", receipt["completion"] is String || receipt["claim_id"] is String {
+                throw RoutineLaunchFailure(message: "This run already exists. Check Recent Runs.")
+            }
             if trigger == "schedule" {
                 if let event = receipt["completion"] as? String {
                     guard isLowercaseUUID(event), let intent = receipt["intent"] as? RoutineObject,
@@ -136,20 +146,20 @@ struct RoutineLedger: Sendable {
                 }
                 if receipt["claim_id"] is String { throw ScheduleRecovery.fenced }
             }
-            return id
+            return (id, row["scope_id"] as? String)
         }
         // An executor cannot substitute its own identity for the API caller.
         guard let rows = try await read(.pending)["pending"] as? [RoutineObject],
               let row = rows.first(where: { $0["source_id"] as? String == source && $0["kind"] as? String == "api" })
         else { throw RoutineError.unsupportedAuthority }
-        return try validate(row, trigger: trigger, source: source, inputs: inputs)
+        return (try validate(row, trigger: trigger, source: source, inputs: inputs), row["scope_id"] as? String)
     }
 }
 
 /// One instance per run. Intermediate steps stay private until the single
 /// signed completion commits their outputs (or terminal step failure) together.
 actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDriver {
-    typealias StepAgentHandler = @Sendable (RoutineDraft.Step, String, Data, String) async throws -> RoutineResult
+    typealias StepAgentHandler = @Sendable (RoutineDraft.Step, String, Data, String, String?) async throws -> RoutineResult
 
     let ledger: RoutineLedger
     let authority: @Sendable () async throws -> RoutineReview
@@ -165,6 +175,35 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
     private var renewalLoop: Task<Void, Never>?
     private var outputs: [String: RoutineResult] = [:]
     private var stepAgents: [String: String] = [:]
+    private var delivery: RoutineDelivery?
+    private var store: LocalAgentSecretStore?
+    private var journal: AttemptJournal?
+    private var sourceID: String?
+    private var timings = [String: (inputs: Data, start: Date, finish: Date?)]()
+
+    func configure(delivery: RoutineDelivery, store: LocalAgentSecretStore, journal: AttemptJournal?) {
+        self.delivery = delivery
+        self.store = store
+        self.journal = journal
+    }
+
+    func executing(_ step: String, inputs: Data) {
+        timings[step] = (inputs, Date(), nil)
+    }
+
+    func finished(_ step: String) { timings[step]?.finish = Date() }
+
+    private func trace(_ key: String, compact: Bool) throws -> RoutineObject {
+        guard let timing = timings[key] else { return [:] }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var entry: RoutineObject = ["started_at": formatter.string(from: timing.start),
+                                    "finished_at": formatter.string(from: timing.finish ?? Date())]
+        if compact { entry["inputs_omitted"] = true }
+        else { entry["inputs"] = try JSONSerialization.jsonObject(with: timing.inputs) }
+        return entry
+    }
+
     private var started = false
     private var ended = false
 
@@ -229,7 +268,16 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
     private func reserve(_ kind: String, _ source: String, _ inputs: Data) async throws -> String {
         guard !started, !ended else { throw RoutineError.unsupportedAuthority }
         started = true
-        let id = try await ledger.admit(trigger: kind, source: source, inputs: inputs)
+        sourceID = source
+        let direct = kind == "manual" || kind == "schedule"
+        if !direct { delivery = nil; journal = nil }
+        let (id, scopeID) = try await ledger.admit(trigger: kind, source: source, inputs: inputs, post: delivery?.enabled)
+        if delivery != nil {
+            guard let scopeID, isLowercaseUUID(scopeID), delivery?.scopeID == nil || delivery?.scopeID == scopeID
+            else { throw RoutineError.staleVersion }
+            delivery?.scopeID = scopeID
+        }
+        try journal?.update(source, "starting", occurrence: id)
         occurrence = id
         return id
     }
@@ -268,6 +316,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         defer { claiming = nil }
         let active = try await task.value
         lease = active
+        if let sourceID { try journal?.update(sourceID, "running", occurrence: occurrence) }
         startLeaseHeartbeat()
         return active
     }
@@ -342,7 +391,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         else { throw RoutineError.unsupportedAuthority }
         stepAgents[step.key] = agent
         if let stepAgent {
-            return try await stepAgent(step, agent, inputs, occurrence)
+            return try await stepAgent(step, agent, inputs, occurrence, delivery?.scopeID)
         }
         guard let legacyAgent else { throw RoutineError.unsupportedAuthority }
         return try await legacyAgent(step.prompt, inputs)
@@ -376,10 +425,56 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         await stopHeartbeat()
         guard let liveLease = self.lease, case let .leased(_, active, _) = liveLease, active == occurrence
         else { throw RoutineError.unsupportedAuthority }
-        let inline = Data(try routineJSON(fields).utf8)
+        var fields = fields
+        if let delivery {
+            fields["scope_id"] = delivery.scopeID
+            fields["output_step_id"] = delivery.output
+            fields["post_to_chat"] = delivery.enabled
+            if delivery.enabled {
+                fields["delivery"] = try delivery.message(result: delivery.output.flatMap { outputs[$0]?.result },
+                                                          failed: fields["state"] as? String == "failed")
+            }
+        }
+        if try routineJSON(fields).utf8.count > 65536, var steps = fields["steps"] as? [String: RoutineObject] {
+            for key in steps.keys {
+                steps[key]?["inputs"] = nil
+                steps[key]?["inputs_omitted"] = true
+            }
+            fields["steps"] = steps
+        }
+        // Preserve the designated result when a large mapped output duplicates it.
+        // Omitted values are explicitly marked, never silently substituted.
+        if try routineJSON(fields).utf8.count > 65536 {
+            fields["outputs"] = RoutineObject()
+            fields["outputs_omitted"] = true
+        }
+        if try routineJSON(fields).utf8.count > 65536, var steps = fields["steps"] as? [String: RoutineObject] {
+            for key in steps.keys {
+                steps[key]?["data"] = NSNull()
+                steps[key]?["files"] = [String]()
+                steps[key]?["details_omitted"] = true
+                if key != delivery?.output { steps[key]?["result"] = nil }
+            }
+            fields["steps"] = steps
+        }
+        var inline = Data(try routineJSON(fields).utf8)
+        let oversized = inline.count > 65536
+        if oversized {
+            fields["state"] = "failed"
+            fields["error"] = "Result exceeds the signed run record limit. Reduce the step output."
+            fields["error_code"] = "result_too_large"
+            fields["steps"] = RoutineObject()
+            if let delivery, delivery.enabled { fields["delivery"] = try delivery.message(result: nil, failed: true) }
+            inline = Data(try routineJSON(fields).utf8)
+        }
         guard inline.count <= 65536, try await ledger.head() == liveLease else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
         let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
+        let item = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest)
+        if delivery?.enabled == true {
+            guard let store else { throw RoutineError.writeUnconfirmed }
+            try await DeliveryOutbox.shared.enqueue(item, store: store)
+        }
         // A dropped reply may still mean success. Reconcile once, never resend.
         do { _ = try await ledger.transition(consent, liveLease, inline) }
         catch { try Task.checkCancellation() }
@@ -390,10 +485,16 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
               let stored = receipt["result"] as? RoutineObject, Data(try routineJSON(stored).utf8) == inline
         else { throw RoutineError.writeUnconfirmed }
         try scope.checkPins(intent)
+        if delivery?.enabled == true, let store {
+            // A delivery error leaves the encrypted outbox intact. Never replay the run.
+            try? await DeliveryOutbox.shared.flush(item, ledger: ledger, store: store)
+        }
+        if oversized { throw RoutineError.invalidResult }
     }
 
     private func stepRecord(for key: String, result: RoutineResult, compact: Bool = false) throws -> RoutineObject {
         var entry = try result.fields()
+        entry.merge(try trace(key, compact: compact)) { _, value in value }
         entry["state"] = "succeeded"
         if let agent = stepAgents[key] { entry["agent"] = agent }
         if compact {
@@ -439,6 +540,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 "error": failure.message,
                 "error_code": failure.code,
             ]
+            failedEntry.merge(try trace(step, compact: compact)) { _, value in value }
             if let agent = stepAgents[step] { failedEntry["agent"] = agent }
             stepMap[step] = failedEntry
             return [

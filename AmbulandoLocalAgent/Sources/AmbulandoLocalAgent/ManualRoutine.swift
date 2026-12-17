@@ -232,6 +232,7 @@ struct ManualRoutine: Sendable {
                                 try await verify()
                                 let active = try await checkLease(lease, occurrence: occurrence)
                                 claimedLease = active
+                                await (driver as? LedgerRoutineDriver)?.executing(step.key, inputs: arguments)
                                 let result: RoutineResult
                                 if let action = step.action {
                                     result = try await perform(action, step: step.key, inputs: arguments, lease: active,
@@ -246,10 +247,12 @@ struct ManualRoutine: Sendable {
                                     result = try await driver.runAgentStep(scope: scope, lease: active,
                                         step: step, agent: stepAgent, inputs: arguments)
                                 }
+                                await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 _ = try result.fields()
                                 let refreshed = try await checkLease(active, occurrence: occurrence)
                                 return (step.key, result, refreshed)
                             } catch {
+                                await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
                             }
                         }

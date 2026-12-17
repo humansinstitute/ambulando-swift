@@ -528,10 +528,13 @@ public enum RoutineSetup {
     }
 
     public static func execute(_ request: RoutineLaunch) async throws -> Data {
-        _ = try request.validate()
-        guard let output = await exchange(create: false, run: try JSONEncoder().encode(request))
-        else { throw RoutineError.writeUnconfirmed }
-        return output
+        let journal = try AttemptJournal(root: AttemptJournal.root(), scope: request.scope)
+        return try await journal.perform(request.source) {
+            _ = try request.graph()
+            guard let output = await exchange(create: false, run: try JSONEncoder().encode(request))
+            else { throw RoutineError.writeUnconfirmed }
+            return output
+        }
     }
 
     private static func exchange(create: Bool, enrollment: Data? = nil, run: Data? = nil) async -> Data? {

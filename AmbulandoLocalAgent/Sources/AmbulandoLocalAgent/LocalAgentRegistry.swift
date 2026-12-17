@@ -54,6 +54,7 @@ public actor LocalAgentRegistry {
     var activeRoutineCount = 0
     var scheduleDispatch = HostScheduleDispatch()
     var scheduleRuns = [String: Task<Void, Never>]()
+    private var deliveryTask: Task<Void, Never>?
     private var scheduleTask: Task<Void, Never>?
     private var observersInstalled = false
 
@@ -179,6 +180,7 @@ public actor LocalAgentRegistry {
         }
         observersInstalled = installSystemObservers
         if scheduleSource == nil, scheduleTask == nil, installSystemObservers {
+            deliveryTask = Task { await retryDeliveries() }
             scheduleTask = Task { await runHostSchedules() }
         }
         if let scheduleSource, scheduleTask == nil {
@@ -188,12 +190,14 @@ public actor LocalAgentRegistry {
 
     func prepareForUpgrade() -> Bool {
         guard activeRoutineCount == 0 else { return false }
+        deliveryTask?.cancel()
         scheduleTask?.cancel()
         for run in scheduleRuns.values { run.cancel() }
         return true
     }
 
     public func shutdownAll() async {
+        deliveryTask?.cancel()
         scheduleTask?.cancel()
         scheduleTask = nil
         for run in scheduleRuns.values { run.cancel() }

@@ -6,7 +6,16 @@ typealias RoutineObject = [String: Any]
 enum RoutineError: String, LocalizedError {
     case invalidDefinition, invalidDependency, invalidMapping, staleVersion, unsupportedAuthority
     case profileUnavailable, writeUnconfirmed, invalidResult
-    var errorDescription: String? { "Routine: \(rawValue)" }
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedAuthority, .staleVersion: "Check the assigned device, enabled agent, channel access and latest Routine version."
+        case .invalidDefinition, .invalidDependency: "Edit the Routine and check its steps and dependencies."
+        case .invalidMapping: "Check the required inputs and output step in Edit Routine."
+        case .invalidResult: "Check the step output format and reduce large results."
+        case .profileUnavailable: "Check that the assigned agent profile is available."
+        case .writeUnconfirmed: "Run unconfirmed. Check Recent Runs and connectivity before retrying."
+        }
+    }
 }
 
 /// Bounded recursive JSON value for preserving unknown `config_json` keys without losing
