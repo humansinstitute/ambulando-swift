@@ -252,11 +252,11 @@
       guard F.enabled, model.fixture != nil,
         let runtime = model.personalInboxTarget(workspaceId: FixtureTower.studio)?.typed
       else { throw Failure(description: "Isolated typed fixture required") }
-      func load(_ scenario: String, approving: RoutineProposal? = nil) async throws
+      func load(_ scenario: String) async throws
         -> RoutineLibrary
       {
         F.scenario.save(scenario)
-        return try await runtime.routineLibrary(approving: approving) {
+        return try await runtime.routineLibrary {
           try RoutineEditionReview.validate(
             $0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
         }
@@ -285,24 +285,12 @@
       try require(revoked.first?.revoked == true, "device revocation")
       let empty = try await load("empty")
       try require(empty.runs.isEmpty && empty.proposals.isEmpty, "empty library")
-      for mode in ["agent", "stale", "foreign", "missing", "tampered"] {
+      for mode in ["agent", "missing", "foreign", "ready", "stale", "tampered"] {
         let item = try await load(mode).proposals[F.id(4)]
-        try require(
-          item?.canApprove != true && (mode != "tampered" || item == nil), "blocked \(mode)")
+        try require((item?.isCurrent == true) == !["stale", "tampered"].contains(mode), "edition eligibility \(mode)")
       }
       let ready = try await load("ready")
-      try require(ready.proposals[F.id(4)]?.canApprove == true, "valid human grant")
-      guard let proposal = ready.proposals[F.id(4)] else {
-        throw Failure(description: "missing edition")
-      }
-      for mode in ["stale", "tampered", "missing", "agent"] {
-        do { _ = try await load(mode, approving: proposal) } catch { continue }
-        throw Failure(description: "accepted changed proposal or grant")
-      }
-      try require(F.decision.load() == nil, "no stale write")
-      _ = try await load("ready", approving: proposal)
-      try require(
-        F.decision.load()?["payload_sha256"]?.text == proposal.digest, "exact protected decision")
+      try require(F.decision.load() == nil, "no decision written")
       guard let file = ready.rows["artifact_refs"]?.first else {
         throw Failure(description: "missing reference")
       }
@@ -418,7 +406,7 @@
       defer { sheet.orderOut(nil) }
       try await waitFor(sheet, "routine.item." + F.id(3), "chat review")
       try press(sheet, "routine.item." + F.id(3))
-      try await waitFor(sheet, "routine.approve." + F.id(4), "chat approval")
+      try await waitFor(sheet, "routine.assign." + F.id(4), "chat assignment")
       try snapshot(sheet, model: model, name: "chat")
       try press(sheet, "routine.change." + F.id(4))
       await settle()

@@ -298,19 +298,19 @@ Validation checks the graph locally. Each step uses the authoring agent. Inputs 
 
 Drafts and proposals are visible to channel readers. Saving requires a verified standard workspace, the exact v6 profile and NStack channel access. The agent signs one insert-only batch. To edit, send the complete replacement with the returned `base` object containing `routine`, `version` and `number`. Each save adds a version. A competing insert at the same version number fails. Check the stored version before retrying an uncertain write.
 
-Only proposals add a `routine_editions` row. Its ID matches the version ID. The digest covers the full edition payload including the assigned device, agent, permissions, triggers and mappings. Reviewers must use that immutable payload. The mutable Routine header retains its original label. The agent has no approval operation.
+Only proposals add a `routine_editions` row. Its ID matches the version ID. Its digest covers the device, agent, permissions, triggers and mappings. The host validates the immutable payload before execution.
 
-Manual execution currently has an offline test adapter only. The helper needs a trusted source of current approval, assignment, installation proof and fenced claims, plus a worker restricted to the approved step permissions. Ordinary chat access and channel writes cannot supply that authority. No live run starts from these operations.
+Saving does not assign or run an edition. See [Mac execution and scheduling](routine-mac.md).
 
-### Reviewing Routines on Mac
+### Assigning Routines on Mac
 
 From build 320, use [workspace devices and group access](routine-mac.md) to enrol this Mac. Choose **Routines** to see the last run for each visible Routine or **Recent Runs** for activity across channels. Open a Routine for its versions and history. Open a run for the recorded version and decision IDs, step results, expandable data and file references. A machine status is the last value available to this account. A stored file up to 8 MiB can be saved after a signed private read and length and digest checks. File paths are labels only.
 
-Use the repeat button beside the chat composer to review proposals in that channel. **Request change** inserts a version-specific request into the draft. Edit it and send it normally. **Approve Routine** requires a separate human reviewer with an active channel assignment. The app rebuilds the immutable Pi edition, checks its digest and shows its machine, prompts, inputs, outputs and permissions. Confirmation rechecks the latest visible version and reviewer before inserting a protected decision. The server checks the grant and exact edition digest atomically. It does not atomically compare a latest-version pointer. A concurrent new version cannot inherit this approval.
+Use the repeat button beside the composer for channel Routines. **Request change** inserts a version-specific request into the draft. An authorised custodian can assign any current, verified proposal directly, including existing agent proposals. No separate review or setting is required.
 
-These screens require a standard workspace with verified v6 storage and channel access. Opening or refreshing fetches a scoped snapshot. A decision requires connectivity and a successful readback. Refresh after an uncertain response. An assigned Mac can run an approved version after explicit consent. All Agents settings continue to control the local helper.
+Opening or refreshing fetches a scoped snapshot. Assignment requires connectivity, an enrolled device, verified v6 storage and channel permissions. Each new assignment uses a random `decision_id` and the version UUID as `grant_id`. Launch reads these pins back from the current execution head. Legacy assignments keep their original grant checks. Refresh after an uncertain response.
 
-For an isolated review and navigation check, run the AmbulandoMacTest executable with `-AmbulandoUITestFixture -AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacRoutineCheck`. The fixture handles the decision request in memory.
+For an isolated assignment and navigation check, run the AmbulandoMacTest executable with `-AmbulandoUITestFixture -AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacRoutineCheck`.
 
 ### Scheduled editions on Mac
 
@@ -331,6 +331,6 @@ From build 303, add an optional `schedule` to the complete draft or proposal. A 
 
 Use an IANA zone or UTC, sorted unique weekdays from Monday (1) to Sunday (7), and 24-hour time. The helper skips nonexistent local times and uses the first occurrence of a repeated time. Omitting `missed` or `runs` copies the authoring helper’s settings into the proposal. The assigned helper also caps concurrency at its current device limit across manual and scheduled runs. A scheduled edition retains its manual trigger. Change the machine or schedule by proposing a replacement version and reviewing it again. The machine status is last reported and cannot establish a live lease.
 
-The helper registry owns the clock independently of Mac windows. With a trusted source attached, it checks on startup and every 15 seconds, including after sleep and reconnect. From the approval or last accepted occurrence, `catch_up_once` selects the latest due slot, `catch_up_all` takes the oldest outstanding slot per pass, and `skip` accepts only the current scheduled minute. A stable occurrence ID includes the service, workspace, app, channel, Routine, edition, trigger and UTC instant. The helper never substitutes another installation.
+The helper registry owns the clock independently of Mac windows. With a trusted source attached, it checks on startup and every 15 seconds, including after sleep and reconnect. From schedule activation or last accepted occurrence, `catch_up_once` selects the latest due slot, `catch_up_all` takes the oldest outstanding slot per pass, and `skip` accepts only the current scheduled minute. A stable occurrence ID includes the service, workspace, app, channel, Routine, edition, trigger and UTC instant. The helper never substitutes another installation.
 
-Live scheduling is disabled. The fixture models NStack admitting an occurrence exactly once. A production source must verify current standard-workspace authority, supply the approved inputs and cursor, and atomically pin the approval and assignment, enforce the run limit, deduplicate and advance the cursor. The restricted worker must enforce the current step lease and permissions. Interrupted work requires reconciliation before replay. Local permits, stored channel records and reported availability confer no execution authority.
+The server enforces the run limit, occurrence deduplication, assignment, binding and lease. The host enforces local step permissions. Interrupted work requires reconciliation before replay.

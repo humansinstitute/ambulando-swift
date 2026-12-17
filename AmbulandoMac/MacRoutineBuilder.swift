@@ -173,7 +173,7 @@ struct MacRoutineBuilder: View {
           .font(.title3.bold())
         Text(
           isEditing
-            ? "Saving creates a new version and preserves existing advanced configuration. Approval still applies before running."
+            ? "Saving creates a new version and preserves existing advanced configuration. Assign the new version before running it."
             : "Start with a scheduled agent session, then add sequential, parallel, or joined steps."
         )
         .font(.caption)
@@ -189,7 +189,7 @@ struct MacRoutineBuilder: View {
       Button("Save draft") { save(propose: false) }
         .disabled(saving || !validationErrors.isEmpty)
         .accessibilityIdentifier("routine.builder.saveDraft")
-      Button("Save & propose") { save(propose: true) }
+      Button("Save version") { save(propose: true) }
         .buttonStyle(.borderedProminent)
         .disabled(saving || !validationErrors.isEmpty)
         .accessibilityIdentifier("routine.builder.savePropose")
@@ -426,7 +426,7 @@ struct MacRoutineBuilder: View {
           }
           .font(.caption)
         } else {
-          Text("Manual only. Run on demand from Routine details after approval.")
+          Text("Manual only. Run on demand from Routine details after assignment.")
             .font(.callout)
             .foregroundStyle(.secondary)
         }

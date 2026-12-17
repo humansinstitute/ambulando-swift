@@ -1,0 +1,237 @@
+import Foundation
+import XCTest
+@testable import AmbulandoCore
+
+/// Exercise the signed client against isolated rows, including a head race after archive.
+final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
+    private final class Server: @unchecked Sendable {
+        let channel = UUID().uuidString.lowercased()
+        let routine = UUID().uuidString.lowercased()
+        let workspace = Fixtures.workspaceId
+        let lock = NSLock()
+        var state = "active"
+        var revision = 1
+        var head = UUID().uuidString.lowercased()
+        var action = "assign"
+        var cancellations = 0
+        var edition: CoreJSON?
+        var assigned: CoreJSON?
+        var legacyServer = false
+        var denyWrites = false
+        var denyCancel = false
+
+        func respond(_ request: URLRequest) throws -> (Int, Any) {
+            let signature = try decodeAuthorization(request)
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/encryption/state") {
+                return (200, ["workspace_id": workspace, "mode": "standard"])
+            }
+            if let edition, url.lastPathComponent == "members" {
+                let agents = try XCTUnwrap(RoutineLibrary.stepAgents(from: edition))
+                let members = agents.all.map { Fixtures.member($0, name: "Agent", kind: "agent") }
+                return (200, ["members": members + [Fixtures.member(TestKeys.npub, name: "Human")]])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
+            if url.lastPathComponent == "capabilities" {
+                let digest = try XCTUnwrap(RoutinesSchema.profile).sha256
+                let tables: [[String: Any]] = RoutineLibrary.names.map {
+                    ["name": $0, "binding": ["state": "active", "verified": true] as [String: Any]]
+                }
+                return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "ready": true,
+                    "manifest_version": 6, "manifest_sha256": digest, "storage_manifest_version": 6,
+                    "storage_manifest_sha256": digest, "tables": tables, "features": ["channel_approval_v1", "atomic_batch"],
+                    "read_profile": ["version": 6, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()] as [String: Any]] as [String: Any])
+            }
+            if let edition, url.path.contains("/tables/routine_versions/rows/") {
+                let row: [String: Any] = ["id": try XCTUnwrap(edition["version_id"]?.text), "workspace_id": workspace,
+                    "container_id": channel, "routine_id": routine, "version_no": 1, "state": "proposed", "deleted_at": NSNull()]
+                return (200, ["row": row])
+            }
+            if url.path.hasSuffix("/execution/devices") { return (200, ["devices": []]) }
+            return try lock.withLock {
+                if let bytes = request.httpBody {
+                    XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(bytes)]))
+                    let body = try CoreJSON.parse(bytes)
+                    if let edition, url.lastPathComponent == "query" {
+                        let table = url.deletingLastPathComponent().lastPathComponent
+                        let version = try XCTUnwrap(edition["version_id"]?.text)
+                        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: edition.canonicalData()) as? [String: Any])
+                        var row: [String: Any] = ["id": version, "workspace_id": workspace, "container_id": channel,
+                            "deleted_at": NSNull(), "created_by_actor_id": routine]
+                        switch table {
+                        case "routines":
+                            row["id"] = routine
+                            row["state"] = state
+                        case "routine_versions":
+                            row.merge(payload) { old, _ in old }
+                            row["state"] = "proposed"
+                            row["definition_sha256"] = SHA256Hex.of(try edition.canonicalData())
+                        case "routine_editions": row["payload"] = payload
+                        default: return (200, ["rows": []])
+                        }
+                        return (200, ["rows": [row]])
+                    }
+                    if let edition, url.lastPathComponent == "execution" {
+                        let intent = try XCTUnwrap(body["intent"])
+                        let device = try XCTUnwrap(edition["assigned_device_id"]?.text)
+                        let version = try XCTUnwrap(edition["version_id"]?.text)
+                        XCTAssertEqual(intent["channel_id"]?.text, channel)
+                        switch intent["action"]?.text {
+                        case "binding":
+                            return (200, ["action": "enroll", "binding_id": device, "executor_id": device,
+                                "channel_id": channel, "device_suite": "nostr-v1"])
+                        case "inspect":
+                            guard let assigned else { return (200, ["head": NSNull()]) }
+                            return (200, ["head": ["id": head, "intent": try JSONSerialization.jsonObject(with: assigned.canonicalData())]])
+                        case "assign":
+                            if legacyServer { return (404, ["code": "unavailable"]) }
+                            if denyWrites { return (403, ["code": "denied"]) }
+                            XCTAssertEqual(intent["subject_id"]?.text, routine)
+                            XCTAssertEqual(intent["subject_field"]?.text, "routine_id")
+                            XCTAssertEqual(intent["family"]?.text, "routine_decisions")
+                            XCTAssertEqual(intent["binding_id"]?.text, device)
+                            XCTAssertEqual(intent["previous_id"], assigned == nil ? .null : .string(head))
+                            XCTAssertEqual(intent["grant_id"]?.text, version)
+                            XCTAssertEqual(intent["version_id"]?.text, version)
+                            XCTAssertNotEqual(intent["decision_id"]?.text, version)
+                            XCTAssertNotEqual(intent["decision_id"], assigned?["decision_id"])
+                            XCTAssertEqual(intent["payload_sha256"]?.text, SHA256Hex.of(try edition.canonicalData()))
+                            assigned = intent
+                            head = UUID().uuidString.lowercased()
+                            return (200, ["id": head])
+                        default: throw URLError(.unsupportedURL)
+                        }
+                    }
+                    if url.lastPathComponent == "execution" {
+                        XCTAssertEqual(state, "archived")
+                        let intent = try XCTUnwrap(body["intent"])
+                        XCTAssertEqual(intent["channel_id"]?.text, channel)
+                        XCTAssertEqual(intent["subject_id"]?.text, routine)
+                        if intent["action"]?.text == "inspect" {
+                            return (200, ["head": ["id": head, "intent": ["action": action]] as [String: Any]])
+                        }
+                        XCTAssertEqual(intent["action"]?.text, "cancel")
+                        XCTAssertEqual(intent["previous_id"]?.text, head)
+                        XCTAssertEqual(intent.fields?.count, 4)
+                        cancellations += 1
+                        if denyCancel { return (403, ["code": "denied"]) }
+                        head = UUID().uuidString.lowercased()
+                        if cancellations == 1 { return (409, ["code": "conflict"]) }
+                        action = "cancel"
+                        return (200, ["id": head])
+                    }
+                    XCTAssertEqual(request.httpMethod, "PATCH")
+                    XCTAssertEqual(body["expected_row_version"]?.text, String(revision))
+                    if denyWrites { return (403, ["code": "denied"]) }
+                    state = try XCTUnwrap(body["data"]?["state"]?.text)
+                    revision += 1
+                }
+                XCTAssertTrue(url.path.hasSuffix("/tables/routines/rows/" + routine))
+                let row: [String: Any] = ["id": routine, "workspace_id": workspace, "container_id": channel,
+                    "deleted_at": NSNull(), "row_version": String(revision), "state": state]
+                return (200, ["row": row])
+            }
+        }
+    }
+
+    private func runtime(_ server: Server) async throws -> TypedInboxRuntime {
+        let transport = StubTransport { try server.respond($0) }
+        let connection = ConnectionRecord(origin: try TowerOrigin("https://fixture.example"), signerNpub: TestKeys.npub, towerNpub: nil)
+        let workspace = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(server.workspace, label: "Fixture")))
+        return try await TypedInboxRuntime.make(boundary: WorkspaceBoundary(connection: connection, workspace: workspace),
+            store: LocalStore(directory: temporaryDirectory()), signer: makeIdentity(), transport: transport,
+            engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
+    }
+
+    func testSignedDirectAssignmentOfPendingSecurityReview() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        let fixture = try CoreJSON.parse(Data(contentsOf: url))
+        var fields = try XCTUnwrap(fixture["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        fields["name"] = .string("Security Review")
+        server.edition = .object(fields)
+        let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let library = try await runtime.routineLibrary(validate: validate)
+        let edition = try XCTUnwrap(library.proposals.values.first)
+        let preview = try await runtime.routineExecution(edition, assigning: true, previewAssignment: true, validate: validate)
+        XCTAssertEqual(preview, .null)
+        XCTAssertNil(server.assigned)
+        server.denyWrites = true
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: true, validate: validate)
+            XCTFail("writer assigned without permission")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_ledger_unavailable") }
+        XCTAssertNil(server.assigned)
+        server.denyWrites = false
+        for _ in 0..<2 {
+            let previous = server.assigned == nil ? nil : server.head
+            let assignment = try await runtime.routineExecution(edition, assigning: true, replacing: previous, validate: validate)
+            let launch = try await runtime.routineExecution(edition, assigning: false, validate: validate)
+            XCTAssertEqual(launch["decision"], assignment["decision"])
+            XCTAssertEqual(launch["decision"], server.assigned?["decision_id"])
+            XCTAssertEqual(launch["grant"]?.text, edition.version)
+        }
+        let previous = server.head
+        let pinned = server.assigned
+        server.legacyServer = true
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: true, replacing: previous, validate: validate)
+            XCTFail("accepted direct assignment on pre-activation server")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_ledger_unavailable") }
+        XCTAssertEqual(server.head, previous)
+        XCTAssertEqual(server.assigned, pinned)
+        server.state = "paused"
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: false, validate: validate)
+            XCTFail("paused routine launched")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "edition_changed") }
+
+        // The editor was open when a different device archived the parent.
+        let draft = try XCTUnwrap(library.definitions[edition.version])
+        server.state = "archived"
+        for publish in [false, true] {
+            do {
+                _ = try await runtime.saveRoutine(draft, propose: publish, validate: validate)
+                XCTFail("stale edit saved after archive")
+            } catch let error as FreshCoreError { XCTAssertEqual(error.code, "stale_routine_version") }
+        }
+        XCTAssertEqual(server.state, "archived")
+    }
+
+    func testPauseResumeArchiveAndPermissionDenial() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        func set(_ active: Bool) async throws {
+            _ = try await runtime.setRoutineState(routineId: server.routine, channel: server.channel, active: active)
+        }
+        server.denyWrites = true
+        do { try await set(false); XCTFail("unauthorised write") } catch {}
+        XCTAssertEqual(server.state, "active")
+        server.denyWrites = false
+        try await set(false)
+        XCTAssertEqual(server.state, "paused")
+        try await set(true)
+        XCTAssertEqual(server.state, "active")
+        XCTAssertEqual(server.cancellations, 0)
+        try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
+        XCTAssertEqual(server.state, "archived")
+        XCTAssertEqual(server.cancellations, 2)
+        XCTAssertEqual(server.action, "cancel")
+        do { try await set(true); XCTFail("resurrected archive") } catch {}
+        try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
+        XCTAssertEqual(server.cancellations, 2)
+        server.action = "assign"
+        server.denyCancel = true
+        do {
+            try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
+            XCTFail("unconfirmed cancellation")
+        } catch let error as FreshCoreError {
+            XCTAssertEqual(error.code, "archived_cancel_unconfirmed")
+        }
+        XCTAssertEqual(server.state, "archived")
+    }
+}

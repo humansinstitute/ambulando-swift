@@ -40,13 +40,12 @@ struct MacRoutines: View {
   private var recent: Bool { page == .recent }
   @State private var routine: CoreJSON?
   @State private var run: CoreJSON?
-  @State private var confirmation: RoutineProposal?
-  @State private var approval: RoutineProposal?
   @State private var refresh = UUID()
   @State private var busy = true
   @State private var notice = ""
-  @State private var setup = false
   @State private var builderSheet: RoutineBuilderSheet?
+  @State private var deleting = false
+  @State private var pendingCancellations: [CoreJSON] = []
   @State private var togglingState = false
   @State private var devices: [WorkspaceRoutineDevice] = []
   @State private var ledgerPages: [String: CoreJSON] = [:]
@@ -84,15 +83,19 @@ struct MacRoutines: View {
               .disabled(page == destination && routine == nil && run == nil)
               .accessibilityIdentifier("routines." + String(describing: destination))
           }
-          if chat != nil || routine != nil { Button("Reviewer access") { setup = true } }
         }
       }
       Divider()
       if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
+      ForEach(pendingCancellations, id: \.key) { item in
+        Text("Archived \(item.label("name")). Future runs are blocked. Cancellation needs channel management access.")
+        Button("Retry cancellation") { toggleRoutineState(item, enable: false, delete: true) }
+          .disabled(togglingState)
+      }
       if page == .devices, let scope = model.selectedWorkspaceBoundary {
         ScrollView { RoutineDevicesPanel(scope: scope, changed: { devices = $0 }).id(scope.id) }
       } else if busy {
-        ProgressView(approval == nil ? "Loading Routines…" : "Checking version and reviewer…")
+        ProgressView("Loading Routines…")
       } else if let library {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 14) {
@@ -126,9 +129,6 @@ struct MacRoutines: View {
         .environment(model)
       }
     }
-    .sheet(isPresented: $setup) {
-      MachineSetup(model: model, channel: chat?.channelId ?? routine?["container_id"]?.text)
-    }
     .task(id: recent) {
       if recent, let library { await ledgerHistory(library) }
     }
@@ -148,24 +148,11 @@ struct MacRoutines: View {
       }
     }
     .task(id: refresh) { await load() }
-    .alert(
-      "Approve this exact version?",
-      isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
-      presenting: confirmation
-    ) { proposal in
-      Button("Approve Routine") {
-        approval = proposal
-        refresh = UUID()
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: { proposal in
-      Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)\nRunning requires separate consent.")
-    }
   }
 
   private func openLinkedRoutine(_ routineId: String, in data: RoutineLibrary) -> Bool {
     guard let match = data.rows["routines", default: []].first(where: {
-      $0.key.lowercased() == routineId.lowercased()
+      $0.label("state") != "archived" && $0.key.lowercased() == routineId.lowercased()
         && (chat == nil || $0.label("container_id") == chat?.channelId)
     }) else { return false }
     page = .overview
@@ -186,8 +173,6 @@ struct MacRoutines: View {
     library = nil
     ledgerPages = [:]
     notice = ""
-    let pending = approval
-    approval = nil
     defer {
       if !Task.isCancelled {
         busy = false
@@ -207,17 +192,15 @@ struct MacRoutines: View {
         try RoutineEditionReview.validate(
           $0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
       }
-      if let pending {
-        _ = try await runtime.routineLibrary(approving: pending, validate: validator)
-        notice = "Approval recorded. Running requires separate consent."
+      let fresh = try await target.runtime.engine.perform("routine-library", priority: .user) {
+        try await runtime.routineLibrary(validate: validator)
       }
-      let fresh = try await runtime.routineLibrary(validate: validator)
       guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope,
         model.agentAccount != nil
       else { return }
       if let old = routine {
         routine = fresh.rows["routines"]?.first {
-          $0.key == old.key && $0["container_id"] == old["container_id"]
+          $0.label("state") != "archived" && $0.key == old.key && $0["container_id"] == old["container_id"]
         }
       }
       if let old = run {
@@ -243,20 +226,13 @@ struct MacRoutines: View {
       }
     } catch {
       guard !Task.isCancelled else { return }
-      if pending == nil {
-        switch (error as? FreshCoreError)?.code {
-        case "standard_workspace_required":
-          notice = "Routines require a verified standard workspace."
-        case "routine_profile_unavailable":
-          notice = "The verified Routines v6 service is unavailable."
-        default: notice = "Cannot read Routines. Check your channel permissions and connection."
-        }
-        return
+      switch (error as? FreshCoreError)?.code {
+      case "standard_workspace_required":
+        notice = "Routines require a verified standard workspace."
+      case "routine_profile_unavailable":
+        notice = "The verified Routines v6 service is unavailable."
+      default: notice = "Cannot read Routines. Check your channel permissions and connection."
       }
-      notice =
-        notice.isEmpty
-        ? "Approval unconfirmed. The proposal or your access may have changed. Refresh before trying again."
-        : notice + " Refresh to reload history."
     }
   }
 
@@ -409,7 +385,7 @@ struct MacRoutines: View {
 
   @ViewBuilder private func overview(_ data: RoutineLibrary) -> some View {
     let items = data.rows["routines", default: []].filter { item in
-      guard chat == nil || item.label("container_id") == chat?.channelId else { return false }
+      guard item.label("state") != "archived", chat == nil || item.label("container_id") == chat?.channelId else { return false }
       guard page == .schedule || page == .functions else { return true }
       guard let version = versions(item, data).first else { return false }
       if let payload = data.proposals[version.key]?.payload {
@@ -437,7 +413,7 @@ struct MacRoutines: View {
         .accessibilityIdentifier("routines.new")
         Button("Manage Routine Devices") { select(.devices) }
       }
-      Text("Build Routines visually or ask an agent via CLI. Channel approval rules still govern execution.")
+      Text("Build Routines visually or ask an agent via CLI. Assign a version explicitly before running it.")
         .font(.callout).foregroundStyle(.secondary)
     }
     if recent {
@@ -475,10 +451,8 @@ struct MacRoutines: View {
                     .foregroundStyle(routineState == "paused" ? .orange : .green)
                 }
                 Text(
-                  proposal?.decision != nil
-                    ? "Approved version"
-                    : version?.label("state") == "proposed"
-                      ? "Review proposal"
+                  version?.label("state") == "proposed"
+                      ? "Saved version"
                       : version?.label("state") == "draft" ? "Draft" : routineState.capitalized
                 )
                 .foregroundStyle(Color.accentColor)
@@ -574,13 +548,17 @@ struct MacRoutines: View {
           .accessibilityIdentifier("routine.edit." + item.key)
         }
         Button {
-          toggleRoutineState(item, data: data, enable: isPaused)
+          toggleRoutineState(item, enable: isPaused)
         } label: {
           Label(isPaused ? "Enable Routine" : "Disable Routine", systemImage: isPaused ? "play.circle" : "pause.circle")
         }
         .disabled(togglingState)
         .accessibilityIdentifier("routine.toggleState." + item.key)
-
+        Button("Delete…", role: .destructive) { deleting = true }
+          .disabled(togglingState)
+          .confirmationDialog("Delete this Routine and stop future runs? History will be preserved.", isPresented: $deleting) {
+            Button("Delete Routine", role: .destructive) { toggleRoutineState(item, enable: false, delete: true) }
+          }
         Button {
           let token = Mention(type: .routine, npub: item.key, label: item.label("name")).token
           NSPasteboard.general.clearContents()
@@ -595,7 +573,7 @@ struct MacRoutines: View {
 
     if chat == nil { executionHistory(item, data) }
     Divider()
-    Text("Configuration and approvals").font(.headline)
+    Text("Configuration and versions").font(.headline)
     ForEach(list, id: \.key) { version in
       if let proposal = data.proposals[version.key] {
         if version.key == list.first?.key {
@@ -609,14 +587,14 @@ struct MacRoutines: View {
             HStack {
               Text("Version \(version.label("version_no")) · \(version.label("state").capitalized)").font(.headline)
               Spacer()
-              Button("Edit & propose") {
+              Button("Edit draft") {
                 builderSheet = RoutineBuilderSheet(initial: draftDef, defaultChannelId: draftDef.channelId)
               }
               .buttonStyle(.borderedProminent)
               .controlSize(.small)
             }
             Text(draftDef.scheduleEnabled ? draftDef.schedule.displaySummary : "Manual only").font(.callout)
-            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Drafts must be proposed and approved before running.")
+            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Save a version and assign it before running.")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
@@ -625,7 +603,7 @@ struct MacRoutines: View {
         }
       } else {
         Text(
-          "Version \(version.label("version_no")) · \(version.label("state")) · No verified edition available for approval."
+          "Version \(version.label("version_no")) · \(version.label("state")) · No verified edition available."
         )
       }
     }
@@ -633,7 +611,7 @@ struct MacRoutines: View {
     if chat != nil { executionHistory(item, data) }
   }
 
-  private func toggleRoutineState(_ item: CoreJSON, data: RoutineLibrary, enable: Bool) {
+  private func toggleRoutineState(_ item: CoreJSON, enable: Bool, delete: Bool = false) {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
       target.isCurrent, let runtime = target.typed
@@ -645,9 +623,22 @@ struct MacRoutines: View {
       do {
         // The workspace row is the single pause switch for every client. Agent Host schedules stay
         // installed and skip slots while paused, so Enable resumes them without reassignment.
+        if delete {
+          try await runtime.deleteRoutine(routineId: item.key, channel: channel)
+          guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+          pendingCancellations.removeAll { $0.key == item.key }
+          routine = nil
+          refresh = UUID()
+          return
+        }
         let state = try await runtime.setRoutineState(routineId: item.key, channel: channel, active: enable)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         notice = state == "paused" ? "Routine disabled. Future scheduled runs are paused." : "Routine enabled."
+        refresh = UUID()
+      } catch let error as FreshCoreError where error.code == "archived_cancel_unconfirmed" {
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        if !pendingCancellations.contains(item) { pendingCancellations.append(item) }
+        routine = nil
         refresh = UUID()
       } catch {
         notice = "Could not update Routine state. Check channel permissions and connection."
@@ -674,7 +665,7 @@ struct MacRoutines: View {
     VStack(alignment: .leading, spacing: 9) {
       Text(verbatim: "\(p.label("name")) · v\(p.label("version_no"))").font(.headline)
       Text(verbatim: schedule(p))
-      Text("No automatic failover. Changing the schedule or machine requires fresh review.").font(.callout)
+      Text("No automatic failover. Assign a new version after changing the schedule or machine.").font(.callout)
       Text(verbatim: p.label("summary"))
       machine(p.label("assigned_device_id"), data)
       Text(
@@ -688,7 +679,7 @@ struct MacRoutines: View {
       ForEach(p["triggers"]?.values ?? [], id: \.json) { trigger in
         Text(verbatim: trigger.label("kind") + "  " + trigger.label("config_json"))
       }
-      Text("Approval covers all listed effects. A changed target, condition or trigger needs a new approval.")
+      Text("Changes require a new version and assignment.")
       ForEach(p["steps"]?.values ?? [], id: \.stepKey) { step in
         GroupBox {
           VStack(alignment: .leading, spacing: 6) {
@@ -702,7 +693,7 @@ struct MacRoutines: View {
                 Text("Apple on-device model · Requires macOS 26 and available Apple Intelligence · No tools")
               }
               if let action = config["action"] {
-                Text(action.label("kind") == "trigger_routine" ? "Invoke approved child" : "Read pinned revision").bold()
+                Text(action.label("kind") == "trigger_routine" ? "Invoke assigned child" : "Read pinned revision").bold()
                 Text(verbatim: action.json).font(.body.monospaced())
                 if let flag = action["whenTrue"]?.text { Text("Requires true input " + flag) }
               }
@@ -718,23 +709,16 @@ struct MacRoutines: View {
       }
       Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)").font(.caption.monospaced())
       DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
-      if let decision = proposal.decision {
-        Text("Approval recorded · \(decision)")
+      if proposal.isCurrent {
         RoutineRunPanel(model: model, proposal: proposal) {
           refresh = UUID()
         }.id(proposal.version)
-      } else if !proposal.canApprove {
-        Text(
-          "Approval unavailable. Requires the latest proposal and a separate authorised human reviewer."
-        )
       }
       HStack {
-        Button("Approve Routine") { confirmation = proposal }.buttonStyle(.borderedProminent)
-          .disabled(!proposal.canApprove).accessibilityIdentifier("routine.approve." + proposal.version)
         if let change {
           Button("Request change") {
             change(
-              "Please revise Routine \(p.label("routine_id")) from version \(proposal.version) (number \(p.label("version_no"))) and propose a new version. Requested change: "
+              "Please revise Routine \(p.label("routine_id")) from version \(proposal.version) (number \(p.label("version_no"))) and save a new version. Requested change: "
             )
           }.accessibilityIdentifier("routine.change." + proposal.version)
         }
@@ -814,7 +798,7 @@ struct MacRoutines: View {
         "Started \(row.stamp("started_at"))  \(row["finished_at"] == .null ? "" : row.stamp("finished_at"))"
       )
     }
-    Text("Version \(row.label("version_id"))\nApproval \(row.label("approval_id"))").textSelection(
+    Text("Version \(row.label("version_id"))\nAssignment \(row.label("approval_id"))").textSelection(
       .enabled)
     Text("Steps").font(.headline)
     let steps = data.rows["step_results", default: []].filter { $0.belongs(to: row, by: "run_id") }
@@ -1066,52 +1050,6 @@ struct RoutineDevicesPanel: View {
   }
 }
 
-private struct MachineSetup: View {
-  let model: AppModel
-  let channel: String?
-  @Environment(\.dismiss) private var dismiss
-  @State private var reviewer = ""
-  @State private var granting = false
-  @State private var message = ""
-  @State private var working = false
-  @State private var people = PeopleDirectory()
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      if let channel, let scope = model.selectedWorkspaceBoundary {
-        Divider()
-        Text("Channel reviewer").font(.headline)
-        Text("A custodian can grant another human permission to approve Routines in this channel.")
-        TextField("Reviewer npub", text: $reviewer)
-        Button("Grant reviewer access…") { granting = true }
-          .disabled(reviewer.isEmpty || reviewer == scope.signerNpub)
-          .confirmationDialog("Allow " + reviewer + " to approve Routines in channel " + channel + "?",
-            isPresented: $granting) {
-            Button("Grant access") {
-              guard let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
-                target.boundary == scope, target.isCurrent, let runtime = target.typed else { return }
-              working = true
-              Task {
-                defer { working = false }
-                do {
-                  try await runtime.grantRoutineReview(channel: channel, reviewer: reviewer)
-                  message = "Reviewer grant verified. The reviewer can now inspect proposals in this channel."
-                } catch { message = "Grant unconfirmed. Check current access before retrying." }
-              }
-            }
-          }
-      }
-      Text(verbatim: message).textSelection(.enabled)
-      Button("Done") { dismiss() }
-    }.disabled(working).padding(24).frame(width: 560)
-      .interactiveDismissDisabled(working)
-      .task {
-        if let store = model.store, let scope = model.selectedWorkspaceBoundary {
-          people = (try? await store.reader.people(workspaceId: scope.workspaceId)) ?? PeopleDirectory()
-        }
-      }
-  }
-}
 
 @MainActor
 enum MacRoutineExecution {
@@ -1125,7 +1063,7 @@ enum MacRoutineExecution {
                      sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
-      let service = target.entry.connection.towerNpub, proposal.decision != nil
+      let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
     let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous, validate: validator)
     if assigning { return Data() }
@@ -1137,7 +1075,7 @@ enum MacRoutineExecution {
       model.agentAccount != nil else { throw FreshCoreError("binding_mismatch") }
     try Task.checkCancellation()
     func prepare(_ proposal: RoutineProposal, _ record: CoreJSON, depth: Int) async throws -> RoutineLaunch {
-      guard depth < 8, let decision = proposal.decision, let binding = record["binding"],
+      guard depth < 8, let decision = record["decision"]?.text, let binding = record["binding"],
         binding["verified_fingerprint"]?.text == digest else { throw FreshCoreError("binding_mismatch") }
       var request = try RoutineLaunch(origin: scope.origin, service: service, workspace: scope.workspaceId,
       app: scope.appNpub, channel: proposal.channel, owner: scope.signerNpub, executor: record.label("agent"),
@@ -1206,16 +1144,12 @@ private struct RoutineRunPanel: View {
         predecessor = head["id"]?.text
         if head != .null {
           guard let predecessor, let intent = head["intent"] else { throw FreshCoreError("invalid_head") }
-          guard intent["decision_id"]?.text != proposal.decision else {
-            status = "Already assigned. For an interrupted claim, check Recent Runs and approve a new edition before reassignment."
-            return
-          }
           assignmentDetail = "Replace " + intent.label("action") + " " + predecessor
             + " on binding " + intent.label("binding_id") + ". Check Recent Runs for earlier effects. History is preserved."
         } else { assignmentDetail = "Create the initial assignment." }
-        assignmentDetail += "\nApproved binding " + proposal.payload.label("assigned_device_id") + "\nEdition " + proposal.version
+        assignmentDetail += "\nDevice " + proposal.payload.label("assigned_device_id") + "\nEdition " + proposal.version
         assigning = true
-      } catch { status = "Could not verify the assignment. Check approval and channel access." }
+      } catch { status = "Could not verify the assignment. Check the version, enabled state and channel access." }
     }
   }
 
@@ -1242,18 +1176,18 @@ private struct RoutineRunPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Run on this Mac").font(.headline)
-      Text("Runs approved editions using each step’s local agent session and its explicit folder/tool grants. Results are stored inline (up to 64 KiB) in channel run history.")
+      Text("Runs assigned editions using each step’s local agent session and its explicit folder/tool grants. Results are stored inline (up to 64 KiB) in channel run history.")
         .font(.callout).foregroundStyle(.secondary)
       TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
       HStack {
-        Button("Assign approved edition…") { reviewAssignment() }
-          .confirmationDialog("Assign this approved edition?", isPresented: $assigning) {
+        Button("Assign edition…") { reviewAssignment() }.accessibilityIdentifier("routine.assign." + proposal.version)
+          .confirmationDialog("Assign this edition?", isPresented: $assigning) {
             Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
           } message: { Text(verbatim: assignmentDetail) }
         Button("Test run…") { running = true }.disabled(attempted)
           .buttonStyle(.borderedProminent)
           .accessibilityIdentifier("routine.testRun." + proposal.version)
-          .confirmationDialog("Run this approved edition now and record per-step results in this channel?", isPresented: $running) {
+          .confirmationDialog("Run this edition now and record per-step results in this channel?", isPresented: $running) {
             Button("Run now") { execute(false) }
           } message: { Text(verbatim: proposal.digest + "\n" + inputs) }
       }
@@ -1319,7 +1253,7 @@ private struct RoutineRunPanel: View {
         }
       } catch {
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        status = assign ? "Assignment unconfirmed. Refresh and check custodian access, the latest decision and any active lease."
+        status = assign ? "Assignment unconfirmed. Refresh and check custodian access, the current version and any active lease."
           : "Test run did not complete. Per-step results and errors are in Run history below. Source " + source
         // A failed step is committed to the ledger; reload so its per-step error shows.
         if !assign { onCompleted() }

@@ -494,6 +494,7 @@ struct RoutinePlan: Sendable {
         if draft.base == nil {
             var fields: RoutineObject = ["name": draft.name, "description": draft.summary]
             if draft.schedule != nil {
+                fields["state"] = "paused"
                 fields["max_concurrent_runs"] = edition["max_concurrent_runs"]
                 fields["missed_schedule"] = edition["missed_schedule"]
             }

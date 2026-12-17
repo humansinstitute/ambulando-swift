@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 public struct RoutineScheduleConfig: Equatable, Sendable {
@@ -692,7 +691,7 @@ public struct RoutineDefinition: Equatable, Sendable {
         err("step.dup.\(key)", step: key, "Duplicate step key '\(key)'.")
       }
       if !Self.supportedStepKinds.contains(step.kind) {
-        err("step.kind.\(key)", step: key, "Unsupported step type '\(step.kind)'. Cannot save or approve safely.")
+        err("step.kind.\(key)", step: key, "Unsupported step type '\(step.kind)'. Cannot save safely.")
       }
       let trimmedTitle = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmedTitle.isEmpty || trimmedTitle.utf16.count > 200 || trimmedTitle.utf8.contains(0) {
@@ -928,12 +927,13 @@ public struct RoutineDefinition: Equatable, Sendable {
   public func compile(
     propose: Bool,
     existingRoutineRowVersion: String? = nil,
-    initialState: String = "active"
+    initialState: String? = nil
   ) throws -> CompiledRoutine {
     let errors = validate().filter { $0.severity == .error }
     guard errors.isEmpty else {
       throw FreshCoreError("routine_validation_failed")
     }
+    let initialState = initialState ?? (scheduleEnabled ? "paused" : "active")
     guard ["active", "paused"].contains(initialState) else {
       throw FreshCoreError("invalid_routine_state")
     }
@@ -1217,4 +1217,3 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
     )
   }
 }
-#endif

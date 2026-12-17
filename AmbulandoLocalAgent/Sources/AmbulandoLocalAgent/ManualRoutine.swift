@@ -39,8 +39,9 @@ struct RoutineReview: Sendable {
             authority.routine == plan.routine, authority.edition == plan.version,
             version == plan.version, grant == authority.grant, digest == authority.snapshot,
             try plan.digest() == digest, device == localDevice, device == plan.draft.device,
-            [creator, reviewer, grant, authority.decision, authority.binding].allSatisfy(isLowercaseUUID),
-            creator != reviewer, reviewer == grantee, Set(plan.permissions).isSubset(of: supported)
+            [creator, grant, authority.decision, authority.binding].allSatisfy(isLowercaseUUID),
+            authority.decision != version,
+            grant == version || (isLowercaseUUID(reviewer) && creator != reviewer && reviewer == grantee), Set(plan.permissions).isSubset(of: supported)
         else { throw RoutineError.unsupportedAuthority }
     }
 }

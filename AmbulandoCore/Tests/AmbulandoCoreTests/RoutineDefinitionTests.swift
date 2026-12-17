@@ -19,6 +19,50 @@ final class RoutineDefinitionTests: XCTestCase {
     return .object(fields)
   }
 
+  func testPendingEditionsWithoutReviewAndDirectPins() throws {
+    let all = try fixture()
+    let channel = try XCTUnwrap(all["channel_id"]?.text)
+    let workspace = UUID().uuidString.lowercased()
+    for name in ["simple_daily_v1", "branch_join_edited_v2"] {
+      let sample = try XCTUnwrap(all[name])
+      let payload = try XCTUnwrap(sample["payload"])
+      let version = try XCTUnwrap(payload["version_id"]?.text)
+      let routine = try XCTUnwrap(payload["routine_id"]?.text)
+      let metadata: [String: CoreJSON] = [
+        "workspace_id": .string(workspace), "container_id": .string(channel), "deleted_at": .null,
+        "created_by_actor_id": .string(UUID().uuidString.lowercased()), "id": .string(version)
+      ]
+      let header = replacing(replacing(payload, metadata), [
+        "state": .string("proposed"), "definition_sha256": try XCTUnwrap(sample["definition_sha256"])
+      ])
+      let edition = replacing(.object(metadata), ["payload": payload])
+      let parent = replacing(.object(metadata), ["id": .string(routine), "state": .string("active")])
+      func load(_ row: CoreJSON) throws -> RoutineLibrary {
+        try RoutineLibrary(scope: workspace, workspace: workspace, tables: [
+          "routines": [parent], "routine_versions": [header], "routine_editions": [row]
+        ]) { _, _, _, _, _, _ in }
+      }
+      XCTAssertEqual(try load(edition).proposals[version]?.isCurrent, true)
+      XCTAssertNil(try load(replacing(edition, ["payload": replacing(payload, ["name": .string("changed")])])).proposals[version])
+      XCTAssertThrowsError(try load(replacing(edition, ["workspace_id": .string(channel)])))
+      let first = try RoutineAssignment.identity(assigning: true, head: .null, version: version)
+      XCTAssertEqual(first.grant, version)
+      let id = UUID().uuidString.lowercased()
+      func head(_ action: String) -> CoreJSON {
+        .object(["id": .string(id), "intent": .object(["action": .string(action), "version_id": .string(version),
+          "decision_id": .string(first.decision), "grant_id": .string(version)])])
+      }
+      XCTAssertEqual(try RoutineAssignment.identity(assigning: false, head: head("complete"), version: version).decision, first.decision)
+      XCTAssertThrowsError(try RoutineAssignment.identity(assigning: false, head: head("cancel"), version: version))
+      XCTAssertThrowsError(try RoutineAssignment.identity(assigning: false, head: .null, version: version))
+      XCTAssertNotEqual(try RoutineAssignment.identity(assigning: true, head: head("cancel"), version: version).decision, first.decision)
+      XCTAssertNil(try RoutineAssignment.cancellation(head("cancel"), channel: channel, routine: routine))
+      XCTAssertEqual(try RoutineAssignment.cancellation(head("claim"), channel: channel, routine: routine),
+        .object(["intent": .object(["action": .string("cancel"), "previous_id": .string(id),
+          "channel_id": .string(channel), "subject_id": .string(routine)])]))
+    }
+  }
+
   func testBuilderReproducesSharedFixtureBytesAndPreservesUnknownKeys() throws {
     let all = try fixture()
     let channel = try XCTUnwrap(all["channel_id"]?.text)

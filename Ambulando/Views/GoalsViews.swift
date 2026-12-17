@@ -499,14 +499,143 @@ struct LoopsView: View {
 }
 #else
 struct LoopsView: View {
+    @Environment(AppModel.self) private var model
     var body: some View {
-        ContentUnavailableView {
-            Label("Routines", systemImage: "repeat")
-        } description: {
-            Text("Regular work and routines we delegate to our agents.\n\nThis is a placeholder. No routines are scheduled or running from this page.")
+        PhoneRoutines(scope: model.selectedWorkspaceBoundary).id(model.selectedWorkspaceBoundary?.id)
+    }
+}
+
+private struct PhoneRoutines: View {
+    let scope: WorkspaceBoundary?
+    @Environment(AppModel.self) private var model
+    @State private var library: RoutineLibrary?
+    @State private var busy = false
+    @State private var message = ""
+    @State private var deletion: CoreJSON?
+    @State private var pendingCancellations: [CoreJSON] = []
+    @State private var assignment: RoutineProposal?
+    @State private var previous: String?
+
+    // The shared reader checks the canonical digest, author, channel and version.
+    // Execution and the full plan verifier stay on the enrolled host.
+    private static let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+        let definition = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        guard !definition.validate().contains(where: { $0.severity == .error }) else {
+            throw FreshCoreError("invalid_edition")
         }
+    }
+
+    private var rows: [CoreJSON] {
+        library?.rows["routines"]?.filter { $0["state"]?.text != "archived" } ?? []
+    }
+
+    var body: some View {
+        List {
+            if busy { ProgressView() }
+            if !message.isEmpty { Text(message) }
+            ForEach(pendingCancellations.indices, id: \.self) { index in
+                let item = pendingCancellations[index]
+                Text("Archived \(item["name"]?.text ?? "Routine"). Future runs are blocked. Cancellation needs channel management access.")
+                Button("Retry cancellation") { archive(item) }
+            }
+            if library != nil && rows.isEmpty { Text("No Routines in this workspace.") }
+            ForEach(rows.indices, id: \.self) { index in
+                let row = rows[index]
+                if let id = row["id"]?.text, let channel = row["container_id"]?.text {
+                    Section(row["name"]?.text ?? "Routine") {
+                        let paused = row["state"]?.text == "paused"
+                        Text(paused ? "Paused" : "Active")
+                        if let edition = library?.proposals.values.first(where: {
+                            $0.isCurrent && $0.channel == channel && $0.payload["routine_id"]?.text == id
+                        }) {
+                            Text(edition.payload["summary"]?.text ?? "")
+                            Text("Device " + (edition.payload["assigned_device_id"]?.text ?? ""))
+                                .font(.caption).textSelection(.enabled)
+                            ForEach(Array((edition.payload["steps"]?.values ?? []).enumerated()), id: \.offset) { _, step in
+                                Text(step["title"]?.text ?? step["step_key"]?.text ?? "Step")
+                            }
+                            Button("Assign version…") {
+                                perform { runtime in
+                                    let head = try await runtime.routineExecution(edition, assigning: true,
+                                        previewAssignment: true, validate: Self.validate)
+                                    previous = head["id"]?.text
+                                    assignment = edition
+                                }
+                            }.disabled(paused)
+                        }
+                        Button(paused ? "Enable Routine" : "Pause Routine") {
+                            perform { runtime in
+                                _ = try await runtime.setRoutineState(routineId: id, channel: channel, active: paused)
+                            }
+                        }
+                        Button("Delete…", role: .destructive) { deletion = row }
+                    }
+                }
+            }
+        }
+        .disabled(busy)
         .navigationTitle("Routines")
-        .accessibilityIdentifier("loops.placeholder")
+        .task { await update { _ in } }
+        .refreshable { await update { _ in } }
+        .confirmationDialog("Delete Routine and stop future runs? History will be preserved.",
+            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) { row in
+            Button("Delete Routine", role: .destructive) {
+                archive(row)
+            }
+        }
+        .confirmationDialog(previous == nil ? "Assign to the listed device?" : "Replace the current assignment?",
+            isPresented: Binding(get: { assignment != nil }, set: { if !$0 { assignment = nil } }), presenting: assignment) { edition in
+            Button("Assign version") {
+                let expected = previous
+                perform { runtime in
+                    _ = try await runtime.routineExecution(edition, assigning: true, replacing: expected, validate: Self.validate)
+                    message = "Assigned. Scheduling is controlled on the enrolled Mac."
+                }
+            }
+        } message: { edition in
+            Text("Version \(edition.version)\nSHA-256 \(edition.digest)\nThis leaves scheduling unchanged.")
+        }
+    }
+
+    private func archive(_ row: CoreJSON) {
+        guard let id = row["id"]?.text, let channel = row["container_id"]?.text else { return }
+        perform { runtime in
+            do {
+                try await runtime.deleteRoutine(routineId: id, channel: channel)
+                pendingCancellations.removeAll { $0 == row }
+            } catch let error as FreshCoreError where error.code == "archived_cancel_unconfirmed" {
+                if !pendingCancellations.contains(row) { pendingCancellations.append(row) }
+            }
+        }
+    }
+
+    private func perform(_ action: @escaping @MainActor (TypedInboxRuntime) async throws -> Void) {
+        Task { await update(action) }
+    }
+
+    private func update(_ action: @MainActor (TypedInboxRuntime) async throws -> Void) async {
+        guard !busy else { return }
+        guard let scope, scope == model.selectedWorkspaceBoundary, model.isUnlocked,
+              let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+              target.boundary == scope, target.isCurrent, let runtime = target.typed else {
+            message = "Sign in to a workspace with Routines enabled."
+            return
+        }
+        busy = true
+        message = ""
+        defer { busy = false }
+        do {
+            try await action(runtime)
+            let validator = Self.validate
+            let fresh = try await target.runtime.engine.perform("routine-library", priority: .user) {
+                try await runtime.routineLibrary(validate: validator)
+            }
+            guard target.isCurrent, model.selectedWorkspaceBoundary == scope, !Task.isCancelled else { return }
+            library = fresh
+        } catch {
+            library = nil
+            message = "Could not confirm Routines. Check channel permissions and refresh."
+        }
     }
 }
 #endif

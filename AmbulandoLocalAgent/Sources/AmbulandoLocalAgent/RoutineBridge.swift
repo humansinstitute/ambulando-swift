@@ -70,6 +70,10 @@ public struct RoutineLaunch: Codable, Sendable {
         return verified
     }
 
+    static func requireActive(_ state: String) throws {
+        guard state == "active" else { throw ScheduleRecovery.paused }
+    }
+
     func validate() throws -> RoutinePlan {
         let plan = try RoutinePlan(edition: edition, scope: scope)
         try review.verify(plan, expected: scope, localDevice: scope.binding)
@@ -248,11 +252,11 @@ extension LocalAgentRegistry {
             return try engine.identity.authorizeRoutine(consent, head: head, inline: inline, installation: prover,
                 currentConsent: { try current() ? consent : nil }, currentHead: { try current() ? head : .revoked })
         }
-        if request.trigger == "schedule" {
+        do {
             // Workspace pause/resume (from any client) governs host schedules. Only an
-            // authoritative "active" row lets a scheduled occurrence start.
+            // authoritative "active" row lets any occurrence start.
             let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
-            guard state == "active" else { throw ScheduleRecovery.paused }
+            try RoutineLaunch.requireActive(state)
         }
         var children = [String: (engine: ManualRoutine, edition: Data)]()
         for child in request.children {
@@ -283,8 +287,7 @@ extension LocalAgentRegistry {
         let routedEngines = stepEngines
         let driver = LedgerRoutineDriver(ledger: ledger, authority: {
             guard try current() else { throw RoutineError.unsupportedAuthority }
-            // Pending revalidates the current grant, immutable decision,
-            // reviewer membership, binding and executor inside one transaction.
+            // Pending revalidates the assignment pins, binding and executor inside one transaction.
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
             return request.review
@@ -406,7 +409,7 @@ public enum AgentRoutineSetup {
         case Data([1]): return (true, "Scheduled in Agent Host.")
         case Data([2]): return (true, "Waiting for verified access. Check Agents and Recent Runs.")
         case Data([4]): return (true, "Paused in workspace. Resume the Routine to run future schedules.")
-        case Data([3]): return (true, "Claim blocked. Check Recent Runs. If interrupted, stop this schedule and assign a newly approved edition after the lease expires.")
+        case Data([3]): return (true, "Claim blocked. Check Recent Runs. If interrupted, stop this schedule and assign a new edition after the lease expires.")
         default: throw RoutineError.writeUnconfirmed
         }
     }

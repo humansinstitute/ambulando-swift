@@ -182,14 +182,35 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try RoutineTool.verifyProfile(["ready": true]))
     }
 
-    private func makeScope(_ plan: RoutinePlan) throws -> RoutineAuthority {
+    private func makeScope(_ plan: RoutinePlan, direct: Bool = false) throws -> RoutineAuthority {
         let point = P256.Signing.PrivateKey().publicKey.x963Representation
         return RoutineAuthority(
             origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
             app: npub(2), channel: channel, owner: npub(3), executor: npub(4), installation: point.hexString,
             suite: InstallationChallenge.suite, fingerprint: SHA256Hex.of(point),
-            routine: plan.routine, binding: id(), decision: id(), edition: plan.version, grant: id(),
+            routine: plan.routine, binding: id(), decision: id(), edition: plan.version, grant: direct ? plan.version : id(),
             snapshot: try plan.digest())
+    }
+
+    func testDirectAssignmentAndDormantSchedules() throws {
+        let plan = try RoutinePlan(branchJoinDraft(), channel: channel, agent: npub(4), proposed: true)
+        let parent = try XCTUnwrap(plan.operations().first?["data"] as? RoutineObject)
+        XCTAssertEqual(parent["state"] as? String, "paused")
+        for direct in [true, false] {
+            let scope = try makeScope(plan, direct: direct)
+            let authority = RoutineReview(authority: scope, device: device, creator: id(), reviewer: "", grantee: "",
+                version: plan.version, grant: scope.grant, digest: scope.snapshot, supported: Set(plan.permissions))
+            if direct {
+                try authority.verify(plan, expected: scope, localDevice: device)
+                XCTAssertThrowsError(try authority.verify(plan, expected: scope, localDevice: id()))
+            } else {
+                XCTAssertThrowsError(try authority.verify(plan, expected: scope, localDevice: device))
+            }
+        }
+        try RoutineLaunch.requireActive("active")
+        for state in ["paused", "archived", ""] {
+            XCTAssertThrowsError(try RoutineLaunch.requireActive(state))
+        }
     }
 
     func testScheduleBackoffReleasesCapacityAndRotates() {

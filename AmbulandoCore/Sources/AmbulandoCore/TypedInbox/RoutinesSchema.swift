@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 /// Sol channelRoutinesDeclaration (418f3b9) over the shipped v5, with version 6.
@@ -66,4 +65,3 @@ enum RoutinesSchema {
         }
     }
 }
-#endif

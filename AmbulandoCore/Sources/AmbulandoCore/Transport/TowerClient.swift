@@ -98,14 +98,12 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
-        #if os(macOS)
         if rest.count >= 3, rest[0] == "tables", RoutineLibrary.names.contains(rest[1]) {
             if rest.count == 3 { return rest[2] == "query" }
             guard rest[2] == "rows", UUID(uuidString: rest[3]) != nil else { return false }
             if rest.count == 4 { return ["devices", "routine_decisions", "routines", "routine_versions"].contains(rest[1]) }
             return rest.count == 6 && rest[1] == "artifact_refs" && rest[4] == "objects" && UUID(uuidString: rest[5]) != nil
         }
-        #endif
         guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil || TypedInboxTables.names.contains(rest[1]) || ChiefOfStaffTables.names.contains(rest[1]) else { return false }
         if rest.count == 3 { return rest[2] == "query" }
         return rest.count == 4 && rest[2] == "rows" && AppDataTransport.isSafeToken(rest[3])
@@ -271,11 +269,9 @@ public struct TowerClient: Sendable {
     private func signedRequest(method: String, path: String, query: [URLQueryItem], appNpub: String?, jsonBody: Data?) async throws -> URLRequest {
         guard let signer else { throw IdentityError.locked }
         try Task.checkCancellation()
-        #if os(macOS)
         if path.hasPrefix("/api/v5/"), path.contains("/tables/artifact_refs/rows/"), method != "GET" {
             throw TowerError.unsafePath
         }
-        #endif
         let url: URL
         if let base = typedManifestBase, path.hasPrefix(base + "/manifest") {
             guard query.isEmpty else { throw TowerError.unsafePath }

@@ -1,4 +1,4 @@
-# Run an approved Routine on Mac
+# Run an assigned Routine on Mac
 
 Use a standard HTTPS workspace with verified App Data v6 and the execution
 admission, history and inline result contract. E1 remains closed to this
@@ -43,14 +43,14 @@ across workspaces. Locked, corrupt or mismatched keys need separate recovery.
 Existing channel-bound P-256 and Nostr assignments keep their original
 keys and history. Stop the old schedule and reconcile any effects before
 migrating. Have the custodian retire the old binding. Enrol the workspace
-device, propose a new edition, review it and confirm reassignment against
+device, save a new edition and confirm reassignment against
 the current predecessor. Enable its schedule separately.
 
 If a schedule reports a blocked claim, check **Recent Runs** and the effects
 of the earlier attempt. A matching completion advances the local cursor
 without repeating steps. Never reclaim an expired lease. Stop the old schedule,
 wait for any live lease to expire and use the reassignment procedure with a
-newly approved edition. Enable its schedule separately. Past occurrences
+newly assigned edition. Enable its schedule separately. Past occurrences
 remain in history. No local schedule change revokes a server binding.
 
 ## Roles and first run
@@ -65,18 +65,19 @@ remain in history. No local schedule change revokes a server binding.
    receiving the same reply run in parallel. A step selecting several replies
    waits for all of them (a join). Validation blocks cycles, broken references
    and unsupported kinds. The preview shows the waves and resolved inputs.
-   **Save & propose** writes the canonical edition in one atomic batch and
+   **Save version** writes the canonical edition in one atomic batch and
    returns `@[Name](mention:routine:<id>)`. Editing saves a new version and
    keeps unknown configuration keys and triggers. The same definitions are
    written by the agent CLI.
-2. A channel custodian opens the proposal and uses **Reviewer access** to
-   grant review to another human with channel access. The server requires an
-   independent reviewer. A personal workspace without one needs another
-   authorised human. Refresh after granting access.
-3. The reviewer opens the proposal in **All Routines**, checks the binding,
-   digest, permissions, effects and mappings, then selects **Approve Routine**.
-   The custodian refreshes and selects **Assign approved edition**. This
-   operation requires explicit confirmation of any previous assignment.
+2. New scheduled Routines start paused. Editing preserves the existing state.
+   Open **All Routines**, choose the latest saved version and check its device,
+   digest, permissions, effects and mappings. Use **Enable Routine** to resume
+   a paused Routine only when ready. Existing installed schedules can resume.
+3. With channel management access, select **Assign edition** and confirm the
+   device and any assignment being replaced. Human and agent editions follow
+   the same path, including pending proposals saved before build 328. Each
+   explicit assignment has a fresh ID. Assignment leaves local scheduling
+   unchanged. Saving a version never transfers an assignment.
 4. On the assigned Mac select **Test run** with `{}`. The Routine's history
    lists every step with its agent, final reply or error. A failed step is
    recorded with `failed_step`, `error` and `error_code`; later joins do not
@@ -88,7 +89,7 @@ remain in history. No local schedule change revokes a server binding.
 
 - Each Agent step runs on the local agent named by its `config_json.agent`,
   through that agent's own enabled binding for the same workspace, app and
-  trusted owner. The first agent step's agent must be the approved executor.
+  trusted owner. The first agent step's agent must be the assigned executor.
   A missing, stopped or unbound agent fails the run before it starts.
 - Agent steps run as real local sessions (CLI, OpenRouter Pi or managed relay)
   limited to that agent's existing explicit folder, internet and unattended-tool
@@ -121,7 +122,7 @@ remain in history. No local schedule change revokes a server binding.
     - Seatbelt treats this Mac's own addresses as local, so services listening
       on the Mac stay reachable while internet is off.
     - Mapped inputs are untrusted data that can steer a tool-capable agent.
-      Only a reviewer other than the edition's creator can approve it.
+      Check input sources and tool access before assigning the edition.
 - A read action has `kind`, target UUID, positive row `revision`, optional
   `whenTrue` boolean input name and exactly the matching permission
   (`document.read`, `html_artefact.read`, `napplet.read` or `file_data.read`).
@@ -129,11 +130,11 @@ remain in history. No local schedule change revokes a server binding.
   `field`. HTML and Napplet code are inert. No arbitrary script execution,
   document writes, private Napplet data, file publication or multipart output.
 - A `trigger_routine` action requires `routine.invoke`, target Routine UUID,
-  revision, child edition UUID and digest. The approved child must list
+  revision, child edition UUID and digest. The assigned child must list
   `{"kind":"routine","source":"parent-uuid"}`. The graph uses one executor,
   channel and binding, at most eight levels and sixteen distinct subjects.
   A parent holds its run reservation while releasing the worker permit.
-- **Enable Agent Host schedule** persists consent for this approved edition
+- **Enable Agent Host schedule** persists consent for this assigned edition
   and its cursor in the encrypted Agent vault. Scheduling can continue after
   the app quits and resumes after host restart and vault unlock. Use **Stop
   Agent Host schedule** to withdraw local consent. Only empty JSON inputs
@@ -152,4 +153,10 @@ remain in history. No local schedule change revokes a server binding.
 - The live adapter uses one lease per run, renewed while steps run, and a
   64 KiB inline result ceiling. A missing
   grant, revoked binding, changed edition or uncertain result fails closed.
-  There is no automatic failover. Use a new approved edition for changes.
+  There is no automatic failover. Use a newly assigned edition for changes.
+
+- **Delete** archives the Routine before cancelling the current execution
+  head. It preserves versions and run history. If cancellation is unconfirmed,
+  check channel management access and retry. Archived Routines cannot resume.
+  Pause and Delete require the server to enforce Routine state on admission
+  and lease operations.
