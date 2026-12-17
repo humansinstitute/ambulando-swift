@@ -13,6 +13,13 @@
     static let fingerprint = AmbulandoCore.SHA256Hex.of(Data(repeating: 10, count: 32))
     static let challenge = String(repeating: "f", count: 64)
     static let decision = MacRegressionMemory<CoreJSON>()
+    static let execution = MacRegressionMemory<String>()
+    static func execute(_ source: String, inputs: Data, post: Bool) async throws {
+      guard enabled, !post, execution.load() == nil, try CoreJSON.parse(inputs) == .object([:])
+      else { throw FreshCoreError("fixture_invalid_launch") }
+      try await Task.sleep(for: .milliseconds(300))
+      execution.save(source)
+    }
     static let scenario = MacRegressionMemory<String>()
     /// Builder saves (atomic batch) and the workspace pause switch, as Tower would store them.
     static let savedBatch = MacRegressionMemory<CoreJSON>()
@@ -57,6 +64,18 @@
         "routines", "routine_versions", "routine_steps", "routine_triggers", "routine_editions",
         "routine_assignments", "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
       ]
+      if path.hasSuffix("/execution/admission") {
+        guard let source = execution.load() else { return try answer(["items": []]) }
+        let admission: Row = ["workspace_id": workspace, "channel_id": FixtureTower.generalChannel,
+          "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
+          "decision_id": id(6), "occurrence_id": id(8), "source_id": source, "kind": "manual"]
+        let result: Row = ["state": "succeeded", "steps": ["choose": ["inputs": ["a": "fixture"],
+          "started_at": "2026-12-01T08:00:00Z", "finished_at": "2026-12-01T08:00:01Z", "result": "Fixture output"]]]
+        var intent = admission
+        intent["action"] = "complete"
+        intent["result_sha256"] = try AmbulandoCore.SHA256Hex.of(CoreJSON.parse(JSONSerialization.data(withJSONObject: result)).canonicalData())
+        return try answer(["items": [["admission": admission, "intent": intent, "result": result, "completion": id(9)]]])
+      }
       if path.hasSuffix("/execution/devices") {
         guard mode != "denied", request.httpMethod == "POST",
               let auth = request.value(forHTTPHeaderField: "Authorization"),
@@ -249,6 +268,18 @@
   extension MacThreadRegression {
     static func routineCheck(_ window: NSWindow, model: AppModel) async throws {
       typealias F = MacRoutineFixture
+      let failed = try JSONDecoder().decode(RoutineAttempt.self, from: Data(
+        #"{"source":"source","occurrenceID":"occurrence","startedAt":0,"updatedAt":1,"state":"failed","error":"Claim denied"}"#.utf8))
+      for admission: CoreJSON in [.object(["source_id": .string("source"), "occurrence_id": .string("id")]),
+                                  .object(["occurrence_id": .string("occurrence")])] {
+        let pending = CoreJSON.object(["admission": admission, "claim_id": .string("lease")])
+        let reopened = MacRunHistory.parse(pending, attempts: [failed], order: [])
+        try require(reopened?.displayState == "Failed" && reopened?.error == "Claim denied", "claim denial survives reopen")
+        let completed = CoreJSON.object(["admission": admission, "completion": .string("done"),
+                                         "result": .object(["state": .string("succeeded")])])
+        try require(MacRunHistory.parse(completed, attempts: [failed], order: [])?.displayState == "Completed",
+          "verified completion wins over local failure")
+      }
       guard F.enabled, model.fixture != nil,
         let runtime = model.personalInboxTarget(workspaceId: FixtureTower.studio)?.typed
       else { throw Failure(description: "Isolated typed fixture required") }
@@ -314,8 +345,26 @@
       try press(window, "routine.item." + F.id(3))
       try await waitFor(window, "routine.run." + F.id(7), "individual history")
       try snapshot(window, model: model, name: "review")
+      try await waitFor(window, "routine.testRun." + F.id(4), "test launch")
+      try press(window, "routine.testRun." + F.id(4))
+      try await waitFor(window, "routine.confirmRun", "explicit test confirmation")
+      try press(window, "routine.confirmRun")
+      try await waitFor(window, "routine.test.status", "visible launch status")
+      try await waitFor(window, "routine.ledger." + F.id(8), "completed test history")
+      try press(window, "routine.ledger." + F.id(8))
+      try await waitFor(window, "routine.step.choose", "step detail")
+      try require(containsText(window, "Fixture output") && containsText(window, "Started ") &&
+        containsText(window, "Inputs  {"), "inputs, timing and output")
+      let firstSource = F.execution.load()
+      try press(window, "routine.testRun." + F.id(4))
+      try await waitFor(window, "routine.confirmRun", "second confirmation")
+      try press(window, "routine.confirmRun")
+      await settle()
+      try require(containsText(window, "fixture_invalid_launch") && F.execution.load() == firstSource,
+        "rejected attempt keeps actionable error and does not replace successful history")
       try press(window, "routines.recent")
       await settle()
+      try await waitFor(window, "routine.ledger." + F.id(8), "reopened execution history")
       try press(window, "routine.run." + F.id(7))
       try await waitFor(window, "routine.result", "step result")
       try snapshot(window, model: model, name: "result")
@@ -411,7 +460,42 @@
       try press(sheet, "routine.change." + F.id(4))
       await settle()
       try require(draft.load()?.contains(F.id(4)) == true, "exact change request draft")
+      sheet.orderOut(nil)
+      try await checkRunMessage(window, model: model)
       print("PASS Routines scoped reads, permission checks, history, results, visual builder, canonical save and pause/resume")
+    }
+
+    static func checkRunMessage(_ window: NSWindow, model: AppModel) async throws {
+      typealias F = MacRoutineFixture
+      guard let workspace = model.selectedWorkspace else { throw Failure(description: "No fixture workspace") }
+      let reference = ["workspace_id": workspace.id, "channel_id": FixtureTower.generalChannel,
+        "scope_id": FixtureTower.scopeAmbulando, "routine_id": F.id(3), "version_id": F.id(4), "run_id": F.id(8)]
+      let message = try MessageRecord(raw: JSONSerialization.data(withJSONObject: [
+        "id": F.id(9), "workspace_id": workspace.id, "channel_id": FixtureTower.generalChannel,
+        "metadata": ["routine_run": reference], "body": "Fixture output", "sender_npub": FixtureTower.rick,
+        "created_at": "2026-12-01T08:00:00Z", "row_version": 1
+      ]))
+      let chat = NSWindow(contentViewController: NSHostingController(rootView:
+        MessageCell(message: message, people: PeopleDirectory(), workspace: workspace, extras: MessageExtras())
+          .environment(model).frame(width: 720, height: 420)))
+      chat.makeKeyAndOrderFront(nil)
+      defer { chat.orderOut(nil) }
+      try await waitFor(chat, "routine.pill", "Routine pill")
+      try press(chat, "routine.runPill")
+      try await waitFor(chat, "routine.exact." + F.id(8), "Run pill exact execution")
+      try press(chat, "routine.closeRun")
+      await settle()
+      try await menuAction(chat, title: "See Run")
+      try await waitFor(chat, "routine.exact." + F.id(8), "menu exact execution")
+      try press(chat, "routine.closeRun")
+      await settle()
+      try press(chat, "routine.pill")
+      try await waitFor(window, "routine.assign." + F.id(4), "linked Routine")
+      try await menuAction(chat, title: "Edit Routine")
+      try await waitFor(window, "routine.builder.scope", "linked editor scope")
+      try await waitFor(window, "routine.builder.channel", "linked editor channel")
+      try press(window, "routine.builder.cancel")
+      print("PASS Test Run confirmation, step detail, reopened history, both pills and both native menu actions")
     }
   }
 #endif

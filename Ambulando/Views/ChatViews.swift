@@ -2293,3 +2293,105 @@ private struct BackupRecordingView: View {
         started = nil
     }
 }
+
+struct RoutineMessageActions: View {
+    @Environment(AppModel.self) private var model
+    let link: RoutineRunLink
+    @State private var showingRun = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button("Routine", systemImage: "repeat") { Self.open(link, model: model, edit: false) }
+                .accessibilityIdentifier("routine.pill")
+            Button("Run", systemImage: "clock") { showingRun = true }
+                .accessibilityIdentifier("routine.runPill")
+        }
+        .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+        .sheet(isPresented: $showingRun) {
+            LinkedRoutineRun(link: link, boundary: model.selectedWorkspaceBoundary)
+                .environment(model)
+        }
+    }
+
+    static func open(_ link: RoutineRunLink, model: AppModel, edit: Bool) {
+        guard model.canRead, model.selectedWorkspaceBoundary?.workspaceId == link.workspace,
+          model.navigation.value.groups.contains(where: {
+            $0.id == link.scope && $0.channels.contains(where: { $0.id == link.channel })
+          }) else { model.notice = "Routine channel unavailable. Check workspace and access."; return }
+        #if os(macOS)
+        model.pendingRoutineTarget = .init(workspaceId: link.workspace, routineId: link.routine, edit: edit)
+        #else
+        model.phoneRoutineID = link.routine
+        model.phoneEditRoutine = edit
+        #endif
+        model.openLoops()
+    }
+}
+
+struct LinkedRoutineRun: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let link: RoutineRunLink
+    let boundary: WorkspaceBoundary?
+    @State private var run: RoutineLedgerRun?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Run details").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }.accessibilityIdentifier("routine.closeRun")
+            }
+            if failed || boundary != model.selectedWorkspaceBoundary || !model.isUnlocked {
+                Text("Run unavailable. Check the original channel, access and connection.")
+            } else if let run {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(run.displayState + " · " + run.recordedAt).bold()
+                        Text(run.occurrenceId).font(.caption.monospaced())
+                        if let error = run.error { Text(verbatim: error).foregroundStyle(.red) }
+                        ForEach(run.steps) { step in
+                            Divider()
+                            Text(step.stepKey + " · " + step.state).bold()
+                            Text([step.startedAt, step.finishedAt].compactMap { $0 }.joined(separator: " – "))
+                            if let inputs = step.inputsJSON { Text(verbatim: "Inputs  " + inputs) }
+                            if let result = step.result { Text(verbatim: "Output  " + result) }
+                            if let data = step.dataJSON { Text(verbatim: data) }
+                            if let error = step.error { Text(verbatim: error).foregroundStyle(.red) }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }.accessibilityIdentifier("routine.exact." + run.occurrenceId)
+            } else { ProgressView("Finding run…") }
+        }
+        .padding()
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 360)
+        #endif
+        .task {
+            guard let boundary, boundary.workspaceId == link.workspace,
+              let target = model.personalInboxTarget(workspaceId: link.workspace),
+              target.boundary == boundary, target.isCurrent, let runtime = target.typed,
+              model.navigation.value.groups.contains(where: {
+                $0.id == link.scope && $0.channels.contains(where: { $0.id == link.channel })
+              }) else { failed = true; return }
+            do {
+                var cursor: String?
+                var seen = Set<String>()
+                repeat {
+                    try Task.checkCancellation()
+                    let page = try await runtime.routineHistory(channel: link.channel, cursor: cursor)
+                    guard target.isCurrent, model.selectedWorkspaceBoundary == boundary else { break }
+                    if let item = page["items"]?.values?.first(where: link.matches),
+                       let parsed = RoutineLedgerRun.parse(item) {
+                        run = parsed
+                        return
+                    }
+                    guard let next = page["next_cursor"]?.text, seen.insert(next).inserted else { break }
+                    cursor = next
+                } while true
+            } catch {}
+            failed = true
+        }
+    }
+}

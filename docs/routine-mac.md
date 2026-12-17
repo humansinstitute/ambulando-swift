@@ -57,7 +57,7 @@ remain in history. No local schedule change revokes a server binding.
 
 1. Set up each local agent the Routine uses on the assigned Mac, with workspace
    access and any folder or tool grants it needs. In **Routines → Overview →
-   New Routine**, the visual builder asks for a name, channel, enrolled Routine
+   New Routine**, choose a Scope and then a Channel. The builder also asks for a name, enrolled Routine
    Device, schedule (daily 06:00 in this Mac's timezone by default) and the
    first agent's opening prompt. **Add step** offers **Agent**; **Function** is
    shown as coming soon. Each step picks its own agent. Select an earlier
@@ -69,7 +69,7 @@ remain in history. No local schedule change revokes a server binding.
    returns `@[Name](mention:routine:<id>)`. Editing saves a new version and
    keeps unknown configuration keys and triggers. The same definitions are
    written by the agent CLI.
-2. New scheduled Routines start paused. Editing preserves the existing state.
+2. New scheduled Routines start paused. Editing within a channel preserves the existing state.
    Open **All Routines**, choose the latest saved version and check its device,
    digest, permissions, effects and mappings. Use **Enable Routine** to resume
    a paused Routine only when ready. Existing installed schedules can resume.
@@ -78,12 +78,45 @@ remain in history. No local schedule change revokes a server binding.
    the same path, including pending proposals saved before build 328. Each
    explicit assignment has a fresh ID. Assignment leaves local scheduling
    unchanged. Saving a version never transfers an assignment.
-4. On the assigned Mac select **Test run** with `{}`. The Routine's history
+4. On the assigned Mac select **Test run** with the declared JSON inputs
+   (use `{}` for no inputs). **Run now** executes real steps. Posting to chat
+   is off for each test. To post, select the test toggle and confirm **Run and
+   post**. The Routine's history
    lists every step with its agent, final reply or error. A failed step is
    recorded with `failed_step`, `error` and `error_code`; later joins do not
    start. Confirm the results again after reopening.
    If unconfirmed, check history before retrying. A second manual launch
    is a new request. A failed or expired claim needs custodian reconciliation.
+
+## Moving a Routine
+
+Select **Edit Routine**, choose a Scope, then choose a Channel in that scope.
+Saving a move keeps the Routine ID, pauses it and writes a new version.
+The server checks both channels. Earlier versions and runs stay under their
+original permissions. Use **Recent Runs** or the original message's **Run**
+pill to inspect them. A scope change clears the old channel selection.
+
+If the assignment blocks a move, stop the local schedule and check for
+running work. **Cancel current assignment** is a separate action. It stops
+future execution even if the move is abandoned or rejected. Save again to
+move, then enable the Routine and explicitly assign the new version.
+A server without move support can reject this save.
+
+## Results and delivery
+
+**Post scheduled results to this channel** defaults on. For parallel branches
+choose a terminal step under **Final result**. The assigned host uses only
+the selected agent's final reply or function result. Failed and empty runs
+have short fallback messages. The maximum post is 8,000 UTF-8 bytes including
+any truncation notice. Open **Run** or **See Run** for the exact execution.
+**Routine** opens its current details. **Edit Routine** opens its editor.
+These references do not grant permission.
+
+The host records local attempts and retries pending delivery by occurrence
+without running the steps again. A completed execution does not confirm chat
+delivery. Delivery requires a compatible server and access to the original
+destination. Signed inline history has a 65,536-byte limit. Oversize inputs
+may be omitted and a result too large to record may fail.
 
 ## Supported bounds
 

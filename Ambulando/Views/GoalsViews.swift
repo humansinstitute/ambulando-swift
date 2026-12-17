@@ -513,6 +513,8 @@ private struct PhoneRoutines: View {
     @State private var message = ""
     @State private var deletion: CoreJSON?
     @State private var pendingCancellations: [CoreJSON] = []
+    @State private var history: [String: [RoutineLedgerRun]] = [:]
+    @State private var editing: RoutineProposal?
     @State private var assignment: RoutineProposal?
     @State private var previous: String?
 
@@ -526,7 +528,9 @@ private struct PhoneRoutines: View {
     }
 
     private var rows: [CoreJSON] {
-        library?.rows["routines"]?.filter { $0["state"]?.text != "archived" } ?? []
+        library?.rows["routines"]?.filter {
+            $0["state"]?.text != "archived" && (model.phoneRoutineID == nil || $0["id"]?.text == model.phoneRoutineID)
+        } ?? []
     }
 
     var body: some View {
@@ -538,7 +542,9 @@ private struct PhoneRoutines: View {
                 Text("Archived \(item["name"]?.text ?? "Routine"). Future runs are blocked. Cancellation needs channel management access.")
                 Button("Retry cancellation") { archive(item) }
             }
-            if library != nil && rows.isEmpty { Text("No Routines in this workspace.") }
+            if model.phoneRoutineID != nil { Button("All Routines") { model.phoneRoutineID = nil } }
+            if library != nil && rows.isEmpty { Text("No matching Routines. Check your workspace and access.") }
+            Text("Start a real test run on the assigned Mac. Test results are private to run history unless you choose to post.")
             ForEach(rows.indices, id: \.self) { index in
                 let row = rows[index]
                 if let id = row["id"]?.text, let channel = row["container_id"]?.text {
@@ -554,6 +560,7 @@ private struct PhoneRoutines: View {
                             ForEach(Array((edition.payload["steps"]?.values ?? []).enumerated()), id: \.offset) { _, step in
                                 Text(step["title"]?.text ?? step["step_key"]?.text ?? "Step")
                             }
+                            Button("Edit Routine") { editing = edition }
                             Button("Assign version…") {
                                 perform { runtime in
                                     let head = try await runtime.routineExecution(edition, assigning: true,
@@ -562,6 +569,30 @@ private struct PhoneRoutines: View {
                                     assignment = edition
                                 }
                             }.disabled(paused)
+                        }
+                        Button("Recent Runs") {
+                            perform { runtime in
+                                let page = try await runtime.routineHistory(channel: channel)
+                                guard model.selectedWorkspaceBoundary == scope else { return }
+                                history[id] = (page["items"]?.values ?? []).compactMap { RoutineLedgerRun.parse($0) }
+                                    .filter { $0.subjectId == id }
+                            }
+                        }
+                        if let runs = history[id] {
+                            if runs.isEmpty { Text("No matching runs in the latest channel history.") }
+                            ForEach(runs) { run in
+                                DisclosureGroup(run.displayState + " · " + run.recordedAt) {
+                                    Text(run.occurrenceId).font(.caption)
+                                    if let error = run.error { Text(verbatim: error) }
+                                    ForEach(run.steps) { step in
+                                        Text(step.stepKey + " · " + step.state).bold()
+                                        Text([step.startedAt, step.finishedAt].compactMap { $0 }.joined(separator: " – "))
+                                        if let inputs = step.inputsJSON { Text(verbatim: "Inputs  " + inputs) }
+                                        if let result = step.result { Text(verbatim: "Output  " + result) }
+                                        if let error = step.error { Text(verbatim: error) }
+                                    }
+                                }
+                            }
                         }
                         Button(paused ? "Enable Routine" : "Pause Routine") {
                             perform { runtime in
@@ -575,6 +606,16 @@ private struct PhoneRoutines: View {
         }
         .disabled(busy)
         .navigationTitle("Routines")
+        .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            if let editing, let draft = library?.definitions[editing.version] {
+                PhoneRoutineContext(draft: draft) { definition in
+                    self.editing = nil
+                    perform { runtime in
+                        _ = try await runtime.saveRoutine(definition, propose: true, validate: Self.validate)
+                    }
+                }
+            }
+        }
         .task { await update { _ in } }
         .refreshable { await update { _ in } }
         .confirmationDialog("Delete Routine and stop future runs? History will be preserved.",
@@ -631,11 +672,70 @@ private struct PhoneRoutines: View {
                 try await runtime.routineLibrary(validate: validator)
             }
             guard target.isCurrent, model.selectedWorkspaceBoundary == scope, !Task.isCancelled else { return }
+            history = history.filter { key, _ in
+                fresh.rows["routines"]?.contains(where: { $0["id"]?.text == key &&
+                    $0["container_id"] == self.library?.rows["routines"]?.first(where: { $0["id"]?.text == key })?["container_id"] }) == true
+            }
             library = fresh
+            if model.phoneEditRoutine {
+                model.phoneEditRoutine = false
+                editing = fresh.proposals.values.first { $0.isCurrent && $0.payload["routine_id"]?.text == model.phoneRoutineID }
+                if editing == nil { message = "Cannot edit this version. Check channel access." }
+            }
         } catch {
+            history = [:]
             library = nil
-            message = "Could not confirm Routines. Check channel permissions and refresh."
+            message = (error as? FreshCoreError)?.code == "cancel_assignment_before_move"
+                ? "Cancel the current assignment on the Mac before moving this Routine."
+                : "Could not confirm Routines. Check channel permissions and refresh."
         }
     }
 }
+
+private struct PhoneRoutineContext: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State var draft: RoutineDefinition
+    let save: (RoutineDefinition) -> Void
+    @State private var scope = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("Scope", selection: Binding(get: { scope }, set: { newValue in
+                    if scope != newValue { draft.channelId = "" }
+                    scope = newValue
+                })) {
+                    Text("Choose a scope").tag("")
+                    ForEach(model.navigation.value.groups) { Text($0.scope.name).tag($0.id) }
+                }
+                Picker("Channel", selection: $draft.channelId) {
+                    Text("Choose a channel").tag("")
+                    ForEach(model.navigation.value.groups.flatMap(\.channels).filter { $0.scopeId == scope }) {
+                        Text(model.navigation.value.label($0)).tag($0.id)
+                    }
+                }
+                Toggle("Post scheduled results", isOn: $draft.postScheduledResults)
+                if draft.terminalKeys.count > 1 {
+                    Picker("Final step", selection: $draft.outputStepID) {
+                        Text("Choose a step").tag("")
+                        ForEach(draft.terminalKeys, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                Text("Cancel the old assignment on your Mac before moving. A move pauses the Routine. Earlier history stays in the original channel. Assign the new version on your Mac.")
+                Button("Save new version") {
+                    draft.manualTriggerConfig["scope_id"] = .string(scope)
+                    draft.manualTriggerConfig["channel_id"] = .string(draft.channelId)
+                    draft.manualTriggerConfig["post_to_chat"] = .bool(draft.postScheduledResults)
+                    if draft.terminalKeys.count == 1 { draft.outputStepID = draft.terminalKeys[0] }
+                    save(draft)
+                }.disabled(scope.isEmpty || draft.channelId.isEmpty ||
+                    (draft.postScheduledResults && draft.terminalKeys.count > 1 && !draft.terminalKeys.contains(draft.outputStepID)))
+            }.navigationTitle("Edit Routine")
+                .toolbar { Button("Cancel") { dismiss() } }
+                .onAppear { scope = model.navigation.value.groups.flatMap(\.channels).first { $0.id == draft.channelId }?.scopeId ?? "" }
+        }
+    }
+}
+
 #endif

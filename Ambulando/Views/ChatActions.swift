@@ -43,6 +43,11 @@ struct MessageCell: View, Equatable {
     @Environment(\.editChatMessage) private var editChatMessage
     @State private var confirmDelete = false
     @State private var gettingItDone = false
+    @State private var linkedRun: RoutineRunLink?
+    private var routineLink: RoutineRunLink? {
+        guard !message.deleted, pendingDelete == nil, pendingEdit == nil else { return nil }
+        return MessageDisplayCache.shared.display(message).routineRun
+    }
     @State private var reminding = false
     @State private var tagging = false
     @State private var autopilot: URL?
@@ -131,6 +136,9 @@ struct MessageCell: View, Equatable {
             #if !os(macOS)
             .overlay(alignment: .topTrailing) { messageControls }
             #endif
+            if let link = routineLink {
+                RoutineMessageActions(link: link).padding(.leading, 60).padding(.vertical, 4)
+            }
             if model.identity.npub != nil && !message.deleted && !inherited {
                 ReactionBar(reactions: reactions, me: model.identity.npub) { toggle($0) }
                     .padding(.leading, 60).padding(.trailing, 16)
@@ -140,6 +148,9 @@ struct MessageCell: View, Equatable {
             }
         }
         .contextMenu { actions }
+        .sheet(item: $linkedRun) { link in
+            LinkedRoutineRun(link: link, boundary: model.selectedWorkspaceBoundary).environment(model)
+        }
         .sheet(isPresented: $reminding) { ReminderSheet(message: message, workspace: workspace, title: threadTitle) }
         .sheet(isPresented: $gettingItDone) { GetItDoneSheet(message: message, workspace: workspace) }
         .confirmationDialog("Delete this message for everyone?", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -151,6 +162,10 @@ struct MessageCell: View, Equatable {
 
     /// The message's actions, shared by the visible ⋮ menu and the long-press / right-click menu.
     @ViewBuilder private var actions: some View {
+        if let link = routineLink {
+            Button("See Run", systemImage: "clock") { linkedRun = link }
+            Button("Edit Routine", systemImage: "pencil") { RoutineMessageActions.open(link, model: model, edit: true) }
+        }
         if !inherited { Menu {
             ForEach(ReactionEmoji.allCases, id: \.self) { emoji in
                 Button { toggle(emoji.rawValue) } label: { Label(emoji.name, systemImage: emoji.symbol) }
@@ -252,6 +267,10 @@ struct MessageCell: View, Equatable {
         var items = inherited ? [] : [NativeMessageAction("React", "face.smiling", children: ReactionEmoji.allCases.map { emoji in
             NativeMessageAction(emoji.name, emoji.symbol) { toggle(emoji.rawValue) }
         })]
+        if let link = routineLink {
+            items.append(NativeMessageAction("See Run", "clock") { linkedRun = link })
+            items.append(NativeMessageAction("Edit Routine", "pencil") { RoutineMessageActions.open(link, model: model, edit: true) })
+        }
         if !message.deleted {
             items.append(NativeMessageAction("Remind me", "bookmark") { reminding = true })
             items.append(NativeMessageAction("Get it done", "checkmark.circle") { gettingItDone = true })

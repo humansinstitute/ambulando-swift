@@ -83,6 +83,11 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                         case "inspect":
                             guard let assigned else { return (200, ["head": NSNull()]) }
                             return (200, ["head": ["id": head, "intent": try JSONSerialization.jsonObject(with: assigned.canonicalData())]])
+                        case "cancel":
+                            XCTAssertEqual(intent["previous_id"]?.text, head)
+                            cancellations += 1
+                            assigned = nil
+                            return (200, ["id": UUID().uuidString.lowercased()])
                         case "assign":
                             if legacyServer { return (404, ["code": "unavailable"]) }
                             if denyWrites { return (403, ["code": "denied"]) }
@@ -175,6 +180,20 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(launch["decision"], server.assigned?["decision_id"])
             XCTAssertEqual(launch["grant"]?.text, edition.version)
         }
+        var moving = try XCTUnwrap(library.definitions[edition.version])
+        moving.channelId = UUID().uuidString.lowercased()
+        let original = try await runtime.assignmentForMove(moving)
+        XCTAssertEqual(server.cancellations, 0)
+        _ = try await runtime.routineExecution(edition, assigning: true, replacing: server.head, validate: validate)
+        do {
+            try await runtime.cancelForMove(moving, expected: original)
+            XCTFail("cancelled a replacement assignment")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "move_cancel_unconfirmed") }
+        XCTAssertEqual(server.cancellations, 0)
+        let confirmed = try await runtime.assignmentForMove(moving)
+        try await runtime.cancelForMove(moving, expected: confirmed)
+        XCTAssertEqual(server.cancellations, 1)
+        _ = try await runtime.routineExecution(edition, assigning: true, validate: validate)
         let previous = server.head
         let pinned = server.assigned
         server.legacyServer = true

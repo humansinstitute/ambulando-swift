@@ -16,13 +16,22 @@ struct MacRoutineBuilder: View {
   @State private var ready = false
   @State private var saving = false
   @State private var saveError = ""
+  @State private var cancellationRequired = false
+  @State private var confirmCancellation = false
+  @State private var assignmentHead: CoreJSON?
   @State private var showResolvedPreview = true
   @State private var showScheduleOptions = false
   @State private var showStepChooser = false
 
   private var isEditing: Bool { initial?.baseVersionId != nil }
 
+  @State private var selectedScope = ""
+
   private var channels: [ChannelRecord] {
+    allChannels.filter { $0.scopeId == selectedScope }
+  }
+
+  private var allChannels: [ChannelRecord] {
     model.navigation.value.groups.flatMap(\.channels).filter { $0.workspaceId == scope.workspaceId }
   }
 
@@ -151,9 +160,8 @@ struct MacRoutineBuilder: View {
       agents = ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? [])
         .filter { $0.kind == "agent" }
         .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
-      if draft.channelId.isEmpty, let first = channels.first {
-        draft.channelId = first.id
-      }
+      selectedScope = allChannels.first { $0.id == draft.channelId }?.scopeId ?? ""
+      if !channels.contains(where: { $0.id == draft.channelId }) { draft.channelId = "" }
       if draft.assignedDeviceId.isEmpty, let firstDevice = activeDevices.first {
         draft.assignedDeviceId = firstDevice.id
       }
@@ -288,6 +296,38 @@ struct MacRoutineBuilder: View {
     .accessibilityIdentifier("routine.builder.validation")
   }
 
+  private var cancellationSummary: String {
+    let version = assignmentHead?["intent"]?["version_id"]?.text ?? ""
+    let head = assignmentHead?["id"]?.text ?? ""
+    return "Version " + version + "\nAssignment head " + head
+  }
+
+  @ViewBuilder private var moveControls: some View {
+    if draft.movesChannel {
+      Text("A move pauses this Routine. Earlier runs stay in the original channel. Cancel its assignment separately before moving.")
+        .foregroundStyle(.orange)
+    }
+    if draft.movesChannel && cancellationRequired {
+      Button("Cancel current assignment…", role: .destructive) { cancelAssignment(preview: true) }
+        .disabled(saving)
+        .confirmationDialog("Stop future runs in the original channel even if the move fails?",
+          isPresented: $confirmCancellation) {
+            Button("Cancel assignment", role: .destructive) { cancelAssignment(preview: false) }
+        } message: {
+          Text(verbatim: cancellationSummary)
+        }
+    }
+    Picker("Scope", selection: Binding(get: { selectedScope }, set: { value in
+      if value != selectedScope { draft.channelId = "" }
+      selectedScope = value
+    })) {
+      Text("Choose a scope").tag("")
+      ForEach(model.navigation.value.groups) { group in
+        Text(group.scope.name).tag(group.id)
+      }
+    }.accessibilityIdentifier("routine.builder.scope")
+  }
+
   private var basicsCard: some View {
     GroupBox {
       VStack(alignment: .leading, spacing: 10) {
@@ -306,6 +346,7 @@ struct MacRoutineBuilder: View {
         TextField("Optional summary", text: $draft.summary)
           .textFieldStyle(.roundedBorder)
           .accessibilityIdentifier("routine.builder.summary")
+        moveControls
         HStack(spacing: 12) {
           VStack(alignment: .leading, spacing: 4) {
             Text("Channel").font(.caption).foregroundStyle(.secondary)
@@ -316,7 +357,7 @@ struct MacRoutineBuilder: View {
               }
             }
             .labelsHidden()
-            .disabled(isEditing)
+            .disabled(selectedScope.isEmpty)
             .accessibilityIdentifier("routine.builder.channel")
           }
           .frame(maxWidth: .infinity, alignment: .leading)
@@ -876,9 +917,16 @@ struct MacRoutineBuilder: View {
         }
 
         Divider()
-        Text("Outputs stay in this channel’s run history.")
+        Toggle("Post scheduled results to this channel", isOn: $draft.postScheduledResults)
+          .accessibilityIdentifier("routine.builder.postScheduled")
+        if draft.terminalKeys.count > 1 {
+          Picker("Final result", selection: $draft.outputStepID) {
+            Text("Choose a final step").tag("")
+            ForEach(draft.terminalKeys, id: \.self) { Text($0).tag($0) }
+          }
+        }
+        Text("Test runs post only when you opt in. Changes require a new assignment.")
           .font(.caption)
-          .foregroundStyle(.secondary)
       }
       .padding(8)
     }
@@ -908,6 +956,32 @@ struct MacRoutineBuilder: View {
       .frame(maxWidth: .infinity)
   }
 
+  private func cancelAssignment(preview: Bool) {
+    guard !saving, let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+      target.boundary == scope, target.isCurrent, let runtime = target.typed
+    else { saveError = "Workspace unavailable. Reopen the editor."; return }
+    let pending = draft
+    saving = true
+    Task {
+      defer { saving = false }
+      do {
+        if preview {
+          let head = try await runtime.assignmentForMove(pending)
+          guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+          assignmentHead = head
+          confirmCancellation = true
+          return
+        }
+        guard let assignmentHead else { throw FreshCoreError("assignment_changed") }
+        try await runtime.cancelForMove(pending, expected: assignmentHead)
+        cancellationRequired = false
+        saveError = "Assignment cancelled. Save the new version to move this Routine."
+      } catch {
+        saveError = "Cannot confirm cancellation. Check active runs, the assigned version and channel management access."
+      }
+    }
+  }
+
   private func save(propose: Bool) {
     guard let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
       target.boundary == scope, target.isCurrent, let runtime = target.typed
@@ -915,6 +989,21 @@ struct MacRoutineBuilder: View {
       saveError = "Workspace unavailable. Sign in to a standard Routines v6 workspace."
       return
     }
+    guard channels.contains(where: { $0.id == draft.channelId }) else {
+      saveError = "Choose an accessible scope and channel."
+      return
+    }
+    if draft.terminalKeys.count == 1 { draft.outputStepID = draft.terminalKeys[0] }
+    if !draft.terminalKeys.contains(draft.outputStepID) {
+      draft.outputStepID = ""
+      if draft.postScheduledResults {
+        saveError = "Choose the final step to post."
+        return
+      }
+    }
+    draft.manualTriggerConfig["scope_id"] = .string(selectedScope)
+    draft.manualTriggerConfig["channel_id"] = .string(draft.channelId)
+    draft.manualTriggerConfig["post_to_chat"] = .bool(draft.postScheduledResults)
     saving = true
     saveError = ""
     let toSave = draft
@@ -928,6 +1017,9 @@ struct MacRoutineBuilder: View {
         dismiss()
       } catch let err as FreshCoreError {
         switch err.code {
+        case "cancel_assignment_before_move":
+          cancellationRequired = true
+          saveError = "The original assignment is still active. Cancel it separately, then save again."
         case "stale_routine_version":
           saveError = "This Routine was updated elsewhere. Refresh and reopen before saving."
         case "device_revoked":

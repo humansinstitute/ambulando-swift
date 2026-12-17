@@ -11,6 +11,7 @@ struct MessageDisplay: Sendable {
     let blocks: [RenderBlock]?
     let time: String
     let attachments: [MessageAttachment]
+    let routineRun: RoutineRunLink?
 }
 
 /// Bounded, thread-safe memo shared by all chat screens. At the limit it evicts the least recently used message, one
@@ -56,7 +57,7 @@ final class MessageDisplayCache: @unchecked Sendable {
         for item in all where (item.sizeBytes ?? 0) > (8 << 20) && !attachments.contains(where: { $0.storageObjectId == item.storageObjectId }) {
             attachments.append(item)
         }
-        return MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: attachments)
+        return MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: attachments, routineRun: RoutineRunLink(m))
     }
 }
 

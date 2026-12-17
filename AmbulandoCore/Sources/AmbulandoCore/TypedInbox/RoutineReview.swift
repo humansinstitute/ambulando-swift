@@ -622,25 +622,36 @@
       }
     }
 
-    public func cancelForMove(_ definition: RoutineDefinition) async throws {
-      guard definition.movesChannel, let routine = definition.routineId,
-        let version = definition.baseVersionId else { throw FreshCoreError("stale_routine_version") }
+    public func assignmentForMove(_ definition: RoutineDefinition) async throws -> CoreJSON {
+      guard definition.movesChannel, let routine = definition.routineId else {
+        throw FreshCoreError("stale_routine_version")
+      }
       let channel = definition.originalChannelId
       let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
-      try await client.withTypedScope {
+      return try await client.withTypedScope {
         try await verifyRoutines(tables)
         let inspect = try CoreJSON.object(["intent": .object(["action": .string("inspect"),
           "subject_id": .string(routine), "channel_id": .string(channel)])]).canonicalData()
         let response = try await routinePost(inspect)
         guard response.status == 200, let head = try CoreJSON.parse(response.body)["head"],
-          head["intent"]?["version_id"]?.text == version,
-          ["assign", "complete"].contains(head["intent"]?["action"]?.text ?? ""),
-          let cancel = try RoutineAssignment.cancellation(head, channel: channel, routine: routine),
-          try await routinePost(cancel.canonicalData()).status == 200
-        else { throw FreshCoreError("move_cancel_unconfirmed") }
+          let intent = head["intent"], intent["subject_id"]?.text == routine,
+          intent["channel_id"]?.text == channel,
+          UUID(uuidString: intent["version_id"]?.text ?? "") != nil,
+          ["assign", "complete"].contains(intent["action"]?.text ?? ""),
+          try RoutineAssignment.cancellation(head, channel: channel, routine: routine) != nil
+        else { throw FreshCoreError("move_assignment_unavailable") }
+        return head
       }
+    }
+
+    public func cancelForMove(_ definition: RoutineDefinition, expected: CoreJSON) async throws {
+      let head = try await assignmentForMove(definition)
+      guard let routine = definition.routineId, head["id"] == expected["id"], head["intent"] == expected["intent"],
+        let cancel = try RoutineAssignment.cancellation(head, channel: definition.originalChannelId, routine: routine),
+        try await routinePost(cancel.canonicalData()).status == 200
+      else { throw FreshCoreError("move_cancel_unconfirmed") }
     }
 
     public func setRoutineState(routineId: String, channel: String, active: Bool) async throws -> String {

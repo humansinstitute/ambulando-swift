@@ -26,6 +26,26 @@ extension CoreJSON {
   }
 }
 
+/// A rejected claim can leave a valid admission with no completion. Merge only
+/// within the already authorised channel, Routine and version partition.
+enum MacRunHistory {
+  static func matches(_ item: CoreJSON, attempt: RoutineAttempt) -> Bool {
+    guard let admission = item["admission"] else { return false }
+    if admission["source_id"]?.text == attempt.source { return true }
+    guard let occurrence = attempt.occurrenceID else { return false }
+    return admission["occurrence_id"]?.text == occurrence
+  }
+
+  static func parse(_ item: CoreJSON, attempts: [RoutineAttempt], order: [String]) -> RoutineLedgerRun? {
+    guard item["completion"]?.text == nil, item["result"]?.fields == nil,
+      var fields = item.fields,
+      let failed = attempts.first(where: { $0.state == "failed" && matches(item, attempt: $0) })
+    else { return RoutineLedgerRun.parse(item, stepOrder: order) }
+    fields["error"] = .string(failed.error ?? "Launch failed. Check the assignment and channel access.")
+    return RoutineLedgerRun.parse(.object(fields), stepOrder: order)
+  }
+}
+
 struct MacRoutines: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -50,6 +70,8 @@ struct MacRoutines: View {
   @State private var devices: [WorkspaceRoutineDevice] = []
   @State private var ledgerPages: [String: CoreJSON] = [:]
   @State private var historyError = ""
+  @State private var historyRequests: [String: UUID] = [:]
+  @State private var attempts: [String: [RoutineAttempt]] = [:]
   @State private var downloading: String?
 
   var body: some View {
@@ -141,7 +163,7 @@ struct MacRoutines: View {
     }
     .onChange(of: model.pendingRoutineTarget) { _, target in
       guard let target, target.workspaceId == model.selectedWorkspaceBoundary?.workspaceId else { return }
-      if let library, openLinkedRoutine(target.routineId, in: library) {
+      if !target.edit, let library, openLinkedRoutine(target.routineId, in: library) {
         model.pendingRoutineTarget = nil
       } else {
         refresh = UUID()
@@ -172,6 +194,8 @@ struct MacRoutines: View {
     devices = []
     library = nil
     ledgerPages = [:]
+    historyRequests = [:]
+    attempts = [:]
     notice = ""
     defer {
       if !Task.isCancelled {
@@ -197,7 +221,7 @@ struct MacRoutines: View {
       }
       guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope,
         model.agentAccount != nil
-      else { return }
+      else { notice = "Workspace changed. Refresh Routines."; return }
       if let old = routine {
         routine = fresh.rows["routines"]?.first {
           $0.label("state") != "archived" && $0.key == old.key && $0["container_id"] == old["container_id"]
@@ -210,6 +234,11 @@ struct MacRoutines: View {
       if let targetLink = model.pendingRoutineTarget, targetLink.workspaceId == scope.workspaceId {
         if !openLinkedRoutine(targetLink.routineId, in: fresh) {
           notice = "Routine not found or access denied in this workspace."
+        }
+        if targetLink.edit, let item = routine, item.key == targetLink.routineId {
+          if let version = versions(item, fresh).first, let definition = fresh.definitions[version.key] {
+            builderSheet = .init(initial: definition, defaultChannelId: definition.channelId)
+          } else { notice = "Cannot edit this version. Check access or refresh." }
         }
         model.pendingRoutineTarget = nil
       }
@@ -240,15 +269,29 @@ struct MacRoutines: View {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
       let runtime = target.typed else { return }
-    let channels = Set(data.rows["routines", default: []].compactMap { $0["container_id"]?.text })
+    let channels = Set((data.rows["routines", default: []] + data.rows["routine_versions", default: []]).compactMap { $0["container_id"]?.text })
     historyError = ""
     for channel in channels.sorted() where (chat == nil || channel == chat?.channelId)
       && (more == nil || more == channel)
       && (channelOnly == nil || channelOnly == channel) {
+      let request = UUID()
+      historyRequests[channel] = request
+      if let service = model.connection?.towerNpub, more == nil, model.fixture == nil {
+        for proposal in data.proposals.values where proposal.channel == channel {
+          let rows = try? await AgentRoutineSetup.attempts(origin: scope.origin, service: service,
+            workspace: scope.workspaceId, app: scope.appNpub, owner: scope.signerNpub,
+            channel: channel, routine: proposal.payload.label("routine_id"), version: proposal.version)
+          guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+          guard historyRequests[channel] == request else { return }
+          if rows == nil { historyError = "Local launch status is unavailable. Check Recent Runs before retrying." }
+          attempts[proposal.version] = rows
+        }
+      }
       let previous = more == nil ? nil : ledgerPages[channel]
       do {
         let page = try await runtime.routineHistory(channel: channel, cursor: previous?["next_cursor"]?.text)
         guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        guard historyRequests[channel] == request else { return }
         ledgerPages[channel] = .object([
           "items": .array((previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])),
           "next_cursor": page["next_cursor"] ?? .null
@@ -263,7 +306,7 @@ struct MacRoutines: View {
     let badgeColor: Color = parsed.isFailed ? .red
       : parsed.state == "succeeded" ? .green
       : parsed.state == "claimed" ? .orange : .secondary
-    let stateLabel = parsed.state.capitalized
+    let stateLabel = parsed.displayState
     let stamp = ChatTime.date(parsed.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? parsed.recordedAt
 
     DisclosureGroup {
@@ -305,8 +348,12 @@ struct MacRoutines: View {
                       .foregroundStyle(step.state == "failed" ? .red : .green)
                     Spacer()
                   }
+                  if let start = step.startedAt {
+                    Text("Started " + start + (step.finishedAt.map { " · Finished " + $0 } ?? "")).font(.caption)
+                  }
+                  if let inputs = step.inputsJSON { Text(verbatim: "Inputs  " + inputs).font(.callout.monospaced()) }
                   if let reply = step.result, !reply.isEmpty {
-                    Text(verbatim: reply).font(.body)
+                    Text(verbatim: "Output  " + reply).font(.body).accessibilityIdentifier("routine.step." + step.stepKey)
                   }
                   if let err = step.error, !err.isEmpty {
                     Text(verbatim: err + (step.errorCode.map { " (\($0))" } ?? ""))
@@ -355,11 +402,36 @@ struct MacRoutines: View {
         Spacer()
         Text(stamp).font(.caption).foregroundStyle(.secondary)
       }
+    }.accessibilityIdentifier("routine.ledger." + parsed.occurrenceId)
+  }
+
+  private func outstanding(_ proposal: RoutineProposal) -> [RoutineAttempt] {
+    let items = ledgerPages[proposal.channel]?["items"]?.values ?? []
+    return (attempts[proposal.version] ?? []).filter { attempt in
+      !items.contains { item in
+        guard let admission = item["admission"], admission["version_id"]?.text == proposal.version else { return false }
+        return admission["subject_id"] == proposal.payload["routine_id"] && MacRunHistory.matches(item, attempt: attempt)
+      }
+    }
+  }
+
+  @ViewBuilder private func attemptList(_ data: RoutineLibrary, version: String, filter: String?) -> some View {
+    if let proposal = data.proposals[version],
+      filter == nil || proposal.payload.label("routine_id") == filter {
+      ForEach(outstanding(proposal), id: \.source) { attempt in
+        Text(verbatim: proposal.payload.label("name") + " · " + attempt.state.capitalized)
+        Text(attempt.startedAt.formatted()).font(.caption)
+        if let error = attempt.error { Text(verbatim: error).foregroundStyle(.red) }
+        Text(attempt.occurrenceID ?? attempt.source).font(.caption.monospaced()).textSelection(.enabled)
+      }
     }
   }
 
   @ViewBuilder private func ledgerList(_ data: RoutineLibrary, routineFilter: String? = nil) -> some View {
     if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
+    ForEach(attempts.keys.sorted(), id: \.self) { version in
+      attemptList(data, version: version, filter: routineFilter)
+    }
     ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
       let items = (ledgerPages[channel]?["items"]?.values ?? []).filter { item in
         routineFilter == nil || item["admission"]?["subject_id"]?.text == routineFilter
@@ -369,7 +441,9 @@ struct MacRoutines: View {
         let versionId = item["admission"]?["version_id"]?.text ?? ""
         let stepOrder = data.definitions[versionId]?.steps.map(\.stepKey)
           ?? data.proposals[versionId]?.payload["steps"]?.values?.map(\.stepKey) ?? []
-        if let parsed = RoutineLedgerRun.parse(item, stepOrder: stepOrder) {
+        let proposal = data.proposals[versionId]
+        let scoped = proposal?.channel == channel && proposal?.payload["routine_id"] == item["admission"]?["subject_id"]
+        if let parsed = MacRunHistory.parse(item, attempts: scoped ? attempts[versionId] ?? [] : [], order: stepOrder) {
           let name = data.proposals[parsed.versionId]?.payload.label("name")
             ?? data.definitions[parsed.versionId]?.name
             ?? data.rows["routines"]?.first(where: { $0.key == parsed.subjectId })?.label("name")
@@ -377,7 +451,7 @@ struct MacRoutines: View {
           ledgerRunCard(parsed, name: name, data: data)
         }
       }
-      if routineFilter == nil && ledgerPages[channel]?["next_cursor"]?.text != nil {
+      if ledgerPages[channel]?["next_cursor"]?.text != nil {
         Button("Earlier runs") { Task { await ledgerHistory(data, more: channel) } }
       }
     }
@@ -403,8 +477,7 @@ struct MacRoutines: View {
     let runs = data.runs.filter { chat == nil || $0.label("container_id") == chat?.channelId }
     if page == .overview || page == .all {
       let routineCount = items.count == 1 ? "1 routine" : "\(items.count) routines"
-      let runCount = runs.count == 1 ? "1 recorded run" : "\(runs.count) recorded runs"
-      Text("\(routineCount) · \(runCount)").font(.headline)
+      Text(routineCount).font(.headline)
       HStack {
         Button("New Routine") {
           builderSheet = RoutineBuilderSheet(initial: nil, defaultChannelId: chat?.channelId ?? "")
@@ -418,7 +491,7 @@ struct MacRoutines: View {
     }
     if recent {
       ledgerList(data)
-      if !runs.isEmpty || ledgerPages.values.allSatisfy({ $0["items"]?.values?.isEmpty != false }) {
+      if !runs.isEmpty || attempts.values.allSatisfy(\.isEmpty) && ledgerPages.values.allSatisfy({ $0["items"]?.values?.isEmpty != false }) {
         runList(runs, data)
       }
     } else if items.isEmpty {
@@ -475,7 +548,7 @@ struct MacRoutines: View {
                 if let latest {
                   summary(latest)
                 } else {
-                  Text("No runs yet").foregroundStyle(.secondary)
+                  Text("Open execution history").foregroundStyle(.secondary)
                 }
               }
               Spacer()
@@ -654,7 +727,10 @@ struct MacRoutines: View {
     let hasLedger = ledgerPages[item.label("container_id")]?["items"]?.values?.contains {
       $0["admission"]?["subject_id"]?.text == item.key
     } == true
-    if !recordedRuns.isEmpty || !hasLedger {
+    let hasAttempts = data.proposals.values.contains {
+      $0.payload.label("routine_id") == item.key && attempts[$0.version]?.isEmpty == false
+    }
+    if !recordedRuns.isEmpty || (!hasLedger && !hasAttempts) {
       runList(recordedRuns, data)
     }
   }
@@ -711,7 +787,7 @@ struct MacRoutines: View {
       DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
       if proposal.isCurrent {
         RoutineRunPanel(model: model, proposal: proposal) {
-          refresh = UUID()
+          Task { await ledgerHistory(data, channelOnly: proposal.channel) }
         }.id(proposal.version)
       }
       HStack {
@@ -757,7 +833,7 @@ struct MacRoutines: View {
   }
 
   private func save(_ file: CoreJSON) {
-    guard let scope = model.selectedWorkspaceBoundary, model.agentAccount != nil,
+    guard let scope = model.selectedWorkspaceBoundary, model.isUnlocked,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
       let runtime = target.typed
     else {
@@ -1058,7 +1134,7 @@ enum MacRoutineExecution {
   }
 
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
-                     inputs: Data, source: String, assigning: Bool = false,
+                     inputs: Data, source: String, assigning: Bool = false, postToChat: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
                      sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil) async throws -> Data {
     let scope = target.boundary
@@ -1085,6 +1161,18 @@ enum MacRoutineExecution {
       edition: proposal.payload.canonicalData(), inputs: inputs, source: source,
       trigger: depth == 0 ? trigger : "manual", subject: subject, sourceVersion: sourceVersion, slot: depth == 0 ? slot : nil,
       workspaceDevice: record["workspace_device"] == .bool(true))
+      let definition = try RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel)
+      guard let channel = model.navigation.value.groups.flatMap(\.channels).first(where: {
+        $0.workspaceId == scope.workspaceId && $0.id == proposal.channel
+      }), definition.manualTriggerConfig["scope_id"].map({ $0 == .string(channel.scopeId) }) ?? true,
+        definition.manualTriggerConfig["channel_id"].map({ $0 == .string(channel.id) }) ?? true
+      else { throw FreshCoreError("routine_scope_mismatch") }
+      request.scopeID = channel.scopeId
+      request.postToChat = depth == 0 && (scheduleKey != nil ? definition.postScheduledResults : postToChat)
+      request.outputStepID = definition.terminalKeys.count == 1 ? definition.terminalKeys.first : definition.manualTriggerConfig["output_step_id"]?.text
+      if request.postToChat == true && !definition.terminalKeys.contains(request.outputStepID ?? "") {
+        throw FreshCoreError("choose_final_step")
+      }
       for step in proposal.payload["steps"]?.values ?? [] where step.label("kind") == "trigger_routine" {
         let config = try CoreJSON.parse(Data(step.label("config_json").utf8))
         let library = try await runtime.routineLibrary(validate: validator)
@@ -1119,7 +1207,9 @@ private struct RoutineRunPanel: View {
   @State private var running = false
   @State private var working = false
   @State private var status = ""
-  @State private var attempted = false
+  @State private var postToChat = false
+  private var launchKey: String { (model.selectedWorkspaceBoundary?.id ?? "") + proposal.version }
+  private var launches: RoutineLaunchState { .shared }
   @State private var watch = false
   @State private var confirmSchedule = false
   @State private var enabledKey: String?
@@ -1176,20 +1266,27 @@ private struct RoutineRunPanel: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Run on this Mac").font(.headline)
+      if let channel = model.navigation.value.channel(proposal.channel) {
+        Text("Channel · " + model.navigation.value.label(channel)).font(.callout)
+      }
       Text("Runs assigned editions using each step’s local agent session and its explicit folder/tool grants. Results are stored inline (up to 64 KiB) in channel run history.")
         .font(.callout).foregroundStyle(.secondary)
+      Toggle("Post this test result to the selected channel", isOn: $postToChat)
+        .accessibilityIdentifier("routine.test.post")
       TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
       HStack {
         Button("Assign edition…") { reviewAssignment() }.accessibilityIdentifier("routine.assign." + proposal.version)
           .confirmationDialog("Assign this edition?", isPresented: $assigning) {
             Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
           } message: { Text(verbatim: assignmentDetail) }
-        Button("Test run…") { running = true }.disabled(attempted)
+        Button("Test run…") { running = true }.disabled(launches.active.contains(launchKey))
           .buttonStyle(.borderedProminent)
           .accessibilityIdentifier("routine.testRun." + proposal.version)
-          .confirmationDialog("Run this edition now and record per-step results in this channel?", isPresented: $running) {
-            Button("Run now") { execute(false) }
-          } message: { Text(verbatim: proposal.digest + "\n" + inputs) }
+        if running {
+          Button(postToChat ? "Run and post" : "Run now") { running = false; execute(false) }
+            .accessibilityIdentifier("routine.confirmRun")
+          Button("Cancel") { running = false }
+        }
       }
       if let key = scheduleKey {
         Group {
@@ -1228,38 +1325,100 @@ private struct RoutineRunPanel: View {
             }
         }
       }
+      if running { Text("This runs real steps on the assigned Mac. Check your inputs before confirming.") }
+      if let progress = launches.messages[launchKey] {
+        Text(verbatim: progress).textSelection(.enabled).accessibilityIdentifier("routine.test.status")
+      }
       if working { ProgressView() }
       if !status.isEmpty { Text(verbatim: status).textSelection(.enabled) }
     }.disabled(working)
   }
 
   private func execute(_ assign: Bool) {
+    let key = launchKey
+    guard !working, !launches.active.contains(key) else { return }
     guard let scope = model.selectedWorkspaceBoundary,
-      let target = model.personalInboxTarget(workspaceId: scope.workspaceId) else { return }
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent
+    else { status = "Workspace unavailable. Sign in and reopen Routines."; return }
     working = true
     let source = UUID().uuidString.lowercased()
-    if !assign { attempted = true }
+    let post = postToChat
+    let data = Data(inputs.utf8)
+    if !assign {
+      postToChat = false
+      launches.active.insert(key)
+      launches.messages[key] = "Starting · " + source
+    }
     Task {
-      defer { working = false }
-      do {
-        let result = try await MacRoutineExecution.launch(proposal, target: target, model: model,
-          inputs: Data(inputs.utf8), source: source, assigning: assign, previous: assign ? predecessor : nil)
-        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        if assign {
-          status = "Assignment verified."
-        } else {
-          status = "Test run completed.\n" + String(decoding: result, as: UTF8.self)
-          onCompleted()
+      defer {
+        working = false
+        if !assign {
+          launches.active.remove(key)
+          if target.isCurrent, model.selectedWorkspaceBoundary == scope { onCompleted() }
         }
+      }
+      do {
+        #if DEBUG
+        if MacRoutineFixture.enabled && model.fixture != nil && !assign {
+          launches.messages[key] = "Running · " + source
+          try await MacRoutineFixture.execute(source, inputs: data, post: post)
+        } else {
+          try await launch()
+        }
+        #else
+        try await launch()
+        #endif
+        if assign { status = "Assignment verified." }
+        else { launches.messages[key] = "Completed · " + source }
       } catch {
-        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        status = assign ? "Assignment unconfirmed. Refresh and check custodian access, the current version and any active lease."
-          : "Test run did not complete. Per-step results and errors are in Run history below. Source " + source
-        // A failed step is committed to the ledger; reload so its per-step error shows.
-        if !assign { onCompleted() }
+        if assign {
+          status = "Assignment unconfirmed. Check the version, channel access and any active lease."
+        } else {
+          let code = (error as? FreshCoreError)?.code ?? error.localizedDescription
+          let failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."
+          launches.messages[key] = failure + " Source " + source
+          if let service = target.entry.connection.towerNpub, model.fixture == nil {
+            do {
+              try await AgentRoutineSetup.recordFailure(origin: scope.origin, service: service,
+                workspace: scope.workspaceId, app: scope.appNpub, owner: scope.signerNpub,
+                channel: proposal.channel, routine: proposal.payload.label("routine_id"),
+                version: proposal.version, source: source, message: failure)
+            } catch {
+              launches.messages[key] = failure + " Could not save local status. Source " + source
+            }
+          }
+        }
+      }
+
+      @MainActor func launch() async throws {
+        let progress = Task { @MainActor in
+          guard !assign, let service = target.entry.connection.towerNpub else { return }
+          while !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            let rows = try? await AgentRoutineSetup.attempts(origin: scope.origin, service: service,
+              workspace: scope.workspaceId, app: scope.appNpub, owner: scope.signerNpub,
+              channel: proposal.channel, routine: proposal.payload.label("routine_id"), version: proposal.version)
+            guard !Task.isCancelled else { return }
+            if rows?.contains(where: { $0.source == source && $0.state == "running" }) == true {
+              launches.messages[key] = "Running · " + source
+              onCompleted()
+              return
+            }
+          }
+        }
+        defer { progress.cancel() }
+        _ = try await MacRoutineExecution.launch(proposal, target: target, model: model,
+          inputs: data, source: source, assigning: assign, postToChat: post, previous: assign ? predecessor : nil)
       }
     }
   }
+}
+
+@MainActor @Observable
+private final class RoutineLaunchState {
+  static let shared = RoutineLaunchState()
+  var active = Set<String>()
+  var messages = [String: String]()
 }
 
 /// Automation consent lives only for this unlocked session. The server's

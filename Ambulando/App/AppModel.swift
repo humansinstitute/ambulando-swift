@@ -67,9 +67,13 @@ final class AppModel {
     struct RoutineLinkTarget: Equatable, Sendable {
         let workspaceId: String
         let routineId: String
+        var edit = false
     }
     var routineDraft: (WorkspaceBoundary, ChatTarget, String)?
     var pendingRoutineTarget: RoutineLinkTarget?
+    #else
+    var phoneRoutineID: String?
+    var phoneEditRoutine = false
     #endif
     #if os(macOS)
     let dataRefresh = MacDataRefresh()
@@ -153,6 +157,9 @@ final class AppModel {
     private func clearMacRoutineTarget() {
         #if os(macOS)
         pendingRoutineTarget = nil
+        #else
+        phoneRoutineID = nil
+        phoneEditRoutine = false
         #endif
     }
     /// Invalidates delayed wiki navigation even when an account/workspace switches away and back during a wait.
