@@ -642,10 +642,10 @@ dpk_verify_non_dpk_bundle() {
 }
 
 # A listed certificate does not prove this session can use its private key.
-# Retry only Security's internal error, with the identical target and options.
+# Keep the target and options identical on every Security retry.
 mac_sign() {
-    local signer=${argv[-2]} output rc attempt
-    for attempt in 1 2; do
+    local signer=${argv[-2]} output rc attempt answer
+    for attempt in 1 2 3; do
         if output=$(codesign "$@" 2>&1); then
             [[ -z $output ]] || print -u2 -r -- "$output"
             return 0
@@ -654,12 +654,26 @@ mac_sign() {
         fi
         print -u2 -r -- "$output"
         [[ $signer != - ]] || return "$rc"
-        if [[ $attempt == 1 && $output == *": errSecInternalComponent" ]]; then
-            print -u2 "Retrying codesign once with the same identity ($signer)."
-            sleep 2
-            continue
+        if [[ $output == *": errSecInternalComponent" || $output == *errSecInteractionNotAllowed* ]]; then
+            if (( attempt == 1 )); then
+                print -u2 "Retrying codesign once with the same identity ($signer)."
+                sleep 2
+                continue
+            fi
+            print -u2 "macOS may need keychain interaction. Check the matching private key in Keychain Access → My Certificates."
+            print -u2 "Use Terminal in the unlocked Mac desktop session. SSH and background sessions may lack access."
+            # Keep the staged build while the builder restores access in macOS.
+            # Never read credentials or wait for input in unattended builds.
+            if (( attempt == 2 )) && [[ -t 0 && -t 2 && -z ${CI:-} ]]; then
+                print -u2 "If locked, unlock the signing keychain in Keychain Access. Never type a password here."
+                if read -q -t 120 -u 0 'answer?Retry the same signature now? [y/N] '; then
+                    print -u2
+                    continue
+                fi
+                print -u2
+            fi
         fi
-        print -u2 "Signing failed with $signer. In your logged-in Mac session, check Keychain Access → My Certificates for the matching private key and an unlocked keychain. Approve codesign access if prompted. Check timestamp connectivity for Developer ID, then rerun zsh scripts/mac-install.sh --preflight."
+        print -u2 "Signing failed with $signer. Check the matching private key and Developer ID timestamp connectivity. Test with ./scripts/mac-install.sh --check-signing."
         return "$rc"
     done
 }

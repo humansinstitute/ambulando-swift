@@ -16,6 +16,7 @@
 # app, reports which copy is actually running.
 #
 # Signing and encrypted local vaults:
+#   --check-signing tests the selected certificate without building or requiring profiles.
 #   --preflight checks signing for the desktop, agent host and Routine XPC without building.
 #   --allow-unprovisioned is optional. Local installs use the Agent vault. Explicit
 #   AMBULANDO_SIGN_IDENTITY=- also selects ad hoc development. Strict mode always wins.
@@ -34,9 +35,10 @@ autoload -Uz is-at-least
 ROOT=${0:A:h:h}
 cd "$ROOT"
 
-isolated=0 preflight=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
+isolated=0 check_signing=0 preflight=0 local_only=0 package=0 install=1 open_app=1 require_dp_keychain=${AMBULANDO_REQUIRE_DP_KEYCHAIN:-0}
 for arg in "$@"; do
     case $arg in
+        --check-signing) check_signing=1 ;;
         --preflight) preflight=1 ;;
         --allow-unprovisioned) : ;; # compatibility with 310–312
         --local) local_only=1 ;;
@@ -181,7 +183,7 @@ fi
 # explicit development builds and for per-bundle failure diagnostics.
 if [[ -z $identity ]]; then
     vault_identity=""
-    identities=$(security find-identity -v -p codesigning 2>/dev/null) || identities=""
+    identities=$(security find-identity -v -p codesigning 2>/dev/null) || fail "Cannot list signing identities in this session. Refusing to assume ad-hoc signing."
     for kind in "Developer ID Application" "Apple Development"; do
         for line in ${(f)identities}; do
             [[ $line == *"${kind}:"* && $line =~ '([0-9a-fA-F]{40})' ]] || continue
@@ -202,6 +204,9 @@ fi
 if [[ $identity == - ]]; then
     print "==> Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
 elif [[ -z $identity ]]; then
+    if [[ -d $dest ]] && codesign -dvv "$dest" 2>&1 | grep -q '^Authority='; then
+        fail "No valid signing identity visible. Refusing to replace a certificate-signed installation with automatic ad-hoc signing."
+    fi
     identity=-
     print "==> Signing ad-hoc: no Developer ID Application or Apple Development identity found in your keychain."
 fi
@@ -290,6 +295,11 @@ if [[ $identity != - ]]; then
     identity=${identity_sha1:-$identity}
     print "==> Testing signing access with $identity"
     mac_probe_signing "$identity" "$timestamp" || fail "Signing probe failed before compilation."
+fi
+if (( check_signing )); then
+    [[ $identity != - ]] || fail "No certificate selected for the signing check."
+    print "Signing check passed for $identity."
+    exit 0
 fi
 if (( preflight )); then
     print "Signing preflight passed. Final signatures are checked during installation."

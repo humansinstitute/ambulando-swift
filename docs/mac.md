@@ -182,13 +182,28 @@ If any step fails, it prints why (xcodebuild's errors and failed commands, the e
 message) and a final `==> FAILED (exit N) while <step>` line that says whether anything in Applications changed.
 If the output ends without a `FAILED` or `Running:` line, the script is out of date: run `git pull --ff-only` again.
 
-For certificate builds, the installer and `--preflight` sign and verify a temporary executable
-before compilation. Developer ID uses a secure timestamp and needs network access. If codesign
-reports `errSecInternalComponent`, the installer waits two seconds and retries once with the
-same certificate and flags. If it persists, check the selected certificate under **My Certificates**
-in Keychain Access. Confirm its private key is present and the keychain is unlocked in your
-logged-in session. Run `zsh scripts/mac-install.sh --preflight` again before rebuilding.
-The installer does not change keychain permissions or switch identities on failure.
+Run `./scripts/mac-install.sh` from Terminal in your unlocked Mac desktop session.
+For certificate builds it signs and verifies a temporary executable before compiling.
+To test just this step, use `./scripts/mac-install.sh --check-signing`. It requires
+a certificate and uses the normal profile selection. The separate `--preflight`
+requires all three provisioning profiles. Developer ID needs network access for
+Apple’s secure timestamp.
+
+If macOS reports `errSecInternalComponent` or `errSecInteractionNotAllowed`, the
+installer retries once after two seconds. If that fails in an interactive terminal,
+it gives you two minutes to check **Keychain Access → My Certificates**. Confirm
+the certificate has a matching private key and unlock its keychain there if needed.
+Type only **y** at the retry prompt to repeat the failed signature once and continue
+the same build. Never enter a password in the installer. Declining, timing out or
+failing again stops the install. CI and redirected input or stderr skip the prompt.
+
+If Console shows `SecKeyCreateSignature failed` with `-25308`, macOS could not
+perform the required keychain interaction. SSH and background sessions can see a
+certificate without being able to use its key. Try the signing check from Terminal
+on the Mac desktop. The installer keeps the same identity and timestamp options
+on retry and leaves keychain permissions alone. A failed identity lookup stops
+the build. If no certificate is visible, automatic ad-hoc signing cannot replace
+a certificate-signed install.
 
 After interrupted signing, the next build clears invalid generated Agent Host and Routine bundles
 from its Release product before Xcode signs it. The staging step recreates both bundles.
