@@ -182,10 +182,23 @@ If any step fails, it prints why (xcodebuild's errors and failed commands, the e
 message) and a final `==> FAILED (exit N) while <step>` line that says whether anything in Applications changed.
 If the output ends without a `FAILED` or `Running:` line, the script is out of date: run `git pull --ff-only` again.
 
-If Clang reports a missing explicit module (`.pcm`), keep the build log and run the same installer command
-again. When the missing file matches a retained scan and the previous diagnostic in that build directory,
-the installer resets only Xcode’s incremental build database before building once. Let any active build
-using that directory finish first. The installer locks the checkout against simultaneous installs.
+For certificate builds, the installer and `--preflight` sign and verify a temporary executable
+before compilation. Developer ID uses a secure timestamp and needs network access. If codesign
+reports `errSecInternalComponent`, the installer waits two seconds and retries once with the
+same certificate and flags. If it persists, check the selected certificate under **My Certificates**
+in Keychain Access. Confirm its private key is present and the keychain is unlocked in your
+logged-in session. Run `zsh scripts/mac-install.sh --preflight` again before rebuilding.
+The installer does not change keychain permissions or switch identities on failure.
+
+After interrupted signing, the next build clears invalid generated Agent Host and Routine bundles
+from its Release product before Xcode signs it. The staging step recreates both bundles.
+
+If Clang reports a missing explicit module (`.pcm`) and its matching `.scan` remains in this build
+directory, the installer saves the failed log beside the normal log with a unique `.missing-pcm.*`
+suffix. It resets only that directory’s incremental `build.db` and retries Xcode once. A matching
+failure from a previous run uses the same repair allowance before compilation. If the database may
+be in use, let the other build finish before running the installer again. If recovery fails, include
+the saved failure log printed by the installer along with the final log.
 
 To send the whole output and both logs for diagnosis:
 

@@ -281,6 +281,16 @@ routine_enabled=$(( dpk_enabled && routine_prof_ok ))
 if (( ! routine_enabled )); then
     print "==> Routines: unlock Ambulando, turn on Agents and enrol this Mac in Routines."
 fi
+# Developer ID signatures carry Apple's secure timestamp (needed for notarization); others do not need one.
+timestamp=--timestamp=none
+if [[ $identity == "Developer ID Application"* || $identity_name == "Developer ID Application"* ]]; then
+    timestamp=--timestamp
+fi
+if [[ $identity != - ]]; then
+    identity=${identity_sha1:-$identity}
+    print "==> Testing signing access with $identity"
+    mac_probe_signing "$identity" "$timestamp" || fail "Signing probe failed before compilation."
+fi
 if (( preflight )); then
     print "Signing preflight passed. Final signatures are checked during installation."
     exit 0
@@ -313,29 +323,57 @@ typeset -a local_settings=()
 if (( local_only )); then
     local_settings=(SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO "ARCHS=$archs_requested")
 fi
+# Interrupted runtime staging can leave unsigned nested code that prevents
+# Xcode from signing its intermediate product. Both are regenerated below.
+for nested in "$APP/Contents/Helpers/AmbulandoAgentHost.app" "$APP/Contents/XPCServices/$EXPECTED_ROUTINE_BUNDLE_ID.xpc"; do
+    [[ -d $nested ]] || continue
+    [[ ${nested:A} == "$nested" ]] || fail "Refusing linked build output: $nested"
+    if ! codesign --verify --strict "$nested" >/dev/null 2>&1; then
+        print "==> Removing incomplete build product: $nested"
+        rm -rf "$nested" || fail "Cannot clear $nested"
+    fi
+done
+
 # Rescanning C inputs alone can leave Xcode treating absent PCMs as built.
-# Match the previous failure in this derived-data tree before invalidating
-# only its incremental build database. Never retry a failed build in a loop.
-intermediates=$DERIVED/Build/Intermediates.noindex
-build_db=$intermediates/XCBuildData/build.db
-if [[ -f $LOG && -f $build_db && ${build_db:A} == "$build_db" ]]; then
+# Accept only a diagnostic backed by a surviving scan in this exact tree.
+repair_missing_pcm() {
+    local intermediates=$DERIVED/Build/Intermediates.noindex
+    local build_db=$intermediates/XCBuildData/build.db scan pcm saved_log
+    [[ -f $LOG && -f $build_db && ${build_db:A} == "$build_db" ]] || return 1
+    grep -qF "fatal error: module file '" "$LOG" || return 1
     for scan in "$intermediates"/ExplicitPrecompiledModules/*.scan(N.); do
         pcm=${scan:r}.pcm
-        [[ ! -e $pcm ]] || continue
+        [[ ${scan:A} == "$scan" && ! -e $pcm && ! -L $pcm ]] || continue
         grep -qF "fatal error: module file '$pcm' not found" "$LOG" || continue
-        if /usr/sbin/lsof -t "$build_db" >/dev/null 2>&1 || [[ -e $build_db-wal || -e $build_db-journal ]]; then
-            fail "Release build database may be in use. Wait for the other build to finish."
+        if /usr/sbin/lsof -t "$build_db" >/dev/null 2>&1 ||
+           [[ -e $build_db-wal || -e $build_db-journal || -e $build_db-shm ]]; then
+            fail "Release build database may be in use. Wait for the other build to finish. See $LOG."
         fi
-        print "==> Rebuilding Xcode's dependency database for missing ${pcm:t}"
-        rm "$build_db"
-        break
+        saved_log=$(mktemp "$LOG.missing-pcm.XXXXXXXX") || fail "Cannot archive $LOG."
+        cp "$LOG" "$saved_log" || fail "Cannot save $LOG to $saved_log."
+        print "==> Rebuilding Xcode's dependency database for missing ${pcm:t}. Failure log: $saved_log"
+        rm "$build_db" || fail "Cannot reset $build_db."
+        return 0
     done
-fi
+    return 1
+}
+
+build_release() {
+    xcodebuild -skipPackagePluginValidation -project Ambulando.xcodeproj -scheme AmbulandoMac -configuration Release \
+        -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" ONLY_ACTIVE_ARCH=NO \
+        AMBULANDO_INSTALLER_STAGES_AGENT=YES "${local_settings[@]}" -showBuildTimingSummary build >"$LOG" 2>&1
+}
+
+# A repair from a previous run also consumes this invocation's one repair.
+repaired=0
+if repair_missing_pcm; then repaired=1; fi
 build_rc=0
-xcodebuild -skipPackagePluginValidation -project Ambulando.xcodeproj -scheme AmbulandoMac -configuration Release \
-    -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" ONLY_ACTIVE_ARCH=NO \
-    AMBULANDO_INSTALLER_STAGES_AGENT=YES "${local_settings[@]}" -showBuildTimingSummary build >"$LOG" 2>&1 \
-    || build_rc=$?
+build_release || build_rc=$?
+if (( build_rc == 65 && ! repaired )) && repair_missing_pcm; then
+    print "==> Retrying xcodebuild once. Log: $LOG"
+    build_rc=0
+    build_release || build_rc=$?
+fi
 if (( build_rc )); then
     print -u2 "xcodebuild failed (exit $build_rc)."
     errors=$(grep -E "error:|failed with a nonzero exit code" "$LOG" | sort -u | head -20) || errors=""
@@ -377,22 +415,9 @@ if [[ $DPK_MODE == enabled ]]; then
 else
     print "==> App signed in ad-hoc/login-Keychain vault mode (no provisioning profile embedded)"
 fi
-# Developer ID signatures carry Apple's secure timestamp (needed for notarization); others do not need one.
-timestamp=--timestamp=none
-if [[ $identity == "Developer ID Application"* || $identity_name == "Developer ID Application"* ]]; then
-    timestamp=--timestamp
-fi
-sign_out=$(codesign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" \
-    --sign "$identity" "$APP" 2>&1) || {
+mac_sign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" \
+    --sign "$identity" "$APP" || {
     if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
-    print -u2 -r -- "$sign_out"
-    if [[ $identity != - ]]; then
-        print -u2 "codesign could not use \"$identity\". If the login keychain is locked or the certificate's private"
-        print -u2 "key is missing, unlock it in Keychain Access, or choose another valid identity with AMBULANDO_SIGN_IDENTITY."
-        print -u2 "To build and install ad-hoc without a certificate (when no existing provisioned install is present):"
-        print -u2 "  AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh"
-        [[ $sign_out == *ambiguous* ]] && print -u2 "Several certificates share that name: set AMBULANDO_SIGN_IDENTITY to its SHA-1 hash (security find-identity -v -p codesigning)."
-    fi
     fail "signing failed."
 }
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi

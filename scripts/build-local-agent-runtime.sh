@@ -177,6 +177,7 @@ cp "$RUNTIME_SRC/worker.mjs" "$RUNTIME_SRC/managed.mjs" "$RUNTIME_SRC/inactivity
 ditto "$RUNTIME_SRC/node_modules" "$RUNTIME_DST/node_modules"
 rm -f "$RUNTIME_DST/node_modules/.ambulando-lock-stamp"
 
+source "$ROOT/scripts/mac-dp-keychain-sign.sh"
 # Sign nested Mach-O binaries cleanly (node + any native addons + companion helper app).
 timestamp=--timestamp=none
 if [[ $IDENTITY == "Developer ID Application"* || $IDENTITY_NAME == "Developer ID Application"* ]]; then
@@ -186,7 +187,7 @@ fi
 print "==> Signing bundled LocalAgentRuntime Mach-O leaves with $IDENTITY"
 find "$RUNTIME_DST" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' file; do
     if file -b "$file" | grep -q "Mach-O"; then
-        codesign --force --options runtime $timestamp \
+        mac_sign --force --options runtime $timestamp \
             --entitlements "$ROOT/Config/LocalAgentNode.entitlements" \
             --sign "$IDENTITY" "$file"
     fi
@@ -209,11 +210,10 @@ if [[ $IDENTITY == "-" ]]; then
     plutil -replace CFBundleIdentifier -string "$fx_id" "$FX_APP/Contents/Info.plist"
     plutil -insert AmbulandoFxIdentifier -string "$fx_id" "$HELPER_APP/Contents/Info.plist"
 fi
-codesign --force --options runtime $timestamp --entitlements "$ROOT/Config/FxHelper.entitlements" --sign "$IDENTITY" "$FX_APP"
+mac_sign --force --options runtime $timestamp --entitlements "$ROOT/Config/FxHelper.entitlements" --sign "$IDENTITY" "$FX_APP"
 codesign --verify --strict "$FX_APP"
 
 print "==> Signing companion AmbulandoAgentHost.app with $IDENTITY"
-source "$ROOT/scripts/mac-dp-keychain-sign.sh"
 ROUTINE_XPC="$APP/Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc"
 mkdir -p "$ROUTINE_XPC/Contents/MacOS"
 cp "$ROOT/Config/RoutineService-Info.plist" "$ROUTINE_XPC/Contents/Info.plist"
@@ -231,7 +231,7 @@ AMBULANDO_DISABLE_DP_KEYCHAIN="$(( host_required && ! routine_required ? 1 : ${A
 dpk_prepare_bundle "$ROUTINE_XPC" "studio.otherstuff.ambulando.mac.routines" \
     "$ROOT/Config/RoutineService.entitlements" "$IDENTITY" "$IDENTITY_NAME" \
     "${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}" "$routine_required"
-codesign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$IDENTITY" "$ROUTINE_XPC"
+mac_sign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$IDENTITY" "$ROUTINE_XPC"
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 codesign --verify --strict "$ROUTINE_XPC"
 
@@ -249,7 +249,7 @@ else
     print "    Ad-hoc/unprovisioned helper signing ($DPK_REASON)."
     print "    Personal unlock supplies the separate agent vault key in memory. Existing Data Protection Keychain vaults cannot be downgraded."
 fi
-codesign --force --options runtime $timestamp \
+mac_sign --force --options runtime $timestamp \
     --identifier "studio.otherstuff.ambulando.mac.agent-host" \
     --entitlements "$DPK_ENTITLEMENTS_FILE" \
     --sign "$IDENTITY" "$HELPER_APP"

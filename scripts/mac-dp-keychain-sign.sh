@@ -640,3 +640,35 @@ dpk_verify_non_dpk_bundle() {
 
     return 0
 }
+
+# A listed certificate does not prove this session can use its private key.
+# Retry only Security's internal error, with the identical target and options.
+mac_sign() {
+    local signer=${argv[-2]} output rc attempt
+    for attempt in 1 2; do
+        if output=$(codesign "$@" 2>&1); then
+            [[ -z $output ]] || print -u2 -r -- "$output"
+            return 0
+        else
+            rc=$?
+        fi
+        print -u2 -r -- "$output"
+        [[ $signer != - ]] || return "$rc"
+        if [[ $attempt == 1 && $output == *": errSecInternalComponent" ]]; then
+            print -u2 "Retrying codesign once with the same identity ($signer)."
+            sleep 2
+            continue
+        fi
+        print -u2 "Signing failed with $signer. In your logged-in Mac session, check Keychain Access → My Certificates for the matching private key and an unlocked keychain. Approve codesign access if prompted. Check timestamp connectivity for Developer ID, then rerun zsh scripts/mac-install.sh --preflight."
+        return "$rc"
+    done
+}
+
+mac_probe_signing() (
+    local dir
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/ambulando-sign.XXXXXXXX") || exit 1
+    trap 'rm -rf "$dir"' EXIT
+    cp /usr/bin/true "$dir/probe" || exit 1
+    mac_sign --force --options runtime "$2" --sign "$1" "$dir/probe" || exit 1
+    codesign --verify --strict "$dir/probe"
+)

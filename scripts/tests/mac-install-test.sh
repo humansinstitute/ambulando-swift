@@ -173,7 +173,7 @@ if [[ ${STUB_HELPER_BAD_ENTITLEMENTS:-0} == 1 && -n $DPK_TEMP_ENTITLEMENTS ]]; t
     /usr/libexec/PlistBuddy -c "Add :keychain-access-groups:1 string TEAM123456.studio.otherstuff.ambulando.mac" "$DPK_TEMP_ENTITLEMENTS" >/dev/null
 fi
 codesign --force --options runtime --timestamp=none --identifier "studio.otherstuff.ambulando.mac.agent-host" --entitlements "$DPK_ENTITLEMENTS_FILE" --sign "$helper_sign_id" "$APP/Contents/Helpers/AmbulandoAgentHost.app"
-codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP/Contents/Resources/LocalAgentRuntime/node/bin/node"
+mac_sign --force --options runtime --timestamp=none --sign "$IDENTITY" "$APP/Contents/Resources/LocalAgentRuntime/node/bin/node"
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 EOF
     chmod +x "$ROOT/scripts/build-local-agent-runtime.sh"
@@ -197,6 +197,14 @@ if [[ $1 == -version ]]; then
     exit 0
 fi
 derived=${@[${@[(i)-derivedDataPath]}+1]}
+if [[ -n ${STUB_PCM_ERROR:-} ]]; then
+    db=$derived/Build/Intermediates.noindex/XCBuildData/build.db
+    if [[ -f $db || $STUB_BUILD == repeat ]]; then
+        print -r -- "$STUB_PCM_ERROR"
+        print "** BUILD FAILED **"
+        exit 65
+    fi
+fi
 case ${STUB_BUILD:-ok} in
     ok) source '"$WORK"'/write_app.zsh; write_app "$derived/Build/Products/Release/Ambulando.app" 0.1.0 ${STUB_BUILD_NUMBER:-5}
         print "** BUILD SUCCEEDED **" ;;
@@ -255,6 +263,7 @@ print -r -- "codesign $*" >> '"$T"'/calls
 meta_dir="'"$T"'/cs-meta"
 target=${argv[-1]}
 key=${target:t}
+if [[ $1 == --verify && -f $target/unsigned ]]; then exit 1; fi
 
 # Exercise the real macOS requirement parser for the pinned signing leaf.
 if [[ $* == *" -R "* ]]; then
@@ -312,6 +321,15 @@ fi
 
 # Handle codesign --sign
 if [[ $* == *--sign* ]]; then
+    case "${STUB_CODESIGN:-ok}:$key" in
+        once:node|locked:probe)
+            if [[ $key == probe || ! -f $meta_dir/retried ]]; then
+                touch "$meta_dir/retried"
+                print -u2 "$target: errSecInternalComponent"
+                exit 1
+            fi ;;
+        denied:probe) print -u2 "$target: access denied"; exit 1 ;;
+    esac
     sign_idx=${@[(i)--sign]}
     sign_val=${@[sign_idx+1]}
     ent_idx=${@[(i)--entitlements]}
@@ -396,6 +414,27 @@ start() { CASE=$1; STUB_ENV=("${@:2}"); setup "$CASE"; print -r -- "- $CASE" }
 # The xcodebuild stub sources this to create the built app.
 functions write_app > "$WORK/write_app.zsh"
 
+for state in unsigned valid linked; do
+    start "stale-helper-$state" STUB_BUILD=noerror AMBULANDO_SIGN_IDENTITY=-
+    helper=$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app
+    mkdir -p "${helper:h}"
+    if [[ $state == linked ]]; then
+        mkdir "$T/external"
+        ln -s "$T/external" "$helper"
+    else
+        mkdir "$helper"
+    fi
+    [[ $state == valid ]] || touch "$helper/unsigned"
+    run --no-install
+    case $state in
+        unsigned) check "clears interrupted helper" [ ! -e "$helper" ] ;;
+        valid) check "keeps verified helper" [ -d "$helper" ] ;;
+        linked)
+            check "refuses linked output" has "Refusing linked build output"
+            check "preserves external files" [ -f "$T/external/unsigned" ] ;;
+    esac
+done
+
 # A stale incremental database is discarded only for this matching missing PCM.
 for scenario in missing restored unrelated busy; do
     start "pcm-$scenario" STUB_BUILD=noerror
@@ -426,6 +465,51 @@ for scenario in missing restored unrelated busy; do
     fi
 done
 
+# First-run failures with no prior log. The stub can succeed only after repair.
+for scenario in recover repeat swift foreign noscan journal symlink; do
+    start "fresh-pcm-$scenario"
+    enable_valid_dpk
+    log=${ROOT:A}/build/mac-release.log
+    tree=${log:r}/Build/Intermediates.noindex
+    db=$tree/XCBuildData/build.db
+    module=$tree/ExplicitPrecompiledModules/_Builtin_stddef-B6KUS84PBEBCLOOQHMJ0W6MDU
+    mkdir -p "${db:h}" "${module:h}"
+    touch "$db" "$tree/keep"
+    [[ $scenario == noscan ]] || touch "$module.scan"
+    case $scenario in
+        repeat) STUB_ENV+=(STUB_BUILD=repeat) ;;
+        foreign) module=/elsewhere/_Builtin_stddef-ABC ;;
+        journal) touch "$db-journal" ;;
+        symlink) mv "$db" "$T/external"; ln -s "$T/external" "$db" ;;
+    esac
+    diagnostic="stddef.h:89:2: fatal error: module file '$module.pcm' not found: module file not found"
+    if [[ $scenario == swift ]]; then
+        STUB_ENV+=(STUB_BUILD=swifterror)
+    else
+        STUB_ENV+=("STUB_PCM_ERROR=$diagnostic")
+    fi
+    run --no-install
+    attempts=$(grep -c 'xcodebuild -skipPackagePluginValidation' "$T/calls")
+    archives=("$log".missing-pcm.*(N))
+    check "other intermediates survive" [ -f "$tree/keep" ]
+    if [[ $scenario == recover || $scenario == repeat ]]; then
+        check "exactly two builds" [ "$attempts" = 2 ]
+        check "archives first failure" [ "${#archives}" = 1 ]
+        check "keeps diagnostic" grep -qF "$diagnostic" "${archives[1]:-/dev/null}"
+        if [[ $scenario == recover ]]; then
+            check "continues after retry" [ $RC = 0 ]
+            check "final log shows success" grep -qF "BUILD SUCCEEDED" "$log"
+        else
+            check "repeat fails" [ $RC -ne 0 ]
+            check "reports final error" has "$diagnostic"
+        fi
+    else
+        check "no retry" [ "$attempts" = 1 ]
+        check "fails" [ $RC -ne 0 ]
+        check "database preserved" [ -f "$db" ]
+    fi
+done
+
 # 1. The laptop report: a build failure whose log has no "error:" line used to exit silently after "Building".
 start build-fails-without-error-text STUB_BUILD=noerror
 enable_valid_dpk
@@ -438,7 +522,7 @@ check "shows the failed build commands" has "The following build commands failed
 check "shows the log tail" has "error during build:"
 check "says nothing was installed" has "Ambulando was NOT installed or updated"
 check "existing app untouched" [ "$(installed_build)" = 2 ]
-check "does not sign" not called "codesign --force"
+check "does not sign the app" not called "--entitlements"
 
 # 2. Compiler errors are listed.
 start build-fails-with-compiler-error STUB_BUILD=swifterror
@@ -669,6 +753,26 @@ run --no-install
 check "exits non-zero when profiles passed with ad-hoc" [ $RC -ne 0 ]
 check "explains conflict" has "provisioning profiles were specified, but signing is ad-hoc"
 
+for failure in locked denied; do
+    start "probe-$failure" STUB_CODESIGN=$failure
+    enable_valid_dpk
+    run --no-install
+    check "rejects inaccessible signing key" [ $RC -ne 0 ]
+    check "fails before building" not called "xcodebuild -skipPackagePluginValidation"
+    check "explains private key check" has "matching private key"
+    expected=1
+    [[ $failure == locked ]] && expected=2
+    check "bounded probe attempts" [ "$(grep -c 'codesign --force.* /.*probe$' "$T/calls")" -eq $expected ]
+    check "removes probe" [ -z "$(find "$T" -name probe)" ]
+done
+
+start retry-node STUB_CODESIGN=once
+enable_valid_dpk
+run --no-install
+check "recovers transient Node signing failure" [ $RC -eq 0 ]
+check "reports retry" has "Retrying codesign once"
+check "same pinned Node signer twice" [ "$(grep -c "codesign --force.*--sign $CERT_SHA1_DEVID .*/bin/node$" "$T/calls")" -eq 2 ]
+
 # 10. Signing failure: actionable, nothing installed.
 start signing-fails STUB_CODESIGN=fail
 enable_valid_dpk
@@ -676,7 +780,7 @@ write_app "$T/Applications/Ambulando.app" 0.1.0 2
 run
 check "exits non-zero" [ $RC -ne 0 ]
 check "shows codesign's error" has "errSecInternalComponent"
-check "suggests ad-hoc signing fallback" has "AMBULANDO_SIGN_IDENTITY=- zsh scripts/mac-install.sh"
+check "explains key access" has "matching private key"
 check "existing app untouched" [ "$(installed_build)" = 2 ]
 
 # 11. Copy failure: existing app unchanged, staging removed.
