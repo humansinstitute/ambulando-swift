@@ -785,7 +785,9 @@ struct MacRoutines: View {
       }
       Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)").font(.caption.monospaced())
       DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
-      if proposal.isCurrent {
+      if proposal.isCurrent && data.rows["routines"]?.first(where: { $0.key == p.label("routine_id") })?.label("state") == "paused" {
+        Text("This Routine is paused. Choose Enable Routine above to assign or test it. Enabling also resumes installed schedules.")
+      } else if proposal.isCurrent {
         RoutineRunPanel(model: model, proposal: proposal) {
           Task { await ledgerHistory(data, channelOnly: proposal.channel) }
         }.id(proposal.version)
@@ -1379,7 +1381,15 @@ private struct RoutineRunPanel: View {
           launches.messages[key] = error.localizedDescription
         } else {
           let code = (error as? FreshCoreError)?.code ?? error.localizedDescription
-          let failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."
+          let failure: String
+          switch code {
+          case "routine_paused":
+            failure = "Routine paused. Refresh and choose Enable Routine before testing. Installed schedules will resume."
+          case "edition_changed":
+            failure = "Could not verify the current Routine version. Refresh and review the latest version before testing."
+          default:
+            failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."
+          }
           launches.messages[key] = failure + " Source " + source
           if let service = target.entry.connection.towerNpub, model.fixture == nil {
             do {

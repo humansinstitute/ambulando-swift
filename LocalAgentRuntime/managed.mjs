@@ -1,10 +1,11 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 // Virtual SDK origin. Only relative relay paths cross stdio. Swift owns the actual destination.
 const relay = 'https://bridge.invalid/v1/relay';
 
 export function managedBridge(send, nextId) {
   const pending = new Map();
 
-  async function hostFetch(input, init, onPost) {
+  async function hostFetch(input, init, onPost, onRejected) {
     const request = new Request(input, init);
     if (!request.url.startsWith(relay + '/')) throw new Error('Unexpected relay destination');
     const id = nextId();
@@ -47,6 +48,9 @@ export function managedBridge(send, nextId) {
             stream.close();
             break;
           case 'gw_error':
+            if (reply.status === 429 && reply.code === 'rate_limited') {
+              onRejected?.(reply.retryAfter);
+            }
             fail(new Error(reply.code));
             break;
         }
@@ -55,7 +59,11 @@ export function managedBridge(send, nextId) {
     });
   }
 
-  async function complete(body, model, res, limit) {
+  async function complete(body, model, res, limit, reserveRetry) {
+    // Retry only an explicit rejection before exposing any bytes to Pi. Each
+    // attempt gets fresh attestation, ciphertext, host signature and call ID.
+    let rejected = false, retryAfter;
+    function throttled(delay) { rejected = true; retryAfter = delay; }
     let cap;
     let router, postId, stage = 'setup';
     const controller = new AbortController();
@@ -65,7 +73,7 @@ export function managedBridge(send, nextId) {
       if (postId !== undefined) throw new Error('Refusing inference replay');
       postId = id;
       return cap;
-    });
+    }, throttled);
     try {
       const payload = JSON.parse(body);
       if (payload.model !== model) throw new Error('Model mismatch');
@@ -93,14 +101,30 @@ export function managedBridge(send, nextId) {
         headers: { 'content-type': 'application/json', 'x-tinfoil-model': model },
       });
       stage = 'response';
+      if (response.status === 429 && reserveRetry) {
+        // Authentication/truncation failures while draining must never retry.
+        for await (const _ of response.body) { /* discard error details */ }
+        throttled(response.headers.get('retry-after'));
+        throw new Error('rate_limited');
+      }
       if (!response.ok) {
-        send({ t: 'managed_error', id: postId, stage, reason: 'http', status: response.status });
+        send({ t: 'managed_error', id: postId, stage, reason: response.status === 429 ? 'rate_limited' : 'http', status: response.status });
       }
       res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'text/event-stream' });
       for await (const chunk of response.body) res.write(chunk);
       if (response.ok) send({ t: 'managed_verified', id: postId });
       res.end();
     } catch (error) {
+      if (rejected && reserveRetry && !signal.aborted && !res.headersSent) {
+        const seconds = retryAfter == null ? 1 : /^\d+$/.test(retryAfter) ? Number(retryAfter) : Infinity;
+        if (seconds <= 5) {
+          await sleep(Math.max(1, seconds) * 1000, undefined, { signal }).catch(() => {});
+          if (signal.aborted) return;
+          if (reserveRetry()) return complete(body, model, res, limit);
+        }
+        send({ t: 'managed_error', id: postId, stage: 'response', reason: 'rate_limited', status: 429 });
+        return res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"Rate limited"}}');
+      }
       // No provider text, request URLs, or stack traces cross the worker boundary.
       const reason = failureReason(error, stage);
       const code = stage === 'attestation' ? 'managed_attestation_failed' : 'managed_transport_failed';

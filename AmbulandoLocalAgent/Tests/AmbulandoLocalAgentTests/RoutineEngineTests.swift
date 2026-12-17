@@ -1093,6 +1093,27 @@ extension RoutineEngineTests {
         try await reply.value
     }
 
+    func testHostOwnsManualJournalWithoutDesktopWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = try AttemptJournal(root: root, boundary: [id()])
+        let source = id()
+        let result = try await journal.perform(source) {
+            try await journal.runOnHost(source) {
+                XCTAssertEqual(try journal.list(readOnly: true).first?.state, "starting")
+                try journal.update(source, "running")
+                XCTAssertEqual(try journal.list(readOnly: true).first?.state, "running")
+                return Data("ok".utf8)
+            }
+        }
+        XCTAssertEqual(result, Data("ok".utf8))
+        XCTAssertEqual(try journal.list(readOnly: true).first?.state, "completed")
+        do {
+            _ = try await journal.perform(source) { XCTFail("Replayed"); return Data() }
+            XCTFail("Duplicate source accepted")
+        } catch is RoutineLaunchFailure {}
+    }
+
     func testLostReplyPreservesBothHostOutcomes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }

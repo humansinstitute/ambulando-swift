@@ -644,7 +644,8 @@ public actor PiDurableRunner {
                 let code: String
                 let message: String
                 if managed {
-                    let reason = RuntimeEvent.relay(parsed?.error ?? (http.statusCode == 402 ? "insufficient_credit" : nil))
+                    let fallback = http.statusCode == 402 ? "insufficient_credit" : (http.statusCode == 429 ? "rate_limited" : nil)
+                    let reason = RuntimeEvent.relay(parsed?.error ?? fallback)
                     let event = RuntimeEvent(stage: stage, reason: reason, http: http.statusCode)
                     managedFailure = event
                     code = reason == .http ? "upstream_http_\(http.statusCode)" : reason.rawValue
@@ -657,13 +658,17 @@ public actor PiDurableRunner {
                     let state = (http.statusCode == 402 || http.statusCode == 403 || http.statusCode == 400) ? "rejected" : "uncertain"
                     try? db.updateSideEffect(id: journalId, status: state, result: "\(http.statusCode) \(code)")
                 }
-                sendFrame(["t": "gw_error", "id": reqId, "status": http.statusCode, "code": code, "message": message], to: proc)
+                var failure: [String: Any] = ["t": "gw_error", "id": reqId, "status": http.statusCode, "code": code, "message": message]
+                if managed, http.statusCode == 429, let delay = http.value(forHTTPHeaderField: "Retry-After") {
+                    failure["retryAfter"] = delay
+                }
+                sendFrame(failure, to: proc)
                 return code
             }
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type") ?? "text/event-stream"
             var headers = ["content-type": contentType]
-            for name in ["Ehbp-Response-Nonce", "Tinfoil-Router-Host"] {
+            for name in ["Ehbp-Response-Nonce", "Tinfoil-Router-Host", "Retry-After"] {
                 headers[name] = http.value(forHTTPHeaderField: name)
             }
             sendFrame(["t": "gw_head", "id": reqId, "status": http.statusCode, "contentType": contentType, "headers": headers], to: proc)

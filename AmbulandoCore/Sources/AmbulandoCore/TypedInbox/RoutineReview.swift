@@ -346,13 +346,14 @@
       let p = proposal.payload
       guard library.proposals[proposal.version] == proposal, proposal.isCurrent,
         let routine = p["routine_id"]?.text, let device = p["assigned_device_id"]?.text,
-        library.rows["routines"]?.contains(where: {
-          $0["id"]?.text == routine && $0["state"]?.text == "active"
-        }) == true, let stepAgents = RoutineLibrary.stepAgents(from: p),
+        let parent = library.rows["routines"]?.first(where: { $0["id"]?.text == routine }),
+        let stepAgents = RoutineLibrary.stepAgents(from: p),
         let creator = library.rows["routine_versions"]?.first(where: {
           $0["id"]?.text == proposal.version
         })?["created_by_actor_id"]?.text
       else { throw FreshCoreError("edition_changed") }
+      if parent["state"]?.text == "paused" { throw FreshCoreError("routine_paused") }
+      guard parent["state"]?.text == "active" else { throw FreshCoreError("edition_changed") }
       let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)

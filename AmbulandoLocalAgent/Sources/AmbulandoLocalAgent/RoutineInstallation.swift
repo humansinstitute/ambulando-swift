@@ -529,13 +529,10 @@ public enum RoutineSetup {
     }
 
     public static func execute(_ request: RoutineLaunch) async throws -> Data {
-        let journal = try AttemptJournal(root: AttemptJournal.root(), scope: request.scope)
-        return try await journal.perform(request.source) {
-            _ = try request.graph()
-            guard let output = await exchange(create: false, run: try JSONEncoder().encode(request), manual: request.trigger == "manual")
-            else { throw AgentKeyChannel.Failure.unavailable }
-            return output
-        }
+        _ = try request.graph()
+        guard let output = await exchange(create: false, run: try JSONEncoder().encode(request), manual: request.trigger == "manual")
+        else { throw RoutineReplyLost.pending(request.source) }
+        return output
     }
 
     private static func exchange(create: Bool, enrollment: Data? = nil, run: Data? = nil, manual: Bool = false) async -> Data? {

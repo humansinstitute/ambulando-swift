@@ -175,7 +175,13 @@ function startGateway() {
         let body = Buffer.concat(chunks).toString('utf8');
         try { body = turn.prepare(body); }
         catch { res.writeHead(400).end(); return; }
-        void managed.complete(body, managedModel, res, managedMaxTokens);
+        void managed.complete(body, managedModel, res, managedMaxTokens, () => {
+          // At most one recovery per turn. Preserve the final reporting slot.
+          if (turn.stop || turn.retries || gatewayRequests >= turn.limit - 1) return false;
+          gatewayRequests++;
+          turn.retries++;
+          return true;
+        });
         return;
       }
       const id = nextGatewayId++;

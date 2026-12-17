@@ -51,6 +51,13 @@ struct AttemptJournal: Sendable {
             .appendingPathComponent("Library/Application Support/AmbulandoLocalAgent")
     }
 
+    // Desktop preflight failures belong in the app container. Only the host
+    // can create locks or update execution state in its private directory.
+    static func desktopRoot() throws -> URL {
+        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                    appropriateFor: nil, create: true).appendingPathComponent("AmbulandoDesktop")
+    }
+
     init(root: URL, boundary: [String]) throws {
         directory = root.appendingPathComponent("routine-attempts")
             .appendingPathComponent(SHA256Hex.of(try JSONEncoder().encode(boundary)))
@@ -66,13 +73,13 @@ struct AttemptJournal: Sendable {
         return directory.appendingPathComponent(source).appendingPathExtension("json")
     }
 
-    func list() throws -> [RoutineAttempt] {
+    func list(readOnly: Bool = false) throws -> [RoutineAttempt] {
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         // A process exit releases the launch lock. An abandoned local attempt must
         // never be relaunched automatically. Verified server history takes precedence.
-        let lock = try acquire()
+        let lock = try acquire(readOnly: readOnly)
         defer { if let lock { close(lock) } }
-        let execution = try lock == nil ? nil : acquire(".execution")
+        let execution = try lock == nil ? nil : acquire(".execution", readOnly: readOnly)
         defer { if let execution { close(execution) } }
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
@@ -81,15 +88,24 @@ struct AttemptJournal: Sendable {
                 if execution != nil && ["starting", "running"].contains(row.state) {
                     row.state = "failed"
                     row.error = "Launch interrupted. Check Recent Runs before trying again."
-                    row.updatedAt = Date()
-                    try JSONEncoder().encode(row).write(to: url, options: .atomic)
+                    if !readOnly {
+                        row.updatedAt = Date()
+                        try JSONEncoder().encode(row).write(to: url, options: .atomic)
+                    }
                 }
                 return row
             }
             .sorted { $0.startedAt > $1.startedAt }
     }
 
-    private func acquire(_ name: String = ".launch") throws -> Int32? {
+    private func acquire(_ name: String = ".launch", readOnly: Bool = false) throws -> Int32? {
+        if readOnly {
+            let fd = open(directory.appendingPathComponent(name).path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard fd >= 0 else { return nil }
+            if flock(fd, LOCK_SH | LOCK_NB) == 0 { return fd }
+            close(fd)
+            return nil
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let fd = open(directory.appendingPathComponent(name).path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -178,7 +194,7 @@ extension AgentRoutineSetup {
     public static func recordFailure(origin: String, service: String, workspace: String, app: String,
                                      owner: String, channel: String, routine: String, version: String,
                                      source: String, message: String) async throws {
-        let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: [origin, service, workspace, app,
+        let journal = try AttemptJournal(root: AttemptJournal.desktopRoot(), boundary: [origin, service, workspace, app,
                                                                                owner, channel, routine, version])
         do { try journal.begin(source, failure: String(SecretRedactor.redact(message).prefix(1000))) }
         catch is RoutineLaunchFailure { return } // Existing attempts own their terminal status.
@@ -186,7 +202,10 @@ extension AgentRoutineSetup {
 
     public static func attempts(origin: String, service: String, workspace: String, app: String,
                                 owner: String, channel: String, routine: String, version: String) async throws -> [RoutineAttempt] {
-        try AttemptJournal(root: AttemptJournal.root(), boundary: [origin, service, workspace, app,
-                                                                  owner, channel, routine, version]).list()
+        let boundary = [origin, service, workspace, app, owner, channel, routine, version]
+        let local = try AttemptJournal(root: AttemptJournal.desktopRoot(), boundary: boundary).list()
+        let host = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary).list(readOnly: true)
+        let accepted = Set(host.map(\.source))
+        return (host + local.filter { !accepted.contains($0.source) }).sorted { $0.startedAt > $1.startedAt }
     }
 }

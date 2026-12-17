@@ -129,6 +129,13 @@ public actor CLISDKAdapter {
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
         cancelled = false
+        let prompt = bridge == nil ? prompt : """
+        Mac host bridge job. For Ambulando use `ambulando context --json` and unprefixed commands
+        such as `ambulando thread read`. Omit the flightdeck prefix and --bot-crypto even when
+        examples include them. Use only the job bridge identity. Never supply a Tower URL or credentials.
+
+        \(prompt)
+        """
         let home = login?.home ?? FileManager.default.homeDirectoryForCurrentUser.path
         guard var executable = Self.discoverExecutable(for: kind, overridePath: executableOverride, home: home) else {
             db.recordRuntime(.init(stage: .setup, reason: .unavailable, cli: kind))

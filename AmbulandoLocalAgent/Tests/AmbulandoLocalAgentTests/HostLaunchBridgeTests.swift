@@ -513,6 +513,14 @@ struct HostLaunchBridgeTests {
         import { writeFileSync } from 'node:fs';
         const host = await import(\(String(reflecting: moduleURL)));
         const session = await host.openHostSession(process.env);
+        const { execFileSync } = await import('node:child_process');
+        const { fileURLToPath } = await import('node:url');
+        const cli = fileURLToPath(new URL('../bin/ambulando.mjs', \(String(reflecting: moduleURL))));
+        for (const args of [['context', '--json'], ['flightdeck', 'context', '--json', '--bot-crypto']]) {
+          const described = JSON.parse(execFileSync(process.execPath, [cli, ...args], { encoding: 'utf8' }));
+          if (!described.ok || described.context.workspace_id !== session.hello.context.workspace_id ||
+              described.context.origin !== session.hello.context.origin) throw Error('Wrong host context');
+        }
         const now = Math.floor(Date.now() / 1000);
         const ws = session.hello.context.workspace_id;
         const url = `${session.hello.context.origin}/api/v4/flightdeck-pg/workspaces/${ws}/channels/${session.hello.context.channel_id}/messages`;

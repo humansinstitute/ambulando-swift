@@ -219,13 +219,14 @@ extension LocalAgentRegistry {
             guard frame.request?.scope.suite == InstallationChallenge.suite else { throw RoutineError.unsupportedAuthority }
         }
         guard let request = frame.request else { throw RoutineError.invalidDefinition }
-        if request.trigger == "manual" {
-            let journal = try AttemptJournal(root: hostRoot, scope: request.scope)
-            return try await journal.runOnHost(request.source) {
+        // Claim every desktop source on the host, including watched events.
+        // No desktop write to the host directory is needed or permitted.
+        let journal = try AttemptJournal(root: hostRoot, scope: request.scope)
+        return try await journal.perform(request.source) {
+            try await journal.runOnHost(request.source) {
                 try await self.executeRoutine(request, pipe: pipe)
             }
         }
-        return try await executeRoutine(request, pipe: pipe)
     }
 
     private func prepareRoutine(_ request: RoutineLaunch, pipe: RoutinePipe?) async throws -> (ManualRoutine, RoutineLedger) {
@@ -509,10 +510,9 @@ public enum AgentRoutineSetup {
     }
 
     public static func execute(_ request: RoutineLaunch) async throws -> Data {
-        let journal = try AttemptJournal(root: AttemptJournal.root(), scope: request.scope)
-        return try await journal.perform(request.source) {
-            _ = try request.graph()
-            return try await exchange(.init(request: request))
-        }
+        _ = try request.graph()
+        do { return try await exchange(.init(request: request)) }
+        catch let failure as RoutineLaunchFailure { throw failure }
+        catch { throw RoutineReplyLost.pending(request.source) }
     }
 }

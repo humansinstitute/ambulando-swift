@@ -304,6 +304,9 @@ for (const [scenario, limit, expectedPosts, stop] of [
   ['cap', 2, 2, 'call_limit'],
   ['loop', 12, 4, 'tool_loop'],
   ['errors', 12, 3, 'tool_failures'],
+  ['throttled', 21, 13, null],
+  ['persistent429', 4, 3, null],
+  ['longDelay', 4, 2, null],
   ['transport', 12, 1, null],
 ]) {
   test('managed Pi execution ' + scenario, async t => {
@@ -313,7 +316,7 @@ for (const [scenario, limit, expectedPosts, stop] of [
     t.after(() => { w.child.kill(); rmSync(root, { recursive: true, force: true }); });
     writeFileSync(join(root, 'private-canary'), 'hello');
     await w.waitFor(f => f.t === 'hello');
-    let posts = 0;
+    let posts = 0, rejected;
     w.onFrame(async f => {
       if (f.t !== 'gw_req') return;
       const reply = (t, fields = {}) => w.send({ t, id: f.id, ...fields });
@@ -324,11 +327,13 @@ for (const [scenario, limit, expectedPosts, stop] of [
       } else {
         posts++;
         if (scenario === 'cancelSummary' && posts === 2) return w.send({ t: 'cancel' });
+        if (scenario === 'longDelay' && posts === 2) return reply('gw_error', { status: 429, code: 'rate_limited', retryAfter: '60' });
+        if (scenario === 'persistent429' && posts >= 2) return reply('gw_error', { status: 429, code: 'rate_limited' });
         if (scenario === 'transport' || (scenario === 'failedSummary' && posts === 2)) return reply('gw_error', { status: 503, code: 'network' });
         const path = scenario === 'errors' ? 'missing-' + posts : 'private-canary';
         // Eight pairs followed by three single reads reproduce 19 tools before call 12.
-        const calls = Array.from({ length: scenario === 'default' && posts <= 8 ? 2 : 1 }, (_, index) => {
-          const distinct = scenario === 'default' || scenario === 'past64';
+        const calls = Array.from({ length: ['default', 'throttled'].includes(scenario) && posts <= 8 ? 2 : 1 }, (_, index) => {
+          const distinct = ['default', 'throttled', 'past64'].includes(scenario);
           const file = distinct ? path + posts + '-' + index : path;
           if (distinct) writeFileSync(join(root, file), 'hello');
           return { index, id: 'call_' + posts + '_' + index, type: 'function',
@@ -340,16 +345,23 @@ for (const [scenario, limit, expectedPosts, stop] of [
         });
         const reporting = posts === limit && limit > 1;
         const content = scenario === 'echo' ? 'hello' : scenario === 'unsafe' ? '<think>private-canary</think>' : 'Found a note. Pending review. Check the note next.';
-        const summarize = reporting && scenario !== 'cap';
+        const summarize = (reporting && scenario !== 'cap') || (scenario === 'throttled' && posts === 13);
         const answer = sseChunks([event({ role: 'assistant', ...(summarize ?
           { content, reasoning_content: 'private-canary' } : { tool_calls: calls }) }, null),
           event({}, summarize ? 'stop' : 'tool_calls', { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })]);
         const { request, nonce, chunks } = await exchange(f.key, Buffer.from(f.ciphertext, 'base64'), answer);
+        if (scenario === 'throttled') {
+          if (posts === 12) rejected = { request, ciphertext: f.ciphertext };
+          if (posts === 13) {
+            assert.deepEqual(request, rejected.request);
+            assert.notEqual(f.ciphertext, rejected.ciphertext);
+          }
+        }
         if (reporting) {
           assert.equal(request.tools, undefined);
           assert.match(request.messages.at(-1).content, /verified findings/);
         }
-        reply('gw_head', { status: 200, headers: { 'content-type': 'text/event-stream', 'ehbp-response-nonce': nonce.toString('hex') } });
+        reply('gw_head', { status: scenario === 'throttled' && posts === 12 ? 429 : 200, headers: { 'content-type': 'text/event-stream', 'ehbp-response-nonce': nonce.toString('hex') } });
         chunks.forEach(chunk);
       }
       reply('gw_end');
@@ -373,10 +385,11 @@ for (const [scenario, limit, expectedPosts, stop] of [
       assert.ok(!JSON.stringify(result).includes('private-canary'));
     }
     assert.equal(result.metrics.calls, posts);
-    assert.equal(result.metrics.retries, 0);
-    const expectedTools = { default: 19, past64: 64, large: 3, loop: 3, transport: 0, errors: 3 };
+    assert.equal(result.metrics.retries, ['throttled', 'persistent429'].includes(scenario) ? 1 : 0);
+    if (scenario === 'throttled') assert.equal(result.status, 'done');
+    const expectedTools = { default: 19, throttled: 19, past64: 64, large: 3, loop: 3, transport: 0, errors: 3 };
     assert.equal(result.metrics.tools, expectedTools[scenario] ?? 1);
-    assert.equal(result.metrics.tokens, scenario === 'transport' ? null : scenario === 'failedSummary' ? 20 : posts * 20);
+    assert.equal(result.metrics.tokens, scenario === 'transport' ? null : ['failedSummary', 'persistent429', 'longDelay'].includes(scenario) ? 20 : scenario === 'throttled' ? 240 : posts * 20);
     assert.ok(!JSON.stringify(result.metrics).includes('private-canary'));
   });
 }
