@@ -296,6 +296,9 @@ struct HTMLArtefactReviewView: View {
 
             if let target = pendingTarget, let versionId = viewedVersionId {
                 let key = target.draftKey(versionId: versionId)
+                #if os(macOS)
+                macComposer(key: key, anchor: target, version: versionId)
+                #else
                 NewCommentComposer(
                     target: target,
                     initialBody: drafts[key]?.body ?? "",
@@ -310,6 +313,7 @@ struct HTMLArtefactReviewView: View {
                     },
                     onCancel: { pendingTarget = nil }
                 )
+                #endif
             }
 
             ScrollView {
@@ -396,7 +400,7 @@ struct HTMLArtefactReviewView: View {
                     Button("Cancel") { editingCommentId = nil }
                 }.font(.amb(.caption))
             } else {
-                Text(root.body).font(.amb(.callout))
+                commentBody(root.body).font(.amb(.callout))
             }
 
             HStack(spacing: 10) {
@@ -428,13 +432,16 @@ struct HTMLArtefactReviewView: View {
                                 .font(.amb(.caption2))
                                 .foregroundStyle(Amb.mutedForeground)
                         }
-                        Text(reply.body).font(.amb(.caption))
+                        commentBody(reply.body).font(.amb(.caption))
                     }
                     .padding(.leading, 10)
                 }
             }
 
             if permissions.canComment {
+                #if os(macOS)
+                macComposer(key: replyKey, parent: root.id)
+                #else
                 ReplyComposer(
                     initialBody: drafts[replyKey]?.body ?? "",
                     requestId: drafts[replyKey]?.clientRequestId ?? UUID().uuidString.lowercased(),
@@ -447,6 +454,7 @@ struct HTMLArtefactReviewView: View {
                         Task { await submitReply(parentId: root.id, body: body, requestId: reqId, draftKey: replyKey) }
                     }
                 )
+                #endif
             }
         }
         .padding(10)
@@ -462,8 +470,67 @@ struct HTMLArtefactReviewView: View {
         return clean.count > 16 ? "\(clean.prefix(10))…\(clean.suffix(4))" : clean
     }
 
+    @ViewBuilder
+    private func commentBody(_ body: String) -> some View {
+        #if os(macOS)
+        let images = StorageMarkdown.rawReferences(in: body).filter {
+            $0.attachment.kind == "image" && UUID(uuidString: $0.attachment.storageObjectId) != nil
+        }
+        let prose = images.reduce(body) { $0.replacingOccurrences(of: $1.raw, with: "") }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prose.isEmpty { Text(prose) }
+        ForEach(images.map(\.attachment), id: \.storageObjectId) { image in
+            StorageImageView(objectId: image.storageObjectId, alt: image.filename, workspace: workspace,
+                             maxHeight: 180, maxWidth: 260)
+        }
+        #else
+        Text(body)
+        #endif
+    }
+
+    #if os(macOS)
+    private func macComposer(key: String, anchor: HTMLCommentAnchor? = nil, version: String? = nil,
+                             parent: String? = nil) -> some View {
+        // A real channel authorizes private storage. A separate local thread key keeps
+        // upload callbacks out of chat and out of other revisions and elements.
+        let target = ChatTarget(connectionId: model.connection?.id ?? "", workspaceId: workspace.id,
+                                channelId: file.channelId, threadId: "file-comment:\(file.id):\(key)")
+        let boundary = boundaryKey
+        let text = Binding<String>(get: { drafts[key]?.body ?? "" }, set: { body in
+            guard boundaryKey == boundary else { return }
+            let request = drafts[key]?.clientRequestId ?? UUID().uuidString.lowercased()
+            saveDraft(FileCommentDraft(key: key, body: body, clientRequestId: request,
+                                       fileVersionId: version, parentCommentId: parent, anchor: anchor))
+        })
+        return MacCommentComposer(text: text, workspace: workspace, target: target, anchor: anchor,
+                                  cancel: { pendingTarget = nil }) {
+            guard boundaryKey == boundary, let draft = drafts[key], !commentsBusy, permissions.canComment,
+                  !UploadToken.contains(in: draft.body) else { return }
+            let body = draft.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return }
+            Task {
+                guard boundaryKey == boundary, !commentsBusy, drafts[key] == draft else { return }
+                if let parent {
+                    await submitReply(parentId: parent, body: body, requestId: draft.clientRequestId, draftKey: key)
+                } else if let anchor, let version {
+                    await submitRoot(anchor: anchor, versionId: version, body: body,
+                                     requestId: draft.clientRequestId, draftKey: key)
+                }
+            }
+        }
+        .disabled(commentsBusy || !permissions.canComment)
+        .id(target)
+    }
+    #endif
+
     private func saveDraft(_ draft: FileCommentDraft) {
-        if draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Preserve leading blank lines in the live editor. The store skips whitespace-only drafts.
+        #if os(macOS)
+        let empty = draft.body.isEmpty
+        #else
+        let empty = draft.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        #endif
+        if empty {
             drafts.removeValue(forKey: draft.key)
             try? draftStore?.remove(draft.key)
         } else {
@@ -530,7 +597,11 @@ struct HTMLArtefactReviewView: View {
             try? capturedStore?.remove(draftKey)
             guard boundaryKey == capturedBoundary else { return }
             drafts.removeValue(forKey: draftKey)
+            #if os(macOS)
+            if pendingTarget == anchor, viewedVersionId == versionId { pendingTarget = nil }
+            #else
             pendingTarget = nil
+            #endif
             await loadComments()
         } catch {
             if boundaryKey == capturedBoundary {
@@ -680,3 +751,81 @@ private extension View {
         #endif
     }
 }
+
+#if os(macOS)
+private struct MacCommentComposer: View {
+    @Environment(AppModel.self) private var model
+    @Binding var text: String
+    let workspace: WorkspaceRecord
+    let target: ChatTarget
+    let anchor: HTMLCommentAnchor?
+    let cancel: () -> Void
+    let submit: () -> Void
+    @State private var focused = false
+    @State private var host: ContentUploadHost?
+    @State private var extraHeight: CGFloat = 0
+    @GestureState private var drag: CGFloat = 0
+
+    private var expansion: CGFloat { MacCommentSizing.expansion(extraHeight, by: drag) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if let anchor {
+                HStack {
+                    Text("Comment on \(anchor.targetSummary())").lineLimit(2)
+                    Spacer()
+                    Button("Clear", action: cancel).buttonStyle(.link)
+                }.font(.amb(.caption))
+            }
+            if let uploads = model.uploads {
+                ComposerPastedUploads(uploads: uploads, target: target, text: text)
+            }
+            ComposerAttachmentStrip(mentions: [], people: [], removeMention: { _ in },
+                                    attachments: .constant([]), staging: nil, text: text, workspace: workspace) { id in
+                text = StorageMarkdown.removingInline(objectId: id, from: text)
+            }
+            ComposerTextView(text: $text, focused: $focused, placeholder: anchor == nil ? "Reply…" : "Add feedback…",
+                             plainKeyboard: false, onPasteItems: paste, onSubmit: submit,
+                             visibleLineLimit: MacCommentSizing.visibleLines, additionalHeight: expansion,
+                             formField: true, identifier: "file.comment.editor")
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(5)
+                .background(Amb.background, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(focused ? Amb.primary : Amb.mutedForeground.opacity(0.4)))
+            HStack {
+                Capsule().fill(Amb.mutedForeground).frame(width: 36, height: 4)
+                    .frame(maxWidth: .infinity, minHeight: 20)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(coordinateSpace: .global)
+                        .updating($drag) { value, state, _ in state = value.translation.height }
+                        .onEnded { extraHeight = MacCommentSizing.expansion(extraHeight, by: $0.translation.height) })
+                    .onTapGesture(count: 2) { extraHeight = 0 }
+                    .accessibilityElement()
+                    .accessibilityLabel("Comment editor height")
+                    .accessibilityAdjustableAction { direction in
+                        extraHeight = MacCommentSizing.expansion(extraHeight, by: direction == .increment ? 24 : -24)
+                    }
+                    .help("Drag to resize. Double-click to fit the text.")
+                Button(anchor == nil ? "Reply" : "Post comment", action: submit)
+                    .buttonStyle(.borderedProminent).controlSize(.small)
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || UploadToken.contains(in: text))
+            }
+        }
+        .padding(8)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .onAppear {
+            // The binding writes the existing file draft, including the upload token.
+            let next = ContentUploadHost(target: target, binding: $text, store: nil)
+            host = next
+            model.uploads?.attach(next)
+        }
+        .onDisappear { if let host { model.uploads?.detach(host) } }
+    }
+
+    private func paste(_ providers: [NSItemProvider]) -> [String] {
+        guard host != nil, let uploads = model.uploads else { return [] }
+        let images = ComposerUploads.attachments(in: providers).filter { $0.kind == .image }.map(\.provider)
+        return uploads.paste(images, target: target, appNpub: workspace.appNpub, context: "comment")
+    }
+}
+#endif

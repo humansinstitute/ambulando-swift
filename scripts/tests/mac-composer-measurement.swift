@@ -16,6 +16,19 @@ import AppKit
         let wide = measurement.height(text: wrapped, font: font, width: 900, maxLines: 6)
         precondition(narrow > wide)
         precondition(measurement.height(text: wrapped, font: font, width: 160, maxLines: 6) == narrow)
+        func comment(_ text: String, width: CGFloat = 240) -> CGFloat {
+            measurement.height(text: text, font: font, width: width, maxLines: MacCommentSizing.visibleLines)
+        }
+        for count in 0...10 {
+            let expected = CGFloat(min(7, count + 1)) * line
+            precondition(comment(String(repeating: "line\n", count: count)) == expected)
+            precondition(comment(String(repeating: "line\n", count: count) + "last") == expected)
+        }
+        precondition(comment(wrapped, width: 160) == 7 * line)
+        precondition(comment(wrapped, width: 900) < 7 * line)
+        let expanded = MacCommentSizing.expansion(0, by: 90)
+        precondition(expanded == 90 && MacCommentSizing.expansion(expanded, by: -120) == 0)
+        precondition(comment("") == line)
         // Deleting a long draft and changing text size must invalidate measurements for the same width.
         precondition(measurement.height(text: "", font: font, width: 160, maxLines: 6) == short)
         let larger = measurement.height(text: "hello", font: .systemFont(ofSize: 30), width: 400, maxLines: 6)

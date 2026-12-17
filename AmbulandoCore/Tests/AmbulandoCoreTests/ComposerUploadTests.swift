@@ -116,6 +116,56 @@ final class ComposerUploadTests: XCTestCase {
         XCTAssertTrue(try stagedFiles(h).isEmpty)
     }
 
+    #if os(macOS)
+    func testScreenshotCommentRemovalFailureRetryAndReopen() async throws {
+        let h = try await WorkHarness.make()
+        let uploads = center(h)
+        let file = UUID().uuidString.lowercased(), version = UUID().uuidString.lowercased()
+        let anchor = HTMLCommentAnchor(kind: "html_element", elementId: "cta", fileVersionId: version)
+        let key = anchor.draftKey(versionId: version)
+        let target = ChatTarget(connectionId: h.connection.id, workspaceId: h.workspace.id,
+                                channelId: Fixtures.channel1, threadId: "file-comment:\(file):\(key)")
+        let host = Host(target, text: "Move this\n", caret: 10)
+        uploads.attach(host)
+        host.insert(uploads.paste([imageProvider()], target: target, appNpub: h.workspace.appNpub, context: "comment").joined())
+        XCTAssertTrue(UploadToken.contains(in: host.uploadText))
+        try await eventually { host.uploadText.contains("storage://") }
+        let image = try XCTUnwrap(StorageMarkdown.references(in: host.uploadText).first)
+        XCTAssertEqual(StorageMarkdown.removingInline(objectId: image.storageObjectId, from: host.uploadText), "Move this")
+        let store = FileCommentDraftStore(url: h.chat.directory.appendingPathComponent("comments.json"))
+        let draft = FileCommentDraft(key: key, body: host.uploadText, clientRequestId: UUID().uuidString.lowercased(),
+                                     fileVersionId: version, anchor: anchor)
+        try store.save(draft)
+        func post(_ value: FileCommentDraft) async throws -> FileCommentRecord {
+            try await h.sync.createFileComment(h.connection, h.workspace, fileId: file, body: value.body,
+                fileVersionId: value.fileVersionId, anchor: value.anchor, clientRequestId: value.clientRequestId)
+        }
+        h.transport.setHandler { _ in throw URLError(.notConnectedToInternet) }
+        do { _ = try await post(draft); XCTFail("Expected offline failure") } catch {}
+        let retry = try XCTUnwrap(store.loadAll()[key])
+        XCTAssertEqual(retry, draft)
+        h.transport.setHandler { request in
+            var row = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            row["id"] = UUID().uuidString
+            row["file_id"] = file
+            row["workspace_id"] = Fixtures.workspaceId
+            row["created_by_actor_id"] = UUID().uuidString
+            return (200, ["comment": row])
+        }
+        let accepted = try await post(retry)
+        XCTAssertEqual(accepted.body, draft.body)
+        let response = try JSONSerialization.data(withJSONObject: ["file_id": file, "workspace_id": Fixtures.workspaceId,
+            "comments": [["id": accepted.id, "workspace_id": accepted.workspaceId, "file_id": accepted.fileId,
+                          "file_version_id": accepted.fileVersionId, "body": accepted.body,
+                          "anchor": try XCTUnwrap(accepted.anchor).toJSONObject(), "created_by_actor_id": accepted.createdByActorId]]])
+        h.transport.setHandler { _ in (200, response) }
+        let reopened = try await h.sync.allFileComments(h.connection, h.workspace, fileId: file)
+        XCTAssertEqual(reopened.comments.first?.anchor, anchor)
+        XCTAssertEqual(reopened.comments.first?.fileVersionId, version)
+        XCTAssertEqual(StorageMarkdown.references(in: reopened.comments.first?.body ?? "").first, image)
+    }
+    #endif
+
     func testPastedImageUploadsAndReplacesItsPlaceholderAtTheCaret() async throws {
         let h = try await WorkHarness.make()
         let uploads = center(h)

@@ -55,6 +55,23 @@ Other kinds show "No inline preview" with the Download and Open fallbacks.
 - iPhone builds were not run for this change (no simulator runtime); the shared files were only type-checked through the
   Mac target.
 
+## Mac HTML review comments
+
+Right-click an element and choose **Add comment**. Comments and replies grow with wrapped lines and Return
+through seven lines, then scroll inside the editor. Drag the grip below the field down to expand it or up to
+shrink it. Double-click the grip to restore automatic sizing. Command-Return posts the draft.
+
+Paste a screenshot to upload it through the existing private channel storage path. The chat thumbnail's ×
+removes its storage reference from the draft. Retry or remove failed uploads before posting. A failed post
+keeps the draft and request ID. Reopen the same element on the same revision to resume it. Replies use
+the parent comment ID. Posted images open through the authenticated image viewer.
+
+Run the AppKit sizing check in `scripts/tests/mac-composer-measurement.swift` and
+`swift test --package-path AmbulandoCore --filter 'ComposerUploadTests|FileCommentsTests'`.
+For a window check, wrap a long paragraph by narrowing the sidebar, insert trailing newlines, resize in
+both directions, paste two screenshots and remove one. Post, reopen the revision and verify the retained
+image and highlighted element.
+
 ## Validation
 
 - `-AmbulandoMacContentScreensCheck` (Test app, `-AmbulandoMacThreadRegression -AmbulandoUITestFixture

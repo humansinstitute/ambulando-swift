@@ -353,6 +353,8 @@ struct ComposerTextView: NSViewRepresentable {
     var onPasteText: TextPasteHandler? = nil
     var limitsInline = false
     var fixedHeight: CGFloat? = nil
+    var visibleLineLimit = 6
+    var additionalHeight: CGFloat = 0
     /// Text to put in at the caret once (for example a picked photo's upload placeholder), then cleared.
     var insertion: Binding<String?>? = nil
     var selection: Binding<NSRange>? = nil
@@ -370,8 +372,6 @@ struct ComposerTextView: NSViewRepresentable {
     var identifier = "composer.field"
     /// Read while the parent draws, so a text size change (`TextScale`) reaches `updateNSView`.
     private let textScale = TextScale.shared.factor
-
-    static let maxLines: CGFloat = 6
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -474,7 +474,7 @@ struct ComposerTextView: NSViewRepresentable {
         if let fixedHeight { return CGSize(width: width, height: fixedHeight) }
         let font = view.font ?? .preferredFont(forTextStyle: .body)
         return CGSize(width: width, height: context.coordinator.measurement.height(
-            text: text, font: font, width: width, maxLines: Int(Self.maxLines)))
+            text: text, font: font, width: width, maxLines: visibleLineLimit) + additionalHeight)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

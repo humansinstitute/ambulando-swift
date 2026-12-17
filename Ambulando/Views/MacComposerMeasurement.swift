@@ -1,6 +1,15 @@
 #if os(macOS)
 import AppKit
 
+enum MacCommentSizing {
+    static let visibleLines = 7
+
+    /// Keep a drag relative to the measured viewport so returning to zero restores auto-sizing.
+    static func expansion(_ previous: CGFloat, by translation: CGFloat) -> CGFloat {
+        min(240, max(0, previous + translation))
+    }
+}
+
 /// Detached, height-bounded text layout. SwiftUI asks for several widths per frame: never lay out the entire draft
 /// to choose the height of a six-line viewport, or invalidate the live text view from a measurement callback.
 @MainActor
