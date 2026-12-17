@@ -1146,8 +1146,10 @@ enum MacRoutineExecution {
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
     let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
     let local = legacy ? await RoutineSetup.fingerprint() : await AgentRoutineSetup.fingerprint()
-    guard let digest = local,
-      digest == binding["verified_fingerprint"]?.text, target.isCurrent, model.isUnlocked,
+    guard let digest = local else {
+      throw FreshCoreError("Cannot verify this Mac’s Routine key. Unlock Ambulando, enable Agents and check Routine Devices. Reopen Ambulando after updates.")
+    }
+    guard digest == binding["verified_fingerprint"]?.text, target.isCurrent, model.isUnlocked,
       model.agentAccount != nil else { throw FreshCoreError("binding_mismatch") }
     try Task.checkCancellation()
     func prepare(_ proposal: RoutineProposal, _ record: CoreJSON, depth: Int) async throws -> RoutineLaunch {
@@ -1373,6 +1375,8 @@ private struct RoutineRunPanel: View {
       } catch {
         if assign {
           status = "Assignment unconfirmed. Check the version, channel access and any active lease."
+        } else if error is RoutineReplyLost {
+          launches.messages[key] = error.localizedDescription
         } else {
           let code = (error as? FreshCoreError)?.code ?? error.localizedDescription
           let failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."

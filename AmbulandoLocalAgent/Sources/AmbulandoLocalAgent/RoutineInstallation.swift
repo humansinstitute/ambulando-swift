@@ -341,6 +341,7 @@ private final class SetupEndpoint: NSObject, RoutineSetupIPC, @unchecked Sendabl
             socket = fd
         }
         let pipe = RoutinePipe(fd: fd)
+        if launch.trigger == "manual" { try pipe.awaitManualRun() }
         try pipe.write(.init(request: launch))
         var claims = [String: String]()
         var finished = Set<String>()
@@ -531,13 +532,13 @@ public enum RoutineSetup {
         let journal = try AttemptJournal(root: AttemptJournal.root(), scope: request.scope)
         return try await journal.perform(request.source) {
             _ = try request.graph()
-            guard let output = await exchange(create: false, run: try JSONEncoder().encode(request))
-            else { throw RoutineError.writeUnconfirmed }
+            guard let output = await exchange(create: false, run: try JSONEncoder().encode(request), manual: request.trigger == "manual")
+            else { throw AgentKeyChannel.Failure.unavailable }
             return output
         }
     }
 
-    private static func exchange(create: Bool, enrollment: Data? = nil, run: Data? = nil) async -> Data? {
+    private static func exchange(create: Bool, enrollment: Data? = nil, run: Data? = nil, manual: Bool = false) async -> Data? {
         guard let task = SecTaskCreateFromSelf(nil),
               let team = SecTaskCopyValueForEntitlement(task, "com.apple.developer.team-identifier" as CFString, nil) as? String,
               team.wholeMatch(of: /[A-Z0-9]{10}/) != nil else { return nil }
@@ -551,7 +552,9 @@ public enum RoutineSetup {
             connection.invalidationHandler = { response.finish(nil) }
             connection.interruptionHandler = { response.finish(nil) }
             connection.resume()
-            DispatchQueue.global().asyncAfter(deadline: .now() + (run == nil ? 10 : 120)) { response.finish(nil) }
+            if !manual {
+                DispatchQueue.global().asyncAfter(deadline: .now() + (run == nil ? 10 : 120)) { response.finish(nil) }
+            }
             guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in response.finish(nil) }) as? RoutineSetupIPC
             else { response.finish(nil); return }
             if let run { proxy.execute(run) { response.finish($0) } }

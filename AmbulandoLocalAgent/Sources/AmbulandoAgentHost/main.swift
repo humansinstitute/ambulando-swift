@@ -94,7 +94,8 @@ struct AmbulandoAgentHostMain {
             let baseParent = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ambulando", isDirectory: true)
             let registry = try LocalAgentRegistry(hostRoot: root, baseParent: baseParent, secretStore: secretStore)
             try await registry.bootAll(installSystemObservers: true)
-            try? await registry.listenForRoutines()
+            do { try await registry.listenForRoutines() }
+            catch { fputs("AmbulandoAgentHost: Routine listener unavailable. Check application support permissions and reopen Ambulando.\n", stderr) }
             // Helper-launched CLI jobs reach this agent's signer only through per-job bridge sessions.
             do { try HostLaunchBridge.shared.listen(store: secretStore) }
             catch { fputs("AmbulandoAgentHost: CLI host bridge unavailable\n", stderr) }

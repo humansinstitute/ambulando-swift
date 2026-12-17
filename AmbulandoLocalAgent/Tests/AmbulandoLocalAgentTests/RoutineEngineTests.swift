@@ -1076,6 +1076,104 @@ extension RoutineEngineTests {
         XCTAssertLessThanOrEqual(RoutineStepFailure.classify(Long(), step: "a").message.count, 1000)
     }
 
+    func testManualSocketSurvivesBootstrapDeadline() async throws {
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return XCTFail("socketpair") }
+        let client = RoutinePipe(fd: pair[0]), host = RoutinePipe(fd: pair[1])
+        defer { close(client.fd); close(host.fd) }
+        var timeout = timeval(tv_sec: 0, tv_usec: 20_000)
+        XCTAssertEqual(setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                                  socklen_t(MemoryLayout<timeval>.size)), 0)
+        try client.awaitManualRun()
+        let reply = Task.detached {
+            try await Task.sleep(for: .milliseconds(100))
+            try host.write(.init(output: Data([42])))
+        }
+        XCTAssertEqual(try client.read().output, Data([42]))
+        try await reply.value
+    }
+
+    func testLostReplyPreservesBothHostOutcomes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = try AttemptJournal(root: root, boundary: [id()])
+        for success in [true, false] {
+            let source = id()
+            do {
+                _ = try await journal.perform(source) {
+                    _ = try? await journal.runOnHost(source) {
+                        guard success else { throw RoutineError.invalidMapping }
+                        return Data([42])
+                    }
+                    throw RoutineError.writeUnconfirmed
+                }
+                XCTFail("Reply was lost")
+            } catch RoutineReplyLost.completed(let completed) {
+                XCTAssertTrue(success)
+                XCTAssertEqual(completed, source)
+            }
+            catch is RoutineLaunchFailure { XCTAssertFalse(success) }
+            let row = try XCTUnwrap(journal.list().first { $0.source == source })
+            XCTAssertEqual(row.state, success ? "completed" : "failed")
+            XCTAssertEqual(row.error, success ? nil : RoutineError.invalidMapping.localizedDescription)
+        }
+    }
+
+    func testManualHostOwnsRunAfterDisconnect() async throws {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = try AttemptJournal(root: root, boundary: [id()])
+        let source = id(), occurrence = id()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try AgentKeyChannel.socketAt(root, server: false, name: "routine.sock")) {
+            XCTAssertTrue(RoutineLaunchFailure.describe($0).contains("enable Agents"))
+        }
+        let blocked = root.appendingPathComponent("blocked")
+        try Data().write(to: blocked)
+        XCTAssertThrowsError(try AgentKeyChannel.socketAt(blocked, server: true, name: "routine.sock"))
+        let listener = try AgentKeyChannel.socketAt(root, server: true, name: "routine.sock")
+        let client = try AgentKeyChannel.socketAt(root, server: false, name: "routine.sock")
+        let peer = accept(listener, nil, nil)
+        defer { close(listener); close(client); close(peer) }
+        XCTAssertGreaterThanOrEqual(peer, 0)
+        let ready = AsyncStream<Void>.makeStream()
+        let finish = AsyncStream<Void>.makeStream()
+        let host = Task {
+            for await _ in ready.stream {
+                defer { shutdown(peer, SHUT_RDWR) }
+                return try await journal.runOnHost(source) {
+                    try journal.update(source, "running", occurrence: occurrence)
+                    shutdown(peer, SHUT_RDWR)
+                    for await _ in finish.stream { break }
+                    return Data([42])
+                }
+            }
+            throw CancellationError()
+        }
+        defer { ready.continuation.finish(); finish.continuation.finish() }
+        do {
+            _ = try await journal.perform(source) {
+                ready.continuation.yield(())
+                return try RoutinePipe(fd: client).read().output ?? Data()
+            }
+            XCTFail("Expected disconnect")
+        } catch RoutineReplyLost.pending(let pending) { XCTAssertEqual(pending, source) }
+        XCTAssertEqual(try journal.list().first?.state, "running")
+        do {
+            _ = try await journal.perform(id()) { XCTFail("Duplicate launch"); return Data() }
+            XCTFail("Expected active host")
+        } catch RoutineReplyLost.alreadyActive {}
+        finish.continuation.yield(())
+        let result = try await host.value
+        XCTAssertEqual(result, Data([42]))
+        XCTAssertEqual(try journal.list().map(\.state), ["completed"])
+        XCTAssertEqual(try journal.list().first?.occurrenceID, occurrence)
+        do {
+            _ = try await journal.runOnHost(source) { XCTFail("Replayed"); return Data() }
+            XCTFail("Expected replay rejection")
+        } catch is RoutineLaunchFailure {}
+    }
+
     func testLocalAgentLaunchAndDeliveryRecovery() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }

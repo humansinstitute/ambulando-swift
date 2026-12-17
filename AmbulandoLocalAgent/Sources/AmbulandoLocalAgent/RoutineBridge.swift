@@ -109,6 +109,14 @@ struct RoutineFrame: Codable {
 
 struct RoutinePipe: InstallationProver, Sendable {
     let fd: Int32
+    // Only authenticated manual executions can outlast the bootstrap timeout.
+    // Cancellation still shuts down the descriptor and wakes recv.
+    func awaitManualRun() throws {
+        var timeout = timeval()
+        guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+        else { throw AgentKeyChannel.Failure.unavailable }
+    }
+
     func write(_ frame: RoutineFrame) throws {
         let data = try JSONEncoder().encode(frame)
         guard data.count <= 524288 else { throw RoutineError.invalidMapping }
@@ -148,7 +156,7 @@ struct RoutinePipe: InstallationProver, Sendable {
 extension LocalAgentRegistry {
     public func listenForRoutines() throws {
         let host = Bundle.main.bundleURL
-        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.agent-host" else { return }
+        guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.agent-host" else { throw AgentKeyChannel.Failure.unavailable }
         let app = host.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let peer = app.appendingPathComponent("Contents/XPCServices/studio.otherstuff.ambulando.mac.routines.xpc")
         let listener = try AgentKeyChannel.socketAt(hostRoot, server: true, name: "routine.sock")
@@ -158,7 +166,11 @@ extension LocalAgentRegistry {
             let slots = DispatchSemaphore(value: 8)
             while true {
                 let fd = accept(listener, nil, nil)
-                if fd < 0 { if errno == EINTR { continue }; return }
+                if fd < 0 {
+                    if errno == EINTR || errno == ECONNABORTED { continue }
+                    fputs("AmbulandoAgentHost: Routine listener stopped. Reopen Ambulando and enable Agents.\n", stderr)
+                    return
+                }
                 _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
                 guard slots.wait(timeout: .now()) == .success else { close(fd); continue }
                 DispatchQueue.global(qos: .utility).async {
@@ -207,6 +219,12 @@ extension LocalAgentRegistry {
             guard frame.request?.scope.suite == InstallationChallenge.suite else { throw RoutineError.unsupportedAuthority }
         }
         guard let request = frame.request else { throw RoutineError.invalidDefinition }
+        if request.trigger == "manual" {
+            let journal = try AttemptJournal(root: hostRoot, scope: request.scope)
+            return try await journal.runOnHost(request.source) {
+                try await self.executeRoutine(request, pipe: pipe)
+            }
+        }
         return try await executeRoutine(request, pipe: pipe)
     }
 
@@ -423,6 +441,7 @@ public enum AgentRoutineSetup {
             try connection.attach(fd)
             try AgentKeyChannel.authenticate(fd, expected: host)
             let pipe = RoutinePipe(fd: fd)
+            if frame.scheduleKey == nil, frame.request?.trigger == "manual" { try pipe.awaitManualRun() }
             try pipe.write(frame)
             let reply = try pipe.read()
             if let failure = reply.failure { throw RoutineLaunchFailure(message: failure) }

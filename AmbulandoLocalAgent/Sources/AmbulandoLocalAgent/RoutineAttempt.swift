@@ -10,11 +10,28 @@ public struct RoutineAttempt: Codable, Sendable {
     public var updatedAt: Date
 }
 
+public enum RoutineReplyLost: LocalizedError {
+    case alreadyActive
+    case pending(String)
+    case completed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .alreadyActive: "A run is still active on this Mac. Open Recent Runs."
+        case .pending(let source): "Host reply lost. Check Recent Runs before starting another run. Source \(source)"
+        case .completed(let source): "Completed · \(source). Open Recent Runs for the result."
+        }
+    }
+}
+
 struct RoutineLaunchFailure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 
     static func describe(_ error: Error) -> String {
+        if error is AgentKeyChannel.Failure {
+            return "Cannot connect to the verified Agent Host. Unlock Ambulando, enable Agents and reopen the app after updates."
+        }
         if let failure = error as? Self { return failure.message }
         if let step = error as? RoutineStepFailure { return String(SecretRedactor.redact(step.localizedDescription).prefix(1000)) }
         if let routine = error as? RoutineError { return routine.localizedDescription }
@@ -55,11 +72,13 @@ struct AttemptJournal: Sendable {
         // never be relaunched automatically. Verified server history takes precedence.
         let lock = try acquire()
         defer { if let lock { close(lock) } }
+        let execution = try lock == nil ? nil : acquire(".execution")
+        defer { if let execution { close(execution) } }
         return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
             .map { url in
                 var row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: url))
-                if lock != nil && ["starting", "running"].contains(row.state) {
+                if execution != nil && ["starting", "running"].contains(row.state) {
                     row.state = "failed"
                     row.error = "Launch interrupted. Check Recent Runs before trying again."
                     row.updatedAt = Date()
@@ -70,10 +89,10 @@ struct AttemptJournal: Sendable {
             .sorted { $0.startedAt > $1.startedAt }
     }
 
-    private func acquire() throws -> Int32? {
+    private func acquire(_ name: String = ".launch") throws -> Int32? {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let fd = open(directory.appendingPathComponent(".launch").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        let fd = open(directory.appendingPathComponent(name).path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw RoutineError.writeUnconfirmed }
         if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
         let busy = errno == EWOULDBLOCK
@@ -108,17 +127,47 @@ struct AttemptJournal: Sendable {
         try JSONEncoder().encode(row).write(to: url, options: .atomic)
     }
 
+    // The authenticated host owns this lock independently of the desktop.
+    // Persist the outcome before sending a reply that may never arrive.
+    func runOnHost(_ source: String, operation: @Sendable () async throws -> Data) async throws -> Data {
+        guard let execution = try acquire(".execution") else {
+            throw RoutineLaunchFailure(message: "Another run is active. Open Recent Runs.")
+        }
+        defer { close(execution) }
+        let row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: file(source)))
+        guard row.source == source, row.state == "starting", row.occurrenceID == nil else {
+            throw RoutineLaunchFailure(message: "This request is no longer pending. Open Recent Runs.")
+        }
+        let result: Data
+        do { result = try await operation() }
+        catch {
+            try update(source, "failed", error: error)
+            throw error
+        }
+        try update(source, "completed")
+        return result
+    }
+
     func perform(_ source: String, operation: @Sendable () async throws -> Data) async throws -> Data {
         guard let lock = try acquire() else {
             throw RoutineLaunchFailure(message: "A run is already starting or running. Open Recent Runs.")
         }
         defer { close(lock) }
+        guard let execution = try acquire(".execution") else { throw RoutineReplyLost.alreadyActive }
+        close(execution)
         try begin(source)
         do {
             let value = try await operation()
             try update(source, "completed")
             return value
         } catch {
+            // Serialize loss of the client connection with host acceptance.
+            // A late request cannot enter runOnHost after we close its attempt.
+            guard let execution = try acquire(".execution") else { throw RoutineReplyLost.pending(source) }
+            defer { close(execution) }
+            let row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: file(source)))
+            if row.state == "completed" { throw RoutineReplyLost.completed(source) }
+            if row.state == "failed", let reason = row.error { throw RoutineLaunchFailure(message: reason) }
             try update(source, "failed", error: error)
             throw RoutineLaunchFailure(message: RoutineLaunchFailure.describe(error))
         }
