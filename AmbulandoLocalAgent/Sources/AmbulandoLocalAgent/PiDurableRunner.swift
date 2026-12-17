@@ -1,5 +1,30 @@
 import Foundation
 
+// The host observes the HTTP status. Only the worker can authenticate
+// the entire encrypted response, including the final chunk.
+struct ManagedResponseJournal {
+    private var pending: [Int: (call: String, status: Int)] = [:]
+
+    static func rejectionStatus(_ status: Int) -> String {
+        [400, 402, 403, 429].contains(status) ? "rejected" : "uncertain"
+    }
+
+    mutating func received(id: Int, call: String, status: Int, encrypted: Bool, db: LocalAgentDatabase) throws {
+        try db.updateSideEffect(id: call, status: "uncertain", result: "HTTP \(status)")
+        if encrypted && ((200...299).contains(status) || status == 429) {
+            pending[id] = (call, status)
+        }
+    }
+
+    mutating func confirm(id: Int, rejected: Bool, db: LocalAgentDatabase) throws -> Bool {
+        guard let entry = pending[id], rejected == (entry.status == 429) else { return false }
+        try db.updateSideEffect(id: entry.call, status: rejected ? "rejected" : "completed",
+                                result: rejected ? "Authenticated HTTP 429" : "Authenticated EHBP response")
+        pending.removeValue(forKey: id)
+        return true
+    }
+}
+
 public struct PiDurableProbeResult: Codable, Sendable, Equatable {
     public let pid: Int
     public let node: String
@@ -329,7 +354,7 @@ public actor PiDurableRunner {
         var managedFailure: RuntimeEvent?
         var partialReport: String?
         var metrics: ManagedTurnMetrics?
-        var pendingVerification: [Int: String] = [:]
+        var pendingVerification = ManagedResponseJournal()
 
         for await line in proc.lines {
             guard let data = line.data(using: .utf8),
@@ -351,9 +376,12 @@ public actor PiDurableRunner {
                 let startData = try JSONSerialization.data(withJSONObject: startFrame)
                 _ = proc.send(String(decoding: startData, as: UTF8.self))
 
+            case "managed_rejected":
+                if let id = frame["id"] as? Int {
+                    _ = try pendingVerification.confirm(id: id, rejected: true, db: db)
+                }
             case "managed_verified":
-                if let id = frame["id"] as? Int, let call = pendingVerification.removeValue(forKey: id) {
-                    try db.updateSideEffect(id: call, status: "completed", result: "Authenticated EHBP response")
+                if let id = frame["id"] as? Int, try pendingVerification.confirm(id: id, rejected: false, db: db) {
                     lastGatewayErrorCode = nil
                     managedFailure = nil
                 }
@@ -519,7 +547,7 @@ public actor PiDurableRunner {
     /// Host-side inference gateway. Attaches BYO OpenRouter key OR managed Tinfoil NIP-98 headers without exposing secrets to worker.
     private func handleGatewayRequest(
         reqId: Int,
-        pendingVerification: inout [Int: String],
+        pendingVerification: inout ManagedResponseJournal,
         managedFailure: inout RuntimeEvent?,
         frame: [String: String],
         jobId: String,
@@ -655,7 +683,7 @@ public actor PiDurableRunner {
                     message = SecretRedactor.redact(parsed?.message ?? String(decoding: errorData.prefix(400), as: UTF8.self))
                 }
                 if let journalId {
-                    let state = (http.statusCode == 402 || http.statusCode == 403 || http.statusCode == 400) ? "rejected" : "uncertain"
+                    let state = ManagedResponseJournal.rejectionStatus(http.statusCode)
                     try? db.updateSideEffect(id: journalId, status: state, result: "\(http.statusCode) \(code)")
                 }
                 var failure: [String: Any] = ["t": "gw_error", "id": reqId, "status": http.statusCode, "code": code, "message": message]
@@ -686,11 +714,8 @@ public actor PiDurableRunner {
                 sendFrame(["t": "gw_chunk", "id": reqId, "b64": buffer.base64EncodedString()], to: proc)
             }
             if let journalId {
-                // HTTP success alone cannot establish that the ciphertext authenticated.
-                try db.updateSideEffect(id: journalId, status: "uncertain", result: "HTTP \(http.statusCode)")
-                if encrypted && (200...299).contains(http.statusCode) {
-                    pendingVerification[reqId] = journalId
-                }
+                try pendingVerification.received(id: reqId, call: journalId, status: http.statusCode,
+                                                 encrypted: encrypted, db: db)
             }
             sendFrame(["t": "gw_end", "id": reqId], to: proc)
             return nil

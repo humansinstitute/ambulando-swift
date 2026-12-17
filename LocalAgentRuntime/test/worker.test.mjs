@@ -316,8 +316,9 @@ for (const [scenario, limit, expectedPosts, stop] of [
     t.after(() => { w.child.kill(); rmSync(root, { recursive: true, force: true }); });
     writeFileSync(join(root, 'private-canary'), 'hello');
     await w.waitFor(f => f.t === 'hello');
-    let posts = 0, rejected;
+    let posts = 0, rejected, rejectionId;
     w.onFrame(async f => {
+      if (f.t === 'managed_rejected') rejectionId = f.id;
       if (f.t !== 'gw_req') return;
       const reply = (t, fields = {}) => w.send({ t, id: f.id, ...fields });
       const chunk = data => reply('gw_chunk', { b64: data.toString('base64') });
@@ -351,8 +352,9 @@ for (const [scenario, limit, expectedPosts, stop] of [
           event({}, summarize ? 'stop' : 'tool_calls', { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 })]);
         const { request, nonce, chunks } = await exchange(f.key, Buffer.from(f.ciphertext, 'base64'), answer);
         if (scenario === 'throttled') {
-          if (posts === 12) rejected = { request, ciphertext: f.ciphertext };
+          if (posts === 12) rejected = { request, ciphertext: f.ciphertext, id: f.id };
           if (posts === 13) {
+            assert.equal(rejectionId, rejected.id);
             assert.deepEqual(request, rejected.request);
             assert.notEqual(f.ciphertext, rejected.ciphertext);
           }

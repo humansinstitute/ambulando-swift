@@ -35,7 +35,7 @@ struct RoutineLaunchFailure: LocalizedError {
         if let failure = error as? Self { return failure.message }
         if let step = error as? RoutineStepFailure { return String(SecretRedactor.redact(step.localizedDescription).prefix(1000)) }
         if let routine = error as? RoutineError { return routine.localizedDescription }
-        if error as? ScheduleRecovery == .paused { return "Resume the Routine before running it." }
+        if error as? ScheduleRecovery == .paused { return "Routine paused. Refresh and choose Enable Routine before testing. Installed schedules will resume." }
         if error is CancellationError { return "Run interrupted. Check Recent Runs before trying again." }
         return "Check the local agent host and network, then check Recent Runs before retrying."
     }
@@ -81,11 +81,15 @@ struct AttemptJournal: Sendable {
         defer { if let lock { close(lock) } }
         let execution = try lock == nil ? nil : acquire(".execution", readOnly: readOnly)
         defer { if let execution { close(execution) } }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return try rows(recover: execution != nil, readOnly: readOnly)
+    }
+
+    private func rows(recover: Bool, readOnly: Bool) throws -> [RoutineAttempt] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }
             .map { url in
                 var row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: url))
-                if execution != nil && ["starting", "running"].contains(row.state) {
+                if recover && ["starting", "running"].contains(row.state) {
                     row.state = "failed"
                     row.error = "Launch interrupted. Check Recent Runs before trying again."
                     if !readOnly {
@@ -170,8 +174,13 @@ struct AttemptJournal: Sendable {
         }
         defer { close(lock) }
         guard let execution = try acquire(".execution") else { throw RoutineReplyLost.alreadyActive }
-        close(execution)
-        try begin(source)
+        // Persist abandoned attempts while both locks are ours. Otherwise a
+        // new run masks the previous crash for the duration of its launch.
+        do {
+            defer { close(execution) }
+            _ = try rows(recover: true, readOnly: false)
+            try begin(source)
+        }
         do {
             let value = try await operation()
             try update(source, "completed")

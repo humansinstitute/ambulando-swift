@@ -4,6 +4,28 @@ import XCTest
 /// Fixtures mirror ambulando-web `docs/contracts/ai-service-v1.md` §3/§6 and `services/ai/src` `account` and `grant_json`
 /// (read at ambulando-web d36edba). They are contract fixtures, not a live relay response.
 final class ManagedRelayModelsTests: XCTestCase {
+    func testRateLimitJournalRequiresMatchingAuthenticatedResponse() throws {
+        XCTAssertEqual(ManagedResponseJournal.rejectionStatus(429), "rejected")
+        XCTAssertEqual(ManagedResponseJournal.rejectionStatus(503), "uncertain")
+        let db = try LocalAgentDatabase(path: ":memory:")
+        var journal = ManagedResponseJournal()
+        for (id, status) in [429, 200, 429, 503].enumerated() {
+            let call = try db.recordSideEffectIntent(id: String(id), jobId: "job", bindingId: "binding",
+                                                     operationKey: "post", digest: "digest")
+            try journal.received(id: id, call: call, status: status, encrypted: true, db: db)
+        }
+        XCTAssertFalse(try journal.confirm(id: 0, rejected: false, db: db))
+        XCTAssertFalse(try journal.confirm(id: 1, rejected: true, db: db))
+        XCTAssertFalse(try journal.confirm(id: 3, rejected: true, db: db))
+        XCTAssertEqual(try db.listSideEffects(status: "uncertain").count, 4)
+        XCTAssertTrue(try journal.confirm(id: 0, rejected: true, db: db))
+        XCTAssertTrue(try journal.confirm(id: 1, rejected: false, db: db))
+        XCTAssertFalse(try journal.confirm(id: 0, rejected: true, db: db))
+        XCTAssertEqual(try db.listSideEffects(status: "rejected").map(\.id), ["0"])
+        XCTAssertEqual(try db.listSideEffects(status: "completed").map(\.id), ["1"])
+        XCTAssertEqual(try db.listSideEffects(status: "uncertain").count, 2)
+    }
+
     func testSelectedModelsArePerAgentAndSurviveReopeningAndModeChanges() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

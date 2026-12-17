@@ -1093,6 +1093,40 @@ extension RoutineEngineTests {
         try await reply.value
     }
 
+    func testCrashRecoverySurvivesNextLaunchAndPreservesPause() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = try AttemptJournal(root: root, boundary: [id()])
+        let starting = id(), running = id(), next = id(), occurrence = id()
+        // Establish the host lock files, then simulate a process exit by
+        // leaving both nonterminal rows behind with neither lock held.
+        _ = try await journal.perform(id()) { Data() }
+        try journal.begin(starting)
+        try journal.begin(running)
+        try journal.update(running, "running", occurrence: occurrence)
+        let original = try Data(contentsOf: journal.file(running))
+        XCTAssertEqual(try journal.list(readOnly: true).filter { $0.state == "failed" }.count, 2)
+        XCTAssertEqual(try Data(contentsOf: journal.file(running)), original)
+        do {
+            _ = try await journal.perform(next) {
+                let rows = try journal.list(readOnly: true)
+                XCTAssertEqual(rows.first { $0.source == next }?.state, "starting")
+                XCTAssertEqual(rows.filter { $0.state == "failed" }.count, 2)
+                XCTAssertEqual(rows.first { $0.source == running }?.occurrenceID, occurrence)
+                return try await journal.runOnHost(next) {
+                    try RoutineLaunch.requireActive("paused")
+                    XCTFail("Paused run entered execution")
+                    return Data()
+                }
+            }
+            XCTFail("Expected paused failure")
+        } catch let failure as RoutineLaunchFailure {
+            XCTAssertTrue(failure.message.contains("Enable Routine"))
+            XCTAssertTrue(failure.message.contains("schedules will resume"))
+        }
+        XCTAssertEqual(try journal.list(readOnly: true).filter { $0.state == "failed" }.count, 3)
+    }
+
     func testHostOwnsManualJournalWithoutDesktopWrite() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }

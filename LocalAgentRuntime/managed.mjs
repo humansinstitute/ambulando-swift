@@ -101,14 +101,19 @@ export function managedBridge(send, nextId) {
         headers: { 'content-type': 'application/json', 'x-tinfoil-model': model },
       });
       stage = 'response';
-      if (response.status === 429 && reserveRetry) {
+      if (response.status === 429) {
         // Authentication/truncation failures while draining must never retry.
         for await (const _ of response.body) { /* discard error details */ }
-        throttled(response.headers.get('retry-after'));
-        throw new Error('rate_limited');
+        send({ t: 'managed_rejected', id: postId });
+        if (reserveRetry) {
+          throttled(response.headers.get('retry-after'));
+          throw new Error('rate_limited');
+        }
+        send({ t: 'managed_error', id: postId, stage, reason: 'rate_limited', status: 429 });
+        return res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"Rate limited"}}');
       }
       if (!response.ok) {
-        send({ t: 'managed_error', id: postId, stage, reason: response.status === 429 ? 'rate_limited' : 'http', status: response.status });
+        send({ t: 'managed_error', id: postId, stage, reason: 'http', status: response.status });
       }
       res.writeHead(response.status, { 'content-type': response.headers.get('content-type') || 'text/event-stream' });
       for await (const chunk of response.body) res.write(chunk);
