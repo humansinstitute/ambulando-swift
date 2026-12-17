@@ -12,6 +12,12 @@ Pause stops new work. A background URLSession PUT already accepted by the OS can
 
 Authenticated range downloads resume from disk and verify the digest before cache admission. Reopen a completed download to export it. Media playback signs independent range requests for seeking. Streaming playback does not verify the whole object before playing.
 
+## Mac file preview
+
+**Stream media** checks the signed channel range route before opening the player. When that route returns 404, older files up to 100 MiB can open through the signed file version route. If revision metadata is absent, the client requests the current file object. Both paths require the selected size and SHA-256 to match before playback. These files must finish loading into memory before they play. No copy is saved to Downloads.
+
+A rejected read, invalid file or playback failure offers **Retry stream**. Opening or buffering for 60 seconds also offers a retry. Retry starts a fresh request with the current account. **Download** remains independent.
+
 ## Audio
 
 Ordinary M4A recording and review stay local. Attach adds a clip to chat. The separate audio-note action publishes to a supported PG channel and requests transcription. The client displays server status and retains a local recording copy after publication until explicitly removed. Cancelling an upload can remove its staging copy. Keep a separate copy before cancelling if needed.

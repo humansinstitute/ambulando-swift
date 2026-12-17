@@ -136,3 +136,42 @@ extension MultipartService {
         await store.writer.touch([ChangeKey(.files, boundary.workspaceId)])
     }
 }
+
+#if os(macOS)
+extension TransferResource {
+    /// Probe before handing the asset to AVPlayer. A failed first range permanently fails its item.
+    static func playbackMedia(endpoint: TransferEndpoint, file: FileRecord) async throws -> ScreeningMedia {
+        let resource = try TransferResource(endpoint: endpoint, file: file)
+        guard case .channel(let client, let boundary) = endpoint else { return .stream(resource) }
+        do {
+            _ = try await resource.read(0..<1)
+            return .stream(resource)
+        } catch let error as FreshCoreError where error.code == "range_unavailable" && error.status == 404
+            && resource.size <= TowerAPI.maxDownloadBytes {
+            // Pre-multipart files have no channel transfer link. Use file.read on the pinned
+            // revision and verify the complete object before exposing any bytes to AVFoundation.
+            try await endpoint.requireBoundary()
+            let api = TowerAPI(client: client)
+            let row = try api.object(file.raw, "file")
+            let bytes: Data
+            if let version = row["current_version_id"] as? String ?? (row["current_version"] as? [String: Any])?["id"] as? String {
+                let path = try TowerAPI.base(boundary.workspaceId) + "/files/" + TowerAPI.uuid(file.id)
+                    + "/versions/" + TowerAPI.uuid(version) + "/object"
+                bytes = try await client.request(path: path, appNpub: boundary.appNpub)
+            } else {
+                bytes = try await api.fileObject(workspaceId: boundary.workspaceId,
+                                                 appNpub: boundary.appNpub, fileId: file.id).bytes
+            }
+            try await endpoint.requireBoundary()
+            guard bytes.count == resource.size, SHA256Hex.of(bytes) == resource.hash else { throw FileTransferError.integrity }
+            return .memory(bytes)
+        }
+    }
+}
+
+extension TransferQueue {
+    public func playbackMedia(for file: FileRecord) async throws -> ScreeningMedia {
+        try await TransferResource.playbackMedia(endpoint: service.endpoint, file: file)
+    }
+}
+#endif

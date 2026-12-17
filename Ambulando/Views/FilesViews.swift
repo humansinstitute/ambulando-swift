@@ -835,6 +835,13 @@ struct TransferPlayer: View {
             (file.contentType?.hasPrefix("video/") == true || file.contentType?.hasPrefix("audio/") == true)
     }
     var body: some View {
+        #if os(macOS)
+        if let queue = model.transferQueue {
+            MacStreamPlayer(file: file, queue: queue)
+                .id([file.workspaceId, file.id, file.storageObjectId, file.sha256])
+                .id(ObjectIdentifier(queue))
+        }
+        #else
         Group {
             if let loader {
                 HostVideoView(player: loader.player).frame(minHeight: 210)
@@ -849,6 +856,7 @@ struct TransferPlayer: View {
         }
         .onDisappear { loader?.stop(); loader = nil }
         .onChange(of: file.storageObjectId) { loader?.stop(); loader = nil }
+        #endif
     }
 }
 
@@ -859,5 +867,78 @@ private struct DiskExport: UIViewControllerRepresentable {
         UIDocumentPickerViewController(forExporting: [source], asCopy: true)
     }
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+}
+#endif
+
+#if os(macOS)
+private struct MacStreamPlayer: View {
+    let file: FileRecord
+    let queue: TransferQueue
+    @State private var attempt: UUID?
+    @State private var loader: MediaLoader?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            if let loader {
+                HostVideoView(player: loader.player).frame(minHeight: 210)
+                    .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                    object: loader.player.currentItem)) { _ in
+                        if self.loader === loader { finish("Playback stopped. Check your connection or download the file.") }
+                    }
+            } else if attempt != nil {
+                ProgressView("Opening media…")
+                Button("Cancel") { finish(nil) }
+            } else {
+                if let failure { Text(failure) }
+                Button(failure == nil ? "Stream media" : "Retry stream", systemImage: "play.circle") {
+                    failure = nil
+                    attempt = UUID()
+                }
+            }
+        }
+        .task(id: attempt) {
+            guard let attempt else { return }
+            do {
+                let media = try await queue.playbackMedia(for: file)
+                guard self.attempt == attempt, !Task.isCancelled else { return }
+                let next = MediaLoader(resource: media, type: file.contentType ?? "")
+                loader = next
+                next.player.play()
+            } catch {
+                if self.attempt == attempt, !Task.isCancelled {
+                    finish("Couldn’t open this file. Check your connection and file access, then retry or use Download.")
+                }
+            }
+        }
+        .task(id: attempt) {
+            guard let attempt else { return }
+            var lastProgress = ContinuousClock.now
+            while self.attempt == attempt, !Task.isCancelled {
+                if let player = loader?.player {
+                    if player.status == .failed || player.currentItem?.status == .failed {
+                        finish("This media couldn’t play. Retry or download it to open in another player.")
+                        return
+                    }
+                    if player.currentItem?.status == .readyToPlay && player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+                        lastProgress = .now
+                    }
+                }
+                if lastProgress.duration(to: .now) >= .seconds(60) {
+                    finish("Playback timed out. Check your connection and retry, or use Download.")
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
+        .onDisappear { finish(nil) }
+    }
+
+    private func finish(_ message: String?) {
+        attempt = nil
+        loader?.stop()
+        loader = nil
+        failure = message
+    }
 }
 #endif
