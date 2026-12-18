@@ -370,8 +370,8 @@ private struct NotificationRow: View {
                     Text(ChatTime.label(item.occurredAt)).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 }
                 Text(item.title).font(.amb(.subheadline).weight(item.isUnread ? .semibold : .regular)).foregroundStyle(Amb.foreground).lineLimit(2)
-                if !item.body.isEmpty {
-                    Text(item.body).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).lineLimit(2)
+                if !(item.localPreview ?? item.body).isEmpty {
+                    Text(item.localPreview ?? item.body).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).lineLimit(2)
                 }
                 if item.eventCount > 1 {
                     Text("\(item.eventCount) updates").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
@@ -400,7 +400,7 @@ struct NotificationDetailView: View {
             Form {
                 Section {
                     Text(item.title).font(.amb(.headline))
-                    if !item.body.isEmpty { Text(item.body) }
+                    if !(item.localPreview ?? item.body).isEmpty { Text(item.localPreview ?? item.body) }
                 }
                 Section {
                     LabeledContent("From", value: item.sourceLabel)

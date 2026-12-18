@@ -83,9 +83,16 @@ extension TowerAPI {
         guard doc.workspaceId == workspaceId, doc.id == docId.lowercased(), doc.storageObjectId == objectId else { throw TowerError.malformed("document body") }
         let computed = SHA256Hex.of(bytes)
         if let reported = (body["sha256_hex"] as? String)?.lowercased(), reported != computed { throw DocumentBodyError.integrity }
+        let scope = await client.syncScope(path: try Self.base(workspaceId) + "/docs")
+        let readable: Data
+        if let scope { readable = try await SyncEncryption.shared.keyring.openBlob(bytes, objectId: objectId, scope: scope) }
+        else {
+            guard !bytes.starts(with: SyncCipher.blobMagic) else { throw SyncEncryptionError.checking }
+            readable = bytes
+        }
         let record = DocBodyRecord(workspaceId: workspaceId, docId: doc.id, storageObjectId: objectId,
                                    sha256: (body["sha256_hex"] as? String)?.lowercased() ?? computed,
-                                   contentType: (body["content_type"] as? String) ?? "", docRowVersion: doc.rowVersion, bytes: bytes,
+                                   contentType: (row["content_type"] as? String) ?? (body["content_type"] as? String) ?? "", docRowVersion: doc.rowVersion, bytes: readable,
                                    fetchedAt: ISO8601DateFormatter.tower.string(from: Date()))
         return (doc, record)
     }
@@ -118,7 +125,7 @@ extension TowerAPI {
     public static let maxDownloadBytes = 100 * 1024 * 1024
 
     /// File content through the typed object route (base64 with sha256). The bytes must match Tower's hash.
-    public func fileObject(workspaceId: String, appNpub: String, fileId: String) async throws -> (bytes: Data, contentType: String?, fileName: String?, sha256: String) {
+    public func fileObject(workspaceId: String, appNpub: String, fileId: String, expectedObject: String? = nil) async throws -> (bytes: Data, contentType: String?, fileName: String?, sha256: String) {
         let o = try object(try await client.request(path: try Self.base(workspaceId) + "/files/" + Self.uuid(fileId) + "/object", appNpub: appNpub), "file")
         guard let row = o["file"] as? [String: Any], let object = o["object"] as? [String: Any], object["encoding"] as? String == "base64",
               let encoded = object["base64_data"] as? String else { throw TowerError.malformed("file") }
@@ -128,6 +135,12 @@ extension TowerAPI {
         guard file.workspaceId == workspaceId, file.id == fileId.lowercased() else { throw TowerError.malformed("file") }
         let computed = SHA256Hex.of(bytes)
         if let reported = (object["sha256_hex"] as? String)?.lowercased(), reported != computed { throw FileTransferError.integrity }
+        if let scope = await client.syncScope(path: try Self.base(workspaceId) + "/files") {
+            guard let id = file.storageObjectId, expectedObject == nil || expectedObject == id else { throw FileTransferError.integrity }
+            let clear = try await SyncEncryption.shared.keyring.openBlob(bytes, objectId: id, scope: scope)
+            return (clear, file.contentType, file.displayName, SHA256Hex.of(clear))
+        }
+        guard !bytes.starts(with: SyncCipher.blobMagic) else { throw SyncEncryptionError.checking }
         return (bytes, object["content_type"] as? String, object["file_name"] as? String, computed)
     }
 
@@ -383,7 +396,9 @@ extension TowerAPI {
     /// Prepare → upload → complete, verifying Tower's recorded size and hash. `prepared` resumes an earlier attempt.
     public func store(workspaceId: String, appNpub: String, bytes: Data, contentType: String, fileName: String,
                       prepared existing: PreparedObject?, allowReplacingMissingPrepared: Bool = true, onPrepared: @Sendable (PreparedObject) async throws -> Void) async throws -> String {
-        guard try await client.encryptedScope(workspaceId: workspaceId, appNpub: appNpub) == nil else { throw SyncEncryptionError.unsupported }
+        if let scope = try await client.encryptedScope(workspaceId: workspaceId, appNpub: appNpub) {
+            return try await storeEncrypted(workspaceId: workspaceId, appNpub: appNpub, bytes: bytes, scope: scope, prepared: existing, onPrepared: onPrepared)
+        }
         let sha = SHA256Hex.of(bytes)
         var prepared = existing
         if let current = prepared, try await storageObject(objectId: current.objectId) == nil {

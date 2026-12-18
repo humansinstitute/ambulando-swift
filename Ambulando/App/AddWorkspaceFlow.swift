@@ -421,8 +421,16 @@ final class AddWorkspaceFlow {
     private(set) var createdEncryptedId: String?
     var canCreateEncrypted: Bool { (legacyOrigin != nil || flow != nil) && origin != nil && model.isUnlocked }
 
-    func createEncrypted() {
+    func createEncrypted(code: String? = nil) {
         guard canCreateEncrypted, !creating, createdEncryptedId == nil, let origin, let account else { return }
+        var invite: PrivateWorkspaceInvite?
+        if let code {
+            guard let parsed = PrivateWorkspaceInvite.parse(code), parsed.origin == origin.description else {
+                encryptedNotice = "Check the private invitation and selected server."
+                return
+            }
+            invite = parsed
+        }
         let mine = epoch
         creating = true
         creatingName = "Encrypted workspace"
@@ -438,7 +446,7 @@ final class AddWorkspaceFlow {
                 return
             }
             do {
-                let id = try await model.createEncryptedWorkspace(origin: origin, account: account)
+                let id = try await model.createEncryptedWorkspace(origin: origin, account: account, invitation: invite)
                 guard alive(mine, account) else { return }
                 createdEncryptedId = id
                 legacyOrigin = origin.description
@@ -450,9 +458,9 @@ final class AddWorkspaceFlow {
                     }
                     try await Task.sleep(for: .milliseconds(150))
                 }
-                if alive(mine, account) { encryptedNotice = "Workspace created. Waiting for it to appear in the list." }
+                if alive(mine, account) { encryptedNotice = "Waiting for the workspace to appear in the list." }
             } catch {
-                if alive(mine, account) { encryptedNotice = "Could not confirm creation. Check the workspace list before retrying. " + error.localizedDescription }
+                if alive(mine, account) { encryptedNotice = "Could not confirm the workspace. Check the workspace list before retrying. " + error.localizedDescription }
             }
         }
     }
@@ -598,5 +606,22 @@ final class AddWorkspaceFlow {
         epoch += 1
         reset(); source = nil; input = ""; phase = .entry
         done?()
+    }
+}
+
+/// A private, manually transferred code. Never pass the serialized code to a server.
+struct PrivateWorkspaceInvite: Codable {
+    let origin, app, workspace, id: String
+    let secret: Data
+
+    func code() throws -> String { "amb1." + (try JSONEncoder().encode(self)).base64EncodedString() }
+
+    static func parse(_ input: String) -> Self? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("amb1."), text.count < 4096, let data = Data(base64Encoded: String(text.dropFirst(5))),
+              let value = try? JSONDecoder().decode(Self.self, from: data), value.secret.count == 32,
+              NostrKeys.isValidNpub(value.app), UUID(uuidString: value.workspace) != nil,
+              UUID(uuidString: value.id) != nil else { return nil }
+        return value
     }
 }

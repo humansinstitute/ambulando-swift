@@ -4,6 +4,12 @@ import Foundation
 /// Each keeps the canonical JSON (`raw`) so unknown fields survive local storage.
 
 public struct WorkspaceRecord: Sendable, Equatable, Identifiable {
+    public var hasPrivateSync: Bool {
+        let row = try? JSONSerialization.jsonObject(with: raw) as? [String:Any]
+        let metadata = row?["metadata"] as? [String:Any]
+        return (metadata?["encryption"] as? [String:Any])?["protocol"] as? String == "nstack-sync-v1"
+    }
+
     public let id: String
     public let appNpub: String
     public let label: String

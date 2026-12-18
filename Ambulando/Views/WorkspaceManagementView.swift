@@ -117,6 +117,9 @@ private struct WorkspaceAdministrationPage: View {
     let workspace: WorkspaceRecord
     let connection: ConnectionRecord
     @Binding var showScopes: Bool
+    @State private var privateInvite = ""
+    @State private var issuing = false
+    @State private var inviteError = false
     @State private var members = LiveQuery<[AdministrationRow]>(initial: [])
     @State private var groups = LiveQuery<[AdministrationRow]>(initial: [])
     @State private var delegations = LiveQuery<[AdministrationRow]>(initial: [])
@@ -218,6 +221,26 @@ private struct WorkspaceAdministrationPage: View {
 
     @ViewBuilder private var membersContent: some View {
                 Section { editor("Add workspace member", .member) }
+                if admin, workspace.hasPrivateSync {
+                    Section("Private invitation") {
+                        Text("Share only through a trusted private channel. The first person to redeem this code gains access to workspace history.")
+                        if privateInvite.isEmpty {
+                            Button("Create single-use invitation") {
+                                issuing = true
+                                inviteError = false
+                                Task {
+                                    defer { issuing = false }
+                                    do { privateInvite = try await model.issuePrivateInvite(workspace, connection: connection) }
+                                    catch { inviteError = true }
+                                }
+                            }.disabled(issuing)
+                            if inviteError { Text("Could not issue an invitation. Check your connection and workspace keys.") }
+                        } else {
+                            Text(privateInvite).textSelection(.enabled).privacySensitive()
+                            Button("Hide code") { privateInvite = "" }
+                        }
+                    }.onDisappear { privateInvite = "" }
+                }
                 Section("Workspace members") {
                     ForEach(filtered(members.value)) { row in
                         VStack(alignment: .leading) {

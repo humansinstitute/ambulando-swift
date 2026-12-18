@@ -188,7 +188,7 @@ final class SyncEncryptedChatTests: XCTestCase {
         XCTAssertFalse(server.wire.contains(marker))
     }
 
-    func testQueuedTaskFirstWriteAndRetryStayLocal() async throws {
+    func testQueuedTaskProbeFailureThenSealedRetryAndLocalNotification() async throws {
         let server = FakeEncryptedTower()
         let (h, _) = try await harness(server)
         let sender = WriteSender(store: h.store, engine: h.engine, identity: h.identity, transport: h.transport, staging: h.directory)
@@ -199,11 +199,247 @@ final class SyncEncryptedChatTests: XCTestCase {
         await h.engine.cancelAll()
         let waiting = try await h.store.reader.writeItem(id: item.id)
         XCTAssertEqual(waiting?.state, .retrying)
-        h.transport.setHandler(server.handler())
+        let fallback = server.handler()
+        h.transport.setHandler { request in
+            if request.httpMethod == "POST", request.url!.path.hasSuffix("/tasks") {
+                let wire = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
+                return (201, ["task":["id":item.id, "workspace_id":Fixtures.workspaceId, "channel_id":Fixtures.channel1,
+                                     "title":"[encrypted]", "priority":"sand", "state":"new", "row_version":1,
+                                     "metadata":["sync_enc":wire["enc"]!]] as [String:Any]])
+            }
+            return try fallback(request)
+        }
         try await sender.drain(h.connection)
-        let unsupported = try await h.store.reader.writeItem(id: item.id)
-        XCTAssertEqual(unsupported?.lastCode, "unsupported_crypto_capability")
-        XCTAssertEqual(h.transport.recorded.map { $0.httpMethod }, ["GET", "GET"])
+        let posts = h.transport.recorded.filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(posts.count, 1)
+        let sent = try XCTUnwrap(posts.first?.httpBody)
+        XCTAssertNil(sent.range(of: Data(marker.utf8)))
+        let task = try await h.store.reader.task(workspaceId: Fixtures.workspaceId, id: item.id)
+        XCTAssertEqual(task?.title, marker)
+        let notification = try XCTUnwrap(NotificationItem(json: [
+            "id":UUID().uuidString, "workspace_id":Fixtures.workspaceId, "change_seq":1, "row_version":1,
+            "source":["app_id":"flightdeck.core"], "category":"task_assignment", "presentation":["title":"Assigned","body":"[encrypted]"],
+            "action":["target":["kind":"task","task_id":item.id]]
+        ]))
+        try await h.store.writer.replaceNotificationInbox(connectionId: h.connection.id, workspaceId: Fixtures.workspaceId,
+                                                          items: [notification], snapshotSeq: 1, startedAt: nil)
+        let list = try await h.store.reader.notifications(connectionId: h.connection.id, workspaceId: Fixtures.workspaceId, filter: .all)
+        XCTAssertEqual(list.first?.localPreview, marker)
+        XCTAssertEqual(list.first?.activityDigest, notification.activityDigest)
+        XCTAssertNil(list.first?.raw.range(of: Data(marker.utf8)))
+    }
+
+    func testTaskRotationResealsSameDurableID() async throws {
+        let server = FakeEncryptedTower()
+        let (h, _) = try await harness(server)
+        let sender = WriteSender(store:h.store, engine:h.engine, identity:h.identity, transport:h.transport, staging:h.directory)
+        let intent = WriteIntent(kind:.taskCreate,targetId:nil,payload:["channel_id":Fixtures.channel1,"title":marker])
+        let item = try await h.store.writer.enqueueWrite(connection:h.connection,workspace:h.workspace,intent:intent)
+        let fallback = server.handler()
+        h.transport.setHandler { request in
+            guard request.httpMethod == "POST", request.url!.path.hasSuffix("/tasks") else { return try fallback(request) }
+            let wire = try JSONSerialization.jsonObject(with:request.httpBody!) as! [String:Any]
+            return server.lock.withLock {
+                if server.epoch == 1 {
+                    server.epoch = 2
+                    server.keys[2] = SyncCipher.randomKey()
+                    return (409, ["code":"stale_encryption_epoch"])
+                }
+                return (201, ["task":["id":item.id,"workspace_id":Fixtures.workspaceId,"channel_id":Fixtures.channel1,
+                                      "priority":"sand","title":"[encrypted]","metadata":["sync_enc":wire["enc"]!]] as [String:Any]])
+            }
+        }
+        try await sender.drain(h.connection)
+        await h.engine.cancelAll()
+        let waiting = try await h.store.reader.writeItem(id:item.id)
+        XCTAssertEqual(waiting?.state,.retrying)
+        try await sender.drain(h.connection)
+        let posts = h.transport.recorded.filter { $0.httpMethod == "POST" }.compactMap(\.httpBody)
+        XCTAssertEqual(posts.compactMap(OutboxRequest.sealedEpoch),[1,2])
+        for body in posts {
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with:body) as? [String:Any])
+            XCTAssertEqual(fields["id"] as? String,item.id)
+            XCTAssertNil(body.range(of:Data(marker.utf8)))
+        }
+        let task = try await h.store.reader.task(workspaceId:Fixtures.workspaceId,id:item.id)
+        XCTAssertEqual(task?.title,marker)
+    }
+
+    func testLegacyProbeRequiresMatchingMetadataAndRejectsGenesis() async throws {
+        for encrypted in [true,false] {
+            let (h, _) = try await harness(FakeEncryptedTower())
+            let client = TowerClient(origin: try TowerOrigin(h.connection.origin), transport: h.transport, signer: h.identity)
+            h.transport.setHandler { req in
+                if req.url!.path.hasSuffix("/sync-encryption") { return (404, ["code":"not_found"]) }
+                if req.url!.path.hasSuffix("/workspaces") {
+                    let metadata: [String:Any] = encrypted ? ["encryption":["protocol":"nstack-sync-v1"]] : [:]
+                    return (200, ["workspaces":[["identity":["workspace_id":Fixtures.workspaceId,"app_npub":Fixtures.appNpub],
+                                                "membership":["role":"member"], "metadata":metadata]]])
+                }
+                return (200, [:])
+            }
+            let body = try rawJSON(["title":marker])
+            do {
+                _ = try await client.request(method:"POST", path: TowerAPI.base(Fixtures.workspaceId) + "/channels/" + Fixtures.channel1 + "/tasks",
+                                             appNpub:Fixtures.appNpub, jsonBody:body)
+                XCTAssertFalse(encrypted)
+            } catch SyncEncryptionError.checking { XCTAssertTrue(encrypted) }
+            XCTAssertEqual(h.transport.recorded.compactMap(\.httpBody), encrypted ? [] : [body])
+        }
+    }
+
+    func testTypedSignedRoundTrips() async throws {
+        let server = FakeEncryptedTower()
+        let (h, scope) = try await harness(server)
+        let client = TowerClient(origin: try TowerOrigin(h.connection.origin), transport: h.transport, signer:h.identity)
+        let base = try TowerAPI.base(Fixtures.workspaceId)
+        let channel = Fixtures.channel1, parent = Fixtures.channel2
+        let id = UUID().uuidString.lowercased()
+        let paths = [("tasks","title"),("docs","title"),("files","display_name"),("file-folders","title"),("threads","title"),
+                     ("tasks/comments","body"),("docs/comments","body"),("files/comments","body"),("reactions","emoji")]
+        for (route,field) in paths {
+            let owner = String(route.split(separator:"/")[0])
+            let suffix = field == "body" ? "/"+owner+"/"+parent+"/comments" : field == "emoji" ? "/reactions" : "/channels/"+channel+"/"+route
+            var payload: [String:Any] = [field:marker, "metadata":["label":marker]]
+            if field == "emoji" { payload["target_type"] = "message"; payload["target_id"] = parent }
+            if route == "docs" || route == "files" { payload["storage_object_id"] = parent }
+            let fallback = server.handler()
+            h.transport.setHandler { request in
+                guard request.httpMethod == "POST" else { return try fallback(request) }
+                let wire = try XCTUnwrap(JSONSerialization.jsonObject(with:request.httpBody!) as? [String:Any])
+                let enc = try XCTUnwrap(wire["enc"])
+                var row: [String:Any] = ["id":id,"channel_id":channel,"workspace_id":Fixtures.workspaceId,field:"[encrypted]","metadata":["sync_enc":enc]]
+                switch route {
+                case "tasks": row["priority"] = "sand"
+                case "docs": row["storage_object_id"] = parent
+                case "file-folders": row["parent_folder_id"] = NSNull()
+                case "threads": row["source_message_id"] = NSNull()
+                case "reactions": row["metadata"] = nil; row["sync_enc"] = enc; row["target_id"] = parent
+                default: if field == "body" { row[String(owner.dropLast())+"_id"] = parent }
+                }
+                server.lock.withLock { server.rows.append(row) }
+                return (201, ["record":row])
+            }
+            let response = try await client.exchange(method:"POST",path:base+suffix,appNpub:Fixtures.appNpub,jsonBody:rawJSON(payload),localId:id)
+            XCTAssertEqual(response.status,201)
+            let req = try XCTUnwrap(h.transport.recorded.last)
+            let raw = try XCTUnwrap(req.httpBody)
+            XCTAssertNil(raw.range(of: Data(marker.utf8)))
+            let auth = try XCTUnwrap(req.value(forHTTPHeaderField:"Authorization"))
+            let event = try XCTUnwrap(Data(base64Encoded:String(auth.dropFirst(6))))
+            XCTAssertTrue(String(decoding:event,as:UTF8.self).contains(SHA256Hex.of(raw)))
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with:raw) as? [String:Any])
+            XCTAssertEqual(wire["id"] as? String,id)
+            let result = try XCTUnwrap(JSONSerialization.jsonObject(with:response.body) as? [String:Any])
+            let readable = try XCTUnwrap(result["record"] as? [String:Any])
+            XCTAssertEqual(readable[field] as? String,marker)
+            XCTAssertFalse(server.stored.contains(marker))
+            var row = try XCTUnwrap(server.lock.withLock { server.rows.last })
+            row["id"] = UUID().uuidString.lowercased()
+            do { _ = try await SyncEncryption.shared.reveal(rawJSON(row),scope:scope); XCTFail("accepted swapped record") }
+            catch SyncEncryptionError.authenticationFailed {}
+        }
+    }
+
+    func testTypedPartialEditsPreserveContentAndCompareAgainstOriginalVersion() async throws {
+        let server = FakeEncryptedTower()
+        let (h, _) = try await harness(server)
+        let client = TowerClient(origin:try TowerOrigin(h.connection.origin),transport:h.transport,signer:h.identity)
+        let id = UUID().uuidString.lowercased(), channel = Fixtures.channel1, w = Fixtures.workspaceId
+        let base = try TowerAPI.base(w)
+        for kind in ["task","thread"] {
+            let context = SyncEncryptionContext(workspaceId:w,epoch:1,type:kind,context:channel+":"+id)
+            let key = server.keys[1]!
+            let original = try SyncCipher.seal(rawJSON(["v":1,"title":marker,"description":marker,"metadata":["label":marker]]),key:key,context:context)
+            let fallback = server.handler()
+            h.transport.setHandler { req in
+                if req.url!.path.hasSuffix("/sync-encryption") { return try fallback(req) }
+                let wire = try JSONSerialization.jsonObject(with:req.httpBody ?? Data("{}".utf8)) as! [String:Any]
+                let row: [String:Any] = ["id":id,"workspace_id":w,"channel_id":channel,"row_version":5,
+                                        "title":"[encrypted]",kind == "task" ? "priority":"source_message_id":NSNull(),
+                                        "metadata":["sync_enc":wire["enc"] ?? original.object]]
+                return (200,[kind:row])
+            }
+            let request = try rawJSON(["row_version":4,kind == "task" ? "description":"title":marker+" edited"])
+            _ = try await client.request(method:"PATCH",path:base+"/"+kind+"s/"+id,appNpub:Fixtures.appNpub,jsonBody:request)
+            let sent = try XCTUnwrap(h.transport.recorded.last?.httpBody)
+            XCTAssertNil(sent.range(of:Data(marker.utf8)))
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with:sent) as? [String:Any])
+            XCTAssertEqual(Set(wire.keys),["enc","row_version"])
+            XCTAssertEqual(wire["row_version"] as? Int,4)
+            let bytes = try SyncCipher.open(SyncEnvelope(json:wire["enc"]),key:key,context:context)
+            let plain = try XCTUnwrap(JSONSerialization.jsonObject(with:bytes) as? [String:Any])
+            XCTAssertEqual(plain["title"] as? String,kind == "task" ? marker : marker+" edited")
+            if kind == "task" { XCTAssertEqual(plain["description"] as? String,marker+" edited") }
+            XCTAssertEqual((plain["metadata"] as? [String:String])?["label"],marker)
+        }
+    }
+
+    func testStoredDocsAndFilesRoundTripWithCiphertextBaseHash() async throws {
+        let server = FakeEncryptedTower()
+        let (h, _) = try await harness(server)
+        let client = TowerClient(origin: try TowerOrigin(h.connection.origin), transport: h.transport, signer: h.identity)
+        let api = TowerAPI(client: client)
+        let w = Fixtures.workspaceId, app = Fixtures.appNpub, channel = Fixtures.channel1
+        let objectId = UUID().uuidString.lowercased(), recordId = UUID().uuidString.lowercased()
+        let bytes = Data(marker.utf8)
+        let fallback = server.handler()
+        h.transport.setHandler { req in
+            let path = req.url!.path
+            if path.hasSuffix("/sync-encryption") { return try fallback(req) }
+            return try server.lock.withLock {
+                let body = try JSONSerialization.jsonObject(with:req.httpBody ?? Data("{}".utf8)) as! [String:Any]
+                if path.hasSuffix("/prepare") {
+                    XCTAssertEqual(body["file_name"] as? String,"nstack-sync.bin")
+                    return (201, ["object_id":objectId,"upload_url":"https://tower.example/api/v4/storage/"+objectId])
+                }
+                if req.httpMethod == "PUT" {
+                    server.bodies.append(Data(base64Encoded:body["base64_data"] as! String)!)
+                    return (200, [:])
+                }
+                if path.contains("/storage/") {
+                    guard let blob = server.bodies.first else { return (200, ["id":objectId]) }
+                    return (200, ["id":objectId,"completed_at":"now","size_bytes":blob.count,"sha256_hex":SHA256Hex.of(blob)] as [String:Any])
+                }
+                let doc = path.contains("/docs")
+                let key = doc ? "doc" : "file"
+                let field = doc ? "title" : "display_name"
+                if req.httpMethod == "POST" || req.httpMethod == "PATCH" {
+                    server.rows.append(["id":recordId,"workspace_id":w,"channel_id":channel,"storage_object_id":objectId,
+                                        "row_version":1,field:"[encrypted]","metadata":["sync_enc":body["enc"]!]])
+                }
+                let blob = server.bodies.first!
+                return (200, [key:server.rows.last!,doc ? "body":"object":["object_id":objectId,"encoding":"base64",
+                             "sha256_hex":SHA256Hex.of(blob),"base64_data":blob.base64EncodedString()] as [String:Any]])
+            }
+        }
+        let stored = try await api.store(workspaceId:w,appNpub:app,bytes:bytes,contentType:"text/plain",fileName:marker,prepared:nil) { _ in }
+        XCTAssertEqual(stored,objectId)
+        let base = try TowerAPI.base(w)
+        for doc in [true,false] {
+            let body = try rawJSON(["storage_object_id":stored,doc ? "title":"display_name":marker,"mime":"text/plain","size":bytes.count])
+            _ = try await client.exchange(method:"POST",path:base+"/channels/"+channel+(doc ? "/docs":"/files"),appNpub:app,jsonBody:body,localId:recordId)
+            if doc {
+                let read = try await api.docBody(workspaceId:w,appNpub:app,docId:recordId)
+                XCTAssertEqual(read.doc.title,marker)
+                XCTAssertEqual(read.body.bytes,bytes)
+                XCTAssertEqual(read.body.sha256,SHA256Hex.of(server.bodies[0]))
+                let patch = try rawJSON(["storage_object_id":stored,"row_version":1,"title":marker+" edit","summary":marker,
+                                         "base_body_sha256_hex":read.body.sha256,"lease_token":"synthetic"])
+                _ = try await client.request(method:"PATCH",path:base+"/docs/"+recordId,appNpub:app,jsonBody:patch)
+                let sent = try XCTUnwrap(h.transport.recorded.last?.httpBody)
+                let keys = try XCTUnwrap(JSONSerialization.jsonObject(with:sent) as? [String:Any])
+                XCTAssertEqual(Set(keys.keys),["enc","row_version","storage_object_id","base_body_sha256_hex","lease_token"])
+            } else {
+                let read = try await api.fileObject(workspaceId:w,appNpub:app,fileId:recordId)
+                XCTAssertEqual(read.bytes,bytes)
+                XCTAssertEqual(read.fileName,marker)
+                XCTAssertEqual(read.contentType,"text/plain")
+            }
+        }
+        XCTAssertFalse(server.stored.contains(marker))
+        XCTAssertNil(server.bodies[0].range(of:bytes))
+        for req in h.transport.recorded { XCTAssertNil(req.httpBody?.range(of:bytes)) }
     }
 
     func testFrozenPlaintextEditIsResealedBeforeFirstPatch() async throws {
@@ -268,7 +504,7 @@ final class SyncEncryptedChatTests: XCTestCase {
             let cached = await SyncEncryption.shared.isProbed(scope)
             XCTAssertFalse(cached)
         }
-        XCTAssertEqual(h.transport.recorded.count, 6)
+        XCTAssertEqual(h.transport.recorded.count, 7) // one authenticated legacy membership lookup
         XCTAssertTrue(h.transport.recorded.allSatisfy { $0.httpMethod == "GET" && $0.httpBody == nil })
     }
 

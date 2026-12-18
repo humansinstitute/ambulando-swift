@@ -319,6 +319,32 @@ extension StoreReader {
 
     /// Items to show, newest first, with pending local changes applied. `archived` returns the archived partition
     /// (empty until it has been requested).
+    private func preview(_ item: NotificationItem) throws -> String? {
+        guard item.accessOK, item.status == .active, item.sourceAppId == "flightdeck.core",
+              item.body.contains("[encrypted]") || item.title.contains("[encrypted]") || item.body.isEmpty ||
+              item.body.localizedCaseInsensitiveContains("encrypted") else { return nil }
+        let w = item.workspaceId
+        let text: String?
+        switch item.target {
+        case .channel(let channelId):
+            guard let raw = try JSONSerialization.jsonObject(with: item.raw) as? [String:Any],
+                  let target = (raw["action"] as? [String:Any])?["target"] as? [String:Any],
+                  let id = lowerUUID(target["message_id"] as? String),
+                  let row = try message(workspaceId: w, id: id), row.channelId == channelId, !row.deleted else { return nil }
+            text = row.body
+        case .thread(let channelId, let threadId, let messageId):
+            if let messageId, let row = try message(workspaceId: w, id: messageId), row.threadId == threadId,
+               channelId == nil || row.channelId == channelId, !row.deleted {
+                text = row.body
+            } else { text = try thread(workspaceId: w, id: threadId)?.title }
+        case .task(let id): text = try task(workspaceId: w, id: id)?.title
+        case .doc(let id): text = try doc(workspaceId: w, id: id)?.title
+        case .file(let id): text = try file(workspaceId: w, id: id)?.displayName
+        default: return nil
+        }
+        return text.map { NotificationItem.clean($0, limit: 240) }
+    }
+
     public func notifications(connectionId: String, workspaceId: String, filter: NotificationFilter, category: String? = nil, limit: Int = 400) throws -> [NotificationItem] {
         guard limit > 0 else { return [] }
         let s = try db.prepare(Self.notificationSelect + """
@@ -331,7 +357,11 @@ extension StoreReader {
         while try s.step() {
             guard let stored = Self.stored(s) else { continue }
             let item = stored.effective
-            if filter.includes(item) && ((filter != .unread && item.category != "mention" && item.category != "comment_tag") || types.allows(item)) { rows.append(item) }
+            if filter.includes(item) && ((filter != .unread && item.category != "mention" && item.category != "comment_tag") || types.allows(item)) {
+                var display = item
+                display.localPreview = try? preview(item)
+                rows.append(display)
+            }
             if rows.count == limit { break }
         }
         return rows

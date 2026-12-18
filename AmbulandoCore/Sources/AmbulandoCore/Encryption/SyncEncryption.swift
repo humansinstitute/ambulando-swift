@@ -68,7 +68,24 @@ public actor SyncEncryption {
     @discardableResult
     public func refresh(client: TowerClient, workspaceId: String, appNpub: String?, identity: IdentityService?, signerNpub: String) async throws -> State {
         let scope = WorkspaceKeyScope(origin: client.origin.description, signerNpub: signerNpub, workspaceId: workspaceId)
-        let data = try await client.request(path: try TowerAPI.base(workspaceId) + "/sync-encryption", appNpub: appNpub)
+        let data: Data
+        do {
+            data = try await client.request(path: try TowerAPI.base(workspaceId) + "/sync-encryption", appNpub: appNpub)
+        } catch TowerError.http(404, _, _) {
+            // Old typed servers lack the probe. Require a fresh membership summary with its
+            // metadata object. Genesis sets metadata.encryption.protocol, independently of E1.
+            guard let appNpub, let signer = client.signer,
+                  NostrKeys.npub(publicKeyHex: try await signer.publicKeyHex()) == signerNpub else { throw SyncEncryptionError.checking }
+            let matches = try await TowerAPI(client: client).workspaces().filter { $0.id == scope.workspaceId }
+            guard matches.count == 1, let match = matches.first, match.appNpub == appNpub, match.role != nil,
+                  let row = try JSONSerialization.jsonObject(with: match.raw) as? [String:Any],
+                  let metadata = row["metadata"] as? [String:Any],
+                  [metadata["encryption"], metadata["encryption_epoch"], row["encryption_epoch"], metadata["sync_enc"]].allSatisfy({ $0 == nil || $0 is NSNull }),
+                  NostrKeys.npub(publicKeyHex: try await signer.publicKeyHex()) == signerNpub else { throw SyncEncryptionError.checking }
+            let legacy = State(enabled: false, epoch: nil, rotationRequired: false, membersMissingKey: [])
+            try await record(legacy, scope: scope)
+            return legacy
+        }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw TowerError.malformed("sync encryption state") }
         if let route = object["identity"] as? [String: Any] {
             guard route["workspace_id"] as? String == scope.workspaceId,
@@ -178,28 +195,9 @@ public actor SyncEncryption {
             return out
         }
         guard var object = value as? [String: Any] else { return value }
-        if let message = try await revealMessage(object, scope: scope) { return message }
+        if let readable = try await openTyped(object, scope: scope) { return readable }
         for (key, child) in object where child is [String: Any] || child is [Any] { object[key] = try await revealValue(child, scope: scope) }
         return object
-    }
-
-    func revealMessage(_ object: [String: Any], scope: WorkspaceKeyScope) async throws -> [String: Any]? {
-        var metadata = object["metadata"] as? [String: Any]
-        guard let channel = (object["channel_id"] as? String)?.lowercased(), let id = (object["id"] as? String)?.lowercased() else { return nil }
-        guard let sealed = metadata?["sync_enc"] else {
-            if object["body"] as? String == "[encrypted]" { throw SyncEncryptionError.malformedEnvelope }
-            return nil
-        }
-        guard object["body"] as? String == "[encrypted]" else { throw SyncEncryptionError.unsupported }
-        let envelope = try SyncEnvelope(json: sealed)
-        let plain = try await keyring.open(envelope, type: "message", context: "\(channel):\(id)", scope: scope)
-        let parsed = try SyncPayload.parseMessage(plain)
-        var result = object
-        metadata?["sync_enc"] = nil
-        for (key, value) in parsed.metadata { metadata?[key] = value }
-        result["body"] = parsed.body
-        result["metadata"] = metadata
-        return result
     }
 
     // MARK: Message request (seal)

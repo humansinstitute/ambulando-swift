@@ -39,7 +39,7 @@ public actor DocumentSaver {
 
     func api(_ connection: ConnectionRecord) async throws -> TowerAPI {
         guard case .unlocked(let npub) = await identity.state, npub == connection.signerNpub else { throw IdentityError.locked }
-        return TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity))
+        return TowerAPI(client: TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: BoundSigner(inner: identity, expectedHex: NostrKeys.publicKeyHex(npub: npub) ?? "")))
     }
 
     static func leaseKey(_ connectionId: String, _ workspaceId: String, _ docId: String, _ session: String?) -> String {
@@ -212,7 +212,7 @@ public actor DocumentSaver {
                 // Verify current authority/content before upload as well as Tower's atomic CAS at commit.
                 // An uncertain successful response can be acknowledged without submitting a duplicate version.
                 let fresh = try await latest(connection, workspace, docId: draft.docId)
-                if fresh.doc.title == draft.title, fresh.body.sha256 == SHA256Hex.of(draft.body) {
+                if fresh.doc.title == draft.title, fresh.body.bytes == draft.body {
                     try await store.writer.finishDocDraftSave(submitted, saved: fresh.body)
                     return .saved(fresh.doc, fresh.body)
                 }

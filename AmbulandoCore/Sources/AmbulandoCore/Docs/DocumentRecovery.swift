@@ -88,6 +88,10 @@ extension DocumentSaver {
         guard let body = row["body"] as? [String: Any], body["object_id"] as? String == recovery.storageObjectId, body["encoding"] as? String == "base64",
               let encoded = body["base64_data"] as? String, let bytes = Data(base64Encoded: encoded),
               (body["sha256_hex"] as? String)?.lowercased() == SHA256Hex.of(bytes) else { throw DocumentBodyError.integrity }
+        if let scope = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) {
+            let clear = try await SyncEncryption.shared.keyring.openBlob(bytes, objectId: recovery.storageObjectId, scope: scope)
+            return (clear, "text/markdown")
+        }
         return (bytes, body["content_type"] as? String ?? "")
     }
     /// Promotion is an explicit command against the exact head the person reviewed. It never retries a stale choice.

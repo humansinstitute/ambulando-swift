@@ -38,6 +38,8 @@ public struct NotificationItem: Sendable, Equatable, Identifiable {
     public let eventCount: Int
     public let actorName: String?
     public let title: String
+    /// Local display only. Keep raw, body and the activity digest exactly as received.
+    public internal(set) var localPreview: String? = nil
     public let body: String
     public let icon: String?
     public let target: Target?

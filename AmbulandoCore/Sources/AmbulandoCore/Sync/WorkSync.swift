@@ -371,16 +371,15 @@ extension WorkspaceSync {
             let cacheLease = await sync.store.writer.fileCacheLease()
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
-            // File-library records are not supported in encrypted workspaces yet: fail closed rather than cache ciphertext.
-            if try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil { throw SyncEncryptionError.unsupported }
-            if let temp = try await sync.largeDownload(file, api: api) {
+            let encrypted = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil
+            if !encrypted, let temp = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
                 _ = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
                 await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
                 return
             }
-            if let transfers = sync.transfers, let objectId = file.storageObjectId, let sha = file.sha256,
+            if !encrypted, let transfers = sync.transfers, let objectId = file.storageObjectId, let sha = file.sha256,
                let presigned = try? await api.presignedDownloadURL(objectId: objectId), presigned.sha256 == nil || presigned.sha256 == sha {
                 // Unsigned background download from the object store; verified against the file's sha256 before caching.
                 let key = "download:" + file.id + ":" + sha
@@ -391,13 +390,13 @@ extension WorkspaceSync {
                 await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
                 return
             }
-            let object = try await api.fileObject(workspaceId: workspace.id, appNpub: workspace.appNpub, fileId: file.id)
+            let object = try await api.fileObject(workspaceId: workspace.id, appNpub: workspace.appNpub, fileId: file.id, expectedObject: file.storageObjectId)
             try Task.checkCancellation()
             let current = FileRecord(workspaceId: file.workspaceId, id: file.id, scopeId: file.scopeId, channelId: file.channelId, folderId: file.folderId,
                                      storageObjectId: file.storageObjectId, displayName: file.displayName, description: file.description,
                                      contentType: object.contentType ?? file.contentType, sizeBytes: object.bytes.count, sha256: object.sha256,
                                      archived: file.archived, rowVersion: file.rowVersion, createdAt: file.createdAt, updatedAt: file.updatedAt, raw: file.raw)
-            _ = try await sync.store.writer.cacheFile(object.bytes, for: current, cache: cache, lease: cacheLease)
+            _ = try await sync.store.writer.cacheFile(object.bytes, for: encrypted ? file : current, cache: cache, lease: cacheLease)
             await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
         }
     }
@@ -411,15 +410,15 @@ extension WorkspaceSync {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             if let cached = cache.cached(file) { return cached }
             let api = sync.api(origin: try TowerOrigin(connection.origin))
-            if try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil { throw SyncEncryptionError.unsupported }
-            if let temp = try await sync.largeDownload(file, api: api) {
+            let encrypted = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil
+            if !encrypted, let temp = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
                 let url = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
                 await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
                 return url
             }
-            let object = try await api.fileObject(workspaceId: workspace.id, appNpub: workspace.appNpub, fileId: file.id)
+            let object = try await api.fileObject(workspaceId: workspace.id, appNpub: workspace.appNpub, fileId: file.id, expectedObject: file.storageObjectId)
             try Task.checkCancellation()
             if let expected = file.sha256, expected != object.sha256 { throw TowerError.malformed("file changed; refresh Files and retry") }
             let url = try await sync.store.writer.cacheFile(object.bytes, for: file, cache: cache, lease: cacheLease)

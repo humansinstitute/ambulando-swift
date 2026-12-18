@@ -205,6 +205,8 @@ public struct WriteSender: Sendable {
         let code = object?["code"] as? String ?? object?["error"] as? String
         let field = ((object?["details"] as? [String: Any])?["fields"] as? [[String: Any]])?.first?["message"] as? String
         switch status {
+        case 409 where code == "stale_encryption_epoch" || code == "encryption_rotation_required":
+            return .retryable(status: status, code: code, message: "Waiting for the current workspace key.")
         case 422 where code == "plaintext_write_rejected":
             return .retryable(status: status, code: code, message: "Checking workspace encryption before retrying.")
         case 401 where attempts < 3: return .retryable(status: status, code: code, message: "Tower did not accept the signature; retrying with a fresh one.")
@@ -256,11 +258,22 @@ public struct WriteSender: Sendable {
         let base = try TowerAPI.base(w)
         let ambiguous = p["ambiguous"] as? Bool == true
         func send(_ method: String, _ path: String, _ body: [String: Any]?) async throws -> (status: Int, body: Data) {
-            try await client.exchange(method: method, path: path, appNpub: app, jsonBody: try body.map(json))
+            let result = try await client.exchange(method: method, path: path, appNpub: app, jsonBody: try body.map(json), localId: item.id)
+            if result.status == 409, ["stale_encryption_epoch", "encryption_rotation_required"].contains(reply(result.body)["code"] as? String) {
+                throw SyncEncryptionError.checking
+            }
+            return result
         }
         switch item.kind {
         case .taskCreate:
             guard let channel = p["channel_id"] as? String else { return .permanent(status: nil, code: nil, message: "Missing channel.") }
+            if ambiguous, try await client.encryptedScope(workspaceId: w, appNpub: app) != nil {
+                do {
+                    let accepted = try await api.task(workspaceId: w, appNpub: app, taskId: item.id)
+                    guard accepted.channelId == channel else { throw SyncEncryptionError.authenticationFailed }
+                    return .done(ack(tasks: [accepted]))
+                } catch TowerError.http(404, _, _) { /* No accepted task at the durable client ID. */ }
+            }
             var body: [String: Any] = ["client_request_id": item.id, "title": p["title"] ?? "", "state": p["state"] ?? "new", "priority": p["priority"] ?? "sand"]
             if let d = p["description"] as? String, !d.isEmpty { body["description"] = d }
             if let a = p["assigned_to_npub"] as? String, !a.isEmpty { body["assigned_to_npub"] = a }
@@ -296,6 +309,7 @@ public struct WriteSender: Sendable {
                 }
             }
             var body: [String: Any] = patch
+            if try await client.encryptedScope(workspaceId: w, appNpub: app) != nil { body["row_version"] = current.rowVersion }
             if let d = body["description"] as? String, d.isEmpty { body["description"] = NSNull() }
             let r = try await send("PATCH", base + "/tasks/" + TowerAPI.uuid(taskId), body)
             if (200..<300).contains(r.status), let t = record(r.body, "task", TaskRecord.init(raw:)) { return .done(ack(tasks: [t])) }
@@ -558,6 +572,10 @@ public struct WriteSender: Sendable {
                 var body: [String: Any] = ["storage_object_id": objectId, "display_name": p["display_name"] ?? name]
                 if let folder = p["folder_id"] as? String { body["folder_id"] = folder }
                 if let metadata = p["metadata"] as? [String: Any] { body["metadata"] = metadata }
+                if try await client.encryptedScope(workspaceId: w, appNpub: app) != nil {
+                    body["mime"] = contentType
+                    body["size"] = bytes.count
+                }
                 let r = try await send("POST", base + "/channels/" + TowerAPI.uuid(channel) + "/files", body)
                 if (200..<300).contains(r.status), let f = record(r.body, "file", FileRecord.init(raw:)) { return .done(ack(files: [f])) }
                 if r.status == 409, let found = try await api.channelFiles(workspaceId: w, appNpub: app, channelId: channel).files.first(where: { $0.storageObjectId == objectId }) {
@@ -571,6 +589,10 @@ public struct WriteSender: Sendable {
                 let summary = DocumentBody(bytes: bytes, contentType: contentType).markdown
                 var body: [String: Any] = ["title": p["title"] ?? "Untitled document", "storage_object_id": objectId, "summary": summary]
                 if let metadata = p["metadata"] as? [String: Any] { body["metadata"] = metadata }
+                if try await client.encryptedScope(workspaceId: w, appNpub: app) != nil {
+                    body["mime"] = contentType
+                    body["size"] = bytes.count
+                }
                 let r = try await send("POST", base + "/channels/" + TowerAPI.uuid(channel) + "/docs", body)
                 if (200..<300).contains(r.status), let d = record(r.body, "doc", DocRecord.init(raw:)) { return .done(ack(docs: [d])) }
                 if r.status == 409, let found = try await api.channelDocs(workspaceId: w, appNpub: app, channelId: channel).docs.first(where: { $0.storageObjectId == objectId }) {

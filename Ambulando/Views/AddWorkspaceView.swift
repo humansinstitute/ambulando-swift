@@ -45,6 +45,7 @@ struct AddWorkspaceView: View {
 }
 
 private struct AddWorkspaceCard: View {
+    @State private var privateCode = ""
     @Environment(AppModel.self) private var model
     @Bindable var flow: AddWorkspaceFlow
     @Binding var chooseQrImage: Bool
@@ -224,11 +225,16 @@ private struct AddWorkspaceCard: View {
                         Button("Open encrypted workspace") { flow.openLegacy(entry) }
                     }
                 } else {
+                    SecureField("Private invitation code", text: $privateCode)
+                    Button("Join encrypted workspace") {
+                        flow.createEncrypted(code: privateCode)
+                        privateCode = ""
+                    }.disabled(flow.creating || privateCode.isEmpty)
                     Button("Create encrypted workspace") { flow.createEncrypted() }
                         .disabled(flow.creating).accessibilityIdentifier("addworkspace.createEncrypted")
                 }
                 if let notice = flow.encryptedNotice { Text(notice).font(.amb(.callout)) }
-                Text("Encrypt chat messages and their attachments in a new workspace. Tasks, Docs, reactions and the Files library are unavailable here.")
+                Text("Encryption is optional when creating a workspace. Keep private invitations secret. Anyone with the code can redeem it.")
                     .font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }

@@ -1007,12 +1007,32 @@ final class AppModel {
     /// Creates a fresh sync-encrypted workspace on the server being added (optional; legacy workspaces are untouched),
     /// then refreshes the workspace list so it can be chosen like any other. The key is generated and kept on this device;
     /// NStack stores only a NIP-44 wrap and neutral structural names.
-    func createEncryptedWorkspace(origin: TowerOrigin, account: String) async throws -> String {
+    func issuePrivateInvite(_ workspace: WorkspaceRecord, connection record: ConnectionRecord) async throws -> String {
+        guard isUnlocked, connection?.id == record.id, selectedWorkspaceId == workspace.id,
+              currentSigner == record.signerNpub, let identity = catalogSync?.identity,
+              let transport = workspaceTransport else { throw IdentityError.signerMismatch }
+        let client = TowerClient(origin: try TowerOrigin(record.origin), transport: transport, signer: identity)
+        let invite = try await SyncInvite.issue(client: client, workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                identity: identity, signerNpub: record.signerNpub)
+        guard isUnlocked, currentSigner == record.signerNpub, selectedWorkspaceId == workspace.id,
+              connection?.id == record.id else { throw IdentityError.signerMismatch }
+        return try PrivateWorkspaceInvite(origin: record.origin, app: workspace.appNpub, workspace: workspace.id,
+                                          id: invite.inviteId, secret: invite.secret).code()
+    }
+
+    func createEncryptedWorkspace(origin: TowerOrigin, account: String, invitation: PrivateWorkspaceInvite? = nil) async throws -> String {
         guard isUnlocked, currentSigner == account, let record = pendingTowerConnection,
               record.origin == origin.description, record.signerNpub == account,
               pendingTowerWorkspaceChoice == record.origin, let discovery = connectionDiscovery(record),
               let identity = catalogSync?.identity, let transport = workspaceTransport else { throw IdentityError.signerMismatch }
         let client = TowerClient(origin: origin, transport: transport, signer: identity)
+        if let invitation {
+            guard invitation.origin == origin.description else { throw IdentityError.signerMismatch }
+            let value = SyncInvite.Invitation(workspaceId: invitation.workspace, inviteId: invitation.id, secret: invitation.secret)
+            try await SyncInvite.redeem(value, client: client, appNpub: invitation.app, identity: identity, signerNpub: account)
+            await discovery.discover(record, priority: .visible, force: true, includeTyped: true)
+            return invitation.workspace
+        }
         let created = try await SyncEncryptionAdmin.createWorkspace(client: client, appNpub: nil, identity: identity, signerNpub: account)
         await discovery.discover(record, priority: .visible, force: true, includeTyped: true)
         return created.workspaceId

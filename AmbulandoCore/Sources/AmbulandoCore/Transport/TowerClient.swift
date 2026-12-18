@@ -249,10 +249,10 @@ public struct TowerClient: Sendable {
     }
 
     /// Signed request that returns any HTTP status with its body, for callers that classify failures themselves
-    /// (the outbox). Every call signs a fresh NIP-98 event over exactly `jsonBody`.
+    /// (the outbox). Every call signs the final wire body with a fresh NIP-98 event.
     public func exchange(method: String, path: String, appNpub: String?, jsonBody: Data?, query: [URLQueryItem] = [],
-                         appDataManifestVersion: String? = nil) async throws -> (status: Int, body: Data) {
-        var request = try await signedRequest(method: method, path: path, query: query, appNpub: appNpub, jsonBody: jsonBody)
+                         appDataManifestVersion: String? = nil, localId: String? = nil) async throws -> (status: Int, body: Data) {
+        var request = try await signedRequest(method: method, path: path, query: query, appNpub: appNpub, jsonBody: jsonBody, localId: localId)
         // App Data v5 read-profile selection (only for the signable v5 routes): omission selects the workspace's declared legacy profile.
         if let appDataManifestVersion, TowerOrigin.appDataPath(path) { request.setValue(appDataManifestVersion, forHTTPHeaderField: AppDataTransport.profileHeader) }
         try Task.checkCancellation()
@@ -267,7 +267,8 @@ public struct TowerClient: Sendable {
         try await signedRequest(method: method, path: path, query: query, appNpub: appNpub, jsonBody: jsonBody)
     }
 
-    private func signedRequest(method: String, path: String, query: [URLQueryItem], appNpub: String?, jsonBody: Data?) async throws -> URLRequest {
+    private func signedRequest(method: String, path: String, query: [URLQueryItem], appNpub: String?, jsonBody: Data?, localId: String? = nil) async throws -> URLRequest {
+        var jsonBody = jsonBody
         guard let signer else { throw IdentityError.locked }
         try Task.checkCancellation()
         if path.hasPrefix("/api/v5/"), path.contains("/tables/artifact_refs/rows/"), method != "GET" {
@@ -286,7 +287,13 @@ public struct TowerClient: Sendable {
             requestSigner = BoundSigner(inner: signer, expectedHex: expected)
             let admin = parts.rest.range(of: "^/sync-encryption/(keys|rotate|invites(/[0-9a-f-]{36}/(redeem|revoke))?)$", options: .regularExpression) != nil
             if !admin, let scope = try await encryptedScope(workspaceId: parts.workspaceId, appNpub: appNpub) {
-                try await SyncEncryption.shared.gate(method: method.uppercased(), path: path, body: jsonBody, scope: scope)
+                guard NostrKeys.npub(publicKeyHex: expected) == scope.signerNpub else { throw IdentityError.signerMismatch }
+                do {
+                    try await SyncEncryption.shared.gate(method: method.uppercased(), path: path, body: jsonBody, scope: scope)
+                } catch SyncEncryptionError.unsupported {
+                    jsonBody = try await typedContent(method: method.uppercased(), rest: parts.rest, body: jsonBody,
+                                                      scope: scope, app: appNpub, localId: localId)
+                }
             }
         } else { requestSigner = signer }
         var request = URLRequest(url: url)
@@ -344,15 +351,36 @@ public struct TowerClient: Sendable {
         await syncScope(path: (try? TowerAPI.base(workspaceId)).map { $0 + "/x" } ?? "")
     }
 
-    /// Decrypts message records of an encrypted workspace before the caller (and so the local database) sees them. A
+    /// Decrypts typed records of an encrypted workspace before the caller (and so the local database) sees them. A
     /// workspace not yet known to be encrypted is probed the moment a response carries a sealed record, so ciphertext
     /// placeholders are never stored as content.
     func revealed(_ data: Data, path: String, appNpub: String?) async throws -> Data {
-        if let scope = await syncScope(path: path) { return try await SyncEncryption.shared.reveal(data, scope: scope) }
-        guard data.range(of: Data("sync_enc".utf8)) != nil, let appNpub, let (workspaceId, rest) = SyncEncryption.split(path: path),
-              rest != "/sync-encryption", try await encryptedScope(workspaceId: workspaceId, appNpub: appNpub) != nil,
-              let scope = await syncScope(path: path) else { return data }
-        return try await SyncEncryption.shared.reveal(data, scope: scope)
+        guard let (workspaceId, rest) = SyncEncryption.split(path: path), !rest.hasPrefix("/sync-encryption") else { return data }
+        let sync = SyncEncryption.shared
+        if let scope = await syncScope(path: path) {
+            do { return try await sync.reveal(data, scope: scope) }
+            catch SyncEncryptionError.keyMissing {
+                await sync.forceReprobe(scope)
+                guard try await encryptedScope(workspaceId: workspaceId, appNpub: appNpub) == scope else { throw SyncEncryptionError.checking }
+                return try await sync.reveal(data, scope: scope)
+            }
+        }
+        guard data.range(of: Data("\"sync_enc\"".utf8)) != nil, let root = try? JSONSerialization.jsonObject(with: data),
+              Self.containsEnvelope(root) else { return data }
+        guard let appNpub, let scope = try await encryptedScope(workspaceId: workspaceId, appNpub: appNpub) else {
+            if let signer, let npub = NostrKeys.npub(publicKeyHex: try await signer.publicKeyHex()) {
+                await sync.rejectedPlaintext(.init(origin: origin, signerNpub: npub, workspaceId: workspaceId))
+            }
+            throw SyncEncryptionError.checking
+        }
+        return try await sync.reveal(data, scope: scope)
+    }
+
+    private static func containsEnvelope(_ value: Any) -> Bool {
+        if let rows = value as? [Any] { return rows.contains(where: containsEnvelope) }
+        guard let row = value as? [String:Any] else { return false }
+        if row["sync_enc"] is [String:Any] { return true }
+        return row.values.contains(where: containsEnvelope)
     }
 
     private static func check(_ data: Data, _ response: HTTPURLResponse, path: String) throws {
