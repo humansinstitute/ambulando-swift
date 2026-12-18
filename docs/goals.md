@@ -210,3 +210,17 @@ Coverage remains limited to the new-message chat picker. Task/document comments 
 `GoalMentionTests` exercises full File pagination, ownership and grant refusal, failed continuation, title matching, browsing beyond ten, and canonical insertion/encoding/render segments. The isolated Mac Test app accepts `-AmbulandoFixtureReset -AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalMentionCheck` for composer-to-goal navigation against synthetic local Tower data. These checks do not establish live account access or installation on another Mac.
 
 Run the goal mention interaction check with the isolated `AmbulandoMacTest` scheme, `Test` configuration, and `-AmbulandoFixtureReset -AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalMentionCheck`. It seeds additional local goals, browses beyond ten, types the full mixed-case example, picks/sends its File token, then verifies the rendered File target and invokes the record-open handler to verify goal detail. Chat messages group their accessibility children, so this check does not claim pointer activation of the inline link. It uses no real account or agent dispatch.
+
+### Goal Tree for managed agents
+
+Use a version of the installed Ambulando CLI that includes `goal-tree` and a session authorized for the native Goals channel. The following commands share the CLI transaction implementation. Read the current revision before editing.
+
+```sh
+bun scripts/goals.mjs tree list --workspace "$W" --channel "$C"
+bun scripts/goals.mjs tree show "$GOAL" --workspace "$W" --channel "$C"
+bun scripts/goals.mjs tree add-predecessor "$GOAL" --workspace "$W" --channel "$C" --name "Review" --expected-revision "$REV"
+```
+
+The new Review goal comes before the existing goal. Use `add-following` for the reverse or `add-child` for hierarchy. Use `link` or `unlink` with `--relation predecessor|parent --other <id>` on the dependent or child. Use `edit` with the same revision check and fields such as `--status completed` or `--deadline YYYY-MM-DD`. Reload after each mutation, conflict or interrupted request. Tree commands require active native storage and never retry via Files. Legacy commands remain separate.
+
+Before starting or completing work the CLI checks all transitive predecessors. Reopening a completed goal or adding an unfinished prerequisite returns affected underway or completed descendants to waiting in the same transaction. Explicit blockers are preserved.

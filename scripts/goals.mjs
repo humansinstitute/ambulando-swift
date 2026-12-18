@@ -3,6 +3,7 @@
 // requests are signed by the Autopilot capability broker (`wingman-capability.ts nip98`), as the artefact helpers do.
 // Format and edit rules live in goals-lib.mjs and match the Android and Mac clients. See docs/goals.md.
 import os from 'node:os';
+import { runTreeCommand } from '../shared/goals-relational/tree-command.mjs';
 import {nativeAgentCommand} from '../shared/goals-relational/agent-command.mjs';
 import path from 'node:path';
 import * as lib from './goals-lib.mjs';
@@ -53,7 +54,9 @@ const out = value => console.log(JSON.stringify(value, null, 2));
 const summary = g => ({ name: g.name, status: g.status, target_date: g.target_date ?? null, checkpoints_reached: g.checkpoints.filter(c => c.reached).length, checkpoints: g.checkpoints.length, links: g.links.length });
 
 try {
-  if (['list','show','create','edit','move'].includes(command) && await nativeAgentCommand(await client(),options,command,out)) {
+  if (command === 'tree') {
+    process.exitCode = runTreeCommand(rest);
+  } else if (['list','show','create','edit','move'].includes(command) && await nativeAgentCommand(await client(),options,command,out)) {
     // Native SQL authority handled the command; never fall through to historical File bytes.
   } else if (command === 'space') {
     need('owner'); out(await findSpace(await client(), options.owner));
@@ -119,7 +122,7 @@ try {
       catch (e) { e.message = `Saved ${saved.length} of ${writes.length} order changes; stopped: ${e.message}`; throw e; }
     }
     out({ moved: options.file, writes });
-  } else throw new Error('Usage: goals.mjs space|setup|list|show|create|edit|move --workspace <id> … (see docs/goals.md)');
+  } else throw new Error('Usage: goals.mjs space|setup|list|show|create|edit|move|tree --workspace <id> … (see docs/goals.md)');
 } catch (error) {
   console.error(error.kind === 'conflict' ? `Conflict: ${error.message}` : error.message);
   process.exitCode = error.kind === 'conflict' || error.status === 409 ? 3 : 1;
