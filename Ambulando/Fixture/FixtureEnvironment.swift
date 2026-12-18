@@ -603,6 +603,9 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
             if Self.contentDelayMs > 0 { Self.note(path, "DELAYED \(Self.contentDelayMs)ms"); try await Task.sleep(for: .milliseconds(Self.contentDelayMs)) } else { Self.note(path, "served") }
         }
         #if os(macOS) && DEBUG
+        if MacHTMLFixture.enabled, request.url?.path.hasSuffix("/storage/prepare") == true {
+            try await Task.sleep(for: .seconds(1))
+        }
         if MacRoutineFixture.enabled, let response = try MacRoutineFixture.response(request, viewer: actorNpub) { return response }
         if let response = try await MacInstanceFixture.response(request) { return response }
         if let response = try await MacFreshCoreFixture.response(request) { return response }
@@ -682,6 +685,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         if NappletTrustFixture.enabled, let handled = try trustNapplet.handle(request, actor: actorNpub) { return handled }
         #if os(macOS) && DEBUG
         if let handled = MacWorkspaceLinksFixture.handle(request) { return handled }
+        if let handled = try MacHTMLFixture.handle(request) { return handled }
         if let handled = MacThreadArtefactFixture.handle(request) { return handled }
         #endif
         // Surface routes first: their ownership is exact (board versions live under `/files/:f/versions/:v/object`).

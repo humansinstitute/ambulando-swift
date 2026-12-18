@@ -95,6 +95,19 @@ public struct WriteAcknowledgement: Sendable {
 }
 
 extension StoreWriter {
+    /// Subscribe before enqueue so even an immediate acknowledgement reaches the creating view.
+    /// Closing the preview ends observation only. The durable write still retries independently.
+    func observeUpload(id: String) -> AsyncStream<FileRecord> {
+        let (stream, receipt) = AsyncStream<FileRecord>.makeStream()
+        receipt.onTermination = { [weak self] _ in Task { await self?.stopObservingUpload(id: id) } }
+        uploadReceipts[id] = receipt
+        return stream
+    }
+
+    func stopObservingUpload(id: String) {
+        uploadReceipts.removeValue(forKey: id)?.finish()
+    }
+
     static let writeColumns = """
     id, connection_id, origin, signer_npub, workspace_id, app_npub, kind, target_id, group_key, payload, request, state, attempts,
     last_status, last_code, last_error, created_at
@@ -135,6 +148,7 @@ extension StoreWriter {
         try db.prepare("""
         UPDATE writes SET state = ?, last_status = ?, last_code = ?, last_error = ?, attempts = attempts + ?, updated_at = ? WHERE id = ?
         """).run([.text(state.rawValue), status.map { .int(Int64($0)) } ?? .null, code.sql, error.sql, .int(countAttempt ? 1 : 0), .text(now()), .text(id)])
+        if state == .failed || state == .conflict { stopObservingUpload(id: id) }
         if let w = try writeWorkspace(id) { await emit([ChangeKey(.writes, w)]) }
     }
 
@@ -195,6 +209,10 @@ extension StoreWriter {
         // Rows with their own upsert rules (comments, files, view states) use them after the retire commit.
         if !ack.comments.isEmpty { try await upsertComments(workspaceId: workspaceId, ack.comments) }
         if !ack.files.isEmpty { try await upsertFiles(workspaceId: workspaceId, ack.files) }
+        if let receipt = uploadReceipts.removeValue(forKey: id) {
+            if let file = ack.files.first, file.workspaceId == workspaceId { receipt.yield(file) }
+            receipt.finish()
+        }
         if !ack.viewStates.isEmpty { try await upsertViewStates(workspaceId: workspaceId, ack.viewStates, authoritative: ack.viewStatesAuthoritative) }
         if !ack.notifications.isEmpty || !ack.confirmedNotificationIds.isEmpty {
             if let owner {
@@ -209,6 +227,7 @@ extension StoreWriter {
         let workspace = try writeWorkspace(id)
         if force { try db.prepare("DELETE FROM writes WHERE id = ?").run([.text(id)]) }
         else { try db.prepare("DELETE FROM writes WHERE id = ? AND state <> ?").run([.text(id), .text(WriteState.sending.rawValue)]) }
+        if uploadReceipts[id] != nil, try writeWorkspace(id) == nil { stopObservingUpload(id: id) }
         if let workspace { await emit([ChangeKey(.writes, workspace)]) }
     }
 

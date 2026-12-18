@@ -186,6 +186,7 @@ func newerGuard(_ table: String) -> String {
 
 /// The only writer. One serialized connection; every method is one short transaction.
 public actor StoreWriter {
+    var uploadReceipts: [String: AsyncStream<FileRecord>.Continuation] = [:]
     let db: SQLiteConnection
     let changes: ChangeCoalescer
     private var fileCache: FileCache?

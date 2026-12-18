@@ -533,6 +533,33 @@ final class WorkTests: XCTestCase {
 
     // MARK: Files and storage
 
+    func testPreviewReceiptSurvivesOfflineRetryAndMatchesOnlyItsUpload() async throws {
+        let h = try await WorkHarness.make()
+        try FileManager.default.createDirectory(at: h.staging, withIntermediateDirectories: true)
+        h.work.inject(.offline, matching: "presigned")
+        var receipts = [AsyncStream<FileRecord>]()
+        for token in ["one", "two"] {
+            try Data("<main>\(token)</main>".utf8).write(to: h.staging.appendingPathComponent(token))
+            let intent = WriteIntent(kind: .fileUpload, targetId: Fixtures.channel1, payload: [
+                "channel_id": Fixtures.channel1, "staged": token, "content_type": "text/html", "file_name": "same.html"])
+            receipts.append(try await h.writes.submitUpload(intent, connection: h.connection, workspace: h.workspace))
+            await h.settled()
+        }
+        await h.drainWrites()
+        let pending = try await h.pending()
+        guard pending.isEmpty else { return XCTFail("Uploads still pending") }
+        let files = try await h.store.reader.files(workspaceId: h.workspace.id)
+        XCTAssertEqual(files.count, 2)
+        for (receipt, token) in zip(receipts, ["one", "two"]) {
+            var received = [FileRecord]()
+            for await file in receipt { received.append(file) }
+            XCTAssertEqual(received.count, 1)
+            let file = try XCTUnwrap(received.first)
+            XCTAssertTrue(files.contains { $0.id == file.id })
+            XCTAssertEqual(file.sha256, SHA256Hex.of(Data("<main>\(token)</main>".utf8)))
+        }
+    }
+
     func testUploadUsesUnsignedPresignedPutThenFileRecord() async throws {
         let h = try await WorkHarness.make()
         let bytes = Data("quarterly numbers".utf8)

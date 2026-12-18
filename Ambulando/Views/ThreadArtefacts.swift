@@ -172,7 +172,11 @@ struct MacThreadArtefactBrowser: View {
             if kind == .document {
                 DocumentCreateSheet(workspace: workspace, choice: query.value.choice, context: context, sourceThread: target)
             } else {
-                ArtefactCreateSheet(type: kind, workspace: workspace, choice: query.value.choice, context: context, sourceThread: target)
+                ArtefactCreateSheet(type: kind, workspace: workspace, choice: query.value.choice, context: context, sourceThread: target, openHTML: { file in
+                    guard boundaryValid, !state.busy else { return }
+                    state.open(kind: "file", id: file.id)
+                    dismiss()
+                })
             }
         }
     }

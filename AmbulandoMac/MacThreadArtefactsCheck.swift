@@ -714,3 +714,141 @@ extension MacThreadRegression {
 
 }
 #endif
+
+#if DEBUG
+enum MacHTMLFixture {
+    static let enabled = ProcessInfo.processInfo.arguments.contains("-AmbulandoMacHTMLStarterCheck")
+    static let file = MacRegressionMemory<String>()
+    static let version = UUID().uuidString.lowercased()
+    static let comments = MacRegressionMemory<[[String: Any]]>()
+
+    static func handle(_ request: URLRequest) throws -> (Int, Any)? {
+        guard enabled, let id = file.load(),
+              request.url?.path == "/api/v4/flightdeck-pg/workspaces/\(FixtureTower.studio)/files/\(id)/comments" else { return nil }
+        var rows = comments.load() ?? []
+        if request.httpMethod == "POST", let data = request.httpBody,
+           var row = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            guard row["file_version_id"] as? String == version else { return (409, [:] as [String: String]) }
+            row["id"] = UUID().uuidString.lowercased()
+            row["workspace_id"] = FixtureTower.studio
+            row["file_id"] = id
+            row["created_by_actor_id"] = UUID().uuidString.lowercased()
+            rows.append(row)
+            comments.save(rows)
+            return (201, ["comment": row])
+        }
+        return (200, ["file_id": id, "comments": rows, "current_version_id": version, "permissions": ["can_comment": true]])
+    }
+}
+
+extension MacThreadRegression {
+    static func htmlStarterCheck(_ model: AppModel) async throws {
+        guard let workspace = model.selectedWorkspace, workspace.id == FixtureTower.studio,
+              let sync = model.sync, let connection = model.connection, let store = model.store,
+              let cache = model.fileCache else { throw Failure(description: "Missing fixture") }
+        let choice = try await scopeChoice(store, workspace.id)
+        let channel = FixtureTower.generalChannel
+        let context = WorkContext(scopeId: choice.scope(ofChannel: channel), channelId: channel)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        var confirmed: Duration?
+        var createdAt = ContinuousClock.now
+        var opened: FileRecord?
+        let form = ArtefactCreateSheet(type: .html, workspace: workspace, choice: choice, context: context,
+                                       openHTML: { opened = $0; confirmed = createdAt.duration(to: .now) })
+        window.contentView = NSHostingView(rootView: form.environment(model).frame(width: 900, height: 720))
+        window.makeKeyAndOrderFront(nil)
+        await settle()
+        guard let editor = window.firstResponder as? NSTextView else { throw Failure(description: "Title not focused") }
+        editor.insertText("Starter check", replacementRange: editor.selectedRange())
+        await settle()
+        createdAt = .now
+        try press(window, "form.confirm")
+        func web(_ view: NSView) -> WKWebView? {
+            if let page = view as? WKWebView { return page }
+            for child in view.subviews { if let page = web(child) { return page } }
+            return nil
+        }
+        var previewReady = false
+        for _ in 0..<500 {
+            if let page = web(window.contentView!), !page.isLoading,
+               (try? await page.evaluateJavaScript("!!document.getElementById('hero')")) as? Bool == true {
+                previewReady = true
+                print("HTML preview ready", createdAt.duration(to: .now))
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try require(previewReady, "Missing local preview")
+        for _ in 0..<500 where opened == nil { try await Task.sleep(for: .milliseconds(20)) }
+        guard let file = opened, file.channelId == channel, file.displayName == "Starter check.html",
+              try await store.reader.file(workspaceId: workspace.id, id: file.id) != nil else {
+            throw Failure(description: "Missing upload acknowledgement or SQLite row")
+        }
+        print("HTML confirmed", confirmed!)
+        MacHTMLFixture.file.save(file.id)
+        let url = try await sync.fileForExport(connection, workspace, file: file, cache: cache)
+        let html = try String(contentsOf: url, encoding: .utf8)
+        try require(html == MacHTMLStarter.source, "Uploaded bytes changed")
+        var anchor: HTMLCommentAnchor?
+        var matches = [String: Bool]()
+        let sandbox = SandboxedHTMLView(html: html, onTargetSelected: { anchor = $0 }, onAnchorMatches: { matches = $0 })
+        let coordinator = sandbox.makeCoordinator()
+        let page = sandbox.make(coordinator)
+        window.contentView = page
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(page)
+        for _ in 0..<200 where !coordinator.pageReady { try await Task.sleep(for: .milliseconds(20)) }
+        let ratio = try await page.evaluateJavaScript("document.querySelector('main').offsetWidth / document.querySelector('aside').offsetWidth")
+        try require(abs((ratio as? Double ?? 0) - 2) < 0.02, "Desktop columns")
+        for id in ["hero", "section", "main", "sidebar"] {
+            anchor = nil
+            let gesture = ContinuousClock.now
+            func point(_ selector: String) async throws -> NSPoint {
+                let js = "(() => { const r = document.querySelector('\(selector)').getBoundingClientRect(); return [r.left+5, r.top+5] })()"
+                guard let xy = try await page.evaluateJavaScript(js) as? [Double], xy.count == 2 else {
+                    throw Failure(description: "Missing \(selector)")
+                }
+                return page.convert(NSPoint(x: xy[0], y: page.isFlipped ? xy[1] : page.bounds.height - xy[1]), to: nil)
+            }
+            let location = try await point("#\(id) p")
+            for kind in [NSEvent.EventType.rightMouseDown, .rightMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: kind, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure(description: "Right click") }
+                window.sendEvent(event)
+            }
+            for _ in 0..<50 {
+                if try await page.evaluateJavaScript("!!document.querySelector('.amb-ctx-menu button')") as? Bool == true { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            if try await page.evaluateJavaScript("!!document.querySelector('.amb-ctx-menu button')") as? Bool != true {
+                print("Missing native menu", location, page.bounds, page.isFlipped, window.isKeyWindow)
+                throw Failure(description: "Missing right-click menu")
+            }
+            _ = try await page.evaluateJavaScript("document.querySelector('.amb-ctx-menu button').click()")
+            for _ in 0..<50 where anchor == nil { try await Task.sleep(for: .milliseconds(10)) }
+            guard var selected = anchor, selected.elementId == id else { throw Failure(description: "Wrong target \(id)") }
+            print("HTML target", id, gesture.duration(to: .now))
+            selected.fileVersionId = MacHTMLFixture.version
+            _ = try await sync.createFileComment(connection, workspace, fileId: file.id, body: "Change \(id)",
+                fileVersionId: MacHTMLFixture.version, anchor: selected, clientRequestId: UUID().uuidString.lowercased())
+        }
+        let reopen = ContinuousClock.now
+        let saved = try await sync.allFileComments(connection, workspace, fileId: file.id)
+        try require(saved.comments.count == 4 && saved.comments.allSatisfy { $0.body == "Change " + ($0.anchor?.elementId ?? "") }, "Comment readback")
+        let fresh = sandbox.makeCoordinator()
+        let phone = sandbox.make(fresh)
+        window.contentView = phone
+        window.setContentSize(NSSize(width: 390, height: 720))
+        fresh.sync(specs: saved.comments.map { HTMLAnchorTargetSpec(threadId: $0.id, anchor: $0.anchor!, resolved: false, replyCount: 0) }, focus: nil)
+        for _ in 0..<200 where matches.count != 4 { try await Task.sleep(for: .milliseconds(20)) }
+        try require(matches.count == 4 && matches.values.allSatisfy { $0 }, "Reopened anchors")
+        let stacked = try await phone.evaluateJavaScript("document.querySelector('aside').offsetTop > document.querySelector('main').offsetTop")
+        try require(stacked as? Bool == true, "Stacked columns")
+        print("PASS HTML starter, comment readback and reopen", reopen.duration(to: .now))
+    }
+}
+#endif

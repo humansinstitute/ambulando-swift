@@ -79,6 +79,7 @@ struct DocumentsView: View {
         Binding(get: { preference(groupJSON).flatMap(MacDocGrouping.init(rawValue:)) ?? .none }, set: { save($0.rawValue, in: &groupJSON) })
     }
 
+    @Environment(\.pushRoute) private var pushRoute
     private var macTable: some View {
         VStack(spacing: 0) {
             ListHeaderBar {
@@ -106,7 +107,11 @@ struct DocumentsView: View {
                 }
         }
         .navigationTitle("Artefacts")
-        .sheet(item: $newType) { kind in ArtefactCreateSheet(type: kind, workspace: workspace, choice: snapshot.value.choice, context: context) }
+        .sheet(item: $newType) { kind in
+            ArtefactCreateSheet(type: kind, workspace: workspace, choice: snapshot.value.choice, context: context, openHTML: { file in
+                pushRoute(WorkRoute.file(workspaceId: workspace.id, fileId: file.id))
+            })
+        }
         .sheet(isPresented: $creating) { DocumentCreateSheet(workspace: workspace, choice: snapshot.value.choice, context: context) }
         .refreshable { model.openDocs(workspace, scopeId: scopeId, force: true); model.openFiles(workspace, scopeId: scopeId, force: true) }
         .task(id: model.context) { start(); model.openDocs(workspace, scopeId: scopeId); model.openFiles(workspace, scopeId: scopeId) }
@@ -1695,6 +1700,43 @@ struct DocumentRemoteReview: View {
     }
 }
 
+#if os(macOS)
+enum MacHTMLStarter {
+    static let source = """
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>New page</title>
+    <style>
+      * { box-sizing: border-box }
+      body { margin: auto; max-width: 1120px; padding: 4%; display: grid; gap: 16px;
+             font: 16px/1.5 system-ui, sans-serif; color: #173938; background: #f5f6f2 }
+      header, section, main, aside { border-radius: 14px; padding: clamp(20px, 4vw, 44px); background: white }
+      header { background: #124943; color: white; padding-block: 7% }
+      aside { background: #deede5 }
+      h1, h2, p { margin: 0; pointer-events: none }
+      h1 { font-size: clamp(32px, 6vw, 64px); line-height: 1.1; letter-spacing: -.04em }
+      h2 { font-size: 22px }
+      p { margin-top: 8px }
+      .columns { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px }
+      @media (max-width: 600px) { .columns { grid-template-columns: 1fr } }
+    </style>
+    </head>
+    <body>
+      <header id="hero"><h1>Your headline here</h1><p>Right-click or press and hold a region to add a comment.</p></header>
+      <section id="section"><h2>Introduction</h2><p>What should visitors know first?</p></section>
+      <div class="columns">
+        <main id="main"><h2>Main content</h2><p>Tell your story here.</p></main>
+        <aside id="sidebar"><h2>Sidebar</h2><p>Add links or key facts.</p></aside>
+      </div>
+    </body>
+    </html>
+    """
+}
+#endif
+
 struct ArtefactCreateSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1704,13 +1746,50 @@ struct ArtefactCreateSheet: View {
     let context: WorkContext
     var sourceThread: ChatTarget? = nil
     @State private var title = ""
+    var openHTML: ((FileRecord) -> Void)? = nil
+    #if os(macOS)
+    @State private var source = MacHTMLStarter.source
+    @State private var receipt: AsyncStream<FileRecord>?
+    @State private var boundary: WorkspaceBoundary?
+    @State private var uploadFailed = false
+    #else
     @State private var source = "<!doctype html><html><body><h1>New artefact</h1></body></html>"
+    #endif
     @State private var channel: String?
     @State private var error: String?
     @State private var saving = false
     @FocusState private var titleFocused: Bool
     private var canCreate: Bool { !saving && channel != nil && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && model.isUnlocked }
     var body: some View {
+        #if os(macOS)
+        if let receipt {
+            VStack {
+                HStack {
+                    Text(uploadFailed ? "Upload failed. Check the write queue." : "Local preview · Comments available after upload")
+                    Spacer()
+                    Button("Close") { dismiss() }
+                }.padding()
+                SandboxedHTMLView(html: source)
+            }
+            .frame(width: 760, height: 550)
+            .task {
+                for await file in receipt {
+                    guard !Task.isCancelled, model.isUnlocked, boundary == model.selectedWorkspaceBoundary,
+                          file.workspaceId == workspace.id, file.channelId == channel, !file.archived else { return }
+                    dismiss()
+                    openHTML?(file)
+                    return
+                }
+                uploadFailed = true
+            }
+            .onChange(of: model.selectedWorkspaceBoundary) { _, _ in dismiss() }
+            .onChange(of: model.isUnlocked) { _, unlocked in if !unlocked { dismiss() } }
+        } else { form }
+        #else
+        form
+        #endif
+    }
+    private var form: some View {
         AmbFormSheet(
             title: type == .whiteboard ? "New whiteboard" : "New HTML", confirmTitle: "Create", confirmEnabled: canCreate, working: saving,
             error: error, width: type == .html ? 520 : 440, onCancel: { dismiss() }, onConfirm: create
@@ -1722,16 +1801,24 @@ struct ArtefactCreateSheet: View {
                 }.disabled(sourceThread != nil || saving)
             }
             if type == .html {
-                AmbFormRow(label: "HTML") {
-                    TextEditor(text: $source).font(.amb(.body, design: .monospaced)).frame(minHeight: 240).ambFormEditorBox()
-                }
+                #if os(macOS)
+                DisclosureGroup("Edit HTML source") { sourceEditor }
+                #else
+                sourceEditor
+                #endif
             }
         }
         .onAppear {
-            channel = sourceThread?.channelId ?? context.channelId ?? choice.channels(in: context).first?.id
             #if os(macOS)
+            boundary = model.selectedWorkspaceBoundary
             titleFocused = true
             #endif
+            channel = sourceThread?.channelId ?? context.channelId ?? choice.channels(in: context).first?.id
+        }
+    }
+    private var sourceEditor: some View {
+        AmbFormRow(label: "HTML") {
+            TextEditor(text: $source).font(.amb(.body, design: .monospaced)).frame(minHeight: 240).ambFormEditorBox()
         }
     }
     private func create() {
@@ -1752,7 +1839,27 @@ struct ArtefactCreateSheet: View {
             let payload: [String: any Sendable] = ["channel_id": channel, "display_name": name, "file_name": name, "staged": token,
                 "content_type": type == .whiteboard ? BoardScene.contentType : "text/html",
                 "metadata": metadata]
-            if model.submit(WriteIntent(kind: .fileUpload, targetId: channel, payload: payload), in: workspace) { dismiss() }
+            let intent = WriteIntent(kind: .fileUpload, targetId: channel, payload: payload)
+            #if os(macOS)
+            if type == .html {
+                let url = staging.appendingPathComponent(token)
+                guard let boundary, boundary == model.selectedWorkspaceBoundary, model.isUnlocked,
+                      workspace.id == model.selectedWorkspace?.id, workspace.appNpub == model.selectedWorkspace?.appNpub,
+                      let writes = model.writes, let connection = model.connection else {
+                    try? FileManager.default.removeItem(at: url)
+                    error = "Reopen the form in the original workspace."
+                    return
+                }
+                let stream: AsyncStream<FileRecord>
+                do { stream = try await writes.submitUpload(intent, connection: connection, workspace: workspace) }
+                catch { try? FileManager.default.removeItem(at: url); throw error }
+                guard boundary == model.selectedWorkspaceBoundary, model.isUnlocked else { dismiss(); return }
+                source = capturedSource
+                receipt = stream
+                return
+            }
+            #endif
+            if model.submit(intent, in: workspace) { dismiss() }
             else { try? FileManager.default.removeItem(at: staging.appendingPathComponent(token)); error = "The artefact could not be queued. Reopen the form in the original workspace." }
           } catch { self.error = GoalsModel.message(error) }
         }

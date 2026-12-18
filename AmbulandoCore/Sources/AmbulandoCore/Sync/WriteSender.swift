@@ -98,6 +98,20 @@ public struct WriteSender: Sendable {
         return item
     }
 
+    /// Only this upload's confirmed File may replace the local preview.
+    public func submitUpload(_ intent: WriteIntent, connection: ConnectionRecord, workspace: WorkspaceRecord) async throws -> AsyncStream<FileRecord> {
+        guard intent.kind == .fileUpload else { throw TowerError.malformed("Expected a file upload") }
+        let id = UUID().uuidString.lowercased()
+        let stream = await store.writer.observeUpload(id: id)
+        do {
+            try await submit(intent, connection: connection, workspace: workspace, id: id)
+            return stream
+        } catch {
+            await store.writer.stopObservingUpload(id: id)
+            throw error
+        }
+    }
+
     public func retry(_ id: String, connection: ConnectionRecord, force: Bool = false) async throws {
         try await store.writer.retryWrite(id: id, force: force)
         await kick(connection, force: true)

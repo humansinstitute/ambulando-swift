@@ -86,6 +86,7 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if MacHTMLFixture.enabled { try await htmlStarterCheck(model); fflush(stdout); exit(0) }
             if MacRoutineFixture.enabled {
                 try await routineCheck(window, model: model); fflush(stdout); exit(0)
             }
