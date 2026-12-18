@@ -46,13 +46,17 @@ final class ManagedRelayModelsTests: XCTestCase {
         let db = try LocalAgentDatabase(path: path)
         let other = try LocalAgentDatabase(path: ":memory:")
         var config = try db.providerConfig()
-        XCTAssertEqual(config.managedCallLimit, 12)
-        for value in [1, 4, 12, 64, 65, 9007199254740991, 5000] {
+        XCTAssertEqual(config.managedCallLimit, 256)
+        try db.setProviderConfig(config)
+        XCTAssertEqual(try LocalAgentDatabase(path: path).providerConfig().managedCallLimit, 256)
+        XCTAssertEqual(ProviderConfiguration.managedCallPresets, [64, 128, 256, 512, 1024])
+        for value in ProviderConfiguration.managedCallPresets + [1, 4, 12, 65, 9007199254740991, 5000] {
             XCTAssertEqual(ProviderConfiguration.parseManagedCalls(String(value)), value)
             config.managedCallLimit = value
-            XCTAssertEqual(config.managedCallLimit, value)
+            try db.setProviderConfig(config)
+            XCTAssertEqual(try LocalAgentDatabase(path: path).providerConfig().managedCallLimit, value)
         }
-        for invalid in ["", "-1", "0", "1.2", "+2", "1e3", "9007199254740992", "99999999999999999999"] {
+        for invalid in ["", " 1", "abc", "-1", "0", "1.2", "+2", "1e3", "9007199254740992", "99999999999999999999"] {
             XCTAssertNil(ProviderConfiguration.parseManagedCalls(invalid))
         }
         config.spendingTerm = .threeWeeks

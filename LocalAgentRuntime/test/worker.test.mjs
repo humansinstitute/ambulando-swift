@@ -292,7 +292,7 @@ test('cancel frame aborts an in-flight Pi Durable turn cleanly', async () => {
 });
 
 for (const [scenario, limit, expectedPosts, stop] of [
-  ['default', 12, 12, 'call_limit'],
+  ['default', 256, 256, 'call_limit'],
   ['one', 1, 1, 'call_limit'],
   ['summary', 2, 2, 'call_limit'],
   ['cancelSummary', 2, 2, 'call_limit'],
@@ -389,7 +389,7 @@ for (const [scenario, limit, expectedPosts, stop] of [
     assert.equal(result.metrics.calls, posts);
     assert.equal(result.metrics.retries, ['throttled', 'persistent429'].includes(scenario) ? 1 : 0);
     if (scenario === 'throttled') assert.equal(result.status, 'done');
-    const expectedTools = { default: 19, throttled: 19, past64: 64, large: 3, loop: 3, transport: 0, errors: 3 };
+    const expectedTools = { default: 263, throttled: 19, past64: 64, large: 3, loop: 3, transport: 0, errors: 3 };
     assert.equal(result.metrics.tools, expectedTools[scenario] ?? 1);
     assert.equal(result.metrics.tokens, scenario === 'transport' ? null : ['failedSummary', 'persistent429', 'longDelay'].includes(scenario) ? 20 : scenario === 'throttled' ? 240 : posts * 20);
     assert.ok(!JSON.stringify(result.metrics).includes('private-canary'));

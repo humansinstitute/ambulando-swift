@@ -182,6 +182,8 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     public var unrestrictedLocalExecution: Bool
     // Optional storage keeps older local configurations decodable.
     private var configuredManagedCallLimit: Int?
+    public static let defaultManagedCalls = 256
+    public static let managedCallPresets = [64, 128, defaultManagedCalls, 512, 1024]
     // Largest integer that survives the JavaScript worker's JSON boundary.
     private static let maximumManagedCalls = 9_007_199_254_740_991
     public static func parseManagedCalls(_ text: String) -> Int? {
@@ -191,7 +193,7 @@ public struct ProviderConfiguration: Codable, Sendable, Equatable {
     }
 
     public var managedCallLimit: Int {
-        get { min(Self.maximumManagedCalls, max(1, configuredManagedCallLimit ?? 12)) }
+        get { min(Self.maximumManagedCalls, max(1, configuredManagedCallLimit ?? Self.defaultManagedCalls)) }
         set { configuredManagedCallLimit = min(Self.maximumManagedCalls, max(1, newValue)) }
     }
 

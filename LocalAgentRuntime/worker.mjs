@@ -94,7 +94,7 @@ function managedTurn(limit) {
   const recent = [];
   let previousBody;
   return {
-    limit: Number.isSafeInteger(limit) ? Math.max(1, limit) : 12,
+    limit: Number.isSafeInteger(limit) ? Math.max(1, limit) : 256,
     posts: 0, tools: 0, failures: 0, retries: 0, stop: null,
     admit(body) {
       if (gatewayRequests >= this.limit) this.stop ??= 'call_limit';

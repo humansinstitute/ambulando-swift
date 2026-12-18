@@ -910,13 +910,25 @@ private struct ManagedCallEditor: View {
         let text = draft ?? String(value)
         let parsed = ProviderConfiguration.parseManagedCalls(text)
         LabeledContent("Model calls per request") {
-            TextField("12", text: Binding(get: { text }, set: { draft = $0 }))
+            TextField("", text: Binding(get: { text }, set: { draft = $0 }), prompt: Text("Enter a limit"))
+                .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Model calls per request")
                 .accessibilityIdentifier("localAgent.managedCallLimit")
                 .frame(width: 164)
                 .onSubmit { if let parsed, parsed != value { save(parsed) } }
             Button("Apply") { if let parsed { save(parsed) } }
                 .disabled(parsed == nil || parsed == value)
+        }
+        LabeledContent("Presets") {
+            HStack(spacing: 6) {
+                ForEach(ProviderConfiguration.managedCallPresets, id: \.self) { preset in
+                    Button(String(preset)) {
+                        draft = String(preset)
+                        if preset != value { save(preset) }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
         if parsed == nil {
             Text("Enter a positive whole number up to 9007199254740991. Current limit is \(String(value)).")
