@@ -311,3 +311,113 @@ import Testing
         }
     }
 }
+
+extension GoalsRelationalTests {
+    @Test func launchVideosBranchJoinAndReopen() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repository = Self.repository(api)
+        let before = try #require(try await repository.snapshot())
+        let approach = UUID().uuidString.lowercased(), sets = UUID().uuidString.lowercased()
+        let rigs = UUID().uuidString.lowercased(), boards = UUID().uuidString.lowercased(), launch = Self.id
+        func plan(_ name: String, _ predecessors: Set<String>, _ phase: GoalTree.Phase = .waiting) throws -> Goal {
+            var goal = Goal(name: name, description: "")
+            goal.setPlanningText(name: name, description: "")
+            var tree = try GoalTree(goal)
+            tree.phase = phase
+            tree.predecessors = predecessors
+            if name != "Launch Videos" { tree.parents = [launch] }
+            return try tree.applying(to: goal)
+        }
+        var values = try [launch: plan("Launch Videos", [boards, rigs]), boards: plan("Storyboards", [sets]),
+                          sets: plan("Sets and Assets", [approach]), rigs: plan("People and Agent Rigs", [approach]),
+                          approach: plan("Marketing Video Approach", [], .done)]
+        let graph = try GoalGraph(values)
+        #expect(graph.ready(sets) && graph.ready(rigs) && !graph.ready(boards) && !graph.ready(launch))
+        #expect(try graph.levels()[launch] == 3)
+        #expect(graph.component(launch).count == 5)
+        fixture.loseResponse()
+        _ = try await repository.saveBatch(values, before: before, actor: TestKeys.npub)
+        #expect(fixture.batchAttempts == 2 && fixture.commits == 1 && fixture.tables["goal_history"]?.count == 5)
+        let fresh = try #require(try await repository.snapshot())
+        let docs = try fresh.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
+        #expect(docs.count == 5 && docs.allSatisfy { $0.goal.planningDescription.isEmpty })
+        let early = try plan("Launch Videos", [boards, rigs], .underway)
+        await #expect(throws: GoalError.self) { try await repository.saveBatch([launch: early], before: fresh, actor: TestKeys.npub) }
+        let cycle = try plan("Marketing Video Approach", [launch])
+        await #expect(throws: GoalError.self) { try await repository.saveBatch([approach: cycle], before: fresh, actor: TestKeys.npub) }
+        var child = values[sets]!
+        child.targetDate = "2027-01-14"
+        child.description = "Updated inline"
+        var tree = try GoalTree(child)
+        tree.phase = .done
+        let updated = try tree.applying(to: child)
+        let saved = try await repository.saveBatch([sets: updated], before: fresh, actor: TestKeys.npub)
+        #expect(Set(saved.map(\.id)) == [sets, approach])
+        #expect(saved.first { $0.id == sets }?.goal.targetDate == "2027-01-14")
+        let extra = UUID().uuidString.lowercased()
+        await #expect(throws: GoalError.self) {
+            try await repository.saveBatch([sets: updated, extra: child], before: fresh, actor: TestKeys.npub)
+        }
+        #expect(fixture.tables["goals"]?.count == 5 && fixture.fileWrites == 0)
+        values[sets] = updated
+        values[boards] = try plan("Storyboards", [sets], .done)
+        values[rigs] = try plan("People and Agent Rigs", [approach], .done)
+        let ready = try GoalGraph(values)
+        #expect(ready.ready(launch))
+        #expect(try ready.guardedChanges([launch: early], original: values).count == 5)
+        values[launch] = early
+        values[rigs] = try plan("People and Agent Rigs", [approach], .blocked)
+        let reset = try GoalGraph(values).guardedChanges([approach: plan("Marketing Video Approach", [])], original: values)
+        #expect(reset[rigs] == nil)
+        for id in [launch, sets, boards] { #expect(try GoalTree(reset[id]!).phase == .waiting) }
+    }
+
+    @Test func treeWireBoundsAndExtensions() throws {
+        var goal = try Self.value()
+        goal.extra = goal.extra.setting(GoalTree.key, .object([("future", .int(42)), ("x", .int(100001))]))
+        var tree = try GoalTree(goal)
+        #expect(tree.x == 100000)
+        let saved = try tree.applying(to: goal)
+        #expect(saved.extra[GoalTree.key]?["future"] == .int(42))
+        tree.y = -100001
+        #expect(throws: GoalError.self) { try tree.applying(to: goal) }
+        goal.extra = goal.extra.setting(GoalTree.key, .object([("successor_ids", .array([]))]))
+        #expect(throws: GoalError.self) { try GoalTree(goal) }
+    }
+}
+
+extension GoalsRelationalTests {
+    @Test func editorRefusesStaleDraftAndDeniedLinkedCreation() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        var service = GoalsService(api: api, workspaceId: Self.workspace, appNpub: Fixtures.appNpub, viewer: TestKeys.npub, identity: identity)
+        service.workspaceOwner = TestKeys.npub
+        let original = try await service.resolveReference(Self.id)
+        var draft = try GoalTree(original.goal)
+        draft.phase = .blocked
+        draft.blocker = "Waiting for cast"
+        let edit = try draft.applying(to: original.goal)
+        let saved = try await service.saveTree([Self.id: edit], baseline: [original], channelId: Self.channel)
+        #expect(try GoalTree(saved[0].goal).blocker == draft.blocker)
+        await #expect(throws: GoalError.self) {
+            try await service.saveTree([Self.id: original.goal], baseline: [original], channelId: Self.channel)
+        }
+
+        let denied = StubTransport { request in
+            if request.url!.path.hasSuffix("/batch") { return (403, ["code": "permission_denied"]) }
+            return try fixture.handle(request)
+        }
+        let client = TowerClient(origin: try TowerOrigin("https://tower.example"), transport: denied, signer: identity)
+        var restricted = GoalsService(api: TowerAPI(client: client), workspaceId: Self.workspace, appNpub: Fixtures.appNpub, viewer: TestKeys.npub, identity: identity)
+        restricted.workspaceOwner = TestKeys.npub
+        draft.predecessors.insert(Fixtures.scopeB)
+        let linked = try draft.applying(to: original.goal)
+        await #expect(throws: TowerError.self) {
+            try await restricted.saveTree([Self.id: linked, Fixtures.scopeB: Goal(name: "New", description: "New")],
+                                          baseline: saved, channelId: Self.channel)
+        }
+        #expect(denied.recorded.filter { $0.url!.path.hasSuffix("/batch") }.count == 1)
+        #expect(fixture.commits == 1 && fixture.fileWrites == 0)
+    }
+}

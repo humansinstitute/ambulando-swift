@@ -22,6 +22,7 @@ final class GoalsModel {
     private(set) var error: String?
     /// The load in progress. It is not tied to the view that started it, so a view that disappears (or is rebuilt)
     /// mid-load does not cancel it, and callers that arrive meanwhile wait for its result instead of being skipped.
+    @ObservationIgnored private var planGeneration = 0
     @ObservationIgnored private var localRevision: String?
     @ObservationIgnored private var inflight: Task<Void, Never>?
 
@@ -82,11 +83,13 @@ final class GoalsModel {
             localRevision = await service.cacheRevision()
             note("cached")
         }
+        let generation = planGeneration
         loading = true
         defer { loading = false }
         do {
             let snapshot = try await (allAccessible ? service.loadWorkspace() : service.load())
             guard isCurrent(boundary) else { note("dropped-not-current"); return }
+            guard generation == planGeneration else { return }
             space = snapshot.space; goals = snapshot.goals; unreadable = snapshot.unreadable; error = snapshot.warnings.first; loaded = true
             localRevision = await service.cacheRevision()
             note("loaded")
@@ -111,6 +114,16 @@ final class GoalsModel {
         do { try await service.setAgentAccess(channelId: channel.id, agent: agent, enabled: enabled) } catch { return Self.message(error) }
         await refresh()
         return nil
+    }
+
+    func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channel: String) async throws {
+        guard isCurrent(boundary) else { throw CancellationError() }
+        let saved = try await service.saveTree(edits, baseline: baseline, channelId: channel)
+        guard isCurrent(boundary) else { throw CancellationError() }
+        planGeneration += 1
+        let updated = Set(saved.map(\.id))
+        goals = (goals.filter { !updated.contains($0.id) } + saved).sorted(by: GoalsService.order)
+        error = nil
     }
 
     func create(_ goal: Goal) async -> Result<GoalDocument, Error> {

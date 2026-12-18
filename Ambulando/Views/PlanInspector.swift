@@ -1,0 +1,202 @@
+#if os(macOS)
+import AmbulandoCore
+import SwiftUI
+
+/// The editor owns the opening revisions. Periodic refreshes may update the board,
+/// but must never silently rebase a draft or replace text under the cursor.
+struct PlanInspector: View {
+    let goals: GoalsModel
+    let doc: GoalDocument
+    let close: () -> Void
+    @State private var baseline: [GoalDocument] = []
+    @State private var drafts = [Draft]()
+    @State private var newName = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    private struct Draft: Identifiable {
+        let id: String
+        var goal: Goal
+        var tree: GoalTree
+        init(_ doc: GoalDocument) throws {
+            id = doc.id
+            tree = try GoalTree(doc.goal)
+            goal = doc.goal
+            goal.description = doc.goal.planningDescription
+        }
+        func value() throws -> Goal {
+            var result = goal
+            result.setPlanningText(name: goal.name, description: goal.description)
+            return try tree.applying(to: result)
+        }
+    }
+
+    private enum Relation: String, CaseIterable {
+        case predecessor, dependant, parent, child
+        var reverse: Bool { self == .dependant || self == .child }
+        var hierarchy: Bool { self == .parent || self == .child }
+        func connected(_ current: Draft, _ other: Draft) -> Bool {
+            let tree = reverse ? other.tree : current.tree
+            return (hierarchy ? tree.parents : tree.predecessors).contains(reverse ? current.id : other.id)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Edit plan").font(.title3.bold())
+                Spacer()
+                Button("Close", action: close)
+                Button("Save") { save() }.buttonStyle(.borderedProminent).disabled(drafts.isEmpty)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            if baseline.contains(where: { goals.goal($0.id)?.versionId != $0.versionId }) {
+                Text("The plan changed. Reload to discard this draft and see the latest version.").font(.caption)
+                Button("Reload") { load() }
+            }
+            if let current = drafts.first {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        fields($drafts[0])
+                        Divider()
+                        TextField("Name of new goal", text: $newName)
+                        HStack {
+                            Button("Add predecessor") { create(.predecessor) }
+                            Menu("Other direction") {
+                                Button("Add following goal") { create(.dependant) }
+                                Button("Add child") { create(.child) }
+                                Button("Add parent") { create(.parent) }
+                            }
+                        }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Text("Adding a goal saves this plan and its links together.").font(.caption).foregroundStyle(.secondary)
+                        ForEach(Relation.allCases, id: \.self) { relation in
+                            section(relation, current)
+                        }
+                    }.padding(.trailing, 6)
+                }
+            }
+        }.textFieldStyle(.roundedBorder).disabled(busy)
+        .onAppear { load() }
+    }
+
+    private func section(_ relation: Relation, _ current: Draft) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack {
+                Text(relation == .child ? "Children" : relation.rawValue.capitalized + "s").font(.headline)
+                Spacer()
+                Menu("Link existing") {
+                    ForEach(drafts.dropFirst().filter { !relation.connected(current, $0) }) { other in
+                        Button(other.goal.name) { link(other.id, relation, true) }
+                    }
+                }.fixedSize()
+            }
+            ForEach(drafts.dropFirst().filter { relation.connected(current, $0) }) { other in
+                HStack {
+                    Text(other.goal.name)
+                    Spacer()
+                    Button("Unlink") { link(other.id, relation, false) }
+                }
+                if relation == .child, let index = drafts.firstIndex(where: { $0.id == other.id }) {
+                    DisclosureGroup("Child details") { fields($drafts[index]) }
+                }
+            }
+        }
+    }
+
+    private func fields(_ draft: Binding<Draft>) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Name", text: draft.goal.name)
+            TextField("Description (optional)", text: draft.goal.description, axis: .vertical).lineLimit(2...8)
+            Picker("Status", selection: draft.tree.phase) {
+                ForEach(GoalTree.Phase.allCases, id: \.self) { phase in
+                    Text(String(describing: phase).capitalized).tag(phase)
+                }
+            }
+            TextField("Blocker", text: draft.tree.blocker, axis: .vertical)
+            Toggle("Deliverable", isOn: draft.tree.deliverable)
+            TextField("Start · YYYY-MM-DD", text: optional(draft.goal.startDate))
+            TextField("Hard deadline · YYYY-MM-DD", text: optional(draft.goal.targetDate))
+            ForEach(draft.goal.checkpoints) { item in
+                DisclosureGroup(item.wrappedValue.title) {
+                    TextField("Checkpoint", text: item.title)
+                    TextField("Date · YYYY-MM-DD", text: optional(item.date))
+                    TextField("Details", text: optional(item.description), axis: .vertical)
+                    Toggle("Reached", isOn: item.reached)
+                }
+            }
+        }
+    }
+
+    private func optional(_ value: Binding<String?>) -> Binding<String> {
+        Binding(get: { value.wrappedValue ?? "" }, set: { value.wrappedValue = $0.isEmpty ? nil : $0 })
+    }
+
+    private func load() {
+        let rows = goals.goals.filter {
+            $0.file.channelId == doc.file.channelId && $0.storage == .relational && $0.goal.status != .archived
+        }
+        guard let current = rows.first(where: { $0.id == doc.id }) else { close(); return }
+        baseline = [current] + rows.filter { $0.id != doc.id }
+        do {
+            drafts = try baseline.map(Draft.init)
+            error = nil
+        } catch {
+            drafts = []
+            self.error = GoalsModel.message(error)
+        }
+    }
+
+    private func link(_ id: String, _ relation: Relation, _ add: Bool) {
+        guard let other = drafts.firstIndex(where: { $0.id == id }) else { return }
+        let index = relation.reverse ? other : 0
+        let target = relation.reverse ? doc.id : id
+        let key = relation.hierarchy ? \GoalTree.parents : \GoalTree.predecessors
+        if add { drafts[index].tree[keyPath: key].insert(target) }
+        else { drafts[index].tree[keyPath: key].remove(target) }
+    }
+
+    private func create(_ relation: Relation) {
+        do {
+            var goal = Goal(name: "", description: "")
+            goal.setPlanningText(name: newName, description: "")
+            var tree = try GoalTree(goal)
+            let id = UUID().uuidString.lowercased()
+            let key = relation.hierarchy ? \GoalTree.parents : \GoalTree.predecessors
+            if relation.reverse { tree[keyPath: key].insert(doc.id) }
+            else { drafts[0].tree[keyPath: key].insert(id) }
+            defer { drafts[0].tree[keyPath: key].remove(id) }
+            save(new: [id: try tree.applying(to: goal)])
+        } catch { self.error = GoalsModel.message(error) }
+    }
+
+    private func save(new: [String: Goal] = [:]) {
+        do {
+            var changes = new
+            for (row, draft) in zip(baseline, drafts) {
+                let old = try Draft(row)
+                if draft.goal != old.goal || draft.tree != old.tree {
+                    changes[row.id] = try draft.value()
+                }
+            }
+            guard !changes.isEmpty else { return }
+            // Even a reverse link guards the selected goal at its opening revision.
+            if let root = baseline.first, changes[root.id] == nil {
+                changes[root.id] = root.goal
+            }
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    try await goals.saveTree(changes, baseline: baseline, channel: doc.file.channelId)
+                    newName = ""
+                    load()
+                } catch {
+                    self.error = GoalsModel.message(error)
+                    await goals.refresh()
+                }
+            }
+        } catch { self.error = GoalsModel.message(error) }
+    }
+}
+#endif

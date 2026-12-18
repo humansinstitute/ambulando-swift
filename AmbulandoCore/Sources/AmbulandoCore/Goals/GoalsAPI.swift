@@ -80,6 +80,7 @@ public enum GoalEditor {
         var head = try await transport.read(fileId)
         for _ in 0..<attempts {
             try Task.checkCancellation()
+            guard head.storage == .file, head.goal.extra[GoalTree.key] == nil else { throw GoalError.invalid("Goal Tree requires relational storage.") }
             let next = try GoalEdit.applyAll(edits, to: head.goal)
             if next == head.goal { return head }
             switch try await transport.save(fileId, head.versionId, next.encode(), GoalFiles.fileName(next)) {
@@ -170,6 +171,7 @@ extension TowerAPI {
     }
 
     public func createGoal(workspaceId: String, appNpub: String, channelId: String, goal: Goal) async throws -> GoalDocument {
+        guard goal.extra[GoalTree.key] == nil else { throw GoalError.invalid("Goal Tree requires relational storage.") }
         try goal.validated()
         let bytes = goal.encode(), name = GoalFiles.fileName(goal)
         if let services = client.coreServices {

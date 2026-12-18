@@ -317,3 +317,7 @@ verified on Pete's MacBook. iPhone has no Agent Host and does not change. Androi
 web have no equivalent host. See [the contract](mac-cli-host-bridge.md).
 Mac 322 adds GET-only CLI reads for bridge sessions only: scopes, scope channels and tasks, threads, messages, docs and files.
 Mac 323 lets bridge sessions run the CLI's own record-sync v2 cache client (register, page, ack, checkpoint, retire) with exact query and body checks. It was verified offline with the real CLI and SQL views.
+
+### Goal Tree follow-up for iPhone
+
+The shared Swift core understands the relational planning extension. The phone still needs the synchronized cards, table, split and tree views, component selection, canvas gestures and move history, name-only creation, readiness and blocker indicators, and the inline editor for child details and links in both directions. Verify the Launch Videos join, stale drafts, permission denial, reload and cross-client updates on iPhone before marking parity delivered.

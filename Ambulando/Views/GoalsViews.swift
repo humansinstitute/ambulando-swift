@@ -281,7 +281,11 @@ struct GoalFormSheet: View {
     private var blocker: String? {
         if trimmedName.isEmpty { return "Add a name." }
         if trimmedName.utf16.count > Goal.maxName { return "The name is too long." }
+        #if os(macOS)
+        if existing != nil && trimmedDescription.isEmpty { return "Describe what you want to achieve." }
+        #else
         if trimmedDescription.isEmpty { return "Describe what you want to achieve." }
+        #endif
         if trimmedDescription.utf16.count > Goal.maxDescription { return "The description is too long." }
         return datesProblem
     }
@@ -389,7 +393,13 @@ struct GoalFormSheet: View {
                     if edits.isEmpty { dismiss(); return }
                     saved = try await goals.edit(existing.id, edits)
                 } else {
+                    #if os(macOS)
+                    var goal = try Goal.create(name: name, description: trimmedDescription.isEmpty ? name : description,
+                                               startDate: startValue, targetDate: targetValue)
+                    if trimmedDescription.isEmpty { goal.setPlanningText(name: name, description: description) }
+                    #else
                     let goal = try Goal.create(name: name, description: description, startDate: startValue, targetDate: targetValue)
+                    #endif
                     saved = try await goals.create(goal).get()
                 }
                 onSaved(saved); dismiss()

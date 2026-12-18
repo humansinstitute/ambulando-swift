@@ -89,53 +89,73 @@ public struct GoalsRelationalRepository: Sendable {
         guard before.mode == "relational", lowerUUID(id) == id, lowerUUID(operationId) == operationId else { throw GoalsRelationalRows.invalid }
         try goal.validated()
         guard goal.encode().count <= Goal.maxBytes else { throw GoalError.invalid("This goal is too large to save.") }
+        let saved = try await saveBatch([id: goal], before: before, actor: actor, operationId: operationId, recoverCreate: true)
+        guard let document = saved.first(where: { $0.id == id }) ?? saved.first else { throw GoalsRelationalRows.invalid }
+        return document
+    }
+
+    func saveBatch(_ edits: [String: Goal], before: Snapshot, actor: String,
+                   operationId: String = UUID().uuidString.lowercased(), recoverCreate: Bool = false) async throws -> [GoalDocument] {
+        guard !edits.isEmpty, lowerUUID(operationId) == operationId else { throw GoalsRelationalRows.invalid }
         let pending = try await cache?.read(pendingSlot).map(JSONValue.parse)
         if try await recoverPending() {
             // The unchanged create form can safely finish with the recovered original UUID, rather than sending a new create.
-            if let op = pending?["operations"]?.arrayValue?.first(where: { $0["table"] == .string("goals") && $0["kind"] == .string("insert") }),
+            if recoverCreate, let (id, goal) = edits.first, let op = pending?["operations"]?.arrayValue?.first(where: { $0["table"] == .string("goals") && $0["kind"] == .string("insert") }),
                before.tables["goals"]?.contains(where: { $0["id"] == .string(id) }) != true,
                let recoveredId = op["id"]?.stringValue, let fresh = try await snapshot(),
                let document = try fresh.documents(workspaceId: workspaceId, channelId: channelId, owner: owner).first(where: { $0.id == recoveredId }),
-               document.goal == goal { return document }
+               document.goal == goal { return [document] }
             throw GoalSaveFailed(message: "The previous save was recovered. Refresh Goals before making another change.", retryable: true)
         }
-        let prior = before.tables["goals"]?.first { $0["id"] == .string(id) }
-        let revision = try prior.map { try GoalsRelationalRows.revision($0) }.flatMap(Int.init) ?? 0
-        guard revision < 9_007_199_254_740_991 else { throw GoalsRelationalRows.invalid }
-        let now = ISO8601DateFormatter().string(from: Date())
-        let rows = Self.rows(goal: goal, id: id, workspace: workspaceId, channel: channelId, owner: owner, revision: revision + 1,
-                             createdAt: prior?["created_at"] ?? .string(now), timestamp: now, actor: actor)
-        var operations: [JSONValue] = []
-        for table in ["goals", "goal_checkpoints", "goal_associations"] {
-            let old = (before.tables[table] ?? []).filter { table == "goals" ? $0["id"] == .string(id) : $0["goal_id"] == .string(id) }
-            let next = rows[table] ?? []
-            for row in next {
-                let existing = old.first { $0["id"] == row["id"] }
-                var data = Self.omit(row, ["id", "workspace_id", "channel_id", "revision"])
-                var op = JSONValue.object([("kind", .string(existing == nil ? "insert" : "update")), ("table", .string(table)), ("id", row["id"]!)])
-                if let existing {
-                    op = op.setting("expected_revision", .number(try GoalsRelationalRows.revision(existing)))
-                    data = Self.omit(data, ["created_at"] + (table == "goals" ? [] : ["goal_id"]))
+        let documents = try before.documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
+        let original = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.goal) })
+        let changes = try GoalGraph(original).guardedChanges(edits, original: original)
+        var operations = [JSONValue](), checkpoints = [JSONValue](), associations = [JSONValue]()
+        var revisions = [String: String]()
+        for (id, goal) in changes.sorted(by: { $0.key < $1.key }) {
+            guard lowerUUID(id) == id, goal.encode().count <= Goal.maxBytes else { throw GoalsRelationalRows.invalid }
+            try goal.validated()
+            let prior = before.tables["goals"]?.first { $0["id"] == .string(id) }
+            let revision = try prior.map { try GoalsRelationalRows.revision($0) }.flatMap(Int.init) ?? 0
+            guard revision < 9_007_199_254_740_991 else { throw GoalsRelationalRows.invalid }
+            let now = ISO8601DateFormatter().string(from: Date())
+            let rows = Self.rows(goal: goal, id: id, workspace: workspaceId, channel: channelId, owner: owner, revision: revision + 1,
+                                 createdAt: prior?["created_at"] ?? .string(now), timestamp: now, actor: actor)
+            revisions[id] = String(revision + 1)
+            checkpoints += rows["goal_checkpoints"] ?? []
+            associations += rows["goal_associations"] ?? []
+            for table in ["goals", "goal_checkpoints", "goal_associations"] {
+                let old = (before.tables[table] ?? []).filter { table == "goals" ? $0["id"] == .string(id) : $0["goal_id"] == .string(id) }
+                let next = rows[table] ?? []
+                for row in next {
+                    let existing = old.first { $0["id"] == row["id"] }
+                    var data = Self.omit(row, ["id", "workspace_id", "channel_id", "revision"])
+                    var op = JSONValue.object([("kind", .string(existing == nil ? "insert" : "update")), ("table", .string(table)), ("id", row["id"]!)])
+                    if let existing {
+                        op = op.setting("expected_revision", .number(try GoalsRelationalRows.revision(existing)))
+                        data = Self.omit(data, ["created_at"] + (table == "goals" ? [] : ["goal_id"]))
+                    }
+                    operations.append(op.setting("data", data))
                 }
-                operations.append(op.setting("data", data))
+                for row in old where !next.contains(where: { $0["id"] == row["id"] }) {
+                    operations.append(.object([("kind", .string("delete")), ("table", .string(table)), ("id", row["id"]!),
+                        ("expected_revision", .number(try GoalsRelationalRows.revision(row)))]))
+                }
             }
-            for row in old where !next.contains(where: { $0["id"] == row["id"] }) {
-                operations.append(.object([("kind", .string("delete")), ("table", .string(table)), ("id", row["id"]!),
-                    ("expected_revision", .number(try GoalsRelationalRows.revision(row)))]))
-            }
-        }
-        let historyId = id + ":v:" + String(revision + 1)
-        for (current, history) in [("goals", "goal_history"), ("goal_checkpoints", "goal_checkpoint_history"), ("goal_associations", "goal_association_history")] {
-            for row in rows[current] ?? [] {
-                var data = Self.omit(row, ["id", "workspace_id", "channel_id", "revision", "created_at"])
-                    .setting("content_revision", .int(revision + 1))
-                let historyRowId: String
-                if current == "goals" { data = data.setting("goal_id", .string(id)); historyRowId = historyId }
-                else { data = data.setting("history_id", .string(historyId)); historyRowId = historyId + String(row["id"]!.stringValue!.dropFirst(id.count)) }
-                operations.append(.object([("kind", .string("insert")), ("table", .string(history)), ("id", .string(historyRowId)), ("data", data)]))
+            let historyId = id + ":v:" + String(revision + 1)
+            for (current, history) in [("goals", "goal_history"), ("goal_checkpoints", "goal_checkpoint_history"), ("goal_associations", "goal_association_history")] {
+                for row in rows[current] ?? [] {
+                    var data = Self.omit(row, ["id", "workspace_id", "channel_id", "revision", "created_at"])
+                        .setting("content_revision", .int(revision + 1))
+                    let historyRowId: String
+                    if current == "goals" { data = data.setting("goal_id", .string(id)); historyRowId = historyId }
+                    else { data = data.setting("history_id", .string(historyId)); historyRowId = historyId + String(row["id"]!.stringValue!.dropFirst(id.count)) }
+                    operations.append(.object([("kind", .string("insert")), ("table", .string(history)), ("id", .string(historyRowId)), ("data", data)]))
+                }
             }
         }
         let body = JSONValue.object([("version", .int(1)), ("operation_id", .string(operationId)), ("channel_id", .string(channelId)), ("operations", .array(operations))])
+        guard operations.count <= 3000, body.serialized().count <= 4_000_000 else { throw GoalError.invalid("Goal transaction exceeds limits.") }
         if let cache {
             let bytes = body.serialized()
             try await cache.save(pendingSlot, bytes)
@@ -148,8 +168,9 @@ public struct GoalsRelationalRepository: Sendable {
         var result: JSONValue?
         for attempt in 0..<2 {
             do { result = try await request("batch", body); break }
-            catch TowerError.http(let status, let code, _) where status == 409 && code == "row_conflict" {
+            catch TowerError.http(let status, let code, _) where status == 409 || [400, 403, 422].contains(status) {
                 try await cache?.save(pendingSlot, JSONValue.null.serialized())
+                guard status == 409 else { throw TowerError.http(status: status, code: code, stage: "Goals") }
                 throw GoalError.conflict("This goal changed elsewhere. Reload before saving again.")
             }
             catch is CancellationError { throw CancellationError() }
@@ -158,11 +179,13 @@ public struct GoalsRelationalRepository: Sendable {
         guard result?["version"] == .int(1), result?["operation_id"] == .string(operationId),
               let results = result?["results"]?.arrayValue, results.count == operations.count else { throw GoalsRelationalRows.invalid }
         let returned = results.filter { $0["table"] == .string("goals") }.compactMap { $0["row"] }
-        guard returned.count == 1, returned.first?["id"] == .string(id),
-              try GoalsRelationalRows.revision(returned[0]) == String(revision + 1) else { throw GoalsRelationalRows.invalid }
+        let saved = try GoalsRelationalRows(goals: returned, checkpoints: checkpoints, associations: associations)
+            .documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
+        guard saved.count == changes.count, saved.allSatisfy({ revisions[$0.id] == $0.versionId }) else {
+            throw GoalsRelationalRows.invalid
+        }
         try await cache?.save(pendingSlot, JSONValue.null.serialized())
-        return try GoalsRelationalRows(goals: returned, checkpoints: rows["goal_checkpoints"]!, associations: rows["goal_associations"]!)
-            .documents(workspaceId: workspaceId, channelId: channelId, owner: owner)[0]
+        return saved
     }
 
     private var pendingSlot: String { "goals-pending:" + channelId }
@@ -174,8 +197,9 @@ public struct GoalsRelationalRepository: Sendable {
         guard body["channel_id"] == .string(channelId), body["version"] == .int(1), let operation = body["operation_id"]?.stringValue else { throw GoalsRelationalRows.invalid }
         let result: JSONValue
         do { result = try await request("batch", body) }
-        catch TowerError.http(let status, let code, _) where status == 409 && code == "row_conflict" {
+        catch TowerError.http(let status, let code, _) where status == 409 || [400, 403, 422].contains(status) {
             try await cache?.save(pendingSlot, JSONValue.null.serialized())
+            guard status == 409 else { throw TowerError.http(status: status, code: code, stage: "Goals") }
             throw GoalError.conflict("The pending save conflicted with a newer change. Refresh before saving again.")
         }
         guard result["version"] == .int(1), result["operation_id"] == .string(operation) else { throw GoalsRelationalRows.invalid }

@@ -176,6 +176,37 @@ public struct GoalsService: Sendable {
         return try await api.readGoal(workspaceId: workspaceId, appNpub: appNpub, file: file)
     }
 
+    public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String) async throws -> [GoalDocument] {
+        try await mutations.run {
+            try await requireSigner()
+            let source: (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)?
+            if let known = baseline.first(where: { $0.file.channelId == channelId && $0.storage == .relational }) {
+                source = try await referenceRepository(known.id)
+            } else {
+                source = try await relational(channelId: channelId)
+            }
+            guard let (repository, snapshot) = source, repository.channelId == channelId else {
+                throw GoalError.invalid("Goal Tree requires active relational storage.")
+            }
+            let current = try snapshot.documents(workspaceId: workspaceId, channelId: channelId, owner: repository.owner)
+            for (id, goal) in edits {
+                let old = baseline.first { $0.id == id }
+                let head = current.first { $0.id == id }
+                guard old?.versionId == head?.versionId,
+                      old == nil || (old?.storage == .relational && old?.file.channelId == channelId && old?.file.workspaceId == workspaceId)
+                else { throw GoalError.conflict("Goals changed elsewhere. Reload before saving.") }
+                try await verifyAddedReferences(before: head?.goal ?? Goal(name: "", description: ""), after: goal)
+            }
+            let saved = try await repository.saveBatch(edits, before: snapshot, actor: viewer)
+            if var local = await cached(), case .ready(let channel, _) = local.space, channel.id == channelId {
+                let ids = Set(saved.map(\.id))
+                local.goals = (local.goals.filter { !ids.contains($0.id) } + saved).sorted(by: Self.order)
+                await remember(local, storage: .relational)
+            }
+            return saved
+        }
+    }
+
     public func create(_ goal: Goal, channelId: String) async throws -> GoalDocument {
         try await mutations.run { try await performCreate(goal, channelId: channelId) }
     }
@@ -187,6 +218,7 @@ public struct GoalsService: Sendable {
             let document = try await repository.save(goal: goal, id: UUID().uuidString.lowercased(), before: current, actor: viewer)
             await remember(document); return document
         }
+        guard goal.extra[GoalTree.key] == nil else { throw GoalError.invalid("Goal Tree requires active relational storage.") }
         let document = try await api.createGoal(workspaceId: workspaceId, appNpub: appNpub, channelId: channelId, goal: goal)
         await remember(document); return document
     }
