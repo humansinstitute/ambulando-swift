@@ -119,6 +119,9 @@ final class AppModel {
             fipsTransport.setUnlocked(isUnlocked)
             #endif
             if !isUnlocked || identity.npub != oldValue.npub {
+                #if os(macOS)
+                clearSites()
+                #endif
                 cancelFreshCoreConnection()
                 cancelPendingTowerSelection()
                 chiefOfStaffModels.values.forEach { $0.clearDerivedState() }
@@ -144,6 +147,9 @@ final class AppModel {
     /// The in-app browser (full-screen tabs with `window.nostr`); see `BrowserModel`.
     var dailyMetricsPlacementRevision = 0
     @ObservationIgnored let browser = BrowserModel()
+    #if os(macOS)
+    @ObservationIgnored let publicSites = MacPublicSites()
+    #endif
     /// Why an existing identity cannot be opened (sealed while the iPhone is locked, or a damaged file).
     private(set) var vaultProblem: VaultReadProblem?
     private(set) var connection: ConnectionRecord? {
@@ -1055,6 +1061,9 @@ final class AppModel {
     }
 
     func disconnect() async {
+        #if os(macOS)
+        clearSites()
+        #endif
         #if os(macOS) || os(iOS)
         fipsTransport.revoke(connection?.origin)
         #endif
@@ -1809,7 +1818,7 @@ extension AppModel {
         } catch { notice = "Could not save document opening mode: \(error.localizedDescription)" }
     }
 
-    private var currentSigner: String? {
+    var currentSigner: String? {
         switch identity {
         case .unlocked(let npub), .locked(let npub): return npub
         default: return connection?.signerNpub

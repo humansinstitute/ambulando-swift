@@ -33,6 +33,9 @@ struct MacWorkspaceShell: View {
             .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         }
         .background(MacBackMonitor(model: model))
+        .sheet(item: Binding(get: { model.publicSites.request }, set: { model.publicSites.request = $0 })) {
+            SiteManager(request: $0)
+        }
         .environment(\.openURL, OpenURLAction { model.handleAppLink($0) })
         .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         .onChange(of: model.browser.presentationRequest) { _, _ in openWindow(id: MacWindow.browser) }

@@ -73,3 +73,57 @@ fallback checks workspace and channel membership, file and revision identity,
 and video MIME type, and loads MP4, M4V or QuickTime originals up to 100 MiB
 with an exact length and SHA-256 check. A missing submitted revision never
 silently switches playback to a different cut.
+
+## Mac public static sites (build 348)
+
+In Apps, choose Manage apps → Add public site. Paste the signed JSON event from
+the publisher, verify its full key through an independent channel and review the
+workspace before downloading. A valid signature proves control of that key.
+It cannot establish that a publisher represents a particular business.
+
+The Mac supports a static subset of [NIP-5A](https://github.com/nostr-protocol/nips/blob/master/5A.md).
+Named sites use the signed site identifier. Root sites use the local label
+`root`. A chat link such as `https://inventory.ambulando/` looks up installed
+sites in the current workspace. Multiple matches require a choice. Unknown names
+open the same signed-event review. The address bar refuses reserved names.
+There is no public directory lookup or automatic relay subscription.
+
+PublicSiteStore keeps signed manifests and content-addressed files in local
+Application Support. Installation identity includes WorkspaceBoundary.id, author,
+kind and site. This device-local public cache does not enter the workspace outbox.
+Only an approved installation fetches public hashes from nostr.download. No
+publisher-supplied URL, private reference, account credential or workspace ID
+belongs in that request. The viewer uses an ephemeral WebKit store and a custom
+scheme. Scripts, forms, network access and the browser signer are unavailable.
+
+Updates require a newer signed event for that identity. Equal event IDs can
+repair missing files. Per-file and total limits are 8 and 32 MiB respectively.
+New installations and updates require a manifest dated within 30 days.
+A complete download and isolated page load precede atomic manifest replacement. The timestamp check
+prevents regression against the local version. It does not discover the newest
+relay event or prove authorization for private code. Automatic startup rollback
+and private releases are unsupported.
+
+### Integration boundaries
+
+The [Suite board v7](https://pale-log-tank.rick.runwingman.com/artifacts/Wingman_Suite/wingman-suite-arch/v7/)
+places user approvals in the client, agent execution in Autopilot and shared
+authority in NStack. Mac workspace data follows SyncEngine, SQLite observation
+and SwiftUI. Public site installation is a local user action with a separate
+download and no workspace replication.
+
+| Capability | Source | Deployment and positive check | Rejection or remaining check |
+| --- | --- | --- | --- |
+| Chat and Apps | AppModel+Surfaces, ToolboxViews, BrowserModel | Mac 348 local lookup and tab reuse | BrowserPolicy rejects reserved HTTPS hosts |
+| Public acquisition | PublicNSite, MacPublicSites | Signed event input and Blossom by digest, service version unknown | Reject bad signatures, traversal, hash mismatch and older releases |
+| Private objects and descriptors | WorkAPI.storageContent, FileNappletTrust | Existing File paths only | No verified Inventory descriptor binding or unauthorized object test |
+| Provisioning and user sessions | NStack app-db-native-v1 and app-rows-v1 source contracts | Deployment and Inventory registration unverified | Need exact workspace binding, retry behavior and cross-account denial |
+| Stock ACL, revision and revocation | InventoryJourneyTests test double only | No live Inventory SKU or scoped session established | Require independent server denial, challenge consumption, stale writes and revocation checks |
+
+For a running Mac smoke check, use the AmbulandoMacTest scheme with a signed
+public sample in AMBULANDO_PUBLIC_MANIFEST and launch the Test executable with
+`-AmbulandoUITestFixture -AmbulandoMacThreadRegression -AmbulandoMacNSiteCheck`.
+Use a small site with a titled index and all assets on the supported host.
+The check downloads public files and uses a disposable fixture workspace.
+InventoryJourneyTests models native approval decisions with test-only inputs.
+It does not implement production consent UI or a private backend contract.

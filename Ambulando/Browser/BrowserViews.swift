@@ -115,6 +115,14 @@ struct BrowserView: View {
                 .font(.amb(.subheadline))
                 .onSubmit {
                     guard let tab = browser.selected else { return }
+                    #if os(macOS)
+                    let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let url = URL(string: raw.contains("://") ? raw : "https://" + raw), NSiteAddress.reserved(url) {
+                        tab.refusal = NSiteAddress.recovery
+                        editing = false
+                        return
+                    }
+                    #endif
                     if browser.go(address, in: tab) { editing = false }
                 }
                 .onChange(of: editing) { _, on in
@@ -193,6 +201,11 @@ struct BrowserView: View {
     }
 
     private var hostLabel: String {
+        #if os(macOS)
+        if let site = browser.selected?.viewer?.site {
+            return "\(site.alias).ambulando · \(site.event.pubkey.prefix(12))"
+        }
+        #endif
         guard let url = browser.selected?.url, url.scheme != "about" else { return "" }
         return url.host ?? url.absoluteString
     }

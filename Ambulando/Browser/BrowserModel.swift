@@ -17,6 +17,9 @@ final class BrowserTab: Identifiable {
     var progress = 0.0
     /// The last navigation the browser refused, shown above the page until the next page loads.
     var refusal: String?
+    #if os(macOS)
+    var viewer: SiteViewer?
+    #endif
     /// Bumped on every main-frame commit; `window.nostr` requests are bound to the document that made them.
     @ObservationIgnored var documentId: UInt64 = 0
     /// The committed page's HTTPS origin (nil for `about:blank` and anything not HTTPS).
@@ -77,6 +80,7 @@ final class BrowserModel {
     #if os(macOS)
     /// A URL request must raise the browser even when its window is already open behind chat.
     private(set) var presentationRequest = 0
+    private(set) var reservedFilterReady = false
     #endif
     var presented = false {
         didSet {
@@ -131,6 +135,15 @@ final class BrowserModel {
 
     /// Connects the broker to the identity. Called once the store and signer exist.
     func configure(store: LocalStore, signer: @escaping @Sendable () async -> IdentityService?, locked: Bool) async {
+        #if os(macOS)
+        if !reservedFilterReady {
+            let rules = #"[{"trigger":{"url-filter":"^[a-z]+://[^/]*[.]ambulando[.]*[:/]"},"action":{"type":"block"}},{"trigger":{"url-filter":"^[a-z]+://ambulando[.]*[:/]"},"action":{"type":"block"}}]"#
+            if let filter = try? await WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "reserved-hosts-v2", encodedContentRuleList: rules) {
+                controller().add(filter)
+                reservedFilterReady = true
+            }
+        }
+        #endif
         await flushPermissionWrites()
         let saved = (try? await store.reader.state(Self.sitesStateKey)).flatMap { $0.data(using: .utf8) }
             .flatMap { try? JSONDecoder().decode([String: NIP07SitePermission].self, from: $0) } ?? [:]
@@ -294,6 +307,9 @@ final class BrowserModel {
     /// The page menu's **Open in Safari**: hands the address to the system's browser. It does not go through `openURL`,
     /// which inside the app opens an in-app tab (the default for links), so the choice here is always explicit.
     func openInSystemBrowser(_ url: URL) {
+        #if os(macOS)
+        guard !NSiteAddress.reserved(url) else { return }
+        #endif
         guard url.scheme?.lowercased() == "https" else { return }
         #if os(iOS)
         UIApplication.shared.open(url)
@@ -350,6 +366,13 @@ final class BrowserModel {
     /// Loads an address typed in the address field. Returns false if it is not one the browser opens.
     @discardableResult
     func go(_ text: String, in tab: BrowserTab) -> Bool {
+        #if os(macOS)
+        if tab.viewer != nil {
+            guard let url = BrowserURLPolicy.typedAddress(text) else { tab.refusal = NSiteAddress.recovery; return false }
+            open(url)
+            return true
+        }
+        #endif
         guard let url = BrowserURLPolicy.typedAddress(text) else {
             tab.refusal = "Enter an HTTPS address, for example example.com."
             return false
@@ -543,6 +566,9 @@ final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let url = action.request.url else { return .cancel }
+        #if os(macOS)
+        if model?.reservedFilterReady != true { return .cancel }
+        #endif
         let mainFrame = action.targetFrame?.isMainFrame ?? true
         // Local generated files are downloads only, bound to their HTTPS creator. They never become signed pages.
         if mainFrame, ["blob", "data"].contains(url.scheme?.lowercased() ?? "") {

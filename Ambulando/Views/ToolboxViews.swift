@@ -285,6 +285,10 @@ struct AppsView: View {
     let store: LocalStore
     @State private var launchers = LiveQuery<AppsSnapshot>(initial: AppsSnapshot())
     @State private var managing = false
+    #if os(macOS)
+    @State private var sites: [PublicNSite] = []
+    @State private var addingSite: SiteRequest?
+    #endif
     @AppStorage(AppModel.legacyScreeningPreference) private var legacyScreening = false
     @State private var ownerBoundary: String?
     @Environment(\.scenePhase) private var scenePhase
@@ -324,6 +328,13 @@ struct AppsView: View {
                         }.accessibilityIdentifier("apps.screening-room")
                     }
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
+                    #if os(macOS)
+                    ForEach(sites.filter { $0.scope == currentBoundary && permitted }) { site in
+                        Button { if canLaunch { model.openSite(site) } } label: {
+                            AppCard(title: site.alias, subtitle: "Public site · " + site.event.pubkey.prefix(12), symbol: "globe")
+                        }.accessibilityIdentifier("apps.site.\(site.id)")
+                    }
+                    #endif
                     ForEach(snapshot.apps) { app in
                         Button { if canLaunch, let url = app.safeLaunchURL { model.browser.launch(url) } } label: {
                             AppCard(title: app.title, subtitle: app.safeLaunchURL == nil ? "Secure launch URL unavailable" : (app.description ?? "Web app"), sources: app.logoCandidates, workspace: workspace)
@@ -367,9 +378,26 @@ struct AppsView: View {
         .background(Amb.canvas)
         .navigationTitle("Apps")
         .accessibilityIdentifier("apps.hub")
+        #if os(macOS)
+        .task(id: [model.siteScope ?? "", String(model.publicSites.revision)]) {
+            guard let scope = model.siteScope else { sites = []; return }
+            let saved = await model.publicSites.store.list(scope: scope)
+            if !Task.isCancelled && scope == model.siteScope { sites = saved }
+        }
+        #endif
         .sheet(isPresented: $managing) {
             NavigationStack {
                 ToolboxView(workspace: workspace, store: store)
+                    #if os(macOS)
+                    .toolbar {
+                        Button("Add public site") {
+                            if let scope = model.siteScope {
+                                addingSite = SiteRequest(scope: scope, alias: "", candidates: [])
+                            }
+                        }
+                    }
+                    .sheet(item: $addingSite) { SiteManager(request: $0) }
+                    #endif
                     .disabled(!permitted)
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { managing = false } } }
                     .navigationDestination(for: WorkRoute.self) { WorkDestination(route: $0) }

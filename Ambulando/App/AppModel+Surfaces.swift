@@ -270,6 +270,9 @@ extension AppModel {
     }
     /// Existing internal link handling only; this does not register an OS universal-link domain.
     func handleAppLink(_ url: URL) -> OpenURLAction.Result {
+        #if os(macOS)
+        if NSiteAddress.reserved(url) { resolveSite(url); return .handled }
+        #endif
         if url.path == "/flight-deck", let parts = URLComponents(url:url,resolvingAgainstBaseURL:false),
            parts.queryItems?.contains(where:{ $0.name == "nappletFile" }) == true {
             guard let workspace = selectedWorkspace, let c = connection else { return .handled }

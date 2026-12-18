@@ -15,6 +15,9 @@ public enum BrowserURLPolicy {
     static let knownSchemes: Set<String> = externalSchemes.union(frameSchemes).union(["http", "file", "javascript", "ftp", "ws", "wss", "storage"])
 
     public static func decide(_ url: URL, mainFrame: Bool) -> Decision {
+        #if os(macOS)
+        if NSiteAddress.reserved(url) || url.host(percentEncoded: true)?.contains("%") == true { return .refuse(NSiteAddress.recovery) }
+        #endif
         let scheme = url.scheme?.lowercased() ?? ""
         if scheme == "https" {
             return httpsProblem(url).map(Decision.refuse) ?? .load
@@ -33,6 +36,9 @@ public enum BrowserURLPolicy {
             return "This address has no host."
         }
         if components.user != nil || components.password != nil { return "Addresses with a user name or password are not opened." }
+        #if os(macOS)
+        if NSiteAddress.reserved(url) || url.host(percentEncoded: true)?.contains("%") == true { return NSiteAddress.recovery }
+        #endif
         if FipsEndpoint.isProtected(url) { return "FIPS addresses are not available in the in-app browser." }
         return nil
     }
@@ -46,6 +52,9 @@ public enum BrowserURLPolicy {
     /// The origin string for WebKit's `WKSecurityOrigin` parts (port 0 means the scheme's default).
     public static func origin(scheme: String, host: String, port: Int) -> String? {
         guard scheme.lowercased() == "https", !host.isEmpty else { return nil }
+        #if os(macOS)
+        if let address = URL(string: "https://" + host), NSiteAddress.reserved(address) { return nil }
+        #endif
         let base = "https://\(host.lowercased())"
         return port == 0 || port == 443 ? base : "\(base):\(port)"
     }

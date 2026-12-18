@@ -32,6 +32,7 @@ struct AmbulandoMacApp: App {
     private var normalContent: some View {
         RootView()
             .background(MacMainWindowCloseGuard(model: delegate.model))
+            .onChange(of: delegate.model.siteScope) { _, _ in delegate.model.clearSites() }
             .appTextSize()
             .environment(delegate.model)
             .environment(delegate.ui)
