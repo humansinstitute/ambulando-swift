@@ -1,5 +1,25 @@
   import Foundation
 
+  public struct RoutinePreflightError: LocalizedError, Sendable {
+    public enum Check: Sendable { case binding, assignment }
+    public let check: Check
+    public let status: Int
+
+    public var errorDescription: String? {
+      let name = check == .binding ? "the assigned device" : "the current assignment"
+      let advice: String
+      switch status {
+      case 401: advice = "Check your sign-in."
+      case 403 where check == .binding:
+        advice = "Check channel access for your account and the assigned device in Devices."
+      case 403: advice = "Check your access to the Routine’s channel."
+      case 500...599: advice = "Check service availability."
+      default: advice = "Refresh Routines and review the assignment."
+      }
+      return "Run did not start. Could not verify \(name) (HTTP \(status)). \(advice)"
+    }
+  }
+
   enum RoutineAssignment {
     static func identity(assigning: Bool, head: CoreJSON?, version: String) throws -> (decision: String, grant: String) {
       if assigning { return (UUID().uuidString.lowercased(), version) }
@@ -361,7 +381,17 @@
         try await verifyRoutines(tables)
         func exchange(_ fields: [String: CoreJSON]) async throws -> CoreJSON {
           let response = try await routinePost(CoreJSON.object(["intent": .object(fields)]).canonicalData())
-          guard response.status == 200 else { throw FreshCoreError("routine_ledger_unavailable") }
+          guard response.status == 200 else {
+            // Only read-only launch checks can guarantee that dispatch has not occurred.
+            if !assigning {
+              switch fields["action"]?.text {
+              case "binding": throw RoutinePreflightError(check: .binding, status: response.status)
+              case "inspect": throw RoutinePreflightError(check: .assignment, status: response.status)
+              default: break
+              }
+            }
+            throw FreshCoreError("routine_ledger_unavailable")
+          }
           return try CoreJSON.parse(response.body)
         }
         let members = try await TowerAPI(client: client).members(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub)

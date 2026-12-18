@@ -88,6 +88,21 @@ remain in history. No local schedule change revokes a server binding.
    If unconfirmed, check history before retrying. A second manual launch
    is a new request. A failed or expired claim needs custodian reconciliation.
 
+## When a Test run stops before launch
+
+From Mac build 337, **Run did not start** with an HTTP status identifies
+which server check failed. The Mac checks the assigned device first and
+then the current assignment, including checks for child Routines. A failure
+here can appear in local history even though the Mac never sent this attempt
+to the execution host.
+
+For a device check returning 403, verify your own channel access and the
+device’s group access to that channel. For an assignment check returning
+403, verify your account’s channel access. For a 5xx response, check service
+availability. Keep the source ID, failed check and HTTP status for support.
+Older builds showed only `routine_ledger_unavailable` for either failure
+during Test run. Avoid running a real Routine just to collect diagnostics.
+
 ## Moving a Routine
 
 Select **Edit Routine**, choose a Scope, then choose a Channel in that scope.

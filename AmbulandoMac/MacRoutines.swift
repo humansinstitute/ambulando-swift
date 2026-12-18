@@ -1382,10 +1382,12 @@ private struct RoutineRunPanel: View {
         } else {
           let code = (error as? FreshCoreError)?.code ?? error.localizedDescription
           let failure: String
-          switch code {
-          case "routine_paused":
+          switch (error, code) {
+          case (let preflight as RoutinePreflightError, _):
+            failure = preflight.localizedDescription
+          case (_, "routine_paused"):
             failure = "Routine paused. Refresh and choose Enable Routine before testing. Installed schedules will resume."
-          case "edition_changed":
+          case (_, "edition_changed"):
             failure = "Could not verify the current Routine version. Refresh and review the latest version before testing."
           default:
             failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."

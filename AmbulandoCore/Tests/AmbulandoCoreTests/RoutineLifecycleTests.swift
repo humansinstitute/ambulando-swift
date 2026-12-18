@@ -17,6 +17,8 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var edition: CoreJSON?
         var assigned: CoreJSON?
         var legacyServer = false
+        var rejection: (action: String, status: Int)?
+        var actions: [String] = []
         var denyWrites = false
         var denyCancel = false
 
@@ -76,7 +78,12 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                         let device = try XCTUnwrap(edition["assigned_device_id"]?.text)
                         let version = try XCTUnwrap(edition["version_id"]?.text)
                         XCTAssertEqual(intent["channel_id"]?.text, channel)
-                        switch intent["action"]?.text {
+                        let action = try XCTUnwrap(intent["action"]?.text)
+                        actions.append(action)
+                        if let rejection, rejection.action == action {
+                            return (rejection.status, ["message": "private server detail"])
+                        }
+                        switch action {
                         case "binding":
                             return (200, ["action": "enroll", "binding_id": device, "executor_id": device,
                                 "channel_id": channel, "device_suite": "nostr-v1"])
@@ -180,6 +187,23 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(launch["decision"], server.assigned?["decision_id"])
             XCTAssertEqual(launch["grant"]?.text, edition.version)
         }
+        for (action, status) in [("binding", 403), ("inspect", 503)] {
+            server.actions = []
+            server.rejection = (action, status)
+            do {
+                _ = try await runtime.routineExecution(edition, assigning: false, validate: validate)
+                XCTFail("returned launch authority after a failed check")
+            } catch let error as RoutinePreflightError {
+                XCTAssertEqual(error.check, action == "binding" ? .binding : .assignment)
+                XCTAssertEqual(error.status, status)
+                XCTAssertTrue(error.localizedDescription.contains("Run did not start"))
+                XCTAssertTrue(error.localizedDescription.contains("HTTP \(status)"))
+                XCTAssertFalse(error.localizedDescription.contains("private server detail"))
+            }
+            XCTAssertEqual(server.actions, action == "binding" ? ["binding"] : ["binding", "inspect"])
+        }
+        server.rejection = nil
+        _ = try await runtime.routineExecution(edition, assigning: false, validate: validate)
         var moving = try XCTUnwrap(library.definitions[edition.version])
         moving.channelId = UUID().uuidString.lowercased()
         let original = try await runtime.assignmentForMove(moving)
