@@ -284,9 +284,24 @@ struct SidebarContent: View {
         model.show(.chat)
     }
 
+    // Workspace pages retain the channel for return navigation, but own the selection.
+    private var activeChannelId: String? {
+        #if os(macOS)
+        if model.mode == .agents || model.mode == .toolbox { return nil }
+        if model.mode == .deck {
+            switch model.deckPath.first {
+            case .personalInbox, .workspaceGoals, .loops, .chiefOfStaffTopics: return nil
+            default: break
+            }
+        }
+        #endif
+        return model.context.channelId
+    }
+
     var body: some View {
         let nav = model.navigation.value
         let context = model.context
+        let activeChannel = activeChannelId
         let valid = nav.workspaceId == model.selectedWorkspace?.id
         let groups = valid ? nav.groups : []
         let scopes = groups.filter { !$0.isDirectMessages }
@@ -348,7 +363,7 @@ struct SidebarContent: View {
                         SidebarHeading(text: "Unread & Active")
                         ForEach(unread, id: \.unreadRowId) { channel in
                             ChannelRow(channel: channel, label: nav.label(channel), unread: true,
-                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.unread")
+                                       active: activeChannel == channel.id, identifierPrefix: "sidebar.unread")
                         }
                     }
                     #if os(macOS)
@@ -399,7 +414,7 @@ struct SidebarContent: View {
                             ForEach(group.channels) { channel in
                                 HStack(spacing: 0) {
                                     ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
-                                               active: context.channelId == channel.id, identifierPrefix: "sidebar.channel")
+                                               active: activeChannel == channel.id, identifierPrefix: "sidebar.channel")
                                     // sol `.sidebar-scope-channel-menu`: Channel settings on every channel.
                                     Button { sheet = .channelSettings(channel) } label: {
                                         Image(systemName: "ellipsis").font(.amb(.caption).weight(.bold)).foregroundStyle(Amb.mutedForeground)
@@ -430,7 +445,7 @@ struct SidebarContent: View {
                         let recent = SidebarNavigation.recentDirectMessages(dms, activity: valid ? nav.conversationActivity : [:], now: clock.date)
                         ForEach(recent) { channel in
                             ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
-                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.recentDM")
+                                       active: activeChannel == channel.id, identifierPrefix: "sidebar.recentDM")
                         }
                     }
                     Button { directoryExpanded.toggle() } label: {
@@ -449,7 +464,7 @@ struct SidebarContent: View {
                         #endif
                         ForEach(matches) { channel in
                             ChannelRow(channel: channel, label: nav.label(channel), unread: nav.unread.contains(channel.id),
-                                       active: context.channelId == channel.id, identifierPrefix: "sidebar.dm")
+                                       active: activeChannel == channel.id, identifierPrefix: "sidebar.dm")
                         }
                         if dms.isEmpty { Text("No direct messages available").font(.amb(.caption)).padding(10) }
                         ForEach(groups.filter(\.isDirectMessages)) { group in
@@ -514,9 +529,20 @@ private struct ChannelRow: View {
     let unread: Bool
     let active: Bool
     let identifierPrefix: String
+    #if os(macOS)
+    @FocusState private var focused: Bool
+    #endif
+
+    private func openChannel() {
+        #if os(macOS)
+        // A plain button click otherwise leaves keyboard focus on the previous shortcut.
+        focused = true
+        #endif
+        model.chooseInSidebar(WorkContext(scopeId: channel.scopeId, channelId: channel.id))
+    }
 
     var body: some View {
-        Button { model.chooseInSidebar(WorkContext(scopeId: channel.scopeId, channelId: channel.id)) } label: {
+        Button(action: openChannel) {
             HStack(spacing: 6) {
                 if SidebarNavigation.isDirectMessageChannel(channel) {
                     Image(systemName: "person.2").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground).frame(width: 14)
@@ -535,6 +561,12 @@ private struct ChannelRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .focusable()
+        .focused($focused)
+        .onKeyPress(.space) { openChannel(); return .handled }
+        .onKeyPress(.return) { openChannel(); return .handled }
+        #endif
         .accessibilityLabel(label + (unread ? ", unread" : ""))
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier("\(identifierPrefix).\(label)")

@@ -25,6 +25,10 @@ extension MacThreadRegression {
         guard let appWindow = NSApp.windows.first(where: { find($0, "fixture.banner") != nil }) else {
             throw Failure(description: "Production shell window required for Solo destination check")
         }
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacSidebarSelectionCheck") {
+            try await sidebarSelectionCheck(model)
+            return
+        }
         let originalSize = appWindow.contentView!.bounds.size
         defer { appWindow.setContentSize(originalSize) }
         model.sidebarOpen = true; await settle()
@@ -274,6 +278,52 @@ extension MacThreadRegression {
         } else { print("SIDEBAR_LIMITATION no enabled second workspace available for UI switch check") }
         print("SIDEBAR_PASS production sidebar: fixed rows, default collapsed, accordion open/close, independent DM directory, Routines/Topics routes, 240px width/600px height at 200% text. Synthetic sample records only; live Solo DM/ACL checks remain field review.")
     }
+    private static func sidebarSelectionCheck(_ model: AppModel) async throws {
+        model.selectWorkspace(FixtureTower.studio)
+        await settle()
+        guard let store = model.store, let workspace = model.selectedWorkspace,
+              let channel = model.navigation.value.channel(FixtureTower.generalChannel) else {
+            throw Failure(description: "Missing sample channel")
+        }
+        _ = try await store.writer.upsertViewStates(workspaceId: workspace.id, [
+            ViewStateRecord(workspaceId: workspace.id, resourceType: .thread, resourceId: UUID().uuidString.lowercased(),
+                            scopeId: channel.scopeId, channelId: channel.id, activityVersion: 1,
+                            viewedActivityVersion: 0, rowVersion: 1, updatedAt: "2026-12-03T00:00:00Z")
+        ])
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 280, height: 720),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: SidebarContent().background(Amb.card).environment(model).environment(MacUI()).appTextSize())
+        host.sizingOptions = []
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        let unread = "sidebar.unread." + model.navigation.value.label(channel)
+        try await waitFor(window, unread, "Unread channel")
+        let destination = WorkContext(scopeId: channel.scopeId, channelId: channel.id)
+        for row in ["agents", "chiefOfStaff.dm", "home", "inbox", "goals", "loops", "apps", "chiefOfStaff.topics", "self"] {
+            try click(window, "sidebar." + row)
+            await settle()
+            try snapshot(window, model: model, name: "before-" + row)
+            try click(window, unread)
+            await settle()
+            try require(model.context == destination && model.mode == .deck && model.deckPath.isEmpty, "Channel after " + row)
+            try require(model.navigation.value.unread.contains(channel.id), "Selection preserves unread activity")
+            try snapshot(window, model: model, name: "after-" + row)
+            let requests = model.deckInboxRequests
+            try postKey(window, key: " ", code: 49, modifiers: [])
+            await settle()
+            try require(model.deckInboxRequests == requests + 1 && model.context == destination && model.mode == .deck &&
+                        model.deckPath.isEmpty, "Space activates the channel once after " + row)
+        }
+        window.makeFirstResponder(nil)
+        window.selectNextKeyView(nil)
+        await settle()
+        try postKey(window, key: "\r", code: 36, modifiers: [])
+        await settle()
+        try require(model.workspaceHomeSelected, "Return activates keyboard-focused Home")
+        print("SIDEBAR_SELECTION_PASS fixed shortcuts, unread channel, Space and Return")
+    }
+
     /// Focused production-sidebar check; keeps unrelated Home/Topics setup out of navigation request evidence.
     static func selfDeckCheck(_ window: NSWindow, appWindow: NSWindow, model: AppModel) async throws {
         guard Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test",
