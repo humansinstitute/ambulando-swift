@@ -382,21 +382,6 @@ enum MacFileTable {
     }
 }
 
-/// The Files toolbar: search, sort and group, as Tasks'.
-struct MacFileListControls: View {
-    @Binding var search: String
-    @Binding var sort: MacFileSort
-    @Binding var grouping: MacFileGrouping
-
-    var body: some View {
-        HStack(spacing: Amb.Space.md) {
-            AmbTableSearchField(prompt: "Search files", text: $search, identifier: "files.search")
-            AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacFileSort.allCases, label: \.label, selection: $sort, identifier: "files.sort")
-            AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacFileGrouping.allCases, label: \.label, selection: $grouping, identifier: "files.group")
-        }
-    }
-}
-
 /// A small type badge before a file's name ("PNG", "CSV"), in place of a coloured icon.
 struct FileBadge: View {
     let text: String

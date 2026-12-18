@@ -68,16 +68,19 @@ struct FilesView: View {
     private var macTable: some View {
         VStack(spacing: 0) {
             ListHeaderBar {
-                MacFileListControls(search: $search, sort: sortBinding, grouping: groupBinding)
-                Spacer()
-                Button { uploading = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)) }
-                    .accessibilityLabel("Upload").accessibilityIdentifier("files.upload")
+                MacChannelToolbar(prompt: "Search files", search: $search, identifier: "files.search") {
+                    AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacFileSort.allCases, label: \.label, selection: sortBinding, identifier: "files.sort")
+                    AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacFileGrouping.allCases, label: \.label, selection: groupBinding, identifier: "files.group")
+                } action: {
+                    Button { uploading = true } label: { ChannelActionLabel(title: "Upload file", symbol: "arrow.up") }
+                        .buttonStyle(.plain).accessibilityLabel("Upload file").accessibilityIdentifier("files.upload")
+                }
             }
             MacFileList(workspace: workspace, snapshot: snapshot.value, search: search, sort: sortBinding.wrappedValue,
                         grouping: groupBinding.wrappedValue, sortBinding: sortBinding)
                 .overlay {
                     if snapshot.loaded && snapshot.value.groups.isEmpty && snapshot.value.uploads.isEmpty {
-                        EmptyNote(title: "No files", systemImage: "folder", detail: model.isUnlocked ? "Files in this scope appear here. Click + to upload." : "Unlock to load files.")
+                        EmptyNote(title: "No files", systemImage: "folder", detail: model.isUnlocked ? "Files in this scope appear here. Click Upload file." : "Unlock to load files.")
                     }
                 }
         }

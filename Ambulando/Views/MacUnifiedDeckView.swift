@@ -207,7 +207,7 @@ struct MacUnifiedDeckView: View {
             if isWorkspaceDeck {
                 workspaceActivityBar(wide: wide)
             } else {
-                channelActivityBar(wide: wide)
+                channelActivityBar()
                     .disabled(selection?.running == true)
                 if let selection {
                     selectionBar(selection, rows: projection.rows.map(\.item) + (showDismissed ? dismissedRows : []), actions: actions)
@@ -379,60 +379,27 @@ struct MacUnifiedDeckView: View {
     }
 
     @ViewBuilder
-    private func channelActivityBar(wide: Bool) -> some View {
+    private func channelActivityBar() -> some View {
         let nav = model.navigation.value
         let placeholder: String = {
             if let ch = nav.channel(model.context.channelId) { return "Search #\(nav.label(ch))" }
             if let sc = nav.scope(model.context.scopeId) { return "Search \(sc.name)" }
             return "Search activity"
         }()
-        VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    inlineSearchField(placeholder: placeholder)
-                        .frame(minWidth: 160, maxWidth: 260)
-                    filterDropdownButton
-                    Spacer(minLength: 4)
-                    scopeSegmentControl
-                    newThreadPrimaryButton
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        inlineSearchField(placeholder: placeholder)
-                        newThreadPrimaryButton
-                    }
-                    HStack(spacing: 8) {
-                        filterDropdownButton
-                        Spacer(minLength: 4)
-                        scopeSegmentControl
-                    }
-                }
-            }
+        MacChannelToolbar(prompt: placeholder, search: deckSearch, identifier: "deck.inbox.search") {
+            filterDropdownButton
+            scopeSegmentControl
+        } action: {
+            Button { startNewThread() } label: { ChannelActionLabel(title: "New thread") }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.directMessageCreationScope == nil ? "New thread" : "New direct message")
+                .accessibilityIdentifier("deck.inbox.new")
         }
     }
 
     private var scopeSegmentControl: some View {
-        HStack(spacing: 2) {
-            ForEach(DeckActivity.ScopeFilter.allCases, id: \.self) { option in
-                let selected = scopeFilter == option
-                Button { scopeFilter = option } label: {
-                    Text(option.rawValue)
-                        .font(.amb(.caption).weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Amb.foreground : Amb.mutedForeground)
-                        .padding(.horizontal, 9).padding(.vertical, 5)
-                        .background(selected ? Amb.selectedFill : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("deck.scope.\(option.rawValue.lowercased())")
-            }
-        }
-        .padding(2)
-        .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl + 2, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("deck.scope.picker")
+        ChannelSegments(options: DeckActivity.ScopeFilter.allCases, selection: $scopeFilter,
+                        title: \.rawValue, identifier: "deck.scope.picker", prefix: "deck.scope.")
     }
 
     private var filterDropdownButton: some View {
@@ -448,9 +415,7 @@ struct MacUnifiedDeckView: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Amb.mutedForeground)
             }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous).stroke(Amb.deckDivider, lineWidth: 1))
+            .channelControl()
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Activity filter: \(filterSummaryTitle), \(history ? "All activity" : "Last \(DeckActivity.windowDays) days")")
@@ -537,50 +502,15 @@ struct MacUnifiedDeckView: View {
         }
     }
 
-    private func inlineSearchField(placeholder: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12))
-                .foregroundStyle(Amb.mutedForeground)
-                .accessibilityHidden(true)
-            TextField(placeholder, text: $searchDraft)
-                .textFieldStyle(.plain)
-                .font(.amb(.subheadline))
-                .foregroundStyle(Amb.foreground)
-                .onSubmit { query = searchDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .onChange(of: searchDraft) { _, next in
-                    query = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                .accessibilityLabel(placeholder)
-                .accessibilityIdentifier("deck.inbox.search")
-            if !searchDraft.isEmpty {
-                Button { searchDraft = ""; query = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Amb.mutedForeground)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous).stroke(Amb.deckDivider, lineWidth: 1))
+    private var deckSearch: Binding<String> {
+        Binding(get: { searchDraft }, set: {
+            searchDraft = $0
+            query = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        })
     }
 
-    private var newThreadPrimaryButton: some View {
-        Button { startNewThread() } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "square.and.pencil").font(.system(size: 12, weight: .semibold))
-                Text("New thread").font(.amb(.caption).weight(.semibold))
-            }
-            .foregroundStyle(Amb.primaryForeground)
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Amb.primaryButton, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(model.directMessageCreationScope == nil ? "New thread" : "New direct message")
-        .accessibilityIdentifier("deck.inbox.new")
+    private func inlineSearchField(placeholder: String) -> some View {
+        ChannelSearch(prompt: placeholder, text: deckSearch, identifier: "deck.inbox.search")
     }
 
     @ViewBuilder

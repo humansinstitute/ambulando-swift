@@ -346,22 +346,4 @@ enum MacDocTable {
         }
     }
 }
-
-/// The Docs toolbar: search, type, sort and group.
-struct MacDocListControls: View {
-    @Binding var search: String
-    @Binding var type: ArtefactType?
-    @Binding var sort: MacDocSort
-    @Binding var grouping: MacDocGrouping
-
-    var body: some View {
-        HStack(spacing: Amb.Space.md) {
-            AmbTableSearchField(prompt: "Search artefacts", text: $search, identifier: "docs.search")
-            AmbTableToolbarMenu(symbol: "line.3.horizontal.decrease", title: "Type", values: [nil] + ArtefactType.allCases.map(Optional.some),
-                                label: { $0?.label ?? "All" }, selection: $type, identifier: "artefacts.type")
-            AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacDocSort.allCases, label: \.label, selection: $sort, identifier: "docs.sort")
-            AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacDocGrouping.allCases, label: \.label, selection: $grouping, identifier: "docs.group")
-        }
-    }
-}
 #endif

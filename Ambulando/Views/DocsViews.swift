@@ -82,15 +82,20 @@ struct DocumentsView: View {
     private var macTable: some View {
         VStack(spacing: 0) {
             ListHeaderBar {
-                MacDocListControls(search: $filter, type: $type, sort: sortBinding, grouping: groupBinding)
-                Spacer()
-                Menu {
-                    Button("Document") { creating = true }
-                    Button("Whiteboard") { newType = .whiteboard }
-                    Button("HTML") { newType = .html }
-                } label: { Image(systemName: "plus.circle.fill").resizable().scaledToFit().frame(width: 22 * TextScale.shared.factor, height: 22 * TextScale.shared.factor) }
-                    .menuStyle(.button).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("New artefact").accessibilityIdentifier("docs.new")
+                MacChannelToolbar(prompt: "Search artefacts", search: $filter, identifier: "docs.search") {
+                    AmbTableToolbarMenu(symbol: "line.3.horizontal.decrease", title: "Type", values: [nil] + ArtefactType.allCases.map(Optional.some),
+                                        label: { $0?.label ?? "All" }, selection: $type, identifier: "artefacts.type")
+                    AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacDocSort.allCases, label: \.label, selection: sortBinding, identifier: "docs.sort")
+                    AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacDocGrouping.allCases, label: \.label, selection: groupBinding, identifier: "docs.group")
+                } action: {
+                    Menu {
+                        Button("Document") { creating = true }
+                        Button("Whiteboard") { newType = .whiteboard }
+                        Button("HTML") { newType = .html }
+                    } label: { ChannelActionLabel(title: "New artefact") }
+                        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                        .accessibilityLabel("New artefact").accessibilityIdentifier("docs.new")
+                }
             }
             MacDocList(workspace: workspace, snapshot: snapshot.value, search: filter, type: type, sort: sortBinding.wrappedValue,
                        grouping: groupBinding.wrappedValue, sortBinding: sortBinding)

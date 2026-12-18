@@ -331,23 +331,155 @@ struct AmbBulkBarButton: View {
     }
 }
 
-/// The toolbar's search field.
-struct AmbTableSearchField: View {
+/// Search and action stay on the first row. Measure each menu at its actual
+/// text size so resizing never swaps out the focused field or open popover.
+private struct ChannelBarLayout: Layout {
+    private let gap: CGFloat = 10
+
+    private func frames(_ proposal: ProposedViewSize, _ views: Subviews) -> [CGRect] {
+        let last = views.count - 1
+        var rects = views.map { CGRect(origin: .zero, size: $0.sizeThatFits(.unspecified)) }
+        let controls = 1..<last
+        let needed = controls.reduce(CGFloat.zero) { $0 + rects[$1].width + gap }
+        let action = rects[last].width
+        let ideal = 260 + needed + gap + action
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? ideal
+        let available = width - action - gap
+        let wrap = available - needed < 220
+        let search = max(0, min(260, available - (wrap ? 0 : needed)))
+        rects[0].size = views[0].sizeThatFits(.init(width: search, height: nil))
+        rects[last].origin.x = width - action
+        var height = max(rects[0].height, rects[last].height)
+        var x = search + gap
+        var y: CGFloat = 0
+        for index in controls {
+            if wrap && (index == 1 || x + rects[index].width > width) {
+                y = height + 8
+                x = 0
+            }
+            if views[index][TrailingSegments.self] {
+                x = (wrap ? width : available) - rects[index].width
+            }
+            rects[index].origin = CGPoint(x: x, y: y)
+            x += rects[index].width + gap
+            height = max(height, rects[index].maxY)
+        }
+        return rects
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let result = frames(proposal, subviews)
+        return CGSize(width: result.last!.maxX, height: result.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, rect) in zip(subviews, frames(.init(bounds.size), subviews)) {
+            view.place(at: CGPoint(x: bounds.minX + rect.minX, y: bounds.minY + rect.minY),
+                       proposal: .init(rect.size))
+        }
+    }
+}
+
+private struct TrailingSegments: LayoutValueKey {
+    static let defaultValue = false
+}
+
+struct MacChannelToolbar<Controls: View, Action: View>: View {
+    let prompt: String
+    @Binding var search: String
+    let identifier: String
+    @ViewBuilder var controls: () -> Controls
+    @ViewBuilder var action: () -> Action
+
+    var body: some View {
+        ChannelBarLayout {
+            ChannelSearch(prompt: prompt, text: $search, identifier: identifier)
+            controls()
+            action().fixedSize()
+        }
+    }
+}
+
+struct ChannelActionLabel: View {
+    let title: String
+    var symbol = "plus"
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+            Text(title).font(.amb(.caption).weight(.semibold))
+        }
+        .foregroundStyle(Amb.primaryForeground)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 32)
+        .background(Amb.primaryButton, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct ChannelSegments<Value: Hashable>: View {
+    let options: [Value]
+    @Binding var selection: Value
+    let title: (Value) -> String
+    let identifier: String
+    let prefix: String
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = selection == option
+                Button { selection = option } label: {
+                    Text(title(option))
+                        .font(.amb(.caption).weight(selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Amb.foreground : Amb.mutedForeground)
+                        .padding(.horizontal, 9).frame(minWidth: 44, minHeight: 28)
+                        .background(selected ? Amb.selectedFill : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title(option))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier(prefix + title(option).lowercased())
+            }
+        }
+        .padding(2)
+        .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl + 2, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(identifier)
+        .layoutValue(key: TrailingSegments.self, value: true)
+    }
+}
+
+extension View {
+    func channelControl() -> some View {
+        padding(.horizontal, 10).frame(minHeight: 32)
+            .background(Amb.muted, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous).stroke(Amb.deckDivider, lineWidth: 1))
+            .contentShape(Rectangle())
+    }
+}
+
+struct ChannelSearch: View {
     let prompt: String
     @Binding var text: String
     let identifier: String
-    var width: CGFloat = 240
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(Amb.mutedForeground).accessibilityHidden(true)
-            TextField(prompt, text: $text).textFieldStyle(.plain).accessibilityIdentifier(identifier)
+            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Amb.mutedForeground).accessibilityHidden(true)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(.amb(.subheadline))
+                .foregroundStyle(Amb.foreground).accessibilityLabel(prompt).accessibilityIdentifier(identifier)
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Amb.mutedForeground)
+                        .frame(width: 24, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
         }
-        .font(.amb(.footnote))
-        // Shrinks in a narrow window rather than pushing the toolbar wider than its pane; grows with the text size.
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .frame(minWidth: 100, idealWidth: width, maxWidth: width)
-        .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl).stroke(Amb.borderStrong))
+        .frame(maxWidth: .infinity)
+        .channelControl()
     }
 }
 
@@ -373,14 +505,16 @@ struct AmbTableToolbarMenu<Value: Hashable>: View {
                 }
             }
         } label: {
-            Group {
-                if compact {
-                    Image(systemName: symbol)
-                } else {
-                    Label { Text(title + ": " + label(selection)) } icon: { Image(systemName: symbol) }
+            HStack(spacing: 5) {
+                if compact { Image(systemName: symbol) }
+                else {
+                    Text(title).foregroundStyle(Amb.foreground)
+                    Text(label(selection)).foregroundStyle(Amb.mutedForeground)
                 }
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
             }
-            .font(.amb(.footnote).weight(.medium)).padding(.horizontal, 6).padding(.vertical, 4).contentShape(Rectangle())
+            .font(.amb(.caption).weight(.medium)).channelControl()
+            .accessibilityElement(children: .combine)
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         .foregroundStyle(Amb.secondaryForeground)

@@ -44,3 +44,23 @@ Light (`#FAFAFB` page, `#F2F2F5` briefing, `#E6E6EA` divider) and dark (`#0E0E10
   - `-AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoUITestFixture -AmbulandoFixtureInbox -AmbulandoMacDeckInboxCheck`
   - `AMBULANDO_PERF_ONLY=loading AMBULANDO_LOADING_RETAINED=1 ... -AmbulandoMacPerformanceCheck`
   - `AMBULANDO_PERF_ONLY=navigation AMBULANDO_PERF_NOAX=1 ... -AmbulandoMacPerformanceCheck`
+
+## Mac channel toolbars (build 336)
+
+Channel Deck, Chat, Tasks, Artefacts and Files use `MacChannelToolbar` in
+`AmbTable.swift`. Each view supplies its local search binding, menu and
+segment controls, and trailing action. The layout measures the controls at
+the current text size and moves secondary controls below the first row as
+the pane narrows. Workspace Home keeps its separate Latest updates header.
+
+Tasks shares its search between List and Board. Sort and Group apply to
+List. Board keeps its status columns and selection commands. Select visible
+uses the filtered board rows. New artefact opens Document, Whiteboard and
+HTML choices. Upload file opens the existing upload sheet.
+
+Run the isolated [Mac Test app](test-apps.md) with
+`-AmbulandoMacThreadRegression -AmbulandoFixtureInbox -AmbulandoMacChannelToolbarCheck`
+to check wide and narrow layouts, control bounds, layout switching and
+creation sheets. Run `-AmbulandoMacConversationInboxCheck` and
+`-AmbulandoMacUnifiedDeckCheck` separately with the fixture regression
+harness for Chat and Deck interactions.

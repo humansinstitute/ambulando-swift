@@ -151,12 +151,29 @@ struct ConversationInbox: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            ListHeaderBar {
+                MacChannelToolbar(prompt: "Search chats", search: $query, identifier: "chat.inbox.search") {
+                    ChannelSegments(options: ConversationFilter.allCases, selection: $filter, title: \.rawValue,
+                                    identifier: "chat.inbox.filter", prefix: "chat.inbox.filter.")
+                } action: {
+                    Button {
+                        model.threadCreationFromChat = true
+                        model.composingThread = true
+                    } label: { ChannelActionLabel(title: "New thread") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(model.directMessageCreationScope == nil ? "New thread" : "New direct message")
+                    .accessibilityIdentifier("chat.inbox.new")
+                }
+            }
+            #else
             // Search and filter share a row while they fit; at large text sizes the filter drops below the search
             // field. The picker title is hidden (it wrapped midword) and stays as the accessibility label.
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { inboxSearchField; inboxFilterPicker.frame(maxWidth: 240) }
                 VStack(spacing: 8) { inboxSearchField; inboxFilterPicker }
             }.padding(12)
+            #endif
             if let error = snapshot.error { SyncNote(text: error, tone: .warning) }
             ScrollView {
                 LazyVStack(spacing: 8) {
@@ -187,10 +204,6 @@ struct ConversationInbox: View {
                     .padding(.trailing, 16)
                     .padding(.bottom, 12)
             }
-            #else
-            floatingNewThreadButton
-                .padding(.trailing, 20)
-                .padding(.bottom, 20)
             #endif
         }
         .task(id: "\(model.context.encoded()):\(filter.rawValue):\(query):\(active)") { if active { start() } else { snapshot.pause() } }
@@ -206,17 +219,14 @@ struct ConversationInbox: View {
         #endif
     }
 
+    #if os(iOS)
     private var floatingNewThreadButton: some View {
         NewConversationButton {
-            #if os(macOS)
-            model.threadCreationFromChat = true
-            model.composingThread = true
-            #else
             composing = true
-            #endif
         }
         .accessibilityIdentifier("chat.inbox.new")
     }
+    #endif
 
     private func open(_ row: ConversationRow) {
         let target = ChatTarget(connectionId: connection.id, workspaceId: workspace.id, channelId: row.summary.channelId, threadId: row.id)
@@ -230,20 +240,11 @@ struct ConversationInbox: View {
         }
     }
 
+    #if os(iOS)
     private var inboxSearchField: some View {
-        #if os(macOS)
-        // The native rounded bezel has a fixed height and clips scaled text, so the field sizes from its own text.
-        TextField("Search chats", text: $query).textFieldStyle(.plain).font(.amb(.body))
-            .padding(.horizontal, Amb.Space.sm).padding(.vertical, Amb.Space.xs + Amb.Space.xxs)
-            .background(Amb.card, in: RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Amb.radiusControl, style: .continuous).stroke(Amb.borderStrong, lineWidth: 0.8))
-            .frame(minWidth: 160)
-            .accessibilityIdentifier("chat.inbox.search")
-        #else
         TextField("Search chats", text: $query).textFieldStyle(.roundedBorder)
             .frame(minWidth: 160)
             .accessibilityIdentifier("chat.inbox.search")
-        #endif
     }
 
     private var inboxFilterPicker: some View {
@@ -251,6 +252,8 @@ struct ConversationInbox: View {
             ForEach(ConversationFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }.pickerStyle(.segmented).labelsHidden().fixedSize(horizontal: false, vertical: true)
     }
+
+    #endif
 
     private func conversation(_ row: ConversationRow) -> some View {
         let summary = row.summary

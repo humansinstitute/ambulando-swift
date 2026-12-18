@@ -45,9 +45,13 @@ enum MacTaskTable {
         }
     }
 
-    static func groups(_ snapshot: TasksSnapshot, query: String, sort: MacTaskSort, grouping: MacTaskGrouping, me: String?) -> [MacTaskGroup] {
+    static func filtered(_ snapshot: TasksSnapshot, query: String, me: String?) -> [TaskRow] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let rows = q.isEmpty ? snapshot.rows : snapshot.rows.filter { matches($0, query: q, snapshot: snapshot, me: me) }
+        return q.isEmpty ? snapshot.rows : snapshot.rows.filter { matches($0, query: q, snapshot: snapshot, me: me) }
+    }
+
+    static func groups(_ snapshot: TasksSnapshot, query: String, sort: MacTaskSort, grouping: MacTaskGrouping, me: String?) -> [MacTaskGroup] {
+        let rows = filtered(snapshot, query: query, me: me)
         let made: [MacTaskGroup]
         switch grouping {
         case .status:
@@ -127,7 +131,7 @@ final class MacTaskTableCache {
     }
 }
 
-/// Tasks as a table: toolbar controls live in `MacTaskListControls`; this is the labels row, groups, rows and the bulk
+/// Tasks as a table: toolbar controls live in `MacChannelToolbar`; this is the labels row, groups, rows and the bulk
 /// bar. The board is separate and unchanged. Bulk changes reuse the board's selection, leases and per-item failure
 /// reporting (`TasksView.applyBulk`).
 struct MacTaskList: View {
@@ -488,21 +492,6 @@ struct MacTaskList: View {
             AmbBulkBarButton(title: "Archive", symbol: "archivebox", identifier: "tasks.bulk.archive") { archive(selected) }
         }
         .disabled(busy)
-    }
-}
-
-/// The table's toolbar controls: search, sort and group (the last two remembered per workspace).
-struct MacTaskListControls: View {
-    @Binding var search: String
-    @Binding var sort: MacTaskSort
-    @Binding var grouping: MacTaskGrouping
-
-    var body: some View {
-        HStack(spacing: Amb.Space.md) {
-            AmbTableSearchField(prompt: "Search tasks", text: $search, identifier: "tasks.search")
-            AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacTaskSort.allCases, label: \.label, selection: $sort, identifier: "tasks.sort")
-            AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacTaskGrouping.allCases, label: \.label, selection: $grouping, identifier: "tasks.group")
-        }
     }
 }
 

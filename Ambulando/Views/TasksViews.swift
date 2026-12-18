@@ -148,11 +148,27 @@ struct TasksView: View {
         VStack(spacing: 0) {
             ListHeaderBar {
                 #if os(macOS)
-                if !board {
-                    @Bindable var model = model
-                    MacTaskListControls(search: $model.taskListFilter, sort: sortBinding, grouping: groupBinding)
+                @Bindable var model = model
+                MacChannelToolbar(prompt: "Search tasks", search: $model.taskListFilter, identifier: "tasks.search") {
+                    if board {
+                        Button(selecting ? "Cancel" : "Select") {
+                            selecting.toggle(); selected.removeAll(); feedback = nil
+                        }.disabled(busy)
+                            .keyboardShortcut(selecting ? .escape : "s", modifiers: selecting ? [] : [.command, .shift])
+                            .accessibilityIdentifier("tasks.select")
+                        if selecting { selectionMenu }
+                    } else {
+                        AmbTableToolbarMenu(symbol: "arrow.up.arrow.down", title: "Sort", values: MacTaskSort.allCases, label: \.label, selection: sortBinding, identifier: "tasks.sort")
+                        AmbTableToolbarMenu(symbol: "rectangle.grid.1x2", title: "Group", values: MacTaskGrouping.allCases, label: \.label, selection: groupBinding, identifier: "tasks.group")
+                    }
+                    ChannelSegments(options: [false, true], selection: $board, title: { $0 ? "Board" : "List" },
+                                    identifier: "tasks.layout", prefix: "tasks.layout.")
+                } action: {
+                    Button { newTaskState = nil; creating = true } label: { ChannelActionLabel(title: "New task") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New task").accessibilityIdentifier("tasks.new")
                 }
-                #endif
+                #else
                 if board {
                     Button(selecting ? "Cancel" : "Select") {
                         selecting.toggle(); selected.removeAll(); feedback = nil
@@ -171,6 +187,7 @@ struct TasksView: View {
                 .accessibilityIdentifier("tasks.layout")
                 Button { newTaskState = nil; creating = true } label: { Image(systemName: "plus.circle.fill").font(.amb(.title2)) }
                     .accessibilityLabel("New task").accessibilityIdentifier("tasks.new")
+                #endif
             }
             Group { if board { boardView } else { listView } }
             boardFeedback
@@ -193,6 +210,11 @@ struct TasksView: View {
         }
         .onChange(of: preferenceKey) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
         .onChange(of: model.context) { _, _ in selected.removeAll(); selecting = false; feedback = nil }
+        #if os(macOS)
+        .onChange(of: model.taskListFilter) { _, _ in
+            if board { selected.formIntersection(visibleBoardIDs) }
+        }
+        #endif
         .onChange(of: board) { _, _ in selected.removeAll(); selecting = false }
         .onChange(of: snapshot.value.selectable) { _, ids in selected.formIntersection(ids) }
         .onKeyPress(.escape) { guard selecting || !selected.isEmpty, !busy else { return .ignored }; selected.removeAll(); selecting = false; return .handled }
@@ -230,7 +252,12 @@ struct TasksView: View {
     }
 
     private var columns: [(TaskState, [TaskRow])] {
-        let byState = Dictionary(grouping: snapshot.value.rows) { TaskState(rawValue: $0.state) ?? .new }
+        #if os(macOS)
+        let rows = MacTaskTable.filtered(snapshot.value, query: model.taskListFilter, me: model.identity.npub)
+        #else
+        let rows = snapshot.value.rows
+        #endif
+        let byState = Dictionary(grouping: rows) { TaskState(rawValue: $0.state) ?? .new }
         var out: [(TaskState, [TaskRow])] = TaskState.board.map { ($0, byState[$0] ?? []) }
         if let backlog = byState[.backlog], !backlog.isEmpty { out.insert((.backlog, backlog), at: 0) }
         return out
@@ -271,7 +298,7 @@ struct TasksView: View {
                     chooseAgent: { savePreference($0, in: &agentJSON) })
             .overlay {
                 if snapshot.loaded && snapshot.value.rows.isEmpty && snapshot.value.creating.isEmpty {
-                    EmptyNote(title: "No tasks", systemImage: "checklist", detail: model.isUnlocked ? "Tasks in this scope appear here. Click + to add one." : "Unlock to load tasks.")
+                    EmptyNote(title: "No tasks", systemImage: "checklist", detail: model.isUnlocked ? "Tasks in this scope appear here. Click New task to add one." : "Unlock to load tasks.")
                 }
             }
     }
@@ -321,9 +348,18 @@ struct TasksView: View {
         }
     }
 
+    private var visibleBoardIDs: Set<String> {
+        #if os(macOS)
+        let visible = columns.flatMap { $0.1.map(\.id) }
+        return snapshot.value.selectable.intersection(visible)
+        #else
+        return snapshot.value.selectable
+        #endif
+    }
+
     private var selectionMenu: some View {
         Menu {
-            Button("Select visible") { selected.formUnion(snapshot.value.selectable) }
+            Button("Select visible") { selected.formUnion(visibleBoardIDs) }
                 .keyboardShortcut("a", modifiers: .command)
                 .accessibilityIdentifier("tasks.selectVisible")
             Button("Clear selection") { selected.removeAll() }
