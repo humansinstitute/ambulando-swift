@@ -50,7 +50,7 @@ struct DocumentSelectableText: NSViewRepresentable {
                 attrs[.foregroundColor] = NSColor(Amb.link)
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
             }
-            if let kind = run.mentionKind, let id = run.mentionId { attrs[.link] = RichLinks.mentionURL(kind: kind, id: id) }
+            if let kind = run.mentionKind, let id = run.mentionId { attrs[.link] = RichLinks.mentionURL(kind: kind, id: id, label: run.text) }
             if let wiki = run.wiki, let url = RichLinks.wikiURL(wiki) {
                 attrs[.link] = url
                 attrs[.foregroundColor] = NSColor(Amb.link)
@@ -171,7 +171,7 @@ struct DocumentSelectableText: UIViewRepresentable {
             if run.underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             if run.strike { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let link = run.link, let url = URL(string: link), (RichLinks.isSafeWeb(url) || (url.scheme == nil && url.host == nil && url.path == "/canvas.html")) { attrs[.link] = url }
-            if let kind = run.mentionKind, let id = run.mentionId { attrs[.link] = RichLinks.mentionURL(kind: kind, id: id) }
+            if let kind = run.mentionKind, let id = run.mentionId { attrs[.link] = RichLinks.mentionURL(kind: kind, id: id, label: run.text) }
             if let wiki = run.wiki, let url = RichLinks.wikiURL(wiki) { attrs[.link] = url }
             result.append(NSAttributedString(string: run.text, attributes: attrs))
         }

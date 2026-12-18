@@ -489,7 +489,10 @@ enum RichLinks {
 
     static func isSafeWeb(_ url: URL) -> Bool { ["https", "http", "mailto"].contains(url.scheme?.lowercased() ?? "") }
 
-    static func mentionURL(kind: String, id: String) -> URL? {
+    static func mentionURL(kind: String, id: String, label: String = "") -> URL? {
+        #if os(macOS)
+        let kind = MusterRelease.mentionKind(kind, id: id, label: label)
+        #endif
         var components = URLComponents()
         components.scheme = mentionScheme
         components.host = "open"
@@ -534,7 +537,7 @@ enum InlineText {
                 part.foregroundColor = run.mentionKind == "person" || run.mentionKind == "agent" || run.mentionKind == nil ? Amb.primaryText : Amb.info
                 part.backgroundColor = Amb.accent
                 if !run.bold { part.inlinePresentationIntent = intent.union(.stronglyEmphasized) }
-                if let kind = run.mentionKind, let id = run.mentionId, let url = RichLinks.mentionURL(kind: kind, id: id) { part.link = url }
+                if let kind = run.mentionKind, let id = run.mentionId, let url = RichLinks.mentionURL(kind: kind, id: id, label: run.text) { part.link = url }
             } else if run.object {
                 part.foregroundColor = Amb.primaryText
                 part.backgroundColor = Amb.accent

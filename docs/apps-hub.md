@@ -127,3 +127,48 @@ Use a small site with a titled index and all assets on the supported host.
 The check downloads public files and uses a disposable fixture workspace.
 InventoryJourneyTests models native approval decisions with test-only inputs.
 It does not implement production consent UI or a private backend contract.
+
+## Private NStack NSites on Mac
+
+Muster uses the existing File mention format. The exact label `Install Muster`
+on the approved File routes to native consent. Ordinary File references,
+including download links to that same record, retain their existing behavior.
+The link grants no permission. The Mac checks the selected server, app
+namespace, workspace, account and channel, and reads the current File through
+WorkspaceSync at installation and on each launch. Launch requires connectivity.
+A changed revision, object, scope, digest or lost read access prevents launch.
+
+The reviewed release is a ZIP with root `index.html` and `GUIDE.txt`. Its
+archive and HTML digests, bounded compressed range and script/style hashes
+are pinned in source. New releases require review and updated pins. No ZIP
+paths are extracted. The public static viewer and the napplet bridge are
+unchanged. WebKit runs the approved page with a dedicated persistent data
+store and an offline content policy. Mac file selection supports JPEG and PNG
+photos and JSON backup import. Both photo controls use the system file picker.
+The standalone library service, browser signer and cloud catalogue are unavailable.
+
+Use **Apps → Muster** to reopen. Photos and notes stay in unencrypted local
+IndexedDB. Export each encrypted backup part in Storage before clearing WebKit
+data. **Manage apps → Private NSites → Remove from Apps** removes the launcher and saved package
+while keeping that account’s catalogue for reinstallation of the same release.
+
+### Regression checks
+
+Use an authorized File download and its matching File show JSON in ignored
+scratch storage. Build the isolated AmbulandoMacTest scheme. Set
+`AMBULANDO_SITE_ROW` and `AMBULANDO_SITE_ZIP` to those local paths and launch
+the test executable with `-AmbulandoUITestFixture -AmbulandoMacThreadRegression
+-AmbulandoMacPrivateSiteCheck`. The synthetic transport substitutes its fixture
+workspace. It exercises rendered thread mentions, trust, installation and Apps.
+For the standalone WebKit check compile and run from the repository root.
+
+```sh
+swiftc -swift-version 6 -D PRIVATE_SITE_CHECK AmbulandoMac/PrivateSiteViewer.swift \
+  scripts/check-private-site.swift -o "$scratch/check-private-site"
+"$scratch/check-private-site" "$AMBULANDO_SITE_ZIP"
+```
+
+The standalone test injects a generated PNG and a temporary backup destination.
+It checks photo persistence, separate profiles, tamper rejection, network and
+navigation denial, encrypted export and restore. Native file dialogs still need
+a manual check.

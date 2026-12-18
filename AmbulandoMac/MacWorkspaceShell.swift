@@ -33,6 +33,9 @@ struct MacWorkspaceShell: View {
             .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         }
         .background(MacBackMonitor(model: model))
+        .sheet(item: Binding(get: { model.publicSites.privateRequest }, set: { model.publicSites.privateRequest = $0 })) {
+            PrivateSiteSheet(site: $0)
+        }
         .sheet(item: Binding(get: { model.publicSites.request }, set: { model.publicSites.request = $0 })) {
             SiteManager(request: $0)
         }

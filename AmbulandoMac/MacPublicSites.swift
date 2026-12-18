@@ -42,6 +42,7 @@ struct SiteRequest: Identifiable {
         .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Ambulando")
         .appendingPathComponent("PublicSites"))
     var request: SiteRequest?
+    var privateRequest: PrivateSite?
     var revision = 0
     var generation = 0
 }
@@ -55,6 +56,7 @@ extension AppModel {
 
     func clearSites() {
         publicSites.request = nil
+        publicSites.privateRequest = nil
         publicSites.generation += 1
         for tab in browser.tabs where tab.viewer != nil { browser.close(tab) }
     }

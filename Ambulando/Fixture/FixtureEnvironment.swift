@@ -685,6 +685,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         if let handled = try genericNapplet.handle(request,actor:actorNpub) { return handled }
         if NappletTrustFixture.enabled, let handled = try trustNapplet.handle(request, actor: actorNpub) { return handled }
         #if os(macOS) && DEBUG
+        if let handled = try PrivateSiteFixture.handle(request) { return handled }
         if let handled = MacWorkspaceLinksFixture.handle(request) { return handled }
         if let handled = try MacHTMLFixture.handle(request) { return handled }
         if let handled = MacThreadArtefactFixture.handle(request) { return handled }

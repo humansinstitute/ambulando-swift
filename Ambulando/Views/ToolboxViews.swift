@@ -22,6 +22,19 @@ struct ToolboxView: View {
         let nappletKey = WorkspaceSync.nappletsKey(model.connection?.id ?? "", workspace.id)
         List {
             Section("Workspace apps") { RuntimeAppsSection(workspace: workspace, store: store, active: model.mode == .toolbox && model.toolboxPath.isEmpty, management: true) }
+            #if os(macOS)
+            if let site = model.installedPrivateSite {
+                Section("Private NSites") {
+                    HStack {
+                        Text("Muster")
+                        Spacer()
+                        Button("Remove from Apps") { model.removePrivateSite(site) }
+                            .accessibilityIdentifier("apps.private.remove")
+                    }
+                    Text("Removing Muster keeps your local catalogue on this Mac.").font(.caption)
+                }
+            }
+            #endif
             Section("File apps") { GenericAppsSection(workspace: workspace, store: store, active: model.mode == .toolbox && model.toolboxPath.isEmpty, management: true) }
             Section("Built-in apps") {
                 NavigationLink(value: WorkRoute.webContent(workspaceId: workspace.id, source: .workspaceReport)) { Label("Workspace Report", systemImage: "chart.bar.doc.horizontal") }
@@ -329,6 +342,11 @@ struct AppsView: View {
                     }
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     #if os(macOS)
+                    if permitted, let site = model.installedPrivateSite {
+                        Button { if canLaunch { model.publicSites.privateRequest = site } } label: {
+                            AppCard(title: "Muster", subtitle: "Private NSite · On this Mac", symbol: "photo.stack")
+                        }.accessibilityIdentifier("apps.private.muster")
+                    }
                     ForEach(sites.filter { $0.scope == currentBoundary && permitted }) { site in
                         Button { if canLaunch { model.openSite(site) } } label: {
                             AppCard(title: site.alias, subtitle: "Public site · " + site.event.pubkey.prefix(12), symbol: "globe")

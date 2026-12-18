@@ -110,15 +110,28 @@ extension WorkspaceSync {
     public func refreshArtefactFile(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, fileId: String) async {
         let sync = self
         await engine.enqueue("artefact-file:\(workspace.id):\(fileId)", priority: .user) {
-            try await sync.identity.requireReader(npub: connection.signerNpub)
-            let api = try sync.api(origin: TowerOrigin(connection.origin))
-            let o = try api.object(try await api.client.request(path: try TowerAPI.base(workspace.id) + "/files/" + TowerAPI.uuid(fileId), appNpub: workspace.appNpub), "file")
-            guard let row = o["file"] as? [String: Any] else { throw TowerError.malformed("file") }
-            let file = try FileRecord(raw: rawJSON(row))
-            guard file.workspaceId == workspace.id, file.id == fileId else { throw TowerError.malformed("file") }
-            try Task.checkCancellation()
+            let file = try await sync.fetchFileRecord(connection, workspace, fileId: fileId)
             _ = try await sync.store.writer.upsertFiles(workspaceId: workspace.id, [file])
         }
+    }
+
+    /// Installation needs the authorized current revision before it can accept any cached bytes.
+    public func readFileRecord(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, fileId: String) async throws -> FileRecord {
+        let key = WorkspaceBoundary.digest([connection.origin, connection.signerNpub, workspace.appNpub, workspace.id, fileId])
+        return try await engine.perform("read-file:" + key) {
+            try await self.fetchFileRecord(connection, workspace, fileId: fileId)
+        }
+    }
+
+    private func fetchFileRecord(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, fileId: String) async throws -> FileRecord {
+        try await identity.requireReader(npub: connection.signerNpub)
+        let api = try api(origin: TowerOrigin(connection.origin))
+        let o = try api.object(try await api.client.request(path: try TowerAPI.base(workspace.id) + "/files/" + TowerAPI.uuid(fileId), appNpub: workspace.appNpub), "file")
+        guard let row = o["file"] as? [String: Any] else { throw TowerError.malformed("file") }
+        let file = try FileRecord(raw: rawJSON(row))
+        guard file.workspaceId == workspace.id, file.id == fileId else { throw TowerError.malformed("file") }
+        try Task.checkCancellation()
+        return file
     }
 }
 

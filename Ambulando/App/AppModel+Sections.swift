@@ -280,6 +280,13 @@ extension AppModel {
         guard let workspace = selectedWorkspace?.id, canRead else { return }
         linkRevision &+= 1
         let record = id.lowercased()
+        #if os(macOS)
+        if kind == "private-site-install" {
+            guard let site = PrivateSite(self, fileID: record) else { notice = "Open this private site in its original workspace."; return }
+            publicSites.privateRequest = site
+            return
+        }
+        #endif
         switch kind.lowercased() {
         case "task": followLink(.task(workspaceId: workspace, taskId: record))
         case "doc", "document": followLink(.doc(workspaceId: workspace, docId: record))
