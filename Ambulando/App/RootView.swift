@@ -26,7 +26,7 @@ struct RootView: View {
                     // An identity exists but cannot be read yet (started while the device was locked). Never an import.
                     IdentityUnavailableView().onboardingWidth()
                 case .unlocked:
-                    if model.connection != nil && model.pendingTowerWorkspaceChoice == nil { workspaceShell } else { ConnectView().onboardingWidth() }
+                    if showConnectedShell { workspaceShell } else { ConnectView().onboardingWidth() }
                 case .none:
                     if model.connection != nil && model.pendingTowerWorkspaceChoice == nil { workspaceShell } else { ImportIdentityView().onboardingWidth() }
                 }
@@ -42,6 +42,16 @@ struct RootView: View {
         }
         .imageLightboxHost()
         .pushTapOutcomeAlert()
+    }
+
+    private var showConnectedShell: Bool {
+        #if os(macOS)
+        // Add NStack runs inside a sheet owned by the shell. Removing its presenter
+        // calls AddWorkspaceFlow.leave() and cancels the pending server selection.
+        model.connection != nil
+        #else
+        model.connection != nil && model.pendingTowerWorkspaceChoice == nil
+        #endif
     }
 
     private var workspaceShell: some View {

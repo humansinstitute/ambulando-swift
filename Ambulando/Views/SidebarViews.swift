@@ -590,6 +590,7 @@ struct WorkspaceFooter: View {
                 ConnectView().navigationTitle("Add NStack")
                     .toolbar { ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { model.cancelPendingTowerSelection(); showConnection = false }
+                            .accessibilityIdentifier("addworkspace.done")
                     } }
             }.frame(idealWidth: 560, idealHeight: 620)
         }

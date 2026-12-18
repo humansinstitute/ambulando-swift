@@ -59,7 +59,7 @@ final class AddWorkspaceFlow {
     @ObservationIgnored var onOpened: (() -> Void)?
 
     #if DEBUG
-    /// The flow the user last pasted into, for the in-process Mac check only.
+    /// The active Add workspace flow, for the in-process Mac check only.
     @MainActor static weak var current: AddWorkspaceFlow?
     #endif
     init(model: AppModel) { self.model = model }
@@ -101,6 +101,9 @@ final class AddWorkspaceFlow {
     // MARK: Entry
 
     func start() {
+        #if DEBUG
+        Self.current = self
+        #endif
         Task { await loadDraft() }
         if model.discoveredTowers.isEmpty { Task { await model.discoverTowers() } }
     }

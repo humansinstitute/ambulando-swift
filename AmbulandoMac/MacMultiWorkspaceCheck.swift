@@ -204,11 +204,26 @@ extension MacThreadRegression {
         checks.append("re-enable restores local navigation, validates access, catches up paused events and preserves draft")
         let activeA = lab.boundary
         let secondOrigin = "https://fixture-second.ambulando.invalid"
-        await model.connectDiscoveredTower(secondOrigin)
+        try await menuAction(window, title: "Add NStack connection…", button: "sidebar.workspace")
+        try await multiWait("Add NStack sheet") {
+            guard let sheet = window.attachedSheet else { return false }
+            return find(sheet, "addworkspace.input") != nil
+        }
+        guard let presenter = window.attachedSheet, let flow = AddWorkspaceFlow.current else {
+            throw Failure(description: "Missing Add NStack flow")
+        }
+        flow.input = secondOrigin
+        await settle()
+        try press(presenter, "addworkspace.continue")
+        try await multiWait("encrypted creation option in the same sheet") {
+            window.attachedSheet === presenter && find(presenter, "addworkspace.createEncrypted") != nil
+        }
         try await multiWait("second Tower workspace listing") { model.workspaceEntries.contains { $0.connection.origin == secondOrigin } }
         try require(model.selectedWorkspaceBoundary == activeA, "pending Tower B never retargets active Tower A")
         try require(model.pendingTowerWorkspaceChoice == secondOrigin, "pending Tower B stays explicit")
-        model.cancelPendingTowerSelection()
+        try press(presenter, "addworkspace.done")
+        try await multiWait("Done dismisses Add NStack") { window.attachedSheet == nil }
+        checks.append("Add NStack stays mounted during pending discovery and Done preserves focus")
         try require(model.pendingTowerWorkspaceChoice == nil && model.selectedWorkspaceBoundary == activeA, "cancel preserves active A")
         await model.connectDiscoveredTower("https://unknown.fixture.invalid")
         try require(model.pendingTowerWorkspaceChoice == nil && model.selectedWorkspaceBoundary == activeA, "failed descriptor preserves active A")
