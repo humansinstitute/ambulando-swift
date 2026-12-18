@@ -285,6 +285,15 @@ extension StoreWriter {
         return frozen
     }
 
+    /// Drops a frozen request that can no longer be sent as is (its encryption epoch is not current): the row is
+    /// rebuilt, re-sealed and re-signed from its readable local content on the next pass.
+    public func clearOutboxRequest(id: String) async throws {
+        try db.prepare("UPDATE outbox SET request = NULL, state = ?, updated_at = ? WHERE id = ? AND state IN (?, ?, ?)")
+            .run([.text(OutboxState.retrying.rawValue), .text(now()), .text(id), .text(OutboxState.queued.rawValue),
+                  .text(OutboxState.retrying.rawValue), .text(OutboxState.awaitingSignature.rawValue)])
+        if let key = try outboxChange(id) { await emit([key]) }
+    }
+
     /// Claim the exact frozen request before posting; another action may already have changed its state.
     public func claimOutboxSend(id: String, request: Data) async throws -> Bool {
         try db.prepare("UPDATE outbox SET state = ?, updated_at = ? WHERE id = ? AND request = ? AND state IN (?, ?)")

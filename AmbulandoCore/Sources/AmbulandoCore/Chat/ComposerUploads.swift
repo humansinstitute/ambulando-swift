@@ -100,7 +100,12 @@ public struct ComposerUploadTransfer: Sendable {
                 guard services.app.boundary.workspaceId == job.target.workspaceId, services.app.boundary.appNpub == job.appNpub else { throw FreshCoreError("native_request_boundary_mismatch") }
                 return try await CoreMessageAssets(services: services).upload(channel: job.target.channelId, id: job.id, bytes: bytes, type: job.mimeType, name: job.filename)
             }
-            return try await TowerAPI(client: client, transfers: transfers).store(
+            let api = TowerAPI(client: client, transfers: transfers)
+            if let scope = try await client.encryptedScope(workspaceId: job.target.workspaceId, appNpub: job.appNpub) {
+                return try await api.storeEncrypted(workspaceId: job.target.workspaceId, appNpub: job.appNpub, bytes: bytes,
+                                                    scope: scope, prepared: job.prepared, onPrepared: job.onPrepared)
+            }
+            return try await api.store(
                 workspaceId: job.target.workspaceId, appNpub: job.appNpub, bytes: bytes, contentType: job.mimeType,
                 fileName: job.filename, prepared: job.prepared, onPrepared: job.onPrepared)
         }

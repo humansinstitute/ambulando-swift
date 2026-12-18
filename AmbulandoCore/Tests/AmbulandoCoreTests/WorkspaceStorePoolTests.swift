@@ -92,6 +92,16 @@ final class WorkspaceStorePoolTests: XCTestCase {
         XCTAssertEqual(migratedDoc, doc)
         XCTAssertEqual(cursor, "saved-cursor")
         XCTAssertNil(unknown)
+        // A migrated frozen send remains protected until the server explicitly rejects it.
+        do {
+            _ = try await store.writer.discardOutbox(id: "outbox", restoreDraft: false)
+            XCTFail("A frozen send must survive an ambiguous outcome")
+        } catch OutboxRemovalError.sendMayHaveStarted {}
+        try await store.writer.markOutbox(id: "outbox", state: .retrying, status: 422, code: "plaintext_write_rejected")
+        try await store.writer.clearOutboxRequest(id: "outbox")
+        let rejected = try await store.reader.outboxItem(id: "outbox")
+        XCTAssertNil(rejected?.request)
+        XCTAssertEqual(rejected?.body, "pending")
         _ = try await store.writer.discardOutbox(id: "outbox", restoreDraft: false)
         try await store.writer.discardWrite(id: "write")
         let backupBefore = try Data(contentsOf: await pool.legacyBackupURL)

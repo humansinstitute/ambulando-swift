@@ -53,13 +53,14 @@ public struct WorkspaceSync: Sendable {
     }
 
     /// Discovery job: authoritative workspace list for the connection, then each workspace's scopes.
-    public func discover(_ connection: ConnectionRecord, priority: SyncPriority = .visible, force: Bool = false) async {
+    public func discover(_ connection: ConnectionRecord, priority: SyncPriority = .visible, force: Bool = false, includeTyped: Bool = false) async {
         let sync = self
         await engine.enqueue("discover:\(connection.id)", priority: priority, force: force, retries: SyncBackoff.readRetries) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let origin = try TowerOrigin(connection.origin)
             let typed: [WorkspaceRecord]
-            if try await CoreWorkspaceDiscovery.needsTypedDiscovery(connection: connection, store: sync.store) { typed = try await sync.api(origin: origin).workspaces() }
+            if includeTyped { typed = try await sync.api(origin: origin).workspaces() }
+            else if try await CoreWorkspaceDiscovery.needsTypedDiscovery(connection: connection, store: sync.store) { typed = try await sync.api(origin: origin).workspaces() }
             else { typed = [] }
             var workspaces = try await CoreWorkspaceDiscovery.merge(connection: connection, typed: typed, store: sync.store, identity: sync.identity, transport: sync.transport)
             if let boundary = sync.boundary {
@@ -83,6 +84,7 @@ public struct WorkspaceSync: Sendable {
         await engine.enqueue("scopes:\(workspace.id)", priority: priority, force: force, retries: SyncBackoff.readRetries) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            await SyncEncryptionAdmin.maintain(client: api.client, workspaceId: workspace.id, appNpub: workspace.appNpub, identity: sync.identity, signerNpub: connection.signerNpub)
             let scopes = try await api.scopes(workspaceId: workspace.id, appNpub: workspace.appNpub)
             try Task.checkCancellation()
             // Fetch every visible scope before pruning any source list: a channel may have moved to a

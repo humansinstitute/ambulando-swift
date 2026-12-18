@@ -27,6 +27,7 @@ final class FakeManagementTower: @unchecked Sendable {
         let method = request.httpMethod ?? "GET"
         let base = "/api/v4/flightdeck-pg/workspaces/\(Fixtures.workspaceId)"
         let path = request.url!.path.replacingOccurrences(of: base, with: "")
+        if path == "/sync-encryption" { return (200, ["enabled": false]) }
         let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
         return lock.withLock {
             bodies.append((method, path, body))

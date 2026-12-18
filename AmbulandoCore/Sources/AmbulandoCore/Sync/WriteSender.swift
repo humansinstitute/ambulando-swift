@@ -124,7 +124,8 @@ public struct WriteSender: Sendable {
 
     func drain(_ connection: ConnectionRecord) async throws {
         guard case .unlocked(let npub) = await identity.state, npub == connection.signerNpub else { return }
-        let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
+        let signer = BoundSigner(inner: identity, expectedHex: NostrKeys.publicKeyHex(npub: npub) ?? "")
+        let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: signer)
         let api = TowerAPI(client: client, transfers: transfers, appData: appData)
         var blocked = Set<String>()
         var nextRetry: Int?
@@ -145,6 +146,9 @@ public struct WriteSender: Sendable {
                     try? await store.writer.updateWritePayload(id: item.id, merging: ["ambiguous": true])
                     try? await store.writer.markWrite(id: item.id, state: .queued, status: item.lastStatus, code: item.lastCode, error: item.lastError)
                     throw CancellationError()
+                }
+                if error is SyncEncryptionError {
+                    await SyncEncryption.shared.forceReprobe(WorkspaceKeyScope(origin: client.origin, signerNpub: npub, workspaceId: item.workspaceId))
                 }
                 outcome = Self.classify(error, attempts: item.attempts + 1)
                 if case .retryable = outcome { try? await store.writer.updateWritePayload(id: item.id, merging: ["ambiguous": true]) }
@@ -173,6 +177,7 @@ public struct WriteSender: Sendable {
                 if item.kind == .notificationState || item.kind == .notificationBulk { await afterNotificationWrite?(connection, item.workspaceId) }
                 if item.kind == .fileUpload || item.kind == .docCreate, let staged = item.string("staged") { try? FileManager.default.removeItem(at: staging.appendingPathComponent(staged)) }
             case .retryable(let status, let code, let message):
+                if code == "plaintext_write_rejected" { try await store.writer.clearStaleMessageTagRequest(id: item.id) }
                 try await store.writer.markWrite(id: item.id, state: .retrying, status: status, code: code, error: message, countAttempt: true)
                 blocked.insert(item.groupKey)
                 nextRetry = min(nextRetry ?? .max, item.attempts + 1)
@@ -200,6 +205,8 @@ public struct WriteSender: Sendable {
         let code = object?["code"] as? String ?? object?["error"] as? String
         let field = ((object?["details"] as? [String: Any])?["fields"] as? [[String: Any]])?.first?["message"] as? String
         switch status {
+        case 422 where code == "plaintext_write_rejected":
+            return .retryable(status: status, code: code, message: "Checking workspace encryption before retrying.")
         case 401 where attempts < 3: return .retryable(status: status, code: code, message: "Tower did not accept the signature; retrying with a fresh one.")
         case 401: return .permanent(status: status, code: code, message: "Tower did not accept this identity's signature.")
         case 403: return .permanent(status: status, code: code, message: "You do not have permission to \(what).")
@@ -212,6 +219,12 @@ public struct WriteSender: Sendable {
     static func classify(_ error: Error, attempts: Int) -> WriteOutcome {
         if case TowerError.http(let status, let code, _) = error {
             return classify(status: status, body: (try? JSONSerialization.data(withJSONObject: ["code": code ?? ""])) ?? Data(), attempts: attempts, what: "make this change")
+        }
+        if let sealed = error as? SyncEncryptionError {
+            // Unsupported in an encrypted workspace: stays unsent and visible, never retried in plaintext. A missing key
+            // or stale epoch simply waits for the key to arrive.
+            if sealed == .unsupported { return .permanent(status: nil, code: "unsupported_crypto_capability", message: sealed.errorDescription ?? "Not available in an encrypted workspace yet.") }
+            return .retryable(status: nil, code: nil, message: sealed.errorDescription ?? "Waiting for the workspace encryption key.")
         }
         if error is LeaseError || error is FileTransferError || error is DocumentEditError {
             return .permanent(status: nil, code: nil, message: (error as? LocalizedError)?.errorDescription ?? "Not saved.")
@@ -359,19 +372,42 @@ public struct WriteSender: Sendable {
                 return try await appendAgent(Mention(type: .agent, npub: npub, label: label), to: messageId, item: item, api: api, client: client)
             }
             let wantedBody = (p["body"] as? String) ?? ""
+            let scope = try await client.encryptedScope(workspaceId: w, appNpub: app)
             var request = item.request
+            if let scope, let frozen = request {
+                let epoch = try await SyncEncryption.shared.keyring.currentEpoch(scope: scope)
+                if epoch == nil || OutboxRequest.sealedEpoch(frozen) != epoch {
+                    try await store.writer.clearStaleMessageTagRequest(id: item.id)
+                    request = nil
+                }
+            }
             if request == nil {
                 guard let channel = p["channel_id"] as? String, let version = p["row_version"] as? Int else { return .permanent(status: nil, code: nil, message: "Missing message.") }
-                let signed = try await MessageInstructionSignature.sign(body: wantedBody, workspaceId: w, channelId: channel, threadId: p["thread_id"] as? String,
-                                                                         messageId: messageId, revision: version + 1, signer: identity)
-                guard signed.signerNpub == item.signerNpub else { throw IdentityError.signerMismatch }
-                let built = try json(["body": wantedBody, "row_version": version, "mentions": p["mentions"] ?? [], "message_signature": signed.requestObject])
-                try await store.writer.freezeWrite(id: item.id, request: built)
+                if let scope {
+                    // Sync-encrypted workspace: sealed at the current epoch, signed over the envelope hash, structure only.
+                    let mentions = (p["mentions"] as? [[String: Any]]) ?? []
+                    let sealed = try await SyncEncryption.shared.sealedMessageRequest(
+                        workspaceId: w, channelId: channel, messageId: messageId, threadId: p["thread_id"] as? String, createThread: false,
+                        clientRequestId: item.id, body: wantedBody, metadata: mentions.isEmpty ? [:] : ["mentions": mentions], mentions: [],
+                        attachmentObjectIds: [], revision: (expectedRowVersion: version, next: version + 1), scope: scope, signer: identity)
+                    try await store.writer.freezeWrite(id: item.id, request: sealed.request)
+                } else {
+                    let signed = try await MessageInstructionSignature.sign(body: wantedBody, workspaceId: w, channelId: channel, threadId: p["thread_id"] as? String,
+                                                                             messageId: messageId, revision: version + 1, signer: identity)
+                    guard signed.signerNpub == item.signerNpub else { throw IdentityError.signerMismatch }
+                    let built = try json(["body": wantedBody, "row_version": version, "mentions": p["mentions"] ?? [], "message_signature": signed.requestObject])
+                    try await store.writer.freezeWrite(id: item.id, request: built)
+                }
                 request = try await store.reader.writeItem(id: item.id)?.request
             }
             guard let request else { return .permanent(status: nil, code: nil, message: "Missing message.") }
             let r = try await client.exchange(method: "PATCH", path: base + "/messages/" + TowerAPI.uuid(messageId), appNpub: app, jsonBody: request)
             if (200..<300).contains(r.status), let m = record(r.body, "message", MessageRecord.init(raw:)) { return .done(ack(messages: [m])) }
+            if r.status == 409, ["stale_encryption_epoch", "encryption_rotation_required"].contains(reply(r.body)["code"] as? String) {
+                // A frozen sealed edit from an older epoch is dropped and re-sealed from the readable local edit.
+                try await store.writer.clearStaleMessageTagRequest(id: item.id)
+                return .retryable(status: 409, code: reply(r.body)["code"] as? String, message: "The workspace encryption key changed; re-sealing and retrying.")
+            }
             if r.status == 409 {
                 if let current = try await api.message(workspaceId: w, appNpub: app, messageId: messageId), current.body == wantedBody {
                     return .done(ack(messages: [current]))

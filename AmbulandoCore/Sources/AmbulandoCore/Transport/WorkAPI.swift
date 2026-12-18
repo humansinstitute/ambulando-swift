@@ -383,6 +383,7 @@ extension TowerAPI {
     /// Prepare → upload → complete, verifying Tower's recorded size and hash. `prepared` resumes an earlier attempt.
     public func store(workspaceId: String, appNpub: String, bytes: Data, contentType: String, fileName: String,
                       prepared existing: PreparedObject?, allowReplacingMissingPrepared: Bool = true, onPrepared: @Sendable (PreparedObject) async throws -> Void) async throws -> String {
+        guard try await client.encryptedScope(workspaceId: workspaceId, appNpub: appNpub) == nil else { throw SyncEncryptionError.unsupported }
         let sha = SHA256Hex.of(bytes)
         var prepared = existing
         if let current = prepared, try await storageObject(objectId: current.objectId) == nil {

@@ -648,6 +648,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
 
     private func route(_ request: URLRequest) throws -> (Int, Any) {
         let path = request.url!.path
+        if path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
         if path.hasPrefix("/api/v5/") { return appData?.handle(request) ?? (404, ["code": "unavailable"]) }
         if path.hasSuffix("/events"), lock.withLock({ _denyEvents }) { return (403, ["code": "forbidden"]) }
         if let code = lock.withLock({ missingEventResources[request.url!.lastPathComponent] }) {

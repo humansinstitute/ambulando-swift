@@ -30,8 +30,9 @@ final class FakeChatTower: @unchecked Sendable {
 
     func inject(_ fault: Fault) { lock.withLock { faults.append(fault) } }
     var recordedPosts: [Post] { lock.withLock { posts } }
-    /// Record reads only: the notification inbox job (its own keyed read, covered by NotificationTests) is not one.
-    var recordedGets: [URLRequest] { lock.withLock { gets.filter { !($0.url?.path.contains("/notifications") ?? false) } } }
+    /// Record reads only: the notification inbox job (its own keyed read, covered by NotificationTests) is not one, and
+    /// neither is the once-per-launch sync-encryption state probe.
+    var recordedGets: [URLRequest] { lock.withLock { gets.filter { !($0.url?.path.contains("/notifications") ?? false) && !($0.url?.path.hasSuffix("/sync-encryption") ?? false) } } }
     var messageCount: Int { lock.withLock { messages.count } }
 
     private func timestamp() -> String {
@@ -86,6 +87,7 @@ final class FakeChatTower: @unchecked Sendable {
         func q(_ name: String) -> String? { query.first { $0.name == name }?.value }
         let parts = path.replacingOccurrences(of: base, with: "").split(separator: "/").map(String.init)
         if request.httpMethod == "GET" {
+            if parts == ["sync-encryption"] { return (200, ["enabled": false]) }
             lock.withLock { gets.append(request) }
             if parts.count == 3, parts[0] == "channels", parts[2] == "messages" {
                 return lock.withLock {

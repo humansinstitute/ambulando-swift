@@ -258,7 +258,8 @@ public struct TowerClient: Sendable {
         try Task.checkCancellation()
         let (data, response) = try await transport.send(request)
         try Task.checkCancellation()
-        return (response.statusCode, data)
+        await observeRejection(response.statusCode, data, path: path)
+        return (response.statusCode, (200..<300).contains(response.statusCode) ? try await revealed(data, path: path, appNpub: appNpub) : data)
     }
 
     /// A signed request that the caller sends itself (the event stream). Same NIP-98 rules as `request`.
@@ -279,10 +280,19 @@ public struct TowerClient: Sendable {
         } else {
             url = try origin.url(path: path, query: query)
         }
+        let requestSigner: EventSigner
+        if method.uppercased() != "GET", let parts = SyncEncryption.split(path: path) {
+            let expected = try await signer.publicKeyHex()
+            requestSigner = BoundSigner(inner: signer, expectedHex: expected)
+            let admin = parts.rest.range(of: "^/sync-encryption/(keys|rotate|invites(/[0-9a-f-]{36}/(redeem|revoke))?)$", options: .regularExpression) != nil
+            if !admin, let scope = try await encryptedScope(workspaceId: parts.workspaceId, appNpub: appNpub) {
+                try await SyncEncryption.shared.gate(method: method.uppercased(), path: path, body: jsonBody, scope: scope)
+            }
+        } else { requestSigner = signer }
         var request = URLRequest(url: url)
         request.httpMethod = method.uppercased()
         request.httpBody = jsonBody
-        request.setValue(try await NIP98.authorization(url: url, method: method, body: jsonBody, signer: signer), forHTTPHeaderField: "Authorization")
+        request.setValue(try await NIP98.authorization(url: url, method: method, body: jsonBody, signer: requestSigner), forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let appNpub { request.setValue(appNpub, forHTTPHeaderField: "x-flightdeck-pg-app-npub") }
         if jsonBody != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
@@ -293,8 +303,56 @@ public struct TowerClient: Sendable {
         try Task.checkCancellation()
         let (data, response) = try await transport.send(request)
         try Task.checkCancellation()
+        await observeRejection(response.statusCode, data, path: path)
         try Self.check(data, response, path: path)
-        return data
+        return try await revealed(data, path: path, appNpub: request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub"))
+    }
+
+    /// Key scope of a workspace route when that workspace is already known to be sync-encrypted (no network). Legacy
+    /// plaintext workspaces never get here, so their traffic is exactly what it was before sync encryption existed.
+    func syncScope(path: String) async -> WorkspaceKeyScope? {
+        guard let signer, let (workspaceId, _) = SyncEncryption.split(path: path), let hex = try? await signer.publicKeyHex(),
+              let npub = NostrKeys.npub(publicKeyHex: hex) else { return nil }
+        let scope = WorkspaceKeyScope(origin: origin.description, signerNpub: npub, workspaceId: workspaceId)
+        return await SyncEncryption.shared.isEncrypted(scope) ? scope : nil
+    }
+
+    /// The key scope of `workspaceId` when it is sync-encrypted, asking NStack first if this launch has not (one
+    /// `GET /sync-encryption` per workspace per launch). Used where plaintext could otherwise be produced.
+    public func encryptedScope(workspaceId: String, appNpub: String?) async throws -> WorkspaceKeyScope? {
+        // FreshCoreTransport translates synthetic requests locally. It never owns a typed PG workspace.
+        if coreServices != nil { return nil }
+        guard let signer, let npub = NostrKeys.npub(publicKeyHex: try await signer.publicKeyHex()) else { throw IdentityError.locked }
+        let scope = WorkspaceKeyScope(origin: origin, signerNpub: npub, workspaceId: workspaceId)
+        let identity = (signer as? IdentityService) ?? ((signer as? BoundSigner)?.inner as? IdentityService) ?? ((signer as? BoundarySigner)?.inner as? IdentityService)
+        try await SyncEncryption.shared.probe(client: self, workspaceId: workspaceId, appNpub: appNpub, identity: identity, signerNpub: npub)
+        return await SyncEncryption.shared.isEncrypted(scope) ? scope : nil
+    }
+
+    private func observeRejection(_ status: Int, _ data: Data, path: String) async {
+        guard status == 422 || status == 409,
+              let code = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["code"] as? String,
+              let parts = SyncEncryption.split(path: path), let signer, let hex = try? await signer.publicKeyHex(),
+              let npub = NostrKeys.npub(publicKeyHex: hex) else { return }
+        let scope = WorkspaceKeyScope(origin: origin, signerNpub: npub, workspaceId: parts.workspaceId)
+        if code == "plaintext_write_rejected" { await SyncEncryption.shared.rejectedPlaintext(scope) }
+        if code == "stale_encryption_epoch" || code == "encryption_rotation_required" { await SyncEncryption.shared.forceReprobe(scope) }
+    }
+
+    /// Like `encryptedScope`, without any request: only what this device already knows.
+    public func knownEncryptedScope(workspaceId: String) async -> WorkspaceKeyScope? {
+        await syncScope(path: (try? TowerAPI.base(workspaceId)).map { $0 + "/x" } ?? "")
+    }
+
+    /// Decrypts message records of an encrypted workspace before the caller (and so the local database) sees them. A
+    /// workspace not yet known to be encrypted is probed the moment a response carries a sealed record, so ciphertext
+    /// placeholders are never stored as content.
+    func revealed(_ data: Data, path: String, appNpub: String?) async throws -> Data {
+        if let scope = await syncScope(path: path) { return try await SyncEncryption.shared.reveal(data, scope: scope) }
+        guard data.range(of: Data("sync_enc".utf8)) != nil, let appNpub, let (workspaceId, rest) = SyncEncryption.split(path: path),
+              rest != "/sync-encryption", try await encryptedScope(workspaceId: workspaceId, appNpub: appNpub) != nil,
+              let scope = await syncScope(path: path) else { return data }
+        return try await SyncEncryption.shared.reveal(data, scope: scope)
     }
 
     private static func check(_ data: Data, _ response: HTTPURLResponse, path: String) throws {

@@ -1004,6 +1004,20 @@ final class AppModel {
         selectWorkspaceEntry(entry)
     }
 
+    /// Creates a fresh sync-encrypted workspace on the server being added (optional; legacy workspaces are untouched),
+    /// then refreshes the workspace list so it can be chosen like any other. The key is generated and kept on this device;
+    /// NStack stores only a NIP-44 wrap and neutral structural names.
+    func createEncryptedWorkspace(origin: TowerOrigin, account: String) async throws -> String {
+        guard isUnlocked, currentSigner == account, let record = pendingTowerConnection,
+              record.origin == origin.description, record.signerNpub == account,
+              pendingTowerWorkspaceChoice == record.origin, let discovery = connectionDiscovery(record),
+              let identity = catalogSync?.identity, let transport = workspaceTransport else { throw IdentityError.signerMismatch }
+        let client = TowerClient(origin: origin, transport: transport, signer: identity)
+        let created = try await SyncEncryptionAdmin.createWorkspace(client: client, appNpub: nil, identity: identity, signerNpub: account)
+        await discovery.discover(record, priority: .visible, force: true, includeTyped: true)
+        return created.workspaceId
+    }
+
     func connect(_ origin: String) async {
         guard let sync = catalogSync ?? sync, let store = catalogStore ?? store else { return }
         do {

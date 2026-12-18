@@ -371,6 +371,8 @@ extension WorkspaceSync {
             let cacheLease = await sync.store.writer.fileCacheLease()
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            // File-library records are not supported in encrypted workspaces yet: fail closed rather than cache ciphertext.
+            if try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil { throw SyncEncryptionError.unsupported }
             if let temp = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
@@ -409,6 +411,7 @@ extension WorkspaceSync {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             if let cached = cache.cached(file) { return cached }
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            if try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil { throw SyncEncryptionError.unsupported }
             if let temp = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
@@ -435,6 +438,15 @@ extension WorkspaceSync {
             let cacheLease = await sync.store.writer.fileCacheLease()
             try await sync.identity.requireSigner(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            if let scope = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) {
+                // Sync-encrypted workspace: the stored object is a sealed blob; only its decrypted bytes enter the cache.
+                let sealed = try await api.storageContent(objectId: objectId)
+                let bytes = try await SyncEncryption.shared.keyring.openBlob(sealed, objectId: objectId, scope: scope)
+                try Task.checkCancellation()
+                try await sync.store.writer.cacheAttachment(bytes, at: target, lease: cacheLease)
+                await sync.store.writer.touch([ChangeKey(.messages, workspace.id)])
+                return
+            }
             if let services = api.client.coreServices {
                 try services.require(workspace: workspace.id, app: workspace.appNpub)
                 let (_, resource) = try await services.messageResource(objectId)

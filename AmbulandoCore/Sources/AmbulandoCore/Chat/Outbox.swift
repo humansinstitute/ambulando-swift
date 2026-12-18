@@ -83,6 +83,10 @@ public enum OutboxRequest {
         switch (status, code) {
         case (409, "idempotency_conflict"):
             return .permanent(status: status, code: code, message: "Tower already has a different message with this request. Edit and send it as a new message.")
+        case (422, "plaintext_write_rejected"), (409, "stale_encryption_epoch"), (409, "encryption_rotation_required"):
+            return .retryable(status: status, code: code, message: "The workspace encryption key changed; re-sealing and retrying.")
+        case (409, "unsupported_crypto_capability"):
+            return .permanent(status: status, code: code, message: "This is not available in an encrypted workspace yet.")
         case (404, "thread_not_found"):
             return .permanent(status: status, code: code, message: "This thread no longer exists.")
         case (404, "channel_not_found"):
@@ -163,7 +167,7 @@ public struct OutboxSender: Sendable {
     }
 
     /// Uploads a row's staged images (prepare → upload → complete, resumable), recording progress on the row.
-    func uploadAttachments(_ item: OutboxItem, api: TowerAPI) async throws -> OutboxItem {
+    func uploadAttachments(_ item: OutboxItem, api: TowerAPI, syncScope: WorkspaceKeyScope? = nil) async throws -> OutboxItem {
         guard item.attachments.contains(where: { !$0.complete }) else { return item }
         guard let staging else { throw FileTransferError.notAttachable }
         var attachments = item.attachments
@@ -174,15 +178,22 @@ public struct OutboxSender: Sendable {
             let previous = a.objectId.flatMap { id in a.uploadURL.map { PreparedObject(objectId: id, uploadURL: $0) } }
             let store = store, current = attachments
             let objectId: String
-            if let services = api.client.coreServices {
+            if let scope = syncScope {
+                objectId = try await api.storeEncrypted(workspaceId: item.workspaceId, appNpub: item.appNpub, bytes: bytes, scope: scope, prepared: previous) { fresh in
+                    var next = current
+                    next[index].objectId = fresh.objectId; next[index].uploadURL = fresh.uploadURL
+                    try await store.writer.updateOutboxAttachments(id: item.id, next)
+                }
+            } else if let services = api.client.coreServices {
                 try services.require(workspace: item.workspaceId, app: item.appNpub)
                 objectId = try await CoreMessageAssets(services: services).upload(channel: item.channelId, id: item.id + ":" + a.id, bytes: bytes, type: a.mimeType, name: a.filename)
-            } else { objectId = try await api.store(workspaceId: item.workspaceId, appNpub: item.appNpub, bytes: bytes, contentType: a.mimeType,
+            } else {
+                objectId = try await api.store(workspaceId: item.workspaceId, appNpub: item.appNpub, bytes: bytes, contentType: a.mimeType,
                                                fileName: a.filename, prepared: previous) { fresh in
-                var next = current
-                next[index].objectId = fresh.objectId; next[index].uploadURL = fresh.uploadURL
-                try await store.writer.updateOutboxAttachments(id: item.id, next)
-            }
+                    var next = current
+                    next[index].objectId = fresh.objectId; next[index].uploadURL = fresh.uploadURL
+                    try await store.writer.updateOutboxAttachments(id: item.id, next)
+                }
             }
             attachments[index].objectId = objectId
             attachments[index].complete = true
@@ -207,7 +218,8 @@ public struct OutboxSender: Sendable {
     func drain(_ connection: ConnectionRecord) async throws {
         guard case .unlocked(let npub) = await identity.state, npub == connection.signerNpub else { return }
         let origin = try TowerOrigin(connection.origin)
-        let client = TowerClient(origin: origin, transport: transport, signer: identity)
+        let signer = BoundSigner(inner: identity, expectedHex: NostrKeys.publicKeyHex(npub: npub) ?? "")
+        let client = TowerClient(origin: origin, transport: transport, signer: signer)
         var blocked = Set<String>()        // conversations waiting behind a retryable failure
         var nextRetry: Int?
         /// Applies the product guard to one row: false means the row was held or blocked and must not go further.
@@ -235,14 +247,33 @@ public struct OutboxSender: Sendable {
             case .awaitingSignature, .queued, .retrying: break
             }
             if blocked.contains(conversation) { continue }
+            // Is this workspace sync-encrypted? Unknown means "ask first": nothing is built or frozen until it is known.
+            let scope = WorkspaceKeyScope(origin: origin, signerNpub: npub, workspaceId: item.workspaceId)
+            do {
+                _ = try await client.encryptedScope(workspaceId: item.workspaceId, appNpub: item.appNpub)
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                try await store.writer.markOutbox(id: item.id, state: .retrying, error: Self.networkMessage(error), countAttempt: false)
+                blocked.insert(conversation); nextRetry = min(nextRetry ?? .max, item.attempts + 1)
+                continue
+            }
+            let sealed: WorkspaceKeyScope? = await SyncEncryption.shared.isEncrypted(scope) ? scope : nil
             var request = item.request
+            if let frozen = request, let sealed {
+                // A frozen request must be sealed at the current epoch; an older one is re-sealed, never sent.
+                let current = try await SyncEncryption.shared.keyring.currentEpoch(scope: sealed)
+                if current == nil || OutboxRequest.sealedEpoch(frozen) != current {
+                    try await store.writer.clearOutboxRequest(id: item.id)
+                    request = nil
+                }
+            }
             if request == nil {
                 // Nothing is uploaded for a message that may not be sent.
                 if item.attachments.contains(where: { !$0.complete }), !(try await admitted(item)) { continue }
                 try await identity.requireSigner(npub: item.signerNpub)
                 let ready: OutboxItem
                 do {
-                    ready = try await uploadAttachments(item, api: TowerAPI(client: client, transfers: transfers))
+                    ready = try await uploadAttachments(item, api: TowerAPI(client: client, transfers: transfers), syncScope: sealed)
                 } catch {
                     if Task.isCancelled || error is CancellationError {
                         if !Task.isCancelled { try? await store.writer.markOutbox(id: item.id, state: .queued, code: Self.waitingCode, error: Self.waitingMessage) }
@@ -273,7 +304,18 @@ public struct OutboxSender: Sendable {
                           saved.storageObjectId == ref.storageObjectId else { continue }
                     uploads[ref.storageObjectId] = saved
                 }
-                let built = try await OutboxRequest.build(ready, signer: identity, inheritedAgentRecipient: inherited, uploads: uploads)
+                let built: Data
+                if let sealed {
+                    do { built = try await OutboxRequest.buildSealed(ready, scope: sealed, signer: identity, inheritedAgentRecipient: inherited, uploads: uploads) } catch let error as SyncEncryptionError {
+                        // No key yet for the current epoch: wait, refresh state and keys, never fall back to plaintext.
+                        try await store.writer.markOutbox(id: item.id, state: .retrying, error: error.errorDescription, countAttempt: true)
+                        await SyncEncryption.shared.forceReprobe(sealed)
+                        blocked.insert(conversation); nextRetry = min(nextRetry ?? .max, item.attempts + 1)
+                        continue
+                    }
+                } else {
+                    built = try await OutboxRequest.build(ready, signer: identity, inheritedAgentRecipient: inherited, uploads: uploads)
+                }
                 try await store.writer.freezeOutbox(id: item.id, request: built)
                 request = try await store.reader.outboxItem(id: item.id)?.request
             }
@@ -318,6 +360,7 @@ public struct OutboxSender: Sendable {
             case .accepted: break
             case .retryable(let status, let code, let message):
                 try await store.writer.markOutbox(id: item.id, state: .retrying, status: status, code: code, error: message, countAttempt: true)
+                if code == "plaintext_write_rejected" { try await store.writer.clearOutboxRequest(id: item.id) }
                 blocked.insert(conversation)
                 nextRetry = min(nextRetry ?? .max, item.attempts + 1)
             case .permanent(let status, let code, let message):

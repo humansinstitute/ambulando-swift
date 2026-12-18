@@ -217,6 +217,21 @@ private struct AddWorkspaceCard: View {
                 Button("Create a new workspace") { flow.showCreate = true }.accessibilityIdentifier("addworkspace.showCreate")
             }
         }
+        if flow.canCreateEncrypted {
+            VStack(alignment: .leading, spacing: 4) {
+                if let id = flow.createdEncryptedId {
+                    if let entry = flow.legacyEntries.first(where: { $0.workspace.id == id }) {
+                        Button("Open encrypted workspace") { flow.openLegacy(entry) }
+                    }
+                } else {
+                    Button("Create encrypted workspace") { flow.createEncrypted() }
+                        .disabled(flow.creating).accessibilityIdentifier("addworkspace.createEncrypted")
+                }
+                if let notice = flow.encryptedNotice { Text(notice).font(.amb(.callout)) }
+                Text("Encrypt chat messages and their attachments in a new workspace. Tasks, Docs, reactions and the Files library are unavailable here.")
+                    .font(.amb(.caption)).foregroundStyle(.secondary)
+            }
+        }
         Button("Back") { flow.cancel() }.accessibilityIdentifier("addworkspace.back")
     }
 

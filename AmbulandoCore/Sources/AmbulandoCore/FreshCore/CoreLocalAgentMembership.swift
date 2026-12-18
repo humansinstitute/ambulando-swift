@@ -68,6 +68,7 @@ extension WorkspaceSync {
                 throw TowerError.malformed("local agent membership")
             }
         }
+        try await SyncEncryptionAdmin.membershipChanged(client: client, connection: connection, workspace: workspace, identity: identity, removed: false)
         return LocalAgentWorkspaceTarget(origin: origin.description, workspaceId: workspace.id, appNpub: workspace.appNpub,
                                          ownerNpub: workspace.ownerNpub ?? connection.signerNpub, humanNpub: connection.signerNpub)
     }

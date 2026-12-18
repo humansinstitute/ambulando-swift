@@ -231,7 +231,11 @@ extension ScopeChannelManager {
         }
         let body = try request.2.map { try JSONSerialization.jsonObject(with: $0) as! [String: Any] }
         let result = try await send(connection, workspace, method: request.0, path: try TowerAPI.base(workspace.id) + request.1, body: body, operation: .readPermissions)
-        if case .addMember(let npub, _) = command { try await store.writer.confirmMemberRemoval(workspace: workspace.id, npub: npub, removed: false) }
+        if case .addMember(let npub, _) = command {
+            try await store.writer.confirmMemberRemoval(workspace: workspace.id, npub: npub, removed: false)
+            let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
+            try await SyncEncryptionAdmin.membershipChanged(client: client, connection: connection, workspace: workspace, identity: identity, removed: false)
+        }
         if case .profile = command {
             try await store.writer.confirmAdministrationProfile(connection: connection.id, workspace: workspace.id, submitted: request.2 ?? Data(), returned: JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]))
         }
@@ -418,6 +422,8 @@ extension ScopeChannelManager {
         guard png.count <= 8 * 1024 * 1024, let owner = workspace.ownerNpub, NostrKeys.isValidNpub(owner) else { throw ManagementError.invalid("Choose an image smaller than 8 MB for a workspace with a known owner.") }
         let fresh = try await membership(connection, workspace)
         guard fresh.isAdmin else { throw ManagementError.forbidden("Workspace administrator access is required to upload a public avatar.") }
+        let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
+        guard try await client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) == nil else { throw SyncEncryptionError.unsupported }
         let object = try await send(connection, workspace, method: "POST", path: "/api/v4/storage/prepare", body: ["owner_npub": owner, "content_type": "image/png", "size_bytes": png.count, "file_name": "workspace-avatar.png", "is_public": true,
                                                                                                               "metadata": ["purpose": "workspace-profile/avatar", "visibility": "public", "workspace_id": workspace.id]], operation: .readPermissions)
         guard let id = object["object_id"] as? String, let upload = object["upload_url"] as? String,
@@ -538,6 +544,8 @@ extension ScopeChannelManager {
         } catch {
             throw ManagementError.unexpected("Tower removed this membership, but this device could not save the updated directory. Reconnect and refresh before selecting recipients. Do not repeat removal.")
         }
+        let client = TowerClient(origin: try TowerOrigin(preview.connection.origin), transport: transport, signer: identity)
+        try await SyncEncryptionAdmin.membershipChanged(client: client, connection: preview.connection, workspace: preview.workspace, identity: identity, removed: true)
     }
 }
 

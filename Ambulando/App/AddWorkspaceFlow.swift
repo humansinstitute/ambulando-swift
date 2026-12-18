@@ -417,6 +417,46 @@ final class AddWorkspaceFlow {
 
     func useHTTPSInstead() { guard canUseHTTPSInstead else { return }; changeRoute("https"); continueTapped() }
 
+    private(set) var encryptedNotice: String?
+    private(set) var createdEncryptedId: String?
+    var canCreateEncrypted: Bool { (legacyOrigin != nil || flow != nil) && origin != nil && model.isUnlocked }
+
+    func createEncrypted() {
+        guard canCreateEncrypted, !creating, createdEncryptedId == nil, let origin, let account else { return }
+        let mine = epoch
+        creating = true
+        creatingName = "Encrypted workspace"
+        encryptedNotice = nil
+        Task {
+            defer { creating = false }
+            if legacyOrigin == nil {
+                await model.connectDiscoveredTower(origin.description)
+                guard alive(mine, account) else { return }
+            }
+            guard model.pendingTowerWorkspaceChoice == origin.description else {
+                encryptedNotice = model.notice ?? "Reconnect to this NStack before creating a workspace."
+                return
+            }
+            do {
+                let id = try await model.createEncryptedWorkspace(origin: origin, account: account)
+                guard alive(mine, account) else { return }
+                createdEncryptedId = id
+                legacyOrigin = origin.description
+                let deadline = ContinuousClock.now + .seconds(12)
+                while alive(mine, account), ContinuousClock.now < deadline {
+                    if let entry = legacyEntries.first(where: { $0.workspace.id == id && $0.boundary.signerNpub == account }) {
+                        openLegacy(entry)
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                if alive(mine, account) { encryptedNotice = "Workspace created. Waiting for it to appear in the list." }
+            } catch {
+                if alive(mine, account) { encryptedNotice = "Could not confirm creation. Check the workspace list before retrying. " + error.localizedDescription }
+            }
+        }
+    }
+
     func create() {
         guard let flow else { return }
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -536,6 +576,7 @@ final class AddWorkspaceFlow {
     private func reset() {
         flow = nil; legacyOrigin = nil; legacyChecked = false; workspaces = []; chips = [:]; selected = nil; status = nil; review = nil
         steps = []; serverIdentity = nil; showCreate = false
+        encryptedNotice = nil; createdEncryptedId = nil
     }
     func cancel() {
         epoch += 1
