@@ -6,17 +6,17 @@ import UniformTypeIdentifiers
 struct GoalPlanImportView: View {
     let goals: GoalsModel
     let workspaceID: String
+    let selectedGoalID: String?
     @Environment(\.dismiss) private var dismiss
     @State private var channel = ""
     @State private var filePicker = false
     @State private var fileName = ""
     @State private var data: Data?
     @State private var baseline = [GoalDocument]()
-    @State private var mappings = [String: String]()
     @State private var preview: GoalPlanImport.Preview?
     @State private var error: String?
     @State private var busy = false
-    @State private var confirming = false
+    @State private var choosingChannel = false
 
     private var rows: [GoalDocument] {
         goals.goals.filter { $0.file.workspaceId == workspaceID && $0.file.channelId == channel && $0.storage == .relational }
@@ -30,63 +30,52 @@ struct GoalPlanImportView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Import goal plan").font(.title2.bold())
-            Text("Choose a channel you can edit. The server checks access when you apply. Only channels with relational goals are listed.")
-            Picker("Channel", selection: $channel) {
-                Text("Choose channel").tag("")
-                ForEach(channels, id: \.self) { id in
-                    let example = goals.goals.first { $0.file.channelId == id }?.goal.name ?? ""
-                    Text("\(id == goals.channel?.id ? "Personal Goals" : example) · \(id)").tag(id)
+            if !channel.isEmpty && !channels.contains(channel) {
+                Text("The destination is no longer available. Reopen Import plan.")
+            } else if channels.isEmpty {
+                Text("Open a channel with relational goals before importing.")
+            } else if choosingChannel {
+                if selectedGoalID != nil {
+                    Text("The selected goal is unavailable for import. Choose another channel for the whole plan.")
                 }
+                Picker("Channel", selection: $channel) {
+                    Text("Choose a channel you can edit").tag("")
+                    ForEach(channels, id: \.self) { id in Text(label(id)).tag(id) }
+                }
+            } else {
+                Text("Destination · \(label(channel))")
             }
-            .onChange(of: channel) { mappings = [:]; review() }
             HStack {
                 Button("Choose plan JSON…") { filePicker = true }.disabled(rows.isEmpty)
                 Text(fileName).lineLimit(1)
-                Spacer()
-                Button("Refresh and review") {
-                    busy = true
-                    Task { await goals.refresh(); mappings = [:]; review() }
-                }
             }
             if let error { Text(error).foregroundStyle(.red) }
-            if let preview {
-                if baseline != rows { Text("Goals changed. Refresh and review again.").foregroundStyle(.orange) }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(preview.choices, id: \.sourceId) { choice in
-                            Text(choice.name).font(.headline)
-                            Picker("Destination", selection: Binding(get: { mappings[choice.sourceId] ?? choice.suggested }, set: {
-                                mappings[choice.sourceId] = $0.isEmpty ? nil : $0
-                                review()
-                            })) {
-                                if choice.suggested.isEmpty { Text("Choose match").tag("") }
-                                ForEach(choice.options.keys.sorted(), id: \.self) { key in
-                                    Text(choice.options[key] ?? key).tag(key)
-                                }
-                            }
-                        }
-                        ForEach(preview.issues.indices, id: \.self) { Text(preview.issues[$0]).foregroundStyle(.orange) }
-                        ForEach(preview.lines.indices, id: \.self) { Text(preview.lines[$0]) }
-                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }
+            if baseline != rows && preview != nil {
+                Text("Goals changed. Review the updated summary before importing.").foregroundStyle(.orange)
+                Button("Update summary") { review() }
+            } else if let preview {
+                Text(preview.canApply
+                     ? "\(preview.edits.count) new goals · \(preview.dependencies) dependencies · \(preview.deliverables) deliverables · \(preview.underway) underway · \(preview.skipped) already imported"
+                     : "All \(preview.skipped) goals were already imported. No changes needed.")
             }
+            Text("Existing goals and checkpoints stay unchanged. The server checks write access on import.")
+                .foregroundStyle(.secondary)
             Spacer()
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Close") { dismiss() }
-                Button("Apply reviewed changes…") { confirming = true }
+                Button("Import") { apply() }
                     .disabled(preview?.canApply != true || baseline != rows || rows.isEmpty)
             }
         }
-        .padding(20).frame(width: 680, height: 550).disabled(busy).interactiveDismissDisabled(busy)
+        .padding(20).frame(width: 540, height: 300).disabled(busy).interactiveDismissDisabled(busy)
         .fileImporter(isPresented: $filePicker, allowedContentTypes: [.json]) { result in
             guard case .success(let url) = result else { return }
             busy = true
             preview = nil
             data = nil
             fileName = url.lastPathComponent
-            mappings = [:]
             Task {
                 do {
                     data = try await Task.detached {
@@ -100,9 +89,31 @@ struct GoalPlanImportView: View {
                 } catch { self.error = "Could not open this plan."; busy = false }
             }
         }
-        .confirmationDialog("Save changes to \(preview?.edits.count ?? 0) goals in \(channel)?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Apply changes") { apply() }
+        .onAppear {
+            // A background refresh must never redirect an open import.
+            guard channel.isEmpty else { return }
+            if let automaticChannel { channel = automaticChannel }
+            else { choosingChannel = true }
         }
+        .onChange(of: channel) { review() }
+    }
+
+    private var automaticChannel: String? {
+        if let selectedGoalID {
+            guard let selected = goals.goal(selectedGoalID), selected.storage == .relational,
+                  selected.file.workspaceId == workspaceID, channels.contains(selected.file.channelId) else { return nil }
+            return selected.file.channelId
+        }
+        if !goals.allAccessible, let personal = goals.channel?.id {
+            return channels.contains(personal) ? personal : nil
+        }
+        return channels.count == 1 ? channels.first : nil
+    }
+
+    private func label(_ id: String) -> String {
+        if id == goals.channel?.id { return "Personal Goals" }
+        let example = goals.goals.first { $0.file.channelId == id }?.goal.name ?? ""
+        return "\(example) · \(id)"
     }
 
     private func review() {
@@ -111,21 +122,23 @@ struct GoalPlanImportView: View {
         baseline = rows
         guard let data, !baseline.isEmpty else { busy = false; return }
         busy = true
-        Task {
+        Task { [baseline, workspaceID, channel] in
             defer { busy = false }
             do {
-                preview = try await Task.detached { [baseline, workspaceID, channel, mappings] in
+                preview = try await Task.detached {
                     try GoalPlanImport.preview(data: data, baseline: baseline, workspaceId: workspaceID,
-                                               channelId: channel, mappings: mappings)
+                                               channelId: channel)
                 }.value
-            } catch { self.error = GoalsModel.message(error) }
+            } catch {
+                self.error = GoalsModel.message(error)
+            }
         }
     }
 
     private func apply() {
         guard let preview, preview.canApply, !busy, !rows.isEmpty, rows == baseline else { return }
         busy = true
-        Task {
+        Task { [baseline, channel] in
             defer { busy = false }
             do {
                 try await goals.saveTree(preview.edits, baseline: baseline, channel: channel, requireFullBaseline: true)

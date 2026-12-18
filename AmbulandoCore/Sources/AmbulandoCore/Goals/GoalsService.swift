@@ -211,7 +211,7 @@ public struct GoalsService: Sendable {
                 else { throw GoalError.conflict("Goals changed elsewhere. Reload before saving.") }
                 try await verifyAddedReferences(before: head?.goal ?? Goal(name: "", description: ""), after: goal)
             }
-            let saved = try await repository.saveBatch(edits, before: snapshot, actor: viewer)
+            let saved = try await repository.saveBatch(edits, before: snapshot, actor: viewer, importOnly: requireFullBaseline)
             if var local = await cached(), case .ready(let channel, _) = local.space, channel.id == channelId {
                 let ids = Set(saved.map(\.id))
                 local.goals = (local.goals.filter { !ids.contains($0.id) } + saved).sorted(by: Self.order)

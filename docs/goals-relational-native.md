@@ -74,16 +74,19 @@ leave the active checklist. Promotion uses DNS UUIDv5 with the UTF-8 name
 `ambulando:checkpoint:v1:<workspace>:<channel>:<goal>:<checkpoint>`. UUIDs are lowercase and
 the original checkpoint ID is case sensitive. Never infer a chain from checkpoint order.
 
-**Import plan** reads local JSON up to 1 MiB. Choose a channel with existing relational goals.
-Review the proposed creation or reuse of each goal and checkpoint. Title or alias matches require
-a decision. Check renamed goals manually. Review dependency arrows and status before confirming.
-Closing discards the preview. Applying rechecks the channel snapshot and submits one signed
-revision-checked batch with the user's existing access. On a conflict refresh and review again.
+**Import plan** reads local JSON up to 1 MiB. The Mac uses the selected goal’s relational
+channel or the current personal Goals channel. Without a selection in workspace Goals,
+it uses the sole relational channel. If the selection is ineligible or several destinations
+remain, choose one channel for the whole plan. Review the summary and click Import. The importer
+creates only new goals. Names, aliases and checkpoints never select or change existing records.
+Closing discards the preview. Import rechecks the snapshot and submits one signed batch under
+the user's existing access. A retired ID blocks the whole batch. Refresh after a conflict.
 A File-only channel needs separately authorized relational cutover before these actions are available.
 
 The `ambulando.goal-plan.v1` JSON object contains `schema`, a source File UUID in `file`, and
 1–500 `nodes`. Each node supplies a stable string `id`, `name`, string array `aliases`, tree
 `status`, numeric `x` and `y`, Boolean `deliverable` and a `predecessors` array of node IDs.
 The importer records DNS UUIDv5 of `ambulando:whiteboard:v1:<workspace>:<channel>:<file>:<node>`
-in `goal_tree_v1.whiteboard_source_id`. Repeating the same import preserves subsequent edits.
+as both the new goal ID and `goal_tree_v1.whiteboard_source_id`. It retains the original
+File and element IDs, supplied version and SHA-256, and board coordinates. Repeating the same import preserves subsequent edits.
 This is a one-time import. Later changes to already imported nodes require explicit edits.

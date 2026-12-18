@@ -313,6 +313,24 @@ import Testing
 }
 
 extension GoalsRelationalTests {
+    @Test func partialImportDoesNotRewritePriorGoals() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repository = Self.repository(api)
+        let before = try #require(try await repository.snapshot())
+        let data = GoalPlanImportTests().plan()
+        let plan = try GoalPlanImport.preview(data: data, baseline: [], workspaceId: Self.workspace, channelId: Self.channel)
+        let first = plan.edits.filter { $0.value.name == "Build" }
+        _ = try await repository.saveBatch(first, before: before, actor: TestKeys.npub, importOnly: true)
+        let fresh = try #require(try await repository.snapshot())
+        let docs = try fresh.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
+        let partial = try GoalPlanImport.preview(data: data, baseline: docs, workspaceId: Self.workspace, channelId: Self.channel)
+        let saved = try await repository.saveBatch(partial.edits, before: fresh, actor: TestKeys.npub, importOnly: true)
+        #expect(saved.count == 1 && fixture.tables["goal_history"]?.count == 2)
+        #expect(fixture.commits == 2)
+    }
+
     @Test func retiredGoalIdentityCannotBeReused() async throws {
         let fixture = try Fixture(), identity = try await makeIdentity()
         let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
@@ -325,6 +343,16 @@ extension GoalsRelationalTests {
         let retired = GoalsRelationalRepository.Snapshot(generation: before.generation, authority: before.authority, tables: tables)
         await #expect(throws: GoalError.self) {
             try await repository.saveBatch([Self.id: Goal(name: "Replacement", description: "No")], before: retired, actor: TestKeys.npub)
+        }
+        let plan = try GoalPlanImport.preview(data: GoalPlanImportTests().plan(), baseline: [],
+                                              workspaceId: Self.workspace, channelId: Self.channel)
+        let reserved = try #require(plan.edits.keys.sorted().last)
+        tables["goals"] = [row.setting("id", .string(reserved)).setting("tombstoned_at", .string("2026-01-01T00:00:00Z"))]
+        tables["goal_checkpoints"] = []
+        tables["goal_associations"] = []
+        let hidden = GoalsRelationalRepository.Snapshot(generation: before.generation, authority: before.authority, tables: tables)
+        await #expect(throws: GoalError.self) {
+            try await repository.saveBatch(plan.edits, before: hidden, actor: TestKeys.npub, importOnly: true)
         }
         #expect(fixture.batchAttempts == 0)
     }

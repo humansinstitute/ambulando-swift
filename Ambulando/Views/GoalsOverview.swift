@@ -55,7 +55,10 @@ struct GoalsOverview: View {
             }
         }
         .padding(18)
-        .sheet(isPresented: $importing) { GoalPlanImportView(goals: goals, workspaceID: workspace.id) }
+        .sheet(isPresented: $importing) {
+            GoalPlanImportView(goals: goals, workspaceID: workspace.id,
+                               selectedGoalID: mode == "Cards" ? nil : selected)
+        }
         .sheet(isPresented: $showAccess) {
             if let channel = goals.channel { GoalsAccessSheet(goals: goals, channel: channel, agents: agents) }
         }

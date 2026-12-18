@@ -95,7 +95,7 @@ public struct GoalsRelationalRepository: Sendable {
     }
 
     func saveBatch(_ edits: [String: Goal], before: Snapshot, actor: String,
-                   operationId: String = UUID().uuidString.lowercased(), recoverCreate: Bool = false) async throws -> [GoalDocument] {
+                   operationId: String = UUID().uuidString.lowercased(), recoverCreate: Bool = false, importOnly: Bool = false) async throws -> [GoalDocument] {
         guard !edits.isEmpty, lowerUUID(operationId) == operationId else { throw GoalsRelationalRows.invalid }
         let pending = try await cache?.read(pendingSlot).map(JSONValue.parse)
         if try await recoverPending() {
@@ -109,7 +109,13 @@ public struct GoalsRelationalRepository: Sendable {
         }
         let documents = try before.documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
         let original = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.goal) })
-        let changes = try GoalGraph(original).guardedChanges(edits, original: original)
+        let changes: [String: Goal]
+        if importOnly {
+            try GoalPlanImport.validateInserts(edits, original: original)
+            changes = edits
+        } else {
+            changes = try GoalGraph(original).guardedChanges(edits, original: original)
+        }
         // A promoted checkpoint must never silently reopen completed work downstream.
         let promoting = edits.contains { id, goal in
             goal.extra[GoalTree.key]?["checkpoint_goal_ids"] != original[id]?.extra[GoalTree.key]?["checkpoint_goal_ids"]
