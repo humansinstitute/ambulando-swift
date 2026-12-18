@@ -373,6 +373,44 @@ extension GoalsRelationalTests {
         for id in [launch, sets, boards] { #expect(try GoalTree(reset[id]!).phase == .waiting) }
     }
 
+    @Test func malformedCoordinatesKeepLinkedGoalsEditable() throws {
+        var valid = try Self.value()
+        valid.extra = valid.extra.setting(GoalTree.key, .object([("x", .int(12)), ("y", .int(-8))]))
+        for raw in [#""NaN""#, #""Infinity""#, #""12""#, "null", "1e999", "-1e999", "{}", "[]", "true"] {
+            var child = try Self.value()
+            let data = try JSONValue.parse(Data(#"{"x":\#(raw),"y":-1e40,"parent_ids":["\#(Self.id)"]}"#.utf8))
+            child.extra = child.extra.setting(GoalTree.key, data)
+            let original = [Self.id: valid, Fixtures.scopeB: child]
+            let graph = try GoalGraph(original)
+            #expect(graph.component(Self.id).count == 2)
+            #expect(graph.nodes[Self.id]?.x == 12 && graph.nodes[Self.id]?.y == -8)
+            var draft = try #require(graph.nodes[Fixtures.scopeB])
+            #expect(draft.x == nil && draft.y == -100000)
+            draft.blocker = "Waiting for cast"
+            let edit = try draft.applying(to: child)
+            let changes = try graph.guardedChanges([Fixtures.scopeB: edit], original: original)
+            let saved = try #require(changes[Fixtures.scopeB])
+            #expect(saved.extra[GoalTree.key]?["x"] == nil)
+            #expect(try GoalTree(saved) == draft)
+        }
+    }
+
+    @Test func nativeStatusControlsWritesDespiteMigrationMarker() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repository = Self.repository(api)
+        let marker = try #require(fixture.tables["goals_authority"]?.first)
+        fixture.tables["goals_authority"] = [marker.setting("mode", .string("frozen"))]
+        let before = try #require(try await repository.snapshot())
+        var edit = try Self.value()
+        edit.name = "Active native authority"
+        _ = try await repository.save(goal: edit, id: Self.id, before: before, actor: TestKeys.npub)
+        #expect(fixture.commits == 1 && fixture.fileWrites == 0)
+        fixture.tables["goals_authority"] = [marker]
+        fixture.freeze()
+        await #expect(throws: GoalSaveFailed.self) { try await repository.snapshot() }
+    }
+
     @Test func treeWireBoundsAndExtensions() throws {
         var goal = try Self.value()
         goal.extra = goal.extra.setting(GoalTree.key, .object([("future", .int(42)), ("x", .int(100001))]))
@@ -380,6 +418,8 @@ extension GoalsRelationalTests {
         #expect(tree.x == 100000)
         let saved = try tree.applying(to: goal)
         #expect(saved.extra[GoalTree.key]?["future"] == .int(42))
+        tree.y = .nan
+        #expect(throws: GoalError.self) { try tree.applying(to: goal) }
         tree.y = -100001
         #expect(throws: GoalError.self) { try tree.applying(to: goal) }
         goal.extra = goal.extra.setting(GoalTree.key, .object([("successor_ids", .array([]))]))

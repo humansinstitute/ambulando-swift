@@ -23,9 +23,8 @@ public struct GoalTree: Equatable, Sendable {
                 return id
             })
         }
-        func coordinate(_ key: String) throws -> Double? {
-            guard let value = data[key] else { return nil }
-            guard case .number(let raw) = value, let n = Double(raw), n.isFinite else { throw invalid }
+        func coordinate(_ key: String) -> Double? {
+            guard case .number(let raw)? = data[key], let n = Double(raw), n.isFinite else { return nil }
             return min(100000, max(-100000, n))
         }
         parents = try ids("parent_ids")
@@ -34,8 +33,8 @@ public struct GoalTree: Equatable, Sendable {
         phase = goal.status == .completed ? .done : saved == .done ? .waiting : saved
         blocker = try data.string("blocker") ?? ""
         deliverable = try data.bool("deliverable") ?? false
-        x = try coordinate("x")
-        y = try coordinate("y")
+        x = coordinate("x")
+        y = coordinate("y")
     }
 
     public func applying(to goal: Goal) throws -> Goal {
