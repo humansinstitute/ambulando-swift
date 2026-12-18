@@ -16,7 +16,7 @@
     static let execution = MacRegressionMemory<String>()
     static func execute(_ source: String, inputs: Data, post: Bool) async throws {
       guard enabled, !post, execution.load() == nil, try CoreJSON.parse(inputs) == .object([:])
-      else { throw FreshCoreError("fixture_invalid_launch") }
+      else { throw FreshCoreError("routine_ledger_unavailable", status: 404) }
       try await Task.sleep(for: .milliseconds(300))
       execution.save(source)
     }
@@ -203,7 +203,7 @@
       let header: Row = [
         "routine_id": id(3), "version_no": 1, "summary": "Choose three priorities.",
         "assigned_device_id": id(5),
-        "inputs_json": "[]", "outputs_json": "{\"summary\":\"choose.result\"}",
+        "inputs_json": mode == "namedInputs" ? #"["project_name","review_notes"]"# : "[]", "outputs_json": "{\"summary\":\"choose.result\"}",
       ]
       var payload = header
       payload["name"] = "Morning priorities"
@@ -268,6 +268,13 @@
   extension MacThreadRegression {
     static func routineCheck(_ window: NSWindow, model: AppModel) async throws {
       typealias F = MacRoutineFixture
+      for code in ["other_mac", "local_key_missing", "lease_expired", "assignment_cancelled"] {
+        try require(MacRoutineExecution.preflightCode(FreshCoreError(code)) == code, "preflight history " + code)
+      }
+      for status in [404, 409] {
+        let error = FreshCoreError("routine_ledger_unavailable", status: status)
+        try require(MacRoutineExecution.message(error).contains("HTTP " + String(status)), "assignment HTTP status")
+      }
       let failed = try JSONDecoder().decode(RoutineAttempt.self, from: Data(
         #"{"source":"source","occurrenceID":"occurrence","startedAt":0,"updatedAt":1,"state":"failed","error":"Claim denied"}"#.utf8))
       for admission: CoreJSON in [.object(["source_id": .string("source"), "occurrence_id": .string("id")]),
@@ -344,29 +351,44 @@
       try snapshot(window, model: model, name: "routines")
       try press(window, "routine.item." + F.id(3))
       try await waitFor(window, "routine.run." + F.id(7), "individual history")
-      try snapshot(window, model: model, name: "review")
       try await waitFor(window, "routine.testRun." + F.id(4), "test launch")
+      await settle()
+      try require(containsText(window, "No inputs required"), "zero input test requires no JSON")
+      try snapshot(window, model: model, name: "review")
       try press(window, "routine.testRun." + F.id(4))
       try await waitFor(window, "routine.confirmRun", "explicit test confirmation")
+      try snapshot(window, model: model, name: "confirmation")
       try press(window, "routine.confirmRun")
       try await waitFor(window, "routine.test.status", "visible launch status")
       try await waitFor(window, "routine.ledger." + F.id(8), "completed test history")
       try press(window, "routine.ledger." + F.id(8))
       try await waitFor(window, "routine.step.choose", "step detail")
       try require(containsText(window, "Fixture output") && containsText(window, "Started ") &&
-        containsText(window, "Inputs  {"), "inputs, timing and output")
+        containsText(window, "a · fixture"), "inputs, timing and output")
       let firstSource = F.execution.load()
+      F.scenario.save("rejected")
       try press(window, "routine.testRun." + F.id(4))
       try await waitFor(window, "routine.confirmRun", "second confirmation")
       try press(window, "routine.confirmRun")
       await settle()
-      try require(containsText(window, "fixture_invalid_launch") && F.execution.load() == firstSource,
+      try require(containsText(window, "HTTP 404") && F.execution.load() == firstSource,
         "rejected attempt keeps actionable error and does not replace successful history")
+      try snapshot(window, model: model, name: "run-failure")
+      F.scenario.save("ready")
       try press(window, "routines.recent")
       await settle()
       try await waitFor(window, "routine.ledger." + F.id(8), "reopened execution history")
+      try press(window, "routine.ledger." + F.id(8))
+      if find(window, "routine.step.choose") == nil {
+        await settle()
+        if find(window, "routine.step.choose") == nil { try press(window, "routine.ledger." + F.id(8)) }
+      }
+      try await waitFor(window, "routine.step.choose", "expanded history")
+      await settle()
+      try snapshot(window, model: model, name: "run-steps")
       try press(window, "routine.run." + F.id(7))
       try await waitFor(window, "routine.result", "step result")
+      await settle()
       try snapshot(window, model: model, name: "result")
       // Native visual builder: opens from New Routine, Add step offers Agent and a disabled Function.
       try press(window, "routines.overview")
@@ -446,6 +468,8 @@
         connectionId: connection.id, workspaceId: FixtureTower.studio,
         channelId: FixtureTower.generalChannel)
       let draft = MacRegressionMemory<String>()
+      F.scenario.save("namedInputs")
+      defer { F.scenario.save("ready") }
       let sheet = NSWindow(
         contentViewController: NSHostingController(
           rootView:
@@ -456,11 +480,26 @@
       try await waitFor(sheet, "routine.item." + F.id(3), "chat review")
       try press(sheet, "routine.item." + F.id(3))
       try await waitFor(sheet, "routine.assign." + F.id(4), "chat assignment")
+      try await waitFor(sheet, "routine.testRun." + F.id(4), "named input test")
+      try require(containsText(sheet, "Project Name") && containsText(sheet, "Review Notes"), "named input controls")
+      try press(sheet, "routine.testRun." + F.id(4))
+      await settle()
+      try require(containsText(sheet, "Enter a value for project_name"), "empty input blocked")
       try snapshot(sheet, model: model, name: "chat")
+      F.scenario.save("ready")
       try press(sheet, "routine.change." + F.id(4))
       await settle()
       try require(draft.load()?.contains(F.id(4)) == true, "exact change request draft")
+      F.scenario.save("otherMac")
+      try press(sheet, "routines.overview")
+      try await waitFor(sheet, "routine.item." + F.id(3), "different device overview")
+      try press(sheet, "routine.item." + F.id(3))
+      try await waitFor(sheet, "routine.createHere", "different device action")
+      try require(find(sheet, "routine.testRun." + F.id(4)) == nil, "another device cannot launch here")
+      try snapshot(sheet, model: model, name: "other-mac")
+      F.scenario.save("ready")
       sheet.orderOut(nil)
+      sheet.contentViewController = nil
       try await checkRunMessage(window, model: model)
       print("PASS Routines scoped reads, permission checks, history, results, visual builder, canonical save and pause/resume")
     }
@@ -491,6 +530,7 @@
       await settle()
       try press(chat, "routine.pill")
       try await waitFor(window, "routine.assign." + F.id(4), "linked Routine")
+      await settle()
       try await menuAction(chat, title: "Edit Routine")
       try await waitFor(window, "routine.builder.scope", "linked editor scope")
       try await waitFor(window, "routine.builder.channel", "linked editor channel")

@@ -4,6 +4,23 @@ import XCTest
 
 /// Exercise the signed client against isolated rows, including a head race after archive.
 final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
+    func testManualFields() throws {
+        let empty = try RoutineTestInputs(payload: .object(["inputs_json": .string("[]")]))
+        XCTAssertTrue(empty.names.isEmpty)
+        XCTAssertEqual(try empty.encode([:]), Data("{}".utf8))
+        XCTAssertThrowsError(try empty.encode(["extra": "x"]))
+        let schema = try RoutineTestInputs(payload: .object([
+            "inputs_json": .string(#"["note","allow"]"#),
+            "steps": .array([.object(["config_json": .string(#"{"action":{"whenTrue":"gate"},"inputs":{"gate":"input.allow"}}"#)])])
+        ]))
+        XCTAssertThrowsError(try schema.encode(["allow": "true"]))
+        XCTAssertThrowsError(try schema.encode(["note": "x"]))
+        XCTAssertThrowsError(try schema.encode(["note": String(repeating: "x", count: 16384), "allow": "true"]))
+        let encoded = try CoreJSON.parse(schema.encode(["note": "a\nb", "allow": "true"]))
+        XCTAssertEqual(encoded["allow"], .bool(true))
+        XCTAssertEqual(encoded["note"], .string("a\nb"))
+    }
+
     private final class Server: @unchecked Sendable {
         let channel = UUID().uuidString.lowercased()
         let routine = UUID().uuidString.lowercased()
@@ -16,6 +33,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var cancellations = 0
         var edition: CoreJSON?
         var assigned: CoreJSON?
+        var expiry: String?
         var legacyServer = false
         var rejection: (action: String, status: Int)?
         var actions: [String] = []
@@ -89,7 +107,9 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                                 "channel_id": channel, "device_suite": "nostr-v1"])
                         case "inspect":
                             guard let assigned else { return (200, ["head": NSNull()]) }
-                            return (200, ["head": ["id": head, "intent": try JSONSerialization.jsonObject(with: assigned.canonicalData())]])
+                            var event: [String: Any] = ["id": head, "intent": try JSONSerialization.jsonObject(with: assigned.canonicalData())]
+                            event["expires_at"] = expiry
+                            return (200, ["head": event])
                         case "cancel":
                             XCTAssertEqual(intent["previous_id"]?.text, head)
                             cancellations += 1
@@ -171,14 +191,76 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         let edition = try XCTUnwrap(library.proposals.values.first)
         let preview = try await runtime.routineExecution(edition, assigning: true, previewAssignment: true, validate: validate)
         XCTAssertEqual(preview, .null)
+        let emptyStatus = try await runtime.assignmentSummary(edition)
+        XCTAssertTrue(emptyStatus.hasPrefix("Unassigned"))
         XCTAssertNil(server.assigned)
+        server.actions = []
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in
+                throw FreshCoreError("other_mac")
+            }, validate: validate)
+            XCTFail("ignored device mismatch")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "other_mac") }
+        XCTAssertEqual(server.actions, ["binding", "inspect"])
         server.denyWrites = true
         do {
-            _ = try await runtime.routineExecution(edition, assigning: true, validate: validate)
+            _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
             XCTFail("writer assigned without permission")
-        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_ledger_unavailable") }
+        } catch let error as FreshCoreError {
+            XCTAssertEqual(error.code, "routine_ledger_unavailable")
+            XCTAssertEqual(error.status, 403)
+        }
         XCTAssertNil(server.assigned)
+        for status in [404, 409, 503] {
+            server.rejection = ("assign", status)
+            server.actions = []
+            do {
+                _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
+                XCTFail("granted authority on rejected assignment")
+            } catch let error as FreshCoreError { XCTAssertEqual(error.status, status) }
+            XCTAssertEqual(server.actions, ["binding", "inspect", "assign"] + (status == 409 ? ["inspect"] : []))
+            XCTAssertNil(server.assigned)
+        }
+        server.rejection = nil
         server.denyWrites = false
+        server.actions = []
+        for _ in 0..<2 {
+            _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
+        }
+        XCTAssertEqual(server.actions, ["binding", "inspect", "assign", "inspect", "binding", "inspect"])
+        let assignedStatus = try await runtime.assignmentSummary(edition)
+        XCTAssertTrue(assignedStatus.hasPrefix("Assigned"))
+        let saved = server.assigned
+        for action in ["claim", "renew", "cancel", "assign", "complete"] {
+            var pins = try XCTUnwrap(saved?.fields)
+            pins["action"] = .string(action)
+            pins[action == "complete" ? "version_id" : "binding_id"] = .string(UUID().uuidString.lowercased())
+            server.assigned = .object(pins)
+            server.actions = []
+            do {
+                _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
+                XCTFail("overwrote existing head")
+            } catch let error as FreshCoreError {
+                let expected = action == "cancel" ? "assignment_cancelled"
+                    : ["claim", "renew"].contains(action) ? "lease_present" : "assignment_unavailable"
+                XCTAssertEqual(error.code, expected)
+            }
+            XCTAssertEqual(server.actions, ["binding", "inspect"])
+        }
+        var lease = try XCTUnwrap(saved?.fields)
+        lease["action"] = .string("claim")
+        server.assigned = .object(lease)
+        for (time, code) in [("2020-01-01T00:00:00.000Z", "lease_expired"), ("2099-01-01T00:00:00Z", "lease_present")] {
+            server.expiry = time
+            server.actions = []
+            do {
+                _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
+                XCTFail("lease replaced silently")
+            } catch let error as FreshCoreError { XCTAssertEqual(error.code, code) }
+            XCTAssertEqual(server.actions, ["binding", "inspect"])
+        }
+        server.expiry = nil
+        server.assigned = saved
         for _ in 0..<2 {
             let previous = server.assigned == nil ? nil : server.head
             let assignment = try await runtime.routineExecution(edition, assigning: true, replacing: previous, validate: validate)

@@ -6,6 +6,7 @@ public struct RoutineAttempt: Codable, Sendable {
     public var occurrenceID: String?
     public var state: String
     public var error: String?
+    public var preflightCode: String?
     public let startedAt: Date
     public var updatedAt: Date
 }
@@ -121,12 +122,12 @@ struct AttemptJournal: Sendable {
         return nil
     }
 
-    func begin(_ source: String, failure: String? = nil) throws {
+    func begin(_ source: String, failure: String? = nil, preflightCode: String? = nil) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let now = Date()
         let row = RoutineAttempt(source: source, state: failure == nil ? "starting" : "failed",
-                                 error: failure, startedAt: now, updatedAt: now)
+                                 error: failure, preflightCode: preflightCode, startedAt: now, updatedAt: now)
         let temporary = directory.appendingPathComponent(UUID().uuidString)
         try JSONEncoder().encode(row).write(to: temporary, options: .withoutOverwriting)
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -202,10 +203,10 @@ struct AttemptJournal: Sendable {
 extension AgentRoutineSetup {
     public static func recordFailure(origin: String, service: String, workspace: String, app: String,
                                      owner: String, channel: String, routine: String, version: String,
-                                     source: String, message: String) async throws {
+                                     source: String, message: String, preflightCode: String? = nil) async throws {
         let journal = try AttemptJournal(root: AttemptJournal.desktopRoot(), boundary: [origin, service, workspace, app,
                                                                                owner, channel, routine, version])
-        do { try journal.begin(source, failure: String(SecretRedactor.redact(message).prefix(1000))) }
+        do { try journal.begin(source, failure: String(SecretRedactor.redact(message).prefix(1000)), preflightCode: preflightCode) }
         catch is RoutineLaunchFailure { return } // Existing attempts own their terminal status.
     }
 

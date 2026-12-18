@@ -58,7 +58,7 @@ remain in history. No local schedule change revokes a server binding.
 1. Set up each local agent the Routine uses on the assigned Mac, with workspace
    access and any folder or tool grants it needs. In **Routines → Overview →
    New Routine**, choose a Scope and then a Channel. The builder also asks for a name, enrolled Routine
-   Device, schedule (daily 06:00 in this Mac's timezone by default) and the
+   Device, optional schedule (manual by default) and the
    first agent's opening prompt. **Add step** offers **Agent**; **Function** is
    shown as coming soon. Each step picks its own agent. Select an earlier
    step's **Final reply** (`<step>.result`) to pass it on. Several steps
@@ -69,17 +69,21 @@ remain in history. No local schedule change revokes a server binding.
    returns `@[Name](mention:routine:<id>)`. Editing saves a new version and
    keeps unknown configuration keys and triggers. The same definitions are
    written by the agent CLI.
-2. New scheduled Routines start paused. Editing within a channel preserves the existing state.
-   Open **All Routines**, choose the latest saved version and check its device,
-   digest, permissions, effects and mappings. Use **Enable Routine** to resume
-   a paused Routine only when ready. Existing installed schedules can resume.
-3. With channel management access, select **Assign edition** and confirm the
-   device and any assignment being replaced. Human and agent editions follow
-   the same path, including pending proposals saved before build 328. Each
-   explicit assignment has a fresh ID. Assignment leaves local scheduling
-   unchanged. Saving a version never transfers an assignment.
-4. On the assigned Mac select **Test run** with the declared JSON inputs
-   (use `{}` for no inputs). **Run now** executes real steps. Posting to chat
+2. Build 342 selects this Mac by its enrolled key when available. A new
+   manual routine starts active. Scheduled routines start paused.
+   Saving a draft skips assignment. Editing keeps the existing state and
+   moving channels pauses the routine. Use **Enable Routine** with care
+   because existing installed schedules can resume.
+3. Saving an active version for this Mac or confirming **Test Run** checks
+   the exact assignment. If none exists, Ambulando requests the initial
+   assignment with channel management permission and verifies the result.
+   A cancelled or different assignment requires **Technical details → Review assignment**.
+   Check for earlier effects and leases before replacing it. A device change
+   requires a new version. Neither saving nor testing installs a schedule.
+   A 404 can indicate missing permission or an older server without direct
+   assignment support. Have the administrator check both before retrying.
+4. Choose **Test Run** on the selected Mac. Fill each named field if shown.
+   A version with no inputs needs no typing. **Run now** executes real steps. Posting to chat
    is off for each test. To post, select the test toggle and confirm **Run and
    post**. The Routine's history
    lists every step with its agent, final reply or error. A failed step is
@@ -182,10 +186,10 @@ may be omitted and a result too large to record may fail.
   `{"kind":"routine","source":"parent-uuid"}`. The graph uses one executor,
   channel and binding, at most eight levels and sixteen distinct subjects.
   A parent holds its run reservation while releasing the worker permit.
-- **Enable Agent Host schedule** persists consent for this assigned edition
+- **Enable schedule on this Mac** persists consent for this assigned edition
   and its cursor in the encrypted Agent vault. Scheduling can continue after
   the app quits and resumes after host restart and vault unlock. Use **Stop
-  Agent Host schedule** to withdraw local consent. Only empty JSON inputs
+  Agent Host schedule** to withdraw local consent. Only empty inputs
   are supported. Catch-up starts when enabled.
 - **Enable automatic runs** authorizes API and event triggers for this unlocked
   app session. Re-enable after quitting or locking. Event launches take empty inputs.
@@ -208,3 +212,12 @@ may be omitted and a result too large to record may fail.
   check channel management access and retry. Archived Routines cannot resume.
   Pause and Delete require the server to enforce Routine state on admission
   and lease operations.
+
+
+## Manual input rules
+
+The execution host requires exactly the declared names and at most 16 KiB
+of encoded data. The editor binds ordinary fields as text. For an action
+condition, the Mac follows the step mapping back to its declared routine
+input. The confirmation must be true because `RoutineAction.checkCondition`
+rejects false and missing flags. Automatic triggers supply no manual values.

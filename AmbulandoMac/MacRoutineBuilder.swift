@@ -6,13 +6,14 @@ struct MacRoutineBuilder: View {
   let scope: WorkspaceBoundary
   let devices: [WorkspaceRoutineDevice]
   let initial: RoutineDefinition?
-  let onSaved: (RoutineSaveReceipt) -> Void
+  let onSaved: (RoutineSaveReceipt, String) -> Void
 
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
 
   @State private var draft: RoutineDefinition
   @State private var agents: [MemberRecord] = []
+  @State private var localDevice = ""
   @State private var ready = false
   @State private var saving = false
   @State private var saveError = ""
@@ -108,21 +109,21 @@ struct MacRoutineBuilder: View {
     devices: [WorkspaceRoutineDevice],
     initial: RoutineDefinition? = nil,
     defaultChannelId: String = "",
-    onSaved: @escaping (RoutineSaveReceipt) -> Void
+    onSaved: @escaping (RoutineSaveReceipt, String) -> Void
   ) {
     self.scope = scope
     self.devices = devices
     self.initial = initial
     self.onSaved = onSaved
-    let firstDevice = devices.first(where: { !$0.revoked })?.id ?? ""
-    _draft = State(
-      initialValue: initial
+    var starting = initial
         ?? RoutineDefinition.defaultNew(
           channelId: defaultChannelId,
-          deviceId: firstDevice,
+          deviceId: "",
           agentNpub: "",
           timezone: TimeZone.current.identifier
-        ))
+        )
+    if initial == nil { starting.scheduleEnabled = false }
+    _draft = State(initialValue: starting)
   }
 
   var body: some View {
@@ -152,6 +153,13 @@ struct MacRoutineBuilder: View {
     .background(Amb.background)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("routine.builder")
+    .task(id: activeDevices.map(\.id)) {
+      if !activeDevices.isEmpty, model.fixture == nil, let fingerprint = await AgentRoutineSetup.fingerprint(),
+        !Task.isCancelled, let match = activeDevices.first(where: { $0.fingerprint == fingerprint }) {
+        localDevice = match.id
+        if !isEditing && draft.assignedDeviceId.isEmpty { draft.assignedDeviceId = match.id }
+      }
+    }
     .task {
       guard let store = model.store else {
         ready = true
@@ -162,9 +170,6 @@ struct MacRoutineBuilder: View {
         .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
       selectedScope = allChannels.first { $0.id == draft.channelId }?.scopeId ?? ""
       if !channels.contains(where: { $0.id == draft.channelId }) { draft.channelId = "" }
-      if draft.assignedDeviceId.isEmpty, let firstDevice = activeDevices.first {
-        draft.assignedDeviceId = firstDevice.id
-      }
       if let defaultAgent = agents.first?.npub {
         for idx in draft.steps.indices where draft.steps[idx].kind == "agent" && draft.steps[idx].agentNpub.isEmpty {
           draft.steps[idx].agentNpub = defaultAgent
@@ -181,8 +186,8 @@ struct MacRoutineBuilder: View {
           .font(.title3.bold())
         Text(
           isEditing
-            ? "Saving creates a new version and preserves existing advanced configuration. Assign the new version before running it."
-            : "Start with a scheduled agent session, then add sequential, parallel, or joined steps."
+            ? "Saving creates a new version and preserves existing advanced configuration. Review any existing assignment before replacing it."
+            : "Start with an agent and a prompt. Add steps or an optional schedule."
         )
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -367,7 +372,7 @@ struct MacRoutineBuilder: View {
             Picker("Run on device", selection: $draft.assignedDeviceId) {
               Text("Choose an enrolled Mac").tag("")
               ForEach(activeDevices) { device in
-                Text("\(device.name) · \(device.fingerprint.prefix(8))").tag(device.id)
+                Text(device.name + (device.id == localDevice ? " · This Mac" : " · " + String(device.fingerprint.prefix(8)))).tag(device.id)
               }
               if !draft.assignedDeviceId.isEmpty
                 && !activeDevices.contains(where: { $0.id == draft.assignedDeviceId })
@@ -377,6 +382,11 @@ struct MacRoutineBuilder: View {
             }
             .labelsHidden()
             .accessibilityIdentifier("routine.builder.device")
+            if localDevice.isEmpty {
+              Text("To run here, unlock Agents and check this Mac in Devices.").font(.caption)
+            } else if draft.assignedDeviceId == localDevice {
+              Text("Saving prepares this Mac if unassigned. Schedules stay unchanged.").font(.caption)
+            }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -401,11 +411,12 @@ struct MacRoutineBuilder: View {
         HStack {
           Label("Schedule", systemImage: "clock").font(.headline)
           Spacer()
-          Toggle("Run on a schedule", isOn: $draft.scheduleEnabled)
+          Toggle("Include a schedule", isOn: $draft.scheduleEnabled)
             .toggleStyle(.switch)
             .accessibilityIdentifier("routine.builder.scheduleToggle")
         }
         if draft.scheduleEnabled {
+          Text("New scheduled routines start paused. Enable the routine before testing, then enable its schedule separately.").font(.caption)
           HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
               Text("Start time").font(.caption).foregroundStyle(.secondary)
@@ -467,7 +478,7 @@ struct MacRoutineBuilder: View {
           }
           .font(.caption)
         } else {
-          Text("Manual only. Run on demand from Routine details after assignment.")
+          Text("Manual only. Use Test Run in Routine details.")
             .font(.callout)
             .foregroundStyle(.secondary)
         }
@@ -1011,9 +1022,28 @@ struct MacRoutineBuilder: View {
       defer { saving = false }
       do {
         let receipt = try await runtime.saveRoutine(
-          toSave, propose: propose, validate: MacRoutineExecution.validator)
+          toSave, propose: propose,
+          validate: MacRoutineExecution.validator)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        onSaved(receipt)
+        var outcome = ""
+        if propose && !isEditing && toSave.scheduleEnabled {
+          outcome = "Paused. Enable this routine before testing. Enable its schedule separately."
+        } else if propose, !localDevice.isEmpty, toSave.assignedDeviceId == localDevice {
+          do {
+            let library = try await runtime.routineLibrary(validate: MacRoutineExecution.validator)
+            guard let proposal = library.proposals[receipt.versionId], proposal.digest == receipt.digest,
+              proposal.payload["routine_id"]?.text == receipt.routineId,
+              proposal.payload["assigned_device_id"]?.text == localDevice,
+              proposal.channel == toSave.channelId else { throw FreshCoreError("edition_changed") }
+            _ = try await runtime.routineExecution(proposal, assigning: false,
+              prepareLocal: MacRoutineExecution.localCheck(target, model), validate: MacRoutineExecution.validator)
+            outcome = "Assigned to this Mac. Use Test Run when ready."
+          } catch {
+            outcome = "Setup incomplete. " + MacRoutineExecution.message(error)
+          }
+        }
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        onSaved(receipt, outcome)
         dismiss()
       } catch let err as FreshCoreError {
         switch err.code {

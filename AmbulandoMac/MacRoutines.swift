@@ -62,12 +62,21 @@ struct MacRoutines: View {
   @State private var run: CoreJSON?
   @State private var refresh = UUID()
   @State private var busy = true
+  @State private var savedNotice = ""
   @State private var notice = ""
   @State private var builderSheet: RoutineBuilderSheet?
   @State private var deleting = false
   @State private var pendingCancellations: [CoreJSON] = []
   @State private var togglingState = false
   @State private var devices: [WorkspaceRoutineDevice] = []
+  @State private var memberNames = [String: String]()
+  private func agentName(_ key: String) -> String {
+    #if DEBUG
+    if MacRoutineFixture.enabled && model.fixture != nil && key == FixtureTower.rick { return "Sample agent" }
+    #endif
+    guard let name = memberNames[key], !name.isEmpty, name != "Unknown person" else { return "Local agent" }
+    return name
+  }
   @State private var ledgerPages: [String: CoreJSON] = [:]
   @State private var historyError = ""
   @State private var historyRequests: [String: UUID] = [:]
@@ -142,8 +151,8 @@ struct MacRoutines: View {
           devices: devices,
           initial: item.initial,
           defaultChannelId: item.defaultChannelId
-        ) { receipt in
-          notice = "Saved v\(receipt.versionNo) (\(receipt.state)). Reference: \(receipt.reference)"
+        ) { receipt, outcome in
+          savedNotice = "Saved v\(receipt.versionNo) (\(receipt.state)). " + outcome
           model.pendingRoutineTarget = AppModel.RoutineLinkTarget(
             workspaceId: scope.workspaceId, routineId: receipt.routineId)
           refresh = UUID()
@@ -162,7 +171,7 @@ struct MacRoutines: View {
       }
     }
     .onChange(of: model.pendingRoutineTarget) { _, target in
-      guard let target, target.workspaceId == model.selectedWorkspaceBoundary?.workspaceId else { return }
+      guard chat == nil, let target, target.workspaceId == model.selectedWorkspaceBoundary?.workspaceId else { return }
       if !target.edit, let library, openLinkedRoutine(target.routineId, in: library) {
         model.pendingRoutineTarget = nil
       } else {
@@ -196,7 +205,8 @@ struct MacRoutines: View {
     ledgerPages = [:]
     historyRequests = [:]
     attempts = [:]
-    notice = ""
+    notice = savedNotice
+    savedNotice = ""
     defer {
       if !Task.isCancelled {
         busy = false
@@ -231,7 +241,10 @@ struct MacRoutines: View {
         run = fresh.runs.first { $0.key == old.key && $0["container_id"] == old["container_id"] }
       }
       library = fresh
-      if let targetLink = model.pendingRoutineTarget, targetLink.workspaceId == scope.workspaceId {
+      let members = (try? await target.store.reader.members(workspaceId: scope.workspaceId)) ?? []
+      guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+      memberNames = Dictionary(members.map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
+      if chat == nil, let targetLink = model.pendingRoutineTarget, targetLink.workspaceId == scope.workspaceId {
         if !openLinkedRoutine(targetLink.routineId, in: fresh) {
           notice = "Routine not found or access denied in this workspace."
         }
@@ -307,11 +320,15 @@ struct MacRoutines: View {
       : parsed.state == "succeeded" ? .green
       : parsed.state == "claimed" ? .orange : .secondary
     let stateLabel = parsed.displayState
+    let edition = data.proposals[parsed.versionId]
+    let stepNames = edition?.payload["steps"]?.values ?? []
     let stamp = ChatTime.date(parsed.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? parsed.recordedAt
 
     DisclosureGroup {
       VStack(alignment: .leading, spacing: 8) {
-        Text("\(parsed.kind.capitalized) trigger · Occurrence \(parsed.occurrenceId)")
+        DisclosureGroup("Run identifiers") {
+          Text("\(parsed.kind.capitalized) trigger · Occurrence \(parsed.occurrenceId)")
+        }
           .font(.caption.monospaced())
           .foregroundStyle(.secondary)
         if let parent = parsed.parentOccurrenceId {
@@ -323,7 +340,7 @@ struct MacRoutines: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(parsed.failedStep.map { "Failed at step \($0)" } ?? "Run failed")
                 .font(.caption.bold()).foregroundStyle(.red)
-              Text(verbatim: err).font(.callout)
+              Text(verbatim: err.contains("assignment_unavailable") ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : err).font(.callout)
               if let code = parsed.errorCode, !code.isEmpty {
                 Text("Error code: \(code)").font(.caption2.monospaced()).foregroundStyle(.secondary)
               }
@@ -339,7 +356,8 @@ struct MacRoutines: View {
               GroupBox {
                 VStack(alignment: .leading, spacing: 5) {
                   HStack {
-                    Text(verbatim: step.stepKey).font(.callout.bold())
+                    let title = stepNames.first { $0.stepKey == step.stepKey }?.label("title")
+                    Text(verbatim: title ?? step.stepKey).font(.headline)
                     Text(step.state.capitalized)
                       .font(.caption2.bold())
                       .padding(.horizontal, 6)
@@ -349,11 +367,28 @@ struct MacRoutines: View {
                     Spacer()
                   }
                   if let start = step.startedAt {
-                    Text("Started " + start + (step.finishedAt.map { " · Finished " + $0 } ?? "")).font(.caption)
+                    let date = ChatTime.date(start)
+                    let when = date?.formatted(date: .abbreviated, time: .shortened) ?? start
+                    HStack {
+                      Text("Started " + when)
+                      if let date, let end = step.finishedAt.flatMap({ ChatTime.date($0) }), end >= date {
+                        Text("· " + Duration.seconds(end.timeIntervalSince(date)).formatted(.units(allowed: [.hours, .minutes, .seconds])))
+                      }
+                    }.font(.callout).foregroundStyle(.secondary)
                   }
-                  if let inputs = step.inputsJSON { Text(verbatim: "Inputs  " + inputs).font(.callout.monospaced()) }
+                  if let raw = step.inputsJSON, let inputs = try? CoreJSON.parse(Data(raw.utf8)).fields,
+                     !inputs.isEmpty {
+                    Text("Inputs").font(.caption.bold()).foregroundStyle(.secondary)
+                    ForEach(inputs.keys.sorted(), id: \.self) { name in
+                      if let value = inputs[name] {
+                        Text(verbatim: name + " · " + (value.text ?? value.json)).font(.callout)
+                      }
+                    }
+                  }
                   if let reply = step.result, !reply.isEmpty {
-                    Text(verbatim: "Output  " + reply).font(.body).accessibilityIdentifier("routine.step." + step.stepKey)
+                    Divider()
+                    Label("Output", systemImage: "text.alignleft").font(.caption.bold()).foregroundStyle(.secondary)
+                    Text(verbatim: reply).font(.body).accessibilityIdentifier("routine.step." + step.stepKey)
                   }
                   if let err = step.error, !err.isEmpty {
                     Text(verbatim: err + (step.errorCode.map { " (\($0))" } ?? ""))
@@ -387,7 +422,8 @@ struct MacRoutines: View {
       .textSelection(.enabled)
     } label: {
       HStack(spacing: 8) {
-        Text(verbatim: name).font(.callout.bold())
+        Text(verbatim: name).font(.headline)
+        if let edition { Text("v" + edition.payload.label("version_no")).foregroundStyle(.secondary) }
         Text(stateLabel)
           .font(.caption2.bold())
           .padding(.horizontal, 6)
@@ -419,10 +455,29 @@ struct MacRoutines: View {
     if let proposal = data.proposals[version],
       filter == nil || proposal.payload.label("routine_id") == filter {
       ForEach(outstanding(proposal), id: \.source) { attempt in
-        Text(verbatim: proposal.payload.label("name") + " · " + attempt.state.capitalized)
-        Text(attempt.startedAt.formatted()).font(.caption)
-        if let error = attempt.error { Text(verbatim: error).foregroundStyle(.red) }
-        Text(attempt.occurrenceID ?? attempt.source).font(.caption.monospaced()).textSelection(.enabled)
+        let historical = attempt.error?.contains("assignment_unavailable") == true
+        let blocked = attempt.preflightCode != nil || historical || attempt.error?.hasPrefix("Run did not start.") == true
+        GroupBox {
+          VStack(alignment: .leading, spacing: 8) {
+            HStack {
+              Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
+              Text(blocked ? "Did not start" : attempt.state.capitalized)
+                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+              Spacer()
+              Text(attempt.startedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+            }
+            if let error = attempt.error {
+              Label(historical ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : error,
+                    systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup("Technical details") {
+              Text("Source " + attempt.source)
+              if let id = attempt.occurrenceID { Text("Run " + id) }
+              if let code = attempt.preflightCode { Text(code) } else if historical { Text("assignment_unavailable") }
+            }.font(.caption.monospaced()).textSelection(.enabled)
+          }.padding(6)
+        }
       }
     }
   }
@@ -486,7 +541,7 @@ struct MacRoutines: View {
         .accessibilityIdentifier("routines.new")
         Button("Manage Routine Devices") { select(.devices) }
       }
-      Text("Build Routines visually or ask an agent via CLI. Assign a version explicitly before running it.")
+      Text("Build Routines visually or ask an agent via CLI. Test Run prepares an unassigned version on its selected Mac.")
         .font(.callout).foregroundStyle(.secondary)
     }
     if recent {
@@ -583,11 +638,11 @@ struct MacRoutines: View {
   private func machine(_ id: String, _ data: RoutineLibrary) -> some View {
     let device = data.rows["devices"]?.first { $0.key == id }
     let seen = device?.stamp("last_seen_at") ?? ""
-    let status = seen.isEmpty ? "Availability unknown"
+    let status = seen.isEmpty ? ""
       : device?["status"]?.text.map { "Last reported " + $0 + " · " + seen } ?? "Availability unknown"
-    let name = devices.first { $0.id == id }?.name ?? device?["name"]?.text ?? "Machine not listed"
+    let name = devices.first { $0.id == id }?.name ?? device?["name"]?.text ?? ("Unlisted device " + String(id.prefix(8)) + "…")
     return Label(
-      "\(name) · \(status)", systemImage: "desktopcomputer"
+      status.isEmpty ? name : name + " · " + status, systemImage: "desktopcomputer"
     )
     .font(.callout).foregroundStyle(.secondary)
   }
@@ -609,44 +664,41 @@ struct MacRoutines: View {
           .background((isPaused ? Color.orange : Color.green).opacity(0.14), in: Capsule())
           .foregroundStyle(isPaused ? .orange : .green)
         Spacer()
-      }
-      HStack(spacing: 8) {
         if let latestDef {
           Button {
             builderSheet = RoutineBuilderSheet(initial: latestDef, defaultChannelId: item.label("container_id"))
           } label: {
-            Label("Edit Routine", systemImage: "pencil")
+            Label("Edit", systemImage: "pencil")
           }
-          .buttonStyle(.borderedProminent)
           .accessibilityIdentifier("routine.edit." + item.key)
         }
         Button {
           toggleRoutineState(item, enable: isPaused)
         } label: {
-          Label(isPaused ? "Enable Routine" : "Disable Routine", systemImage: isPaused ? "play.circle" : "pause.circle")
+          Label(isPaused ? "Enable" : "Pause", systemImage: isPaused ? "play.circle" : "pause.circle")
         }
         .disabled(togglingState)
         .accessibilityIdentifier("routine.toggleState." + item.key)
-        Button("Delete…", role: .destructive) { deleting = true }
-          .disabled(togglingState)
+        Menu {
+          Button("Copy reference", systemImage: "link") {
+            let token = Mention(type: .routine, npub: item.key, label: item.label("name")).token
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(token, forType: .string)
+            notice = "Routine reference copied."
+          }.accessibilityIdentifier("routine.copyRef." + item.key)
+          Divider()
+          Button("Delete…", systemImage: "trash", role: .destructive) { deleting = true }
+            .disabled(togglingState)
+        } label: {
+          Image(systemName: "ellipsis.circle").accessibilityLabel("More actions")
+        }.menuStyle(.borderlessButton).fixedSize()
           .confirmationDialog("Delete this Routine and stop future runs? History will be preserved.", isPresented: $deleting) {
             Button("Delete Routine", role: .destructive) { toggleRoutineState(item, enable: false, delete: true) }
           }
-        Button {
-          let token = Mention(type: .routine, npub: item.key, label: item.label("name")).token
-          NSPasteboard.general.clearContents()
-          NSPasteboard.general.setString(token, forType: .string)
-          notice = "Copied Routine reference: \(token)"
-        } label: {
-          Label("Copy reference", systemImage: "link")
-        }
-        .accessibilityIdentifier("routine.copyRef." + item.key)
       }
     }
 
-    if chat == nil { executionHistory(item, data) }
     Divider()
-    Text("Configuration and versions").font(.headline)
     ForEach(list, id: \.key) { version in
       if let proposal = data.proposals[version.key] {
         if version.key == list.first?.key {
@@ -667,7 +719,7 @@ struct MacRoutines: View {
               .controlSize(.small)
             }
             Text(draftDef.scheduleEnabled ? draftDef.schedule.displaySummary : "Manual only").font(.callout)
-            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Save a version and assign it before running.")
+            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Save a version to test it.")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
@@ -682,6 +734,10 @@ struct MacRoutines: View {
     }
     if list.isEmpty { Text("No visible versions.") }
     if chat != nil { executionHistory(item, data) }
+    if chat == nil {
+      Divider()
+      executionHistory(item, data)
+    }
   }
 
   private func toggleRoutineState(_ item: CoreJSON, enable: Bool, delete: Bool = false) {
@@ -739,59 +795,82 @@ struct MacRoutines: View {
   {
     let p = proposal.payload
     VStack(alignment: .leading, spacing: 9) {
-      Text(verbatim: "\(p.label("name")) · v\(p.label("version_no"))").font(.headline)
-      Text(verbatim: schedule(p))
-      Text("No automatic failover. Assign a new version after changing the schedule or machine.").font(.callout)
-      Text(verbatim: p.label("summary"))
-      machine(p.label("assigned_device_id"), data)
-      Text(
-        "Concurrent runs  \(p.label("max_concurrent_runs")) · Missed schedule  \(p.label("missed_schedule").replacingOccurrences(of: "_", with: " "))"
-      )
-      .foregroundStyle(.secondary)
-      Text("Machine ID \(p.label("assigned_device_id"))")
-      Text("Inputs  \(p.label("inputs_json"))")
-      Text("Outputs  \(p.label("outputs_json"))")
-      Text("Permissions  \(p["permissions"]?.json ?? "Unavailable")").bold()
-      ForEach(p["triggers"]?.values ?? [], id: \.json) { trigger in
-        Text(verbatim: trigger.label("kind") + "  " + trigger.label("config_json"))
+      HStack(spacing: 14) {
+        Text("v" + p.label("version_no")).font(.headline)
+        Label(schedule(p), systemImage: "calendar")
+        machine(p.label("assigned_device_id"), data)
       }
-      Text("Changes require a new version and assignment.")
+      if !p.label("summary").isEmpty { Text(verbatim: p.label("summary")).foregroundStyle(.secondary) }
+      if proposal.isCurrent && data.rows["routines"]?.first(where: { $0.key == p.label("routine_id") })?.label("state") == "paused" {
+        Text("This Routine is paused. Choose Enable Routine above to assign or test it. Enabling also resumes installed schedules.")
+      } else if proposal.isCurrent {
+        RoutineRunPanel(model: model, proposal: proposal,
+          device: devices.first { $0.id == p.label("assigned_device_id") },
+          createHere: { fingerprint in
+            guard let match = devices.first(where: { !$0.revoked && $0.fingerprint == fingerprint }),
+              var copy = data.definitions[proposal.version] else {
+              notice = "Check this Mac’s enrolment in Devices, then reopen the routine."
+              return
+            }
+            copy.assignedDeviceId = match.id
+            builderSheet = RoutineBuilderSheet(initial: copy, defaultChannelId: proposal.channel)
+          }) {
+          Task { await ledgerHistory(data, channelOnly: proposal.channel) }
+        }.id((model.selectedWorkspaceBoundary?.id ?? "") + proposal.version)
+      }
+      Text("Steps").font(.headline).padding(.top, 6)
       ForEach(p["steps"]?.values ?? [], id: \.stepKey) { step in
         GroupBox {
-          VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: step.stepKey + " · " + step.label("title")).bold()
-            Text(
-              "Depends on \(step["depends_on"]?.json ?? "[]") · Permissions \(step["permissions"]?.json ?? "[]")"
-            )
-            if let config = try? CoreJSON.parse(Data(step.label("config_json").utf8)) {
-              Text(verbatim: config.label("prompt"))
-              if config.label("provider") == "apple_on_device" {
-                Text("Apple on-device model · Requires macOS 26 and available Apple Intelligence · No tools")
+          DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+              if let deps = step["depends_on"]?.values, !deps.isEmpty {
+                Text("After " + deps.compactMap(\.text).joined(separator: ", "))
               }
-              if let action = config["action"] {
-                Text(action.label("kind") == "trigger_routine" ? "Invoke assigned child" : "Read pinned revision").bold()
-                Text(verbatim: action.json).font(.body.monospaced())
-                if let flag = action["whenTrue"]?.text { Text("Requires true input " + flag) }
+              if let permissions = step["permissions"]?.values, !permissions.isEmpty {
+                Text("Permissions · " + permissions.map { $0.text ?? $0.json }.joined(separator: ", "))
               }
-              if step.label("kind") == "function" {
-                Text(verbatim: "Fx v1 · " + config.label("sha256")).font(.caption.monospaced())
-                Text(verbatim: step.label("function_source")).font(.body.monospaced())
+              if let config = try? CoreJSON.parse(Data(step.label("config_json").utf8)) {
+                Text(verbatim: config.label("prompt"))
+                if config.label("provider") == "apple_on_device" {
+                  Text("Apple on-device model · Requires macOS 26 and available Apple Intelligence · No tools")
+                }
+                if let action = config["action"] {
+                  Text(action.label("kind") == "trigger_routine" ? "Invoke assigned child" : "Read pinned revision").bold()
+                  Text(verbatim: action.json).font(.body.monospaced())
+                  if let flag = action["whenTrue"]?.text { Text("Requires true input " + flag) }
+                }
+                if step.label("kind") == "function" {
+                  Text(verbatim: "Fx v1 · " + config.label("sha256")).font(.caption.monospaced())
+                  Text(verbatim: step.label("function_source")).font(.body.monospaced())
+                }
+                if let agent = config["agent"]?.text, !agent.isEmpty {
+                  Label(agentName(agent), systemImage: "person.circle")
+                    .help(agent)
+                }
+                if let mappings = config["inputs"]?.fields {
+                  ForEach(mappings.keys.sorted(), id: \.self) { name in
+                    Text(name + " ← " + (mappings[name]?.text ?? ""))
+                  }
+                }
               }
-              Text("Agent  \(config.label("agent"))").font(.caption.monospaced())
-              Text("Inputs  \(config["inputs"]?.json ?? "{}")")
+            }
+          } label: {
+            VStack(alignment: .leading, spacing: 3) {
+              Text(step.label("title").isEmpty ? step.stepKey : step.label("title")).bold()
+              if let config = try? CoreJSON.parse(Data(step.label("config_json").utf8)) {
+                if let agent = config["agent"]?.text, !agent.isEmpty {
+                  Text(agentName(agent)).font(.caption.bold()).foregroundStyle(Color.accentColor)
+                }
+                Text(verbatim: config.label("prompt")).lineLimit(2).foregroundStyle(.secondary)
+              }
             }
           }.frame(maxWidth: .infinity, alignment: .leading)
         }
       }
-      Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)").font(.caption.monospaced())
-      DisclosureGroup("Immutable content") { Text(verbatim: p.json).font(.body.monospaced()) }
-      if proposal.isCurrent && data.rows["routines"]?.first(where: { $0.key == p.label("routine_id") })?.label("state") == "paused" {
-        Text("This Routine is paused. Choose Enable Routine above to assign or test it. Enabling also resumes installed schedules.")
-      } else if proposal.isCurrent {
-        RoutineRunPanel(model: model, proposal: proposal) {
-          Task { await ledgerHistory(data, channelOnly: proposal.channel) }
-        }.id(proposal.version)
-      }
+      DisclosureGroup("Version details") {
+        Text("Version \(proposal.version)\nSHA-256 \(proposal.digest)\nDevice \(p.label("assigned_device_id"))")
+        DisclosureGroup("Immutable content") { Text(verbatim: p.json) }
+      }.font(.caption.monospaced()).foregroundStyle(.secondary)
       HStack {
         if let change {
           Button("Request change") {
@@ -869,15 +948,27 @@ struct MacRoutines: View {
       Text(verbatim: edition.payload.label("name") + " · v" + edition.payload.label("version_no"))
         .font(.title2.bold())
     }
-    summary(row)
-    machine(row.label("device_id"), data)
+    let complete = ["complete", "completed", "succeeded"].contains(row.label("state"))
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Label(complete ? "Completed" : row.label("state").capitalized,
+              systemImage: complete ? "checkmark.circle.fill" : "clock")
+          .font(.headline).foregroundStyle(complete ? Color.green : Color.primary)
+        Text(row.label("trigger_kind").capitalized + " · " + row.stamp("queued_at")).foregroundStyle(.secondary)
+        Spacer()
+        machine(row.label("device_id"), data)
+      }
+      Text(verbatim: row.label("summary")).font(.title3)
+    }.padding(16).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     if row["started_at"]?.text != nil {
       Text(
         "Started \(row.stamp("started_at"))  \(row["finished_at"] == .null ? "" : row.stamp("finished_at"))"
       )
     }
-    Text("Version \(row.label("version_id"))\nAssignment \(row.label("approval_id"))").textSelection(
-      .enabled)
+    DisclosureGroup("Run identifiers") {
+      Text("Run \(row.key)\nVersion \(row.label("version_id"))\nAssignment \(row.label("approval_id"))")
+        .font(.caption.monospaced()).textSelection(.enabled)
+    }
     Text("Steps").font(.headline)
     let steps = data.rows["step_results", default: []].filter { $0.belongs(to: row, by: "run_id") }
       .sorted { $0.label("started_at") < $1.label("started_at") }
@@ -886,7 +977,11 @@ struct MacRoutines: View {
       VStack(alignment: .leading, spacing: 7) {
         let stepState = step.label("state")
         HStack(spacing: 6) {
-          Text("\(step.stepKey) · Attempt \(step.label("attempt")) · \(stepState)").bold()
+          let title = edition?.payload["steps"]?.values?.first(where: { $0.stepKey == step.stepKey })?.label("title")
+          Text(title ?? step.stepKey).font(.headline)
+          Text("Attempt " + step.label("attempt")).foregroundStyle(.secondary)
+          Spacer()
+          Text(stepState.capitalized).font(.caption.bold()).foregroundStyle(stepState == "succeeded" ? Color.green : Color.secondary)
           if stepState == "failed" {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
           }
@@ -909,7 +1004,9 @@ struct MacRoutines: View {
           Label(
             "\(file.label("rel_path")) · \(file.label("state"))",
             systemImage: file.label("kind") == "dir" ? "folder" : "doc")
-          Text("Reference \(file.key) · \(file.label("object_id"))").font(.caption.monospaced())
+          DisclosureGroup("File identifiers") {
+            Text(file.key + " · " + file.label("object_id")).font(.caption.monospaced())
+          }
           if file.label("kind") == "file" {
             if file.label("state") == "stored", file["object_id"]?.text != nil {
               Button(downloading == file.key ? "Verifying…" : "Save file…") {
@@ -924,8 +1021,9 @@ struct MacRoutines: View {
         if let dir = step["dir_ref_id"]?.text, !files.contains(where: { $0.key == dir }) {
           Text("Directory unavailable · \(dir)")
         }
-      }.textSelection(.enabled)
-      Divider()
+      }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
+        .textSelection(.enabled)
     }
   }
 }
@@ -1135,15 +1233,79 @@ enum MacRoutineExecution {
     try RoutineEditionReview.validate($0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
   }
 
+  static func localCheck(_ target: PersonalInboxTarget, _ model: AppModel) -> @Sendable (CoreJSON) async throws -> Void {
+    let scope = target.boundary
+    return { @MainActor binding in
+      let key = binding.label("device_suite") == "p256-sha256-v2"
+        ? await RoutineSetup.fingerprint() : await AgentRoutineSetup.fingerprint()
+      guard target.isCurrent, model.selectedWorkspaceBoundary == scope, model.agentAccount != nil,
+            let key else { throw FreshCoreError("local_key_missing") }
+      guard let bytes = Data(hex: binding.label("public_key")),
+            AmbulandoCore.SHA256Hex.of(bytes) == binding["verified_fingerprint"]?.text
+      else { throw FreshCoreError("binding_mismatch") }
+      guard key == binding["verified_fingerprint"]?.text else { throw FreshCoreError("other_mac") }
+    }
+  }
+
+  static func preflightCode(_ error: Error) -> String? {
+    if let check = error as? RoutinePreflightError {
+      return (check.check == .binding ? "binding" : "inspect") + "_http_" + String(check.status)
+    }
+    guard let problem = error as? FreshCoreError else { return nil }
+    switch problem.code {
+    case "routine_ledger_unavailable": return "assign_http_" + String(problem.status ?? 0)
+    case "other_mac", "local_key_missing", "lease_expired", "lease_present", "assignment_cancelled",
+         "assignment_unavailable", "binding_mismatch", "routine_paused", "edition_changed", "assignment_unconfirmed":
+      return problem.code
+    default: return nil
+    }
+  }
+
+  static func message(_ error: Error, testing: Bool = false) -> String {
+    if let check = error as? RoutinePreflightError, !testing {
+      return check.localizedDescription.replacingOccurrences(of: "Run did not start. ", with: "")
+    }
+    guard let problem = error as? FreshCoreError else { return error.localizedDescription }
+    switch problem.code {
+    case "routine_ledger_unavailable":
+      switch problem.status {
+      case 401: return "Sign in again to assign this version (HTTP 401)."
+      case 403: return "Assignment denied (HTTP 403). Check channel grant management access and server support for direct assignment."
+      case 404: return "Assignment unavailable (HTTP 404). Ask a channel manager to check grant access, the selected version and device, and server support for direct assignment."
+      case 409: return "The assignment changed or a run holds a lease (HTTP 409). Check Recent Runs before reviewing again."
+      default: return "Assignment unconfirmed (HTTP \(problem.status ?? 0)). Refresh before retrying."
+      }
+    case "assignment_unconfirmed": return "Could not verify the saved assignment. Refresh and review it before retrying."
+    case "assignment_changed", "invalid_head": return "The assignment changed or could not be verified. Refresh before reviewing it again."
+    case "workspace_unavailable": return "Sign in and reopen this workspace."
+    case "choose_final_step": return "Choose the final step in Edit Routine before posting."
+    case "stop_unconfirmed", "schedule_unconfirmed": return "Check the schedule in Agents before changing it again."
+    case "lease_expired": return "The previous lease expired without completion. Check Recent Runs for effects, then review the assignment."
+    case "lease_present", "live_lease": return "A run holds or held a lease. Check Recent Runs and wait for completion before reviewing the assignment."
+    case "assignment_cancelled": return "Assignment cancelled. Open Technical details to review it before restoring."
+    case "assignment_unavailable": return "No matching assignment. Use Test Run to prepare an unassigned version. Open Technical details to review an existing assignment."
+    case "legacy_assignment_unavailable": return "The original approval could not be verified. Ask a channel manager to review the assignment."
+    case "routine_scope_mismatch": return "The saved scope or channel no longer matches. Check the routine in Edit Routine."
+    case "child_unavailable": return "A linked routine is unavailable. Check the linked version and its channel."
+    case "binding_mismatch": return "Check the device enrolment and step agents in this workspace."
+    case "local_key_missing": return "Unlock Ambulando, start Agents and check this Mac in Devices."
+    case "other_mac": return "This version names another Mac. Use that Mac or edit the routine and save a new version for this one."
+    case "edition_changed": return "Refresh and review the current version."
+    case "routine_paused": return "Routine paused. Enabling it also resumes installed schedules."
+    default: return problem.code + " · Check Recent Runs before retrying."
+    }
+  }
+
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
-                     inputs: Data, source: String, assigning: Bool = false, postToChat: Bool = false,
+                     inputs: Data, source: String, testRun: Bool = false, assigning: Bool = false, postToChat: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
                      sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
-    let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous, validate: validator)
+    let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous,
+      prepareLocal: testRun ? localCheck(target, model) : nil, validate: validator)
     if assigning { return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
     let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
@@ -1200,11 +1362,33 @@ enum MacRoutineExecution {
   }
 }
 
+private struct RoutinePrimaryButton: ButtonStyle {
+  @Environment(\.isEnabled) private var enabled
+  func makeBody(configuration: Configuration) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: "play.fill").font(.caption)
+      configuration.label
+    }.font(.body.weight(.semibold)).foregroundStyle(.white)
+      .padding(.horizontal, 14).padding(.vertical, 7)
+      .background(Color(red: 0.36, green: 0.21, blue: 0.74), in: RoundedRectangle(cornerRadius: 8))
+      .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.55)
+  }
+}
+
 private struct RoutineRunPanel: View {
   let model: AppModel
   let proposal: RoutineProposal
-  var onCompleted: () -> Void = {}
-  @State private var inputs = "{}"
+  let device: WorkspaceRoutineDevice?
+  let createHere: (String) -> Void
+  let onCompleted: () -> Void
+  @State private var values = [String: String]()
+  @State private var deviceCheck: String? = "Checking the selected Mac…"
+  @State private var elsewhere = false
+  @State private var assignment = "Checking assignment…"
+  @State private var assignmentRefresh = UUID()
+  @State private var scheduleMessage = ""
+  private var schema: RoutineTestInputs? { try? RoutineTestInputs(payload: proposal.payload) }
+  @State private var showTechnical = false
   @State private var assigning = false
   @State private var predecessor: String?
   @State private var assignmentDetail = ""
@@ -1238,12 +1422,13 @@ private struct RoutineRunPanel: View {
         predecessor = head["id"]?.text
         if head != .null {
           guard let predecessor, let intent = head["intent"] else { throw FreshCoreError("invalid_head") }
-          assignmentDetail = "Replace " + intent.label("action") + " " + predecessor
-            + " on binding " + intent.label("binding_id") + ". Check Recent Runs for earlier effects. History is preserved."
+          assignmentDetail = "Replace the existing assignment? Its earlier schedule can no longer use that assignment. Check Recent Runs first. History is preserved.\nCurrent device " + String(intent.label("binding_id").prefix(8)) + " · " + String(predecessor.prefix(8))
         } else { assignmentDetail = "Create the initial assignment." }
-        assignmentDetail += "\nDevice " + proposal.payload.label("assigned_device_id") + "\nEdition " + proposal.version
+        let destination = device?.name ?? ("device " + String(proposal.payload.label("assigned_device_id").prefix(8)))
+        assignmentDetail += "\nAssign v" + proposal.payload.label("version_no") + " to " + destination
+          + " · " + String(proposal.digest.prefix(10))
         assigning = true
-      } catch { status = "Could not verify the assignment. Check the version, enabled state and channel access." }
+      } catch { status = MacRoutineExecution.message(error) }
     }
   }
 
@@ -1262,43 +1447,154 @@ private struct RoutineRunPanel: View {
         }
         guard scheduleKey == key else { return }
         enabledKey = enable ? key : nil
-        status = enable ? "Agent Host will run this schedule with empty JSON inputs. Check Recent Runs for results." : "Schedule stopped."
-      } catch { status = "Schedule change unconfirmed. Check Agents and the current machine assignment." }
+        scheduleMessage = enable ? "Agent Host will run this schedule with no inputs. Check Recent Runs for results." : "Schedule stopped."
+      } catch { status = MacRoutineExecution.message(error) }
+    }
+  }
+
+  @ViewBuilder private func testControls(_ schema: RoutineTestInputs) -> some View {
+    if schema.names.isEmpty {
+      Label("No inputs required", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+    } else {
+      ForEach(schema.names, id: \.self) { name in
+        let label = name.replacingOccurrences(of: "_", with: " ").capitalized
+        if schema.flags.contains(name) {
+          Toggle("Confirm " + label + " (required)", isOn: Binding(get: { values[name] == "true" },
+            set: { values[name] = String($0) }))
+        } else {
+          Text(label).font(.callout.bold())
+          TextField("Required", text: Binding(get: { values[name] ?? "" }, set: { values[name] = $0 }), axis: .vertical)
+            .textFieldStyle(.roundedBorder).lineLimit(1...5).help(name)
+        }
+      }
+    }
+    HStack {
+      Button("Test Run…") {
+        do { _ = try schema.encode(values); status = ""; running = true }
+        catch { status = (error as? FreshCoreError)?.code ?? error.localizedDescription }
+      }.disabled(launches.active.contains(launchKey) || running)
+        .buttonStyle(RoutinePrimaryButton())
+        .accessibilityIdentifier("routine.testRun." + proposal.version)
+      if status.isEmpty && launches.messages[launchKey] == nil {
+        Text(assignment).font(.callout).foregroundStyle(.secondary)
+      }
+    }
+    if running {
+      Divider()
+      Text("Run v" + proposal.payload.label("version_no") + " once with real agent and folder access? If unassigned, this version will be assigned to this Mac. Schedules stay unchanged.")
+        .fixedSize(horizontal: false, vertical: true)
+      Text("Channel readers can see inputs and results in run history.").font(.callout)
+      Toggle("Also post the result to chat", isOn: $postToChat)
+        .accessibilityIdentifier("routine.test.post")
+      HStack {
+        Button(postToChat ? "Run and post" : "Run now") { running = false; execute(false) }
+          .buttonStyle(.borderedProminent).accessibilityIdentifier("routine.confirmRun")
+        Button("Cancel") { running = false; postToChat = false }
+      }
     }
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text("Run on this Mac").font(.headline)
-      if let channel = model.navigation.value.channel(proposal.channel) {
-        Text("Channel · " + model.navigation.value.label(channel)).font(.callout)
-      }
-      Text("Runs assigned editions using each step’s local agent session and its explicit folder/tool grants. Results are stored inline (up to 64 KiB) in channel run history.")
-        .font(.callout).foregroundStyle(.secondary)
-      Toggle("Post this test result to the selected channel", isOn: $postToChat)
-        .accessibilityIdentifier("routine.test.post")
-      TextField("JSON inputs", text: $inputs).textFieldStyle(.roundedBorder)
-      HStack {
-        Button("Assign edition…") { reviewAssignment() }.accessibilityIdentifier("routine.assign." + proposal.version)
-          .confirmationDialog("Assign this edition?", isPresented: $assigning) {
-            Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
-          } message: { Text(verbatim: assignmentDetail) }
-        Button("Test run…") { running = true }.disabled(launches.active.contains(launchKey))
-          .buttonStyle(.borderedProminent)
-          .accessibilityIdentifier("routine.testRun." + proposal.version)
-        if running {
-          Button(postToChat ? "Run and post" : "Run now") { running = false; execute(false) }
-            .accessibilityIdentifier("routine.confirmRun")
-          Button("Cancel") { running = false }
+      GroupBox {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack {
+            Label(elsewhere ? "Different Mac" : "Test on this Mac", systemImage: "play.circle.fill").font(.headline).foregroundStyle(Color.accentColor)
+            if let channel = model.navigation.value.channel(proposal.channel) {
+              Text(model.navigation.value.label(channel)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if launches.active.contains(launchKey) { ProgressView().controlSize(.small) }
+          }
+          if let deviceCheck {
+            Text(deviceCheck).fixedSize(horizontal: false, vertical: true)
+            if elsewhere {
+              Button("Create a version for this Mac…") {
+                Task {
+                  if let key = await AgentRoutineSetup.fingerprint() { createHere(key) }
+                  else { status = MacRoutineExecution.message(FreshCoreError("local_key_missing")) }
+                }
+              }.buttonStyle(.borderedProminent).accessibilityIdentifier("routine.createHere")
+            }
+          } else if let schema {
+            testControls(schema)
+          } else { Text("Cannot read the inputs for this version. Refresh Routines.") }
+          if !running && status.isEmpty, let progress = launches.messages[launchKey] {
+            let done = progress.hasPrefix("Completed")
+            Label(progress, systemImage: done ? "checkmark.circle.fill" : "info.circle.fill")
+              .foregroundStyle(done ? Color.green : Color.primary)
+              .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+              .accessibilityIdentifier("routine.test.status")
+          }
+          if !status.isEmpty {
+            Text(verbatim: status).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+          }
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+      }.task(id: launchKey) {
+        #if DEBUG
+        if MacRoutineFixture.enabled && model.fixture != nil {
+          elsewhere = MacRoutineFixture.scenario.load() == "otherMac"
+          deviceCheck = elsewhere ? MacRoutineExecution.message(FreshCoreError("other_mac")) : nil
+          return
+        }
+        #endif
+        guard let scope = model.selectedWorkspaceBoundary,
+          let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+          let runtime = target.typed else { deviceCheck = "Sign in to check this Mac."; return }
+        do {
+          let edition = proposal
+          let binding = try await target.runtime.engine.perform("routine-binding-" + edition.version) {
+            try await runtime.assignmentDevice(edition)
+          }
+          try await MacRoutineExecution.localCheck(target, model)(binding)
+          if !Task.isCancelled { deviceCheck = nil }
+        } catch {
+          guard !Task.isCancelled else { return }
+          elsewhere = (error as? FreshCoreError)?.code == "other_mac"
+          deviceCheck = MacRoutineExecution.message(error)
+        }
+      }.task(id: assignmentRefresh) {
+        guard let scope = model.selectedWorkspaceBoundary,
+          let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+          let runtime = target.typed else { assignment = "Sign in to check access"; return }
+        #if DEBUG
+        if MacRoutineFixture.enabled && model.fixture != nil {
+          assignment = MacRoutineFixture.execution.load() == nil || MacRoutineFixture.scenario.load() == "rejected"
+            ? "Ready to set up on this Mac" : "Assigned to this Mac"
+          return
+        }
+        #endif
+        do {
+          let edition = proposal
+          let result = try await target.runtime.engine.perform("routine-assignment-" + edition.version) {
+            try await runtime.assignmentSummary(edition)
+          }
+          guard !Task.isCancelled, target.isCurrent, scope == model.selectedWorkspaceBoundary else { return }
+          assignment = result == "Unassigned · Test Run will request assignment" ? "Ready to set up on this Mac" : result
+        } catch {
+          if !Task.isCancelled { assignment = MacRoutineExecution.message(error) }
         }
       }
+      DisclosureGroup("Technical details", isExpanded: $showTechnical) {
+        Button("Review assignment…") { reviewAssignment() }
+          .disabled(running)
+        .confirmationDialog("Assign this edition?", isPresented: $assigning) {
+          Button(predecessor == nil ? "Assign" : "Reassign") { execute(true) }
+        } message: { Text(verbatim: assignmentDetail) }
+      }.font(.callout).foregroundStyle(.secondary)
+        .accessibilityIdentifier("routine.assign." + proposal.version)
       if let key = scheduleKey {
+        Divider()
+        Label("Schedule", systemImage: "clock").font(.headline)
+        if !scheduleMessage.isEmpty { Text(scheduleMessage).font(.callout).foregroundStyle(.secondary) }
         Group {
           if enabledKey == key {
             Button("Stop Agent Host schedule") { changeSchedule(key, enable: false) }
+          } else if schema?.names.isEmpty != true {
+            Text("Schedules need a version without manual inputs.").foregroundStyle(.secondary)
           } else {
-            Button("Enable Agent Host schedule…") { confirmSchedule = true }
-              .confirmationDialog("Run this edition with empty inputs whenever due, including after restart and while Ambulando is closed?",
+            Button("Enable schedule on this Mac…") { confirmSchedule = true }
+              .confirmationDialog("Run this edition without inputs whenever due, including after restart and while Ambulando is closed?",
                 isPresented: $confirmSchedule) {
                 Button("Enable schedule on this Mac") { changeSchedule(key, enable: true) }
               }
@@ -1308,9 +1604,9 @@ private struct RoutineRunPanel: View {
             let state = try await AgentRoutineSetup.scheduleStatus(key)
             if !Task.isCancelled && !working {
               enabledKey = state.enabled ? key : nil
-              status = state.message
+              scheduleMessage = state.message
             }
-          } catch { status = "Cannot check this schedule. Unlock Ambulando and start Agents." }
+          } catch { scheduleMessage = "Cannot check this schedule. Unlock Ambulando and start Agents." }
         }
       }
       if let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
@@ -1321,6 +1617,8 @@ private struct RoutineRunPanel: View {
         if watches.active(key) {
           Button("Stop automatic runs") { watches.stop(key) }
           Text(watches.messages[key] ?? "Checking access…")
+        } else if schema?.names.isEmpty != true {
+          Text("Automatic runs require a version without manual inputs.").foregroundStyle(.secondary)
         } else {
           Button("Enable automatic runs…") { watch = true }
             .confirmationDialog("Allow API and event triggers until lock or quit?",
@@ -1329,12 +1627,7 @@ private struct RoutineRunPanel: View {
             }
         }
       }
-      if running { Text("This runs real steps on the assigned Mac. Check your inputs before confirming.") }
-      if let progress = launches.messages[launchKey] {
-        Text(verbatim: progress).textSelection(.enabled).accessibilityIdentifier("routine.test.status")
-      }
-      if working { ProgressView() }
-      if !status.isEmpty { Text(verbatim: status).textSelection(.enabled) }
+      if working { ProgressView().controlSize(.small) }
     }.disabled(working)
   }
 
@@ -1347,15 +1640,18 @@ private struct RoutineRunPanel: View {
     working = true
     let source = UUID().uuidString.lowercased()
     let post = postToChat
-    let data = Data(inputs.utf8)
+    let data: Data
+    do { data = assign ? Data() : try RoutineTestInputs(payload: proposal.payload).encode(values) }
+    catch { working = false; status = (error as? FreshCoreError)?.code ?? error.localizedDescription; return }
     if !assign {
       postToChat = false
       launches.active.insert(key)
-      launches.messages[key] = "Starting · " + source
+      launches.messages[key] = "Checking this version and its assignment…"
     }
     Task {
       defer {
         working = false
+        assignmentRefresh = UUID()
         if !assign {
           launches.active.remove(key)
           if target.isCurrent, model.selectedWorkspaceBoundary == scope { onCompleted() }
@@ -1364,7 +1660,7 @@ private struct RoutineRunPanel: View {
       do {
         #if DEBUG
         if MacRoutineFixture.enabled && model.fixture != nil && !assign {
-          launches.messages[key] = "Running · " + source
+          launches.messages[key] = "Running on this Mac…"
           try await MacRoutineFixture.execute(source, inputs: data, post: post)
         } else {
           try await launch()
@@ -1372,33 +1668,27 @@ private struct RoutineRunPanel: View {
         #else
         try await launch()
         #endif
-        if assign { status = "Assignment verified." }
-        else { launches.messages[key] = "Completed · " + source }
+        if assign { status = "Assignment verified."; launches.messages[key] = nil }
+        else { launches.messages[key] = "Completed · See run history below." }
       } catch {
         if assign {
-          status = "Assignment unconfirmed. Check the version, channel access and any active lease."
+          status = MacRoutineExecution.message(error)
         } else if error is RoutineReplyLost {
           launches.messages[key] = error.localizedDescription
         } else {
-          let code = (error as? FreshCoreError)?.code ?? error.localizedDescription
-          let failure: String
-          switch (error, code) {
-          case (let preflight as RoutinePreflightError, _):
-            failure = preflight.localizedDescription
-          case (_, "routine_paused"):
-            failure = "Routine paused. Refresh and choose Enable Routine before testing. Installed schedules will resume."
-          case (_, "edition_changed"):
-            failure = "Could not verify the current Routine version. Refresh and review the latest version before testing."
-          default:
-            failure = "Failed · " + code + "\nCheck JSON inputs, channel access, and assignment to this Mac. Check Recent Runs before retrying."
+          if let code = (error as? FreshCoreError)?.code,
+             ["assignment_cancelled", "assignment_unavailable", "lease_expired"].contains(code) {
+            showTechnical = true
           }
-          launches.messages[key] = failure + " Source " + source
+          let failure = MacRoutineExecution.message(error, testing: true)
+          launches.messages[key] = failure
           if let service = target.entry.connection.towerNpub, model.fixture == nil {
             do {
               try await AgentRoutineSetup.recordFailure(origin: scope.origin, service: service,
                 workspace: scope.workspaceId, app: scope.appNpub, owner: scope.signerNpub,
                 channel: proposal.channel, routine: proposal.payload.label("routine_id"),
-                version: proposal.version, source: source, message: failure)
+                version: proposal.version, source: source, message: failure,
+                preflightCode: MacRoutineExecution.preflightCode(error))
             } catch {
               launches.messages[key] = failure + " Could not save local status. Source " + source
             }
@@ -1416,7 +1706,7 @@ private struct RoutineRunPanel: View {
               channel: proposal.channel, routine: proposal.payload.label("routine_id"), version: proposal.version)
             guard !Task.isCancelled else { return }
             if rows?.contains(where: { $0.source == source && $0.state == "running" }) == true {
-              launches.messages[key] = "Running · " + source
+              launches.messages[key] = "Running on this Mac…"
               onCompleted()
               return
             }
@@ -1424,7 +1714,7 @@ private struct RoutineRunPanel: View {
         }
         defer { progress.cancel() }
         _ = try await MacRoutineExecution.launch(proposal, target: target, model: model,
-          inputs: data, source: source, assigning: assign, postToChat: post, previous: assign ? predecessor : nil)
+          inputs: data, source: source, testRun: !assign, assigning: assign, postToChat: post, previous: assign ? predecessor : nil)
       }
     }
   }
