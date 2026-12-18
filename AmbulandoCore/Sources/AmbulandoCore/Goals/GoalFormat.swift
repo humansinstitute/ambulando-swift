@@ -23,14 +23,14 @@ public enum GoalFormat {
     }
 
     public static func progress(_ goal: Goal) -> String {
-        let count = goal.checkpoints.count
+        let count = goal.checklist.count
         guard count > 0 else { return "No checkpoints yet" }
         return "\(goal.reachedCount) of \(count) checkpoint\(count == 1 ? "" : "s") reached"
     }
 
     /// Compact progress text for supporting summaries (e.g. "2 of 5 checkpoints").
     public static func compactProgress(_ goal: Goal) -> String {
-        let count = goal.checkpoints.count
+        let count = goal.checklist.count
         guard count > 0 else { return "No checkpoints yet" }
         return "\(goal.reachedCount) of \(count) checkpoint\(count == 1 ? "" : "s")"
     }

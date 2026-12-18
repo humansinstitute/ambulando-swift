@@ -138,7 +138,8 @@ public struct GoalGraph: Sendable {
             guard let node = graph.nodes[id] else { continue }
             let prior = nodes[id]
             if prior?.phase != node.phase && (node.phase == .underway || node.phase == .done) {
-                guard graph.prerequisitesDone(node) else { throw GoalError.invalid("Finish all predecessors first.") }
+                // Work may already be underway before every prerequisite is finished.
+                guard node.phase != .done || graph.prerequisitesDone(node) else { throw GoalError.invalid("Finish all predecessors first.") }
                 promotions.insert(id)
             }
             if (prior?.phase == .done && node.phase != .done) ||
@@ -152,7 +153,7 @@ public struct GoalGraph: Sendable {
             guard var node = graph.nodes[id], var goal = combined[id],
                   affected.contains(id) || !node.predecessors.isDisjoint(with: affected) else { continue }
             affected.insert(id)
-            if (node.phase == .done || node.phase == .underway) && !graph.prerequisitesDone(node) {
+            if node.phase == .done && !graph.prerequisitesDone(node) {
                 node.phase = .waiting
                 goal = try node.applying(to: goal)
                 result[id] = goal
@@ -176,5 +177,60 @@ public struct GoalGraph: Sendable {
             }
         }
         return result
+    }
+}
+
+/// All readable channels share a viewport. Edges and saved coordinates stay channel-local.
+public struct GoalBoardLayout {
+    public let graphs: [String: GoalGraph]
+    public private(set) var points = [String: CGPoint]()
+    public private(set) var localPoints = [String: CGPoint]()
+    public private(set) var bounds = CGRect.null
+    public private(set) var unsupported = Set<String>()
+
+    public init(channels: [String: [String: Goal]], focus: String? = nil, collapsed: Bool = false) {
+        var valid = [String: GoalGraph]()
+        for (channel, goals) in channels {
+            let supported = goals.filter { (try? GoalTree($0.value)) != nil }
+            unsupported.formUnion(Set(goals.keys).subtracting(supported.keys))
+            valid[channel] = try? GoalGraph(supported)
+        }
+        graphs = valid
+        for channel in channels.keys.sorted() {
+            guard let goals = channels[channel], let graph = graphs[channel] else { continue }
+            if let focus, goals[focus] == nil { continue }
+            let component = focus.map(graph.component)
+            let levels = (try? graph.levels()) ?? [:]
+            var rows = [Int: Int]()
+            var local = [String: CGRect]()
+            let ids = goals.keys.sorted { a, b in
+                let savedA = graph.nodes[a]?.x != nil, savedB = graph.nodes[b]?.x != nil
+                return savedA == savedB ? a < b : savedA
+            }
+            for id in ids {
+                guard component?.contains(id) != false else { continue }
+                let node = graph.nodes[id]
+                if collapsed && id != focus && node?.parents.isEmpty == false { continue }
+                let column = levels[id] ?? 0
+                var rect = CGRect(x: node?.x ?? Double(column * 216),
+                                  y: node?.y ?? Double(rows[column, default: 0] * 126), width: 176, height: 98)
+                while local.values.contains(where: { $0.intersects(rect) }) { rect.origin.y += 126 }
+                local[id] = rect
+                rows[column, default: 0] += 1
+            }
+            guard let top = local.values.map(\.minY).min() else { continue }
+            let shift = bounds.isNull ? 0 : bounds.maxY + 48 - top
+            for (id, rect) in local {
+                let placed = rect.offsetBy(dx: 0, dy: shift)
+                points[id] = placed.origin
+                localPoints[id] = rect.origin
+                bounds = bounds.union(placed)
+            }
+        }
+    }
+
+    public func fit(_ size: CGSize) -> CGFloat {
+        guard !bounds.isNull else { return 1 }
+        return min(1, max(1, size.width - 24) / bounds.width, max(1, size.height - 24) / bounds.height)
     }
 }

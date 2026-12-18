@@ -56,3 +56,34 @@ wire, mention, discussion, focus and encrypted-cache suites. Backend activation,
 exact source migration and rollback reconciliation are managed separately; a
 successful fixture test or local Mac build does not establish live activation or
 installation on a user's Mac.
+
+## Mac workspace plan and checkpoint promotion
+
+Tree and Split start with all readable goals, including read-only archived goals. Selection highlights a goal.
+**Focus selection** limits the board to its connected component. **Fit all** clears focus, collapse,
+pan and zoom. Saved coordinates and links belong to one channel. The board offsets channels for
+display only. Use **Edit → Children → Link existing** on multiple parents to share a goal. A
+dashed line shows containment. Arrows record prerequisites independently. Work can be underway
+with unfinished predecessors. Completion still requires every upstream goal to be complete.
+
+File cutover retains the original IDs, checkpoints and associations. It does not turn checkpoints
+into goals. For a relational goal, expand a checkpoint in **Edit plan** and choose **Promote to
+predecessor**. Review the new child and dependency, adjust links, then save. The source retains
+the checkpoint and records its target in `goal_tree_v1.checkpoint_goal_ids`. Mapped checkpoints
+leave the active checklist. Promotion uses DNS UUIDv5 with the UTF-8 name
+`ambulando:checkpoint:v1:<workspace>:<channel>:<goal>:<checkpoint>`. UUIDs are lowercase and
+the original checkpoint ID is case sensitive. Never infer a chain from checkpoint order.
+
+**Import plan** reads local JSON up to 1 MiB. Choose a channel with existing relational goals.
+Review the proposed creation or reuse of each goal and checkpoint. Title or alias matches require
+a decision. Check renamed goals manually. Review dependency arrows and status before confirming.
+Closing discards the preview. Applying rechecks the channel snapshot and submits one signed
+revision-checked batch with the user's existing access. On a conflict refresh and review again.
+A File-only channel needs separately authorized relational cutover before these actions are available.
+
+The `ambulando.goal-plan.v1` JSON object contains `schema`, a source File UUID in `file`, and
+1–500 `nodes`. Each node supplies a stable string `id`, `name`, string array `aliases`, tree
+`status`, numeric `x` and `y`, Boolean `deliverable` and a `predecessors` array of node IDs.
+The importer records DNS UUIDv5 of `ambulando:whiteboard:v1:<workspace>:<channel>:<file>:<node>`
+in `goal_tree_v1.whiteboard_source_id`. Repeating the same import preserves subsequent edits.
+This is a one-time import. Later changes to already imported nodes require explicit edits.

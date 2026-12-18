@@ -15,6 +15,7 @@ struct GoalsOverview: View {
     @State private var editing: String?
     @State private var showArchived = false
     @State private var showAccess = false
+    @State private var importing = false
     @State private var message: String?
 
     private static let columns = [GridItem(.adaptive(minimum: 340, maximum: 620), spacing: 16, alignment: .top)]
@@ -33,7 +34,12 @@ struct GoalsOverview: View {
             Picker("View", selection: $mode) {
                 ForEach(["Cards", "Table", "Split", "Tree"], id: \.self) { Text($0) }
             }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 410)
-            if let error = goals.error { Notice(tone: .warning, text: error) }
+            if let error = goals.error {
+                HStack {
+                    Notice(tone: .warning, text: error)
+                    Button("Retry") { Task { await goals.refresh() } }.disabled(goals.loading)
+                }
+            }
             if let message { Notice(tone: .warning, text: message).accessibilityIdentifier("goals.message") }
             HStack(spacing: 12) {
                 if mode == "Cards" {
@@ -49,6 +55,7 @@ struct GoalsOverview: View {
             }
         }
         .padding(18)
+        .sheet(isPresented: $importing) { GoalPlanImportView(goals: goals, workspaceID: workspace.id) }
         .sheet(isPresented: $showAccess) {
             if let channel = goals.channel { GoalsAccessSheet(goals: goals, channel: channel, agents: agents) }
         }
@@ -99,6 +106,7 @@ struct GoalsOverview: View {
                     .accessibilityLabel("Agent access")
                     .accessibilityIdentifier("goals.access")
             }
+            Button("Import plan…") { importing = true }.disabled(editing != nil)
             Button(action: newGoal) { Label("New goal", systemImage: "plus") }
                 .buttonStyle(.borderedProminent).keyboardShortcut("n", modifiers: .command)
                 .fixedSize()
@@ -144,7 +152,7 @@ struct GoalsOverview: View {
                     HStack {
                         PlanStatus(doc: doc, graph: graphs[doc.file.channelId])
                         Spacer()
-                        Button("Tree") { selected = doc.id; mode = "Tree" }.disabled(doc.goal.status == .archived)
+                        Button("Tree") { selected = doc.id; mode = "Tree" }
                         Button("Edit plan") { selected = doc.id; editing = doc.id }
                             .disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }
@@ -234,7 +242,9 @@ private struct PlanStatus: View {
     let doc: GoalDocument
     let graph: GoalGraph?
     var body: some View {
-        if let tree = graph?.nodes[doc.id] {
+        if doc.goal.status == .archived {
+            Label("Archived", systemImage: "archivebox").font(.caption).foregroundStyle(.secondary)
+        } else if let tree = graph?.nodes[doc.id] {
             Circle().fill(tree.phase.tint).overlay(Circle().stroke(.gray)).frame(width: 10, height: 10)
             Text(String(describing: tree.phase).capitalized).font(.caption)
             if graph?.ready(doc.id) == true {
@@ -249,7 +259,8 @@ private struct PlanBoard: View {
     let mode: String
     @Binding var selected: String?
     @Binding var editing: String?
-    @State private var zoom = 1.0
+    @State private var magnification = 1.0
+    @State private var focusedID: String?
     @State private var pan = CGSize.zero
     @GestureState private var panning = CGSize.zero
     @State private var collapsed = false
@@ -267,12 +278,12 @@ private struct PlanBoard: View {
     }
     @State private var undo = [Move]()
     @State private var redo = [Move]()
-    private var docs: [GoalDocument] { goals.goals.filter { $0.goal.status != .archived } }
+    private var docs: [GoalDocument] { goals.goals }
     private var focus: GoalDocument? { docs.first { $0.id == selected } ?? docs.first }
 
     var body: some View {
         VStack(alignment: .leading) {
-            if docs.isEmpty { ContentUnavailableView("No active or completed goals", systemImage: "target") }
+            if docs.isEmpty { ContentUnavailableView("No goals", systemImage: "target") }
             if let message { Text(message).foregroundStyle(.red) }
             if mode != "Table", let focus {
                 controls(focus)
@@ -281,14 +292,25 @@ private struct PlanBoard: View {
             HStack {
                 if mode != "Tree" { table.frame(maxWidth: mode == "Split" ? 280 : .infinity) }
                 if mode != "Table", let focus {
-                    let channel = docs.filter { $0.file.channelId == focus.file.channelId }
-                    if let graph = planGraph(channel), let levels = try? graph.levels() {
-                        board(channel, focus.id, graph, levels)
-                    } else { Text("This tree is invalid or unsupported.") }
+                    let channels = Dictionary(grouping: docs, by: { $0.file.channelId }).mapValues {
+                        Dictionary(uniqueKeysWithValues: $0.map { ($0.id, $0.goal) })
+                    }
+                    let layout = GoalBoardLayout(channels: channels, focus: focusedID, collapsed: collapsed)
+                    board(layout, focus.id)
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onChange(of: selected) { pan = .zero }
+        .onChange(of: mode) { fitAll() }
+        .onChange(of: docs.map(\.id)) {
+            if let focusedID, !docs.contains(where: { $0.id == focusedID }) { fitAll() }
+        }
+    }
+
+    private func fitAll() {
+        focusedID = nil
+        collapsed = false
+        magnification = 1
+        pan = .zero
     }
 
     private func controls(_ focus: GoalDocument) -> some View {
@@ -297,11 +319,16 @@ private struct PlanBoard: View {
                 Menu(focus.goal.name) {
                     ForEach(docs) { doc in Button(doc.goal.name) { selected = doc.id } }
                 }.frame(maxWidth: 200)
-                Button("Edit") { editing = focus.id }.disabled(focus.storage != .relational)
-                Button(collapsed ? "Expand" : "Collapse") { collapsed.toggle() }
-                Button("−") { zoom = max(0.25, zoom / 1.2) }
-                Button("\(Int(zoom * 100))%") { zoom = 1; pan = .zero }
-                Button("+") { zoom = min(2, zoom * 1.2) }
+                Button("Edit") { editing = focus.id }.disabled(focus.storage != .relational || focus.goal.status == .archived)
+                Button("Fit all") { fitAll() }
+                Button("Focus selection") { fitAll(); focusedID = focus.id }
+                if let focusedID, let pinned = goals.goal(focusedID) {
+                    Text("Focused on " + pinned.goal.name).font(.caption)
+                }
+                Button(collapsed ? "Expand" : "Collapse") { collapsed.toggle(); pan = .zero; magnification = 1 }
+                Button("−") { magnification = max(0.25, magnification / 1.2) }
+                Button("Reset zoom") { magnification = 1; pan = .zero }
+                Button("+") { magnification *= 1.2 }
                 Button("Undo") { if let move = undo.last { save(move, direction: -1) } }.disabled(undo.isEmpty || busy)
                 Button("Redo") { if let move = redo.last { save(move, direction: 1) } }.disabled(redo.isEmpty || busy)
             }
@@ -323,7 +350,7 @@ private struct PlanBoard: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if let date = doc.goal.targetDate { Text(date).font(.caption) }
-                        Button("Edit") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational)
+                        Button("Edit") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }.padding(8).background(focus?.id == doc.id ? Color.accentColor.opacity(0.12) : .clear)
                     Divider()
                 }
@@ -331,21 +358,13 @@ private struct PlanBoard: View {
         }
     }
 
-    private func board(_ channel: [GoalDocument], _ root: String, _ graph: GoalGraph, _ levels: [String: Int]) -> some View {
-        let component = graph.component(root)
-        let visible = channel.filter { component.contains($0.id) && (!collapsed || $0.id == root || graph.nodes[$0.id]?.parents.isEmpty == true) }
-        var positions = [String: CGPoint](), columns = [Int: Int]()
-        for doc in visible.sorted(by: { $0.id < $1.id }) {
-            let level = levels[doc.id] ?? 0
-            let node = graph.nodes[doc.id]
-            let offset = drag?.doc.id == doc.id ? drag?.translation ?? .zero : .zero
-            let x = node?.x ?? Double(12 + columns[level, default: 0] * 192)
-            let y = node?.y ?? Double(12 + level * 140)
-            columns[level, default: 0] += 1
-            positions[doc.id] = CGPoint(x: x + offset.width / zoom, y: y + offset.height / zoom)
-        }
-        let layout = positions
+    private func board(_ plan: GoalBoardLayout, _ root: String) -> some View {
+        let visible = docs.filter { plan.points[$0.id] != nil }
         return GeometryReader { proxy in
+            let zoom = min(3, plan.fit(proxy.size) * magnification)
+            let x = proxy.size.width / 2 - plan.bounds.midX * zoom + pan.width + panning.width
+            let y = proxy.size.height / 2 - plan.bounds.midY * zoom + pan.height + panning.height
+            let layout = positions(plan, zoom)
             ZStack(alignment: .topLeading) {
                 Color.gray.opacity(0.06).gesture(DragGesture().updating($panning) { event, state, _ in
                     state = event.translation
@@ -354,13 +373,14 @@ private struct PlanBoard: View {
                     pan.height += event.translation.height
                 })
                 Canvas { context, _ in
-                    context.translateBy(x: pan.width + panning.width, y: pan.height + panning.height)
+                    context.translateBy(x: x, y: y)
                     context.scaleBy(x: zoom, y: zoom)
-                    for (id, point) in layout {
-                        guard let tree = graph.nodes[id] else { continue }
+                    for doc in visible {
+                        guard let point = layout[doc.id], let graph = plan.graphs[doc.file.channelId],
+                              let tree = graph.nodes[doc.id] else { continue }
                         for parent in [true, false] {
                             for source in (parent ? tree.parents : tree.predecessors) {
-                                guard let start = layout[source] else { continue }
+                                guard graph.nodes[source] != nil, let start = layout[source] else { continue }
                                 Self.edge(&context, start, point, parent)
                             }
                         }
@@ -368,13 +388,13 @@ private struct PlanBoard: View {
                 }.allowsHitTesting(false)
                 ZStack(alignment: .topLeading) {
                     ForEach(visible) { doc in
-                        if let point = layout[doc.id], let tree = graph.nodes[doc.id] {
+                        if let point = layout[doc.id], let graph = plan.graphs[doc.file.channelId], let tree = graph.nodes[doc.id] {
                             node(doc, tree, graph, root == doc.id)
                                 .position(x: point.x + 88, y: point.y + 49)
                                 .gesture(DragGesture(minimumDistance: 5, coordinateSpace: .global)
                                     .onChanged { event in
-                                        guard !busy, doc.storage == .relational else { return }
-                                        if drag == nil { drag = Drag(doc: doc, origin: point, translation: .zero) }
+                                        guard !busy, doc.storage == .relational, doc.goal.status != .archived else { return }
+                                        if drag == nil { drag = Drag(doc: doc, origin: plan.localPoints[doc.id] ?? point, translation: .zero) }
                                         drag?.translation = event.translation
                                     }.onEnded { event in
                                         guard let start = drag, start.doc.id == doc.id else { return }
@@ -388,14 +408,26 @@ private struct PlanBoard: View {
                                         next.y = start.origin.y + event.translation.height / zoom
                                         save(Move(id: doc.id, from: tree, to: next), direction: 0)
                                     })
+                        } else if let point = layout[doc.id] {
+                            Text(doc.goal.name + " · Unsupported plan").frame(width: 176, height: 98)
+                                .position(x: point.x + 88, y: point.y + 49)
                         }
                     }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
                 .scaleEffect(zoom, anchor: .topLeading)
-                .offset(x: pan.width + panning.width, y: pan.height + panning.height)
+                .offset(x: x, y: y)
             }.clipped()
         }
+    }
+
+    private func positions(_ plan: GoalBoardLayout, _ zoom: CGFloat) -> [String: CGPoint] {
+        var points = plan.points
+        if let drag, let point = points[drag.doc.id] {
+            points[drag.doc.id] = CGPoint(x: point.x + drag.translation.width / zoom,
+                                         y: point.y + drag.translation.height / zoom)
+        }
+        return points
     }
 
     private static func edge(_ context: inout GraphicsContext, _ source: CGPoint, _ target: CGPoint, _ parent: Bool) {
@@ -405,8 +437,12 @@ private struct PlanBoard: View {
         let tip = CGPoint(x: target.x + 88 - dx / scale, y: target.y + 49 - dy / scale)
         var path = Path()
         path.move(to: CGPoint(x: source.x + 88, y: source.y + 49))
-        path.addLine(to: tip)
-        if !parent {
+        if parent {
+            // A child can also be a prerequisite. Keep the dashed relation off the arrow.
+            path.addQuadCurve(to: tip, control: CGPoint(x: source.x + 88 + dx / 2 - dy / scale * 0.6,
+                                                       y: source.y + 49 + dy / 2 + dx / scale * 0.6))
+        } else {
+            path.addLine(to: tip)
             for angle in [atan2(dy, dx) - 0.5, atan2(dy, dx) + 0.5] {
                 path.move(to: tip)
                 path.addLine(to: CGPoint(x: tip.x - 10 * cos(angle), y: tip.y - 10 * sin(angle)))
@@ -424,11 +460,11 @@ private struct PlanBoard: View {
         .background(.background, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(tree.deliverable ? .blue : .gray, lineWidth: focused ? 4 : 1))
         .contentShape(Rectangle()).onTapGesture { selected = doc.id }
-        .contextMenu { Button("Edit plan") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational) }
+        .contextMenu { Button("Edit plan") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived) }
     }
 
     private func save(_ move: Move, direction: Int) {
-        guard !busy, let doc = goals.goal(move.id), (try? GoalTree(doc.goal)) == (direction < 0 ? move.to : move.from) else {
+        guard !busy, let doc = goals.goal(move.id), doc.goal.status != .archived, (try? GoalTree(doc.goal)) == (direction < 0 ? move.to : move.from) else {
             drag = nil
             message = "The position changed elsewhere. Move the goal again."
             return

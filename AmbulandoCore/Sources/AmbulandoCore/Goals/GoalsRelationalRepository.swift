@@ -110,12 +110,23 @@ public struct GoalsRelationalRepository: Sendable {
         let documents = try before.documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
         let original = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.goal) })
         let changes = try GoalGraph(original).guardedChanges(edits, original: original)
+        // A promoted checkpoint must never silently reopen completed work downstream.
+        let promoting = edits.contains { id, goal in
+            goal.extra[GoalTree.key]?["checkpoint_goal_ids"] != original[id]?.extra[GoalTree.key]?["checkpoint_goal_ids"]
+        }
+        if promoting, changes.contains(where: { id, goal in (edits[id] ?? original[id])?.status != goal.status }) {
+            throw GoalError.conflict("This promotion would reopen completed goals. Review their status first.")
+        }
         var operations = [JSONValue](), checkpoints = [JSONValue](), associations = [JSONValue]()
         var revisions = [String: String]()
         for (id, goal) in changes.sorted(by: { $0.key < $1.key }) {
             guard lowerUUID(id) == id, goal.encode().count <= Goal.maxBytes else { throw GoalsRelationalRows.invalid }
             try goal.validated()
             let prior = before.tables["goals"]?.first { $0["id"] == .string(id) }
+            // Hidden tombstones still reserve their IDs, including deterministic import IDs.
+            guard prior == nil || original[id] != nil else {
+                throw GoalError.conflict("This goal identity has been retired. Reload and review the plan.")
+            }
             let revision = try prior.map { try GoalsRelationalRows.revision($0) }.flatMap(Int.init) ?? 0
             guard revision < 9_007_199_254_740_991 else { throw GoalsRelationalRows.invalid }
             let now = ISO8601DateFormatter().string(from: Date())

@@ -37,10 +37,10 @@ public struct Goal: Sendable, Equatable {
     public static let maxPinnedRefs = 100
     static let known: Set<String> = ["schema", "schema_version", "name", "description", "start_date", "target_date", "status", "checkpoints", "links", "default_channel_id", "pinned_refs"]
 
-    public var reachedCount: Int { checkpoints.filter(\.reached).count }
+    public var reachedCount: Int { checklist.filter(\.reached).count }
 
     /// The first checkpoint not yet reached while the goal is active; shown as "Next".
-    public var nextCheckpointId: String? { status == .active ? checkpoints.first { !$0.reached }?.id : nil }
+    public var nextCheckpointId: String? { status == .active ? checklist.first { !$0.reached }?.id : nil }
 
     public func toJSON() -> JSONValue {
         var pairs: [(String, JSONValue)] = (extra.objectValue ?? []).filter { !Self.known.contains($0.0) }

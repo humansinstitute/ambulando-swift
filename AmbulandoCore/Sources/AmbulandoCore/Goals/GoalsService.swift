@@ -83,9 +83,16 @@ public struct GoalsService: Sendable {
         var scopeByChannel: [String: String] = [:]
         var completed = 0
         var firstFailure: (any Error)?
-        func failed(_ error: any Error) {
+        func failed(_ error: any Error, _ stage: String) {
             if firstFailure == nil { firstFailure = error }
-            warnings.append("Some workspace goals could not be refreshed. Readable goals are shown; retry to load the remaining channels.")
+            let reason: String
+            switch error {
+            case TowerError.http(let status, _, _): reason = "HTTP \(status)"
+            case is URLError: reason = "connection error"
+            case is GoalError, is DecodingError: reason = "invalid goal data"
+            default: reason = "read failed"
+            }
+            warnings.append("\(stage) (\(reason))")
         }
         let scopes: [ScopeRecord]
         do { scopes = try await api.scopes(workspaceId: workspaceId, appNpub: appNpub) }
@@ -102,18 +109,20 @@ public struct GoalsService: Sendable {
                 if let cache { epoch = try await cache.store.writer.invalidateLocalContent(workspace: workspaceId, record: scope.id, expectedEpoch: epoch) }
                 continue
             }
-            catch { failed(error); continue }
+            catch { failed(error, "Channels in \(scope.name)"); continue }
             for channel in channels where channel.workspaceId == workspaceId && channel.scopeId == scope.id && seen.insert(channel.id).inserted {
                 try Task.checkCancellation()
                 let raw = try JSONValue.parse(channel.raw)
                 guard goalRecordAvailable(raw) else { continue }
                 scopeByChannel[channel.id] = scope.id
+                var stage = "Goal storage"
                 do {
                     let owner = raw["metadata"]?["goals"]?["owner_npub"]?.stringValue ?? viewer
                     if let (repository, current) = try await relational(channelId: channel.id, owner: owner, invalidateDenied: false) {
                         for goal in try current.documents(workspaceId: workspaceId, channelId: repository.channelId, owner: owner) where goalIds.insert(goal.id).inserted { goals.append(goal) }
                         completed += 1
                     } else {
+                        stage = "Goal file list"
                         let files = try await api.goalFiles(workspaceId: workspaceId, appNpub: appNpub, channelId: channel.id).filter { goalRecordAvailable($0.raw) }
                         if files.isEmpty { completed += 1 }
                         for file in files {
@@ -128,14 +137,14 @@ public struct GoalsService: Sendable {
                                 if let cache { epoch = try await cache.store.writer.invalidateLocalContent(workspace: workspaceId, record: file.id, expectedEpoch: epoch) }
                                 completed += 1
                             }
-                            catch { failed(error) }
+                            catch { failed(error, "Goal file in \(channel.name)") }
                         }
                     }
                 } catch is CancellationError { throw CancellationError() }
                 catch TowerError.http(let status, _, _) where status == 403 || status == 404 || status == 410 {
                     if let cache { epoch = try await cache.store.writer.invalidateLocalContent(workspace: workspaceId, record: channel.id, expectedEpoch: epoch) }
                 }
-                catch { failed(error) }
+                catch { failed(error, "\(stage) in \(channel.name)") }
             }
         }
         try Task.checkCancellation()
@@ -143,7 +152,7 @@ public struct GoalsService: Sendable {
         if completed == 0, let firstFailure { throw firstFailure }
         if let epoch, try await cache?.epoch() != epoch { throw CancellationError() }
         let snapshot = GoalsSnapshot(space: space, goals: goals.sorted(by: Self.order), unreadable: unreadable,
-            warnings: warnings.isEmpty ? [] : [warnings[0]])
+            warnings: warnings.isEmpty ? [] : ["Partial refresh · \(warnings.count) failed. \(warnings[0]). Retry to check again."])
         await rememberWorkspace(snapshot, epoch: epoch, scopeByChannel: scopeByChannel)
         return snapshot
     }
@@ -176,7 +185,7 @@ public struct GoalsService: Sendable {
         return try await api.readGoal(workspaceId: workspaceId, appNpub: appNpub, file: file)
     }
 
-    public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String) async throws -> [GoalDocument] {
+    public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String, requireFullBaseline: Bool = false) async throws -> [GoalDocument] {
         try await mutations.run {
             try await requireSigner()
             let source: (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)?
@@ -189,6 +198,11 @@ public struct GoalsService: Sendable {
                 throw GoalError.invalid("Goal Tree requires active relational storage.")
             }
             let current = try snapshot.documents(workspaceId: workspaceId, channelId: channelId, owner: repository.owner)
+            if requireFullBaseline {
+                guard baseline.count == current.count, baseline.allSatisfy({ row in
+                    current.contains { $0.id == row.id && $0.versionId == row.versionId && $0.file.channelId == row.file.channelId }
+                }) else { throw GoalError.conflict("The channel changed. Refresh and review the import again.") }
+            }
             for (id, goal) in edits {
                 let old = baseline.first { $0.id == id }
                 let head = current.first { $0.id == id }

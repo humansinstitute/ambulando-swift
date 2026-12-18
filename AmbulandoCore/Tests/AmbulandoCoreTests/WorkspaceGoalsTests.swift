@@ -38,6 +38,7 @@ import Testing
         let partial = try await fixture(outage: true).loadWorkspace()
         #expect(partial.goals.map(\.goal.name) == ["Personal"])
         #expect(partial.warnings.count == 1)
+        #expect(partial.warnings.first?.contains("HTTP 503") == true)
         await #expect(throws: TowerError.self) { try await fixture(allOutage: true).loadWorkspace() }
         await #expect(throws: TowerError.self) { try await fixture(rootOutage: true).loadWorkspace() }
         await #expect(throws: TowerError.self) { try await fixture(bodyOutage: true).loadWorkspace() }

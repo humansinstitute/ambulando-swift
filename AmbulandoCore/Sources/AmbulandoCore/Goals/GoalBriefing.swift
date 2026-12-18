@@ -20,7 +20,7 @@ public enum GoalBriefing {
         var out: [Fact] = []
         if day == today {
             for item in active.prefix(focus) {
-                if let id = item.goal.nextCheckpointId, let cp = item.goal.checkpoints.first(where: { $0.id == id }) {
+                if let id = item.goal.nextCheckpointId, let cp = item.goal.checklist.first(where: { $0.id == id }) {
                     out.append(.next(goal: item.goal.name, checkpoint: cp.title, date: cp.date))
                 }
             }
@@ -28,7 +28,7 @@ public enum GoalBriefing {
         for item in active {
             if item.goal.startDate == day { out.append(.startDate(goal: item.goal.name)) }
             if item.goal.targetDate == day { out.append(.targetDate(goal: item.goal.name)) }
-            for cp in item.goal.checkpoints {
+            for cp in item.goal.checklist {
                 if cp.date == day { out.append(.dated(goal: item.goal.name, checkpoint: cp.title, reached: cp.reached)) }
                 else if day == today, !cp.reached, let date = cp.date, date < day { out.append(.pastDate(goal: item.goal.name, checkpoint: cp.title, date: date)) }
             }

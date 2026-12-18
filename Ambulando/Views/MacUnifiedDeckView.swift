@@ -1688,7 +1688,7 @@ private struct CompactGoalDots: View {
     let goal: Goal
     private static let shown = 6
     var body: some View {
-        let checkpoints = goal.checkpoints
+        let checkpoints = goal.checklist
         if !checkpoints.isEmpty {
             HStack(spacing: 3) {
                 ForEach(Array(checkpoints.prefix(Self.shown).enumerated()), id: \.element.id) { _, cp in

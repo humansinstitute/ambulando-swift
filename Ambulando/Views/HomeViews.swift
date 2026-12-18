@@ -232,7 +232,7 @@ struct GoalProgressDots: View {
     private static let shown = 8
 
     var body: some View {
-        let checkpoints = goal.checkpoints
+        let checkpoints = goal.checklist
         if !checkpoints.isEmpty {
             HStack(spacing: 0) {
                 ForEach(Array(checkpoints.prefix(Self.shown).enumerated()), id: \.element.id) { n, cp in

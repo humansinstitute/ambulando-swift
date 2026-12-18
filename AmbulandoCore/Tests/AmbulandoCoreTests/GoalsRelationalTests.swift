@@ -313,6 +313,22 @@ import Testing
 }
 
 extension GoalsRelationalTests {
+    @Test func retiredGoalIdentityCannotBeReused() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repository = Self.repository(api)
+        let before = try #require(try await repository.snapshot())
+        var tables = before.tables
+        let row = try #require(tables["goals"]?.first)
+        tables["goals"] = [row.setting("tombstoned_at", .string("2026-01-01T00:00:00Z"))]
+        let retired = GoalsRelationalRepository.Snapshot(generation: before.generation, authority: before.authority, tables: tables)
+        await #expect(throws: GoalError.self) {
+            try await repository.saveBatch([Self.id: Goal(name: "Replacement", description: "No")], before: retired, actor: TestKeys.npub)
+        }
+        #expect(fixture.batchAttempts == 0)
+    }
+
     @Test func launchVideosBranchJoinAndReopen() async throws {
         let fixture = try Fixture(), identity = try await makeIdentity()
         let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"), transport: StubTransport { try fixture.handle($0) }, signer: identity))
@@ -343,7 +359,10 @@ extension GoalsRelationalTests {
         let docs = try fresh.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
         #expect(docs.count == 5 && docs.allSatisfy { $0.goal.planningDescription.isEmpty })
         let early = try plan("Launch Videos", [boards, rigs], .underway)
-        await #expect(throws: GoalError.self) { try await repository.saveBatch([launch: early], before: fresh, actor: TestKeys.npub) }
+        let running = try graph.guardedChanges([launch: early], original: values)
+        #expect(running[launch] == early)
+        let premature = try plan("Launch Videos", [boards, rigs], .done)
+        await #expect(throws: GoalError.self) { try await repository.saveBatch([launch: premature], before: fresh, actor: TestKeys.npub) }
         let cycle = try plan("Marketing Video Approach", [launch])
         await #expect(throws: GoalError.self) { try await repository.saveBatch([approach: cycle], before: fresh, actor: TestKeys.npub) }
         var child = values[sets]!
@@ -370,7 +389,8 @@ extension GoalsRelationalTests {
         values[rigs] = try plan("People and Agent Rigs", [approach], .blocked)
         let reset = try GoalGraph(values).guardedChanges([approach: plan("Marketing Video Approach", [])], original: values)
         #expect(reset[rigs] == nil)
-        for id in [launch, sets, boards] { #expect(try GoalTree(reset[id]!).phase == .waiting) }
+        #expect(reset[launch] == nil)
+        for id in [sets, boards] { #expect(try GoalTree(reset[id]!).phase == .waiting) }
     }
 
     @Test func malformedCoordinatesKeepLinkedGoalsEditable() throws {
@@ -444,6 +464,10 @@ extension GoalsRelationalTests {
             try await service.saveTree([Self.id: original.goal], baseline: [original], channelId: Self.channel)
         }
 
+        await #expect(throws: GoalError.self) {
+            try await service.saveTree([Fixtures.scopeB: Goal(name: "New", description: "New")],
+                                       baseline: [original], channelId: Self.channel, requireFullBaseline: true)
+        }
         let denied = StubTransport { request in
             if request.url!.path.hasSuffix("/batch") { return (403, ["code": "permission_denied"]) }
             return try fixture.handle(request)

@@ -24,6 +24,12 @@ struct PlanInspector: View {
             goal = doc.goal
             goal.description = doc.goal.planningDescription
         }
+        init(id: String, goal: Goal) throws {
+            self.id = id
+            self.goal = goal
+            self.goal.description = goal.planningDescription
+            self.tree = try GoalTree(goal)
+        }
         func value() throws -> Goal {
             var result = goal
             result.setPlanningText(name: goal.name, description: goal.description)
@@ -58,6 +64,10 @@ struct PlanInspector: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         fields($drafts[0])
+                        if drafts.count > baseline.count {
+                            Text("Review the new goals and links below. Save commits them together. Closing discards this draft.")
+                            Button("Discard draft and reload") { load() }
+                        }
                         Divider()
                         TextField("Name of new goal", text: $newName)
                         HStack {
@@ -67,7 +77,7 @@ struct PlanInspector: View {
                                 Button("Add child") { create(.child) }
                                 Button("Add parent") { create(.parent) }
                             }
-                        }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }.disabled(drafts.count > baseline.count || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Text("Adding a goal saves this plan and its links together.").font(.caption).foregroundStyle(.secondary)
                         ForEach(Relation.allCases, id: \.self) { relation in
                             section(relation, current)
@@ -118,11 +128,26 @@ struct PlanInspector: View {
             TextField("Start · YYYY-MM-DD", text: optional(draft.goal.startDate))
             TextField("Hard deadline · YYYY-MM-DD", text: optional(draft.goal.targetDate))
             ForEach(draft.goal.checkpoints) { item in
-                DisclosureGroup(item.wrappedValue.title) {
-                    TextField("Checkpoint", text: item.title)
-                    TextField("Date · YYYY-MM-DD", text: optional(item.date))
-                    TextField("Details", text: optional(item.description), axis: .vertical)
-                    Toggle("Reached", isOn: item.reached)
+                if draft.goal.wrappedValue.promotedID(item.wrappedValue.id) == nil {
+                    DisclosureGroup(item.wrappedValue.title) {
+                        TextField("Checkpoint", text: item.title)
+                        TextField("Date · YYYY-MM-DD", text: optional(item.date))
+                        TextField("Details", text: optional(item.description), axis: .vertical)
+                        Toggle("Reached", isOn: item.reached)
+                        if draft.wrappedValue.id == doc.id {
+                            Menu("Promote to predecessor") {
+                                Button("Create from checkpoint") { promote(item.wrappedValue.id) }
+                                Section("Reuse existing goal") {
+                                    ForEach(drafts.dropFirst()) { other in
+                                        Button(other.goal.name + " · " + other.id.prefix(8)) {
+                                            promote(item.wrappedValue.id, existingID: other.id)
+                                        }
+                                    }
+                                }
+                            }
+                            Text("Stages a child goal and a prerequisite. The original checkpoint stays in history.").font(.caption)
+                        }
+                    }
                 }
             }
         }
@@ -156,6 +181,22 @@ struct PlanInspector: View {
         else { drafts[index].tree[keyPath: key].remove(target) }
     }
 
+    private func promote(_ checkpoint: String, existingID: String? = nil) {
+        do {
+            let existing = try drafts.first(where: { $0.id == existingID }).map { (id: $0.id, goal: try $0.value()) }
+            let plan = try drafts[0].value().promoting(checkpoint, workspaceId: doc.file.workspaceId,
+                                                       channelId: doc.file.channelId, goalId: doc.id, existing: existing)
+            guard existing != nil || !drafts.contains(where: { $0.id == plan.id || $0.goal.name.localizedCaseInsensitiveCompare(plan.child.name) == .orderedSame }) else {
+                throw GoalError.conflict("A matching goal exists. Review the existing goal before linking it.")
+            }
+            let child = try Draft(id: plan.id, goal: plan.child)
+            drafts[0] = try Draft(id: doc.id, goal: plan.source)
+            if let index = drafts.firstIndex(where: { $0.id == existingID }) { drafts[index] = child }
+            else { drafts.append(child) }
+            error = nil
+        } catch { self.error = GoalsModel.message(error) }
+    }
+
     private func create(_ relation: Relation) {
         do {
             var goal = Goal(name: "", description: "")
@@ -173,6 +214,9 @@ struct PlanInspector: View {
     private func save(new: [String: Goal] = [:]) {
         do {
             var changes = new
+            for draft in drafts.dropFirst(baseline.count) {
+                changes[draft.id] = try draft.value()
+            }
             for (row, draft) in zip(baseline, drafts) {
                 let old = try Draft(row)
                 if draft.goal != old.goal || draft.tree != old.tree {

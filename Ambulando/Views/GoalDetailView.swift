@@ -146,7 +146,7 @@ struct GoalDetailView: View {
                 Spacer()
                 Text(GoalFormat.progress(goal)).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
             }
-            ForEach(Array(goal.checkpoints.enumerated()), id: \.element.id) { index, checkpoint in
+            ForEach(Array(goal.checklist.enumerated()), id: \.element.id) { index, checkpoint in
                 HStack(alignment: .top, spacing: 12) {
                     Button { run(.setReached(id: checkpoint.id, expected: checkpoint.reached, reached: !checkpoint.reached)) } label: {
                         Image(systemName: checkpoint.reached ? "checkmark.circle.fill" : (goal.nextCheckpointId == checkpoint.id ? "circle.inset.filled" : "circle"))
@@ -170,8 +170,8 @@ struct GoalDetailView: View {
                     if editable {
                         Menu {
                             Button("Edit", systemImage: "pencil") { checkpointForm = CheckpointForm(editing: checkpoint) }
-                            Button("Move up", systemImage: "arrow.up") { run(.moveCheckpoint(id: checkpoint.id, toIndex: index - 1)) }.disabled(index == 0)
-                            Button("Move down", systemImage: "arrow.down") { run(.moveCheckpoint(id: checkpoint.id, toIndex: index + 1)) }.disabled(index == goal.checkpoints.count - 1)
+                            Button("Move up", systemImage: "arrow.up") { run(.moveCheckpoint(id: checkpoint.id, toIndex: goal.checkpoints.firstIndex(of: goal.checklist[index - 1]) ?? index)) }.disabled(index == 0)
+                            Button("Move down", systemImage: "arrow.down") { run(.moveCheckpoint(id: checkpoint.id, toIndex: goal.checkpoints.firstIndex(of: goal.checklist[index + 1]) ?? index)) }.disabled(index == goal.checklist.count - 1)
                             Button("Remove", systemImage: "trash", role: .destructive) { run(.removeCheckpoint(id: checkpoint.id)) }
                         } label: { Image(systemName: "ellipsis") }
                         .menuIndicator(.hidden).fixedSize()
