@@ -543,6 +543,14 @@ Mac build 7 retains both `HSplitView` children when the sidebar is hidden. The s
 noninteractive and hidden from accessibility; showing it restores its resizable width range. This avoids rebuilding
 the detail hosting hierarchy during a toggle. Canvas layout, selections and drafts remain in the existing views.
 
+Mac build 343 keeps the sidebar content at least 168 points wide inside a clipped overlay. Only the
+outer pane collapses to zero. This prevents hidden labels from wrapping and increasing the minimum
+height of the split view. Control-Command-S toggles the sidebar even when the header is out of reach.
+
+Run `bash scripts/tests/mac-sidebar-layout.sh` on a Mac to check repeated collapse and reopen at
+900 × 600, 1920 × 600, 900 × 1080, 1448 × 815 and 1920 × 1080. The isolated SwiftUI window uses the production pane and
+divider with sample labels. It checks the toggle bounds, detail height and restored divider position.
+
 The Mac composer measures a detached prefix only until the six-line viewport is full, and caches up to eight width
 results for the current text, font and line limit. It does not resize the live text container during measurement.
 This keeps a long pasted report from being fully typeset for every speculative SwiftUI layout proposal.

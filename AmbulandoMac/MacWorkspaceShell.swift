@@ -20,15 +20,7 @@ struct MacWorkspaceShell: View {
         // Keep split-view membership and the detail hosting view stable while the sidebar is hidden.
         // Removing/reinserting a child during a resize churns AppKit's constraint hierarchy and the live naplets.
         HSplitView {
-            MacSidebar()
-                .frame(minWidth: ui.sidebarVisible ? MacSidebarSizing.minimum : 0,
-                       idealWidth: ui.sidebarVisible ? MacSidebarSizing.initial : 0,
-                       maxWidth: ui.sidebarVisible ? MacSidebarSizing.maximum : 0)
-                .clipped()
-                .opacity(ui.sidebarVisible ? 1 : 0)
-                .allowsHitTesting(ui.sidebarVisible)
-                .accessibilityHidden(!ui.sidebarVisible)
-                .background(MacSidebarSizing(visible: ui.sidebarVisible))
+            MacSidebarPane(visible: ui.sidebarVisible) { MacSidebar() }
             VStack(spacing: 0) {
                 if !model.macFocusedArtefact {
                     MacSectionBar(sections: AppMode.visible(chat: showChat, agents: false, context: showContext))
@@ -419,6 +411,29 @@ private struct MacSectionTabStrip: View {
                 else { model.show(section) }
             }
         }
+    }
+}
+
+/// Only the pane participates in split sizing. At zero width, wrapping hidden labels can
+/// otherwise raise the window's minimum height and push the detail toolbar offscreen.
+struct MacSidebarPane<Content: View>: View {
+    let visible: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Color.clear
+            .frame(minWidth: visible ? MacSidebarSizing.minimum : 0,
+                   idealWidth: visible ? MacSidebarSizing.initial : 0,
+                   maxWidth: visible ? MacSidebarSizing.maximum : 0)
+            .overlay(alignment: .topLeading) {
+                content().frame(minWidth: MacSidebarSizing.minimum, maxWidth: .infinity,
+                                maxHeight: .infinity, alignment: .topLeading)
+            }
+            .clipped()
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .accessibilityHidden(!visible)
+            .background(MacSidebarSizing(visible: visible))
     }
 }
 
