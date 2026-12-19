@@ -76,6 +76,7 @@ extension AppModel {
 
     func removePrivateSite(_ site: PrivateSite) {
         guard site.scope == siteScope else { return }
+        publicSites.openingPrivateSite = nil
         closePrivateSite(site)
         UserDefaults.standard.removeObject(forKey: "Muster." + site.scope)
         UserDefaults.standard.removeObject(forKey: site.key)
@@ -115,13 +116,20 @@ struct PrivateSiteSheet: View {
         .padding(20).frame(width: 560)
         .onChange(of: site.accessible(model)) { _, allowed in if !allowed { dismiss() } }
         .task(id: attempt) {
-            guard attempt > 0 else { return }
+            guard attempt > 0, model.publicSites.openingPrivateSite == nil else { return }
+            let launch = UUID()
+            model.publicSites.openingPrivateSite = launch
             loading = true
-            defer { loading = false }
+            defer {
+                loading = false
+                if model.publicSites.openingPrivateSite == launch { model.publicSites.openingPrivateSite = nil }
+            }
             do {
-                try await model.launchPrivateSite(site, install: true)
-                dismiss()
-            } catch { self.error = true }
+                try await model.launchPrivateSite(site, install: true, launch: launch)
+                if model.publicSites.openingPrivateSite == launch, !Task.isCancelled { dismiss() }
+            } catch {
+                if model.publicSites.openingPrivateSite == launch, !Task.isCancelled { self.error = true }
+            }
         }
     }
 }
@@ -131,31 +139,36 @@ extension AppModel {
         guard installedPrivateSite?.id == site.id else { publicSites.privateRequest = site; return }
         guard publicSites.openingPrivateSite == nil else { return }
         let generation = publicSites.generation
-        publicSites.openingPrivateSite = site.id
+        let launch = UUID()
+        publicSites.openingPrivateSite = launch
         Task {
             defer {
-                if publicSites.generation == generation { publicSites.openingPrivateSite = nil }
+                if publicSites.openingPrivateSite == launch { publicSites.openingPrivateSite = nil }
             }
-            guard publicSites.generation == generation else { return }
-            do { try await launchPrivateSite(site, install: false) }
+            guard publicSites.openingPrivateSite == launch else { return }
+            do { try await launchPrivateSite(site, install: false, launch: launch) }
             catch {
-                if generation == publicSites.generation, site.scope == siteScope {
-                    closePrivateSite(site)
-                    notice = "Couldn’t verify Muster. Check File access and your connection, then retry."
-                }
+                privateSiteLaunchFailed(site, generation: generation, launch: launch)
             }
         }
+    }
+
+    fileprivate func privateSiteLaunchFailed(_ site: PrivateSite, generation: Int, launch: UUID) {
+        // Removing and reinstalling the same release preserves its storage identity.
+        guard publicSites.openingPrivateSite == launch, generation == publicSites.generation, site.scope == siteScope else { return }
+        closePrivateSite(site)
+        notice = "Couldn’t verify Muster. Check File access and your connection, then retry."
     }
 
     func closePrivateSite(_ site: PrivateSite) {
         for tab in browser.tabs where tab.installationID == site.id { browser.close(tab) }
     }
 
-    fileprivate func launchPrivateSite(_ site: PrivateSite, install: Bool) async throws {
+    fileprivate func launchPrivateSite(_ site: PrivateSite, install: Bool, launch: UUID) async throws {
         let model = self
         let generation = model.publicSites.generation
         @MainActor func active() -> Bool {
-            !Task.isCancelled && site.accessible(model) && generation == model.publicSites.generation &&
+            model.publicSites.openingPrivateSite == launch && !Task.isCancelled && site.accessible(model) && generation == model.publicSites.generation &&
                 (install || model.installedPrivateSite?.id == site.id)
         }
         guard active() else { return }
@@ -239,9 +252,12 @@ extension MacThreadRegression {
             !MusterRelease.approvedSource("https://other.invalid", app, workspace), "workspace and source pins")
         guard let id = row["id"] as? String, model.fixture != nil, let connection = model.connection,
               let site = PrivateSite(model, fileID: id) else { throw Failure(description: "isolated private site context") }
+        let stale = UUID()
+        model.publicSites.openingPrivateSite = stale
         model.removePrivateSite(site)
+        try require(model.publicSites.openingPrivateSite == nil, "remove invalidates launch")
         defer { model.removePrivateSite(site) }
-        try await exercisePrivateSite(window, model: model, connection: connection, site: site)
+        try await exercisePrivateSite(window, model: model, connection: connection, site: site, staleLaunch: stale)
         for retry in 0...10 {
             do { try await WKWebsiteDataStore.remove(forIdentifier: site.profile); break }
             catch { if retry == 10 { throw error }; await settle() }
@@ -249,7 +265,7 @@ extension MacThreadRegression {
         print("PRIVATE_SITE_PASS rendered thread dispatch, normal Files, consent, revision, installation, resize, signing denial and approval, Apps, alias, link, lock and removal")
     }
 
-    private static func exercisePrivateSite(_ window: NSWindow, model: AppModel, connection: ConnectionRecord, site: PrivateSite) async throws {
+    private static func exercisePrivateSite(_ window: NSWindow, model: AppModel, connection: ConnectionRecord, site: PrivateSite, staleLaunch: UUID) async throws {
         let row = try PrivateSiteFixture.record()
         let id = site.fileID
         let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: row))
@@ -280,6 +296,12 @@ extension MacThreadRegression {
         let browser = model.browser
         await settle()
         guard let tab = browser.selected, tab.installationID == site.id else { throw Failure(description: "install tab") }
+        model.requestPrivateSite(site)
+        let pending = model.publicSites.openingPrivateSite
+        model.requestPrivateSite(site)
+        try require(pending != nil && pending == model.publicSites.openingPrivateSite, "coalesced reopen")
+        model.privateSiteLaunchFailed(site, generation: model.publicSites.generation, launch: staleLaunch)
+        try require(!tab.closed && browser.selected === tab, "stale failure leaves new installation open")
         let web = tab.webView
         for _ in 0..<80 where web.title == nil || web.window == nil { try await Task.sleep(for: .milliseconds(100)) }
         guard let popup = web.window, popup !== window, popup.isVisible, window.attachedSheet == nil,
@@ -290,10 +312,10 @@ extension MacThreadRegression {
         popup.setContentSize(NSSize(width: 1080, height: 720))
         await settle()
         try require(width > 650 && web.bounds.width > width + 200 && web.bounds.height > 550, "responsive browser")
-        for allow in [false, true] {
+        for allow in [false, true, false] {
             _ = try await web.evaluateJavaScript("""
             window.result = null;
-            window.nostr.signEvent({kind:1, tags:[], content:'local fixture'})
+            window.nostr.signEvent({kind:1, tags:Array.from({length:21}, (_, i) => [String(i), 't'.repeat(121)+'tag-end-'+i]), content:'x'.repeat(4001)+'content-end'})
                 .then(e => window.result = JSON.stringify(e)).catch(() => window.result = 'denied'); true
             """)
             for _ in 0..<60 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
@@ -304,12 +326,15 @@ extension MacThreadRegression {
             guard let approval = popup.attachedSheet, find(approval, "nostr.alwaysAllow") == nil else {
                 throw Failure(description: "one-time approval sheet")
             }
+            try require(containsText(approval, "content-end") && containsText(approval, "tag-end-20"),
+                        "approval includes full content and final tag")
             try press(approval, allow ? "nostr.allow" : "nostr.deny")
             await settle()
             let result = try await web.evaluateJavaScript("window.result") as? String ?? ""
             if allow {
                 let event = try JSONDecoder().decode(NostrEvent.self, from: Data(result.utf8))
-                try require(SignatureVerifier.verify(event), "approved signature")
+                try require(SignatureVerifier.verify(event) && event.content.count == 4012 &&
+                            event.tags.count == 21 && event.tags.last?.last?.count == 131, "approved full event")
             } else { try require(result == "denied", "denied signature") }
         }
         browser.presented = false

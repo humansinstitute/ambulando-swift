@@ -149,14 +149,17 @@ The standalone library service and cloud catalogue are unavailable.
 
 After installation the page fills the separate, resizable Browser window. Apps,
 the install mention, a typed `muster.ambulando` and the corresponding HTTPS
-link recheck the File and focus the existing tab. The alias stays local. The
+link recheck the File and focus the existing tab. Concurrent opens share the
+check. Removal invalidates the pending launch, so a late failure cannot close
+a reinstalled tab. The alias stays local. The
 page keeps its original `https://muster.invalid` WebKit storage origin and
 per-installation profile so existing catalogues do not need migration.
 
 The selected verified page can ask Browser for a public key or event signature.
 The native handler checks the top frame, committed origin, tab, document and
 current installation. Each tab has a fresh local permission identifier so
-saved web grants cannot apply. Consent lasts one request. Lock, removal and
+saved web grants cannot apply. Consent lasts one request. Mac signing prompts
+show the complete content and tag arrays in scrollable fields. Lock, removal and
 workspace changes close the tab. No workspace data bridge is installed.
 
 Use **Apps → Muster** to reopen. Photos and notes stay in unencrypted local
@@ -174,7 +177,9 @@ container’s Data/tmp directory and remove them after the check. Set
 the test executable with `-AmbulandoUITestFixture -AmbulandoMacThreadRegression
 -AmbulandoMacPrivateSiteCheck`. The synthetic transport substitutes its fixture
 workspace. It exercises rendered thread mentions, trust, installation, resize,
-Apps, alias and link reuse, signing approval and denial, and lock revocation.
+Apps, alias and link reuse, coalescing and a simulated stale failure after removal.
+It checks the ends of long content and tags through accessibility, then exercises
+denial, verified signing, a fresh prompt after approval and lock revocation.
 For the standalone WebKit check compile and run from the repository root.
 
 ```sh

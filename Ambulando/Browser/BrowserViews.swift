@@ -348,18 +348,34 @@ struct NostrApprovalSheet: View {
                         if event.content.isEmpty {
                             Text("No content").foregroundStyle(Amb.mutedForeground)
                         } else {
-                            ScrollView { Text(String(event.content.prefix(4000)) + (event.content.count > 4000 ? "…" : ""))
-                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                            ScrollView {
+                                #if os(macOS)
+                                Text(verbatim: event.content).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                                #else
+                                Text(String(event.content.prefix(4000)) + (event.content.count > 4000 ? "…" : ""))
+                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                                #endif
+                            }
                                 .frame(maxHeight: 180)
                                 .accessibilityIdentifier("nostr.content")
                         }
                     }
                     if !event.tags.isEmpty {
                         Section("Tags (\(event.tags.count))") {
+                            #if os(macOS)
+                            ScrollView {
+                                Text(verbatim: String(reflecting: event.tags))
+                                    .font(.amb(.caption, design: .monospaced)).lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                            }.frame(maxHeight: 150)
+                            #else
                             ForEach(Array(event.tags.prefix(20).enumerated()), id: \.offset) { _, tag in
                                 Text(tag.map { String($0.prefix(120)) }.joined(separator: " · ")).font(.amb(.caption, design: .monospaced)).lineLimit(3)
                             }
                             if event.tags.count > 20 { Text("and \(event.tags.count - 20) more").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground) }
+                            #endif
                         }
                     }
                 }

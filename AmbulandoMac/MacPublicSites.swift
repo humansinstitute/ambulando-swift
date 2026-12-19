@@ -43,7 +43,7 @@ struct SiteRequest: Identifiable {
         .appendingPathComponent("PublicSites"))
     var request: SiteRequest?
     var privateRequest: PrivateSite?
-    var openingPrivateSite: String?
+    var openingPrivateSite: UUID?
     var revision = 0
     var generation = 0
 }
