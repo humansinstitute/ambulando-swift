@@ -56,6 +56,12 @@ extension MacThreadRegression {
         try await resize(1700, 1000)
         try await openGoals()
         try await wait("all five active goals") { all("goals.card").count == 5 }
+        if ProcessInfo.processInfo.arguments.contains("-AmbulandoBoardInputCheck") {
+            try checkFilteredImport()
+            try press(window, "goals.tree")
+            try await checkBoardInput(window)
+            return
+        }
         let wide = layout()
         print("LAYOUT wide columns=\(wide.columns) inside=\(wide.inside) minCardWidth=\(Int(wide.minWidth))")
         try require(wide.columns >= 3 && wide.inside, "a wide window lays the five goals out in three or more columns, all inside the window")
@@ -184,6 +190,93 @@ extension MacThreadRegression {
         try postKey(window.attachedSheet!, key: "\u{1b}", code: 53, modifiers: [])
         try await wait("form closed") { window.attachedSheet == nil }
         print("PASS goals overview: every goal as a Home card with no cap, three-plus columns wide / two mid / one narrow, none outside the window, focus order kept, New goal and Agent access controls, access in a sheet with grants unchanged, a card opens its own goal, plus creates through the existing form and a long title stays readable, empty state with New goal")
+    }
+}
+
+private final class BoardGestureEvent: NSEvent, @unchecked Sendable {
+    var target: NSWindow?
+    var location = CGPoint.zero
+    var kind = NSEvent.EventType.scrollWheel
+    var precise = false
+    override var window: NSWindow? { target }
+    var number = 0
+    override var windowNumber: Int { number }
+    override var locationInWindow: NSPoint { location }
+    override var type: NSEvent.EventType { kind }
+    override var scrollingDeltaY: CGFloat { precise ? -12 : 1 }
+    override var hasPreciseScrollingDeltas: Bool { precise }
+    override var momentumPhase: NSEvent.Phase { [] }
+    override var phase: NSEvent.Phase { [] }
+    override var magnification: CGFloat { 0.25 }
+}
+
+extension MacThreadRegression {
+    static func checkFilteredImport() throws {
+        let workspace = UUID().uuidString.lowercased()
+        func row(_ completed: Bool) throws -> GoalDocument {
+            let raw = ["workspace_id": workspace, "channel_id": UUID().uuidString.lowercased(),
+                       "id": UUID().uuidString.lowercased()]
+            let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: raw))
+            var goal = Goal(name: "Output", description: "Test")
+            if completed { goal.status = .completed }
+            return GoalDocument(file: file, versionId: "1", goal: goal, storage: .relational)
+        }
+        let a = try row(false), b = try row(true)
+        let matches = [a, b].filter { GoalBoardFilter.completed.matches($0.id, goal: $0.goal, graph: nil) }
+        func destination(_ id: String?, _ rows: [GoalDocument]) -> String? {
+            GoalPlanImportView.destination(selected: id, matching: rows, filtered: true, workspace: workspace,
+                                           channels: [a.file.channelId, b.file.channelId], personal: a.file.channelId)
+        }
+        try require(destination(a.id, matches) == nil && destination(a.id, []) == nil &&
+                    destination(nil, []) == nil && destination(b.id, matches) == b.file.channelId,
+                    "filtered import only targets an explicitly selected matching goal")
+    }
+
+    static func checkBoardInput(_ window: NSWindow) async throws {
+        func findBoard(_ view: NSView) -> GoalBoardEventView? {
+            if let board = view as? GoalBoardEventView { return board }
+            for child in view.subviews {
+                if let board = findBoard(child) { return board }
+            }
+            return nil
+        }
+        try await Task.sleep(for: .milliseconds(700))
+        guard let root = window.contentView, let board = findBoard(root), board.visibleRect.width > 200 else {
+            throw Failure(description: "Tree board did not mount")
+        }
+        let anchor = CGPoint(x: board.bounds.midX + 83, y: board.bounds.midY - 41)
+        func check(_ kind: NSEvent.EventType, precise: Bool, factor: CGFloat) async throws {
+            let event = BoardGestureEvent()
+            event.kind = kind
+            event.target = window
+            event.number = window.windowNumber
+            event.precise = precise
+            event.location = board.convert(anchor, to: nil)
+            let before = board.zoom
+            let pan = board.pan
+            NSApp.sendEvent(event)
+            try await Task.sleep(for: .milliseconds(250))
+            print("BOARD", kind.rawValue, precise, before, board.zoom, board.pan)
+            try require(abs(board.zoom / before - factor) < 0.001, "board zoom factor")
+            try require(abs(board.pan.width - (83 - (83 - pan.width) * factor)) < 0.01 &&
+                        abs(board.pan.height - (-41 - (-41 - pan.height) * factor)) < 0.01, "board anchor")
+        }
+        try await check(.scrollWheel, precise: false, factor: exp(0.16))
+        try await check(.scrollWheel, precise: true, factor: exp(-0.108))
+        try await check(.magnify, precise: true, factor: 1.25)
+        let start = board.pan
+        for (type, distance) in [(NSEvent.EventType.leftMouseDown, 0), (.leftMouseDragged, 20),
+                                 (.leftMouseDragged, 60), (.leftMouseUp, 60)] {
+            let point = board.convert(CGPoint(x: 15 + distance, y: 20), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            else { throw Failure(description: "Cannot create drag event") }
+            NSApp.sendEvent(event)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try require(abs(board.pan.width - start.width - 60) < 1, "empty board pans by drag distance")
+        print("PASS Goal board wheel, precise scroll, magnify, pointer anchor and pan")
     }
 }
 #endif

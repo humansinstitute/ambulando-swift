@@ -224,3 +224,13 @@ bun scripts/goals.mjs tree add-predecessor "$GOAL" --workspace "$W" --channel "$
 The new Review goal comes before the existing goal. Use `add-following` for the reverse or `add-child` for hierarchy. Use `link` or `unlink` with `--relation predecessor|parent --other <id>` on the dependent or child. Use `edit` with the same revision check and fields such as `--status completed` or `--deadline YYYY-MM-DD`. Reload after each mutation, conflict or interrupted request. Tree commands require active native storage and never retry via Files. Legacy commands remain separate.
 
 Before starting or completing work the CLI checks all transitive predecessors. Reopening a completed goal or adding an unfinished prerequisite returns affected underway or completed descendants to waiting in the same transaction. Explicit blockers are preserved.
+
+### Mac goal board
+
+Cards, Table, Split and Tree share a filter. Choose All to clear it. Deliverables only includes top-level marked outputs and ordinary top-level goals with no outgoing dependencies. Imported whiteboard elements require an explicit output mark. Ready to build evaluates the entire channel before filtering. Split and Tree retain the other nodes in grey. Blocked means an explicit blocked status.
+
+Scroll or pinch over the board to zoom at the pointer. Drag empty space to pan, or drag a writable goal at least eight points to move it. A pinch cancels an in-progress move. Compact changes the view without saving positions. Turn it off to restore the original spacing. Double-click a writable goal or choose Edit & links to change dependencies. Search filters the Link existing menus. Repeated names include adjacent goals when available and a short identifier.
+
+For an isolated Mac regression, launch the Test configuration of AmbulandoMacTest with
+`-AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalsOverviewCheck -AmbulandoBoardInputCheck`.
+The check opens Tree from a card and sends synthetic wheel, precise scroll, magnify and mouse events through AppKit. Also verify physical input on a Mac with a trackpad, including a pinch during a move and dragging a node at multiple zoom levels.

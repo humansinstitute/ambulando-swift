@@ -7,6 +7,8 @@ struct GoalPlanImportView: View {
     let goals: GoalsModel
     let workspaceID: String
     let selectedGoalID: String?
+    let matchingGoals: [GoalDocument]
+    let filtered: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var channel = ""
     @State private var filePicker = false
@@ -99,14 +101,20 @@ struct GoalPlanImportView: View {
     }
 
     private var automaticChannel: String? {
-        if let selectedGoalID {
-            guard let selected = goals.goal(selectedGoalID), selected.storage == .relational,
-                  selected.file.workspaceId == workspaceID, channels.contains(selected.file.channelId) else { return nil }
-            return selected.file.channelId
+        Self.destination(selected: selectedGoalID, matching: matchingGoals, filtered: filtered,
+                         workspace: workspaceID, channels: channels, personal: goals.allAccessible ? nil : goals.channel?.id)
+    }
+
+    // A highlighted fallback row is not an explicit choice of import destination.
+    static func destination(selected: String?, matching: [GoalDocument], filtered: Bool,
+                            workspace: String, channels: [String], personal: String?) -> String? {
+        if let selected {
+            guard let doc = matching.first(where: { $0.id == selected }), doc.storage == .relational,
+                  doc.file.workspaceId == workspace, channels.contains(doc.file.channelId) else { return nil }
+            return doc.file.channelId
         }
-        if !goals.allAccessible, let personal = goals.channel?.id {
-            return channels.contains(personal) ? personal : nil
-        }
+        guard !filtered else { return nil }
+        if let personal { return channels.contains(personal) ? personal : nil }
         return channels.count == 1 ? channels.first : nil
     }
 

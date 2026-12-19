@@ -10,6 +10,7 @@ struct PlanInspector: View {
     let close: () -> Void
     @State private var baseline: [GoalDocument] = []
     @State private var drafts = [Draft]()
+    @State private var linkSearch = ""
     @State private var newName = ""
     @State private var busy = false
     @State private var error: String?
@@ -79,6 +80,8 @@ struct PlanInspector: View {
                             }
                         }.disabled(drafts.count > baseline.count || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Text("Adding a goal saves this plan and its links together.").font(.caption).foregroundStyle(.secondary)
+                        TextField("Search goals to link", text: $linkSearch)
+                            .help("Filters the Link existing menus by goal or adjacent goal name")
                         ForEach(Relation.allCases, id: \.self) { relation in
                             section(relation, current)
                         }
@@ -89,21 +92,38 @@ struct PlanInspector: View {
         .onAppear { load() }
     }
 
+    private func linkTitle(_ draft: Draft) -> String {
+        let name = draft.goal.name
+        guard drafts.contains(where: { $0.id != draft.id && $0.goal.name.localizedCaseInsensitiveCompare(name) == .orderedSame })
+        else { return name }
+        var parts = [name]
+        if let before = drafts.first(where: { draft.tree.predecessors.contains($0.id) }) {
+            parts.insert(before.goal.name, at: 0)
+        }
+        if let after = drafts.first(where: { $0.tree.predecessors.contains(draft.id) }) {
+            parts.append(after.goal.name)
+        }
+        return parts.joined(separator: " → ") + " · " + String(draft.id.prefix(6))
+    }
+
     private func section(_ relation: Relation, _ current: Draft) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let candidates = drafts.dropFirst().filter {
+            !relation.connected(current, $0) && (linkSearch.isEmpty || linkTitle($0).localizedCaseInsensitiveContains(linkSearch))
+        }
+        return VStack(alignment: .leading, spacing: 6) {
             Divider()
             HStack {
                 Text(relation == .child ? "Children" : relation.rawValue.capitalized + "s").font(.headline)
                 Spacer()
                 Menu("Link existing") {
-                    ForEach(drafts.dropFirst().filter { !relation.connected(current, $0) }) { other in
-                        Button(other.goal.name) { link(other.id, relation, true) }
+                    ForEach(candidates) { other in
+                        Button(linkTitle(other)) { link(other.id, relation, true); linkSearch = "" }
                     }
-                }.fixedSize()
+                }.fixedSize().disabled(candidates.isEmpty)
             }
             ForEach(drafts.dropFirst().filter { relation.connected(current, $0) }) { other in
                 HStack {
-                    Text(other.goal.name)
+                    Text(linkTitle(other))
                     Spacer()
                     Button("Unlink") { link(other.id, relation, false) }
                 }

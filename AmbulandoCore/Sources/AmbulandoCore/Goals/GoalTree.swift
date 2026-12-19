@@ -180,6 +180,27 @@ public struct GoalGraph: Sendable {
     }
 }
 
+public enum GoalBoardFilter: String, CaseIterable, Sendable {
+    case all = "All", outputs = "Deliverables only", ready = "Ready to build"
+    case completed = "Completed", blocked = "Blocked"
+
+    public func matches(_ id: String, goal: Goal, graph: GoalGraph?) -> Bool {
+        if self == .all { return true }
+        if self == .completed { return goal.status == .completed }
+        guard goal.status != .archived, let graph, let node = graph.nodes[id] else { return false }
+        switch self {
+        case .outputs:
+            guard node.parents.isEmpty else { return false }
+            if node.deliverable { return true }
+            return goal.extra[GoalTree.key]?["whiteboard_source_id"] == nil &&
+                !graph.nodes.values.contains { $0.predecessors.contains(id) }
+        case .ready: return goal.status == .active && graph.ready(id)
+        case .blocked: return node.phase == .blocked
+        default: return false
+        }
+    }
+}
+
 /// All readable channels share a viewport. Edges and saved coordinates stay channel-local.
 public struct GoalBoardLayout {
     public let graphs: [String: GoalGraph]
@@ -188,7 +209,13 @@ public struct GoalBoardLayout {
     public private(set) var bounds = CGRect.null
     public private(set) var unsupported = Set<String>()
 
-    public init(channels: [String: [String: Goal]], focus: String? = nil, collapsed: Bool = false) {
+    public let spacing: CGFloat
+
+    public init(channels: [String: [String: Goal]], focus: String? = nil, collapsed: Bool = false,
+                compact: Bool = false, visible: Set<String>? = nil) {
+        spacing = compact ? 0.52 : 1
+        let stepX = compact ? 194 : 216
+        let stepY = compact ? 110 : 126
         var valid = [String: GoalGraph]()
         for (channel, goals) in channels {
             let supported = goals.filter { (try? GoalTree($0.value)) != nil }
@@ -208,13 +235,13 @@ public struct GoalBoardLayout {
                 return savedA == savedB ? a < b : savedA
             }
             for id in ids {
-                guard component?.contains(id) != false else { continue }
+                guard visible?.contains(id) != false, component?.contains(id) != false else { continue }
                 let node = graph.nodes[id]
                 if collapsed && id != focus && node?.parents.isEmpty == false { continue }
                 let column = levels[id] ?? 0
-                var rect = CGRect(x: node?.x ?? Double(column * 216),
-                                  y: node?.y ?? Double(rows[column, default: 0] * 126), width: 176, height: 98)
-                while local.values.contains(where: { $0.intersects(rect) }) { rect.origin.y += 126 }
+                var rect = CGRect(x: node?.x.map { $0 * spacing } ?? Double(column * stepX),
+                                  y: node?.y.map { $0 * spacing } ?? Double(rows[column, default: 0] * stepY), width: 176, height: 98)
+                while local.values.contains(where: { $0.intersects(rect) }) { rect.origin.y += CGFloat(stepY) }
                 local[id] = rect
                 rows[column, default: 0] += 1
             }
@@ -223,10 +250,17 @@ public struct GoalBoardLayout {
             for (id, rect) in local {
                 let placed = rect.offsetBy(dx: 0, dy: shift)
                 points[id] = placed.origin
-                localPoints[id] = rect.origin
+                // Collision avoidance is display-only. Never bake a displaced axis into an edit.
+                localPoints[id] = CGPoint(x: graph.nodes[id]?.x ?? rect.minX / spacing,
+                                          y: graph.nodes[id]?.y ?? rect.minY / spacing)
                 bounds = bounds.union(placed)
             }
         }
+    }
+
+    public func moved(_ origin: CGPoint, by delta: CGSize, zoom: CGFloat) -> CGPoint {
+        CGPoint(x: origin.x + delta.width / (zoom * spacing),
+                y: origin.y + delta.height / (zoom * spacing))
     }
 
     public func fit(_ size: CGSize) -> CGFloat {

@@ -321,3 +321,5 @@ Mac 323 lets bridge sessions run the CLI's own record-sync v2 cache client (regi
 ### Goal Tree follow-up for iPhone
 
 The shared Swift core understands the relational planning extension. The phone still needs the synchronized cards, table, split and tree views, component selection, canvas gestures and move history, name-only creation, readiness and blocker indicators, and the inline editor for child details and links in both directions. Verify the Launch Videos join, stale drafts, permission denial, reload and cross-client updates on iPhone before marking parity delivered.
+
+iPhone parity remains open for shared All, Deliverables only, Ready to build, Completed and Blocked filters. Keep the full graph in Tree and Split for Ready, dim nonmatches, and calculate readiness before filtering. Match the Mac compact spacing toggle, fit and selection controls, touch-centred pinch, empty-space pan and zoom-correct node drag. A pinch during a move must cancel the move. Verify editing and dependency links on a phone.

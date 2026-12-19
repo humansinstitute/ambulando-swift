@@ -60,3 +60,65 @@ import Testing
         _ = try GoalGraph([source: before]).guardedChanges([source: after, result.id: result.child], original: [source: before])
     }
 }
+
+extension GoalBoardTests {
+    @Test func filtersUseAllPrerequisites() throws {
+        let ids = (0..<6).map { _ in UUID().uuidString.lowercased() }
+        let goal = Goal(name: "Plan", description: "Notes")
+        var values = Dictionary(uniqueKeysWithValues: ids.map { ($0, goal) })
+        var node = try GoalTree(goal)
+        node.predecessors = [ids[0]]
+        values[ids[1]] = try node.applying(to: goal)
+        node.predecessors = [UUID().uuidString.lowercased()]
+        values[ids[2]] = try node.applying(to: goal)
+        node.phase = .blocked
+        values[ids[3]] = try node.applying(to: goal)
+        values[ids[4]]?.status = .archived
+        func matches(_ filter: GoalBoardFilter) throws -> Set<String> {
+            let graph = try GoalGraph(values)
+            return Set(values.filter { filter.matches($0.key, goal: $0.value, graph: graph) }.keys)
+        }
+        #expect(try matches(.ready) == [ids[0], ids[5]])
+        #expect(try matches(.blocked) == [ids[3]])
+        #expect(try matches(.outputs).contains(ids[5]))
+        #expect(try !matches(.outputs).contains(ids[0]))
+        values[ids[0]]?.status = .completed
+        #expect(try matches(.completed) == [ids[0]])
+        #expect(try matches(.ready) == [ids[1], ids[5]])
+    }
+
+    @Test func compactImport() throws {
+        guard let path = ProcessInfo.processInfo.environment["GOAL_PLAN_FIXTURE"] else { return }
+        let preview = try GoalPlanImport.preview(data: Data(contentsOf: URL(fileURLWithPath: path)), baseline: [],
+            workspaceId: UUID().uuidString.lowercased(), channelId: UUID().uuidString.lowercased())
+        let values = preview.edits
+        let graph = try GoalGraph(values)
+        let outputs = values.filter { GoalBoardFilter.outputs.matches($0.key, goal: $0.value, graph: graph) }
+        let full = GoalBoardLayout(channels: ["c": values])
+        let small = GoalBoardLayout(channels: ["c": values], compact: true)
+        print("Board counts", values.count, preview.dependencies, outputs.count, "bounds", full.bounds.size, small.bounds.size)
+        #expect(values.count == 29 && preview.dependencies == 23 && outputs.count == 6)
+        #expect(small.bounds.width < full.bounds.width && small.bounds.height < full.bounds.height)
+        for (id, point) in small.localPoints {
+            let original = try #require(full.localPoints[id])
+            #expect(hypot(point.x - original.x, point.y - original.y) < 0.001)
+        }
+    }
+}
+
+extension GoalBoardTests {
+    @Test func horizontalMoveNeverPersistsCompactCollisionOffset() throws {
+        let goal = Goal(name: "Test", description: "Test")
+        var tree = try GoalTree(goal)
+        tree.x = 0
+        tree.y = 15
+        let first = try tree.applying(to: goal)
+        tree.x = 200
+        let second = try tree.applying(to: goal)
+        let layout = GoalBoardLayout(channels: ["c": ["a": first, "b": second]], compact: true)
+        let origin = try #require(layout.localPoints["b"])
+        #expect(layout.points["a"]?.y != layout.points["b"]?.y)
+        let moved = layout.moved(origin, by: CGSize(width: 26, height: 0), zoom: 0.5)
+        #expect(moved == CGPoint(x: 300, y: 15))
+    }
+}

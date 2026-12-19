@@ -401,6 +401,8 @@ import Testing
             let base = "/api/v4/flightdeck-pg/workspaces/\(GoalWireTests.workspace)"
             return lock.withLock {
                 switch (method, path) {
+                // This fixture asserts standard, readable file uploads. An unknown mode blocks writes.
+                case ("GET", base + "/sync-encryption"): return (200, ["enabled": false])
                 case ("GET", base + "/channels/\(GoalWireTests.channel)/files"):
                     return (200, ["files": [fileRow(), { var r = fileRow(); r["id"] = "99999999-9999-4999-8999-999999999999"; r["content_type"] = "text/plain"; return r }()], "next_cursor": NSNull()])
                 case ("GET", base + "/files/\(GoalWireTests.file)"): return (200, ["file": fileRow()])
