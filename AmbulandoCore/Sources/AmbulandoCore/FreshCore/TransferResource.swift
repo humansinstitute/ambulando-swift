@@ -89,9 +89,32 @@ extension TransferQueue {
 }
 
 extension WorkspaceSync {
-    func largeDownload(_ file: FileRecord, api: TowerAPI) async throws -> URL? {
-        guard let size = file.sizeBytes, size > Multipart.part else { return nil }
+    func largeDownload(_ listed: FileRecord, api: TowerAPI) async throws -> URL? {
+        // PG lists can omit storage metadata. Resolve only the selected version before
+        // deciding whether the object is a binary channel transfer or legacy JSON.
+        var file = listed
+        if api.client.coreServices == nil, let boundary, listed.workspaceId == boundary.workspaceId,
+           let objectID = listed.storageObjectId, listed.sha256 == nil || listed.sizeBytes == nil,
+           let row = try? JSONSerialization.jsonObject(with: listed.raw) as? [String: Any],
+           let version = row["current_version_id"] as? String {
+            let endpoint = TransferEndpoint.channel(api.client, boundary)
+            try await endpoint.requireBoundary()
+            let path = try TowerAPI.base(boundary.workspaceId) + "/files/" + TowerAPI.uuid(listed.id)
+            let data = try await api.client.request(path: path, appNpub: boundary.appNpub)
+            try await endpoint.requireBoundary()
+            guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let detail = result["file"] as? [String: Any],
+                  detail["current_version_id"] as? String == version else { throw FileTransferError.integrity }
+            file = try FileRecord(raw: JSONSerialization.data(withJSONObject: detail))
+            guard file.workspaceId == listed.workspaceId, file.channelId == listed.channelId,
+                  file.id == listed.id, file.storageObjectId == objectID, file.rowVersion == listed.rowVersion,
+                  !file.archived, let hash = file.sha256, let size = file.sizeBytes,
+                  listed.sha256 == nil || listed.sha256 == hash,
+                  listed.sizeBytes == nil || listed.sizeBytes == size else { throw FileTransferError.integrity }
+        }
+        guard let size = file.sizeBytes, size > 0 else { return nil }
         if let app = api.client.coreServices?.app {
+            guard size > Multipart.part else { return nil }
             return try await TransferResource(endpoint: .application(app), file: file).download()
         }
         guard let boundary, file.sha256 != nil, file.storageObjectId != nil else { return nil }

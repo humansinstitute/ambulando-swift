@@ -6,16 +6,25 @@ names receive a numbered suffix before the extension. Completion shows the actua
 On iPhone/iPad the same action opens the system file exporter and reports success only after its callback.
 Cancelling the save dialog does not claim a save. Preview, Share and Mac Save As retain their existing uses.
 
-The foreground operation uses the existing signed typed file object route, verifies content hashes and caches
-checked bytes. It does not depend on a temporary download URL or confuse queue acceptance with completion.
-A corrupt cache is refetched. Existing authentication, workspace boundaries and 100 MB typed-route limit apply.
-Failed reads or disk copies show a retryable error; cancellation and a two-minute deadline release the busy state.
-No app package is installed or launched by Download.
+A standard channel listing may include the current version ID but omit its size and SHA-256.
+When Download needs those fields, the sync engine reads just that file's details and checks the
+workspace, channel, file, object, version and revision against the listing. The signed channel
+object route returns binary ranges. Each response must match the requested interval, total
+size and expected digest. The assembled file must pass SHA-256 verification before cache admission.
+A changed version requires a refresh. The original listing still identifies the cache entry.
+
+The older typed object route uses a JSON envelope and has a 100 MiB limit. A missing channel
+object route (HTTP 404) permits the existing fallback within that limit. Encrypted workspaces
+keep their protected file path. On iOS, large files and files of unknown size use the disk export
+picker and a two-hour transfer deadline. Known small files use the two-minute deadline.
+
+Download integrity and playback support are separate checks. An MP4 container can hold video
+that the device cannot decode. Check the video and audio codecs before replacing a valid file.
 
 Verification:
 
 ```sh
-swift test --package-path AmbulandoCore --scratch-path tmp/build/download-core --filter DownloadCopyTests
+swift test --package-path AmbulandoCore --scratch-path tmp/build/download-core --filter 'DownloadCopyTests|ChannelFileDownloadTests'
 xcodebuild -project Ambulando.xcodeproj -scheme AmbulandoMacTest -destination 'platform=macOS' \
   -derivedDataPath tmp/build/download-mac -skipPackagePluginValidation ARCHS=arm64 build
 # Dedicated sample app; never launches or replaces the normal app:

@@ -338,7 +338,10 @@ struct FileDetailView: View {
             defer { downloading = false; downloadTask = nil }
             // Cancelling the foreground waiter releases its engine slot, even for an unresponsive transport.
             let operation = Task { try await model.fileForExport(file, in: workspace) }
-            let deadline = Task { try? await Task.sleep(for: .seconds((file.sizeBytes ?? 0) > TransferQueue.threshold ? 7200 : 120)); if !Task.isCancelled { operation.cancel() } }
+            // A sparse listing can represent a large transfer. Keep the verified
+            // cache file on disk through export even when its size was unknown.
+            let useDisk = file.sizeBytes.map { $0 > TransferQueue.threshold } ?? true
+            let deadline = Task { try? await Task.sleep(for: .seconds(useDisk ? 7200 : 120)); if !Task.isCancelled { operation.cancel() } }
             defer { deadline.cancel() }
             do {
                 let source = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
@@ -347,7 +350,7 @@ struct FileDetailView: View {
                 let destination = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
                 savedDownload = try await Task.detached { try DownloadCopy.save(source, name: file.displayName, directory: destination) }.value
                 #else
-                if (file.sizeBytes ?? 0) > TransferQueue.threshold {
+                if useDisk {
                     diskExport = source
                     choosingDestination = true
                     return
