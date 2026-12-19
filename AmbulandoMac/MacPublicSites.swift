@@ -43,6 +43,7 @@ struct SiteRequest: Identifiable {
         .appendingPathComponent("PublicSites"))
     var request: SiteRequest?
     var privateRequest: PrivateSite?
+    var openingPrivateSite: String?
     var revision = 0
     var generation = 0
 }
@@ -57,13 +58,19 @@ extension AppModel {
     func clearSites() {
         publicSites.request = nil
         publicSites.privateRequest = nil
+        publicSites.openingPrivateSite = nil
         publicSites.generation += 1
-        for tab in browser.tabs where tab.viewer != nil { browser.close(tab) }
+        for tab in browser.tabs where tab.viewer != nil || tab.privateViewer != nil { browser.close(tab) }
     }
 
     func resolveSite(_ url: URL) {
         guard let scope = siteScope, let alias = NSiteAddress.alias(url) else {
             notice = NSiteAddress.recovery
+            return
+        }
+        if alias == "muster" {
+            guard let site = installedPrivateSite else { notice = "Install Muster from its verified File in this workspace."; return }
+            requestPrivateSite(site)
             return
         }
         let generation = publicSites.generation

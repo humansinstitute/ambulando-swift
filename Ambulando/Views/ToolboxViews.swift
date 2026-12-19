@@ -343,7 +343,7 @@ struct AppsView: View {
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     #if os(macOS)
                     if permitted, let site = model.installedPrivateSite {
-                        Button { if canLaunch { model.publicSites.privateRequest = site } } label: {
+                        Button { if canLaunch { model.requestPrivateSite(site) } } label: {
                             AppCard(title: "Muster", subtitle: "Private NSite · On this Mac", symbol: "photo.stack")
                         }.accessibilityIdentifier("apps.private.muster")
                     }

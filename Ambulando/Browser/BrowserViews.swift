@@ -115,17 +115,12 @@ struct BrowserView: View {
                 .font(.amb(.subheadline))
                 .onSubmit {
                     guard let tab = browser.selected else { return }
-                    #if os(macOS)
-                    let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let url = URL(string: raw.contains("://") ? raw : "https://" + raw), NSiteAddress.reserved(url) {
-                        tab.refusal = NSiteAddress.recovery
-                        editing = false
-                        return
-                    }
-                    #endif
                     if browser.go(address, in: tab) { editing = false }
                 }
                 .onChange(of: editing) { _, on in
+                    #if os(macOS)
+                    if browser.selected?.privateViewer != nil { address = hostLabel; return }
+                    #endif
                     address = on ? (browser.selected?.url.flatMap { $0.scheme == "about" ? nil : $0.absoluteString } ?? "") : hostLabel
                 }
                 .accessibilityIdentifier("browser.address")
@@ -170,6 +165,14 @@ struct BrowserView: View {
     }
 
     @ViewBuilder private func pageActions(_ tab: BrowserTab) -> some View {
+        #if os(macOS)
+        if tab.privateViewer == nil { webActions(tab) }
+        #else
+        webActions(tab)
+        #endif
+    }
+
+    @ViewBuilder private func webActions(_ tab: BrowserTab) -> some View {
         if tab.loading {
             Button { tab.webView.stopLoading() } label: { Label("Stop loading", systemImage: "xmark") }
         } else if let url = tab.url, !tab.isBlank {
@@ -207,7 +210,7 @@ struct BrowserView: View {
         }
         #endif
         guard let url = browser.selected?.url, url.scheme != "about" else { return "" }
-        return url.host ?? url.absoluteString
+        return browser.selected?.displayHost ?? url.absoluteString
     }
 
     private func syncAddress() { address = editing ? address : hostLabel }
@@ -291,7 +294,7 @@ struct BrowserTabsView: View {
                             Button { browser.select(tab) } label: {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(tab.displayTitle).font(.amb(.subheadline).weight(tab.id == browser.selected?.id ? .semibold : .regular)).lineLimit(1)
-                                    if let host = tab.url?.host { Text(host).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground) }
+                                    if let host = tab.displayHost { Text(host).font(.amb(.caption)).foregroundStyle(Amb.mutedForeground) }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
@@ -333,7 +336,7 @@ struct NostrApprovalSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label(host, systemImage: "lock.fill").font(.amb(.title3).weight(.semibold)).foregroundStyle(Amb.foreground)
                             .accessibilityIdentifier("nostr.origin")
-                        Text(prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
+                        Text(prompt.context.origin.hasPrefix("local://") ? "Verified local installation" : prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
                         Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.foreground)
                     }
                     .padding(.vertical, 4)
@@ -372,8 +375,10 @@ struct NostrApprovalSheet: View {
                 Section {
                     Button("Allow once") { decide(.allow(remember: false)) }
                         .accessibilityIdentifier("nostr.allow")
-                    Button("Always allow for this site") { decide(.allow(remember: true)) }
-                        .accessibilityIdentifier("nostr.alwaysAllow")
+                    if !prompt.context.origin.hasPrefix("local://") {
+                        Button("Always allow for this site") { decide(.allow(remember: true)) }
+                            .accessibilityIdentifier("nostr.alwaysAllow")
+                    }
                     Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
                         .accessibilityIdentifier("nostr.deny")
                 } footer: {
@@ -396,6 +401,7 @@ struct NostrApprovalSheet: View {
         case .encrypt: scope = "Only encrypt, including messages with any key. Decryption and signing still ask separately."
         case .decrypt: scope = "Only decrypt, including messages with any key. Encryption and signing still ask separately."
         }
+        if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. This local app cannot encrypt or decrypt messages." }
         return scope + " Always allow remembers this exact site and active account after restart. Revoke in the browser’s Site permissions menu."
     }
 

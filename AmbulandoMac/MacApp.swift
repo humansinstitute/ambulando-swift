@@ -32,6 +32,12 @@ struct AmbulandoMacApp: App {
     private var normalContent: some View {
         RootView()
             .background(MacMainWindowCloseGuard(model: delegate.model))
+            .onChange(of: delegate.model.installedPrivateSite?.id) { _, current in
+                let browser = delegate.model.browser
+                for tab in browser.tabs where tab.privateViewer != nil && tab.installationID != current {
+                    browser.close(tab)
+                }
+            }
             .onChange(of: delegate.model.siteScope) { _, _ in delegate.model.clearSites() }
             .appTextSize()
             .environment(delegate.model)

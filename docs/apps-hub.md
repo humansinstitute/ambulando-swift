@@ -145,7 +145,19 @@ paths are extracted. The public static viewer and the napplet bridge are
 unchanged. WebKit runs the approved page with a dedicated persistent data
 store and an offline content policy. Mac file selection supports JPEG and PNG
 photos and JSON backup import. Both photo controls use the system file picker.
-The standalone library service, browser signer and cloud catalogue are unavailable.
+The standalone library service and cloud catalogue are unavailable.
+
+After installation the page fills the separate, resizable Browser window. Apps,
+the install mention, a typed `muster.ambulando` and the corresponding HTTPS
+link recheck the File and focus the existing tab. The alias stays local. The
+page keeps its original `https://muster.invalid` WebKit storage origin and
+per-installation profile so existing catalogues do not need migration.
+
+The selected verified page can ask Browser for a public key or event signature.
+The native handler checks the top frame, committed origin, tab, document and
+current installation. Each tab has a fresh local permission identifier so
+saved web grants cannot apply. Consent lasts one request. Lock, removal and
+workspace changes close the tab. No workspace data bridge is installed.
 
 Use **Apps → Muster** to reopen. Photos and notes stay in unencrypted local
 IndexedDB. Export each encrypted backup part in Storage before clearing WebKit
@@ -155,11 +167,14 @@ while keeping that account’s catalogue for reinstallation of the same release.
 ### Regression checks
 
 Use an authorized File download and its matching File show JSON in ignored
-scratch storage. Build the isolated AmbulandoMacTest scheme. Set
+scratch storage. Build the isolated AmbulandoMacTest scheme with the Test
+configuration. For a sandboxed run, stage temporary copies under the Test
+container’s Data/tmp directory and remove them after the check. Set
 `AMBULANDO_SITE_ROW` and `AMBULANDO_SITE_ZIP` to those local paths and launch
 the test executable with `-AmbulandoUITestFixture -AmbulandoMacThreadRegression
 -AmbulandoMacPrivateSiteCheck`. The synthetic transport substitutes its fixture
-workspace. It exercises rendered thread mentions, trust, installation and Apps.
+workspace. It exercises rendered thread mentions, trust, installation, resize,
+Apps, alias and link reuse, signing approval and denial, and lock revocation.
 For the standalone WebKit check compile and run from the repository root.
 
 ```sh

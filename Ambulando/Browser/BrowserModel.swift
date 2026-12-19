@@ -19,6 +19,11 @@ final class BrowserTab: Identifiable {
     var refusal: String?
     #if os(macOS)
     var viewer: SiteViewer?
+    var privateViewer: PrivateSiteViewer?
+    var installationID: String?
+    var installationValid: (() -> Bool)?
+    // A separate, ephemeral permission namespace. Never reuse HTTPS grants for the storage origin.
+    let localPermissionOrigin = "local://muster.ambulando/" + UUID().uuidString
     #endif
     /// Bumped on every main-frame commit; `window.nostr` requests are bound to the document that made them.
     @ObservationIgnored var documentId: UInt64 = 0
@@ -29,8 +34,15 @@ final class BrowserTab: Identifiable {
     @ObservationIgnored var launchURL: URL?
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
 
+    var displayHost: String? {
+        #if os(macOS)
+        if privateViewer != nil { return "muster.ambulando" }
+        #endif
+        return url?.host
+    }
+
     var isBlank: Bool { url == nil || url?.scheme == "about" }
-    var displayTitle: String { title.isEmpty ? (url?.host ?? "New tab") : title }
+    var displayTitle: String { title.isEmpty ? (displayHost ?? "New tab") : title }
 
     init(webView: WKWebView) {
         self.webView = webView
@@ -80,6 +92,7 @@ final class BrowserModel {
     #if os(macOS)
     /// A URL request must raise the browser even when its window is already open behind chat.
     private(set) var presentationRequest = 0
+    @ObservationIgnored var resolveLocal: ((URL) -> Void)?
     private(set) var reservedFilterReady = false
     #endif
     var presented = false {
@@ -124,7 +137,6 @@ final class BrowserModel {
     @ObservationIgnored private var dataStore: WKWebsiteDataStore?
     @ObservationIgnored private var contentController: WKUserContentController?
     @ObservationIgnored private var delegate: BrowserWebDelegate?
-    @ObservationIgnored private var handler: BrowserScriptHandler?
     @ObservationIgnored private var favouritesStore: LocalStore?
     /// Permission writes run in order, including revocation and reset.
     @ObservationIgnored private var grantsWrite: Task<Void, Never>?
@@ -345,7 +357,6 @@ final class BrowserModel {
 
     @discardableResult
     func addTab(configuration: WKWebViewConfiguration?) -> BrowserTab {
-        if tabs.count >= Self.maxTabs, let oldest = tabs.first(where: { $0.id != selectedId }) { close(oldest) }
         let webView = WKWebView(frame: .zero, configuration: configuration ?? newConfiguration())
         webView.navigationDelegate = webDelegate
         webView.uiDelegate = webDelegate
@@ -355,6 +366,11 @@ final class BrowserModel {
         #else
         webView.setAccessibilityIdentifier("browser.page")
         #endif
+        return register(webView)
+    }
+
+    func register(_ webView: WKWebView) -> BrowserTab {
+        if tabs.count >= Self.maxTabs, let oldest = tabs.first(where: { $0.id != selectedId }) { close(oldest) }
         let tab = BrowserTab(webView: webView)
         tabs.append(tab)
         selectedId = tab.id
@@ -367,7 +383,16 @@ final class BrowserModel {
     @discardableResult
     func go(_ text: String, in tab: BrowserTab) -> Bool {
         #if os(macOS)
-        if tab.viewer != nil {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: raw.contains("://") ? raw : "https://" + raw), NSiteAddress.reserved(url) {
+            guard NSiteAddress.alias(url) == "muster", let resolveLocal else {
+                tab.refusal = NSiteAddress.recovery
+                return false
+            }
+            resolveLocal(url)
+            return true
+        }
+        if tab.viewer != nil || tab.privateViewer != nil {
             guard let url = BrowserURLPolicy.typedAddress(text) else { tab.refusal = NSiteAddress.recovery; return false }
             open(url)
             return true
@@ -398,6 +423,9 @@ final class BrowserModel {
     /// Links tapped in Ambulando (messages, documents, the Toolbox): HTTPS opens a tab; other apps' schemes and
     /// anything else go to iOS as before.
     func handleLink(_ url: URL) -> OpenURLAction.Result {
+        #if os(macOS)
+        if NSiteAddress.alias(url) == "muster" { resolveLocal?(url); return .handled }
+        #endif
         switch BrowserURLPolicy.decide(url, mainFrame: true) {
         case .load: open(url)
         case .external: return .systemAction
@@ -411,6 +439,9 @@ final class BrowserModel {
     func answer(_ prompt: NIP07Prompt, _ decision: NIP07Decision) { broker?.resolve(prompt.id, decision) }
 
     func setLocked(_ value: Bool) {
+        #if os(macOS)
+        if value { for tab in tabs where tab.privateViewer != nil { close(tab) } }
+        #endif
         locked = value
         broker?.setLocked(value)
         if value { dialog?.reply(false); dialog = nil }
@@ -465,17 +496,19 @@ final class BrowserModel {
         return made
     }
 
-    /// One content controller for every tab (popups reuse their opener's configuration, so the script and handler
-    /// are registered exactly once).
+    /// Regular tabs share a controller. Private installations get their own offline rules and handler.
     private func controller() -> WKUserContentController {
         if let contentController { return contentController }
         let made = WKUserContentController()
+        installSigner(in: made)
+        contentController = made
+        return made
+    }
+
+    func installSigner(in made: WKUserContentController) {
         made.addUserScript(WKUserScript(source: Self.nostrScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
         let handler = BrowserScriptHandler(model: self)
         made.addScriptMessageHandler(handler, contentWorld: .page, name: Self.handlerName)
-        self.handler = handler
-        contentController = made
-        return made
     }
 
     private func newConfiguration() -> WKWebViewConfiguration {
@@ -545,10 +578,24 @@ final class BrowserScriptHandler: NSObject, WKScriptMessageHandlerWithReply {
         guard let body = message.body as? [String: Any], let method = body["method"] as? String else {
             return (nil, NIP07Error.invalid("malformed request").message)
         }
+        var permissionOrigin = origin
+        #if os(macOS)
+        if tab.privateViewer != nil {
+            guard origin == "https://muster.invalid", method == "getPublicKey" || method == "signEvent" else {
+                return (nil, NIP07Error.denied.message)
+            }
+            permissionOrigin = tab.localPermissionOrigin
+        }
+        #endif
         let document = tab.documentId
         let result = await broker.handle(method: method, params: body["params"],
-                                         context: NIP07Context(tabId: tab.id, documentId: document, origin: origin)) { [weak model, weak tab, weak webView] in
+                                         context: NIP07Context(tabId: tab.id, documentId: document, origin: permissionOrigin)) { [weak model, weak tab, weak webView] in
             guard let model, model.presented, let tab, let webView, !tab.closed, tab.webView === webView else { return false }
+            #if os(macOS)
+            if tab.privateViewer != nil {
+                guard model.selected === tab, tab.installationValid?() == true, webView.window?.isVisible == true else { return false }
+            }
+            #endif
             return tab.documentId == document && tab.origin == origin
         }
         switch result {
@@ -568,6 +615,13 @@ final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard let url = action.request.url else { return .cancel }
         #if os(macOS)
         if model?.reservedFilterReady != true { return .cancel }
+        if NSiteAddress.reserved(url) {
+            if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+               action.targetFrame?.isMainFrame != false, NSiteAddress.alias(url) == "muster" {
+                model?.resolveLocal?(url)
+            }
+            return .cancel
+        }
         #endif
         let mainFrame = action.targetFrame?.isMainFrame ?? true
         // Local generated files are downloads only, bound to their HTTPS creator. They never become signed pages.

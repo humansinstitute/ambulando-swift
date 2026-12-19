@@ -76,23 +76,17 @@ extension AppModel {
 
     func removePrivateSite(_ site: PrivateSite) {
         guard site.scope == siteScope else { return }
+        closePrivateSite(site)
         UserDefaults.standard.removeObject(forKey: "Muster." + site.scope)
         UserDefaults.standard.removeObject(forKey: site.key)
         publicSites.revision += 1
     }
 }
 
-private struct PrivateWebContent: NSViewRepresentable {
-    let viewer: PrivateSiteViewer
-    func makeNSView(context: Context) -> WKWebView { viewer.web }
-    func updateNSView(_ view: WKWebView, context: Context) {}
-}
-
 struct PrivateSiteSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let site: PrivateSite
-    @State private var viewer: PrivateSiteViewer?
     @State private var loading = false
     @State private var error = false
     @State private var attempt = 0
@@ -105,13 +99,11 @@ struct PrivateSiteSheet: View {
                 Button("Close") { dismiss() }.accessibilityIdentifier("apps.private.close").keyboardShortcut(.cancelAction)
             }
             if site.accessible(model) {
-                if let viewer {
-                    PrivateWebContent(viewer: viewer).frame(minWidth: 650, minHeight: 480)
-                } else if loading {
+                if loading {
                     ProgressView("Verifying Muster…")
                 } else {
                     Text("Trust and install this private NSite in Apps?").font(.headline)
-                    Text("This release checks File access at launch, then runs JavaScript offline. It can read files you choose and saves photos and notes on this Mac for this account. It has no access to your signer or the network.")
+                    Text("This release checks File access at launch, then runs JavaScript offline. It can read files you choose and saves photos and notes on this Mac for this account. It can request your public key or a signature with one-time browser approval. Network access is blocked.")
                     Text("Workspace \(model.selectedWorkspace?.label ?? "")\nAccount \(model.currentSigner ?? "")\nFile \(site.fileID) · Revision 1\nSHA-256 \(MusterRelease.digest)")
                         .font(.caption.monospaced()).textSelection(.enabled)
                     if error { Text("Couldn’t verify or open Muster. Check File access and your connection, then retry.").foregroundStyle(.red) }
@@ -120,51 +112,96 @@ struct PrivateSiteSheet: View {
                 }
             }
         }
-        .padding(20).frame(minWidth: 560, idealWidth: viewer == nil ? 580 : 860)
-        .onDisappear {
-            viewer?.web.stopLoading()
-            viewer = nil
-        }
-        .onChange(of: site.accessible(model)) { _, allowed in
-            if !allowed { viewer = nil; dismiss() }
-        }
+        .padding(20).frame(width: 560)
+        .onChange(of: site.accessible(model)) { _, allowed in if !allowed { dismiss() } }
         .task(id: attempt) {
-            let install = attempt > 0
-            guard install || model.installedPrivateSite?.id == site.id else { return }
-            let generation = model.publicSites.generation
-            @MainActor func active() -> Bool {
-                !Task.isCancelled && site.accessible(model) && generation == model.publicSites.generation
-            }
-            guard active() else { return }
+            guard attempt > 0 else { return }
             loading = true
             defer { loading = false }
             do {
-                let zip: Data
-                guard let sync = model.sync, let c = model.connection, let w = model.selectedWorkspace else { throw NSiteFailure.invalid }
-                let file = try await sync.readFileRecord(c, w, fileId: site.fileID)
-                guard active(), site.accepts(file) else { throw NSiteFailure.invalid }
-                if install {
-                    let url = try await model.fileForExport(file, in: w)
-                    zip = try await Task.detached {
-                        let handle = try FileHandle(forReadingFrom: url)
-                        defer { try? handle.close() }
-                        return try handle.read(upToCount: 14894) ?? Data()
-                    }.value
-                } else {
-                    guard let saved = UserDefaults.standard.data(forKey: site.key) else { throw NSiteFailure.invalid }
-                    zip = saved
-                }
-                guard active() else { return }
-                let host = try await PrivateSiteViewer(zip: zip, profile: site.profile)
-                guard active() else { return }
-                if install {
-                    UserDefaults.standard.set(zip, forKey: site.key)
-                    UserDefaults.standard.set(site.fileID, forKey: "Muster." + site.scope)
-                    model.publicSites.revision += 1
-                }
-                viewer = host
+                try await model.launchPrivateSite(site, install: true)
+                dismiss()
             } catch { self.error = true }
         }
+    }
+}
+
+extension AppModel {
+    func requestPrivateSite(_ site: PrivateSite) {
+        guard installedPrivateSite?.id == site.id else { publicSites.privateRequest = site; return }
+        guard publicSites.openingPrivateSite == nil else { return }
+        let generation = publicSites.generation
+        publicSites.openingPrivateSite = site.id
+        Task {
+            defer {
+                if publicSites.generation == generation { publicSites.openingPrivateSite = nil }
+            }
+            guard publicSites.generation == generation else { return }
+            do { try await launchPrivateSite(site, install: false) }
+            catch {
+                if generation == publicSites.generation, site.scope == siteScope {
+                    closePrivateSite(site)
+                    notice = "Couldn’t verify Muster. Check File access and your connection, then retry."
+                }
+            }
+        }
+    }
+
+    func closePrivateSite(_ site: PrivateSite) {
+        for tab in browser.tabs where tab.installationID == site.id { browser.close(tab) }
+    }
+
+    fileprivate func launchPrivateSite(_ site: PrivateSite, install: Bool) async throws {
+        let model = self
+        let generation = model.publicSites.generation
+        @MainActor func active() -> Bool {
+            !Task.isCancelled && site.accessible(model) && generation == model.publicSites.generation &&
+                (install || model.installedPrivateSite?.id == site.id)
+        }
+        guard active() else { return }
+        let zip: Data
+        guard let sync = model.sync, let c = model.connection, let w = model.selectedWorkspace else { throw NSiteFailure.invalid }
+        let file = try await sync.readFileRecord(c, w, fileId: site.fileID)
+        guard active(), site.accepts(file) else { throw NSiteFailure.invalid }
+        if install {
+            let url = try await model.fileForExport(file, in: w)
+            zip = try await Task.detached {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                return try handle.read(upToCount: 14894) ?? Data()
+            }.value
+        } else {
+            guard let saved = UserDefaults.standard.data(forKey: site.key) else { throw NSiteFailure.invalid }
+            zip = saved
+        }
+        guard active() else { return }
+        if !install, let existing = browser.tabs.first(where: { $0.installationID == site.id }) {
+            guard MusterRelease.hash(zip) == MusterRelease.digest else { throw NSiteFailure.invalid }
+            browser.select(existing)
+            browser.presented = true
+            return
+        }
+        let host = try await PrivateSiteViewer(zip: zip, profile: site.profile) { controller in
+            model.browser.installSigner(in: controller)
+        }
+        guard active() else { return }
+        if install {
+            UserDefaults.standard.set(zip, forKey: site.key)
+            UserDefaults.standard.set(site.fileID, forKey: "Muster." + site.scope)
+            model.publicSites.revision += 1
+        }
+        let tab = browser.register(host.web)
+        tab.privateViewer = host
+        tab.installationID = site.id
+        tab.installationValid = { [weak self] in
+            self?.publicSites.generation == generation && self?.installedPrivateSite?.id == site.id
+        }
+        host.committed = { [weak browser, weak tab] in
+            if let tab { browser?.documentCommitted(tab) }
+        }
+        browser.select(tab)
+        host.start()
+        browser.presented = true
     }
 }
 
@@ -209,7 +246,7 @@ extension MacThreadRegression {
             do { try await WKWebsiteDataStore.remove(forIdentifier: site.profile); break }
             catch { if retry == 10 { throw error }; await settle() }
         }
-        print("PRIVATE_SITE_PASS rendered thread dispatch, normal Files, consent, revision, installation, Apps and removal")
+        print("PRIVATE_SITE_PASS rendered thread dispatch, normal Files, consent, revision, installation, resize, signing denial and approval, Apps, alias, link, lock and removal")
     }
 
     private static func exercisePrivateSite(_ window: NSWindow, model: AppModel, connection: ConnectionRecord, site: PrivateSite) async throws {
@@ -240,19 +277,65 @@ extension MacThreadRegression {
         try press(sheet, "apps.private.install")
         for _ in 0..<100 where model.installedPrivateSite == nil { try await Task.sleep(for: .milliseconds(100)) }
         try require(model.installedPrivateSite?.id == site.id, "installed verified package")
-        try press(sheet, "apps.private.close"); await settle()
+        let browser = model.browser
+        await settle()
+        guard let tab = browser.selected, tab.installationID == site.id else { throw Failure(description: "install tab") }
+        let web = tab.webView
+        for _ in 0..<80 where web.title == nil || web.window == nil { try await Task.sleep(for: .milliseconds(100)) }
+        guard let popup = web.window, popup !== window, popup.isVisible, window.attachedSheet == nil,
+              web.title?.contains("Muster") == true else { throw Failure(description: "Muster browser window") }
+        popup.setContentSize(NSSize(width: 740, height: 530))
+        await settle()
+        let width = web.bounds.width
+        popup.setContentSize(NSSize(width: 1080, height: 720))
+        await settle()
+        try require(width > 650 && web.bounds.width > width + 200 && web.bounds.height > 550, "responsive browser")
+        for allow in [false, true] {
+            _ = try await web.evaluateJavaScript("""
+            window.result = null;
+            window.nostr.signEvent({kind:1, tags:[], content:'local fixture'})
+                .then(e => window.result = JSON.stringify(e)).catch(() => window.result = 'denied'); true
+            """)
+            for _ in 0..<60 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
+            guard let prompt = browser.prompt, prompt.context.origin == tab.localPermissionOrigin else {
+                throw Failure(description: "local consent prompt")
+            }
+            await settle()
+            guard let approval = popup.attachedSheet, find(approval, "nostr.alwaysAllow") == nil else {
+                throw Failure(description: "one-time approval sheet")
+            }
+            try press(approval, allow ? "nostr.allow" : "nostr.deny")
+            await settle()
+            let result = try await web.evaluateJavaScript("window.result") as? String ?? ""
+            if allow {
+                let event = try JSONDecoder().decode(NostrEvent.self, from: Data(result.utf8))
+                try require(SignatureVerifier.verify(event), "approved signature")
+            } else { try require(result == "denied", "denied signature") }
+        }
+        browser.presented = false
+        await settle()
         model.sidebarOpen = true; await settle()
         try press(window, "sidebar.apps"); await settle()
         try await waitFor(window, "apps.private.muster", "Muster card")
-        try press(window, "apps.private.muster"); await settle()
-        guard let reopened = window.attachedSheet else { throw Failure(description: "reopen") }
-        func web(_ view: NSView?) -> WKWebView? {
-            if let web = view as? WKWebView { return web }
-            return view?.subviews.lazy.compactMap { web($0) }.first
-        }
-        for _ in 0..<50 where web(reopened.contentView)?.title == nil { try await Task.sleep(for: .milliseconds(100)) }
-        try require(web(reopened.contentView)?.title?.contains("Muster") == true, "reopened WebKit page")
-        try press(reopened, "apps.private.close"); await settle()
+        try press(window, "apps.private.muster")
+        for _ in 0..<80 where !browser.presented { try await Task.sleep(for: .milliseconds(100)) }
+        try require(browser.presented && browser.selected === tab, "Apps reused tab")
+        let request = browser.presentationRequest
+        try require(browser.go("muster.ambulando", in: tab), "typed alias")
+        for _ in 0..<80 where browser.presentationRequest == request { try await Task.sleep(for: .milliseconds(100)) }
+        try require(browser.presentationRequest > request && browser.selected === tab, "alias reused tab")
+        let previous = browser.presentationRequest
+        _ = model.handleAppLink(URL(string: "https://muster.ambulando/")!)
+        for _ in 0..<80 where browser.presentationRequest == previous { try await Task.sleep(for: .milliseconds(100)) }
+        try require(browser.presentationRequest > previous && browser.selected === tab && browser.tabs.count == 1, "link reused tab")
+        try require(!browser.go("https://muster.ambulando/path", in: tab) && tab.url?.host == "muster.invalid", "invalid alias stays local")
+        _ = try await web.evaluateJavaScript("window.nostr.getPublicKey().catch(() => {}); true")
+        for _ in 0..<60 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
+        try require(browser.prompt?.context.origin == tab.localPermissionOrigin, "pending connect")
+        browser.setLocked(true)
+        try require(tab.closed && browser.prompt == nil, "lock revocation")
+        browser.setLocked(false)
+        await settle()
         try press(window, "apps.manage"); await settle()
         guard let manage = window.attachedSheet else { throw Failure(description: "manage") }
         try press(manage, "apps.private.remove"); await settle()

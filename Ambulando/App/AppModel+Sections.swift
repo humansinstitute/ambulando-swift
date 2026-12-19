@@ -283,7 +283,7 @@ extension AppModel {
         #if os(macOS)
         if kind == "private-site-install" {
             guard let site = PrivateSite(self, fileID: record) else { notice = "Open this private site in its original workspace."; return }
-            publicSites.privateRequest = site
+            requestPrivateSite(site)
             return
         }
         #endif

@@ -35,8 +35,11 @@ enum MusterRelease {
     private var starting = true
     private static let origin = URL(string: "https://muster.invalid/")!
 
-    init(zip: Data, profile: UUID) async throws {
-        let html = try MusterRelease.page(zip)
+    var committed: (() -> Void)?
+    private let html: String
+
+    init(zip: Data, profile: UUID, configure: ((WKUserContentController) -> Void)? = nil) async throws {
+        html = try MusterRelease.page(zip)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: profile)
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -44,11 +47,18 @@ enum MusterRelease {
         guard let filter = try await WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: "private-site-offline", encodedContentRuleList: rules) else { throw CocoaError(.fileReadUnknown) }
         config.userContentController.add(filter)
+        configure?(config.userContentController)
         web = WKWebView(frame: .zero, configuration: config)
         super.init()
         web.navigationDelegate = self
         web.uiDelegate = self
-        web.loadHTMLString(html, baseURL: Self.origin)
+        if configure == nil { start() }
+    }
+
+    func start() { web.loadHTMLString(html, baseURL: Self.origin) }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView.url == Self.origin { committed?() }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,

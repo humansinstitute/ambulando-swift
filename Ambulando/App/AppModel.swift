@@ -649,6 +649,9 @@ final class AppModel {
             if let fixture { try await fixture.prepare(identity: identity, sync: sync, store: store) }
             self.identity = await identity.state
             await browser.configure(store: store, signer: { [weak self] in await MainActor.run { self?.sync?.identity } }, locked: !isUnlocked)
+            #if os(macOS)
+            browser.resolveLocal = { [weak self] url in self?.resolveSite(url) }
+            #endif
             browser.samplePage = fixture?.browserSample
             vaultProblem = await identity.vaultProblem
             canReadWhileLocked = await identity.canReadWhileLocked
