@@ -1,4 +1,4 @@
-// Compile with -D PRIVATE_SITE_CHECK and AmbulandoMac/PrivateSiteViewer.swift and pass the authorized release archive path.
+// See docs/apps-hub.md for compile flags and fixture requirements.
 import WebKit
 
 @main struct CheckPrivateSite {

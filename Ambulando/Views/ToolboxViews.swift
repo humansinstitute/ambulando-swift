@@ -23,15 +23,15 @@ struct ToolboxView: View {
         List {
             Section("Workspace apps") { RuntimeAppsSection(workspace: workspace, store: store, active: model.mode == .toolbox && model.toolboxPath.isEmpty, management: true) }
             #if os(macOS)
-            if let site = model.installedPrivateSite {
+            ForEach(model.installedPrivateSites) { site in
                 Section("Private NSites") {
                     HStack {
-                        Text("Muster")
+                        Text(site.manifest?.alias ?? "")
                         Spacer()
                         Button("Remove from Apps") { model.removePrivateSite(site) }
                             .accessibilityIdentifier("apps.private.remove")
                     }
-                    Text("Removing Muster keeps your local catalogue on this Mac.").font(.caption)
+                    Text("Removing this app keeps its local data on this Mac.").font(.caption)
                 }
             }
             #endif
@@ -342,10 +342,10 @@ struct AppsView: View {
                     }
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     #if os(macOS)
-                    if permitted, let site = model.installedPrivateSite {
+                    ForEach(permitted ? model.installedPrivateSites : []) { site in
                         Button { if canLaunch { model.requestPrivateSite(site) } } label: {
-                            AppCard(title: "Muster", subtitle: "Private NSite · On this Mac", symbol: "photo.stack")
-                        }.accessibilityIdentifier("apps.private.muster")
+                            AppCard(title: site.manifest?.name ?? "", subtitle: site.manifest?.alias ?? "", symbol: "lock.app")
+                        }.accessibilityIdentifier("apps.private." + (site.manifest?.label ?? ""))
                     }
                     ForEach(sites.filter { $0.scope == currentBoundary && permitted }) { site in
                         Button { if canLaunch { model.openSite(site) } } label: {

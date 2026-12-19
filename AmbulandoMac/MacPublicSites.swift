@@ -68,15 +68,18 @@ extension AppModel {
             notice = NSiteAddress.recovery
             return
         }
-        if alias == "muster" {
-            guard let site = installedPrivateSite else { notice = "Install Muster from its verified File in this workspace."; return }
-            requestPrivateSite(site)
-            return
-        }
         let generation = publicSites.generation
         Task {
             let matches = await publicSites.store.list(scope: scope).filter { $0.alias == alias }
             guard generation == publicSites.generation, siteScope == scope else { return }
+            if privateAliasClaimed(alias, scope: scope) {
+                guard matches.isEmpty, let site = installedPrivateSites.first(where: { $0.manifest?.label == alias }) else {
+                    notice = "This private alias is unavailable or conflicts with a public site. Check Apps and File access."
+                    return
+                }
+                requestPrivateSite(site)
+                return
+            }
             if matches.count == 1, let site = matches.first { openSite(site) }
             else { publicSites.request = SiteRequest(scope: scope, alias: alias, candidates: matches) }
         }
@@ -181,6 +184,10 @@ struct SiteManager: View {
 
     private func install(_ site: PublicNSite) {
         guard model.siteScope == site.scope else { return }
+        guard !model.privateAliasClaimed(site.alias, scope: site.scope) else {
+            problem = "A private app already uses this alias."
+            return
+        }
         problem = nil
         job = Task {
             defer { job = nil }

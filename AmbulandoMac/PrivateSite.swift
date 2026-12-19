@@ -3,13 +3,21 @@ import AmbulandoCore
 import SwiftUI
 import WebKit
 
-struct PrivateSite: Identifiable {
+struct PrivateSite: Identifiable, Codable, Equatable, Sendable {
     let scope: String
     let fileID: String
-    var id: String { WorkspaceBoundary.digest([scope, fileID, MusterRelease.digest]) }
+    var manifest: SiteManifest?
+    var revision: Int?
+    var digest: String?
+    var objectID: String?
+    var channel: String?
+    var sourceScope: String?
+    // The original profile seed is part of the installed storage contract.
+    var id: String { WorkspaceBoundary.digest([scope, fileID, MusterRelease.matches(fileID) ? MusterRelease.digest : "private-v1"]) }
     var key: String { "PrivateSite." + id }
     var profile: UUID {
-        let bytes = Array(SHA256.hash(data: Data(id.utf8)).prefix(16))
+        let seed = MusterRelease.matches(fileID) && digest != MusterRelease.digest ? id + ".manifest" : id
+        let bytes = Array(SHA256.hash(data: Data(seed.utf8)).prefix(16))
         return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
@@ -20,194 +28,202 @@ struct PrivateSite: Identifiable {
             return model.navigation.value.channel(FixtureTower.generalChannel) != nil
         }
         #endif
-        return model.navigation.value.channels(in: .home).contains { channel in
-            channel.workspaceId == model.selectedWorkspaceId &&
-            SHA256Hex.of(channel.scopeId + "|" + channel.id) ==
-                "996bda40ad1070d74af6ed6b067be433baadabcf65032cba9279f166aa5764a6"
-        }
+        guard let channel else { return manifest == nil }
+        guard let row = model.navigation.value.channel(channel) else { return false }
+        return row.workspaceId == model.selectedWorkspaceId && (sourceScope == nil || sourceScope == row.scopeId)
     }
 
     @MainActor init?(_ model: AppModel, fileID: String) {
-        guard MusterRelease.matches(fileID), let boundary = model.selectedWorkspaceBoundary, let scope = model.siteScope else { return nil }
-        var approved = MusterRelease.approvedSource(boundary.origin, boundary.appNpub, boundary.workspaceId)
-        #if DEBUG
-        if model.fixture != nil, PrivateSiteFixture.enabled, boundary.workspaceId == FixtureTower.studio { approved = true }
-        #endif
-        guard approved else { return nil }
+        guard UUID(uuidString: fileID) != nil, let scope = model.siteScope else { return nil }
         self.scope = scope
         self.fileID = fileID
-        guard accessible(model) else { return nil }
     }
 
     func accepts(_ file: FileRecord) -> Bool {
-        MusterRelease.accepts(file, fileID: fileID)
+        file.id == fileID && !file.archived && file.storageObjectId != nil &&
+        file.rowVersion > 0 && (1...8_388_608).contains(file.sizeBytes ?? 0) && file.sha256?.count == 64 &&
+        (try? JSONSerialization.jsonObject(with: file.raw) as? [String:Any]).map {
+            ($0["deleted_at"] as? String) == nil && ($0["record_state"] as? String) != "deleted"
+        } == true
+    }
+
+    func verified(_ file: FileRecord, package: PrivatePackage) throws -> Self {
+        guard accepts(file), file.sha256 == package.digest else { throw NSiteFailure.invalid }
+        var copy = self
+        copy.manifest = package.manifest
+        copy.revision = file.rowVersion
+        copy.digest = package.digest
+        copy.objectID = file.storageObjectId
+        copy.channel = file.channelId
+        copy.sourceScope = file.scopeId
+        return copy
+    }
+
+    static func mentionKind(_ kind: String, id: String, label: String) -> String {
+        kind == "file" && label.hasPrefix("Install ") && UUID(uuidString: id) != nil ? "private-site-install" : kind
     }
 }
 
 extension MusterRelease {
-    static func mentionKind(_ kind: String, id: String, label: String) -> String {
-        kind == "file" && label == "Install Muster" && matches(id) ? "private-site-install" : kind
-    }
-
-    // Hash routing identifiers so private record addresses stay out of the release catalogue.
     static func matches(_ fileID: String) -> Bool {
         SHA256Hex.of(fileID) == "feba5bb4c1850d0a4fe7a1023218e75c864540254643bf62353819ad7320ece9"
-    }
-
-    static func approvedSource(_ origin: String, _ app: String, _ workspace: String) -> Bool {
-        SHA256Hex.of([origin, app, workspace].joined(separator: "|")) ==
-            "103358e5c6ade0499c8ac6b5a9b28b7874bb3c267e2c20b45cc53debcd5c4f2a"
-    }
-
-    static func accepts(_ file: FileRecord, fileID: String) -> Bool {
-        file.id == fileID && !file.archived && file.rowVersion == 1 &&
-        file.sizeBytes == 14893 && file.sha256 == MusterRelease.digest &&
-        SHA256Hex.of([file.scopeId ?? "", file.channelId, file.storageObjectId ?? ""].joined(separator: "|")) ==
-            "0820cb4843aee92756855b6e1c87f9577fe067406c6c21359371b20a505ef639"
     }
 }
 
 extension AppModel {
-    var installedPrivateSite: PrivateSite? {
+    private func catalogue(_ scope: String) -> [PrivateSite] {
+        let defaults = UserDefaults.standard
+        var sites = (defaults.data(forKey: "PrivateApps." + scope).flatMap {
+            try? JSONDecoder().decode([PrivateSite].self, from: $0)
+        } ?? []).filter { $0.scope == scope && $0.manifest?.valid == true }
+        if let file = defaults.string(forKey: "Muster." + scope), MusterRelease.matches(file),
+           var old = PrivateSite(self, fileID: file), !sites.contains(where: { $0.id == old.id }) {
+            old.manifest = .legacy
+            old.digest = MusterRelease.digest
+            old.revision = 1
+            if let row = navigation.value.channels(in: .home).first(where: {
+                SHA256Hex.of($0.scopeId + "|" + $0.id) == "996bda40ad1070d74af6ed6b067be433baadabcf65032cba9279f166aa5764a6"
+            }) {
+                old.channel = row.id
+                old.sourceScope = row.scopeId
+                sites.append(old)
+            }
+        }
+        return sites
+    }
+
+    func privateAliasClaimed(_ alias: String, scope: String) -> Bool {
+        if alias == SiteManifest.legacy.label, UserDefaults.standard.string(forKey: "Muster." + scope) != nil { return true }
+        return catalogue(scope).contains { $0.manifest?.label == alias }
+    }
+
+    var installedPrivateSites: [PrivateSite] {
         _ = publicSites.revision
-        guard let scope = siteScope, let file = UserDefaults.standard.string(forKey: "Muster." + scope) else { return nil }
-        return PrivateSite(self, fileID: file)
+        guard let scope = siteScope else { return [] }
+        return catalogue(scope).filter { $0.accessible(self) }
+    }
+
+    private func save(_ site: PrivateSite, zip: Data?) throws {
+        var sites = catalogue(site.scope).filter { $0.id != site.id }
+        if let zip {
+            if let label = site.manifest?.label, privateAliasClaimed(label, scope: site.scope),
+               !catalogue(site.scope).contains(where: { $0.id == site.id && $0.manifest?.label == label }) {
+                throw NSiteFailure.invalid
+            }
+            guard !sites.contains(where: { $0.manifest?.alias == site.manifest?.alias }) else { throw NSiteFailure.invalid }
+            sites.append(site)
+            UserDefaults.standard.set(zip, forKey: site.key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: site.key)
+        }
+        UserDefaults.standard.set(try JSONEncoder().encode(sites), forKey: "PrivateApps." + site.scope)
+        if MusterRelease.matches(site.fileID) { UserDefaults.standard.removeObject(forKey: "Muster." + site.scope) }
+        publicSites.revision += 1
     }
 
     func removePrivateSite(_ site: PrivateSite) {
         guard site.scope == siteScope else { return }
         publicSites.openingPrivateSite = nil
+        publicSites.privateRequest = nil
         closePrivateSite(site)
-        UserDefaults.standard.removeObject(forKey: "Muster." + site.scope)
-        UserDefaults.standard.removeObject(forKey: site.key)
-        publicSites.revision += 1
+        try? save(site, zip: nil)
     }
-}
 
-struct PrivateSiteSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    let site: PrivateSite
-    @State private var loading = false
-    @State private var error = false
-    @State private var attempt = 0
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Muster").font(.title)
-                Spacer()
-                Button("Close") { dismiss() }.accessibilityIdentifier("apps.private.close").keyboardShortcut(.cancelAction)
+    fileprivate func review(_ site: PrivateSite, cached: Bool) async throws -> (PrivateSite, PrivatePackage, Data) {
+        guard site.accessible(self), let sync, let connection, let workspace = selectedWorkspace else { throw NSiteFailure.invalid }
+        let file = try await sync.readFileRecord(connection, workspace, fileId: site.fileID)
+        guard site.accessible(self), site.accepts(file), file.workspaceId == workspace.id else { throw NSiteFailure.invalid }
+        let url = cached ? nil : try await fileForExport(file, in: workspace)
+        let (package, data) = try await Task.detached {
+            let bytes: Data
+            if let url {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                bytes = try handle.read(upToCount: 8_388_609) ?? Data()
+            } else {
+                guard let value = UserDefaults.standard.data(forKey: site.key) else { throw NSiteFailure.invalid }
+                bytes = value
             }
-            if site.accessible(model) {
-                if loading {
-                    ProgressView("Verifying Muster…")
-                } else {
-                    Text("Trust and install this private NSite in Apps?").font(.headline)
-                    Text("This release checks File access at launch, then runs JavaScript offline. It can read files you choose and saves photos and notes on this Mac for this account. It can request your public key or a signature with one-time browser approval. Network access is blocked.")
-                    Text("Workspace \(model.selectedWorkspace?.label ?? "")\nAccount \(model.currentSigner ?? "")\nFile \(site.fileID) · Revision 1\nSHA-256 \(MusterRelease.digest)")
-                        .font(.caption.monospaced()).textSelection(.enabled)
-                    if error { Text("Couldn’t verify or open Muster. Check File access and your connection, then retry.").foregroundStyle(.red) }
-                    Button(error ? "Verify and reinstall" : "Trust and install") { attempt += 1 }
-                        .accessibilityIdentifier("apps.private.install")
-                }
-            }
+            guard bytes.count == file.sizeBytes else { throw NSiteFailure.invalid }
+            return (try PrivatePackage(bytes), bytes)
+        }.value
+        let verified = try site.verified(file, package: package)
+        if !cached {
+            let publicApps = await publicSites.store.list(scope: site.scope)
+            guard !publicApps.contains(where: { $0.alias == package.manifest.label }) else { throw NSiteFailure.invalid }
         }
-        .padding(20).frame(width: 560)
-        .onChange(of: site.accessible(model)) { _, allowed in if !allowed { dismiss() } }
-        .task(id: attempt) {
-            guard attempt > 0, model.publicSites.openingPrivateSite == nil else { return }
-            let launch = UUID()
-            model.publicSites.openingPrivateSite = launch
-            loading = true
-            defer {
-                loading = false
-                if model.publicSites.openingPrivateSite == launch { model.publicSites.openingPrivateSite = nil }
-            }
-            do {
-                try await model.launchPrivateSite(site, install: true, launch: launch)
-                if model.publicSites.openingPrivateSite == launch, !Task.isCancelled { dismiss() }
-            } catch {
-                if model.publicSites.openingPrivateSite == launch, !Task.isCancelled { self.error = true }
-            }
-        }
+        guard verified.accessible(self), !Task.isCancelled else { throw NSiteFailure.invalid }
+        return (verified, package, data)
     }
-}
 
-extension AppModel {
     func requestPrivateSite(_ site: PrivateSite) {
-        guard installedPrivateSite?.id == site.id else { publicSites.privateRequest = site; return }
+        guard let installed = installedPrivateSites.first(where: { $0.id == site.id }) else {
+            publicSites.privateRequest = site
+            return
+        }
         guard publicSites.openingPrivateSite == nil else { return }
         let generation = publicSites.generation
         let launch = UUID()
         publicSites.openingPrivateSite = launch
         Task {
-            defer {
-                if publicSites.openingPrivateSite == launch { publicSites.openingPrivateSite = nil }
-            }
-            guard publicSites.openingPrivateSite == launch else { return }
-            do { try await launchPrivateSite(site, install: false, launch: launch) }
-            catch {
-                privateSiteLaunchFailed(site, generation: generation, launch: launch)
+            defer { if publicSites.openingPrivateSite == launch { publicSites.openingPrivateSite = nil } }
+            do {
+                let (verified, package, bytes) = try await review(installed, cached: true)
+                if installed.objectID == nil {
+                    // Migrate the original pinned installation only after a new File read.
+                    var previous = installed
+                    previous.objectID = verified.objectID
+                    guard previous == verified, publicSites.openingPrivateSite == launch,
+                          installedPrivateSites.contains(installed) else { throw NSiteFailure.invalid }
+                    try save(verified, zip: bytes)
+                } else if verified != installed { throw NSiteFailure.stale }
+                try await launchPrivateSite(verified, package, nil, launch)
+            } catch {
+                privateSiteLaunchFailed(installed, generation: generation, launch: launch)
             }
         }
     }
 
     fileprivate func privateSiteLaunchFailed(_ site: PrivateSite, generation: Int, launch: UUID) {
-        // Removing and reinstalling the same release preserves its storage identity.
         guard publicSites.openingPrivateSite == launch, generation == publicSites.generation, site.scope == siteScope else { return }
         closePrivateSite(site)
-        notice = "Couldn’t verify Muster. Check File access and your connection, then retry."
+        publicSites.privateRequest = site
     }
 
     func closePrivateSite(_ site: PrivateSite) {
         for tab in browser.tabs where tab.installationID == site.id { browser.close(tab) }
     }
 
-    fileprivate func launchPrivateSite(_ site: PrivateSite, install: Bool, launch: UUID) async throws {
-        let model = self
-        let generation = model.publicSites.generation
-        @MainActor func active() -> Bool {
-            model.publicSites.openingPrivateSite == launch && !Task.isCancelled && site.accessible(model) && generation == model.publicSites.generation &&
-                (install || model.installedPrivateSite?.id == site.id)
+    fileprivate func launchPrivateSite(_ site: PrivateSite, _ package: PrivatePackage, _ zip: Data?, _ launch: UUID) async throws {
+        let generation = publicSites.generation
+        func active() -> Bool {
+            publicSites.openingPrivateSite == launch && !Task.isCancelled && site.accessible(self) &&
+                generation == publicSites.generation && (zip != nil || installedPrivateSites.contains(site))
         }
-        guard active() else { return }
-        let zip: Data
-        guard let sync = model.sync, let c = model.connection, let w = model.selectedWorkspace else { throw NSiteFailure.invalid }
-        let file = try await sync.readFileRecord(c, w, fileId: site.fileID)
-        guard active(), site.accepts(file) else { throw NSiteFailure.invalid }
-        if install {
-            let url = try await model.fileForExport(file, in: w)
-            zip = try await Task.detached {
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                return try handle.read(upToCount: 14894) ?? Data()
-            }.value
-        } else {
-            guard let saved = UserDefaults.standard.data(forKey: site.key) else { throw NSiteFailure.invalid }
-            zip = saved
-        }
-        guard active() else { return }
-        if !install, let existing = browser.tabs.first(where: { $0.installationID == site.id }) {
-            guard MusterRelease.hash(zip) == MusterRelease.digest else { throw NSiteFailure.invalid }
+        guard active() else { throw NSiteFailure.invalid }
+        if zip == nil, let existing = browser.tabs.first(where: { $0.installationID == site.id }) {
             browser.select(existing)
             browser.presented = true
             return
         }
-        let host = try await PrivateSiteViewer(zip: zip, profile: site.profile) { controller in
-            model.browser.installSigner(in: controller)
+        let host = try await PrivateSiteViewer(package: package, profile: site.profile) { controller in
+            self.browser.installSigner(in: controller)
         }
-        guard active() else { return }
-        if install {
-            UserDefaults.standard.set(zip, forKey: site.key)
-            UserDefaults.standard.set(site.fileID, forKey: "Muster." + site.scope)
-            model.publicSites.revision += 1
+        guard active() else { throw NSiteFailure.invalid }
+        if let zip {
+            try save(site, zip: zip)
+            closePrivateSite(site)
         }
         let tab = browser.register(host.web)
         tab.privateViewer = host
         tab.installationID = site.id
         tab.installationValid = { [weak self] in
-            self?.publicSites.generation == generation && self?.installedPrivateSite?.id == site.id
+            self?.publicSites.generation == generation && self?.installedPrivateSites.contains(site) == true
+        }
+        host.valid = { [weak tab] in tab?.closed == false && tab?.installationValid?() == true }
+        host.visible = { [weak browser, weak tab] in
+            guard let tab, let browser else { return false }
+            return browser.presented && browser.selected === tab && tab.webView.window?.isVisible == true
         }
         host.committed = { [weak browser, weak tab] in
             if let tab { browser?.documentCommitted(tab) }
@@ -215,6 +231,60 @@ extension AppModel {
         browser.select(tab)
         host.start()
         browser.presented = true
+    }
+}
+
+struct PrivateSiteSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let site: PrivateSite
+    @State private var reviewed: PrivateSite?
+    @State private var failed = false
+    @State private var attempt = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(reviewed?.manifest?.name ?? "Private NSite").font(.title)
+                Spacer()
+                Button("Close") { dismiss() }.accessibilityIdentifier("apps.private.close").keyboardShortcut(.cancelAction)
+            }
+            if failed {
+                Text("Couldn’t verify this package. Check File access, package format, alias conflicts and your connection.")
+                Button("Retry") { reviewed = nil; failed = false; attempt += 1 }
+            } else if let verified = reviewed, let manifest = verified.manifest {
+                Text("Trust and install \(manifest.alias) in Apps?").font(.headline)
+                Text("This app runs JavaScript and can read its saved data and files you choose. It can request signatures, your public key and self-encryption or decryption. Only install software you trust.")
+                if manifest.origins.isEmpty { Text("Network access blocked") }
+                else {
+                    Text("Allow sending data to these HTTPS origins").bold()
+                    ScrollView {
+                        Text(manifest.origins.joined(separator: "\n"))
+                            .font(.body.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 110)
+                }
+                Text("Server \(model.selectedWorkspaceBoundary?.origin ?? "")\nWorkspace \(model.selectedWorkspace?.label ?? "")\nAccount \(model.currentSigner ?? "")\nFile \(site.fileID) · Revision \(verified.revision ?? 0)\nSHA-256 \(verified.digest ?? "")")
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                Button("Trust and install") { attempt += 1 }.disabled(model.publicSites.openingPrivateSite != nil)
+                    .accessibilityIdentifier("apps.private.install")
+            } else { ProgressView("Verifying File…") }
+        }
+        .padding(20).frame(width: 560)
+        .onChange(of: site.accessible(model)) { _, allowed in if !allowed { dismiss() } }
+        .task(id: attempt) {
+            let launch = UUID()
+            model.publicSites.openingPrivateSite = launch
+            defer { if model.publicSites.openingPrivateSite == launch { model.publicSites.openingPrivateSite = nil } }
+            do {
+                let (verified, package, zip) = try await model.review(site, cached: false)
+                guard model.publicSites.openingPrivateSite == launch else { return }
+                guard let reviewed else { self.reviewed = verified; return }
+                guard verified == reviewed else { throw NSiteFailure.stale }
+                try await model.launchPrivateSite(verified, package, zip, launch)
+                dismiss()
+            } catch { if !Task.isCancelled { failed = true } }
+        }
     }
 }
 
@@ -245,13 +315,16 @@ enum PrivateSiteFixture {
 extension MacThreadRegression {
     static func privateSiteCheck(_ window: NSWindow, model: AppModel) async throws {
         let row = try PrivateSiteFixture.record()
-        guard let metadata = try JSONSerialization.jsonObject(with: PrivateSiteFixture.data("AMBULANDO_SITE_ROW")) as? [String: Any],
-              let identity = metadata["identity"] as? [String: Any], let app = identity["app_npub"] as? String,
-              let workspace = row["workspace_id"] as? String else { throw Failure(description: "source metadata") }
-        try require(MusterRelease.approvedSource("https://sb4.otherstuff.studio", app, workspace) &&
-            !MusterRelease.approvedSource("https://other.invalid", app, workspace), "workspace and source pins")
         guard let id = row["id"] as? String, model.fixture != nil, let connection = model.connection,
               let site = PrivateSite(model, fileID: id) else { throw Failure(description: "isolated private site context") }
+        let package = try PrivatePackage(PrivateSiteFixture.data("AMBULANDO_SITE_ZIP"))
+        var installation = site
+        installation.digest = package.digest
+        if MusterRelease.matches(id) {
+            var changed = installation
+            changed.digest = "changed"
+            try require(changed.profile != installation.profile, "legacy profile isolated")
+        }
         let stale = UUID()
         model.publicSites.openingPrivateSite = stale
         model.removePrivateSite(site)
@@ -259,7 +332,7 @@ extension MacThreadRegression {
         defer { model.removePrivateSite(site) }
         try await exercisePrivateSite(window, model: model, connection: connection, site: site, staleLaunch: stale)
         for retry in 0...10 {
-            do { try await WKWebsiteDataStore.remove(forIdentifier: site.profile); break }
+            do { try await WKWebsiteDataStore.remove(forIdentifier: installation.profile); break }
             catch { if retry == 10 { throw error }; await settle() }
         }
         print("PRIVATE_SITE_PASS rendered thread dispatch, normal Files, consent, revision, installation, resize, signing denial and approval, Apps, alias, link, lock and removal")
@@ -270,10 +343,14 @@ extension MacThreadRegression {
         let id = site.fileID
         let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: row))
         try require(site.accepts(file), "approved metadata")
+        let package = try PrivatePackage(PrivateSiteFixture.data("AMBULANDO_SITE_ZIP"))
+        let manifest = package.manifest
+        let original = try site.verified(file, package: package)
         var stale = row
-        stale["row_version"] = 2
+        stale["row_version"] = file.rowVersion + 1
         let changed = try FileRecord(raw: JSONSerialization.data(withJSONObject: stale))
-        try require(!site.accepts(changed), "revision rejection")
+        let replacement = try site.verified(changed, package: package)
+        try require(replacement != original, "revision rejection")
         func rendered(_ label: String, _ file: String) throws -> (kind: String, id: String) {
             let token = "@[\(label)](mention:file:\(file))"
             guard let link = InlineText.attributed(MarkdownBlocks.inline(token)).runs.compactMap({ $0.link })
@@ -281,18 +358,19 @@ extension MacThreadRegression {
             return link
         }
         let ordinary = try rendered("Download Muster.zip", id)
-        let unrelated = try rendered("Install Muster", FixtureTower.generalChannel)
-        try require(ordinary.kind == "file" && unrelated.kind == "file", "ordinary File routing")
-        let link = try rendered("Install Muster", id)
+        let unrelated = try rendered("Install " + manifest.name, FixtureTower.generalChannel)
+        try require(ordinary.kind == "file" && unrelated.kind == "private-site-install", "ordinary File routing")
+        let link = try rendered("Install " + manifest.name, id)
         let target = ChatTarget(connectionId: connection.id, workspaceId: FixtureTower.studio, channelId: FixtureTower.generalChannel)
         let state = MacThreadArtefacts()
         state.followMacMention(link.kind, id: link.id, target: target, model: model, open: OpenMentionAction { model.openRecord(kind: $0, id: $1) })
         await settle()
         guard let sheet = window.attachedSheet, state.tabs.isEmpty else { throw Failure(description: "native trust sheet") }
-        try require(model.installedPrivateSite == nil, "no automatic trust")
+        try require(model.installedPrivateSites.isEmpty, "no automatic trust")
+        try await waitFor(sheet, "apps.private.install", "package verification")
         try press(sheet, "apps.private.install")
-        for _ in 0..<100 where model.installedPrivateSite == nil { try await Task.sleep(for: .milliseconds(100)) }
-        try require(model.installedPrivateSite?.id == site.id, "installed verified package")
+        for _ in 0..<100 where model.installedPrivateSites.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+        try require(model.installedPrivateSites.first?.id == site.id, "installed verified package")
         let browser = model.browser
         await settle()
         guard let tab = browser.selected, tab.installationID == site.id else { throw Failure(description: "install tab") }
@@ -305,13 +383,24 @@ extension MacThreadRegression {
         let web = tab.webView
         for _ in 0..<80 where web.title == nil || web.window == nil { try await Task.sleep(for: .milliseconds(100)) }
         guard let popup = web.window, popup !== window, popup.isVisible, window.attachedSheet == nil,
-              web.title?.contains("Muster") == true else { throw Failure(description: "Muster browser window") }
+              web.title?.isEmpty == false else { throw Failure(description: "private browser window") }
         popup.setContentSize(NSSize(width: 740, height: 530))
         await settle()
         let width = web.bounds.width
         popup.setContentSize(NSSize(width: 1080, height: 720))
         await settle()
         try require(width > 650 && web.bounds.width > width + 200 && web.bounds.height > 550, "responsive browser")
+        for answer in [false, true] {
+            _ = try await web.evaluateJavaScript("window.confirmed = null; setTimeout(()=>window.confirmed=confirm('Test action?'),0); true")
+            for _ in 0..<80 where popup.attachedSheet == nil { try await Task.sleep(for: .milliseconds(50)) }
+            guard let dialog = popup.attachedSheet, containsText(dialog, manifest.alias) else {
+                throw Failure(description: "alias-labelled confirmation")
+            }
+            popup.endSheet(dialog, returnCode: answer ? .alertFirstButtonReturn : .alertSecondButtonReturn)
+            await settle()
+            let value = try await web.evaluateJavaScript("window.confirmed") as? Bool
+            try require(value == answer, "confirmation response")
+        }
         for allow in [false, true, false] {
             _ = try await web.evaluateJavaScript("""
             window.result = null;
@@ -337,23 +426,61 @@ extension MacThreadRegression {
                             event.tags.count == 21 && event.tags.last?.last?.count == 131, "approved full event")
             } else { try require(result == "denied", "denied signature") }
         }
+        if let api = manifest.origins.first {
+            // Exercise the browser provider without submitting a signed request.
+            let denied = try await web.callAsyncJavaScript("""
+                try { await nostr.signEvent({kind:27235,content:'',tags:[['u','https://invalid.invalid/'],['method','GET']]}); return false }
+                catch { return true }
+                """, arguments: [:], contentWorld: .page)
+            try require(denied as? Bool == true, "undeclared NIP-98 target")
+            _ = try await web.callAsyncJavaScript("""
+                window.probe = null;
+                (async () => {
+                  const pub = await nostr.getPublicKey();
+                  const events = [];
+                  for (const method of ['GET','POST']) {
+                    const tags = [['u',api+'/probe'],['method',method]];
+                    if (method === 'POST') tags.push(['payload','0'.repeat(64)]);
+                    events.push(await nostr.signEvent({kind:27235,content:'',tags}));
+                  }
+                  const sealed = await nostr.nip44.encrypt(pub,'private test');
+                  if (await nostr.nip44.decrypt(pub,sealed) !== 'private test') throw Error();
+                  try { await nostr.nip44.encrypt('1'.repeat(64),'test') } catch {
+                    window.probe = JSON.stringify(events); return;
+                  }
+                  throw Error();
+                })().catch(() => window.probe = 'failed');
+                """, arguments: ["api":api], contentWorld: .page)
+            for _ in 0..<5 {
+                for _ in 0..<100 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
+                guard let prompt = browser.prompt, prompt.context.origin == tab.localPermissionOrigin else {
+                    throw Failure(description: "missing local signing prompt")
+                }
+                browser.answer(prompt, .allow(remember: false))
+                await settle()
+            }
+            let result = try await web.evaluateJavaScript("window.probe") as? String ?? ""
+            let events = try JSONDecoder().decode([NostrEvent].self, from: Data(result.utf8))
+            try require(events.count == 2 && events.allSatisfy { $0.kind == 27235 && SignatureVerifier.verify($0) }, "NIP-98 signatures")
+            print("PRIVATE_CRYPTO_PASS GET, POST and NIP-44 self only")
+        }
         browser.presented = false
         await settle()
         model.sidebarOpen = true; await settle()
         try press(window, "sidebar.apps"); await settle()
-        try await waitFor(window, "apps.private.muster", "Muster card")
-        try press(window, "apps.private.muster")
+        try await waitFor(window, "apps.private." + manifest.label, "private app card")
+        try press(window, "apps.private." + manifest.label)
         for _ in 0..<80 where !browser.presented { try await Task.sleep(for: .milliseconds(100)) }
         try require(browser.presented && browser.selected === tab, "Apps reused tab")
         let request = browser.presentationRequest
-        try require(browser.go("muster.ambulando", in: tab), "typed alias")
+        try require(browser.go(manifest.alias, in: tab), "typed alias")
         for _ in 0..<80 where browser.presentationRequest == request { try await Task.sleep(for: .milliseconds(100)) }
         try require(browser.presentationRequest > request && browser.selected === tab, "alias reused tab")
         let previous = browser.presentationRequest
-        _ = model.handleAppLink(URL(string: "https://muster.ambulando/")!)
+        _ = model.handleAppLink(URL(string: "https://\(manifest.alias)/")!)
         for _ in 0..<80 where browser.presentationRequest == previous { try await Task.sleep(for: .milliseconds(100)) }
         try require(browser.presentationRequest > previous && browser.selected === tab && browser.tabs.count == 1, "link reused tab")
-        try require(!browser.go("https://muster.ambulando/path", in: tab) && tab.url?.host == "muster.invalid", "invalid alias stays local")
+        try require(!browser.go("https://\(manifest.alias)/path", in: tab) && tab.url?.host == manifest.label + ".invalid", "invalid alias stays local")
         _ = try await web.evaluateJavaScript("window.nostr.getPublicKey().catch(() => {}); true")
         for _ in 0..<60 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
         try require(browser.prompt?.context.origin == tab.localPermissionOrigin, "pending connect")
@@ -364,7 +491,7 @@ extension MacThreadRegression {
         try press(window, "apps.manage"); await settle()
         guard let manage = window.attachedSheet else { throw Failure(description: "manage") }
         try press(manage, "apps.private.remove"); await settle()
-        try require(model.installedPrivateSite == nil, "removed card")
+        try require(model.installedPrivateSites.isEmpty, "removed card")
     }
 }
 #endif

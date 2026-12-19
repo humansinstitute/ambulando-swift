@@ -32,9 +32,9 @@ struct AmbulandoMacApp: App {
     private var normalContent: some View {
         RootView()
             .background(MacMainWindowCloseGuard(model: delegate.model))
-            .onChange(of: delegate.model.installedPrivateSite?.id) { _, current in
+            .onChange(of: delegate.model.installedPrivateSites) { _, current in
                 let browser = delegate.model.browser
-                for tab in browser.tabs where tab.privateViewer != nil && tab.installationID != current {
+                for tab in browser.tabs where tab.privateViewer != nil && !current.contains(where: { $0.id == tab.installationID }) {
                     browser.close(tab)
                 }
             }

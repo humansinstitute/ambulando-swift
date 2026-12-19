@@ -130,42 +130,64 @@ It does not implement production consent UI or a private backend contract.
 
 ## Private NStack NSites on Mac
 
-Muster uses the existing File mention format. The exact label `Install Muster`
-on the approved File routes to native consent. Ordinary File references,
-including download links to that same record, retain their existing behavior.
-The link grants no permission. The Mac checks the selected server, app
-namespace, workspace, account and channel, and reads the current File through
-WorkspaceSync at installation and on each launch. Launch requires connectivity.
-A changed revision, object, scope, digest or lost read access prevents launch.
+Create a ZIP containing exactly two root files, a self-contained UTF-8
+`index.html` with inline scripts and styles and a UTF-8 `nsite.json`.
 
-The reviewed release is a ZIP with root `index.html` and `GUIDE.txt`. Its
-archive and HTML digests, bounded compressed range and script/style hashes
-are pinned in source. New releases require review and updated pins. No ZIP
-paths are extracted. The public static viewer and the napplet bridge are
-unchanged. WebKit runs the approved page with a dedicated persistent data
-store and an offline content policy. Mac file selection supports JPEG and PNG
-photos and JSON backup import. Both photo controls use the system file picker.
-The standalone library service and cloud catalogue are unavailable.
+```json
+{
+  "version": 1,
+  "name": "Field notes",
+  "alias": "field-notes.ambulando",
+  "origins": ["https://api.example.org"]
+}
+```
 
-After installation the page fills the separate, resizable Browser window. Apps,
-the install mention, a typed `muster.ambulando` and the corresponding HTTPS
-link recheck the File and focus the existing tab. Concurrent opens share the
-check. Removal invalidates the pending launch, so a late failure cannot close
-a reinstalled tab. The alias stays local. The
-page keeps its original `https://muster.invalid` WebKit storage origin and
-per-installation profile so existing catalogues do not need migration.
+Use a lowercase DNS label of 1–13 ASCII letters, digits or internal hyphens.
+Names start with a letter or number and accept letters, numbers, spaces and
+`._()-` up to 64 characters. List up to 16 distinct exact lowercase HTTPS
+origins without paths, wildcards, credentials or trailing slashes. Use
+`[]` for an offline app. Use `zip -X site.zip index.html nsite.json` with a
+fresh archive. Stored and deflated members are supported. The ZIP limit is
+8 MiB, HTML 16 MiB and JSON 16 KiB. No ZIP paths are extracted.
 
-The selected verified page can ask Browser for a public key or event signature.
-The native handler checks the top frame, committed origin, tab, document and
-current installation. Each tab has a fresh local permission identifier so
-saved web grants cannot apply. Consent lasts one request. Mac signing prompts
-show the complete content and tag arrays in scrollable fields. Lock, removal and
-workspace changes close the tab. No workspace data bridge is installed.
+Upload to a private NStack File and share
+`@[Install Field notes](mention:file:FILE_ID)` in the workspace.
+Labels starting with `Install ` open a native review. Ordinary File links
+retain their existing behavior. The label grants no permissions. The Mac
+reads the File through WorkspaceSync, checks the workspace, channel, size,
+revision, object and SHA-256, and displays the package identity and requested
+origins. This verifies bytes against the authorized File. It does not certify
+the publisher or the safety of JavaScript. Review the source before approving.
 
-Use **Apps → Muster** to reopen. Photos and notes stay in unencrypted local
-IndexedDB. Export each encrypted backup part in Storage before clearing WebKit
-data. **Manage apps → Private NSites → Remove from Apps** removes the launcher and saved package
-while keeping that account’s catalogue for reinstallation of the same release.
+Apps, the install mention and the bare or HTTPS alias reopen one resizable
+Browser tab after a fresh authorization check. Launch requires connectivity.
+A changed release requires fresh consent. Keep the File ID and alias stable
+across updates to retain local data. Different Files cannot claim the same
+installed private alias. Accounts, workspaces and Files have separate
+persistent WebKit stores. The original pinned Muster archive remains readable
+with its previous storage profile and origin. It has no network permission.
+Generic replacements of that original release use a separate profile and cannot
+read its catalogue. Retain the original backup for any future migration.
+Public and private installs reject conflicting aliases. Loss of access does
+not redirect a private alias to a public app.
+
+Use `fetch` with an absolute URL and explicit authorization headers. A native
+bridge accepts GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, with buffered
+request and response bodies up to 8 MiB each. It allows Accept, Authorization,
+Content-Type, If-Match, If-None-Match, Range, Cache-Control, Prefer and X-
+headers. It uses system libcurl with TLS verification and public IPv4 sockets.
+It does not follow redirects, share cookies, use environment proxies or allow
+ambient credentials. Direct page connections, remote assets and frames are
+blocked. Streaming, XMLHttpRequest and IPv6-only endpoints are unsupported.
+
+The selected top document can request `window.nostr.getPublicKey()`,
+`signEvent` and NIP-44 encrypt/decrypt with its own account key. For NIP-98
+use kind 27235 with a single `u` tag targeting a declared origin. Include
+the method and the payload hash when applicable. Every operation has its own
+native approval. The app receives no workspace bridge or private keys.
+Lock, workspace changes, channel loss and removal invalidate the tab.
+Manage apps → Private NSites → Remove from Apps keeps the local WebKit data.
+Back up important data before clearing that store.
 
 ### Regression checks
 
@@ -183,7 +205,8 @@ denial, verified signing, a fresh prompt after approval and lock revocation.
 For the standalone WebKit check compile and run from the repository root.
 
 ```sh
-swiftc -swift-version 6 -D PRIVATE_SITE_CHECK AmbulandoMac/PrivateSiteViewer.swift \
+swiftc -swift-version 6 -D PRIVATE_SITE_CHECK -I Config/PrivateHTTP \
+  AmbulandoMac/Private{SiteViewer,Package,Fetch}.swift \
   scripts/check-private-site.swift -o "$scratch/check-private-site"
 "$scratch/check-private-site" "$AMBULANDO_SITE_ZIP"
 ```
@@ -192,3 +215,11 @@ The standalone test injects a generated PNG and a temporary backup destination.
 It checks photo persistence, separate profiles, tamper rejection, network and
 navigation denial, encrypted export and restore. Native file dialogs still need
 a manual check.
+
+
+For an approved package that declares an NStack server as its first origin,
+compile the same command with `scripts/check-private-network.swift` instead
+and pass that ZIP. The test performs a read-only discovery GET, checks denied
+destinations and revocation, and deletes its disposable profile. The integrated
+Test fixture also verifies signed GET/POST events and a self-encryption
+round trip for a network-enabled package without submitting the events.

@@ -23,7 +23,7 @@ final class BrowserTab: Identifiable {
     var installationID: String?
     var installationValid: (() -> Bool)?
     // A separate, ephemeral permission namespace. Never reuse HTTPS grants for the storage origin.
-    let localPermissionOrigin = "local://muster.ambulando/" + UUID().uuidString
+    var localPermissionOrigin: String { "local://" + (privateViewer?.manifest.alias ?? "") + "/" + id.uuidString }
     #endif
     /// Bumped on every main-frame commit; `window.nostr` requests are bound to the document that made them.
     @ObservationIgnored var documentId: UInt64 = 0
@@ -36,7 +36,7 @@ final class BrowserTab: Identifiable {
 
     var displayHost: String? {
         #if os(macOS)
-        if privateViewer != nil { return "muster.ambulando" }
+        if let privateViewer { return privateViewer.manifest.alias }
         #endif
         return url?.host
     }
@@ -57,6 +57,9 @@ final class BrowserTab: Identifiable {
     }
 
     func invalidate() {
+        #if os(macOS)
+        privateViewer?.revoke()
+        #endif
         closed = true
         observations.forEach { $0.invalidate() }
         observations = []
@@ -385,7 +388,7 @@ final class BrowserModel {
         #if os(macOS)
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: raw.contains("://") ? raw : "https://" + raw), NSiteAddress.reserved(url) {
-            guard NSiteAddress.alias(url) == "muster", let resolveLocal else {
+            guard NSiteAddress.alias(url) != nil, let resolveLocal else {
                 tab.refusal = NSiteAddress.recovery
                 return false
             }
@@ -424,7 +427,7 @@ final class BrowserModel {
     /// anything else go to iOS as before.
     func handleLink(_ url: URL) -> OpenURLAction.Result {
         #if os(macOS)
-        if NSiteAddress.alias(url) == "muster" { resolveLocal?(url); return .handled }
+        if NSiteAddress.alias(url) != nil { resolveLocal?(url); return .handled }
         #endif
         switch BrowserURLPolicy.decide(url, mainFrame: true) {
         case .load: open(url)
@@ -580,9 +583,17 @@ final class BrowserScriptHandler: NSObject, WKScriptMessageHandlerWithReply {
         }
         var permissionOrigin = origin
         #if os(macOS)
-        if tab.privateViewer != nil {
-            guard origin == "https://muster.invalid", method == "getPublicKey" || method == "signEvent" else {
+        if let host = tab.privateViewer {
+            guard origin + "/" == host.origin.absoluteString, host.valid(),
+                  ["getPublicKey","signEvent","nip44.encrypt","nip44.decrypt"].contains(method) else {
                 return (nil, NIP07Error.denied.message)
+            }
+            if method == "signEvent", let event = body["params"] as? [String:Any],
+               event["kind"] as? Int == 27235 {
+                let targets = (event["tags"] as? [[String]] ?? []).filter { $0.first == "u" }
+                guard targets.count == 1, targets[0].count == 2, host.manifest.permits(targets[0][1]) else {
+                    return (nil, NIP07Error.denied.message)
+                }
             }
             permissionOrigin = tab.localPermissionOrigin
         }
@@ -617,7 +628,7 @@ final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         if model?.reservedFilterReady != true { return .cancel }
         if NSiteAddress.reserved(url) {
             if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
-               action.targetFrame?.isMainFrame != false, NSiteAddress.alias(url) == "muster" {
+               action.targetFrame?.isMainFrame != false, NSiteAddress.alias(url) != nil {
                 model?.resolveLocal?(url)
             }
             return .cancel

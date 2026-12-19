@@ -292,6 +292,9 @@ public final class NIP07Broker {
         let own: String
         do { own = try await publicKey() } catch { return .failure(locked ? .locked : .invalid("no identity")) }
         let isSelf = operation.peer == own
+        #if os(macOS)
+        if context.origin.hasPrefix("local://") && !isSelf { return .failure(.denied) }
+        #endif
         let kind: NIP07Prompt.Kind
         let method: String
         switch operation {

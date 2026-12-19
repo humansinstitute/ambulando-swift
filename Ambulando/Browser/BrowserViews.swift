@@ -417,7 +417,11 @@ struct NostrApprovalSheet: View {
         case .encrypt: scope = "Only encrypt, including messages with any key. Decryption and signing still ask separately."
         case .decrypt: scope = "Only decrypt, including messages with any key. Encryption and signing still ask separately."
         }
+        #if os(macOS)
+        if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. Encryption and decryption are limited to your own key." }
+        #else
         if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. This local app cannot encrypt or decrypt messages." }
+        #endif
         return scope + " Always allow remembers this exact site and active account after restart. Revoke in the browser’s Site permissions menu."
     }
 

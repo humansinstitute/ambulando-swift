@@ -491,7 +491,7 @@ enum RichLinks {
 
     static func mentionURL(kind: String, id: String, label: String = "") -> URL? {
         #if os(macOS)
-        let kind = MusterRelease.mentionKind(kind, id: id, label: label)
+        let kind = PrivateSite.mentionKind(kind, id: id, label: label)
         #endif
         var components = URLComponents()
         components.scheme = mentionScheme

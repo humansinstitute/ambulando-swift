@@ -1,0 +1,6 @@
+module PrivateHTTP {
+    header "PrivateHTTP.h"
+    link "curl"
+    link "z"
+    export *
+}
