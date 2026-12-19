@@ -109,6 +109,13 @@ public actor SyncEncryption {
         guard object["protocol"] as? String == "nstack-sync-v1", let epoch = (object["epoch"] as? NSNumber)?.intValue, epoch >= 1 else {
             throw SyncEncryptionError.unsupported
         }
+        #if os(macOS)
+        // Pin protection before legacy access or delivery can fail. A nil epoch writes
+        // the flag without advancing the marker. Preserve any known epoch for rollback checks.
+        if states[scope]?.epoch == nil {
+            try await record(State(enabled: true, epoch: nil, rotationRequired: false, membersMissingKey: []), scope: scope)
+        }
+        #endif
         var needsCurrent = false
         do {
             if let previous = try await keyring.currentEpoch(scope: scope), epoch < previous {

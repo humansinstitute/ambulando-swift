@@ -84,6 +84,45 @@ final class WorkspaceVaultStorageTests: XCTestCase {
 
 #if os(macOS)
 extension SyncEncryptedChatTests {
+    func testFailedCurrentRecoveryRejectsDisabledProbeAcrossRestart() async throws {
+        let dir = temporaryDirectory("failed-current")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = FakeEncryptedTower()
+        server.epoch = 2 // Only the historical key is delivered.
+        let (h, scope) = try await harness(server)
+        let client = TowerClient(origin: try TowerOrigin(h.connection.origin), transport: h.transport, signer: h.identity)
+        let wrapping = SyntheticWrappingKeyStore(loginKey: Data(repeating: 97, count: 32),
+            status: .loginKeychainOnly(bundleIdentifier: "fixture", reason: "test"))
+        func launch() -> SyncEncryption {
+            let vault = MacIdentityVaultStore(vaultURL: dir.appendingPathComponent("vault.json"),
+                bundleIdentifier: "fixture", vaultSecretService: "personal", sessionService: "session",
+                backgroundReadService: "reader", wrappingKeys: wrapping).vault
+            let reader = SyntheticLegacyKeychainReader()
+            reader.setOverride(WorkspaceVaultStorage.keys, scope.prefix + "|current", result: .interactionDenied(errSecAuthFailed))
+            let keys = WorkspaceVaultStorage(service: WorkspaceVaultStorage.keys, vault: vault, reader: reader)
+            return SyncEncryption(keyring: WorkspaceKeyring(storage: keys),
+                flagStorage: WorkspaceVaultStorage(service: WorkspaceVaultStorage.flags, vault: vault, reader: reader))
+        }
+        let sync = launch()
+        do {
+            _ = try await sync.refresh(client: client, workspaceId: Fixtures.workspaceId, appNpub: Fixtures.appNpub,
+                                       identity: h.identity, signerNpub: TestKeys.npub)
+            XCTFail("Missing current delivery accepted")
+        } catch is LegacyWorkspaceKeyDenied { }
+
+        h.transport.setHandler { _ in (200, ["enabled": false]) }
+        for restarted in [false, true] {
+            let session = restarted ? launch() : sync
+            do {
+                _ = try await session.probe(client: client, workspaceId: Fixtures.workspaceId, appNpub: Fixtures.appNpub,
+                                            identity: h.identity, signerNpub: TestKeys.npub)
+                XCTFail("Disabled probe accepted, restarted=\(restarted)")
+            } catch SyncEncryptionError.checking { }
+            let gated = await session.isEncrypted(scope)
+            XCTAssertTrue(gated, "restarted=\(restarted)")
+        }
+    }
+
     func testDeniedLegacyEpochQueuesUntilVerifiedDelivery() async throws {
         let dir = temporaryDirectory("workspace-outbox")
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -290,6 +290,8 @@ each wrapped by a single device-only random 256-bit key:
     If an ad-hoc upgrade loses silent access to old workspace items, reconnect with the same identity.
     Background sync can import a server delivery after authenticating it for the recipient, workspace
     and epoch. An inaccessible current-epoch marker requires a verified delivery for the current epoch.
+    Mac remembers encrypted mode before attempting recovery. If recovery fails, a later disabled
+    response cannot enable plaintext writes, even after a restart.
     The app leaves legacy items and existing vault keys intact. If a delivery is missing, ask a key
     holder to deliver keys from a device that retains the missing epoch. Pending writes stay queued.
     Preserve the vault and its wrapping key. A missing wrapping key or damaged slot blocks recovery. See [agent recovery](mac-local-agent.md#helper-vault-recovery).
