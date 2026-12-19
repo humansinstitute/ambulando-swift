@@ -136,7 +136,9 @@ extension TowerAPI {
     /// caller to rebase. With a lineage file the save is a version on `baseVersionId`; a stale base is a `.conflict`.
     public func saveTextEdit(workspaceId: String, appNpub: String, channelId: String, origin: (messageId: String, storageObjectId: String, filename: String),
                              lineage: TextLineage?, baseVersionId: String?, bytes: Data, filename: String, clientMutationId: String,
-                             prepared: PreparedObject? = nil, metadata: JSONValue = .object([]), onPrepared: @Sendable (PreparedObject) async throws -> Void = { _ in }) async throws -> TextSaveOutcome {
+                             prepared: PreparedObject? = nil, metadata: JSONValue = .object([]),
+                             resolveGoal: (@Sendable (String) async throws -> GoalDocument)? = nil,
+                             onPrepared: @Sendable (PreparedObject) async throws -> Void = { _ in }) async throws -> TextSaveOutcome {
         let objectId = try await store(workspaceId: workspaceId, appNpub: appNpub, bytes: bytes, contentType: textAttachmentContentType,
                                        fileName: filename, prepared: prepared, allowReplacingMissingPrepared: false, onPrepared: onPrepared)
         if let lineage {
@@ -172,7 +174,7 @@ extension TowerAPI {
         guard metadata.isObject else { throw TextVersionError.malformed }
         var meta = metadata.setting(GoalAssociation.key, nil).setting("source_thread_id", nil)
         if let threadId = source?.threadId {
-            let inherited = try await threadGoalMetadata(workspaceId: workspaceId, appNpub: appNpub, threadId: threadId, expectedChannelId: channelId)
+            let inherited = try await threadGoalMetadata(workspaceId: workspaceId, appNpub: appNpub, threadId: threadId, expectedChannelId: channelId, resolveGoal: resolveGoal)
             if let reference = inherited[GoalAssociation.key] { meta = meta.setting(GoalAssociation.key, reference) }
             meta = meta.setting("source_thread_id", .string(threadId))
         }

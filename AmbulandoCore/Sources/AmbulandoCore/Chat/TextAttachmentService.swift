@@ -133,7 +133,7 @@ public struct TextAttachmentService: Sendable {
             try await api.saveTextEdit(workspaceId: workspaceId, appNpub: appNpub, channelId: intent.channelId,
                 origin: (intent.messageId, intent.originStorageObjectId, intent.originFilename), lineage: intent.lineage,
                 baseVersionId: intent.baseVersionId, bytes: intent.bytes, filename: intent.filename,
-                clientMutationId: intent.mutationId, prepared: intent.prepared, onPrepared: { prepared in
+                clientMutationId: intent.mutationId, prepared: intent.prepared, resolveGoal: self.resolveGoal, onPrepared: { prepared in
                     var next = intent; next.prepared = prepared
                     try await journal.save(next)
                 })
@@ -172,6 +172,10 @@ public struct TextAttachmentService: Sendable {
         return outcome
     }
 
+    private func resolveGoal(_ id: String) async throws -> GoalDocument {
+        try await sync.goals(connection, workspace).resolveReference(id)
+    }
+
     // MARK: Saving
 
     /// Saves an edit as a new version; `prepared` resumes an interrupted upload of the same bytes.
@@ -183,7 +187,7 @@ public struct TextAttachmentService: Sendable {
         let outcome = try await run("save:\(mutationId)") {
             try await $0.saveTextEdit(workspaceId: workspaceId, appNpub: appNpub, channelId: message.channelId, origin: origin, lineage: lineage,
                                       baseVersionId: baseVersionId, bytes: bytes, filename: filename, clientMutationId: mutationId,
-                                      prepared: prepared, onPrepared: onPrepared)
+                                      prepared: prepared, resolveGoal: self.resolveGoal, onPrepared: onPrepared)
         }
         if case .saved(_, let version?) = outcome { remember(bytes, objectId: version.storageObjectId) }
         return outcome

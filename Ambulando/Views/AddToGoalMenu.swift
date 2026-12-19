@@ -31,23 +31,7 @@ struct AddToGoalMenu: View {
         let goals = model.goalsModel(for: source.workspace)
         if let goals, goals.channel != nil {
             let mine = goals.goals(linking: source.type, recordId: source.recordId)
-            Menu {
-                let open = goals.goals.filter { $0.goal.status != .archived }
-                if open.isEmpty { Text("No goals yet") }
-                ForEach(open) { doc in
-                    let linked = doc.goal.links.contains { $0.type == source.type && $0.recordId == source.recordId.lowercased() }
-                    Button {
-                        Task {
-                            let edit: GoalEdit = linked ? .unlink(source.type, recordId: source.recordId)
-                                : .link(GoalLink(type: source.type, recordId: source.recordId, channelId: source.channelId))
-                            do { try await goals.edit(doc.id, edit) } catch { self.error = GoalsModel.message(error); await goals.reload(doc.id) }
-                        }
-                    } label: { Label(doc.goal.name, systemImage: linked ? "checkmark" : "target") }
-                }
-            } label: {
-                Image(systemName: mine.isEmpty ? "target" : "target").foregroundStyle(mine.isEmpty ? Amb.primaryText : Amb.success)
-            }
-            .menuIndicator(.hidden).fixedSize()
+            selector(goals, mine)
             .accessibilityLabel(mine.isEmpty ? "Add to goal" : "In \(mine.count) goal\(mine.count == 1 ? "" : "s")")
             .accessibilityIdentifier("goal.add")
             .help(mine.isEmpty ? "Add to goal" : "In goal: " + mine.map(\.goal.name).joined(separator: ", "))
@@ -57,6 +41,41 @@ struct AddToGoalMenu: View {
             } message: { Text(error ?? "") }
         } else if let goals, !goals.loaded {
             Color.clear.frame(width: 0, height: 0).task(id: model.selectedWorkspaceBoundary) { await goals.refresh() }
+        }
+    }
+
+    @ViewBuilder private func selector(_ goals: GoalsModel, _ mine: [GoalDocument]) -> some View {
+        let open = goals.goals.filter { $0.goal.status != .archived }
+        let linkedIDs = Set(mine.map(\.id))
+        #if os(macOS)
+        let rows: [GoalChoice] = open.goalChoices.map { row in
+            let title = linkedIDs.contains(row.id) ? "✓ " + row.label : row.label
+            return GoalChoice(id: row.id, label: title)
+        }
+        GoalSearchButton(title: "Add to goal", rows: rows, icon: "target") { id in
+            toggle(goals, id, linkedIDs.contains(id))
+        }.labelStyle(.iconOnly).foregroundStyle(mine.isEmpty ? Amb.primaryText : Amb.success)
+        #else
+        Menu {
+            if open.isEmpty { Text("No goals yet") }
+            ForEach(open) { doc in
+                let linked = linkedIDs.contains(doc.id)
+                Button { toggle(goals, doc.id, linked) } label: {
+                    Label(doc.goal.name, systemImage: linked ? "checkmark" : "target")
+                }
+            }
+        } label: {
+            Image(systemName: "target").foregroundStyle(mine.isEmpty ? Amb.primaryText : Amb.success)
+        }.menuIndicator(.hidden).fixedSize()
+        #endif
+    }
+
+    private func toggle(_ goals: GoalsModel, _ id: String, _ linked: Bool) {
+        Task {
+            let edit: GoalEdit = linked ? .unlink(source.type, recordId: source.recordId)
+                : .link(GoalLink(type: source.type, recordId: source.recordId, channelId: source.channelId))
+            do { try await goals.edit(id, edit) }
+            catch { self.error = GoalsModel.message(error); await goals.reload(id) }
         }
     }
 }

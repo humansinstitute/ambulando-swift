@@ -5,7 +5,7 @@ import * as lib from '../../scripts/goals-lib.mjs';
 import {verifyLinkTarget} from '../../scripts/goals-ops.mjs';
 export const CURRENT_TABLES=['goals_authority','goals','goal_checkpoints','goal_associations'];
 export function normalizedAt(tables,id) {
- const parent=tables.goals.find(g=>g.id===id);if(!parent)throw new Error('Goal unavailable');
+ const parent=tables.goals.find(g=>g.id===id);if(!parent || parent.tombstoned_at!=null)throw new Error('Goal unavailable');
  return {goal:{...parent,goal_id:parent.id},checkpoints:tables.goal_checkpoints.filter(c=>c.goal_id===id),associations:tables.goal_associations.filter(r=>r.goal_id===id)};
 }
 export function validateMarker(tables) {
@@ -17,6 +17,46 @@ export function decode(tables,id) {
  validateMarker(tables);
  const normalized=normalizedAt(tables,id);
  return {...normalized,goal:lib.parse(denormalize(normalized)),id,versionId:`sql:${normalized.goal.revision}`,revision:normalized.goal.revision};
+}
+function references(row) {
+ const goal=typeof row?.extensions==='string'?parseLossless(row.extensions):row?.extensions;
+ const tree=goal?.goal_tree_v1;
+ if(tree===undefined)return new Map();
+ const invalid=()=>{throw new Error('Invalid goal tree');};
+ if(!tree || typeof tree!=='object' || Array.isArray(tree) || 'successor_ids' in tree)invalid();
+ const refs=new Map();
+ for(const key of ['parent_ids','predecessor_ids']){
+  const ids=tree[key]===undefined?[]:tree[key];
+  if(!Array.isArray(ids) || new Set(ids).size!==ids.length)invalid();
+  for(const id of ids)refs.set(key+':'+id,id);
+ }
+ const map=tree.checkpoint_goal_ids===undefined?{}:tree.checkpoint_goal_ids;
+ if(!map || typeof map!=='object' || Array.isArray(map))invalid();
+ for(const [checkpoint,id] of Object.entries(map))refs.set('checkpoint:'+checkpoint,id);
+ return refs;
+}
+
+// Native batches support revision-checked updates. Touch each new endpoint once,
+// preserving its exact stored fields and snapshotting its children into history.
+export function guardTargets(tables,source,before,guarded=new Set()) {
+ const previous=references(before), added=new Set();
+ for(const [key,id] of references(source))if(previous.get(key)!==id)added.add(id);
+ const operations=[];
+ for(const id of added){
+  if(typeof id!=='string' || id===source.id || source.status==='archived')throw new Error('Invalid goal reference');
+  const {goal,checkpoints,associations}=normalizedAt(tables,id);
+  if(goal.channel_id!==source.channel_id || goal.workspace_id!==source.workspace_id || goal.status==='archived')
+   throw new Error('Goal unavailable');
+  const revision=Number(goal.revision);
+  if(revision<1 || !Number.isSafeInteger(revision+1))throw new Error('Invalid target revision');
+  if(guarded.has(id))continue;
+  guarded.add(id);
+  const data={updated_at:source.updated_at,updated_by_npub:source.updated_by_npub};
+  operations.push({kind:'update',table:'goals',id,expected_revision:revision,data});
+  operations.push(...insertOperations(historyRows({goals:[{...goal,...data,revision:revision+1}],
+   goal_checkpoints:checkpoints,goal_associations:associations})));
+ }
+ return operations;
 }
 /** Inject broker-signed request and a durable binding-scoped outbox; no private identity enters this module. */
 export function relationalClient({request,legacyClient,workspace,owner,app,channel,actor,pending}) {
@@ -51,11 +91,11 @@ export function relationalClient({request,legacyClient,workspace,owner,app,chann
   }
  }
  return {state,readSnapshot,
-  async list(){const s=await readSnapshot();return s? s.tables.goals.filter(g=>!g.tombstoned_at).map(g=>decode(s.tables,g.id)):null;},
+  async list(){const s=await readSnapshot();return s? s.tables.goals.filter(g=>g.tombstoned_at==null).map(g=>decode(s.tables,g.id)):null;},
   async read(id){const s=await readSnapshot();return s?decode(s.tables,id):null;},
   async create(goal){const initial=await readSnapshot();if(!initial)return null;const marker=validateMarker(initial.tables);await verify(null,goal);const id=randomUUID(),timestamp=new Date().toISOString();
    const n=normalizeContent(lib.encode(goal),{workspace_id:workspace,channel_id:channel,owner_npub:marker.owner_npub,goal_id:id});const rows=currentRows(n,{revision:1,timestamp,actor});
-   await send(insertOperations({...rows,...historyRows(rows)}));return {id,versionId:'sql:1',goal};},
+   await send([...insertOperations({...rows,...historyRows(rows)}),...guardTargets(initial.tables,rows.goals[0])]);return {id,versionId:'sql:1',goal};},
   async edit(id,edits){
    for(let attempt=0;attempt<4;attempt++) {
     const s=await readSnapshot();if(!s)return null;const current=decode(s.tables,id);
@@ -64,7 +104,7 @@ export function relationalClient({request,legacyClient,workspace,owner,app,chann
     const n=normalizeContent(lib.encode(next),{workspace_id:workspace,channel_id:channel,owner_npub:s.tables.goals.find(g=>g.id===id).owner_npub,goal_id:id});
     const after=currentRows(n,{revision:revision+1,timestamp:new Date().toISOString(),actor});after.goals[0].created_at=s.tables.goals.find(g=>g.id===id).created_at;
     const before=Object.fromEntries(['goals','goal_checkpoints','goal_associations'].map(t=>[t,s.tables[t].filter(r=>t==='goals'?r.id===id:r.goal_id===id)]));
-    try{await send(editOperations(before,after));return {id,versionId:`sql:${revision+1}`,goal:next,changed:true};}
+    try{await send([...editOperations(before,after),...guardTargets(s.tables,after.goals[0],before.goals[0])]);return {id,versionId:`sql:${revision+1}`,goal:next,changed:true};}
     catch(e){if(e.code!=='row_conflict'||attempt===3)throw e;}
    }
   }

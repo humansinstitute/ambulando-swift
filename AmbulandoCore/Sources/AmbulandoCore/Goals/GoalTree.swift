@@ -268,3 +268,83 @@ public struct GoalBoardLayout {
         return min(1, max(1, size.width - 24) / bounds.width, max(1, size.height - 24) / bounds.height)
     }
 }
+
+/// One rendered relationship. The target owns the reference to the source.
+public struct GoalBoardLink: Hashable, Sendable {
+    public let source, target: String
+    public let parent: Bool
+
+    public init(source: String, target: String, parent: Bool) {
+        self.source = source
+        self.target = target
+        self.parent = parent
+    }
+
+    /// Keep both old and new endpoints in the revision-checked batch, even
+    /// when a source only needs to attest that it hasn't been archived.
+    public func edits(in baseline: [GoalDocument], replacingWith next: Self?) throws -> [String: Goal] {
+        guard let first = baseline.first, first.storage == .relational,
+              Set(baseline.map(\.id)).count == baseline.count,
+              baseline.allSatisfy({ $0.storage == .relational && $0.file.channelId == first.file.channelId &&
+                  $0.file.workspaceId == first.file.workspaceId }) else {
+            throw GoalError.invalid("Links require a single relational Goals channel.")
+        }
+        let original = Dictionary(uniqueKeysWithValues: baseline.map { ($0.id, $0.goal) })
+        let graph = try GoalGraph(original)
+        let key = parent ? \GoalTree.parents : \GoalTree.predecessors
+        var ids: Set<String> = [source, target]
+        if let next {
+            guard next.parent == parent, next.source != next.target, next != self,
+                  graph.nodes[next.target]?[keyPath: key].contains(next.source) == false else {
+                throw GoalError.invalid("Choose a different link between two distinct goals.")
+            }
+            ids.formUnion([next.source, next.target])
+        }
+        guard ids.allSatisfy({ original[$0].map { $0.status != .archived } == true }),
+              var old = graph.nodes[target], old[keyPath: key].remove(source) != nil,
+              let goal = original[target] else { throw GoalError.conflict("This link is no longer editable.") }
+        var edits = original.filter { ids.contains($0.key) }
+        edits[target] = try old.applying(to: goal)
+        if let next, let value = edits[next.target] {
+            var tree = try GoalTree(value)
+            tree[keyPath: key].insert(next.source)
+            edits[next.target] = try tree.applying(to: value)
+        }
+        let changes = try graph.guardedChanges(edits, original: original)
+        guard changes.allSatisfy({ original[$0.key]?.status == $0.value.status }) else {
+            throw GoalError.invalid("Reopen completed work before changing these prerequisites.")
+        }
+        return edits
+    }
+}
+
+extension Goal {
+    func promotionTargets() throws -> Set<String> {
+        guard let map = extra[GoalTree.key]?["checkpoint_goal_ids"] else { return [] }
+        guard let pairs = map.objectValue else { throw GoalsRelationalRows.invalid }
+        return try Set(pairs.map {
+            guard let raw = $0.1.stringValue, let id = lowerUUID(raw) else { throw GoalsRelationalRows.invalid }
+            return id
+        })
+    }
+}
+
+public extension GoalDocument {
+    func validateDeletion(in channel: [GoalDocument]) throws {
+        guard storage == .relational, channel.contains(where: { $0.id == id && $0.versionId == versionId }),
+              channel.allSatisfy({ $0.file.workspaceId == file.workspaceId && $0.file.channelId == file.channelId && $0.storage == .relational })
+        else { throw GoalError.conflict("Delete requires a current relational goal. Refresh Goals and try again.") }
+        for row in channel {
+            let tree = try GoalTree(row.goal)
+            let promotions = try row.goal.promotionTargets()
+            if promotions.contains(id) || (row.id == id && !promotions.isEmpty) {
+                throw GoalError.invalid("A promoted checkpoint connects this goal to another goal. Keep it or archive it instead.")
+            }
+            let links = tree.parents.union(tree.predecessors)
+            let fileReference = (row.goal.links + row.goal.pinnedRefs).contains { $0.type == .file && $0.recordId == id }
+            if fileReference || links.contains(id) || (row.id == id && !links.isEmpty) {
+                throw GoalError.invalid("Unlink goal references, parents and prerequisites first. Check archived goals too.")
+            }
+        }
+    }
+}

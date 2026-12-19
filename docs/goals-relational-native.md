@@ -90,3 +90,26 @@ The importer records DNS UUIDv5 of `ambulando:whiteboard:v1:<workspace>:<channel
 as both the new goal ID and `goal_tree_v1.whiteboard_source_id`. It retains the original
 File and element IDs, supplied version and SHA-256, and board coordinates. Repeating the same import preserves subsequent edits.
 This is a one-time import. Later changes to already imported nodes require explicit edits.
+
+## Mac Goal Tree editing and deletion
+
+Tree and Split use the card detail route. The board interprets a short click
+on mouse-up with the same transform and path used to draw the card or link.
+When strokes overlap, choose the relationship before editing. Moving either
+endpoint stages one change against the opening revisions. Parent and
+prerequisite cycles are checked independently. The server checks write access
+on the whole batch, including endpoints whose content stays the same.
+
+Delete requires active relational storage and the current goal revision.
+Unlink parents, children and prerequisites first, including archived rows.
+A promoted checkpoint also blocks deletion. Archive remains reversible.
+Deletion records a timestamp on the goal and its new history revision.
+It reserves the UUID and retains checkpoints, associations and linked work.
+The current list and direct reference readers exclude retired goals. File
+storage does not support this operation.
+
+Link creation and deletion rely on participating writers checking the same
+goal revisions in one batch. A partial plan import that links an existing
+goal advances that endpoint's revision without changing its content.
+Previously installed writers that bypass these checks cannot be fenced by
+the client alone.

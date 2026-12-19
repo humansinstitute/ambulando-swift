@@ -59,7 +59,8 @@ extension MacThreadRegression {
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoBoardInputCheck") {
             try checkFilteredImport()
             try press(window, "goals.tree")
-            try await checkBoardInput(window)
+            try await checkBoardInput(window, model: model)
+            try await checkSplitLinks(window, model: model, tower: tower, workspace: workspace)
             return
         }
         let wide = layout()
@@ -222,6 +223,11 @@ extension MacThreadRegression {
             return GoalDocument(file: file, versionId: "1", goal: goal, storage: .relational)
         }
         let a = try row(false), b = try row(true)
+        let choices = [a, b].goalChoices
+        try require(Set(choices.map(\.label)).count == 2, "duplicate names have distinct labels")
+        try require(GoalSearchButton.matches(choices, "").count == 2 &&
+                    GoalSearchButton.matches(choices, String(b.id.prefix(8))).map(\.id) == [b.id] &&
+                    GoalSearchButton.matches(choices, "missing").isEmpty, "live suggestions, narrowing and empty state")
         let matches = [a, b].filter { GoalBoardFilter.completed.matches($0.id, goal: $0.goal, graph: nil) }
         func destination(_ id: String?, _ rows: [GoalDocument]) -> String? {
             GoalPlanImportView.destination(selected: id, matching: rows, filtered: true, workspace: workspace,
@@ -232,7 +238,56 @@ extension MacThreadRegression {
                     "filtered import only targets an explicitly selected matching goal")
     }
 
-    static func checkBoardInput(_ window: NSWindow) async throws {
+    static func checkSplitLinks(_ window: NSWindow, model: AppModel, tower: SampleGoalsTower, workspace: WorkspaceRecord) async throws {
+        guard let goals = model.goalsModel(for: workspace) else { throw Failure(description: "No sample goals") }
+        func seed(_ x: Double, _ predecessors: Set<String>) throws -> String {
+            let goal = Goal(name: "Swarming", description: "Split fixture")
+            var tree = try GoalTree(goal)
+            tree.x = x
+            tree.y = -600
+            tree.predecessors = predecessors
+            return tower.seed(try tree.applying(to: goal))
+        }
+        let a = try seed(-600, []), b = try seed(0, []), c = try seed(800, [a, b])
+        await goals.refresh()
+        let docs = goals.goals.filter { [a, b, c].contains($0.id) }
+        let split = PlanBoard(goals: goals, mode: "Split", filter: .all, docs: docs,
+                              selected: .constant(c), editing: .constant(nil)).environment(model)
+        window.contentView = NSHostingView(rootView: split)
+        try await Task.sleep(for: .milliseconds(700))
+        func findBoard(_ view: NSView) -> GoalBoardEventView? {
+            if let board = view as? GoalBoardEventView { return board }
+            return view.subviews.compactMap(findBoard).first
+        }
+        guard let root = window.contentView, let board = findBoard(root) else { throw Failure(description: "No split board") }
+        let event = BoardGestureEvent()
+        event.target = window
+        event.number = window.windowNumber
+        event.location = board.convert(CGPoint(x: board.bounds.midX + 88, y: board.bounds.midY - 30), to: nil)
+        NSApp.sendEvent(event)
+        try await Task.sleep(for: .milliseconds(350))
+        guard let points = board.centers?(), let left = points[b], let right = points[c], board.pan != .zero else {
+            throw Failure(description: "Split fixture did not transform")
+        }
+        let point = board.convert(CGPoint(x: (left.x + right.x) / 2, y: left.y + 4), to: nil)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            guard let click = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            else { throw Failure(description: "Cannot create split event") }
+            NSApp.sendEvent(click)
+        }
+        try await Task.sleep(for: .milliseconds(600))
+        guard let sheet = window.attachedSheet, findAll(sheet, "goals.link.choice").count == 2 else {
+            throw Failure(description: "Overlapping transformed links must open a chooser")
+        }
+        try press(sheet, "goals.link.choice")
+        try await Task.sleep(for: .milliseconds(400))
+        try require(find(sheet, "goals.link.remove") != nil, "chosen relationship opens link editor")
+        print("PASS Split transformed overlapping link click and editor")
+    }
+
+    static func checkBoardInput(_ window: NSWindow, model: AppModel) async throws {
         func findBoard(_ view: NSView) -> GoalBoardEventView? {
             if let board = view as? GoalBoardEventView { return board }
             for child in view.subviews {
@@ -256,7 +311,7 @@ extension MacThreadRegression {
             let pan = board.pan
             NSApp.sendEvent(event)
             try await Task.sleep(for: .milliseconds(250))
-            print("BOARD", kind.rawValue, precise, before, board.zoom, board.pan)
+            print("BOARD", kind.rawValue, precise, before, board.zoom, board.pan); fflush(stdout)
             try require(abs(board.zoom / before - factor) < 0.001, "board zoom factor")
             try require(abs(board.pan.width - (83 - (83 - pan.width) * factor)) < 0.01 &&
                         abs(board.pan.height - (-41 - (-41 - pan.height) * factor)) < 0.01, "board anchor")
@@ -276,7 +331,42 @@ extension MacThreadRegression {
             try await Task.sleep(for: .milliseconds(100))
         }
         try require(abs(board.pan.width - start.width - 60) < 1, "empty board pans by drag distance")
-        print("PASS Goal board wheel, precise scroll, magnify, pointer anchor and pan")
+        let line = PlanBoard.edgePath(.zero, CGPoint(x: 400, y: 0), false)
+        let curve = PlanBoard.edgePath(.zero, CGPoint(x: 400, y: 0), true)
+        for zoom: CGFloat in [0.25, 1, 3] {
+            let stroke = StrokeStyle(lineWidth: 14 / zoom, lineCap: .round, lineJoin: .round)
+            try require(line.strokedPath(stroke).contains(CGPoint(x: 250, y: 49 + 6 / zoom)), "six point hit")
+            try require(!line.strokedPath(stroke).contains(CGPoint(x: 250, y: 49 + 9 / zoom)), "nine point miss")
+            try require(curve.strokedPath(stroke).contains(CGPoint(x: 266, y: 75.4)), "quadratic parent hit")
+        }
+        guard let (id, center) = board.centers?().first(where: { board.visibleRect.contains($0.value) }) else {
+            throw Failure(description: "No visible goal to click")
+        }
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) throws {
+            guard let event = NSEvent.mouseEvent(with: type, location: board.convert(point, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            else { throw Failure(description: "Cannot create click event") }
+            NSApp.sendEvent(event)
+        }
+        try mouse(.leftMouseDown, center)
+        try mouse(.leftMouseDragged, CGPoint(x: center.x + 25, y: center.y))
+        try mouse(.leftMouseUp, center)
+        try await Task.sleep(for: .milliseconds(200))
+        try require(find(window, "goal.detail") == nil, "returning drag never opens a goal")
+        let previousZoom = board.zoom, previousPan = board.pan
+        try mouse(.leftMouseDown, center)
+        try mouse(.leftMouseUp, center)
+        try await Task.sleep(for: .milliseconds(900))
+        guard case .goal(_, let opened) = model.deckPath.last, opened == id else {
+            throw Failure(description: "Single click did not open the indicated goal")
+        }
+        model.deckPath.removeLast()
+        try await Task.sleep(for: .milliseconds(900))
+        guard let current = findBoard(root), current.zoom == previousZoom, current.pan == previousPan else {
+            throw Failure(description: "Board viewport changed after returning")
+        }
+        print("PASS Goal board zoom, pan, link geometry, drag suppression, single click and viewport return")
     }
 }
 #endif

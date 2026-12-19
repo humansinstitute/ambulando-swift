@@ -10,7 +10,6 @@ struct PlanInspector: View {
     let close: () -> Void
     @State private var baseline: [GoalDocument] = []
     @State private var drafts = [Draft]()
-    @State private var linkSearch = ""
     @State private var newName = ""
     @State private var busy = false
     @State private var error: String?
@@ -80,8 +79,6 @@ struct PlanInspector: View {
                             }
                         }.disabled(drafts.count > baseline.count || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Text("Adding a goal saves this plan and its links together.").font(.caption).foregroundStyle(.secondary)
-                        TextField("Search goals to link", text: $linkSearch)
-                            .help("Filters the Link existing menus by goal or adjacent goal name")
                         ForEach(Relation.allCases, id: \.self) { relation in
                             section(relation, current)
                         }
@@ -106,20 +103,46 @@ struct PlanInspector: View {
         return parts.joined(separator: " → ") + " · " + String(draft.id.prefix(6))
     }
 
+    private func forbiddenIDs(_ relation: Relation, _ current: Draft) -> Set<String> {
+        // Walk once in the reverse direction to exclude cycle-producing candidates.
+        var neighbors = [String: Set<String>]()
+        for draft in drafts {
+            for id in relation.hierarchy ? draft.tree.parents : draft.tree.predecessors {
+                if relation.reverse { neighbors[draft.id, default: []].insert(id) }
+                else { neighbors[id, default: []].insert(draft.id) }
+            }
+        }
+        var stack = [current.id], forbidden = Set<String>()
+        while let id = stack.popLast() {
+            if forbidden.insert(id).inserted { stack.append(contentsOf: neighbors[id] ?? []) }
+        }
+        return forbidden
+    }
+
+    private var promotionChoices: [GoalChoice] {
+        guard let current = drafts.first else { return [] }
+        let blocked = forbiddenIDs(.predecessor, current).union(forbiddenIDs(.child, current))
+        return drafts.dropFirst().compactMap { draft in
+            guard !blocked.contains(draft.id), current.tree.phase != .done || draft.tree.phase == .done else { return nil }
+            return GoalChoice(id: draft.id, label: linkTitle(draft))
+        }
+    }
+
     private func section(_ relation: Relation, _ current: Draft) -> some View {
+        let forbidden = forbiddenIDs(relation, current)
         let candidates = drafts.dropFirst().filter {
-            !relation.connected(current, $0) && (linkSearch.isEmpty || linkTitle($0).localizedCaseInsensitiveContains(linkSearch))
+            !relation.connected(current, $0) && !forbidden.contains($0.id) &&
+            (relation != .predecessor || current.tree.phase != .done || $0.tree.phase == .done) &&
+            (relation != .dependant || $0.tree.phase != .done || current.tree.phase == .done)
         }
         return VStack(alignment: .leading, spacing: 6) {
             Divider()
             HStack {
                 Text(relation == .child ? "Children" : relation.rawValue.capitalized + "s").font(.headline)
                 Spacer()
-                Menu("Link existing") {
-                    ForEach(candidates) { other in
-                        Button(linkTitle(other)) { link(other.id, relation, true); linkSearch = "" }
-                    }
-                }.fixedSize().disabled(candidates.isEmpty)
+                GoalSearchButton(title: "Link existing", rows: candidates.map { GoalChoice(id: $0.id, label: linkTitle($0)) }) {
+                    link($0, relation, true)
+                }.fixedSize()
             }
             ForEach(drafts.dropFirst().filter { relation.connected(current, $0) }) { other in
                 HStack {
@@ -155,16 +178,8 @@ struct PlanInspector: View {
                         TextField("Details", text: optional(item.description), axis: .vertical)
                         Toggle("Reached", isOn: item.reached)
                         if draft.wrappedValue.id == doc.id {
-                            Menu("Promote to predecessor") {
-                                Button("Create from checkpoint") { promote(item.wrappedValue.id) }
-                                Section("Reuse existing goal") {
-                                    ForEach(drafts.dropFirst()) { other in
-                                        Button(other.goal.name + " · " + other.id.prefix(8)) {
-                                            promote(item.wrappedValue.id, existingID: other.id)
-                                        }
-                                    }
-                                }
-                            }
+                            Button("Create from checkpoint") { promote(item.wrappedValue.id) }
+                            GoalSearchButton(title: "Reuse existing goal", rows: promotionChoices) { promote(item.wrappedValue.id, existingID: $0) }
                             Text("Stages a child goal and a prerequisite. The original checkpoint stays in history.").font(.caption)
                         }
                     }
@@ -244,6 +259,15 @@ struct PlanInspector: View {
                 }
             }
             guard !changes.isEmpty else { return }
+            // A chip edit must guard both opening revisions, including removals.
+            for (row, draft) in zip(baseline, drafts) {
+                let old = try GoalTree(row.goal)
+                let endpoints = old.parents.symmetricDifference(draft.tree.parents)
+                    .union(old.predecessors.symmetricDifference(draft.tree.predecessors))
+                for endpoint in baseline where endpoints.contains(endpoint.id) && changes[endpoint.id] == nil {
+                    changes[endpoint.id] = endpoint.goal
+                }
+            }
             // Even a reverse link guards the selected goal at its opening revision.
             if let root = baseline.first, changes[root.id] == nil {
                 changes[root.id] = root.goal

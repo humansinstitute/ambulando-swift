@@ -65,8 +65,10 @@ public struct GoalsService: Sendable {
 
     public func read(_ fileId: String) async throws -> GoalDocument {
         do {
+            let epoch = try await cache?.epoch()
             let document = try await resolveReference(fileId)
-            await remember(document)
+            if let epoch, try await cache?.epoch() != epoch { throw CancellationError() }
+            await remember(document, epoch: epoch)
             return document
         } catch {
             if CachedContentFailure.invalidates(error), let cache { try? await cache.store.writer.invalidateLocalContent(workspace: workspaceId, record: fileId) }
@@ -160,6 +162,13 @@ public struct GoalsService: Sendable {
     /// Primary discussion references are independently ACL checked. They need not belong to this viewer's personal home.
     /// A denied read stays 403 so callers may propagate only the already-readable thread's identity reference.
     public func resolveReference(_ id: String) async throws -> GoalDocument {
+        let epoch = try await cache?.epoch()
+        let document = try await resolveCurrentReference(id)
+        if let epoch, try await cache?.epoch() != epoch { throw CancellationError() }
+        return document
+    }
+
+    private func resolveCurrentReference(_ id: String) async throws -> GoalDocument {
         var resolved: GoalsRelationalRepository?
         if let workspaceOwner {
             do { resolved = try await GoalsRelationalRepository.resolve(api: api, workspaceId: workspaceId, workspaceOwner: workspaceOwner, appNpub: appNpub, id: id) }
@@ -168,8 +177,12 @@ public struct GoalsService: Sendable {
             }
         }
         if let repository = resolved {
-            guard let snapshot = try await repository.snapshot(),
-                  let document = try snapshot.documents(workspaceId: workspaceId, channelId: repository.channelId, owner: repository.owner).first(where: { $0.id == id }) else {
+            guard let snapshot = try await repository.snapshot() else { throw GoalsRelationalRows.invalid }
+            if let row = snapshot.tables["goals"]?.first(where: { $0["id"] == .string(id) }),
+               row["tombstoned_at"]?.stringValue != nil {
+                throw TowerError.http(status: 404, code: "goal_retired", stage: "Goal reference")
+            }
+            guard let document = try snapshot.documents(workspaceId: workspaceId, channelId: repository.channelId, owner: repository.owner).first(where: { $0.id == id }) else {
                 throw TowerError.http(status: 404, code: "goal_not_found", stage: "Goal reference")
             }
             return document
@@ -185,9 +198,22 @@ public struct GoalsService: Sendable {
         return try await api.readGoal(workspaceId: workspaceId, appNpub: appNpub, file: file)
     }
 
+    public func deleteGoal(_ document: GoalDocument) async throws {
+        try await mutations.run {
+            try await requireSigner()
+            guard document.storage == .relational, document.file.workspaceId == workspaceId,
+                  let (repository, snapshot) = try await referenceRepository(document.id),
+                  repository.channelId == document.file.channelId else {
+                throw GoalError.invalid("Delete requires active relational storage.")
+            }
+            _ = try await repository.saveBatch([document.id: document.goal], before: snapshot, actor: viewer, deleting: document)
+        }
+    }
+
     public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String, requireFullBaseline: Bool = false) async throws -> [GoalDocument] {
         try await mutations.run {
             try await requireSigner()
+            let epoch = try await cache?.epoch()
             let source: (GoalsRelationalRepository, GoalsRelationalRepository.Snapshot)?
             if let known = baseline.first(where: { $0.file.channelId == channelId && $0.storage == .relational }) {
                 source = try await referenceRepository(known.id)
@@ -215,7 +241,7 @@ public struct GoalsService: Sendable {
             if var local = await cached(), case .ready(let channel, _) = local.space, channel.id == channelId {
                 let ids = Set(saved.map(\.id))
                 local.goals = (local.goals.filter { !ids.contains($0.id) } + saved).sorted(by: Self.order)
-                await remember(local, storage: .relational)
+                await remember(local, epoch: epoch, storage: .relational)
             }
             return saved
         }
@@ -226,15 +252,16 @@ public struct GoalsService: Sendable {
     }
 
     private func performCreate(_ goal: Goal, channelId: String) async throws -> GoalDocument {
+        let epoch = try await cache?.epoch()
         try await requireSigner()
         if let (repository, current) = try await relational(channelId: channelId) {
             try await verifyAddedReferences(before: Goal(name: "", description: ""), after: goal)
             let document = try await repository.save(goal: goal, id: UUID().uuidString.lowercased(), before: current, actor: viewer)
-            await remember(document); return document
+            await remember(document, epoch: epoch); return document
         }
         guard goal.extra[GoalTree.key] == nil else { throw GoalError.invalid("Goal Tree requires active relational storage.") }
         let document = try await api.createGoal(workspaceId: workspaceId, appNpub: appNpub, channelId: channelId, goal: goal)
-        await remember(document); return document
+        await remember(document, epoch: epoch); return document
     }
 
     public func edit(_ fileId: String, _ edits: [GoalEdit]) async throws -> GoalDocument {
@@ -242,6 +269,7 @@ public struct GoalsService: Sendable {
     }
 
     private func performEdit(_ fileId: String, _ edits: [GoalEdit]) async throws -> GoalDocument {
+        let epoch = try await cache?.epoch()
         try await requireSigner()
         if let (repository, current) = try await referenceRepository(fileId) {
             guard let head = try current.documents(workspaceId: workspaceId, channelId: repository.channelId, owner: repository.owner).first(where: { $0.id == fileId }) else {
@@ -251,7 +279,7 @@ public struct GoalsService: Sendable {
             if next == head.goal { return head }
             try await verifyAddedReferences(before: head.goal, after: next)
             let document = try await repository.save(goal: next, id: fileId, before: current, actor: viewer)
-            await remember(document); return document
+            await remember(document, epoch: epoch); return document
         }
         let signer = viewer, identity = identity
         var transport = api.goalTransport(workspaceId: workspaceId, appNpub: appNpub, requireSigner: {
@@ -259,11 +287,12 @@ public struct GoalsService: Sendable {
         })
         transport.read = { try await self.resolveReference($0) }
         let document = try await GoalEditor.edit(transport, fileId: fileId, edits: edits)
-        await remember(document); return document
+        await remember(document, epoch: epoch); return document
     }
 
     /// Saves a focus move write by write; see `GoalEditor.move`.
     public func move(_ writes: [GoalFocus.Write]) async throws -> [GoalDocument] {
+        let epoch = try await cache?.epoch()
         try await requireSigner()
         if try await personalRelational() != nil {
             var saved: [GoalDocument] = []
@@ -279,9 +308,9 @@ public struct GoalsService: Sendable {
         })
         do {
             let documents = try await GoalEditor.move(transport, writes: writes)
-            for document in documents { await remember(document) }; return documents
+            for document in documents { await remember(document, epoch: epoch) }; return documents
         } catch let failure as GoalFocusMoveFailed {
-            for document in failure.saved { await remember(document) }
+            for document in failure.saved { await remember(document, epoch: epoch) }
             throw failure
         }
     }

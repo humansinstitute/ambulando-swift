@@ -80,9 +80,9 @@ extension GoalsService {
         }
     }
 
-    public func remember(_ document: GoalDocument) async {
+    public func remember(_ document: GoalDocument, epoch: String? = nil) async {
         guard var snapshot = await cached(), case .ready(let channel, _) = snapshot.space, document.file.channelId == channel.id else { return }
         snapshot.goals = (snapshot.goals.filter { $0.id != document.id } + [document]).sorted(by: Self.order)
-        await remember(snapshot, storage: document.storage)
+        await remember(snapshot, epoch: epoch, storage: document.storage)
     }
 }

@@ -313,7 +313,7 @@ import Testing
 }
 
 extension GoalsRelationalTests {
-    @Test func partialImportDoesNotRewritePriorGoals() async throws {
+    @Test func partialImportGuardsExistingEndpointWithoutChangingItsContent() async throws {
         let fixture = try Fixture(), identity = try await makeIdentity()
         let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
             transport: StubTransport { try fixture.handle($0) }, signer: identity))
@@ -327,7 +327,10 @@ extension GoalsRelationalTests {
         let docs = try fresh.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
         let partial = try GoalPlanImport.preview(data: data, baseline: docs, workspaceId: Self.workspace, channelId: Self.channel)
         let saved = try await repository.saveBatch(partial.edits, before: fresh, actor: TestKeys.npub, importOnly: true)
-        #expect(saved.count == 1 && fixture.tables["goal_history"]?.count == 2)
+        let endpoint = try #require(docs.first { $0.goal.name == "Build" })
+        let touched = try #require(saved.first { $0.id == endpoint.id })
+        #expect(touched.goal == endpoint.goal && touched.versionId == "2")
+        #expect(saved.count == 2 && fixture.tables["goal_history"]?.count == 3)
         #expect(fixture.commits == 2)
     }
 
@@ -511,5 +514,168 @@ extension GoalsRelationalTests {
         }
         #expect(denied.recorded.filter { $0.url!.path.hasSuffix("/batch") }.count == 1)
         #expect(fixture.commits == 1 && fixture.fileWrites == 0)
+    }
+}
+
+extension GoalsRelationalTests {
+    @Test func deleteRetriesWithHistoryAndBlocksStaleLinkedCreation() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repo = Self.repository(api)
+        let before = try #require(try await repo.snapshot())
+        let doc = try #require(try before.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub).first)
+        fixture.loseResponse()
+        let retired = try await repo.saveBatch([doc.id: doc.goal], before: before, actor: TestKeys.npub, deleting: doc)
+        #expect(retired.isEmpty && fixture.commits == 1 && fixture.batchAttempts == 2)
+        let stamp = fixture.tables["goals"]?.first?["tombstoned_at"]
+        #expect(stamp?.stringValue != nil && fixture.tables["goal_history"]?.first?["tombstoned_at"] == stamp)
+        #expect(fixture.tables["goal_associations"]?.count == 2 && fixture.tables["goal_checkpoint_history"]?.count == 2)
+        await #expect(throws: TowerError.self) {
+            try await GoalsRelationalRepository.resolve(api: api, workspaceId: Self.workspace,
+                workspaceOwner: repo.workspaceOwner, appNpub: repo.appNpub, id: doc.id)
+        }
+        let child = Goal(name: "Late", description: "Child")
+        var tree = try GoalTree(child)
+        tree.parents = [doc.id]
+        let late = try tree.applying(to: child)
+        await #expect(throws: GoalError.self) {
+            try await repo.saveBatch([UUID().uuidString.lowercased(): late], before: before, actor: TestKeys.npub)
+        }
+        #expect(fixture.commits == 1 && fixture.tables["goals"]?.count == 1)
+    }
+
+    @Test func moveEitherEndpointAndProtectArchivedAndPromotedReferences() throws {
+        let ids = (0..<4).map { _ in UUID().uuidString.lowercased() }
+        func doc(_ i: Int, _ goal: Goal) throws -> GoalDocument {
+            let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: ["workspace_id": Self.workspace,
+                "channel_id": Self.channel, "id": ids[i]]))
+            return GoalDocument(file: file, versionId: "1", goal: goal, storage: .relational)
+        }
+        let base = Goal(name: "Swarming", description: "Stage")
+        for parent in [true, false] {
+            let key = parent ? \GoalTree.parents : \GoalTree.predecessors
+            var tree = try GoalTree(base)
+            tree[keyPath: key] = [ids[0], ids[2]]
+            var rows = try [doc(0, base), doc(1, tree.applying(to: base)), doc(2, base), doc(3, base)]
+            func edge(_ a: Int, _ b: Int) -> GoalBoardLink { .init(source: ids[a], target: ids[b], parent: parent) }
+            let link = edge(0, 1)
+            let moved = try link.edits(in: rows, replacingWith: edge(0, 3))
+            #expect(try GoalTree(moved[ids[1]]!)[keyPath: key] == [ids[2]])
+            #expect(try GoalTree(moved[ids[3]]!)[keyPath: key] == [ids[0]])
+            let changed = try link.edits(in: rows, replacingWith: edge(3, 1))
+            #expect(try GoalTree(changed[ids[1]]!)[keyPath: key] == [ids[2], ids[3]])
+            #expect(throws: GoalError.self) { try link.edits(in: rows, replacingWith: edge(2, 1)) }
+            #expect(throws: GoalError.self) { try link.edits(in: rows, replacingWith: edge(1, 1)) }
+            #expect(throws: GoalError.self) { try link.edits(in: rows, replacingWith: edge(1, 2)) }
+            var archived = rows[1].goal
+            archived.status = .archived
+            rows[1] = try doc(1, archived)
+            #expect(throws: GoalError.self) { try rows[0].validateDeletion(in: rows) }
+            #expect(throws: GoalError.self) { try link.edits(in: rows, replacingWith: nil) }
+            archived.extra = .object([(GoalTree.key, .object([("checkpoint_goal_ids", .object([("old", .string(ids[0]))]))]))])
+            rows[1] = try doc(1, archived)
+            #expect(throws: GoalError.self) { try rows[0].validateDeletion(in: rows) }
+        }
+    }
+}
+
+extension GoalsRelationalTests {
+    private struct LateRead: HTTPTransport {
+        let stale: StubTransport
+        let retire: @Sendable () async throws -> Void
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let response = try await stale.send(request)
+            if request.url?.path.hasSuffix("/read") == true { try await retire() }
+            return response
+        }
+    }
+
+    @Test(arguments: [true, false]) func deletionOvertakesDirectReadAndSurvivesRestart(reference: Bool) async throws {
+        let current = try Fixture(), old = try Fixture(), identity = try await makeIdentity()
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = ConnectionRecord(origin: try TowerOrigin("https://tower.example"), signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
+        let workspace = WorkspaceRecord(id: Self.workspace, appNpub: Fixtures.appNpub, label: "Goals", slug: nil, towerBaseURL: nil, role: "owner", ownerNpub: TestKeys.npub, raw: Data())
+        func service(_ transport: any HTTPTransport) throws -> GoalsService {
+            try WorkspaceSync(store: LocalStore(directory: dir), engine: SyncEngine(), identity: identity, transport: transport).goals(connection, workspace)
+        }
+        let live = try service(StubTransport { try current.handle($0) })
+        let loaded = try await live.load()
+        let document = try #require(loaded.goals.first)
+        let epoch = try await live.cache?.epoch()
+        let delayed = try service(LateRead(stale: StubTransport { try old.handle($0) }, retire: {
+            try await live.deleteGoal(document)
+        }))
+        await #expect(throws: CancellationError.self) {
+            if reference { _ = try await delayed.resolveReference(Self.id) }
+            else { _ = try await delayed.read(Self.id) }
+        }
+        await delayed.remember(document, epoch: epoch)
+        let reopened = try service(StubTransport { _ in throw URLError(.notConnectedToInternet) })
+        #expect(await reopened.cached()?.goals.isEmpty == true)
+        #expect(current.commits == 1)
+    }
+}
+
+extension GoalsRelationalTests {
+    @Test func linkCreationBeatsStaleDeleteAndDeniedMoveIsAtomic() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repo = Self.repository(api)
+        let before = try #require(try await repo.snapshot())
+        let old = try #require(try before.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub).first)
+        let left = UUID().uuidString.lowercased(), right = UUID().uuidString.lowercased()
+        let goal = Goal(name: "Swarming", description: "Test")
+        var tree = try GoalTree(goal)
+        tree.predecessors = [old.id]
+        let rows = try await repo.saveBatch([left: tree.applying(to: goal), right: goal], before: before, actor: TestKeys.npub)
+        await #expect(throws: GoalError.self) {
+            try await repo.saveBatch([old.id: old.goal], before: before, actor: TestKeys.npub, deleting: old)
+        }
+        let link = GoalBoardLink(source: old.id, target: left, parent: false)
+        let edits = try link.edits(in: rows, replacingWith: GoalBoardLink(source: old.id, target: right, parent: false))
+        let head = try #require(try await repo.snapshot())
+        let denied = Self.repository(TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { _ in (403, ["code": "permission_denied"]) }, signer: identity)))
+        await #expect(throws: TowerError.self) { try await denied.saveBatch(edits, before: head, actor: TestKeys.npub) }
+        #expect(fixture.commits == 1)
+        let moved = try await repo.saveBatch(edits, before: head, actor: TestKeys.npub)
+        let byID = Dictionary(uniqueKeysWithValues: moved.map { ($0.id, $0.goal) })
+        #expect(try GoalTree(byID[left]!).predecessors.isEmpty)
+        #expect(try GoalTree(byID[right]!).predecessors == [old.id])
+        #expect(fixture.commits == 2)
+    }
+}
+
+extension GoalsRelationalTests {
+    @Test func lostDeleteReceiptRetiresCachedCopiesOnReplay() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity(), dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let connection = ConnectionRecord(origin: try TowerOrigin("https://tower.example"), signerNpub: TestKeys.npub, towerNpub: TestKeys.npub)
+        let workspace = WorkspaceRecord(id: Self.workspace, appNpub: Fixtures.appNpub, label: "Goals", slug: nil, towerBaseURL: nil, role: "owner", ownerNpub: TestKeys.npub, raw: Data())
+        let transport = StubTransport { try fixture.handle($0) }
+        func service() throws -> GoalsService {
+            try WorkspaceSync(store: LocalStore(directory: dir), engine: SyncEngine(), identity: identity, transport: transport).goals(connection, workspace)
+        }
+        let first = try service()
+        let loaded = try await first.load()
+        let document = try #require(loaded.goals.first)
+        await first.rememberWorkspace(loaded, epoch: try await first.cache?.epoch(), scopeByChannel: [:])
+        fixture.dropResponses(2)
+        await #expect(throws: (any Error).self) { try await first.deleteGoal(document) }
+        #expect(fixture.commits == 1 && fixture.batchAttempts == 2)
+        let reopened = try service()
+        #expect(await reopened.cached()?.goals.count == 1)
+        #expect(await reopened.cachedWorkspace()?.goals.count == 1)
+        var repo = Self.repository(reopened.api)
+        repo.cache = reopened.cache
+        #expect(try await repo.recoverPending())
+        #expect(try await !repo.recoverPending())
+        let offline = try service()
+        #expect(await offline.cached()?.goals.isEmpty == true)
+        #expect(await offline.cachedWorkspace()?.goals.isEmpty == true)
+        #expect(fixture.commits == 1 && fixture.batchAttempts == 3)
     }
 }

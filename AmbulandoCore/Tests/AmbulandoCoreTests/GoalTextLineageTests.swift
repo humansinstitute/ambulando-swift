@@ -66,6 +66,19 @@ import XCTest
         XCTAssertFalse(transport.recorded.contains { $0.httpMethod != "GET" && ($0.url!.path.hasSuffix("/messages/\(Self.message)") || $0.url!.path.hasSuffix("/threads/\(Self.thread)")) })
     }
 
+    func testConfirmedRetirementPreservesThreadWithoutReusingLegacyGoal() async throws {
+        let (api, transport) = try await makeAPI(.primary)
+        _ = try await api.saveTextEdit(workspaceId: GoalWireTests.workspace, appNpub: GoalWireTests.app, channelId: GoalWireTests.channel,
+            origin: (Self.message, Self.original, "Original.txt"), lineage: nil, baseVersionId: nil,
+            bytes: Data("edited".utf8), filename: "Mine.txt", clientMutationId: "stable-mutation",
+            resolveGoal: { _ in throw TowerError.http(status: 404, code: "goal_retired", stage: "Goal reference") })
+        let request = try XCTUnwrap(transport.recorded.first { $0.httpMethod == "POST" && $0.url!.path.hasSuffix("/channels/\(GoalWireTests.channel)/files") })
+        let metadata = try XCTUnwrap(try JSONValue.parse(request.httpBody!)["metadata"])
+        XCTAssertNil(try GoalAssociation.read(metadata))
+        XCTAssertEqual(metadata["source_thread_id"], .string(Self.thread))
+        XCTAssertFalse(transport.recorded.contains { $0.url!.path.hasSuffix("/files/" + GoalWireTests.file) })
+    }
+
     func testMentionOnlyAndMissingMessageDoNotInventAGoal() async throws {
         for mode in [Mode.mentionOnly, .missingMessage] {
             let (api, transport) = try await makeAPI(mode)

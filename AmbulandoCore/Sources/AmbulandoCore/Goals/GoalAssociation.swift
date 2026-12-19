@@ -34,6 +34,9 @@ extension TowerAPI {
             if let resolveGoal { _ = try await resolveGoal(id) }
             else { _ = try await readGoal(workspaceId: workspaceId, appNpub: appNpub, fileId: id) }
         }
+        // Only a confirmed relational tombstone releases new work from
+        // the association. Missing or inaccessible records are different.
+        catch TowerError.http(404, "goal_retired", "Goal reference") { return .object([]) }
         catch TowerError.http(let status, _, _) where status == 403 { /* Keep only the readable thread's reference. */ }
         return try GoalAssociation.metadata(goalFileId: id)
     }

@@ -82,7 +82,6 @@ struct GoalsOverview: View {
         .sheet(isPresented: $showAccess) {
             if let channel = goals.channel { GoalsAccessSheet(goals: goals, channel: channel, agents: agents) }
         }
-        .accessibilityIdentifier("goals.list")
     }
 
     private func cards(_ results: [GoalDocument]) -> some View {
@@ -119,6 +118,7 @@ struct GoalsOverview: View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Goals").font(.amb(.title).weight(.semibold)).foregroundStyle(Amb.itemHeading).accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("goals.list")
                 if !goals.goals.isEmpty {
                     Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.mutedForeground)
                         .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("goals.summary")
@@ -183,6 +183,7 @@ struct GoalsOverview: View {
                         Spacer()
                         Button("Tree") { selected = doc.id; mode = "Tree" }
                             .accessibilityIdentifier("goals.tree")
+                        GoalActions(goals: goals, doc: doc)
                         Button("Edit plan") { selected = doc.id; editing = doc.id }
                             .disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }
@@ -284,7 +285,17 @@ private struct PlanStatus: View {
     }
 }
 
-private struct PlanBoard: View {
+struct PlanBoard: View {
+    @Environment(AppModel.self) private var model
+    @State private var links: LinkSelection?
+    @State private var menuDoc: GoalDocument?
+    @State private var removal: GoalDocument?
+
+    private func open(_ doc: GoalDocument) {
+        selected = doc.id
+        model.push(.goal(workspaceId: doc.file.workspaceId, fileId: doc.id), in: model.mode)
+    }
+
     let goals: GoalsModel
     let mode: String
     let filter: GoalBoardFilter
@@ -334,6 +345,9 @@ private struct PlanBoard: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $links) { LinkEditor(goals: goals, selection: $0) }
+        .sheet(item: $menuDoc) { GoalFormSheet(goals: goals, existing: $0) }
+        .sheet(item: $removal) { GoalRemoval(goals: goals, doc: $0) }
         .onChange(of: filter) { fitAll() }
         .onChange(of: mode) { fitAll() }
         .onChange(of: docs.map(\.id)) {
@@ -358,9 +372,9 @@ private struct PlanBoard: View {
     private func controls(_ focus: GoalDocument?) -> some View {
         ScrollView(.horizontal) {
             HStack {
-                Menu(focus?.goal.name ?? "Select a goal") {
-                    ForEach(context) { doc in Button(doc.goal.name) { select(doc.id) } }
-                }.frame(maxWidth: 200)
+                GoalSearchButton(title: focus?.goal.name ?? "Select a goal", rows: context.goalChoices, choose: select)
+                    .frame(maxWidth: 200)
+                if let focus { GoalActions(goals: goals, doc: focus) }
                 Button("Edit & links") { selected = focus?.id; editing = focus?.id }
                     .disabled(focus?.storage != .relational || focus?.goal.status == .archived)
                 Toggle("Compact", isOn: $compact).toggleStyle(.button)
@@ -394,7 +408,7 @@ private struct PlanBoard: View {
                 ForEach(docs) { doc in
                     HStack {
                         Button {
-                            select(doc.id)
+                            open(doc)
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(doc.goal.name).font(.headline)
@@ -402,6 +416,7 @@ private struct PlanBoard: View {
                             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if let date = doc.goal.targetDate { Text(date).font(.caption) }
+                        GoalActions(goals: goals, doc: doc)
                         Button("Edit") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }.padding(8).background(focus?.id == doc.id ? Color.accentColor.opacity(0.12) : .clear)
                     Divider()
@@ -465,7 +480,9 @@ private struct PlanBoard: View {
             .clipped()
             .contentShape(Rectangle())
             .background {
-                BoardInput(zoom: zoom, pan: pan) { factor, anchor in
+                BoardInput(zoom: zoom, pan: pan, centers: {
+                    layout.mapValues { CGPoint(x: ($0.x + 88) * zoom + x, y: ($0.y + 49) * zoom + y) }
+                }) { factor, anchor in
                     drag = nil
                     panning = .zero
                     let zoom = min(3, fit * magnification)
@@ -476,6 +493,30 @@ private struct PlanBoard: View {
                     pan = CGSize(width: dx - (dx - pan.width) * ratio,
                                  height: dy - (dy - pan.height) * ratio)
                     magnification = next / fit
+                } click: { anchor in
+                    let point = CGPoint(x: plan.bounds.midX + (anchor.x - pan.width) / zoom,
+                                        y: plan.bounds.midY + (anchor.y - pan.height) / zoom)
+                    if let doc = visible.last(where: { row in
+                        layout[row.id].map { CGRect(origin: $0, size: CGSize(width: 176, height: 98)).contains(point) } == true
+                    }) {
+                        open(doc)
+                        return
+                    }
+                    var hits = [GoalBoardLink]()
+                    for doc in visible {
+                        guard let end = layout[doc.id], let graph = plan.graphs[doc.file.channelId],
+                              let tree = graph.nodes[doc.id] else { continue }
+                        for parent in [true, false] {
+                            for source in (parent ? tree.parents : tree.predecessors).sorted() {
+                                guard graph.nodes[source] != nil, let start = layout[source],
+                                      Self.edgePath(start, end, parent).strokedPath(StrokeStyle(
+                                        lineWidth: 14 / zoom, lineCap: .round, lineJoin: .round)).contains(point)
+                                else { continue }
+                                hits.append(GoalBoardLink(source: source, target: doc.id, parent: parent))
+                            }
+                        }
+                    }
+                    if !hits.isEmpty { links = LinkSelection(hits: hits, baseline: goals.goals) }
                 } move: { start, delta, ended in
                     movePointer(start, delta, ended, plan: plan, visible: visible, zoom: zoom)
                 }
@@ -532,9 +573,14 @@ private struct PlanBoard: View {
     }
 
     private static func edge(_ context: inout GraphicsContext, _ source: CGPoint, _ target: CGPoint, _ parent: Bool, _ incident: Bool) {
+        context.stroke(edgePath(source, target, parent), with: .color(parent ? .gray : .accentColor),
+                       style: StrokeStyle(lineWidth: incident ? 4 : 2, dash: parent ? [4, 5] : []))
+    }
+
+    static func edgePath(_ source: CGPoint, _ target: CGPoint, _ parent: Bool) -> Path {
         let dx = target.x - source.x, dy = target.y - source.y
         let scale = max(abs(dx) / 88, abs(dy) / 49)
-        guard scale > 0 else { return }
+        guard scale > 0 else { return Path() }
         let tip = CGPoint(x: target.x + 88 - dx / scale, y: target.y + 49 - dy / scale)
         var path = Path()
         path.move(to: CGPoint(x: source.x + 88, y: source.y + 49))
@@ -549,7 +595,7 @@ private struct PlanBoard: View {
                 path.addLine(to: CGPoint(x: tip.x - 10 * cos(angle), y: tip.y - 10 * sin(angle)))
             }
         }
-        context.stroke(path, with: .color(parent ? .gray : .accentColor), style: StrokeStyle(lineWidth: incident ? 4 : 2, dash: parent ? [4, 5] : []))
+        return path
     }
 
     private func node(_ doc: GoalDocument, _ tree: GoalTree, _ graph: GoalGraph, _ focused: Bool) -> some View {
@@ -568,13 +614,17 @@ private struct PlanBoard: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) {
-            selected = doc.id
-            if doc.storage == .relational && doc.goal.status != .archived { editing = doc.id }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { open(doc) }
+        .accessibilityAction(named: "Edit goal") { if doc.goal.status != .archived { menuDoc = doc } }
+        .accessibilityAction(named: "Delete goal") { removal = doc }
+        .contextMenu {
+            Button("Open goal") { open(doc) }
+            Button("Edit goal…") { menuDoc = doc }.disabled(doc.goal.status == .archived)
+            Button("Edit plan") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived)
+            Button("Delete goal…", role: .destructive) { removal = doc }
         }
-        .onTapGesture { selected = doc.id }
-        .help("Double-click to edit this goal and its dependencies")
-        .contextMenu { Button("Edit plan") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived) }
     }
 
     private func save(_ move: Move, direction: Int) {
@@ -603,14 +653,20 @@ private struct PlanBoard: View {
 private struct BoardInput: NSViewRepresentable {
     let zoom: CGFloat
     let pan: CGSize
+    let centers: () -> [String: CGPoint]
     let adjust: (CGFloat, CGPoint) -> Void
+    let click: (CGPoint) -> Void
     let move: (CGPoint, CGSize, Bool) -> Void
 
     func makeNSView(context: Context) -> GoalBoardEventView { GoalBoardEventView() }
     func updateNSView(_ view: GoalBoardEventView, context: Context) {
+        #if DEBUG
+        view.centers = centers
+        #endif
         view.zoom = zoom
         view.pan = pan
         view.adjust = adjust
+        view.click = click
         view.move = move
     }
 
@@ -620,9 +676,13 @@ private struct BoardInput: NSViewRepresentable {
 final class GoalBoardEventView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    #if DEBUG
+    var centers: (() -> [String: CGPoint])?
+    #endif
     var zoom: CGFloat = 1
     var pan = CGSize.zero
     var adjust: ((CGFloat, CGPoint) -> Void)?
+    var click: ((CGPoint) -> Void)?
     var move: ((CGPoint, CGSize, Bool) -> Void)?
     private var press: CGPoint?
     private var dragging = false
@@ -655,13 +715,18 @@ final class GoalBoardEventView: NSView {
                 if ended { self.press = nil }
                 if !ended && hypot(delta.width, delta.height) >= 8 { self.dragging = true }
                 if self.dragging { self.move?(start, delta, ended) }
-                return event
+                else if ended && hypot(delta.width, delta.height) < 8 && self.visibleRect.contains(point) {
+                    self.click?(start)
+                }
+                return nil
             }
             if event.type == .leftMouseDown {
                 self.dragging = false
                 self.press = self.visibleRect.contains(point) && !self.pinching &&
                     !event.modifierFlags.contains(.control) ? anchor : nil
-                return event
+                // The board owns this sequence. Letting AppKit also track the
+                // down event can intercept the corresponding drag or click.
+                return self.press == nil ? event : nil
             }
             guard self.visibleRect.contains(point) || (self.press != nil && event.type == .magnify) else { return event }
             switch event.type {
@@ -671,13 +736,249 @@ final class GoalBoardEventView: NSView {
                 self.adjust?(max(0.1, 1 + event.magnification), anchor)
             case .scrollWheel:
                 guard event.scrollingDeltaY != 0 else { return event }
-                if self.press != nil { return nil }
+                if self.press != nil {
+                    if !self.dragging { self.press = nil }
+                    return nil
+                }
                 let delta = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 0.009 : 0.16)
                 self.adjust?(exp(max(-0.6, min(0.6, delta))), anchor)
             default: return event
             }
             return nil
         }
+    }
+}
+
+struct GoalChoice: Identifiable {
+    let id, label: String
+}
+
+extension Array where Element == GoalDocument {
+    var goalChoices: [GoalChoice] {
+        let names = Dictionary(grouping: self, by: { $0.goal.name.lowercased() })
+        let byID = Dictionary(grouping: self, by: \.id)
+        var after = [String: String]()
+        for doc in self {
+            for id in (try? GoalTree(doc.goal))?.predecessors ?? [] { after[id] = doc.goal.name }
+        }
+        return map { row in
+            let name = row.goal.name
+            guard names[name.lowercased()]?.count != 1 else { return GoalChoice(id: row.id, label: name) }
+            let before = (try? GoalTree(row.goal))?.predecessors.sorted().first.flatMap { byID[$0]?.first?.goal.name }
+            let context = [before, name, after[row.id]].compactMap { $0 }.joined(separator: " → ")
+            return GoalChoice(id: row.id, label: context + " · " + row.id.prefix(8))
+        }
+    }
+}
+
+struct GoalSearchButton: View {
+    let title: String
+    let rows: [GoalChoice]
+    var icon = "magnifyingglass"
+    let choose: (String) -> Void
+    @State private var showing = false
+    @State private var query = ""
+    @FocusState private var focused: Bool
+
+    static func matches(_ rows: [GoalChoice], _ term: String) -> [GoalChoice] {
+        guard !term.isEmpty else { return rows }
+        let hits = rows.filter { $0.label.localizedCaseInsensitiveContains(term) }
+        let prefix = term.lowercased()
+        return hits.filter { $0.label.lowercased().hasPrefix(prefix) } +
+            hits.filter { !$0.label.lowercased().hasPrefix(prefix) }
+    }
+
+    var body: some View {
+        Button { query = ""; showing = true } label: {
+            Label(title, systemImage: icon).lineLimit(1)
+        }.popover(isPresented: $showing) {
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let results = Self.matches(rows, term)
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("Search goals", text: $query).focused($focused).textFieldStyle(.roundedBorder)
+                if results.isEmpty { Text("No matching goals").foregroundStyle(.secondary) }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(results) { row in
+                            Button {
+                                showing = false
+                                choose(row.id)
+                            } label: {
+                                Text(row.label).multilineTextAlignment(.leading).padding(.vertical, 7)
+                                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            Divider()
+                        }
+                    }
+                }.frame(maxHeight: 270)
+                Button("Cancel") { showing = false }.keyboardShortcut(.cancelAction)
+            }.padding().frame(width: 350).onAppear { focused = true }
+        }
+    }
+}
+
+private struct LinkSelection: Identifiable {
+    let id = UUID()
+    let hits: [GoalBoardLink]
+    let baseline: [GoalDocument]
+}
+
+private struct LinkEditor: View {
+    let goals: GoalsModel
+    let selection: LinkSelection
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen: GoalBoardLink?
+    @State private var source = ""
+    @State private var target = ""
+    @State private var error: String?
+    @State private var busy = false
+
+    private func select(_ link: GoalBoardLink) {
+        chosen = link
+        source = link.source
+        target = link.target
+        error = nil
+    }
+
+    var body: some View {
+        let labels = selection.baseline.goalChoices
+        let names = Dictionary(uniqueKeysWithValues: labels.map { ($0.id, $0.label) })
+        VStack(alignment: .leading, spacing: 16) {
+            if let link = chosen, let channel = selection.baseline.first(where: { $0.id == link.target })?.file.channelId {
+                fields(link, channel, labels, names)
+            } else {
+                chooser(names)
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        }.padding(24).frame(width: 480).disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { if selection.hits.count == 1 { select(selection.hits[0]) } }
+    }
+
+    private func summary(_ link: GoalBoardLink, _ names: [String: String]) -> String {
+        let from = names[link.source] ?? ""
+        let to = names[link.target] ?? ""
+        return from + " → " + to
+    }
+
+    @ViewBuilder private func fields(_ link: GoalBoardLink, _ channel: String, _ labels: [GoalChoice], _ names: [String: String]) -> some View {
+        let baseline = selection.baseline.filter { $0.file.channelId == channel }
+        let choices = candidates(link, baseline, labels)
+        let next = GoalBoardLink(source: source, target: target, parent: link.parent)
+        Text(link.parent ? "Edit parent link" : "Edit prerequisite").font(.title2)
+        Text(summary(link, names))
+        Text(link.parent ? "Parent" : "Prerequisite").font(.headline)
+        GoalSearchButton(title: names[source] ?? "", rows: choices.sources) { source = $0 }
+        Text(link.parent ? "Child" : "Dependent goal").font(.headline)
+        GoalSearchButton(title: names[target] ?? "", rows: choices.targets) { target = $0 }
+        HStack {
+            Button("Remove link", role: .destructive) { save(link, nil, baseline, channel) }
+                .accessibilityIdentifier("goals.link.remove")
+            Spacer()
+            Button("Save") { save(link, next, baseline, channel) }.disabled(next == link)
+        }
+    }
+
+    @ViewBuilder private func chooser(_ names: [String: String]) -> some View {
+        Text("Choose a link").font(.title2)
+        ScrollView {
+            ForEach(selection.hits, id: \.self) { link in
+                let kind = link.parent ? "Parent" : "Prerequisite"
+                Button(kind + " · " + summary(link, names)) { select(link) }
+                    .accessibilityIdentifier("goals.link.choice")
+            }
+        }.frame(maxHeight: 280)
+    }
+
+    // Remove the original edge before testing replacement endpoints.
+    // Descendants cannot be prerequisites, ancestors cannot be dependants.
+    private func candidates(_ link: GoalBoardLink, _ baseline: [GoalDocument], _ labels: [GoalChoice])
+        -> (sources: [GoalChoice], targets: [GoalChoice]) {
+        var forward = [String: Set<String>](), reverse = [String: Set<String>]()
+        var eligible = Set<String>()
+        for row in baseline {
+            guard let tree = try? GoalTree(row.goal) else { continue }
+            if row.goal.status != .archived && row.storage == .relational { eligible.insert(row.id) }
+            for id in link.parent ? tree.parents : tree.predecessors {
+                if row.id == link.target && id == link.source { continue }
+                forward[id, default: []].insert(row.id)
+                reverse[row.id, default: []].insert(id)
+            }
+        }
+        func options(_ root: String, _ adjacency: [String: Set<String>], _ existing: Set<String>?) -> [GoalChoice] {
+            var seen = Set<String>(), stack = [root]
+            while let id = stack.popLast() {
+                if seen.insert(id).inserted { stack.append(contentsOf: adjacency[id] ?? []) }
+            }
+            let valid = eligible.subtracting(seen).subtracting(existing ?? [])
+            return labels.filter { valid.contains($0.id) }
+        }
+        let done = Set(baseline.filter { $0.goal.status == .completed }.map(\.id))
+        let sources = options(target, forward, reverse[target]).filter { link.parent || !done.contains(target) || done.contains($0.id) }
+        let targets = options(source, reverse, forward[source]).filter { link.parent || done.contains(source) || !done.contains($0.id) }
+        return (sources, targets)
+    }
+
+    private func save(_ link: GoalBoardLink, _ next: GoalBoardLink?, _ baseline: [GoalDocument], _ channel: String) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let edits = try link.edits(in: baseline, replacingWith: next)
+                try await goals.saveTree(edits, baseline: baseline, channel: channel)
+                dismiss()
+            } catch { self.error = GoalsModel.message(error) }
+        }
+    }
+}
+
+private struct GoalActions: View {
+    let goals: GoalsModel
+    let doc: GoalDocument
+    @State private var editing: GoalDocument?
+    @State private var removing: GoalDocument?
+
+    var body: some View {
+        Menu {
+            Button("Edit goal…") { editing = doc }.disabled(doc.goal.status == .archived)
+            Button("Delete goal…", role: .destructive) { removing = doc }
+        } label: { Image(systemName: "ellipsis.circle") }
+        .menuIndicator(.hidden).fixedSize().accessibilityLabel("Actions for " + doc.goal.name)
+        .sheet(item: $editing) { GoalFormSheet(goals: goals, existing: $0) }
+        .sheet(item: $removing) { GoalRemoval(goals: goals, doc: $0) }
+    }
+}
+
+struct GoalRemoval: View {
+    let goals: GoalsModel
+    let doc: GoalDocument
+    var completed: () -> Void = {}
+    @Environment(\.dismiss) private var dismiss
+    @State private var error: String?
+    @State private var busy = false
+    private var blocked: String? {
+        do { try doc.validateDeletion(in: goals.goals.filter { $0.file.channelId == doc.file.channelId }); return nil }
+        catch { return GoalsModel.message(error) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Delete “\(doc.goal.name)”?").font(.title2)
+            Text("This removes the goal and its \(doc.goal.checkpoints.count) checkpoints from Goals. You can’t restore it from Archive. History, other goals and all \(doc.goal.links.count + doc.goal.pinnedRefs.count) linked or pinned items stay intact. Discussions and their outputs remain available. New work from a discussion won’t inherit this deleted goal when its deletion can be verified.")
+            if let reason = blocked ?? error { Text(reason).foregroundStyle(.red) }
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Delete goal", role: .destructive) {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do { try await goals.deleteGoal(doc); dismiss(); completed() }
+                        catch { self.error = GoalsModel.message(error) }
+                    }
+                }.disabled(blocked != nil)
+            }
+        }.padding(24).frame(width: 420).disabled(busy).interactiveDismissDisabled(busy)
     }
 }
 #endif

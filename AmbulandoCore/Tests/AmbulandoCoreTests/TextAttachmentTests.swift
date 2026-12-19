@@ -312,6 +312,8 @@ final class TextAttachmentTests: XCTestCase {
     private func storageHandler(next: @escaping @Sendable (URLRequest) -> (Int, Any)?) -> StubTransport.Handler {
         { request in
             let path = request.url!.path
+            // These fixtures exercise standard, unencrypted text uploads.
+            if request.httpMethod == "GET", path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
             if path.hasSuffix("/storage/prepare") { return (200, ["object_id": "66666666-6666-4666-8666-666666666666", "is_public": false, "upload_url": "https://tower.example/api/v4/storage/66666666-6666-4666-8666-666666666666"]) }
             if request.httpMethod == "PUT" { return (200, [:]) }
             if path.hasSuffix("/complete") { return (200, ["completed_at": "2026-10-26T00:00:00Z"]) }

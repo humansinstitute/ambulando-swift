@@ -43,6 +43,9 @@ public struct GoalsRelationalRepository: Sendable {
         guard result["version"] == .int(1), let row = result["row"], let channel = result["channel_id"]?.stringValue,
               lowerUUID(channel) == channel, row["id"] == .string(id), row["workspace_id"] == .string(workspaceId), row["channel_id"] == .string(channel),
               let owner = row["owner_npub"]?.stringValue, NostrKeys.isValidNpub(owner) else { throw GoalsRelationalRows.invalid }
+        if let retired = row["tombstoned_at"], retired != .null {
+            throw TowerError.http(status: 404, code: "goal_retired", stage: "Goal reference")
+        }
         return GoalsRelationalRepository(api: api, workspaceId: workspaceId, workspaceOwner: workspaceOwner, appNpub: appNpub, channelId: channel, owner: owner)
     }
     private func query(_ table: String, after: String?, generation: String?) async throws -> JSONValue {
@@ -95,7 +98,7 @@ public struct GoalsRelationalRepository: Sendable {
     }
 
     func saveBatch(_ edits: [String: Goal], before: Snapshot, actor: String,
-                   operationId: String = UUID().uuidString.lowercased(), recoverCreate: Bool = false, importOnly: Bool = false) async throws -> [GoalDocument] {
+                   operationId: String = UUID().uuidString.lowercased(), recoverCreate: Bool = false, importOnly: Bool = false, deleting: GoalDocument? = nil) async throws -> [GoalDocument] {
         guard !edits.isEmpty, lowerUUID(operationId) == operationId else { throw GoalsRelationalRows.invalid }
         let pending = try await cache?.read(pendingSlot).map(JSONValue.parse)
         if try await recoverPending() {
@@ -109,12 +112,32 @@ public struct GoalsRelationalRepository: Sendable {
         }
         let documents = try before.documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
         let original = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0.goal) })
-        let changes: [String: Goal]
-        if importOnly {
+        var changes: [String: Goal]
+        if let deleting {
+            try deleting.validateDeletion(in: documents)
+            guard edits.count == 1, original[deleting.id] == edits[deleting.id] else { throw GoalsRelationalRows.invalid }
+            changes = edits
+        } else if importOnly {
             try GoalPlanImport.validateInserts(edits, original: original)
             changes = edits
         } else {
             changes = try GoalGraph(original).guardedChanges(edits, original: original)
+        }
+        // A concurrent deletion must conflict with a newly introduced
+        // reference, including checkpoint promotion and linked creation.
+        let combined = original.merging(edits) { _, value in value }
+        for (id, value) in edits where deleting == nil {
+            let prior = try original[id].map(GoalTree.init)
+            let next = try GoalTree(value)
+            let added = try value.promotionTargets().subtracting(original[id]?.promotionTargets() ?? [])
+                .union(next.parents.subtracting(prior?.parents ?? []))
+                .union(next.predecessors.subtracting(prior?.predecessors ?? []))
+            for ref in added {
+                guard id != ref, value.status != .archived, let endpoint = combined[ref], endpoint.status != .archived else {
+                    throw GoalError.invalid("A linked goal is unavailable or archived.")
+                }
+                if changes[ref] == nil { changes[ref] = endpoint }
+            }
         }
         // A promoted checkpoint must never silently reopen completed work downstream.
         let promoting = edits.contains { id, goal in
@@ -136,12 +159,24 @@ public struct GoalsRelationalRepository: Sendable {
             let revision = try prior.map { try GoalsRelationalRows.revision($0) }.flatMap(Int.init) ?? 0
             guard revision < 9_007_199_254_740_991 else { throw GoalsRelationalRows.invalid }
             let now = ISO8601DateFormatter().string(from: Date())
-            let rows = Self.rows(goal: goal, id: id, workspace: workspaceId, channel: channelId, owner: owner, revision: revision + 1,
+            var rows = Self.rows(goal: goal, id: id, workspace: workspaceId, channel: channelId, owner: owner, revision: revision + 1,
                                  createdAt: prior?["created_at"] ?? .string(now), timestamp: now, actor: actor)
+            // Guards and tombstones change only parent metadata. Preserve the
+            // exact normalized payload and child revisions, including extensions.
+            let metadataOnly = original[id] == goal
+            if metadataOnly, let prior {
+                var parent = prior.setting("updated_at", .string(now)).setting("updated_by_npub", .string(actor))
+                if deleting != nil { parent = parent.setting("tombstoned_at", .string(now)) }
+                rows["goals"] = [parent]
+                for table in ["goal_checkpoints", "goal_associations"] {
+                    rows[table] = (before.tables[table] ?? []).filter { $0["goal_id"] == .string(id) }
+                }
+            }
             revisions[id] = String(revision + 1)
             checkpoints += rows["goal_checkpoints"] ?? []
             associations += rows["goal_associations"] ?? []
             for table in ["goals", "goal_checkpoints", "goal_associations"] {
+                if metadataOnly && table != "goals" { continue }
                 let old = (before.tables[table] ?? []).filter { table == "goals" ? $0["id"] == .string(id) : $0["goal_id"] == .string(id) }
                 let next = rows[table] ?? []
                 for row in next {
@@ -151,6 +186,10 @@ public struct GoalsRelationalRepository: Sendable {
                     if let existing {
                         op = op.setting("expected_revision", .number(try GoalsRelationalRows.revision(existing)))
                         data = Self.omit(data, ["created_at"] + (table == "goals" ? [] : ["goal_id"]))
+                    }
+                    if metadataOnly {
+                        data = .object([("updated_at", .string(now)), ("updated_by_npub", .string(actor))])
+                        if deleting != nil { data = data.setting("tombstoned_at", .string(now)) }
                     }
                     operations.append(op.setting("data", data))
                 }
@@ -198,11 +237,24 @@ public struct GoalsRelationalRepository: Sendable {
         let returned = results.filter { $0["table"] == .string("goals") }.compactMap { $0["row"] }
         let saved = try GoalsRelationalRows(goals: returned, checkpoints: checkpoints, associations: associations)
             .documents(workspaceId: workspaceId, channelId: channelId, owner: owner)
-        guard saved.count == changes.count, saved.allSatisfy({ revisions[$0.id] == $0.versionId }) else {
+        if let deleting {
+            guard returned.count == 1, let row = returned.first, row["id"] == .string(deleting.id),
+                  row["tombstoned_at"]?.stringValue != nil, try GoalsRelationalRows.revision(row) == revisions[deleting.id]
+            else { throw GoalsRelationalRows.invalid }
+        }
+        guard saved.count == changes.count - (deleting == nil ? 0 : 1), saved.allSatisfy({ revisions[$0.id] == $0.versionId }) else {
             throw GoalsRelationalRows.invalid
         }
+        if let deleting { try await retireCachedGoal(deleting.id) }
         try await cache?.save(pendingSlot, JSONValue.null.serialized())
         return saved
+    }
+
+    // Invalidate both cache projections and advance the read epoch before
+    // forgetting the durable request. A crash can safely replay this step.
+    private func retireCachedGoal(_ id: String) async throws {
+        guard let cache else { return }
+        _ = try await cache.store.writer.invalidateLocalContent(workspace: workspaceId, record: id)
     }
 
     private var pendingSlot: String { "goals-pending:" + channelId }
@@ -220,6 +272,16 @@ public struct GoalsRelationalRepository: Sendable {
             throw GoalError.conflict("The pending save conflicted with a newer change. Refresh before saving again.")
         }
         guard result["version"] == .int(1), result["operation_id"] == .string(operation) else { throw GoalsRelationalRows.invalid }
+        for op in try body.array("operations") where op["table"] == .string("goals") && op["data"]?["tombstoned_at"]?.stringValue != nil {
+            guard let id = op["id"]?.stringValue, lowerUUID(id) == id,
+                  let expected = op["expected_revision"]?.intValue, expected > 0, expected < 9_007_199_254_740_991,
+                  let row = result["results"]?.arrayValue?.first(where: {
+                      $0["table"] == .string("goals") && $0["row"]?["id"] == .string(id)
+                  })?["row"], row["workspace_id"] == .string(workspaceId), row["channel_id"] == .string(channelId),
+                  row["tombstoned_at"]?.stringValue != nil, try GoalsRelationalRows.revision(row) == String(expected + 1)
+            else { throw GoalsRelationalRows.invalid }
+            try await retireCachedGoal(id)
+        }
         try await cache?.save(pendingSlot, JSONValue.null.serialized())
         return true
     }

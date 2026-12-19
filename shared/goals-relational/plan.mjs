@@ -16,6 +16,7 @@ export function sealPlan({inventory,staged,schema,actor,timestamp,authority,fenc
  const {normalized,manifest:m}=sourceManifest(inventory);const batches=[];
  for(const n of normalized) {
   const id=n.goal.goal_id, previous=staged.tables.goals.find(g=>g.id===id), imported=staged.tables.goal_imports.find(r=>r.goal_id===id&&r.source_version_id===n.provenance.version_id);
+  check(previous?.tombstoned_at==null,'Deleted staged goal cannot be reimported');
   if(imported) {
    check(imported.source_sha256===n.provenance.sha256 && imported.normalized_sha256===n.normalized_sha256 && imported.mapper_sha256===mapper_sha256,'Existing immutable provenance mismatch');
    check(previous && canonical(parseLossless(denormalize(normalizedAt(staged.tables,id))))===canonical(parseLossless(denormalize(n))),'Imported source differs from staged current content');continue;

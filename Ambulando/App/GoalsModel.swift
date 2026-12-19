@@ -54,7 +54,7 @@ final class GoalsModel {
         guard loaded else { return }
         if allAccessible {
             if let saved = await service.cachedWorkspace() {
-                space = saved.space; goals = saved.goals; unreadable = saved.unreadable
+                space = saved.space; goals = saved.goals.filter { !deleted.contains($0.id) }; unreadable = saved.unreadable
             } else { goals = []; unreadable = []; loaded = false; space = nil }
             return
         }
@@ -79,7 +79,7 @@ final class GoalsModel {
     private func load() async {
         await reconcileLocalRemovals()
         if !loaded, let snapshot = await (allAccessible ? service.cachedWorkspace() : service.cached()), isCurrent(boundary) {
-            space = snapshot.space; goals = snapshot.goals; unreadable = snapshot.unreadable; loaded = true
+            space = snapshot.space; goals = snapshot.goals.filter { !deleted.contains($0.id) }; unreadable = snapshot.unreadable; loaded = true
             localRevision = await service.cacheRevision()
             note("cached")
         }
@@ -90,7 +90,7 @@ final class GoalsModel {
             let snapshot = try await (allAccessible ? service.loadWorkspace() : service.load())
             guard isCurrent(boundary) else { note("dropped-not-current"); return }
             guard generation == planGeneration else { return }
-            space = snapshot.space; goals = snapshot.goals; unreadable = snapshot.unreadable; error = snapshot.warnings.first; loaded = true
+            space = snapshot.space; goals = snapshot.goals.filter { !deleted.contains($0.id) }; unreadable = snapshot.unreadable; error = snapshot.warnings.first; loaded = true
             localRevision = await service.cacheRevision()
             note("loaded")
         } catch is CancellationError {
@@ -116,13 +116,32 @@ final class GoalsModel {
         return nil
     }
 
+    private var deleted = Set<String>()
+    var didDelete: ((String) -> Void)?
+
+    func deleteGoal(_ doc: GoalDocument) async throws {
+        guard isCurrent(boundary), goal(doc.id)?.versionId == doc.versionId else {
+            throw GoalError.conflict("The goal changed. Refresh before deleting.")
+        }
+        try await service.deleteGoal(doc)
+        guard isCurrent(boundary) else { return }
+        removeDeleted(doc.id)
+        didDelete?(doc.id)
+    }
+
+    func removeDeleted(_ id: String) {
+        guard deleted.insert(id).inserted else { return }
+        planGeneration += 1
+        goals.removeAll { $0.id == id }
+    }
+
     func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channel: String, requireFullBaseline: Bool = false) async throws {
         guard isCurrent(boundary) else { throw CancellationError() }
         let saved = try await service.saveTree(edits, baseline: baseline, channelId: channel, requireFullBaseline: requireFullBaseline)
         guard isCurrent(boundary) else { throw CancellationError() }
         planGeneration += 1
         let updated = Set(saved.map(\.id))
-        goals = (goals.filter { !updated.contains($0.id) } + saved).sorted(by: GoalsService.order)
+        goals = (goals.filter { !updated.contains($0.id) } + saved.filter { !deleted.contains($0.id) }).sorted(by: GoalsService.order)
         error = nil
     }
 
@@ -259,6 +278,7 @@ final class GoalsModel {
     }
 
     private func publish(_ doc: GoalDocument) {
+        guard !deleted.contains(doc.id) else { return }
         goals = (goals.filter { $0.id != doc.id } + [doc]).sorted(by: GoalsService.order)
         error = nil
     }
@@ -285,6 +305,9 @@ extension AppModel {
         if let existing = goalModels[key] { return existing }
         guard let service = try? sync.goals(connection, workspace) else { return nil }
         let model = GoalsModel(boundary: boundary, service: service, allAccessible: allAccessible, isCurrent: { [weak self] in self?.selectedWorkspaceBoundary == $0 })
+        model.didDelete = { [weak self] id in
+            for other in self?.goalModels.values.filter({ $0.boundary == boundary }) ?? [] { other.removeDeleted(id) }
+        }
         goalModels[key] = model
         return model
     }

@@ -11,6 +11,10 @@ struct GoalDetailView: View {
     let store: LocalStore
     @State private var associations = LiveQuery<GoalWorkSnapshot>(initial: GoalWorkSnapshot())
     private var links: [ResolvedGoalLink] { associations.value.links }
+    #if os(macOS)
+    @Environment(\.dismiss) private var dismiss
+    @State private var removing: GoalDocument?
+    #endif
     @State private var editing = false
     @State private var checkpointForm: CheckpointForm?
     @State private var picking = false
@@ -84,6 +88,9 @@ struct GoalDetailView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     if goal.status != .archived { Button("Edit goal", systemImage: "pencil") { editing = true }.accessibilityIdentifier("goal.edit") }
+                    #if os(macOS)
+                    Button("Delete goal…", role: .destructive) { removing = document }
+                    #endif
                     switch goal.status {
                     case .active:
                         Button("Mark complete", systemImage: "checkmark.circle") { run(.setStatus(expected: .active, value: .completed)) }
@@ -97,6 +104,9 @@ struct GoalDetailView: View {
                 } label: { Label("More", systemImage: "ellipsis.circle") }.accessibilityIdentifier("goal.more")
             }
         }
+        #if os(macOS)
+        .sheet(item: $removing) { doc in GoalRemoval(goals: goals, doc: doc) { dismiss() } }
+        #endif
         .sheet(isPresented: $editing) { GoalFormSheet(goals: goals, existing: document) }
         .sheet(item: $checkpointForm) { form in
             CheckpointFormSheet(form: form) { run($0) }
