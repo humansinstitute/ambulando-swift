@@ -132,13 +132,18 @@ First-responder acceptance alone does not establish that typing works.
 Rerun without this flag on an unlocked desktop.
 
 
-## Mac build 370 internet access
+## Mac build 371 internet access
 
 Installed v3 Apps and Push to Desktop share one device decision per connection,
 server, service, workspace, application namespace, viewer, publisher and Napplet ID.
 An initial public HTTPS request opens a native sheet. Confirm **Yes forever**
 (the initial selection), **Yes 1 day**, **Yes 7 days** or **No**. Cancel leaves
 the decision unchanged. Use **Internet Access…** in either menu to change it.
+Review selects the saved decision and shows the local expiration time and time
+remaining when opened. Confirming the same choice preserves its deadline.
+Build 370 recorded only the deadline. With a day or less left, those grants
+show **Keep current timed access** because either duration could match.
+Selecting a new duration starts it from confirmation.
 An expired grant prompts again on the next request. Forget approval clears it.
 
 Check for `window.runtime?.network?.fetch` before use on older hosts. Call

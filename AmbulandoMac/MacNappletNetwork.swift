@@ -15,6 +15,14 @@ final class MacNappletNetwork {
         if until == 0 { return false }
         return until > now.timeIntervalSince1970 ? true : nil
     }
+    // Build 370 stored only the absolute deadline. Keep that as the sole authority
+    // and use duration metadata only when it matches that exact deadline.
+    static func forget(_ key: String) {
+        UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key + ".duration")
+        NotificationCenter.default.post(name: changed, object: key)
+    }
+
     static func save(_ choice: Choice, key: String, now: Date = Date()) {
         let until: Double
         switch choice {
@@ -23,8 +31,35 @@ final class MacNappletNetwork {
         case .day, .week: until = now.timeIntervalSince1970 + (choice == .day ? 86400 : 604800)
         }
         UserDefaults.standard.set(until, forKey: key)
+        let durationKey = key + ".duration"
+        if choice == .day || choice == .week {
+            UserDefaults.standard.set(["until": until, "days": choice == .day ? 1.0 : 7.0], forKey: durationKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: durationKey)
+        }
         NotificationCenter.default.post(name: changed, object: key)
     }
+
+    static func selection(_ key: String, now: Date) -> (title: String?, detail: String) {
+        guard let allowed = decision(key, now: now) else { return (nil, "") }
+        guard allowed else { return (Choice.deny.rawValue, "") }
+        let until = UserDefaults.standard.double(forKey: key)
+        guard until != Date.distantFuture.timeIntervalSince1970 else { return (Choice.forever.rawValue, "") }
+        let remaining = until - now.timeIntervalSince1970
+        let metadata = UserDefaults.standard.dictionary(forKey: key + ".duration") as? [String: Double]
+        let title: String
+        if metadata?["until"] == until, metadata?["days"] == 1 {
+            title = Choice.day.rawValue
+        } else if remaining > 86400 || (metadata?["until"] == until && metadata?["days"] == 7) {
+            title = Choice.week.rawValue
+        } else {
+            title = "Keep current timed access"
+        }
+        let expiry = Date(timeIntervalSince1970: until).formatted(date: .abbreviated, time: .standard)
+        let duration = Duration.seconds(remaining).formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .wide, maximumUnitCount: 2))
+        return (title, "Expires \(expiry) (\(duration) remaining).")
+    }
+
     private static let changed = Notification.Name("NappletInternetChanged")
     private static var waiting: [String:[(Bool) -> Void]] = [:]
     private let key: String
@@ -78,7 +113,12 @@ final class MacNappletNetwork {
         alert.informativeText = "\(title) can send data to any public HTTPS site, including from the desktop widget. Change this in Internet Access."
         let choices = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 28))
         choices.addItems(withTitles: Choice.allCases.map(\.rawValue))
-        choices.selectItem(at: Self.decision(key) == false ? 3 : 0)
+        let initial = Self.selection(key, now: Date())
+        if !initial.detail.isEmpty {
+            alert.informativeText += "\n\n" + initial.detail
+        }
+        if let saved = initial.title, !choices.itemTitles.contains(saved) { choices.addItem(withTitle: saved) }
+        choices.selectItem(withTitle: initial.title ?? Choice.forever.rawValue)
         alert.accessoryView = choices
         alert.addButton(withTitle: "Confirm")
         alert.addButton(withTitle: "Cancel")
@@ -87,7 +127,11 @@ final class MacNappletNetwork {
             self?.sheet = nil
             let replies = Self.waiting.removeValue(forKey: key) ?? []
             let confirmed = result == .alertFirstButtonReturn && self?.page != nil && self?.current() == true
-            if confirmed { Self.save(Choice.allCases[choices.indexOfSelectedItem], key: key) }
+            // Unchanged review must never renew access, even if it expired while open.
+            if confirmed, let title = choices.titleOfSelectedItem, let choice = Choice(rawValue: title),
+               title != initial.title {
+                Self.save(choice, key: key)
+            }
             for reply in replies { reply(confirmed && Self.decision(key) == true) }
         }
     }

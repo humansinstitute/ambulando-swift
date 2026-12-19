@@ -445,7 +445,7 @@ struct NappletRuntimeView: View {
         do {
             try trust.forget(context:sync.runtimeContext(c,workspace),publisher:code.installation.publisher,napplet:id)
             #if os(macOS)
-            UserDefaults.standard.removeObject(forKey: MacNappletNetwork.key(try sync.runtimeContext(c,workspace),
+            MacNappletNetwork.forget(MacNappletNetwork.key(try sync.runtimeContext(c,workspace),
                 connection: c.id, publisher: code.installation.publisher, id: id))
             MacDesktopWidgets.shared.windows[id]?.runtime?.destroy("Access forgotten. Open in Ambulando to review.")
             #endif

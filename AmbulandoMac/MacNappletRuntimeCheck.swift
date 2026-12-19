@@ -175,8 +175,10 @@ extension MacThreadRegression {
                     throw Failure(description: "restored tracker")
                 }
                 let grant = MacNappletNetwork.key(context, connection: c.id, publisher: installation.publisher, id: id)
-                defer { UserDefaults.standard.removeObject(forKey: grant) }
+                defer { MacNappletNetwork.forget(grant) }
                 try require(MacNappletNetwork.decision(grant) == true, "grant survived restart")
+                try require(MacNappletNetwork.selection(grant, now: Date()).title == MacNappletNetwork.Choice.week.rawValue,
+                            "seven-day choice survived restart in its last day")
                 try await probe(view)
                 print("NETWORK_RESTORE_PASS")
             }
@@ -213,6 +215,26 @@ extension MacThreadRegression {
             let state = try fixture.tower.runtimeNapplet.scenario(), rows = state["apps"] as! [[String:Any]]
             return rows.first { $0["id"] as? String == id }?["history"] as? [[String:Any]] ?? []
         }
+        func consentControls(_ web: WKWebView, expected: String, timed: Bool = false) async throws -> (NSPopUpButton, NSButton) {
+            func descendants(_ view: NSView) -> [NSView] {
+                [view] + view.subviews.flatMap(descendants)
+            }
+            for _ in 0..<100 {
+                if web.window?.attachedSheet != nil { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            guard let content = web.window?.attachedSheet?.contentView else { throw Failure(description: "internet sheet") }
+            let controls = descendants(content)
+            guard let choices = controls.compactMap({ $0 as? NSPopUpButton }).first,
+                  choices.titleOfSelectedItem == expected,
+                  let button = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "Confirm" })
+            else { throw Failure(description: "internet consent controls") }
+            if timed {
+                let text = controls.compactMap { ($0 as? NSTextField)?.stringValue }.joined()
+                try require(text.contains("Expires") && text.contains("remaining"), "visible expiry")
+            }
+            return (choices, button)
+        }
         func probe(_ web: WKWebView, confirm: Bool = false) async throws {
             for _ in 0..<100 {
                 if let frame = (web.navigationDelegate as? NappletPage)?.bundleFrame,
@@ -233,20 +255,8 @@ extension MacThreadRegression {
                 try await Task.sleep(for: .milliseconds(50))
             }
             if confirm {
-                func descendants(_ view: NSView) -> [NSView] {
-                    [view] + view.subviews.flatMap(descendants)
-                }
-                for _ in 0..<100 {
-                    if web.window?.attachedSheet != nil { break }
-                    try await Task.sleep(for: .milliseconds(50))
-                }
-                guard let content = web.window?.attachedSheet?.contentView else { throw Failure(description: "internet sheet") }
-                let controls = descendants(content)
-                guard let choices = controls.compactMap({ $0 as? NSPopUpButton }).first,
-                      choices.itemTitles == MacNappletNetwork.Choice.allCases.map(\.rawValue),
-                      choices.indexOfSelectedItem == 0,
-                      let button = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "Confirm" })
-                else { throw Failure(description: "internet consent controls") }
+                let (choices, button) = try await consentControls(web, expected: MacNappletNetwork.Choice.forever.rawValue)
+                try require(choices.itemTitles == MacNappletNetwork.Choice.allCases.map(\.rawValue), "new consent choices")
                 button.performClick(nil)
             }
             var status = ""
@@ -317,7 +327,7 @@ extension MacThreadRegression {
                     typealias Net = MacNappletNetwork
                     let key = Net.key(context, connection: c.id, publisher: installation.publisher, id: id)
                     var retain = false
-                    defer { if !retain { UserDefaults.standard.removeObject(forKey: key) } }
+                    defer { if !retain { Net.forget(key) } }
                     try await probe(view)
                     guard let frame = (view.navigationDelegate as? NappletPage)?.bundleFrame else {
                         throw Failure(description: "tracker frame")
@@ -332,21 +342,47 @@ extension MacThreadRegression {
                         """
                     let ok = try await view.callAsyncJavaScript(check, in: frame, contentWorld: .page)
                     try require(ok as? Bool == true, "GET Response, text, repeat and blocked destinations")
+                    func review(_ web: WKWebView, _ expected: String, timed: Bool = false) async throws {
+                        let deadline = UserDefaults.standard.double(forKey: key)
+                        (web.navigationDelegate as? NappletPage)?.network?.review()
+                        let (_, button) = try await consentControls(web, expected: expected, timed: timed)
+                        button.performClick(nil)
+                        await settle()
+                        try require(UserDefaults.standard.double(forKey: key) == deadline, "unchanged review preserves deadline")
+                        print("REVIEW_PASS", expected, deadline)
+                    }
+                    try await review(page, Net.Choice.forever.rawValue)
                     let now = Date()
+                    Net.save(.week, key: key, now: now.addingTimeInterval(-6.5 * 86400))
+                    try await review(view, Net.Choice.week.rawValue, timed: true)
+                    Net.forget(key)
+                    for seconds in [3600.0, 172800.0] {
+                        UserDefaults.standard.set(now.timeIntervalSince1970 + seconds, forKey: key)
+                        try await review(page, seconds > 86400 ? Net.Choice.week.rawValue : "Keep current timed access", timed: true)
+                    }
                     for (choice, seconds) in [(Net.Choice.day,86400.0),(.week,604800.0)] {
                         Net.save(choice, key: key, now: now)
+                        try await review(page, choice.rawValue, timed: true)
+                        try require(Net.selection(key, now: now.addingTimeInterval(seconds)).title == nil, "expired grant needs new consent")
                         try require(Net.decision(key, now: now.addingTimeInterval(seconds-1)) == true &&
                                     Net.decision(key, now: now.addingTimeInterval(seconds)) == nil, "grant expires")
                     }
                     try require(Net.decision(Net.key(context, connection: c.id, publisher: installation.publisher, id: id+"2")) == nil, "isolated grant")
                     Net.save(.deny, key: key)
+                    try await review(view, Net.Choice.deny.rawValue)
                     let denied = try await view.callAsyncJavaScript("""
                         try { await window.runtime.network.fetch('https://example.com');return false }
                         catch(e){return e.message.includes('denied')}
                         """, in: frame, contentWorld: .page)
                     try require(denied as? Bool == true, "revoked access")
                     if ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetRun") {
-                        Net.save(.forever, key: key)
+                        (page.navigationDelegate as? NappletPage)?.network?.review()
+                        let (choices, confirm) = try await consentControls(page, expected: Net.Choice.deny.rawValue)
+                        choices.selectItem(withTitle: Net.Choice.day.rawValue)
+                        confirm.performClick(nil)
+                        await settle()
+                        try await review(view, Net.Choice.day.rawValue, timed: true)
+                        Net.save(.week, key: key, now: Date().addingTimeInterval(-6.5 * 86400))
                         retain = true
                     }
                     print("NETWORK_PASS Apps Desktop expiry denial revocation isolation")
