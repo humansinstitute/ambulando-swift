@@ -677,7 +677,14 @@ public final class EncryptedLocalVault: @unchecked Sendable {
             var activeBackend = try verifyCompatibilityLocked(doc: doc, fileExists: fileExists)
             let key = Self.slotKey(service: service, account: account)
             let missing = doc.entries[key] == nil
-            if missing && (legacy == nil || doc.migration.slots[key] != nil) { return nil }
+            if missing {
+                switch doc.migration.slots[key]?.disposition {
+                case .migrated, .writtenDirect, .preservedExisting:
+                    throw LocalVaultError.corruptedVault("Missing previously stored entry")
+                case .absent, .cleared, .skippedRevoked: return nil
+                case nil: if legacy == nil { return nil }
+                }
+            }
             var wrappingKey: Data
             if missing && doc.entries.isEmpty && activeBackend == wrappingKeys.signingStatus().preferredBackend {
                 wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
@@ -697,6 +704,8 @@ public final class EncryptedLocalVault: @unchecked Sendable {
                 let bytes: Data
                 switch legacy.readLegacySecret(service: service, account: account) {
                 case .notFound: return nil
+                case .interactionDenied where service == WorkspaceVaultStorage.keys:
+                    throw LegacyWorkspaceKeyDenied()
                 case .interactionDenied, .failed: throw LocalVaultError.keychainLocked
                 case .found(let value): bytes = value
                 }

@@ -287,8 +287,12 @@ each wrapped by a single device-only random 256-bit key:
     that opportunity. PIN retries, helper retries and legacy imports run without interaction.
   - Workspace flags, current epochs and historical keys use this same vault. On first access the app checks
     the original service and account silently and verifies imported bytes by decrypting the saved entry.
-    If access fails, unlock the login Keychain and relaunch with the original authorized signing setup.
-    Preserve both the original items and the vault. See [agent recovery](mac-local-agent.md#helper-vault-recovery).
+    If an ad-hoc upgrade loses silent access to old workspace items, reconnect with the same identity.
+    Background sync can import a server delivery after authenticating it for the recipient, workspace
+    and epoch. An inaccessible current-epoch marker requires a verified delivery for the current epoch.
+    The app leaves legacy items and existing vault keys intact. If a delivery is missing, ask a key
+    holder to deliver keys from a device that retains the missing epoch. Pending writes stay queued.
+    Preserve the vault and its wrapping key. A missing wrapping key or damaged slot blocks recovery. See [agent recovery](mac-local-agent.md#helper-vault-recovery).
   - Run `python3 scripts/check-mac-keychain.py` when adding or changing credential storage.
 - **Provisioned Data Protection Keychain install (automatic with matching app and Agent Host profiles):**
   embeds separate `Contents/embedded.provisionprofile` files and isolates each bundle to its own Data Protection Keychain

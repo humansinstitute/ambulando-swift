@@ -109,19 +109,30 @@ public actor SyncEncryption {
         guard object["protocol"] as? String == "nstack-sync-v1", let epoch = (object["epoch"] as? NSNumber)?.intValue, epoch >= 1 else {
             throw SyncEncryptionError.unsupported
         }
-        if let previous = try await keyring.currentEpoch(scope: scope), epoch < previous {
-            throw SyncEncryptionError.staleEpoch(envelope: epoch, current: previous)
+        var needsCurrent = false
+        do {
+            if let previous = try await keyring.currentEpoch(scope: scope), epoch < previous {
+                throw SyncEncryptionError.staleEpoch(envelope: epoch, current: previous)
+            }
+        } catch is LegacyWorkspaceKeyDenied {
+            needsCurrent = true
         }
+        var verifiedCurrent = false
         for entry in object["my_keys"] as? [[String: Any]] ?? [] {
             guard let identity, let e = (entry["epoch"] as? NSNumber)?.intValue, e >= 1, e <= epoch, let wrapper = entry["wrapper_npub"] as? String,
                   let wrapped = entry["wrapped_key"] as? String else { continue }
             guard let key = try? await WorkspaceKeyWrap.unwrap(wrapped, epoch: e, workspaceId: workspaceId, wrapperNpub: wrapper, identity: identity, signerNpub: signerNpub) else { continue }
-            try await keyring.install(key: key, epoch: e, scope: scope)
+            try await keyring.installVerifiedDelivery(key: key, epoch: e, scope: scope)
+            if e == epoch { verifiedCurrent = true }
         }
         if requireDeliveryReport {
             guard object["members_missing_key"] is [String], object["rotation_required"] as? Bool == false else {
                 throw SyncEncryptionError.checking
             }
+        }
+        if needsCurrent {
+            guard verifiedCurrent else { throw LegacyWorkspaceKeyDenied() }
+            try await keyring.recoverCurrent(epoch: epoch, scope: scope)
         }
         let state = State(enabled: true, epoch: epoch, rotationRequired: object["rotation_required"] as? Bool ?? false,
                           membersMissingKey: object["members_missing_key"] as? [String] ?? [])

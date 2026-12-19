@@ -183,6 +183,27 @@ final class EncryptedAgentVaultTests: XCTestCase {
 
     // MARK: - Isolation, Personal Key Rejection & AAD Binding
 
+    func testMissingHelperWrappingKeyBlocksWriteAndMigrationUntilRestored() throws {
+        let root = try makeTempDir("missing-key")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = SyntheticAgentWrappingKeyStore()
+        let store = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: original)
+        let service = KeychainLocalAgentSecretStore.providerService
+        let value = Data("fixture".utf8)
+        try store.upsert(service: service, account: "old", data: value)
+        let snapshot = try Data(contentsOf: store.url)
+        let missing = SyntheticAgentWrappingKeyStore()
+        let reopened = EncryptedLocalAgentSecretStore(hostRoot: root, wrappingKeys: missing)
+        XCTAssertThrowsError(try reopened.upsert(service: service, account: "new", data: value))
+        let report = reopened.migrateLegacySlots([.init(service: service, account: "new")],
+                                                 from: SyntheticAgentLegacyReader())
+        XCTAssertNotNil(report.pausedError)
+        XCTAssertEqual(missing.loadOrCreateCalls, 0)
+        XCTAssertNil(missing.storedKey(for: .dataProtectionKeychain))
+        XCTAssertEqual(try Data(contentsOf: store.url), snapshot)
+        XCTAssertEqual(try store.read(service: service, account: "old"), value)
+    }
+
     func testAgentHostVaultRejectsPersonalHumanServicesAndBindsDomainServiceAccount() throws {
         let root = try makeTempDir("isolation")
         defer { try? FileManager.default.removeItem(at: root) }

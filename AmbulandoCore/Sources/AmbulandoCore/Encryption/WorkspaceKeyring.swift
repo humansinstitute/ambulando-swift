@@ -50,6 +50,12 @@ public struct KeychainWorkspaceKeyStorage: WorkspaceKeyStorage {
 
 #endif
 
+struct LegacyWorkspaceKeyDenied: LocalizedError {
+    var errorDescription: String? {
+        "Legacy key access denied. Reconnect with the same identity to receive verified workspace keys."
+    }
+}
+
 /// Uses the app's existing vault. Legacy service/account pairs remain unchanged.
 public struct WorkspaceVaultStorage: WorkspaceKeyStorage {
     static let keys = "studio.otherstuff.ambulando.workspace-keys"
@@ -165,6 +171,22 @@ public actor WorkspaceKeyring {
             guard existing == key else { throw SyncEncryptionError.invalidKey }
         } else {
             try storage.write(key, account: account(scope, epoch: epoch))
+        }
+    }
+
+    /// Only called after authenticating the server envelope for this scope and epoch.
+    func installVerifiedDelivery(key: Data, epoch: Int, scope: WorkspaceKeyScope) throws {
+        do { try install(key: key, epoch: epoch, scope: scope) }
+        catch is LegacyWorkspaceKeyDenied {
+            // Vault writes for epoch keys are insert-only. Leave the inaccessible item intact.
+            try storage.write(key, account: account(scope, epoch: epoch))
+        }
+    }
+
+    func recoverCurrent(epoch: Int, scope: WorkspaceKeyScope) throws {
+        do { _ = try noteCurrent(epoch: epoch, scope: scope) }
+        catch is LegacyWorkspaceKeyDenied {
+            try storage.write(Data(String(epoch).utf8), account: currentAccount(scope))
         }
     }
 

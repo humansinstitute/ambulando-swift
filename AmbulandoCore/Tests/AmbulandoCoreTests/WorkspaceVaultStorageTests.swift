@@ -5,6 +5,40 @@ import XCTest
 @testable import AmbulandoCore
 
 final class WorkspaceVaultStorageTests: XCTestCase {
+    func testMissingPreviouslyPopulatedFlagRejectsDisabledProbe() async throws {
+        for imported in [false, true] {
+            let dir = temporaryDirectory("missing-flag")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("vault.json")
+            let vault = MacIdentityVaultStore(vaultURL: url, bundleIdentifier: "fixture",
+                vaultSecretService: "personal", sessionService: "session", backgroundReadService: "reader",
+                wrappingKeys: SyntheticWrappingKeyStore(loginKey: Data(repeating: 2, count: 32),
+                    status: .loginKeychainOnly(bundleIdentifier: "fixture", reason: "test"))).vault
+            let reader = SyntheticLegacyKeychainReader()
+            let flags = WorkspaceVaultStorage(service: WorkspaceVaultStorage.flags, vault: vault, reader: reader)
+            let scope = WorkspaceKeyScope(origin: "https://example.test", signerNpub: "owner", workspaceId: "one")
+            let account = scope.prefix + "|sync-encrypted"
+            let value = Data("1".utf8)
+            if imported {
+                reader.set(flags.service, account, data: value)
+                XCTAssertEqual(try flags.read(account: account), value)
+            } else {
+                try flags.write(value, account: account)
+            }
+            var doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            doc["entries"] = [String: Any]()
+            try JSONSerialization.data(withJSONObject: doc).write(to: url)
+            let sync = SyncEncryption(keyring: WorkspaceKeyring(storage: MemoryWorkspaceKeyStorage()), flagStorage: flags)
+            do {
+                try await sync.record(.init(enabled: false, epoch: nil, rotationRequired: false,
+                                            membersMissingKey: []), scope: scope)
+                XCTFail("Damaged flag permitted plaintext")
+            } catch LocalVaultError.corruptedVault { }
+            let gated = await sync.isEncrypted(scope)
+            XCTAssertTrue(gated)
+        }
+    }
+
     func testSilentImportPreservesLegacyAndNeverReplacesMissingWrappingKey() throws {
         let dir = temporaryDirectory("workspace-recovery")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -50,10 +84,12 @@ final class WorkspaceVaultStorageTests: XCTestCase {
 
 #if os(macOS)
 extension SyncEncryptedChatTests {
-    func testDeniedLegacyEpochQueuesUntilSilentRecovery() async throws {
+    func testDeniedLegacyEpochQueuesUntilVerifiedDelivery() async throws {
         let dir = temporaryDirectory("workspace-outbox")
         defer { try? FileManager.default.removeItem(at: dir) }
         let server = FakeEncryptedTower()
+        server.epoch = 2
+        let delivered = Data(repeating: 7, count: 32)
         let (h, scope) = try await harness(server)
         let wrapping = SyntheticWrappingKeyStore(loginKey: Data(repeating: 97, count: 32),
             status: .loginKeychainOnly(bundleIdentifier: "fixture", reason: "test"))
@@ -62,11 +98,18 @@ extension SyncEncryptedChatTests {
             backgroundReadService: "reader", wrappingKeys: wrapping).vault
         let reader = SyntheticLegacyKeychainReader()
         let keys = WorkspaceVaultStorage.keys
-        let account = scope.prefix + "|epoch|1"
-        reader.set(keys, account, data: try XCTUnwrap(server.keys[1]))
+        let account = scope.prefix + "|epoch|2"
+        reader.set(keys, account, data: delivered)
         reader.setOverride(keys, account, result: .interactionDenied(errSecInteractionNotAllowed))
-        SyncEncryption.useForTesting(SyncEncryption(keyring: WorkspaceKeyring(storage:
-            WorkspaceVaultStorage(service: keys, vault: vault, reader: reader)),
+        reader.setOverride(keys, scope.prefix + "|current", result: .interactionDenied(errSecAuthFailed))
+        let historical = scope.prefix + "|epoch|1"
+        reader.set(keys, historical, data: Data(repeating: 0x42, count: 32))
+        let ring = WorkspaceKeyring(storage: WorkspaceVaultStorage(service: keys, vault: vault, reader: reader))
+        do {
+            try await ring.install(key: delivered, epoch: 2, scope: scope)
+            XCTFail("Ordinary installation bypassed legacy denial")
+        } catch is LegacyWorkspaceKeyDenied { }
+        SyncEncryption.useForTesting(SyncEncryption(keyring: ring,
             flagStorage: WorkspaceVaultStorage(service: WorkspaceVaultStorage.flags, vault: vault, reader: reader)))
         _ = try await h.outbox.send(text: marker, mentions: [], target: h.target(),
                                     connection: h.connection, workspace: h.workspace)
@@ -75,10 +118,19 @@ extension SyncEncryptedChatTests {
         }
         XCTAssertEqual(server.lock.withLock { server.postCount }, 0)
         XCTAssertFalse(server.wire.contains(marker))
-        reader.setOverride(keys, account, result: nil)
+        XCTAssertFalse(vault.hasEntry(service: keys, account: account))
+        XCTAssertFalse(vault.hasEntry(service: keys, account: scope.prefix + "|current"))
+        server.lock.withLock { server.keys[2] = delivered }
         try await until(seconds: 20) { server.lock.withLock { server.rows.count == 1 } }
         await h.engine.waitUntilIdle()
-        XCTAssertTrue(vault.hasEntry(service: keys, account: account))
+        do {
+            try await ring.installVerifiedDelivery(key: Data(repeating: 9, count: 32), epoch: 2, scope: scope)
+            XCTFail("Conflicting delivery replaced an installed key")
+        } catch SyncEncryptionError.invalidKey { }
+        XCTAssertEqual(try vault.read(service: keys, account: account), delivered)
+        XCTAssertEqual(try vault.read(service: keys, account: scope.prefix + "|current"), Data("2".utf8))
+        XCTAssertEqual(try vault.read(service: keys, account: historical), Data(repeating: 0x42, count: 32))
+        XCTAssertEqual(reader.readLegacySecret(service: keys, account: historical), .found(Data(repeating: 0x42, count: 32)))
         XCTAssertFalse(server.wire.contains(marker))
         XCTAssertTrue(server.stored.contains("sync_enc"))
         let feed = try await h.store.reader.channelFeed(workspaceId: Fixtures.workspaceId,

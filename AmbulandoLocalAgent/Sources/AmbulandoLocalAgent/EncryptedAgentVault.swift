@@ -632,6 +632,14 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
         }
     }
 
+    private func writingKey(for backend: AgentVaultWrappingKeyBackend, empty: Bool) throws -> Data {
+        if empty { return try wrappingKeys.loadOrCreateKey(for: backend) }
+        guard let key = try wrappingKeys.loadKey(for: backend) else {
+            throw AgentVaultError.wrappingKeyUnavailable(status: errSecItemNotFound)
+        }
+        return key
+    }
+
     public func read(service: String, account: String) throws -> Data? {
         try validateService(service)
         return try withExclusiveFileLock {
@@ -691,7 +699,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                 activeBackend = .dataProtectionKeychain
                 wrappingKey = dpkKey
             } else {
-                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
+                wrappingKey = try writingKey(for: activeBackend, empty: doc.entries.isEmpty)
             }
             defer { wrappingKey.resetBytes(in: 0..<wrappingKey.count) }
             let entry = try seal(plaintext: plaintext, service: service, account: account, metadata: metadata, wrappingKey: wrappingKey)
@@ -771,7 +779,7 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
                     if var k = preloadedKey { k.resetBytes(in: 0..<k.count) }
                     return .alreadyComplete
                 }
-                return .ready(backend, preloadedKey)
+                return .ready(backend, try preloadedKey ?? writingKey(for: backend, empty: doc.entries.isEmpty))
             }
             switch outcome {
             case .alreadyComplete:
@@ -781,9 +789,6 @@ public final class EncryptedLocalAgentSecretStore: LocalAgentSecretStore, @unche
             case .ready(let backend, let preloaded):
                 activeBackend = backend
                 wrappingKey = preloaded
-            }
-            if wrappingKey == nil {
-                wrappingKey = try wrappingKeys.loadOrCreateKey(for: activeBackend)
             }
         } catch {
             let reason = error.localizedDescription
