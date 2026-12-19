@@ -162,9 +162,20 @@ may be omitted and a result too large to record may fail.
   only a nonempty `result` string and a `data` value is also accepted. The
   structured reply limit is 65,536 bytes, with at most 32,768 UTF-16 units
   of result text and 32,768 bytes of JSON data. An empty or incomplete final
-  reply fails the step. Ask the agent for a short explicit final answer and
-  check any side effects before retrying. Explicit
+  reply fails the step. Oversized plain replies also fail instead of passing
+  truncated text to later steps. Explicit
   `provider: "apple_on_device"` selects Foundation Models on macOS 26.
+- Mac 361 requires a committed Pi assistant reply with a normal provider
+  finish (`stop` or `end`) and no pending tool calls. Pi continues ordinary
+  tool rounds in the same session. A failed completion does not restart the
+  step. Check side effects before manually starting another run.
+- OpenRouter Routine turns can request up to 8,192 output tokens where the
+  bundled model catalogue and remaining context allow. Longer replies may
+  cost more. Unknown models and managed relay turns retain the 4,096 ceiling.
+  Failed Pi completions record provider type, stop and error categories,
+  final text byte count when available and configured ceiling when reported.
+  A length stop can occur below that ceiling. No reply or provider error
+  text is copied into these diagnostics.
 - Unattended session sandbox, verified by `RoutineSandboxTests` under the real
   `sandbox-exec` profile in a synthetic workspace:
   - A Routine session is never wider than the same agent's chat job. Pi drops

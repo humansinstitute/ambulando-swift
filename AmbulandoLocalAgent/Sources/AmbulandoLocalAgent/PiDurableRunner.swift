@@ -348,6 +348,7 @@ public actor PiDurableRunner {
         let iso = ISO8601DateFormatter()
         let runSpec: [String: Any] = [
             "routineOnly": routineOnly,
+            "routineStep": confineWritesToGrants,
             "managedTinfoil": provider.mode == .managedTinfoil,
             "managedCallLimit": provider.managedCallLimit,
             "model": [
@@ -474,7 +475,7 @@ public actor PiDurableRunner {
                 let res = frame["result"] as? [String: Any] ?? [:]
                 let raw = (try? JSONSerialization.data(withJSONObject: res)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 let idle = res["reason"] as? String == "worker_idle_timeout"
-                let status = idle ? "failed" : (res["status"] as? String ?? "done")
+                let status = idle ? "failed" : (res["status"] as? String ?? "malformed")
                 let answerObj = res["answer"] as? [String: Any]
                 let answerText = answerObj?["text"] as? String ?? (res["detail"] as? String ?? "")
                 if metrics?.stop == .call_limit, let text = answerObj?["text"] as? String, !text.isEmpty {
@@ -552,7 +553,7 @@ public actor PiDurableRunner {
                     status: "failed", answerText: "The managed agent stopped without a final answer. Check the latest job and partial work before retrying." + (metrics.map { " " + $0.summary } ?? ""),
                     piDurableVersion: terminalOutput.piDurableVersion, nodeVersion: terminalOutput.nodeVersion,
                     gatewayRequests: terminalOutput.gatewayRequests, toolBlockedCount: terminalOutput.toolBlockedCount,
-                    errorCode: terminalOutput.errorCode ?? "managed_incomplete", rawResultJSON: "{}")
+                    errorCode: terminalOutput.errorCode ?? "managed_incomplete", rawResultJSON: terminalOutput.rawResultJSON)
             }
             return terminalOutput
         }

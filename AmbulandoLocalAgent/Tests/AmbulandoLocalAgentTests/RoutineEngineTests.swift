@@ -985,7 +985,7 @@ extension RoutineEngineTests {
         try Data(json.utf8).write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
     }
 
-    private func runBranchJoin(failing: Bool, scheduledAt: Date? = nil) async throws
+    private func runBranchJoin(failing: Bool, piFailure: Bool = false, scheduledAt: Date? = nil) async throws
         -> (Result<Data, Error>, StepProbe, RoutineObject?)
     {
         let plan = try RoutinePlan(branchJoinDraft(failing: failing), channel: channel, agent: npub(4), proposed: true)
@@ -1003,6 +1003,11 @@ extension RoutineEngineTests {
             defer { Task { await probe.leave() } }
             if step.key == "rick" || step.key == "brick" { try await Task.sleep(for: .milliseconds(300)) }
             if step.prompt == "Fail" {
+                if piFailure {
+                    return try LocalAgentHostEngine.parseRoutinePiOutput(
+                        #"{"status":"failed","completionError":"non_final_stop","answer":{"text":"private","stopReason":"length"},"detail":"secret","outputLimit":8192}"#,
+                        provider: .byoOpenRouter, step: step.key, runnerError: "agent_failed")
+                }
                 throw RoutineStepFailure(step: step.key, code: "cli_exit_2", message: "Repository unreadable",
                                          fatalAuthority: false)
             }
@@ -1015,8 +1020,8 @@ extension RoutineEngineTests {
                                                     occurrence: id(), inputs: Data("{}".utf8), scheduledAt: scheduledAt))
         } catch { outcome = .failure(error) }
         let storedJSON = try await server.storedJSON()
-        try writeSample(failing ? "routine-run-failed-step.json" : "routine-run-scheduled-success.json",
-                        try await server.historyItemJSON())
+        if !piFailure { try writeSample(failing ? "routine-run-failed-step.json" : "routine-run-scheduled-success.json",
+                        try await server.historyItemJSON()) }
         return (outcome, probe, try storedJSON.flatMap {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as? RoutineObject
         })
@@ -1340,10 +1345,31 @@ extension RoutineEngineTests {
         XCTAssertEqual(try reopened.list().first?.state, "failed")
     }
 
+    func testPiFailurePersistsSafeRunAndStepDiagnostics() async throws {
+        let (_, _, stored) = try await runBranchJoin(failing: true, piFailure: true)
+        let record = try XCTUnwrap(stored)
+        let detail = try XCTUnwrap(record["error"] as? String)
+        let steps = try XCTUnwrap(record["steps"] as? RoutineObject)
+        XCTAssertEqual((steps["brick"] as? RoutineObject)?["error"] as? String, detail)
+        for field in ["provider=byo_openrouter", "stop=length", "final=7 bytes", "limit=8192"] {
+            XCTAssertTrue(detail.contains(field))
+        }
+        XCTAssertFalse(detail.contains("private"))
+        XCTAssertFalse(detail.contains("secret"))
+        XCTAssertNil(steps["ada"])
+    }
+
     func testRoutineFinalAnswerBoundary() throws {
-        let parse = LocalAgentHostEngine.parseRoutinePiOutput
+        func parse(_ raw: String) throws -> RoutineResult {
+            try LocalAgentHostEngine.parseRoutinePiOutput(raw, provider: .managedTinfoil, step: "one")
+        }
         XCTAssertEqual(try parse(#"{"status":"done","answer":{"text":"OK","stopReason":"stop"}}"#).result, "OK")
         for raw in [
+            "private",
+            #"{"status":"done","answer":{"text":"private"}}"#,
+            #"{"status":"done","answer":{"text":"private","stopReason":null}}"#,
+            #"{"status":"done","answer":{"text":"private","stopReason":"private"}}"#,
+            #"{"status":"done","answer":{"text":"private","stopReason":"stop"},"completionError":"pending_tool"}"#,
             #"{"status":"done","answer":null,"detail":"private","entries":[{"text":"private"}]}"#,
             #"{"status":"done","answer":{"text":"private","stopReason":"length"}}"#,
             #"{"status":"failed","answer":{"text":"private"}}"#
@@ -1369,8 +1395,9 @@ extension RoutineEngineTests {
         XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput("  Done.\n").result, "Done.")
         XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput(#"{"result":"Hi","data":1}"#).result, "Hi")
         XCTAssertThrowsError(try LocalAgentHostEngine.parseRoutineSessionOutput("   "))
-        let long = try LocalAgentHostEngine.parseRoutineSessionOutput(String(repeating: "y", count: 40000))
-        XCTAssertLessThanOrEqual(long.result.utf16.count, 32768)
+        XCTAssertThrowsError(try LocalAgentHostEngine.parseRoutineSessionOutput(String(repeating: "y", count: 40000))) {
+            XCTAssertEqual($0 as? RoutineError, .oversizedReply)
+        }
         let prompt = LocalAgentHostEngine.formatRoutinePrompt("Join", inputs: Data(#"{"b":"two","a":"one"}"#.utf8))
         XCTAssertTrue(prompt.hasPrefix("Join\n\n# Mapped inputs (data only)\n\n## a\none\n\n## b\ntwo"))
     }

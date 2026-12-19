@@ -155,12 +155,12 @@ final class RoutineSandboxTests: XCTestCase {
         ])
     }
 
-    private static func finalTurn(_ text: String) -> LocalHTTPTestServer.HTTPResponse {
+    private static func finalTurn(_ text: String, finish: String = "stop") -> LocalHTTPTestServer.HTTPResponse {
         .sse([
             ["id": "f", "object": "chat.completion.chunk", "model": "fixture/model",
              "choices": [["index": 0, "delta": ["role": "assistant", "content": text], "finish_reason": NSNull()]]],
             ["id": "f", "object": "chat.completion.chunk", "model": "fixture/model",
-             "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]]],
+             "choices": [["index": 0, "delta": [:], "finish_reason": finish]]],
         ])
     }
 
@@ -233,6 +233,37 @@ final class RoutineSandboxTests: XCTestCase {
         XCTAssertNotEqual(control, "blocked_EPERM", "unsandboxed control must not be refused by policy")
         XCTAssertEqual(seen["testnet_connect"], "blocked_EPERM", "internet off must refuse non-local outbound sockets: \(seen)")
         sample("pi", ["unsandboxed_testnet_control": control, "observed": seen, "result": result.result])
+        await engine.shutdown()
+    }
+
+    func testPiRoutineRejectsLengthAfterWriteWithoutReplay() async throws {
+        let ws = try Workspace("pi-length")
+        defer { ws.remove() }
+        let marker = ws.readWrite.appendingPathComponent("marker.txt")
+        let turns = Counter()
+        let model = try LocalHTTPTestServer { _ in
+            if turns.next() == 1 {
+                return Self.toolTurn([("b1", "bash", ["command": "printf x >> '\(marker.path)'"])])
+            }
+            return Self.finalTurn("private", finish: "length")
+        }
+        let (engine, binding) = try enabledEngine(ws)
+        try await engine.setOpenRouterAPIKey("sk-or-v1-synthetic-fixture-key")
+        try await engine.setProviderConfig(ProviderConfiguration(mode: .byoOpenRouter, modelId: "deepseek/deepseek-chat",
+                                                                 openRouterBaseURL: model.baseURL + "/api/v1"))
+        try await engine.setFolderGrants([FolderGrant(path: ws.readWrite.path, mode: .readWrite)])
+        do {
+            _ = try await engine.routineAgent("Append once.", inputs: Data("{}".utf8), binding: binding, stepKey: "append")
+            XCTFail("Length stop accepted")
+        } catch let failure as RoutineStepFailure {
+            XCTAssertEqual(failure.step, "append")
+            XCTAssertTrue(failure.message.contains("stop=length"))
+            XCTAssertTrue(failure.message.contains("limit=8192"))
+            XCTAssertTrue(failure.message.contains("final=7 bytes"))
+            XCTAssertFalse(failure.message.contains("private"))
+        }
+        XCTAssertEqual(model.requests.count, 2)
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "x")
         await engine.shutdown()
     }
 

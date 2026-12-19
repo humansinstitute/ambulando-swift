@@ -1648,38 +1648,59 @@ extension LocalAgentHostEngine {
                 throw bytes.count > 65536 ? RoutineError.oversizedReply : RoutineError.malformedReply
             }
         }
-        let maxUTF16 = 32768
-        let bounded: String
-        if trimmed.utf16.count <= maxUTF16 {
-            bounded = trimmed
-        } else {
-            let suffix = "\n…[truncated]"
-            let budget = maxUTF16 - suffix.utf16.count
-            var end = trimmed.startIndex
-            var count = 0
-            for idx in trimmed.indices {
-                let len = trimmed[idx].utf16.count
-                if count + len > budget { break }
-                count += len
-                end = trimmed.index(after: idx)
-            }
-            bounded = String(trimmed[..<end]) + suffix
-        }
-        let result = RoutineResult(result: bounded, data: Data("null".utf8))
+        let result = RoutineResult(result: trimmed, data: Data("null".utf8))
         _ = try result.fields()
         return result
     }
 
-    static func parseRoutinePiOutput(_ raw: String) throws -> RoutineResult {
-        // Diagnostics and transcript entries are never substitutes for a final answer.
-        guard let frame = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? RoutineObject,
-              frame["status"] as? String == "done" else { throw RoutineError.incompleteReply }
-        guard let answer = frame["answer"] as? RoutineObject else { throw RoutineError.emptyReply }
-        if let reason = answer["stopReason"], !(reason is NSNull), reason as? String != "stop" {
-            throw RoutineError.incompleteReply
+    // Only closed categories and counts reach the attempt journal and run ledger.
+    // Never use provider detail, transcript text or partial reports as diagnostics.
+    static func parseRoutinePiOutput(_ raw: String, provider: ProviderMode, step: String,
+                                     runnerError: String? = nil) throws -> RoutineResult {
+        let frame = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? RoutineObject
+        func category(_ value: Any?, _ known: [String]) -> String {
+            guard let value, !(value is NSNull) else { return "missing" }
+            guard let text = value as? String, known.contains(text) else { return "unknown" }
+            return text
         }
-        guard let text = answer["text"] as? String else { throw RoutineError.emptyReply }
-        return try parseRoutineSessionOutput(text)
+        let answer = frame?["answer"] as? RoutineObject
+        let text = answer?["text"] as? String
+        let status = category(frame?["status"], ["done", "failed", "cancelled", "unanswered"])
+        let stop = category(answer?["stopReason"], ["stop", "length", "toolUse", "error", "aborted", "deferred"])
+        let cause = category(frame?["completionError"] ?? frame?["reason"],
+                             ["missing_assistant", "empty_final", "pending_tool", "model_error", "missing_finish",
+                              "non_final_stop", "content_filter", "network_error", "worker_idle_timeout"])
+        do {
+            if cause == "empty_final" { throw RoutineError.emptyReply }
+            guard runnerError == nil, status == "done", cause == "missing" else { throw RoutineError.incompleteReply }
+            guard let answer else { throw RoutineError.emptyReply }
+            guard stop == "stop", answer["errorMessage"] == nil else { throw RoutineError.incompleteReply }
+            guard let text else { throw RoutineError.emptyReply }
+            return try parseRoutineSessionOutput(text)
+        } catch let error as RoutineError {
+            var code = error.rawValue
+            if let runnerError, RuntimeEvent.Reason(rawValue: runnerError) != nil ||
+                ManagedTurnMetrics.Stop(rawValue: runnerError) != nil ||
+                ["worker_exit", "worker_fatal", "managed_incomplete", "gateway_transport_error",
+                 "missing_openrouter_key", "bad_gateway", "wrong_runner"].contains(runnerError) ||
+                runnerError.wholeMatch(of: /upstream_http_[1-5][0-9]{2}/) != nil {
+                code = runnerError
+            }
+            let size = text.map { "\($0.utf8.count) bytes" } ?? "absent"
+            let limit = (frame?["outputLimit"] as? Int).map { " limit=\($0)" } ?? ""
+            let summary: String
+            if frame == nil || (status == "missing" && runnerError == nil) {
+                summary = "The runner returned a malformed completion."
+            } else if stop == "length" {
+                summary = "The model reached its output limit. Check partial work before retrying with a shorter answer."
+            } else if let managed = ManagedTurnMetrics.Stop(rawValue: code) {
+                summary = managed.message
+            } else {
+                summary = error.localizedDescription
+            }
+            let detail = "provider=\(provider.rawValue) status=\(status) stop=\(stop) cause=\(cause) code=\(code) final=\(size)\(limit)"
+            throw RoutineStepFailure(step: step, code: code, message: "\(summary) \(detail)", fatalAuthority: false)
+        }
     }
 
     /// Runs a real scoped local agent session for a Routine step, respecting only this
@@ -1848,12 +1869,6 @@ extension LocalAgentHostEngine {
                 )
             } onCancel: { Task { await runner.cancelActive() } }
             guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
-            guard result.status == "done" else {
-                let code = result.errorCode ?? "agent_failed"
-                let rawMsg = result.answerText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let msg = SecretRedactor.redact(rawMsg.isEmpty ? "Agent step did not complete." : rawMsg)
-                throw RoutineStepFailure(step: stepKey ?? "agent", code: code, message: String(msg.prefix(1000)), fatalAuthority: false)
-            }
             if noFolders, result.toolBlockedCount != 0 {
                 throw RoutineStepFailure(
                     step: stepKey ?? "agent",
@@ -1862,7 +1877,10 @@ extension LocalAgentHostEngine {
                     fatalAuthority: false
                 )
             }
-            return try Self.parseRoutinePiOutput(result.rawResultJSON)
+            return try Self.parseRoutinePiOutput(
+                result.rawResultJSON, provider: original.mode, step: stepKey ?? "agent",
+                runnerError: result.status == "done" ? nil : result.errorCode ?? "agent_failed"
+            )
         }
     }
 }

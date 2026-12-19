@@ -451,6 +451,11 @@ async function executeRun(spec, gatewayPort) {
   process.env.OPENROUTER_API_KEY = PLACEHOLDER_KEY;
   const realOpenRouter = openrouterProvider();
   const catalogue = realOpenRouter.getModels().find((m) => m.id === modelId);
+  // Leave managed billing limits and unknown models alone. Pi also clamps
+  // each request to the space remaining in the context window.
+  const routine = spec.routineStep === true;
+  const routineLimit = routine && !spec.managedTinfoil && catalogue?.maxTokens
+    ? Math.min(8192, catalogue.maxTokens) : undefined;
   const model = {
     ...(catalogue ?? {
       type: 'chat',
@@ -464,10 +469,21 @@ async function executeRun(spec, gatewayPort) {
     }),
     baseUrl: base,
     contextWindow: modelSpec.contextWindow || catalogue?.contextWindow || 128_000,
-    maxTokens: modelSpec.maxTokens || catalogue?.maxTokens || 4096,
+    maxTokens: routineLimit || modelSpec.maxTokens || catalogue?.maxTokens || 4096,
     cost: modelSpec.cost || catalogue?.cost || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
 
+  let providerError;
+  const observer = {
+    ...inactivity,
+    onResult(message) {
+      providerError = undefined;
+      if (message?.stopReason !== 'error') return;
+      const raw = message.rawStopReason;
+      providerError = ['content_filter', 'network_error'].includes(raw) ? raw :
+        message.errorMessage?.includes('Stream ended without finish_reason') ? 'missing_finish' : 'model_error';
+    },
+  };
   const models = createModels();
   models.setProvider(createProvider({
     id: 'openrouter',
@@ -475,7 +491,7 @@ async function executeRun(spec, gatewayPort) {
     baseUrl: base,
     auth: realOpenRouter.auth,
     models: [model],
-    api: observedCompletions(inactivity),
+    api: observedCompletions(observer),
   }));
 
   internetAllowed = Boolean(spec.internet?.allowed);
@@ -648,7 +664,7 @@ async function executeRun(spec, gatewayPort) {
       registry,
       env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? workDir, shellEnv }),
       settings: {
-        retry: { enabled: !turn, maxRetries: turn ? 0 : (spec.maxRetries ?? 1), baseDelayMs: 500, maxAgentDelayMs: 4000 },
+        retry: { enabled: !turn && !routine, maxRetries: turn || routine ? 0 : (spec.maxRetries ?? 1), baseDelayMs: 500, maxAgentDelayMs: 4000 },
         compaction: { enabled: true, reserveTokens: Math.min(model.maxTokens + 2048, Math.floor(model.contextWindow / 3)), keepRecentTokens: Math.min(16384, Math.floor(model.contextWindow / 4)), backgroundTokens: 0 },
         stream: { timeoutMs: spec.timeoutMs || 180_000, maxRetries: 0 },
       },
@@ -713,10 +729,19 @@ async function executeRun(spec, gatewayPort) {
     });
 
     let answer = null;
+    // Pi's done means the submission settled. Length stops and toolUse
+    // without calls also settle. Only the referenced assistant can be final.
+    let completionError = settled.status === 'done' ? 'missing_assistant' : providerError;
     if (settled.status === 'done' && settled.answer !== undefined) {
       const record = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context).catch(() => undefined);
       const m = record?.model?.[0];
-      if (m) {
+      if (m?.role === 'assistant') {
+        completionError = undefined;
+        if (Array.isArray(m.content) && m.content.some(block => block.type === 'toolCall')) completionError = 'pending_tool';
+        else if (m.errorMessage) completionError = 'model_error';
+        else if (m.stopReason !== 'stop') completionError = 'non_final_stop';
+        else if (!['stop', 'end'].includes(m.rawStopReason)) completionError = 'missing_finish';
+        else if (!textOf(m).trim()) completionError = 'empty_final';
         answer = {
           text: textOf(m),
           stopReason: m.stopReason ?? null,
@@ -741,7 +766,8 @@ async function executeRun(spec, gatewayPort) {
     }
     const usage = await harness.usage(context).catch(() => null);
     return {
-      status: cancelRequested ? 'cancelled' : turn?.stop ? 'failed' : settled.status,
+      status: cancelRequested ? 'cancelled' : turn?.stop || (routine && completionError) ? 'failed' : settled.status,
+      ...(routine ? { completionError, outputLimit: model.maxTokens } : {}),
       ...(turn ? { metrics: turn.summary(usage) } : {}),
       reason: turn?.stop ? null : settled.reason ?? null,
       detail: turn?.stop ? null : settled.detail ?? null,

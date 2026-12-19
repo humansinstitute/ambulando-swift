@@ -76,7 +76,14 @@ test('probe verifies actual @earendil-works/pi-durable 1.5.0 and secret-free env
   assert.equal(res.probe.piDurable, '1.5.0');
 });
 
-test('real Pi Durable multi-turn folder task reads files, writes summary, and enforces read-only grant', async () => {
+test('real Pi Durable multi-turn folder task reads files, writes summary, and enforces read-only grant',
+  () => folderTask(false, 'stop'));
+for (const finish of ['stop', 'length']) {
+  test(`Pi Routine continues after tools and writes once before ${finish}`, () => folderTask(true, finish));
+}
+
+async function folderTask(routineStep, finish) {
+  const model = routineStep ? 'deepseek/deepseek-chat' : 'test/local-model';
   const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-task-'));
   const rwDir = join(root, 'workspace');
   const roDir = join(root, 'reference-ro');
@@ -97,7 +104,8 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
       if (f.t !== 'gw_req') return;
       turn += 1;
       const body = JSON.parse(f.body);
-      assert.equal(body.model, 'test/local-model');
+      assert.equal(body.model, model);
+      if (routineStep) assert.equal(body.max_tokens ?? body.max_completion_tokens, 8192);
       let chunks;
       if (turn === 1) {
         // Ask Pi Durable to read notes.txt and also attempt an illegal write to the read-only symlink!
@@ -105,7 +113,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
           {
             id: 'chatcmpl-1',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
+            model,
             choices: [{
               index: 0,
               delta: {
@@ -122,7 +130,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
           {
             id: 'chatcmpl-1',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
+            model,
             choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
             usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
           },
@@ -133,7 +141,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
           {
             id: 'chatcmpl-2',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
+            model,
             choices: [{
               index: 0,
               delta: {
@@ -148,7 +156,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
           {
             id: 'chatcmpl-2',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
+            model,
             choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
             usage: { prompt_tokens: 80, completion_tokens: 25, total_tokens: 105 },
           },
@@ -158,14 +166,14 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
           {
             id: 'chatcmpl-3',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
+            model,
             choices: [{ index: 0, delta: { role: 'assistant', content: 'Created summary.md with total 42; read-only folder remained protected.' }, finish_reason: null }],
           },
           {
             id: 'chatcmpl-3',
             object: 'chat.completion.chunk',
-            model: 'test/local-model',
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: finish }],
             usage: { prompt_tokens: 100, completion_tokens: 15, total_tokens: 115 },
           },
         ];
@@ -178,7 +186,8 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
     w.send({
       t: 'start',
       run: {
-        model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
+        routineStep,
+        model: { id: model, contextWindow: 32000, maxTokens: routineStep ? 4096 : 1024 },
         workDir: rwDir,
         sessionDb,
         folders: [
@@ -193,7 +202,8 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
 
     const resultFrame = await w.waitFor((f) => f.t === 'result' || f.t === 'fatal', 20_000);
     assert.equal(resultFrame.t, 'result', `Unexpected fatal: ${JSON.stringify(resultFrame)}`);
-    assert.equal(resultFrame.result.status, 'done');
+    assert.equal(resultFrame.result.status, finish === 'stop' ? 'done' : 'failed');
+    assert.equal(resultFrame.result.answer.stopReason, finish);
     assert.equal(resultFrame.result.piDurable, '1.5.0');
     assert.equal(resultFrame.result.gatewayRequests, 3);
     assert.equal(resultFrame.result.toolStats.bash, 1);
@@ -204,7 +214,7 @@ test('real Pi Durable multi-turn folder task reads files, writes summary, and en
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+}
 
 test('internet permission allows direct fetch when granted and blocks after revocation', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-net-'));
@@ -396,7 +406,7 @@ for (const [scenario, limit, expectedPosts, stop] of [
   });
 }
 
-async function timedWorker(t) {
+async function timedWorker(t, routineStep = false) {
   const root = mkdtempSync(join(tmpdir(), 'ambulando-pi-clock-'));
   const w = spawnWorker({}, join(HERE, 'turn-clock.mjs'));
   t.after(() => {
@@ -407,7 +417,7 @@ async function timedWorker(t) {
   await w.waitFor(f => f.t === 'hello');
   w.send({ t: 'start', run: {
     model: { id: 'test/local-model', contextWindow: 32000, maxTokens: 1024 },
-    workDir: root, sessionDb: join(root, 'session.sqlite'), prompt: 'Wait',
+    workDir: root, sessionDb: join(root, 'session.sqlite'), prompt: 'Wait', routineStep,
   } });
   const { id } = await w.waitFor(f => f.t === 'gw_req');
   w.send({ t: 'gw_head', id, contentType: 'text/event-stream' });
@@ -453,3 +463,31 @@ test('decoded model deltas keep a Pi turn alive over six simulated hours', { tim
   assert.equal(result.status, 'done');
   assert.equal(result.answer.text, 'x'.repeat(18));
 });
+
+for (const [finish, error] of [
+  ['stop', undefined], ['mixed', 'pending_tool'], ['end', undefined], ['length', 'non_final_stop'],
+  ['tool_calls', 'non_final_stop'], ['content_filter', 'content_filter'], [null, 'missing_finish'],
+]) {
+  test(`Routine worker checks provider finish ${finish}`, { timeout: 15000 }, async t => {
+    const worker = await timedWorker(t, true);
+    const event = (delta, finish_reason) => ({
+      id: 'c1', object: 'chat.completion.chunk', model: 'test/local-model',
+      choices: [{ index: 0, delta, finish_reason }],
+    });
+    const delta = { role: 'assistant', content: 'fixture' };
+    if (finish === 'mixed') {
+      delta.tool_calls = [{ index: 0, id: 'pending', type: 'function', function: { name: 'read', arguments: '{}' } }];
+    }
+    worker.chunk(sseChunks([event(delta, null), event({}, finish === 'mixed' ? 'stop' : finish)]));
+    worker.end();
+    const result = await worker.result();
+    assert.equal(result.gatewayRequests, 1);
+    assert.equal(result.completionError, error);
+    if (error) assert.notEqual(result.status, 'done');
+    else {
+      assert.equal(result.status, 'done');
+      assert.equal(result.answer.text, 'fixture');
+      assert.equal(result.answer.stopReason, 'stop');
+    }
+  });
+}
