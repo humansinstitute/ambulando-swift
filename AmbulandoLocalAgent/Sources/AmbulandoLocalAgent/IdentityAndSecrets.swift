@@ -1,3 +1,5 @@
+import enum AmbulandoCore.NIP44
+import enum AmbulandoCore.SyncCipher
 import Foundation
 import P256K
 import Security
@@ -145,6 +147,7 @@ public struct AgentSigningPolicy: Sendable {
     public var allowedNStackOrigins: Set<String>
     public var allowedWorkspaces: Set<String>
     var routineApp: String?
+    var allowsAgentSourceReads = false
     public var allowedRelayOrigin: String?
     /// Read-only navigation routes used by the standalone CLI through the host bridge.
     /// Off for the helper's own requests.
@@ -221,6 +224,8 @@ public struct AgentSigningPolicy: Sendable {
         let sub = String(rest[slash...])
         let allowed: Bool =
             (method == "GET" && (sub == "/me" || sub == "/members")) ||
+            (allowsAgentSourceReads && method == "GET" && (sub == "/sync-encryption" ||
+             (sub.hasPrefix("/messages/") && isLowercaseUUID(String(sub.dropFirst("/messages/".count)))))) ||
             sub.hasPrefix("/agent-notifications") ||
             sub.hasPrefix("/channels/") ||
             sub.hasPrefix("/tasks/") ||
@@ -449,6 +454,15 @@ public final class LocalAgentIdentity: Sendable {
         return try withSecretScalar { scalar in
             try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: body, createdAt: createdAt),
                                         secretScalar: scalar)
+        }
+    }
+
+    func openWorkspaceKey(_ wrapped: String, wrapper: String, workspace: String, epoch: Int) throws -> Data {
+        guard let peer = NostrKeys.publicKeyHex(npub: wrapper) else { throw LocalAgentError.message("Invalid workspace key sender.") }
+        return try withSecretScalar { scalar in
+            let key = try NIP44.conversationKey(secret: scalar, peer: peer)
+            let text = try NIP44.decryptStrict(wrapped, key: key)
+            return try SyncCipher.parseWrapPlaintext(text, workspaceId: workspace, epoch: epoch)
         }
     }
 

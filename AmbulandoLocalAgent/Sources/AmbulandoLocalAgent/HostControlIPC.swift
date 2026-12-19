@@ -300,7 +300,7 @@ public final class HostControlServer: @unchecked Sendable {
                 return (200, encodeJSON(try await engine.changeAuthor(change)))
 
             case ("POST", "/v1/enroll"):
-                struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
+                struct Req: Decodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String]; let encrypted: Bool? }
                 let req = try decoder.decode(Req.self, from: body)
                 guard req.trustedAuthors.count == 1, let owner = req.trustedAuthors.first,
                       owner != engine.identity.npub, NostrKeys.isValidNpub(owner) else {
@@ -308,7 +308,7 @@ public final class HostControlServer: @unchecked Sendable {
                 }
                 let binding = WorkspaceEnrollmentBinding(origin: req.origin, workspaceId: req.workspaceId, appNpub: req.appNpub,
                                                          agentNpub: engine.identity.npub, trustedAuthors: req.trustedAuthors)
-                return (200, encodeJSON(try await engine.enrollWorkspace(binding)))
+                return (200, encodeJSON(try await engine.enrollWorkspace(binding, requireEncryption: req.encrypted == true)))
 
             case ("POST", "/v1/enroll/revoke"):
                 struct Req: Decodable { let bindingId: String }
@@ -611,9 +611,9 @@ public actor LocalAgentHostClient {
         _ = try await send("POST", path: "/v1/provider/openrouter-key/clear", as: Ack.self)
     }
 
-    public func enroll(origin: String, workspaceId: String, appNpub: String, trustedAuthors: [String]) async throws -> WorkspaceEnrollmentBinding {
-        struct Req: Encodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String] }
-        let body = try JSONEncoder().encode(Req(origin: origin, workspaceId: workspaceId, appNpub: appNpub, trustedAuthors: trustedAuthors))
+    public func enroll(origin: String, workspaceId: String, appNpub: String, trustedAuthors: [String], encrypted: Bool = false) async throws -> WorkspaceEnrollmentBinding {
+        struct Req: Encodable { let origin: String; let workspaceId: String; let appNpub: String; let trustedAuthors: [String]; let encrypted: Bool? }
+        let body = try JSONEncoder().encode(Req(origin: origin, workspaceId: workspaceId, appNpub: appNpub, trustedAuthors: trustedAuthors, encrypted: encrypted))
         return try await send("POST", path: "/v1/enroll", body: body, timeout: 60, as: WorkspaceEnrollmentBinding.self)
     }
 

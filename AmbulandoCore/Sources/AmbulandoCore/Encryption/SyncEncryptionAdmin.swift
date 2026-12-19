@@ -43,12 +43,12 @@ public enum SyncEncryptionAdmin {
     /// Gives every member the server lists as missing a key every retained epoch this device holds (protocol 4.3), so
     /// late members and agents can read history. Returns the npubs served. Wrapping needs an unlocked identity.
     @discardableResult
-    public static func deliverKeys(client: TowerClient, workspaceId: String, appNpub: String, identity: IdentityService, signerNpub: String) async throws -> [String] {
+    public static func deliverKeys(client: TowerClient, workspaceId: String, appNpub: String, identity: IdentityService, signerNpub: String, recipient: String? = nil) async throws -> [String] {
         let sync = SyncEncryption.shared
         let scope = WorkspaceKeyScope(origin: client.origin, signerNpub: signerNpub, workspaceId: workspaceId)
         let state = try await sync.refresh(client: client, workspaceId: workspaceId, appNpub: appNpub, identity: identity, signerNpub: signerNpub)
         guard state.enabled, let current = state.epoch else { return [] }
-        let missing = state.membersMissingKey.filter { NostrKeys.isValidNpub($0) && $0 != signerNpub }
+        let missing = state.membersMissingKey.filter { NostrKeys.isValidNpub($0) && $0 != signerNpub && (recipient == nil || recipient == $0) }
         guard !missing.isEmpty else { return [] }
         guard await sync.keyring.hasKey(epoch: current, scope: scope) else { throw SyncEncryptionError.keyMissing(epoch: current) }
         var served = Set<String>()

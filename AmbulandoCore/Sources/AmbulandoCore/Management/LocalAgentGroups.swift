@@ -1,21 +1,54 @@
 import Foundation
 
+extension AdministrationRow {
+    public var automaticGroup: Bool {
+        fields["kind"] == "system" && fields["membership_mode"] == "automatic"
+    }
+
+    public var allowsManualMembership: Bool {
+        fields["kind"] == "custom" || (fields["kind"] == "system" && ["People", "Agents"].contains(title) && !automaticGroup)
+    }
+
+    public var automaticMembership: String {
+        guard automaticGroup else { return "Workspace administrators manage this group." }
+        return switch title {
+        case "Agents": "NStack automatically adds and removes agents as they join or leave this workspace."
+        case "People": "NStack automatically includes people without agent or app roles."
+        case "Admins": "Membership follows workspace administrator roles. Change roles in workspace settings."
+        case "Workspace": "NStack automatically includes everyone in this workspace, including agents."
+        default: "NStack manages membership automatically."
+        }
+    }
+}
+
 public enum AgentGroupStatus: Sendable, Equatable {
     case member, inherited, managed, available
 
     public static func status(_ row: AdministrationRow, npub: String) -> Self {
         if GroupDirectory.contains(row, npub: npub) { return .member }
         if row.effectiveMemberNpubs?.contains(npub) == true { return .inherited }
-        // Agents may also be a system group. It is a deliberate user choice.
-        return ["workspace", "admins"].contains(row.title.lowercased()) ? .managed : .available
+        return row.allowsManualMembership ? .available : .managed
     }
 }
 
 extension ScopeChannelManager {
+    public func confirmAgentGroups(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, npub: String, encrypted: Bool) async throws {
+        try await refreshAdministration(connection, workspace, list: .groups)
+        let groups = try await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .groups)
+        guard encrypted || groups.contains(where: { $0.title == "Agents" && $0.automaticGroup }) else { return }
+        for name in ["Workspace", "Agents"] {
+            guard groups.contains(where: {
+                $0.fields["kind"] == "system" && $0.title == name && GroupDirectory.contains($0, npub: npub)
+            }) else {
+                throw ManagementError.unexpected("Waiting for NStack to include the agent in \(name). Retry after automatic membership updates.")
+            }
+        }
+    }
+
     private func enrolledAgent(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, npub: String) async throws -> AdministrationRow {
         try await refreshAdministration(connection, workspace, list: .members)
         let rows = try await store.reader.administrationRows(connection: connection.id, workspace: workspace.id, list: .members)
-        guard let agent = rows.first(where: { $0.fields["npub"] == npub && $0.fields["kind"] == "agent" }) else {
+        guard let agent = rows.first(where: { $0.fields["npub"] == npub && ($0.fields["kind"] == "agent" || ($0.fields["kind"] == "human" && $0.fields["role"] == "agent")) }) else {
             throw ManagementError.notFound("The agent is missing from the workspace directory. Check enrolment first.")
         }
         return agent

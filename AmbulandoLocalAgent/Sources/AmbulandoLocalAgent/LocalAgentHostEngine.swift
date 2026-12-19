@@ -119,7 +119,7 @@ public actor LocalAgentHostEngine {
             try resolvedSecretStore.read(service: KeychainLocalAgentSecretStore.providerService, account: claudeAccount)
                 .map { String(decoding: $0, as: UTF8.self) }
         }
-        let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession)
+        let client = NStackAgentClient(identity: localIdentity, urlSession: urlSession, database: localDB)
         self.nstackClient = client
         self.activity = AgentActivityPublisher(db: localDB, client: client, agentNpub: localIdentity.npub, heartbeatInterval: activityHeartbeatInterval)
         self.connectionState = (try? localDB.desiredState()) == .stopped ? .stopped : .connecting
@@ -414,10 +414,11 @@ public actor LocalAgentHostEngine {
     /// - `403 subscription_revoked` is final for that consumer. Nothing is replaced automatically: the owner removes the
     ///   enrolment (which forgets the consumer) and enrols again.
     /// - Tower's recovery cursor is adopted when it reports a retention gap, or when the binding already recorded one.
-    public func enrollWorkspace(_ binding: WorkspaceEnrollmentBinding, setNotificationOnlyProfile: Bool = true) async throws -> WorkspaceEnrollmentBinding {
+    public func enrollWorkspace(_ binding: WorkspaceEnrollmentBinding, setNotificationOnlyProfile: Bool = true, requireEncryption: Bool = false) async throws -> WorkspaceEnrollmentBinding {
         var request = binding
         request.agentNpub = identity.npub
         let key = Self.enrolmentKey(request)
+        if requireEncryption { try await nstackClient.requireEncryptedWorkspace(request) }
         if let running = enrolmentsInFlight[key] { return try await running.value }
         let task = Task { try await self.performEnrolment(request, key: key, setNotificationOnlyProfile: setNotificationOnlyProfile) }
         enrolmentsInFlight[key] = task
@@ -431,6 +432,16 @@ public actor LocalAgentHostEngine {
 
     private func savedBinding(forKey key: String) throws -> WorkspaceEnrollmentBinding? {
         try db.listBindings().first { Self.enrolmentKey($0) == key }
+    }
+
+    private static func enrolmentFailure(_ step: String, _ error: Error) -> LocalAgentError {
+        let reason: String
+        if case LocalAgentError.httpError(let status, let code, _) = error {
+            let safeCode = code.flatMap { $0.range(of: "^[a-zA-Z0-9_-]{1,64}$", options: .regularExpression) == nil ? nil : $0 }
+            reason = "HTTP \(status)" + (safeCode.map { " (\($0))" } ?? "")
+        } else if error is URLError { reason = "Check the network connection." }
+        else { reason = "NStack did not confirm this step." }
+        return .message("\(step) failed. \(reason) Check workspace access and NStack support, then retry enrolment.")
     }
 
     private func performEnrolment(_ request: WorkspaceEnrollmentBinding, key: String, setNotificationOnlyProfile: Bool) async throws -> WorkspaceEnrollmentBinding {
@@ -452,9 +463,13 @@ public actor LocalAgentHostEngine {
             }
             try db.setSetting(pendingKey, value: PendingEnrolment(bindingId: updated.id, consumerId: updated.consumerId).encoded)
         }
-        _ = try await nstackClient.verifyMembership(binding: updated)
+        do { _ = try await nstackClient.verifyMembership(binding: updated) }
+        catch { throw Self.enrolmentFailure("Agent membership", error) }
+        do { _ = try await nstackClient.agentKeys(updated) }
+        catch { throw Self.enrolmentFailure("Workspace key verification", error) }
         if setNotificationOnlyProfile {
-            try? await nstackClient.setNotificationOnlyAccessProfile(binding: updated)
+            do { try await nstackClient.setNotificationOnlyAccessProfile(binding: updated) }
+            catch { throw Self.enrolmentFailure("Notification access profile", error) }
         }
         let sub: AgentNotificationSubscriptionResponse
         do {
@@ -462,6 +477,9 @@ public actor LocalAgentHostEngine {
         } catch LocalAgentError.httpError(let status, let code, _) where status == 403 && code == "subscription_revoked" {
             db.log("warn", category: "enrollment", "Consumer \(updated.consumerId) is revoked on workspace \(updated.workspaceId); enrolment refused.")
             throw LocalAgentError.subscriptionRevoked(workspaceId: updated.workspaceId)
+        } catch { throw Self.enrolmentFailure("Notification subscription", error) }
+        guard sub.recipient_npub == identity.npub, isLowercaseUUID(sub.subscription_id), !sub.cursor.isEmpty else {
+            throw LocalAgentError.message("Invalid notification subscription identity or cursor. Check NStack and retry.")
         }
         if let known = updated.subscriptionId, known != sub.subscription_id {
             throw LocalAgentError.message("Tower returned a different subscription (\(sub.subscription_id)) for this agent's consumer than the one it enrolled (\(known)); enrolment refused.")
@@ -470,6 +488,13 @@ public actor LocalAgentHostEngine {
             throw LocalAgentError.message("Tower returned a subscription for another consumer; enrolment refused.")
         }
         updated.subscriptionId = sub.subscription_id
+        // Probe without consuming the first page. Only normal intake may advance or acknowledge it.
+        do {
+            let page = try await nstackClient.pollNotifications(binding: updated, cursor: sub.cursor, limit: 1)
+            guard page.subscription_id == sub.subscription_id, !page.next_cursor.isEmpty else {
+                throw LocalAgentError.message("Invalid notification page.")
+            }
+        } catch { throw Self.enrolmentFailure("Notification connectivity", error) }
         // Read the cursor at save time: a poll may have advanced it while this enrolment waited on the network.
         let current = try savedBinding(forKey: key)
         guard current?.id == existing?.id else { throw LocalAgentError.message("Enrollment changed.") }
@@ -561,9 +586,7 @@ public actor LocalAgentHostEngine {
         try pump()
         var didWork = false
         let bindings = try db.listBindings().filter(\.enabled)
-        if bindings.isEmpty {
-            connectionState = .connected
-        }
+        if bindings.isEmpty { connectionState = .connecting }
 
         for binding in bindings {
             let processed = try await pollAndAdmit(binding: binding)
@@ -658,8 +681,9 @@ public actor LocalAgentHostEngine {
         }
 
         let context: NotificationContextPayload
+        let openedBody: String?
         do {
-            context = try await nstackClient.fetchNotificationContext(binding: binding, notificationId: envelope.id)
+            (context, openedBody) = try await nstackClient.agentContext(binding, envelope)
         } catch LocalAgentError.sourceGone {
             try await nstackClient.acknowledgeNotification(binding: binding, notificationId: envelope.id, subscriptionId: subscriptionId, outcome: .sourceGone)
             return false
@@ -676,7 +700,7 @@ public actor LocalAgentHostEngine {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
 
-        if let message = context.trigger_message {
+        if var message = context.trigger_message {
             let allowDM = envelope.kind == "direct_message" || envelope.kind == "agent_direct_recipient"
             switch InstructionVerifier.verifyChatTrigger(
                 message: message,
@@ -694,6 +718,8 @@ public actor LocalAgentHostEngine {
             case .success(let eventId):
                 // verifyChatTrigger only succeeds for a message with a lowercase UUID thread.
                 guard let threadId = message.thread_id else { return false }
+                // The signature covers the canonical envelope digest, never the decrypted text.
+                if let openedBody { message.body = openedBody }
                 let dispatch = try Self.chatDispatch(context, message: message, threadId: threadId)
                 let triggerRecord: [String: String] = [
                     "target_kind": "chat",

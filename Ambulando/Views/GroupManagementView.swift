@@ -129,8 +129,8 @@ private struct GroupDirectoryRow: View {
             Image(systemName: "person.3.fill").foregroundStyle(.tint).frame(width: 30)
             VStack(alignment: .leading, spacing: 4) {
                 Text(group.title).font(.amb(.headline)).lineLimit(2)
-                Text("\(group.children.count) \(group.children.count == 1 ? "person" : "people") · \(group.childGroupIds.count) \(group.childGroupIds.count == 1 ? "group" : "groups")").font(.amb(.caption)).foregroundStyle(.secondary)
-                Text((group.fields["kind"] ?? "Group").capitalized).font(.amb(.caption2)).foregroundStyle(.secondary)
+                Text("\(group.children.count) \(group.children.count == 1 ? "member" : "members") · \(group.childGroupIds.count) \(group.childGroupIds.count == 1 ? "group" : "groups")").font(.amb(.caption)).foregroundStyle(.secondary)
+                Text(group.automaticGroup ? "Automatic membership" : group.allowsManualMembership ? "Manual membership" : "System group").font(.amb(.caption2)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -156,9 +156,7 @@ struct GroupMembershipDetail: View {
     private var currentGroups: [AdministrationRow] { liveGroups.loaded ? liveGroups.value : groups }
     private var currentMembers: [AdministrationRow] { liveMembers.loaded ? liveMembers.value : members }
     private var canManage: Bool {
-        #if os(macOS)
-        if group?.fields["kind"] == "system" { return false }
-        #endif
+        guard group?.allowsManualMembership == true else { return false }
         return admin && model.membership?.isAdmin == true
     }
     private var group: AdministrationRow? { currentGroups.first { $0.id == groupId } }
@@ -169,8 +167,8 @@ struct GroupMembershipDetail: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(group.title).font(.amb(.largeTitle).bold()).textSelection(.enabled)
-                        HStack { Label((group.fields["kind"] ?? "Group").capitalized + " group", systemImage: "person.3"); Text("\(group.children.count) direct \(group.children.count == 1 ? "person" : "people")") }.font(.amb(.subheadline)).foregroundStyle(.secondary)
-                        if group.fields["kind"] == "system" { Text("System group · Tower protects its membership rules.").font(.amb(.caption)).foregroundStyle(.secondary) }
+                        HStack { Label((group.fields["kind"] ?? "Group").capitalized + " group", systemImage: "person.3"); Text("\(group.children.count) direct \(group.children.count == 1 ? "member" : "members")") }.font(.amb(.subheadline)).foregroundStyle(.secondary)
+                        if group.automaticGroup { Text(group.automaticMembership).font(.amb(.caption)).foregroundStyle(.secondary) }
                     }
                     #if os(macOS)
                     NavigationLink("Where it has access") {
@@ -182,11 +180,13 @@ struct GroupMembershipDetail: View {
                     }
                     Text("Members").font(.title2.bold())
                     #endif
-                    GroupQuickAdd(workspace: workspace, connection: connection, group: group, groups: currentGroups, members: currentMembers, people: currentPeople, canEdit: canManage)
+                    if group.allowsManualMembership {
+                        GroupQuickAdd(workspace: workspace, connection: connection, group: group, groups: currentGroups, members: currentMembers, people: currentPeople, canEdit: canManage)
+                    }
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Direct people (\(group.children.count))").font(.amb(.headline))
-                        Text("Removing someone here keeps their workspace membership.").font(.amb(.caption)).foregroundStyle(.secondary)
-                        if group.children.isEmpty { empty("No direct people yet", icon: "person.crop.circle.badge.plus") }
+                        Text("Direct members (\(group.children.count))").font(.amb(.headline))
+                        if canManage { Text("Removing someone here keeps their workspace membership.").font(.amb(.caption)).foregroundStyle(.secondary) }
+                        if group.children.isEmpty { empty("No direct members yet", icon: "person.crop.circle.badge.plus") }
                         ForEach(group.children) { person in
                             HStack(spacing: 12) {
                                 NavigationLink { personDetail(person) } label: { GroupPersonRow(row: person, people: currentPeople) }.buttonStyle(.plain)

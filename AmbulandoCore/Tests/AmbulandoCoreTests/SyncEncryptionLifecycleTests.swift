@@ -122,6 +122,23 @@ final class SyncEncryptionLifecycleTests: XCTestCase {
         XCTAssertTrue(encrypted)
     }
 
+    func testPartialAgentEnrolmentRequiresConfirmedKeyDeliveryAndPreservesExistingWrap() async throws {
+        let (h, server, _, scope) = try await setup()
+        let agent = server.bobNpub
+        server.members = [(agent, "agent")]
+        server.missing = [agent, try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "2", count: 64)))]
+        do {
+            _ = try await h.sync.addLocalAgentMember(h.connection, h.workspace, agentNpub: agent)
+            XCTFail("Owner does not have the workspace key yet")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Key delivery")) }
+        try await SyncEncryption.shared.keyring.install(key: SyncCipher.randomKey(), epoch: 1, scope: scope)
+        for _ in 0..<2 {
+            _ = try await h.sync.addLocalAgentMember(h.connection, h.workspace, agentNpub: agent)
+        }
+        XCTAssertEqual(h.transport.recorded.filter { $0.httpMethod == "POST" }.map { $0.url!.lastPathComponent }, ["keys"])
+        XCTAssertEqual((server.keyPosts.first?["keys"] as? [[String: String]])?.compactMap { $0["npub"] }, [agent])
+    }
+
     func testAdministrationAddsAgentThenPublishesKeyImmediately() async throws {
         let (h, server, _, scope) = try await setup()
         try await SyncEncryption.shared.keyring.install(key: SyncCipher.randomKey(), epoch: 1, scope: scope)

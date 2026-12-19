@@ -267,9 +267,13 @@ private struct WorkspaceAdministrationPage: View {
                 ForEach(filtered(groups.value)) { group in
                     Section(group.title) {
                         Text(group.detail).font(.amb(.caption)).foregroundStyle(.secondary)
-                        editor("Add member", .groupMember(group.id))
-                        editor("Add child group", .childGroup(group.id, false))
-                        editor("Remove child group", .childGroup(group.id, true))
+                        if group.allowsManualMembership {
+                            editor("Add member", .groupMember(group.id))
+                            editor("Add child group", .childGroup(group.id, false))
+                            editor("Remove child group", .childGroup(group.id, true))
+                        } else {
+                            Text(group.automaticMembership).font(.amb(.caption)).foregroundStyle(.secondary)
+                        }
                         ForEach(group.childGroupIds, id: \.self) { child in
                             Text("Child group: " + (groups.value.first(where: { $0.id == child })?.title ?? child)).font(.amb(.caption))
                         }
@@ -277,7 +281,7 @@ private struct WorkspaceAdministrationPage: View {
                             HStack {
                                 VStack(alignment: .leading) { Text(member.title); Text(member.detail).font(.amb(.caption)).foregroundStyle(.secondary) }
                                 Spacer()
-                                if admin { Button("Remove", role: .destructive) { pending = .removeGroupMember(group: group.id, actor: member.id) } }
+                                if admin, group.allowsManualMembership { Button("Remove", role: .destructive) { pending = .removeGroupMember(group: group.id, actor: member.id) } }
                             }
                         }
                     }

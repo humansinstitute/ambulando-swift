@@ -120,8 +120,8 @@ struct MacLocalAgentSettingsSection: View {
             // real mention or task proves the path end to end.
             case (_, .connected):
                 let n = state.health.enrolledWorkspaceCount
-                return n == 0 ? "Helper running, no workspace enrolled" : "Helper running, watching \(n) workspace\(n == 1 ? "" : "s")"
-            case (_, .connecting): return "Connecting…"
+                return n == 0 ? "Helper running, no workspace enrolled" : "Helper running, enrolled in \(n) workspace\(n == 1 ? "" : "s")"
+            case (_, .connecting): return state.health.enrolledWorkspaceCount == 0 ? "Helper running, no workspace enrolled" : "Connecting…"
             case (_, .reconnecting): return "Reconnecting…"
             case (_, .offline): return "Offline, waiting for network"
             case (_, .error): return "Error"
@@ -169,7 +169,7 @@ struct MacLocalAgentSettingsSection: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(model.workspaces.value.first { $0.id == binding.workspaceId }?.label ?? shortNpub(binding.workspaceId))
-                        Text(binding.cursorGap.map { "Missed notifications: \($0)" } ?? (binding.enabled ? "Listening for mentions and assigned tasks" : "Paused"))
+                        Text(binding.cursorGap.map { "Missed notifications: \($0)" } ?? (binding.enabled ? (binding.subscriptionId == nil || binding.cursor == nil ? "Enrolment incomplete" : "Subscription saved") : "Paused"))
                             .font(.amb(.caption)).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -183,7 +183,8 @@ struct MacLocalAgentSettingsSection: View {
                     $0.origin == boundary?.origin && $0.agentNpub == state.health.agentNpub &&
                     $0.trustedAuthors.first == boundary?.signerNpub
                 }
-                Button(binding != nil ? "Re-enrol in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
+                let retry = binding != nil || agent.enrolmentError.map { $0.boundary == boundary } == true
+                Button(retry ? "Retry enrolment in \(workspace.label)" : "Enrol in \(workspace.label)") { Task { await agent.enrol(model: model) } }
                     .disabled(agent.busy || !model.isUnlocked || workspace.ownerNpub == nil || workspace.ownerNpub != boundary?.signerNpub || state.health.desiredState != .enabled)
                     .accessibilityIdentifier("localAgent.enrol")
                 if let binding, let boundary, let connection = model.connection, model.isUnlocked,
@@ -196,7 +197,10 @@ struct MacLocalAgentSettingsSection: View {
                                    npub: summary.agentNpub, name: summary.name)
                         .id(boundary.id + summary.agentNpub)
                 }
-                if let failure = agent.enrolmentError, failure.workspaceId == workspace.id { errorRow(failure.message) }
+                if let progress = agent.enrolmentProgress, progress.boundary == boundary {
+                    ProgressView(progress.message)
+                }
+                if let failure = agent.enrolmentError, failure.boundary == boundary { errorRow(failure.message) }
             }
         } header: { Text("Workspace") } footer: {
             Text("Only you and the authors you trust in this workspace can instruct this agent. Existing folder, internet and model permissions still apply.")
@@ -717,7 +721,7 @@ private struct MacAgentGroups: View {
     @State private var expanded = true
 
     private var member: AdministrationRow? {
-        members.value.first { $0.fields["npub"] == npub && $0.fields["kind"] == "agent" }
+        members.value.first { $0.fields["npub"] == npub && ($0.fields["kind"] == "agent" || ($0.fields["kind"] == "human" && $0.fields["role"] == "agent")) }
     }
 
     private var canEdit: Bool { model.membership?.isAdmin == true && confirmed && member != nil && !working }
@@ -729,7 +733,7 @@ private struct MacAgentGroups: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Workspace groups · Optional").font(.headline)
+                Text("Workspace groups").font(.headline)
                 Spacer()
                 if working { ProgressView().controlSize(.small) }
                 Button("Refresh") { Task { await run(.refresh) } }.disabled(working)
@@ -745,14 +749,19 @@ private struct MacAgentGroups: View {
             }
             if let failure { Text(failure).foregroundStyle(Amb.destructive).textSelection(.enabled) }
             if model.membership?.isAdmin == false {
-                Text("A workspace administrator can change group membership.").foregroundStyle(.secondary)
+                Text("A workspace administrator can change custom group membership.").foregroundStyle(.secondary)
+            }
+            Text("Automatic groups follow workspace membership and roles. Choose additional groups below.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(groups.value.filter { $0.automaticGroup }) { group in
+                LabeledContent(group.title, value: GroupDirectory.contains(group, npub: npub) ? "Member · automatic" : "Not listed")
             }
             DisclosureGroup("Choose groups for \(name)", isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Groups can grant access to channels and other workspace content. Select only the groups this agent needs.")
                         .font(.caption).foregroundStyle(.secondary)
                     TextField("Find a group", text: $groupQuery).textFieldStyle(.roundedBorder)
-                    ForEach(GroupDirectory.search(groups.value, query: groupQuery)) { group in
+                    ForEach(GroupDirectory.search(groups.value.filter { $0.allowsManualMembership }, query: groupQuery)) { group in
                         groupRow(group)
                     }
                     Divider()

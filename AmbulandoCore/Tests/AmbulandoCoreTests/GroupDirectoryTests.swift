@@ -20,7 +20,10 @@ final class GroupDirectoryTests: XCTestCase {
         let tower = SampleAdministrationTower(workspace: h.workspace.id)
         tower.seedMembers([["actor_id": Fixtures.scopeB, "npub": TestKeys.npub, "display_name": "Ana", "role": "admin", "kind": "human"]])
         tower.seedGroups([["group_id": Fixtures.scopeA, "name": "Operations", "kind": "custom", "members": []]])
-        let transport = StubTransport { request in try tower.handle(request) ?? (404, ["code": "not_found"]) }
+        let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            return try tower.handle(request) ?? (404, ["code": "not_found"])
+        }
         let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
         for _ in 0..<3 { try await manager.addExistingGroupPerson(h.connection, h.workspace, group: Fixtures.scopeA, npub: TestKeys.npub) }
         let writes = transport.recorded.filter { $0.httpMethod == "POST" }
@@ -35,7 +38,10 @@ final class GroupDirectoryTests: XCTestCase {
         let h = try await ChatHarness.make()
         let tower = SampleAdministrationTower(workspace: h.workspace.id)
         tower.seedMembers([]); tower.seedGroups([["group_id": Fixtures.scopeA, "name": "Ops"]])
-        let transport = StubTransport { request in try tower.handle(request) ?? (404, [:]) }
+        let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            return try tower.handle(request) ?? (404, [:])
+        }
         let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
         do { try await manager.addExistingGroupPerson(h.connection, h.workspace, group: Fixtures.scopeA, npub: "npub-bad"); XCTFail("invalid") } catch {}
         XCTAssertTrue(transport.recorded.isEmpty)
@@ -65,6 +71,7 @@ extension GroupDirectoryTests {
         let h = try await ChatHarness.make()
         for status in [404, 403, 503] {
             let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
                 if request.url!.path.hasSuffix("/groups") { return (200, ["groups": [["group_id": Fixtures.scopeA, "name": "Operations"]]]) }
                 if request.url!.path.hasSuffix("/me") { return (200, ["membership": ["role": "admin"]]) }
                 XCTAssertEqual(request.httpMethod, "POST")
@@ -88,7 +95,10 @@ extension GroupDirectoryTests {
         let tower = SampleAdministrationTower(workspace: h.workspace.id)
         tower.seedMembers([["actor_id": Fixtures.scopeB, "npub": TestKeys.npub, "display_name": "Existing admin", "role": "admin", "kind": "agent"]])
         tower.seedGroups([["group_id": Fixtures.scopeA, "name": "Ops", "members": []]])
-        let transport = StubTransport { request in try tower.handle(request) ?? (404, [:]) }
+        let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            return try tower.handle(request) ?? (404, [:])
+        }
         let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
         async let first: Void = manager.enrolGroupPerson(h.connection, h.workspace, group: Fixtures.scopeA, npub: TestKeys.npub, kind: "human")
         async let race: Void = manager.enrolGroupPerson(h.connection, h.workspace, group: Fixtures.scopeA, npub: TestKeys.npub, kind: "human")
@@ -105,7 +115,10 @@ extension GroupDirectoryTests {
         let h = try await ChatHarness.make()
         let tower = SampleAdministrationTower(workspace: h.workspace.id)
         tower.seedMembers([]); tower.seedGroups([["group_id": Fixtures.scopeA, "name": "Ops"]])
-        let transport = StubTransport { request in try tower.handle(request) ?? (404, [:]) }
+        let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            return try tower.handle(request) ?? (404, [:])
+        }
         let manager = ScopeChannelManager(store: h.store, identity: h.identity, transport: transport)
         do { try await manager.enrolGroupPerson(h.connection, h.workspace, group: Fixtures.scopeA, npub: TestKeys.npub, kind: "owner"); XCTFail("invalid kind") } catch {}
         XCTAssertTrue(transport.recorded.isEmpty)

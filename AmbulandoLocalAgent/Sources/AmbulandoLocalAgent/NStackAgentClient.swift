@@ -91,6 +91,7 @@ public struct AgentNotificationEnvelope: Codable, Sendable, Equatable {
 }
 
 public struct AgentNotificationPage: Codable, Sendable, Equatable {
+    public var subscription_id: String? = nil
     public let notifications: [AgentNotificationEnvelope]
     public let next_cursor: String
     public let has_more: Bool
@@ -139,7 +140,7 @@ public struct SignedTriggerMessage: Codable, Sendable, Equatable {
     /// its window) but is never admitted: a reply needs a verified thread route.
     public let thread_id: String?
     public let thread_source_message_id: String?
-    public let body: String
+    public var body: String
     public let created_at: String
     public let created_by_actor_npub: String
     public let record_state: String?
@@ -392,10 +393,13 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sen
 }
 
 public actor NStackAgentClient {
-    private let identity: LocalAgentIdentity
+    let identity: LocalAgentIdentity
+    let database: LocalAgentDatabase?
+    var protectedEpochs = [String: Int]()
     private let session: URLSession
 
-    public init(identity: LocalAgentIdentity, urlSession: URLSession? = nil) {
+    public init(identity: LocalAgentIdentity, urlSession: URLSession? = nil, database: LocalAgentDatabase? = nil) {
+        self.database = database
         self.identity = identity
         if let urlSession {
             self.session = urlSession
@@ -457,6 +461,7 @@ public actor NStackAgentClient {
         req.httpMethod = method.uppercased()
         req.httpBody = bodyData
         var signing = try policy(for: binding)
+        signing.allowsAgentSourceReads = true
         if routine {
             signing.routineApp = binding.appNpub
             if pathAndQuery.hasPrefix("/api/v5/") {
@@ -471,7 +476,7 @@ public actor NStackAgentClient {
         return req
     }
 
-    private func executeJSON(
+    func executeJSON(
         binding: WorkspaceEnrollmentBinding,
         method: String,
         pathAndQuery: String,
@@ -543,12 +548,18 @@ public actor NStackAgentClient {
     }
 
     public func setNotificationOnlyAccessProfile(binding: WorkspaceEnrollmentBinding) async throws {
-        _ = try await executeJSON(
-            binding: binding,
-            method: "PUT",
-            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/access-profile",
-            bodyObject: ["profile": "notification_only", "scope": "workspace"]
-        )
+        struct Profile: Decodable { let actor_npub: String; let profile: String? }
+        let path = "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/agent-notifications/access-profile"
+        let current = try await executeJSON(binding: binding, method: "GET", pathAndQuery: path)
+        let profile = try JSONDecoder().decode(Profile.self, from: current)
+        guard profile.actor_npub == identity.npub else { throw LocalAgentError.message("Wrong access profile identity.") }
+        if profile.profile == "notification_only" { return }
+        let data = try await executeJSON(binding: binding, method: "PUT", pathAndQuery: path,
+                                         bodyObject: ["profile": "notification_only", "scope": "workspace"])
+        let saved = try JSONDecoder().decode(Profile.self, from: data)
+        guard saved.actor_npub == identity.npub, saved.profile == "notification_only" else {
+            throw LocalAgentError.message("NStack did not confirm the notification profile.")
+        }
     }
 
     public func pollNotifications(binding: WorkspaceEnrollmentBinding, cursor: String, limit: Int = 100) async throws -> AgentNotificationPage {
@@ -683,8 +694,9 @@ public actor NStackAgentClient {
         originNotificationId: String?
     ) async throws {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sealed = try await sealReply(binding, body: trimmed, parent: channelId, id: deliveryId, type: "message")
         let signature = try identity.chatInstructionSignature(
-            body: trimmed,
+            body: sealed?.signedBody ?? trimmed,
             workspaceId: binding.workspaceId,
             channelId: channelId,
             threadId: threadId
@@ -696,13 +708,18 @@ public actor NStackAgentClient {
         if let originNotificationId, isLowercaseUUID(originNotificationId) {
             metadata["origin_notification_id"] = originNotificationId
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "body": trimmed,
             "thread_id": threadId,
             "client_request_id": deliveryId,
             "message_signature": signature,
             "metadata": metadata,
         ]
+        if let sealed {
+            payload = ["id": deliveryId, "enc": sealed.object, "thread_id": threadId,
+                       "client_request_id": deliveryId, "message_signature": signature]
+            payload["origin_notification_id"] = metadata["origin_notification_id"]
+        }
         _ = try await executeJSON(
             binding: binding,
             method: "POST",
@@ -760,11 +777,17 @@ public actor NStackAgentClient {
         if let originNotificationId, isLowercaseUUID(originNotificationId) {
             metadata["origin_notification_id"] = originNotificationId
         }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payload: [String: Any] = ["body": trimmed, "metadata": metadata]
+        if let sealed = try await sealReply(binding, body: trimmed, parent: taskId, id: deliveryId, type: "comment") {
+            payload = ["id": deliveryId, "enc": sealed.object]
+            payload["origin_notification_id"] = metadata["origin_notification_id"]
+        }
         _ = try await executeJSON(
             binding: binding,
             method: "POST",
             pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/tasks/\(taskId)/comments",
-            bodyObject: ["body": body.trimmingCharacters(in: .whitespacesAndNewlines), "metadata": metadata]
+            bodyObject: payload
         )
     }
 
@@ -785,7 +808,7 @@ public actor NStackAgentClient {
         return comments.contains { row in
             guard row["created_by_actor_npub"] as? String == identity.npub else { return false }
             let meta = row["metadata"] as? [String: Any]
-            return meta?["client_record_id"] as? String == deliveryId ||
+            return row["id"] as? String == deliveryId || meta?["client_record_id"] as? String == deliveryId ||
                    meta?["ambulando_local_agent_delivery_id"] as? String == deliveryId
         }
     }

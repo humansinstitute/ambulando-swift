@@ -7,6 +7,7 @@ public struct LocalAgentWorkspaceTarget: Sendable, Equatable {
     public let appNpub: String
     public let ownerNpub: String
     public let humanNpub: String
+    public var encrypted = false
 }
 
 extension WorkspaceSync {
@@ -30,7 +31,7 @@ extension WorkspaceSync {
                                                ownerNpub: workspace.ownerNpub ?? connection.signerNpub, humanNpub: app.boundary.signerNpub)
         let members = directory["members"]?.values ?? []
         if let existing = members.first(where: { $0["npub"]?.text == agentNpub }) {
-            guard existing["kind"]?.text == "agent" else { throw FreshCoreError("local_agent_npub_is_not_an_agent_member") }
+            guard existing["kind"]?.text == "agent" || (existing["kind"]?.text == "human" && existing["role"]?.text == "agent") else { throw FreshCoreError("local_agent_npub_is_not_an_agent_member") }
             return target
         }
         guard workspace.ownerNpub == app.boundary.signerNpub, let revision = directory["revision"] else { throw FreshCoreError("agent_workspace_membership_required", status: 403) }
@@ -55,8 +56,9 @@ extension WorkspaceSync {
               payload["next_cursor"]?.text == nil, payload["has_more"] != .bool(true) else {
             throw TowerError.malformed("local agent member directory")
         }
-        if let existing = members.compactMap({ $0["actor"] }).first(where: { $0["npub"]?.text == agentNpub }) {
-            guard existing["kind"]?.text == "agent" else { throw FreshCoreError("local_agent_npub_is_not_an_agent_member") }
+        if let row = members.first(where: { $0["actor"]?["npub"]?.text == agentNpub }) {
+            let kind = row["actor"]?["kind"]?.text
+            guard kind == "agent" || (kind == "human" && row["membership"]?["role"]?.text == "agent") else { throw FreshCoreError("local_agent_npub_is_not_an_agent_member") }
         } else {
             guard workspace.ownerNpub == connection.signerNpub else {
                 throw FreshCoreError("agent_workspace_membership_required", status: 403)
@@ -68,8 +70,20 @@ extension WorkspaceSync {
                 throw TowerError.malformed("local agent membership")
             }
         }
-        try await SyncEncryptionAdmin.membershipChanged(client: client, connection: connection, workspace: workspace, identity: identity, removed: false)
+        var encrypted = false
+        do {
+            if try await client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil {
+                encrypted = true
+                try await SyncEncryptionAdmin.deliverKeys(client: client, workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                         identity: identity, signerNpub: connection.signerNpub, recipient: agentNpub)
+                let state = try await SyncEncryption.shared.refresh(client: client, workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                                  identity: identity, signerNpub: connection.signerNpub, requireDeliveryReport: true)
+                guard state.enabled, !state.membersMissingKey.contains(agentNpub) else { throw SyncEncryptionError.checking }
+            }
+        } catch {
+            throw ManagementError.unexpected("Membership saved. Key delivery is unconfirmed. Unlock the owner account, let workspace sync finish and retry enrolment.")
+        }
         return LocalAgentWorkspaceTarget(origin: origin.description, workspaceId: workspace.id, appNpub: workspace.appNpub,
-                                         ownerNpub: workspace.ownerNpub ?? connection.signerNpub, humanNpub: connection.signerNpub)
+                                         ownerNpub: workspace.ownerNpub ?? connection.signerNpub, humanNpub: connection.signerNpub, encrypted: encrypted)
     }
 }

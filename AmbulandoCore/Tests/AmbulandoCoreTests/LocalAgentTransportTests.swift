@@ -17,6 +17,7 @@ final class LocalAgentTransportTests: XCTestCase {
         let membership: @Sendable () -> [String: Any] = { ["workspace_id": workspaceId, "actor_id": actorId, "role": "member", "joined_at": "2026-12-12T01:05:22.269Z"] }
         let identity: @Sendable () -> [String: Any] = { ["actor_npub": owner, "workspace_id": workspaceId] }
         let transport = StubTransport { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
             XCTAssertEqual(request.url?.path, "/api/v4/flightdeck-pg/workspaces/\(workspace.id)/members")
             XCTAssertEqual(request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub"), workspace.appNpub)
             if request.httpMethod == "GET" { return (200, ["members": [], "next_cursor": NSNull()]) }
@@ -29,12 +30,21 @@ final class LocalAgentTransportTests: XCTestCase {
         let result = try await sync.addLocalAgentMember(harness.connection, workspace, agentNpub: npub)
         XCTAssertEqual(result.humanNpub, harness.connection.signerNpub)
         XCTAssertEqual(result.workspaceId, workspace.id)
-        XCTAssertEqual(transport.recorded.map(\.httpMethod), ["GET", "POST"])
+        XCTAssertEqual(transport.recorded.filter { $0.url?.lastPathComponent == "members" }.map(\.httpMethod), ["GET", "POST"])
 
         transport.setHandler { request in
             XCTAssertEqual(request.httpMethod, "GET")
             // Retry after a partial enrolment: the agent is already a member, so its exact identity and permissions stay as they are.
             return (200, ["identity": identity(), "members": [["actor": actor(), "membership": membership()]], "next_cursor": NSNull()])
+        }
+        _ = try await sync.addLocalAgentMember(harness.connection, workspace, agentNpub: npub)
+        transport.setHandler { request in
+            if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+            var person = actor()
+            person["kind"] = "human"
+            var role = membership()
+            role["role"] = "agent"
+            return (200, ["members": [["actor": person, "membership": role]]])
         }
         _ = try await sync.addLocalAgentMember(harness.connection, workspace, agentNpub: npub)
         XCTAssertEqual(transport.recorded.filter { $0.httpMethod == "POST" }.count, 1)

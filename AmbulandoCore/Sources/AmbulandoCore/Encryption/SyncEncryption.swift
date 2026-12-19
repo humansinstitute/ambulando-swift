@@ -66,7 +66,7 @@ public actor SyncEncryption {
     /// `GET /workspaces/:id/sync-encryption`, installing every wrapped key addressed to this identity.
     /// Keys whose wrap cannot be opened or verified are skipped (the epoch then simply has no key and work waits).
     @discardableResult
-    public func refresh(client: TowerClient, workspaceId: String, appNpub: String?, identity: IdentityService?, signerNpub: String) async throws -> State {
+    public func refresh(client: TowerClient, workspaceId: String, appNpub: String?, identity: IdentityService?, signerNpub: String, requireDeliveryReport: Bool = false) async throws -> State {
         let scope = WorkspaceKeyScope(origin: client.origin.description, signerNpub: signerNpub, workspaceId: workspaceId)
         let data: Data
         do {
@@ -110,6 +110,11 @@ public actor SyncEncryption {
                   let wrapped = entry["wrapped_key"] as? String else { continue }
             guard let key = try? await WorkspaceKeyWrap.unwrap(wrapped, epoch: e, workspaceId: workspaceId, wrapperNpub: wrapper, identity: identity, signerNpub: signerNpub) else { continue }
             try await keyring.install(key: key, epoch: e, scope: scope)
+        }
+        if requireDeliveryReport {
+            guard object["members_missing_key"] is [String], object["rotation_required"] as? Bool == false else {
+                throw SyncEncryptionError.checking
+            }
         }
         let state = State(enabled: true, epoch: epoch, rotationRequired: object["rotation_required"] as? Bool ?? false,
                           membersMissingKey: object["members_missing_key"] as? [String] ?? [])

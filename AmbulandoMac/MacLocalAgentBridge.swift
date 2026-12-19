@@ -31,9 +31,9 @@ final class MacLocalAgentBridge {
     private(set) var reachability: Reachability = .unknown
     private(set) var state: LocalAgentStateSnapshot?
     private(set) var lastError: String?
-    /// The last enrolment failure, for the workspace it happened in only. Cleared by a later success, by switching agent,
-    /// and once that workspace shows up enrolled (for example after the helper was replaced or retried elsewhere).
-    private(set) var enrolmentError: (workspaceId: String, message: String)?
+    // A previously saved subscription cannot clear a failed connection check.
+    private(set) var enrolmentError: (boundary: WorkspaceBoundary, message: String)?
+    private(set) var enrolmentProgress: (boundary: WorkspaceBoundary, message: String)?
     private(set) var notice: String?
     private(set) var busy = false
     private(set) var taskRunning = false
@@ -468,10 +468,6 @@ final class MacLocalAgentBridge {
             var previous = state
             previous?.health.updatedAt = snapshot.health.updatedAt
             if previous != snapshot { state = snapshot }
-            if let failed = enrolmentError?.workspaceId,
-               state?.bindings.contains(where: { $0.workspaceId == failed && $0.enabled && $0.subscriptionId != nil }) == true {
-                enrolmentError = nil
-            }
             if connectedHelperBundlePath != descriptor.helperBundlePath { connectedHelperBundlePath = descriptor.helperBundlePath }
             if reachability != .connected { reachability = .connected }
         } catch {
@@ -591,25 +587,44 @@ final class MacLocalAgentBridge {
         guard !busy else { return }
         busy = true; defer { busy = false }
         lastError = nil; notice = nil; enrolmentError = nil
-        let workspaceId = model.selectedWorkspace?.id ?? ""
+        guard let boundary = model.selectedWorkspaceBoundary, let workspace = model.selectedWorkspace,
+              let connection = model.connection, let manager = model.manager else {
+            lastError = "Select and unlock the workspace before enrolling."
+            return
+        }
+        defer { enrolmentProgress = nil }
+        func current() -> Bool { model.isUnlocked && boundary == model.selectedWorkspaceBoundary && npub == agentNpub }
+        var step = "Workspace membership and key delivery"
         do {
-            let summary = selectedAgent
-            let boundary = model.selectedWorkspaceBoundary
-            guard let owner = model.selectedWorkspace?.ownerNpub, owner == boundary?.signerNpub else { throw IdentityError.locked }
-            let target = try await model.addLocalAgentMember(agentNpub: npub)
-            guard target.ownerNpub == owner, target.humanNpub == owner, model.isUnlocked,
-                  boundary == model.selectedWorkspaceBoundary, npub == agentNpub else { throw IdentityError.locked }
-            _ = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub])
-            notice = "Enrolled. Group membership is optional."
-            // Check the existing directory name after enrolment. An actor may already have
-            // a custom name on this server, even when joining this workspace for the first time.
-            if let boundary, boundary == model.selectedWorkspaceBoundary, model.isUnlocked,
-               let summary, summary.agentNpub == npub, let manager = model.manager,
-               let workspace = model.selectedWorkspace, let connection = model.connection {
-                do { try await manager.fillAgentName(connection, workspace, npub: npub, name: summary.name) }
-                catch { notice = "Enrolled. Could not confirm the directory name. Refresh the workspace directory below." }
+            guard let owner = workspace.ownerNpub, owner == boundary.signerNpub else { throw IdentityError.locked }
+            guard let build = Self.appBuild, state?.health.build == build else {
+                throw ManagementError.unexpected("Restart the local agent to load this Mac build before enrolling.")
             }
-        } catch { enrolmentError = (workspaceId, Self.describeEnrolment(error)) }
+            enrolmentProgress = (boundary, step)
+            let target = try await model.addLocalAgentMember(agentNpub: npub)
+            guard target.ownerNpub == owner, target.humanNpub == owner, current() else { return }
+            step = "Automatic group membership"
+            enrolmentProgress = (boundary, step)
+            try await manager.confirmAgentGroups(connection, workspace, npub: npub, encrypted: target.encrypted)
+            guard current() else { return }
+            step = "Notification profile, subscription and connection"
+            enrolmentProgress = (boundary, step)
+            let binding = try await client.enroll(origin: target.origin, workspaceId: target.workspaceId, appNpub: target.appNpub, trustedAuthors: [target.humanNpub], encrypted: target.encrypted)
+            guard current() else { return }
+            guard binding.enabled, binding.agentNpub == npub, binding.origin == target.origin,
+                  binding.appNpub == target.appNpub, binding.workspaceId == target.workspaceId,
+                  binding.subscriptionId != nil, binding.cursor != nil else {
+                throw ManagementError.unexpected("The helper did not confirm this workspace subscription.")
+            }
+            var result = "Notification check passed for \(workspace.label). Send a mention to test a reply."
+            if let summary = selectedAgent, summary.agentNpub == npub {
+                do { try await manager.fillAgentName(connection, workspace, npub: npub, name: summary.name) }
+                catch { result += " Refresh the directory to check the agent name." }
+            }
+            if current() { notice = result }
+        } catch {
+            if current() { enrolmentError = (boundary, "\(step) · \(Self.describeEnrolment(error))") }
+        }
         await refresh()
     }
 

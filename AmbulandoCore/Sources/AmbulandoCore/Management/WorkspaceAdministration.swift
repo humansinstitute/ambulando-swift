@@ -174,9 +174,13 @@ extension ScopeChannelManager {
         try await identity.requireSigner(npub: connection.signerNpub)
         let client = TowerClient(origin: try TowerOrigin(connection.origin), transport: transport, signer: identity)
         let pages = try await client.list(path: try TowerAPI.base(workspace.id) + list.route, appNpub: workspace.appNpub, key: list == .publishing ? "grants" : list.rawValue)
+        let protectedGroups = list == .groups ? await client.knownEncryptedScope(workspaceId: workspace.id) != nil : false
         let rows = try pages.map { raw -> AdministrationRow in
-            guard let object = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else { throw TowerError.malformed("administration row") }
+            guard var object = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else { throw TowerError.malformed("administration row") }
             if let id = object["workspace_id"] as? String, id.lowercased() != workspace.id { throw TowerError.malformed("cross-workspace administration row") }
+            if list == .groups, protectedGroups || object["membership_managed"] as? Bool == true, object["kind"] as? String == "system" {
+                object["membership_mode"] = "automatic"
+            }
             return AdministrationRow(object)
         }
         try await store.writer.setState(list.key(connection: connection.id, workspace: workspace.id), String(decoding: JSONEncoder().encode(rows), as: UTF8.self))

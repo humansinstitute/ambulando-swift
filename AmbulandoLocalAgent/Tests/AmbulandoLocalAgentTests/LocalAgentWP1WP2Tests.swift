@@ -1,3 +1,7 @@
+import enum AmbulandoCore.NIP44
+import enum AmbulandoCore.SyncCipher
+import enum AmbulandoCore.SyncPayload
+import struct AmbulandoCore.SyncEnvelope
 import Foundation
 import Network
 import P256K
@@ -729,7 +733,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(relay.requests.filter { $0.method == "POST" }.count, 1)
         let snapshot = try await engine.runtimeDiagnostics()
         for text in [job.result, snapshot.text] {
-            XCTAssertTrue(text.contains("Model calls 1/12, reported tokens unknown, tool requests 0, retries 0."), text)
+            XCTAssertTrue(text.contains("Model calls 1/256, reported tokens unknown, tool requests 0, retries 0."), text)
             XCTAssertTrue(text.contains("HTTP 402"))
             XCTAssertTrue(text.contains("insufficient credit"))
             XCTAssertFalse(text.contains("FAKE-SECRET"))
@@ -1060,6 +1064,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
 
         let mockNStack = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/me") {
                 return .json(200, ["actor": ["npub": agentNpub], "membership": ["role": "member"]])
             }
@@ -1076,7 +1081,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
                         ["id": notifTampered, "seq": 2, "kind": "chat_mention", "state": "active"],
                         ["id": notifRevoked, "seq": 3, "kind": "chat_mention", "state": "revoked"],
                     ],
-                    "next_cursor": "cur-3",
+                    "subscription_id": subId, "next_cursor": "cur-3",
                     "has_more": false,
                 ])
             }
@@ -1144,7 +1149,10 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(binding.subscriptionId, subId)
 
         // 2. Run first cycle: admits ONLY notifGood, suppresses tampered + revoked, executes job, attempts reply (simulated 502 after commit -> uncertain).
-        _ = try await engine.runSingleCycle()
+        do {
+            _ = try await engine.runSingleCycle()
+            XCTFail("The simulated post-commit drop must be reported.")
+        } catch LocalAgentError.httpError(502, "simulated_connection_drop_after_commit", _) {}
 
         let jobsAfterFirst = try engine.db.listJobs(limit: 20)
         XCTAssertEqual(jobsAfterFirst.count, 1, "Only the cryptographically verified notification may create a job.")
@@ -1289,6 +1297,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         let mockNStack = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
             if let response = activity.handle(req, path: path) { return response }
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" {
                 return .json(200, [
                     "notifications": [
@@ -1380,6 +1389,8 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         )
         try engine.db.saveBinding(binding)
 
+        // Keep intake from launching jobs before this fixture explicitly executes them.
+        try engine.db.setDesiredState(.stopped)
         // Admit page: 2-party DM + task admitted; 3-party DM suppressed; source_gone acked source_gone; access_revoked NOT acked.
         let admitted = try await engine.pollAndAdmit(binding: binding)
         XCTAssertEqual(admitted, 2)
@@ -1390,11 +1401,14 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertTrue(acks.contains(where: { $0.id == notifGone && $0.outcome == "source_gone" }))
         XCTAssertFalse(acks.contains(where: { $0.id == notifRevokedAccess }), "403 access_revoked must never be acked handled.")
 
+        try engine.db.setDesiredState(.enabled)
         // Execute both jobs (DM + Task) via account-free BYO CLI adapter and flush/reconcile task comment after transient 503.
         let jobs = try engine.db.listJobs(limit: 10)
         XCTAssertEqual(jobs.count, 2)
         for job in jobs.reversed() {
             await engine.executeJob(job, explicitWorkDir: root.path)
+            let finished = try XCTUnwrap(engine.db.getJob(job.id))
+            XCTAssertEqual(finished.status, "completed", finished.result)
         }
         let updates = activity.allPuts()
         XCTAssertEqual(updates.compactMap { $0["body"] as? String }, ["Starting Claude Code…", "Thinking…", "Read file · started", "Tool · completed"])
@@ -1412,8 +1426,9 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         XCTAssertEqual(try engine.db.countOutbox(status: "sent"), 2)
         let comments = state.allTaskComments()
         XCTAssertEqual(comments.count, 1)
-        XCTAssertEqual(comments[0].deliveryId, uncertainId)
-        XCTAssertEqual(comments[0].body, "BYO CLI completed task")
+        let comment = try XCTUnwrap(comments.first)
+        XCTAssertEqual(comment.deliveryId, uncertainId)
+        XCTAssertEqual(comment.body, "BYO CLI completed task")
         await engine.shutdown()
     }
 }
@@ -1686,6 +1701,7 @@ final class LocalAgentActivityTests: XCTestCase {
         let server = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
             if let r = tower.handle(req, path: path) { return r }
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" {
                 var notes: [[String: Any]] = notifications.enumerated().map { index, id in
                     ["id": id, "seq": index + 1, "kind": "chat_mention", "state": "active"]
@@ -1959,6 +1975,12 @@ final class LocalAgentActivityTests: XCTestCase {
 
 // MARK: - Enrolment against Tower's real subscription contract, and retry after partial success
 
+private func testProbe(_ path: String) -> LocalHTTPTestServer.HTTPResponse {
+    let cursor = URLComponents(string: "http://x" + path)?.queryItems?.first { $0.name == "cursor" }?.value ?? ""
+    return .json(200, ["subscription_id": cursor.components(separatedBy: "~")[0],
+                       "next_cursor": "probe-only", "notifications": [], "has_more": false])
+}
+
 final class LocalAgentEnrolmentContractTests: XCTestCase {
     /// Tower subscription state keyed like `flightdeck_pg_agent_notification_subscriptions` (workspace, recipient, consumer).
     private final class FakeSubscriptions: @unchecked Sendable {
@@ -1967,6 +1989,9 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         private var posts: [String] = []
         var dropNextCreatedResponse = false
         /// Set to answer recoveries with Tower's retention `gap` (cursor at the recovery position).
+        var rejectProfile = false
+        var rejectPoll = false
+        var wrongSubscription = false
         var recoveryGap: [String: Any]?
         /// Runs while a recovery is being answered, e.g. a poll advancing the stored cursor meanwhile.
         var duringRecovery: (@Sendable () -> Void)?
@@ -1997,8 +2022,18 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
     private func makeServer(agentNpub: @escaping @Sendable () -> String, subs: FakeSubscriptions) throws -> LocalHTTPTestServer {
         try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agentNpub(), "kind": "agent"], "membership": ["role": "member"]]) }
+            if path.hasSuffix("/agent-notifications/access-profile"), req.method == "GET" {
+                return .json(200, ["actor_npub": agentNpub(), "profile": NSNull()])
+            }
+            if path.hasSuffix("/agent-notifications") {
+                if subs.wrongSubscription { return testProbe("/?cursor=wrong") }
+                if subs.rejectPoll { return .json(503, ["code": "offline"]) }
+                return testProbe(req.pathAndQuery)
+            }
             if path.hasSuffix("/agent-notifications/access-profile"), req.method == "PUT" {
+                if subs.rejectProfile { return .json(403, ["code": "denied"]) }
                 return .json(200, ["actor_npub": agentNpub(), "profile": "notification_only", "scope": "workspace"])
             }
             if path.hasSuffix("/agent-notifications/subscriptions"), req.method == "POST" {
@@ -2124,6 +2159,34 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         XCTAssertEqual(subs.subscriptionCount, 1)
     }
 
+    func testProfileAndPollFailuresResumeWithoutPublishingPrematureBinding() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        let agent = engine.identity.npub, subs = FakeSubscriptions()
+        let server = try makeServer(agentNpub: { agent }, subs: subs)
+        let ws = UUID().uuidString.lowercased()
+        for stage in ["access profile", "connectivity"] {
+            subs.rejectProfile = stage == "access profile"
+            subs.rejectPoll = true
+            do {
+                _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+                XCTFail("Unexpected enrolment")
+            } catch { XCTAssertTrue(error.localizedDescription.contains(stage), error.localizedDescription) }
+            XCTAssertTrue(try engine.db.listBindings().isEmpty)
+            XCTAssertEqual(subs.subscriptionCount, subs.rejectProfile ? 0 : 1)
+        }
+        subs.rejectPoll = false
+        subs.wrongSubscription = true
+        do {
+            _ = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+            XCTFail("A successful poll for another subscription must fail closed")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("connectivity")) }
+        XCTAssertTrue(try engine.db.listBindings().isEmpty)
+        subs.wrongSubscription = false
+        let saved = try await engine.enrollWorkspace(request(server.baseURL, ws, agent, trusted: ["npub1owner"]))
+        XCTAssertEqual(Set(subs.postedConsumers), [saved.consumerId])
+        XCTAssertEqual(saved.cursor, saved.subscriptionId! + "~recovered")
+    }
+
     func testRetryAfterSubscriptionCommittedButAnswerLostRecoversTheSameSubscription() async throws {
         let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
         let agent = engine.identity.npub
@@ -2191,6 +2254,109 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         XCTAssertEqual(try engine.db.listBindings().count, 1)
     }
 
+    func testEncryptedAgentReadsSignedSourceAndRetriesCiphertext() async throws {
+        let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
+        try engine.db.setDesiredState(.stopped)
+        let agent = engine.identity.npub, scalar = Data(repeating: 9, count: 32)
+        let author = try P256K.Schnorr.PrivateKey(dataRepresentation: scalar)
+        let owner = try XCTUnwrap(NostrKeys.npub(publicKeyHex: Data(author.xonly.bytes).hexString))
+        let ws = UUID().uuidString.lowercased(), channel = UUID().uuidString.lowercased()
+        let id = UUID().uuidString.lowercased(), thread = UUID().uuidString.lowercased()
+        let notice = UUID().uuidString.lowercased(), delivery = UUID().uuidString.lowercased()
+        let key = SyncCipher.randomKey()
+        let conversation = try NIP44.conversationKey(secret: scalar, peer: engine.identity.publicKeyHex)
+        let wrapped = try NIP44.encryptStrict(SyncCipher.wrapPlaintext(workspaceId: ws, epoch: 1, key: key), key: conversation)
+        let sealed = try SyncCipher.seal(SyncPayload.message(body: "private request"), key: key,
+            context: .message(workspaceId: ws, epoch: 1, channelId: channel, messageId: id))
+        var message = try makeSignedChatMessage(authorScalar: scalar, workspaceId: ws, channelId: channel,
+            threadId: thread, messageId: id, body: sealed.signedBody, mentionedAgentNpub: agent)
+        message["body"] = "[encrypted]"
+        var metadata = try XCTUnwrap(message["metadata"] as? [String: Any])
+        metadata["sync_enc"] = sealed.object
+        message["metadata"] = metadata
+        let data = try JSONSerialization.data(withJSONObject: message)
+        let subs = FakeSubscriptions()
+        final class Mode: @unchecked Sendable {
+            let lock = NSLock()
+            private var value = "normal"
+            func set(_ next: String) { lock.withLock { value = next } }
+            func get() -> String { lock.withLock { value } }
+        }
+        let mode = Mode()
+        let server = try LocalHTTPTestServer { req in
+            let path = String(req.pathAndQuery.split(separator: "?")[0])
+            if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agent, "kind": "agent"]]) }
+            if path.hasSuffix("/sync-encryption") {
+                if mode.get() == "downgrade" { return .json(200, ["enabled": false]) }
+                return .json(200, ["enabled": true, "epoch": 1, "protocol": "nstack-sync-v1", "rotation_required": false,
+                    "my_keys": [["epoch": 1, "wrapper_npub": owner, "wrapped_key": mode.get() == "missing" ? "invalid" : wrapped]]])
+            }
+            if path.hasSuffix("/access-profile") { return .json(200, ["actor_npub": agent, "profile": "notification_only"]) }
+            if path.hasSuffix("/subscriptions") {
+                let consumer = ((try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any])?["consumer_id"] as? String ?? ""
+                let answer = subs.handle(consumerId: consumer, recipient: agent)
+                return .json(answer.status, answer.body)
+            }
+            if path.hasSuffix("/agent-notifications") {
+                if req.pathAndQuery.hasSuffix("&limit=1") { return testProbe(req.pathAndQuery) }
+                return .json(200, ["has_more": false, "next_cursor": "after", "notifications": [
+                    ["id": notice, "seq": 1, "kind": "chat_mention", "state": "active", "author_npub": owner,
+                     "source": ["type": "message", "id": id, "version": 1, "channel_id": channel, "thread_id": thread]]]])
+            }
+            if path.hasSuffix("/messages/" + id) {
+                var row = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                if mode.get() == "tamper" { row["metadata"] = ["sync_enc": sealed.object] }
+                return .json(200, ["message": row])
+            }
+            if path.hasSuffix("/ack") { return .json(200, ["ok": true]) }
+            if path.hasSuffix("/messages") { return .json(mode.get() == "drop" ? 502 : 201, ["ok": true]) }
+            return .json(404, [:])
+        }
+        let initial = request(server.baseURL, ws, agent, trusted: [owner])
+        mode.set("missing")
+        do { _ = try await engine.enrollWorkspace(initial, requireEncryption: true); XCTFail("Invalid wrap") } catch {}
+        XCTAssertTrue(try engine.db.listBindings().isEmpty)
+        mode.set("normal")
+        let binding = try await engine.enrollWorkspace(initial, requireEncryption: true)
+        mode.set("tamper")
+        let denied = try await engine.pollAndAdmit(binding: binding)
+        XCTAssertEqual(denied, 0)
+        XCTAssertTrue(try engine.db.listJobs(limit: 10).isEmpty)
+        mode.set("normal")
+        let admitted = try await engine.pollAndAdmit(binding: binding)
+        XCTAssertEqual(admitted, 1)
+        XCTAssertTrue(try XCTUnwrap(engine.db.listJobs(limit: 10).first).prompt.contains("private request"))
+        XCTAssertFalse(server.requests.contains { $0.pathAndQuery.hasSuffix("/context") })
+        func send() async throws {
+            let client = NStackAgentClient(identity: engine.identity, database: engine.db)
+            try await client.sendChatReply(binding: binding, channelId: channel, threadId: thread, body: "private reply",
+                deliveryId: delivery, jobId: "job", originNotificationId: notice)
+        }
+        mode.set("drop")
+        do { try await send(); XCTFail("Lost reply") } catch LocalAgentError.httpError(502, _, _) {}
+        mode.set("normal")
+        try await send()
+        mode.set("downgrade")
+        do { try await send(); XCTFail("Encryption downgrade") } catch {}
+        let posts = server.requests.filter { $0.pathAndQuery.hasSuffix("/messages") && $0.method == "POST" }
+        XCTAssertEqual(posts.count, 2)
+        var first: SyncEnvelope?
+        for post in posts {
+            XCTAssertFalse(String(decoding: post.body, as: UTF8.self).contains("private reply"))
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: post.body) as? [String: Any])
+            XCTAssertNil(wire["body"]); XCTAssertNil(wire["metadata"])
+            let enc = try SyncEnvelope(json: wire["enc"])
+            if let first { XCTAssertEqual(first, enc) }
+            first = enc
+            let sig = try JSONDecoder().decode(InstructionSignatureEnvelope.self,
+                from: JSONSerialization.data(withJSONObject: XCTUnwrap(wire["message_signature"])))
+            XCTAssertEqual(sig.nostr_event.content, enc.signedBody)
+            XCTAssertTrue(NostrSerialization.verify(sig.nostr_event))
+            let clear = try SyncCipher.open(enc, key: key, context: .message(workspaceId: ws, epoch: 1, channelId: channel, messageId: delivery))
+            XCTAssertEqual(try SyncPayload.parseMessage(clear).body, "private reply")
+        }
+    }
+
     func testFirstNotificationAfterEnrolIsAdmittedAndAcked() async throws {
         let (engine, root) = try makeEngine(); defer { try? FileManager.default.removeItem(at: root) }
         let agent = engine.identity.npub
@@ -2215,6 +2381,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         let subs = FakeSubscriptions()
         let server = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agent, "kind": "agent"]]) }
             if path.hasSuffix("/agent-notifications/access-profile") { return .json(200, ["actor_npub": agent, "profile": "notification_only"]) }
             if path.hasSuffix("/agent-notifications/subscriptions") {
@@ -2224,6 +2391,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
             }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" {
                 let query = URLComponents(string: "http://x" + req.pathAndQuery)?.queryItems ?? []
+                if query.contains(where: { $0.name == "limit" && $0.value == "1" }) { return testProbe(req.pathAndQuery) }
                 seen.poll(query.first { $0.name == "cursor" }?.value)
                 return .json(200, ["subscription_id": "ignored", "has_more": false, "next_cursor": "after-1", "notifications": [
                     ["id": notification, "seq": 1, "kind": "chat_mention", "reason": "canonical_mention", "state": "active",
@@ -2361,6 +2529,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
         let page = try JSONSerialization.data(withJSONObject: ["has_more": false, "next_cursor": "after", "notifications": envelopes])
         let server = try LocalHTTPTestServer { req in
             let path = req.pathAndQuery.split(separator: "?").first.map(String.init) ?? req.pathAndQuery
+            if path.hasSuffix("/sync-encryption") { return .json(200, ["enabled": false]) }
             if path.hasSuffix("/me") { return .json(200, ["actor": ["npub": agent, "kind": "agent"]]) }
             if path.hasSuffix("/access-profile") { return .json(200, ["actor_npub": agent, "profile": "notification_only"]) }
             if path.hasSuffix("/subscriptions") {
@@ -2368,6 +2537,7 @@ final class LocalAgentEnrolmentContractTests: XCTestCase {
                 let answer = subs.handle(consumerId: consumer, recipient: agent)
                 return .json(answer.status, answer.body)
             }
+            if path.hasSuffix("/agent-notifications"), req.pathAndQuery.hasSuffix("&limit=1") { return testProbe(req.pathAndQuery) }
             if path.hasSuffix("/agent-notifications"), req.method == "GET" { return .json(200, (try? JSONSerialization.jsonObject(with: page)) ?? [:]) }
             let parts = path.split(separator: "/").map(String.init)
             if path.hasSuffix("/context"), let id = parts.dropLast().last, let data = contexts[id] {

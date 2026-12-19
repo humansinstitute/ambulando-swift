@@ -11,6 +11,7 @@ let package = Package(
         .executable(name: "AmbulandoAgentHost", targets: ["AmbulandoAgentHost"]),
     ],
     dependencies: [
+        .package(path: "../AmbulandoCore"),
         .package(url: "https://github.com/21-DOT-DEV/swift-secp256k1", exact: "0.23.2"),
     ],
     targets: [
@@ -21,6 +22,7 @@ let package = Package(
             name: "AmbulandoLocalAgent",
             dependencies: [
                 "FxProtocol",
+                "AmbulandoCore",
                 .product(name: "P256K", package: "swift-secp256k1"),
             ],
             linkerSettings: [.linkedLibrary("sqlite3")]
