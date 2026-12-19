@@ -186,16 +186,16 @@ use kind 27235 with a single `u` tag targeting a declared origin. Include
 the method and the payload hash when applicable.
 
 On Mac, deny the request, allow once, remember its type until revoked or allow
-all key requests for the next 60 minutes. A type means public key access,
+all key requests for 60 minutes, 24 hours or 1 week. A type means public key access,
 signatures of one event kind, self-encryption or self-decryption. Remembering
 kind 27235 covers all methods and paths on every origin declared by this
-installation. The hour covers all four operations and all event kinds.
+installation. Each timed approval covers all four operations and all event kinds.
 It never extends on use and ends early on lock, account change or quit.
 The original deadline applies both when the key is used and when the result
 is returned. A request still running at expiry receives no result.
 Approvals apply only to the current installation, File revision, package,
 workspace and account. An update or reinstall requires fresh approval.
-Review active permissions above the browser bar and revoke one remembered
+Check the countdown and active permissions above the browser bar and revoke one remembered
 type or all key approvals there. If a permission save fails, use **Retry save**
 above the browser bar. A pending local snapshot limits which saved permissions
 can be restored after a restart. File selection and network permissions

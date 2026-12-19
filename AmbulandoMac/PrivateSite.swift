@@ -551,6 +551,18 @@ extension MacThreadRegression {
             try press(popup, "nostr.revokeAll")
             await settle()
             try require(browser.permissions(origin: tab.localPermissionOrigin).isEmpty && browser.keyWindows.isEmpty, "revoke both")
+            for choice in ["nostr.allowDay", "nostr.allowWeek"] {
+                _ = try await web.evaluateJavaScript("window.nostr.getPublicKey().catch(() => {}); true")
+                for _ in 0..<100 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
+                await settle()
+                guard let sheet = popup.attachedSheet else { throw Failure(description: "missing duration sheet") }
+                try press(sheet, choice)
+                await settle()
+                try require(find(popup, "nostr.remaining") != nil, "visible remaining time")
+                try press(popup, "nostr.revokeAll")
+                await settle()
+                try require(browser.keyWindows.isEmpty, "timed approval revoked")
+            }
             print("PRIVATE_CRYPTO_PASS 50 GET/POST signatures with one kind prompt, self-only NIP-44, destination and revoke")
             #if AMBULANDO_TEST
             if ProcessInfo.processInfo.arguments.contains("-CheckSchemaDeployment"),
@@ -568,7 +580,7 @@ extension MacThreadRegression {
                         """)
                     if let prompt = browser.prompt {
                         prompts += 1
-                        browser.answer(prompt, .allowHour)
+                        browser.answer(prompt, .allowAll(.hour))
                     }
                     try await Task.sleep(for: .milliseconds(100))
                 }

@@ -77,12 +77,16 @@ struct BrowserView: View {
         let permissions = browser.permissions(origin: origin)
         let windows = browser.keyWindows.filter { $0.key.hasPrefix(origin + "|") }
         return TimelineView(.periodic(from: .now, by: 1)) { clock in
-            let end = windows.values.filter { $0.active(at: clock.date) }.map(\.end).max()
-            if end != nil || !permissions.isEmpty {
+            let remaining = windows.values.map { $0.remaining(at: clock.date) }.filter { $0 > .zero }.max()
+            if remaining != nil || !permissions.isEmpty {
                 HStack {
                     Image(systemName: "key.fill")
                     VStack(alignment: .leading) {
-                        if let end { Text("All key requests until \(end.formatted(date: .omitted, time: .standard))") }
+                        if let remaining {
+                            Text("All key requests · \(remaining.formatted(.units(allowed: [.days, .hours, .minutes, .seconds], width: .abbreviated))) left")
+                                .monospacedDigit()
+                                .accessibilityIdentifier("nostr.remaining")
+                        }
                         if !permissions.isEmpty {
                             Menu(permissions.count == 1 ? permissions[0].label + " until revoked" : "\(permissions.count) remembered key permissions") {
                                 ForEach(permissions, id: \.key) { item in
@@ -453,8 +457,16 @@ struct NostrApprovalSheet: View {
                     if prompt.context.origin.hasPrefix("local://") {
                         Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
                             .accessibilityIdentifier("nostr.allowType")
-                        Button("Allow all key requests for 60 minutes") { decide(.allowHour) }
-                            .accessibilityIdentifier("nostr.allowHour")
+                        Text("Allow all key requests for this app")
+                        HStack {
+                            Button("60 minutes") { decide(.allowAll(.hour)) }
+                                .accessibilityIdentifier("nostr.allowHour")
+                            Button("24 hours") { decide(.allowAll(.day)) }
+                                .accessibilityIdentifier("nostr.allowDay")
+                            Button("1 week") { decide(.allowAll(.week)) }
+                                .accessibilityIdentifier("nostr.allowWeek")
+                        }
+                        .buttonStyle(.bordered)
                     }
                     #endif
                     Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
@@ -481,7 +493,7 @@ struct NostrApprovalSheet: View {
         }
         #if os(macOS)
         if prompt.context.origin.hasPrefix("local://") {
-            return "Only this installation, version, workspace and key. HTTP signatures cover all methods and paths on declared origins. The hour allows public key access, any signing kind, self-encryption and self-decryption. Lock or quit ends it early. No extra file or network access. Revoke above the browser bar."
+            return "Only this installation, version, workspace and key. HTTP signatures cover all methods and paths on declared origins. Timed access allows public key access, any signing kind, self-encryption and self-decryption. Use never extends it. Lock or quit ends it early. No extra file or network access. Revoke above the browser bar."
         }
         #else
         if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. This local app cannot encrypt or decrypt messages." }

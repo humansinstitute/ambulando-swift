@@ -185,10 +185,22 @@ final class NIP07BrokerTests: XCTestCase {
     }
 
     func testPrivateInstallationQueueExpiryRestartAndRevocation() async throws {
+        try await checkPrivateApproval(.hour, seconds: 3600)
+        try await checkPrivateApproval(.day, seconds: 86400)
+        try await checkPrivateApproval(.week, seconds: 604800)
+    }
+
+    private func checkPrivateApproval(_ term: NIP07Decision.Term, seconds: TimeInterval) async throws {
         let service = signer!
         let site = "local://example.ambulando/installation-v1"
+        actor Account {
+            var key: String
+            init(_ key: String) { self.key = key }
+            func use(_ value: String) { key = value }
+        }
+        let account = Account(pubkey)
         var time = Date()
-        let broker = NIP07Broker(locked: false, publicKey: { try await service.publicKeyHex() },
+        let broker = NIP07Broker(locked: false, publicKey: { await account.key },
             signer: { try await service.sign($0) }, now: { time })
         let first = await start(broker, "signEvent", ["kind": 27235], origin: site)
         let queued = await start(broker, "signEvent", ["kind": 27235], origin: site)
@@ -198,9 +210,16 @@ final class NIP07BrokerTests: XCTestCase {
         XCTAssertEqual(broker.prompts.count, 1)
         if broker.prompts.count > 1 { broker.tabClosed(tab); return }
         _ = try await queued.value.get()
-        broker.resolve(try XCTUnwrap(broker.current).id, .allowHour)
+        let queuedKey = await start(broker, "getPublicKey", origin: site)
+        broker.resolve(try XCTUnwrap(broker.current).id, .allowAll(term))
         _ = try await other.value.get()
-        time.addTimeInterval(3599)
+        XCTAssertNil(broker.current)
+        broker.tabClosed(tab)
+        _ = try await queuedKey.value.get()
+        let end = time.addingTimeInterval(seconds)
+        XCTAssertEqual(broker.windows.values.first?.end, end)
+        time.addTimeInterval(seconds - 1)
+        XCTAssertEqual(broker.windows.values.first?.remaining(at: time), .seconds(1))
         let allowed = await start(broker, "getPublicKey", origin: site)
         XCTAssertNil(broker.current)
         broker.tabClosed(tab)
@@ -218,16 +237,21 @@ final class NIP07BrokerTests: XCTestCase {
         }
         let deny = NIP07Decision.deny(remember: false)
         try await expectPrompt(reopened, site, 1, deny)
+        await account.use(String(repeating: "ab", count: 32))
+        try await expectPrompt(broker, site, 1, deny)
+        await account.use(pubkey)
         try await expectPrompt(broker, site + "-new", 27235, deny)
         try await expectPrompt(broker, "https://example.ambulando", 27235, deny)
         let foreign = NIP07Broker(locked: false, grants: broker.grants,
             publicKey: { String(repeating: "ab", count: 32) }, signer: { _ in throw NIP07Error.denied })
         try await expectPrompt(foreign, site, 27235, deny)
+        XCTAssertEqual(broker.windows.values.first?.end, end)
         time.addTimeInterval(1)
-        try await expectPrompt(broker, site, 1, .allowHour)
+        XCTAssertEqual(broker.windows.values.first?.remaining(at: time), .zero)
+        try await expectPrompt(broker, site, 1, .allowAll(term))
         broker.setLocked(true)
         broker.setLocked(false)
-        try await expectPrompt(broker, site, 1, .allowHour)
+        try await expectPrompt(broker, site, 1, .allowAll(term))
         broker.forget(site)
         try await expectPrompt(broker, site, 27235, deny)
         XCTAssertTrue(broker.windows.isEmpty)
@@ -274,7 +298,13 @@ final class NIP07BrokerTests: XCTestCase {
         XCTAssertTrue(broker.grants.isEmpty)
     }
 
-    func testHourlyApprovalExpiresWhileSigningOrEncrypting() async throws {
+    func testTimedApprovalExpiresWhileSigningOrEncrypting() async throws {
+        for term in [NIP07Decision.Term.hour, .day, .week] {
+            try await checkInFlightExpiry(term)
+        }
+    }
+
+    private func checkInFlightExpiry(_ term: NIP07Decision.Term) async throws {
         let service = signer!
         for signing in [true, false] {
             let gate = BrowserSigningGate()
@@ -285,14 +315,14 @@ final class NIP07BrokerTests: XCTestCase {
             let params: [String: Any] = signing ? ["kind": 27235] : ["pubkey": pubkey, "plaintext": "sample"]
             let request = await start(broker, signing ? "signEvent" : "nip44.encrypt", params,
                                       origin: "local://fixture.ambulando/v1")
-            broker.resolve(try XCTUnwrap(broker.current).id, .allowHour)
+            broker.resolve(try XCTUnwrap(broker.current).id, .allowAll(term))
             for _ in 0..<200 {
                 if await gate.started { break }
                 try await Task.sleep(for: .milliseconds(2))
             }
             let started = await gate.started
             XCTAssertTrue(started)
-            time.addTimeInterval(3601)
+            time.addTimeInterval(TimeInterval(term.rawValue))
             await gate.finish()
             let result = await request.value
             XCTAssertEqual(result, .failure(.denied))
@@ -300,7 +330,7 @@ final class NIP07BrokerTests: XCTestCase {
     }
 
     func testExpiredWindowRefusesVaultOperations() async throws {
-        let expired = NIP07Broker.Window(end: .distantPast)
+        let expired = NIP07Broker.Window(start: .distantPast, term: .hour)
         do {
             _ = try await signer.signForBrowser(.init(kind: 1, tags: [], content: "sample"),
                                                 expectedPublicKey: pubkey, window: expired)

@@ -146,7 +146,12 @@ public enum NIP07Decision: Equatable, Sendable {
     /// `remember` explicitly saves only this origin/account/operation (and signing kind).
     case allow(remember: Bool)
     case deny(remember: Bool)
-    case allowHour
+    public enum Term: Int, Sendable {
+        case hour = 3600
+        case day = 86400
+        case week = 604800
+    }
+    case allowAll(Term)
     /// Wake a queued request without giving it an independent approval.
     case reevaluate
 }
@@ -179,7 +184,17 @@ public final class NIP07Broker {
     // Never persisted. A wall clock adjustment cannot extend the continuous deadline.
     public struct Window: Sendable {
         public let end: Date
-        private let deadline = ContinuousClock.now.advanced(by: .seconds(3600))
+        private let deadline: ContinuousClock.Instant
+
+        init(start: Date, term: NIP07Decision.Term) {
+            end = start.addingTimeInterval(TimeInterval(term.rawValue))
+            deadline = ContinuousClock.now.advanced(by: .seconds(term.rawValue))
+        }
+
+        public func remaining(at date: Date) -> Duration {
+            max(.zero, min(.seconds(end.timeIntervalSince(date)), ContinuousClock.now.duration(to: deadline)))
+        }
+
         public func active(at date: Date) -> Bool { date < end && ContinuousClock.now < deadline }
     }
     public private(set) var windows: [String: Window] = [:]
@@ -363,10 +378,10 @@ public final class NIP07Broker {
         guard epoch == authorizationEpoch, revision == originEpochs[origin, default: 0] else { return .denied }
         switch decision {
         case .allow(remember: true): saveGrant(grant, origin: origin)
-        case .allowHour:
+        case .allowAll(let term):
             guard origin.hasPrefix("local://") else { return .denied }
             if windows[windowKey]?.active(at: now()) != true {
-                windows[windowKey] = Window(end: now().addingTimeInterval(3600))
+                windows[windowKey] = Window(start: now(), term: term)
                 onChange?()
             }
             guard let approved = windows[windowKey] else { return .denied }
@@ -379,7 +394,7 @@ public final class NIP07Broker {
         if origin.hasPrefix("local://") {
             for item in prompts {
                 guard let key = pendingGrants[item.id],
-                      key == grant || (decision == .allowHour && key.hasPrefix(origin + "|" + account + "|")) else { continue }
+                      key == grant || (window != nil && key.hasPrefix(origin + "|" + account + "|")) else { continue }
                 finish(item.id, .reevaluate)
             }
         }
