@@ -626,9 +626,10 @@ public actor IdentityService: EventSigner {
     }
 
     /// Browser signing must use the exact unlocked account approved by the user.
-    public func signForBrowser(_ template: NostrEventTemplate, expectedPublicKey: String) throws -> NostrEvent {
+    public func signForBrowser(_ template: NostrEventTemplate, expectedPublicKey: String, window: NIP07Broker.Window? = nil) throws -> NostrEvent {
         guard vault.isUnlocked, let current = vault.publicKeyHex else { throw IdentityError.locked }
         guard current == expectedPublicKey else { throw IdentityError.signerMismatch }
+        guard window?.active(at: Date()) != false else { throw NIP07Error.denied }
         return try vault.sign(template)
     }
 
@@ -655,9 +656,10 @@ public actor IdentityService: EventSigner {
 
     /// NIP-44 for `window.nostr.nip44`. Only the unlocked identity, and only if it is still `expectedPublicKey` (the key
     /// the user approved the request for). The conversation key is derived and wiped here; the secret never leaves.
-    public func nip44(_ operation: NIP44Operation, expectedPublicKey: String) throws -> String {
+    public func nip44(_ operation: NIP44Operation, expectedPublicKey: String, window: NIP07Broker.Window? = nil) throws -> String {
         guard vault.isUnlocked, let current = vault.publicKeyHex else { throw IdentityError.locked }
         guard current == expectedPublicKey else { throw IdentityError.signerMismatch }
+        guard window?.active(at: Date()) != false else { throw NIP07Error.denied }
         var secret = try vault.secretCopy()
         defer { secret.resetBytes(in: 0..<secret.count) }
         var key = try NIP44.conversationKey(secret: secret, peer: operation.peer)

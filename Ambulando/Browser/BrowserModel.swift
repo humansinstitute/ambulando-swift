@@ -87,7 +87,8 @@ final class BrowserModel {
     /// Website data (cookies, local storage) for the browser only, kept across launches and separate from the
     /// Toolbox's non-persistent views. The identifier names the store; it is not a secret.
     static let dataStoreIdentifier = UUID(uuidString: "6E1B5A55-0B1D-4C35-9A0E-AB0B2C0B7E12")!
-    static let grantsStateKey = "browser.operation-grants.v2"
+    private(set) var grantSaveFailed = false
+    @ObservationIgnored private var grantStore: BrowserGrantStore?
     static let sitesStateKey = "browser.sites.v1"
     static let maxTabs = 12
 
@@ -164,16 +165,19 @@ final class BrowserModel {
         await flushPermissionWrites()
         let saved = (try? await store.reader.state(Self.sitesStateKey)).flatMap { $0.data(using: .utf8) }
             .flatMap { try? JSONDecoder().decode([String: NIP07SitePermission].self, from: $0) } ?? [:]
-        let grants = (try? await store.reader.state(Self.grantsStateKey)).flatMap { $0.data(using: .utf8) }
-            .flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
+        let persistence = BrowserGrantStore(store: store)
+        let grants: Set<String>
+        do {
+            grants = persistence.restore(try await store.reader.state(BrowserGrantStore.key))
+            grantSaveFailed = persistence.needsRetry
+        } catch {
+            grants = []
+            grantSaveFailed = true
+        }
+        grantStore = persistence
         let broker = NIP07Broker(locked: locked, sites: saved, grants: grants,
                                  persistGrants: { [weak self] grants in
-                                     let text = (try? JSONEncoder().encode(grants)).map { String(decoding: $0, as: UTF8.self) }
-                                     let previous = self?.grantsWrite
-                                     self?.grantsWrite = Task {
-                                         await previous?.value
-                                         try? await store.writer.setState(Self.grantsStateKey, text)
-                                     }
+                                     self?.saveGrants(grants, to: persistence)
                                  },
                                  publicKey: {
                                      guard let service = await signer() else { throw IdentityError.locked }
@@ -183,13 +187,13 @@ final class BrowserModel {
                                      guard let service = await signer() else { throw IdentityError.locked }
                                      return try await service.sign(template)
                                  },
-                                 accountSigner: { template, account in
+                                 accountSigner: { template, account, window in
                                      guard let service = await signer() else { throw IdentityError.locked }
-                                     return try await service.signForBrowser(template, expectedPublicKey: account)
+                                     return try await service.signForBrowser(template, expectedPublicKey: account, window: window)
                                  },
-                                 cipher: { operation, account in
+                                 cipher: { operation, account, window in
                                      guard let service = await signer() else { throw IdentityError.locked }
-                                     return try await service.nip44(operation, expectedPublicKey: account)
+                                     return try await service.nip44(operation, expectedPublicKey: account, window: window)
                                  },
                                  persist: { [weak self] sites in
                                      let text = sites.isEmpty ? nil : (try? JSONEncoder().encode(sites)).map { String(decoding: $0, as: UTF8.self) }
@@ -452,6 +456,18 @@ final class BrowserModel {
         locked = value
         broker?.setLocked(value)
         if value { dialog?.reply(false); dialog = nil }
+    }
+
+    private func saveGrants(_ grants: Set<String>, to persistence: BrowserGrantStore) {
+        grantsWrite = persistence.save(grants, after: grantsWrite) { [weak self] failed in
+            guard self?.grantStore === persistence else { return }
+            self?.grantSaveFailed = failed
+        }
+    }
+
+    func retryGrantSave() {
+        guard let grantStore, let broker else { return }
+        saveGrants(broker.grants, to: grantStore)
     }
 
     func flushPermissionWrites() async { await grantsWrite?.value }

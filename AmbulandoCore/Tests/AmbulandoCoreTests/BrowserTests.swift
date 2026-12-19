@@ -245,7 +245,7 @@ final class NIP07BrokerTests: XCTestCase {
         let service = signer!
         let reopened = NIP07Broker(locked: false, grants: persisted,
             publicKey: { try await service.publicKeyHex() }, signer: { try await service.sign($0) },
-            accountSigner: { try await service.signForBrowser($0, expectedPublicKey: $1) })
+            accountSigner: { try await service.signForBrowser($0, expectedPublicKey: $1, window: $2) })
         let silent = await reopened.handle(method: "signEvent", params: params,
             context: .init(tabId: tab, documentId: 2, origin: origin), isCurrent: { true })
         guard case .success(.event) = silent else { return XCTFail("durable exact kind grant") }
@@ -272,6 +272,97 @@ final class NIP07BrokerTests: XCTestCase {
         broker.resolve(id, .allow(remember: true))
         guard case .failure = await request.value else { return XCTFail("revoked request must fail") }
         XCTAssertTrue(broker.grants.isEmpty)
+    }
+
+    func testHourlyApprovalExpiresWhileSigningOrEncrypting() async throws {
+        let service = signer!
+        for signing in [true, false] {
+            let gate = BrowserSigningGate()
+            var time = Date()
+            let broker = NIP07Broker(locked: false, publicKey: { try await service.publicKeyHex() },
+                signer: { template in await gate.wait(); return try await service.sign(template) },
+                cipher: { _, _, _ in await gate.wait(); return "ciphertext" }, now: { time })
+            let params: [String: Any] = signing ? ["kind": 27235] : ["pubkey": pubkey, "plaintext": "sample"]
+            let request = await start(broker, signing ? "signEvent" : "nip44.encrypt", params,
+                                      origin: "local://fixture.ambulando/v1")
+            broker.resolve(try XCTUnwrap(broker.current).id, .allowHour)
+            for _ in 0..<200 {
+                if await gate.started { break }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let started = await gate.started
+            XCTAssertTrue(started)
+            time.addTimeInterval(3601)
+            await gate.finish()
+            let result = await request.value
+            XCTAssertEqual(result, .failure(.denied))
+        }
+    }
+
+    func testExpiredWindowRefusesVaultOperations() async throws {
+        let expired = NIP07Broker.Window(end: .distantPast)
+        do {
+            _ = try await signer.signForBrowser(.init(kind: 1, tags: [], content: "sample"),
+                                                expectedPublicKey: pubkey, window: expired)
+            XCTFail("expired key use")
+        } catch NIP07Error.denied {}
+        do {
+            _ = try await signer.nip44(.encrypt(peer: pubkey, plaintext: "sample"),
+                                       expectedPublicKey: pubkey, window: expired)
+            XCTFail("expired key use")
+        } catch NIP07Error.denied {}
+    }
+
+    func testUnavailableJournalAndFailedDatabaseBlockRestart() async throws {
+        let suite = "BrowserGrantTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(suite + "/missing/db").path
+        let failed = BrowserGrantStore(path: path, defaults: defaults) { _ in throw CocoaError(.fileWriteNoPermission) }
+        await failed.save([], after: nil) { XCTAssertTrue($0) }.value
+        let restarted = BrowserGrantStore(path: path, defaults: defaults) { _ in XCTFail() }
+        XCTAssertEqual(restarted.restore(#"["stale"]"#), [])
+        XCTAssertTrue(restarted.needsRetry)
+        XCTAssertTrue(defaults.dictionaryRepresentation().keys.contains { $0.hasSuffix(path + ".pending-grants") })
+    }
+
+    func testFailedRevocationCannotRestoreStaleSQLiteGrants() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try LocalStore(directory: directory)
+        let site = "local://fixture.ambulando/v1"
+        let grant = NIP07Broker.operationGrant(site, pubkey, "signEvent:27235")
+        let other = NIP07Broker.operationGrant(site + "-other", pubkey, "signEvent:1")
+        let original: Set<String> = [grant, other]
+        let key = BrowserGrantStore.key
+        try await store.writer.setState(key, String(decoding: JSONEncoder().encode(original), as: UTF8.self))
+        let failing = BrowserGrantStore(path: store.path) { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        var write: Task<Void, Never>?
+        let service = signer!
+        let broker = NIP07Broker(locked: false, grants: original, persistGrants: { grants in
+            write = failing.save(grants, after: nil) { XCTAssertTrue($0) }
+        }, publicKey: { try await service.publicKeyHex() }, signer: { try await service.sign($0) })
+        broker.revoke(grant)
+        await write?.value
+        XCTAssertTrue(failing.needsRetry)
+        let reopened = try LocalStore(directory: directory)
+        let stale = try await reopened.reader.state(key)
+        XCTAssertEqual(try JSONDecoder().decode(Set<String>.self, from: Data(XCTUnwrap(stale).utf8)), original)
+        let recovery = BrowserGrantStore(store: reopened)
+        let restored = recovery.restore(stale)
+        XCTAssertEqual(restored, [other])
+        XCTAssertTrue(recovery.needsRetry)
+        let restarted = NIP07Broker(locked: false, grants: restored,
+            publicKey: { try await service.publicKeyHex() }, signer: { try await service.sign($0) })
+        let request = await start(restarted, "signEvent", ["kind": 27235], origin: site)
+        restarted.resolve(try XCTUnwrap(restarted.current).id, .deny(remember: false))
+        let result = await request.value
+        XCTAssertEqual(result, .failure(.denied))
+        await recovery.save(restored, after: nil) { XCTAssertFalse($0) }.value
+        let final = BrowserGrantStore(store: reopened)
+        let saved = try await reopened.reader.state(key)
+        XCTAssertEqual(final.restore(saved), [other])
+        XCTAssertFalse(final.needsRetry)
     }
 
     func testRevocationDiscardsAnAwaitedRememberedSignature() async throws {

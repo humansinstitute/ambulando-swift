@@ -177,7 +177,7 @@ public final class NIP07Broker {
 
     public private(set) var grants: Set<String>
     // Never persisted. A wall clock adjustment cannot extend the continuous deadline.
-    public struct Window {
+    public struct Window: Sendable {
         public let end: Date
         private let deadline = ContinuousClock.now.advanced(by: .seconds(3600))
         public func active(at date: Date) -> Bool { date < end && ContinuousClock.now < deadline }
@@ -189,10 +189,10 @@ public final class NIP07Broker {
     private var originEpochs: [String: UInt64] = [:]
     private var waiters: [UUID: CheckedContinuation<NIP07Decision?, Never>] = [:]
     private let publicKey: @Sendable () async throws -> String
-    private let accountSigner: (@Sendable (NostrEventTemplate, String) async throws -> NostrEvent)?
+    private let accountSigner: (@Sendable (NostrEventTemplate, String, Window?) async throws -> NostrEvent)?
     private let signer: @Sendable (NostrEventTemplate) async throws -> NostrEvent
     /// Runs one NIP-44 operation for exactly the given public key (the account the user approved it for).
-    private let cipher: @Sendable (NIP44Operation, String) async throws -> String
+    private let cipher: @Sendable (NIP44Operation, String, Window?) async throws -> String
     private let persist: ([String: NIP07SitePermission]) -> Void
     private let now: () -> Date
 
@@ -200,8 +200,8 @@ public final class NIP07Broker {
                 persistGrants: @escaping (Set<String>) -> Void = { _ in },
                 publicKey: @escaping @Sendable () async throws -> String,
                 signer: @escaping @Sendable (NostrEventTemplate) async throws -> NostrEvent,
-                accountSigner: (@Sendable (NostrEventTemplate, String) async throws -> NostrEvent)? = nil,
-                cipher: @escaping @Sendable (NIP44Operation, String) async throws -> String = { _, _ in throw NIP07Error.unsupported("nip44") },
+                accountSigner: (@Sendable (NostrEventTemplate, String, Window?) async throws -> NostrEvent)? = nil,
+                cipher: @escaping @Sendable (NIP44Operation, String, Window?) async throws -> String = { _, _, _ in throw NIP07Error.unsupported("nip44") },
                 persist: @escaping ([String: NIP07SitePermission]) -> Void = { _ in },
                 now: @escaping () -> Date = { Date() }) {
         self.accountSigner = accountSigner
@@ -234,10 +234,12 @@ public final class NIP07Broker {
         do {
             let own = try await publicKey()
             let grant = Self.operationGrant(context.origin, own, "getPublicKey")
-            if let error = await authorize(.connect, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
+            var window: Window?
+            if let error = await authorize(.connect, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch, window: &window) { return .failure(error) }
             guard !locked else { return .failure(.locked) }
             guard isCurrent() else { return .failure(.pageChanged) }
             guard authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
+            guard window?.active(at: now()) != false else { return .failure(.denied) }
             return .success(.publicKey(own))
         } catch { return .failure(locked ? .locked : .invalid("no identity")) }
     }
@@ -251,21 +253,24 @@ public final class NIP07Broker {
         do { own = try await publicKey() } catch { return .failure(locked ? .locked : .invalid("no identity")) }
         if let requested, requested != own { return .failure(.invalid("the event's pubkey is not this identity")) }
         let grant = Self.operationGrant(context.origin, own, "signEvent:\(template.kind)")
-        if let error = await authorize(.sign(template), grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
+        var window: Window?
+        if let error = await authorize(.sign(template), grant, context, own, isCurrent, epoch: epoch, revision: originEpoch, window: &window) { return .failure(error) }
         guard !locked else { return .failure(.locked) }
         guard isCurrent() else { return .failure(.pageChanged) }
         do {
             guard !locked, authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
             guard isCurrent() else { return .failure(.pageChanged) }
+            guard window?.active(at: now()) != false else { return .failure(.denied) }
             let event: NostrEvent
-            if let accountSigner { event = try await accountSigner(template, own) }
+            if let accountSigner { event = try await accountSigner(template, own, window) }
             else { event = try await signer(template) }
             guard event.pubkey == own, try await publicKey() == own else { return .failure(.accountChanged) }
             guard authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
             guard !locked else { return .failure(.locked) }
             guard isCurrent() else { return .failure(.pageChanged) }
+            guard window?.active(at: now()) != false else { return .failure(.denied) }
             return .success(.event(event))
-        } catch {
+        } catch NIP07Error.denied { return .failure(.denied) } catch {
             return .failure(locked ? .locked : .invalid("the event could not be signed"))
         }
     }
@@ -291,7 +296,8 @@ public final class NIP07Broker {
         case .decrypt(let peer, let payload): kind = .decrypt(peer: peer, isSelf: isSelf, bytes: payload.utf8.count); method = "nip44.decrypt"
         }
         let grant = Self.operationGrant(context.origin, own, method)
-        if let error = await authorize(kind, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
+        var window: Window?
+        if let error = await authorize(kind, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch, window: &window) { return .failure(error) }
         guard !locked else { return .failure(.locked) }
         guard isCurrent() else { return .failure(.pageChanged) }
         guard sites[context.origin] != .denied else { return .failure(.denied) }
@@ -300,15 +306,17 @@ public final class NIP07Broker {
             guard isCurrent() else { return .failure(.pageChanged) }
             guard sites[context.origin] != .denied,
                   authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
-            let result = try await cipher(operation, own)
+            guard window?.active(at: now()) != false else { return .failure(.denied) }
+            let result = try await cipher(operation, own, window)
             // Both identity lookup and the cipher suspend. Never deliver output after revocation or account change.
             guard try await publicKey() == own else { return .failure(.accountChanged) }
             guard !locked else { return .failure(.locked) }
             guard isCurrent() else { return .failure(.pageChanged) }
             guard sites[context.origin] != .denied,
                   authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
+            guard window?.active(at: now()) != false else { return .failure(.denied) }
             return .success(.text(result))
-        } catch let error as IdentityError where error == .signerMismatch {
+        } catch NIP07Error.denied { return .failure(.denied) } catch let error as IdentityError where error == .signerMismatch {
             return .failure(.accountChanged)
         } catch {
             return .failure(locked ? .locked : .invalid(encrypting(operation) ? "the text could not be encrypted" : "the payload could not be decrypted"))
@@ -322,10 +330,15 @@ public final class NIP07Broker {
 
     private func authorize(_ kind: NIP07Prompt.Kind, _ grant: String, _ context: NIP07Context,
                            _ account: String, _ isCurrent: @MainActor () -> Bool,
-                           epoch: UInt64, revision: UInt64) async -> NIP07Error? {
+                           epoch: UInt64, revision: UInt64, window: inout Window?) async -> NIP07Error? {
         let origin = context.origin
         let windowKey = Self.operationGrant(origin, account, "*")
-        func covered() -> Bool { grants.contains(grant) || windows[windowKey]?.active(at: now()) == true }
+        func covered() -> Bool {
+            if grants.contains(grant) { return true }
+            guard let current = windows[windowKey], current.active(at: now()) else { return false }
+            window = current
+            return true
+        }
         guard (try? await publicKey()) == account else { return locked ? .locked : .accountChanged }
         guard !locked else { return .locked }
         guard isCurrent() else { return .pageChanged }
@@ -356,6 +369,8 @@ public final class NIP07Broker {
                 windows[windowKey] = Window(end: now().addingTimeInterval(3600))
                 onChange?()
             }
+            guard let approved = windows[windowKey] else { return .denied }
+            window = approved
         case .reevaluate: return covered() ? nil : .denied
         case .allow(remember: false): return nil
         case .deny: return .denied

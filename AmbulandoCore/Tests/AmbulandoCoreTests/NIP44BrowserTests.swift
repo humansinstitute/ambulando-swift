@@ -175,7 +175,7 @@ final class NIP44BrokerTests: XCTestCase {
         return NIP07Broker(locked: false, sites: sites,
                            publicKey: { try await box.current.publicKeyHex() },
                            signer: { try await box.current.sign($0) },
-                           cipher: { op, expected in try await box.current.nip44(op, expectedPublicKey: expected) })
+                           cipher: { op, expected, _ in try await box.current.nip44(op, expectedPublicKey: expected) })
     }
 
     private func start(_ broker: NIP07Broker, _ method: String, _ params: Any?, document: UInt64 = 1,
@@ -233,7 +233,7 @@ final class NIP44BrokerTests: XCTestCase {
         let box = account!
         let reopened = NIP07Broker(locked: false, grants: saved,
             publicKey: { try await box.current.publicKeyHex() }, signer: { try await box.current.sign($0) },
-            cipher: { try await box.current.nip44($0, expectedPublicKey: $1) })
+            cipher: { try await box.current.nip44($0, expectedPublicKey: $1, window: $2) })
         let silent = await reopened.handle(method: "nip44.encrypt", params: ["pubkey": bobPub, "plaintext": "again"],
             context: .init(tabId: tab, documentId: 2, origin: origin), isCurrent: { true })
         guard case .success(.text) = silent else { return XCTFail("persisted encryption should not prompt") }
@@ -303,7 +303,7 @@ final class NIP44BrokerTests: XCTestCase {
             let broker = NIP07Broker(locked: false,
                 publicKey: { try await box.current.publicKeyHex() },
                 signer: { try await box.current.sign($0) },
-                cipher: { _, _ in await gate.run() })
+                cipher: { _, _, _ in await gate.run() })
             var live = true
             let request = await start(broker, "nip44.encrypt", ["pubkey": alicePub, "plaintext": "x"], current: { live })
             broker.resolve(try XCTUnwrapValue(broker.current).id, .allow(remember: false))
@@ -359,7 +359,7 @@ final class NIP44BrokerTests: XCTestCase {
         let gate = CipherGate()
         let broker = NIP07Broker(locked: false,
             publicKey: { try await box.current.publicKeyHex() }, signer: { try await box.current.sign($0) },
-            cipher: { _, _ in await gate.run() })
+            cipher: { _, _, _ in await gate.run() })
         let request = await start(broker, "nip44.encrypt", ["pubkey": alicePub, "plaintext": "x"])
         broker.resolve(broker.current!.id, .allow(remember: false))
         for _ in 0..<200 {

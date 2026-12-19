@@ -34,6 +34,12 @@ struct BrowserView: View {
                 privatePermissions(tab)
             }
             #endif
+            if browser.grantSaveFailed {
+                HStack {
+                    Text("Key permissions could not be saved. Retry before quitting.")
+                    Button("Retry save") { browser.retryGrantSave() }
+                }.font(.callout).padding(8)
+            }
             bottomBar
         }
         .background(Amb.background)
