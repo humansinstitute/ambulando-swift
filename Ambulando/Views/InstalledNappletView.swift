@@ -284,6 +284,9 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     private var fileReceive: ((FileNappletRequest) -> Void)?
     private var runtimeManifest: NappletRuntimeManifest?
     private var runtimeReceive: ((NappletRuntimeRequest) -> Bool)?
+    #if os(macOS)
+    weak var network: MacNappletNetwork?
+    #endif
     private var runtimeIDs = Set<String>()
     private var genericBinding: GenericNappletBinding?
     private var genericReceive: ((GenericNappletRequest) -> Bool)?
@@ -350,7 +353,7 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
                 let csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
                 // Local opaque WK documents do not expose the secure-context-only randomUUID API. Published
                 // bundles use it for durable mutation IDs. Supply RFC 4122 v4 from WebCrypto's CSPRNG, never Math.random.
-                let bootstrap = """
+                var bootstrap = """
                 Object.defineProperty(window,'nappletSession',{value:\(Self.json(self.session)),writable:false});
                 if(typeof crypto.randomUUID!=='function')Object.defineProperty(crypto,'randomUUID',{value:()=>{
                   const b=crypto.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
@@ -358,6 +361,9 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
                   return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
                 }});
                 """
+                #if os(macOS)
+                if self.network != nil { bootstrap += MacNappletNetwork.script }
+                #endif
                 let lifecycle = (self.fileReceive == nil && self.reportReceive == nil && self.genericReceive == nil && self.runtimeReceive == nil) ? "" : "addEventListener('pagehide',()=>parent.postMessage({type:'wingman-napplet-lifecycle',session:window.nappletSession},'*'),{once:true});"
                 let code = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"\(csp)\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><script>\(bootstrap)\(lifecycle)</script>" + self.html
                 let forward = self.genericReceive == nil && self.runtimeReceive == nil ? "window.webkit.messageHandlers.napplet.postMessage(e.data)" : """
@@ -451,6 +457,14 @@ final class NappletPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
             if let body = try? JSONSerialization.jsonObject(with:data) as? [String:Any], Set(body.keys) == ["type","session"], body["type"] as? String == "wingman-napplet-lifecycle", body["session"] as? String == session {
                 didFail("The napplet document closed."); return
             }
+            #if os(macOS)
+            if let network, data.count <= 32768,
+               let body = try? JSONSerialization.jsonObject(with: data) as? [String:String],
+               body["type"] == "napplet-network" {
+                network.receive(body)
+                return
+            }
+            #endif
             guard let request = try? NappletRuntimeRequest.parse(data,session:session,manifest:runtimeManifest),
                   runtimeIDs.count < 10000, !runtimeIDs.contains(request.id) else { return }
             if runtimeReceive(request) { runtimeIDs.insert(request.id); ready = true }

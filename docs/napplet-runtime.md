@@ -18,13 +18,13 @@ manifest declares named personal/team collections, schema versions and operation
 requests support bounded keyset pagination, individual record identity and exact
 revision updates/deletion. Frame `base_revision` maps to HTTP `expected_revision`.
 Record writes are limited to 256 KiB. The host binds workspace, application, napplet,
-identity and selected datasets; frames cannot override these or issue arbitrary
+identity and selected datasets; frames cannot override these or use the data bridge for arbitrary
 URLs, SQL, management commands or signing requests.
 
 WorkspaceSync owns authenticated network work and materializes discovery/results
 in the local store. Apps uses a live query. The existing Tower client owns NIP-98
 and transport; no separate service, catalogue or database is introduced. The
-sandbox is nonpersistent and network blocked, with main-frame/source/session
+sandbox is nonpersistent and blocks direct network access, with main-frame/source/session
 binding, replay protection, one operation at a time and a 45-second deadline.
 Uncertain writes are not automatically retried. The initial runtime is online-only.
 
@@ -130,3 +130,34 @@ On a locked build machine, adding `-AmbulandoWidgetLockedConsole` permits
 the keyboard event check to report a skip when the widget cannot become key.
 First-responder acceptance alone does not establish that typing works.
 Rerun without this flag on an unlocked desktop.
+
+
+## Mac build 370 internet access
+
+Installed v3 Apps and Push to Desktop share one device decision per connection,
+server, service, workspace, application namespace, viewer, publisher and Napplet ID.
+An initial public HTTPS request opens a native sheet. Confirm **Yes forever**
+(the initial selection), **Yes 1 day**, **Yes 7 days** or **No**. Cancel leaves
+the decision unchanged. Use **Internet Access…** in either menu to change it.
+An expired grant prompts again on the next request. Forget approval clears it.
+
+Check for `window.runtime?.network?.fetch` before use on older hosts. Call
+`await window.runtime.network.fetch(url)` for a GET. The result is a standard
+Response with status, ok, json() and text(). The Napplet supplies the URL and
+refresh schedule. HTTP errors return a Response. Denial and transport failures
+reject separately so apps can pause for consent or retry transient failures.
+
+The host permits six concurrent requests per document to public IPv4 HTTPS
+destinations on port 443. It checks the actual socket address, blocks redirects
+and URL credentials, and sends no workspace credentials, cookies or custom
+caller headers. The transfer timeout is 35 seconds and the body limit is 1 MiB.
+A 90-second JavaScript timeout includes time waiting for approval. Revocation,
+expiry and teardown cancel transfers. The sandbox's direct network policy and
+NStack data flow are unchanged.
+
+For the optional live Mac check, append `--live-network /path/to/saved.html`
+to the widget scenario generator above. Use the approved Bitcoin Price tracker
+HTML in the isolated Test container. This replaces the synthetic price fixture,
+confirms the native sheet in Test, checks the live quote in both views, exercises
+repeat GET and blocked URLs, and checks expiry, isolation and revocation. Keep
+the private tracker and generated scenario outside source control.

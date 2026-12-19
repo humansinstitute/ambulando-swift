@@ -7,7 +7,8 @@ import sys
 import uuid
 
 output, executable = map(pathlib.Path, sys.argv[1:3])
-widgets = sys.argv[3:] == ['--widgets']
+widgets = '--widgets' in sys.argv[3:]
+live = widgets and '--live-network' in sys.argv[3:]
 samples = [('Agent activity', '<output>Rick · running</output>'),
            ('Bitcoin price', '<output>BTC/USD · 75000 (fixture)</output>'),
            ('Ask Rick', '<input style="position:fixed;top:90px;left:20px;width:240px;height:30px" aria-label="Ask Rick" placeholder="Ask Rick">')]
@@ -40,5 +41,9 @@ if(d?.command==='typed')parent.postMessage({typed:document.querySelector('input'
 if(d?.command==='probe')parent.postMessage({probe:{loaded,ui:document.querySelector('h1').textContent,rendered:document.getElementById('value').textContent}},'*');if(d?.command==='save')save();if(d?.command==='dirty')send('dirty',{dirty:true});});read();</script>'''.replace('MANIFEST', json.dumps(m, ensure_ascii=False)).replace('TITLE', title).replace('SAMPLE', samples[index][1] if widgets else '').replace('COLLECTION', json.dumps(collection)).replace('MARKER', json.dumps(name))
     updated = dict(manifest, bundle_version='2', title='Updated ' + manifest['title'])
     apps.append({'id': name, 'collection': collection, 'collectionID': str(uuid.uuid4()), 'file': str(uuid.uuid4()), 'version': str(uuid.uuid4()), 'updateVersion': str(uuid.uuid4()), 'html': html(manifest, manifest['title']), 'updated': html(updated, updated['title']), 'history': []})
-output.write_text(json.dumps({'apps': apps, 'widgets': widgets, 'bundleFiles': files, 'screenshot': str(output.with_suffix('.png'))}, ensure_ascii=False))
+if live:
+    tracker = pathlib.Path(sys.argv[sys.argv.index('--live-network')+1]).read_text()
+    assert '"napplet_id":"bitcoin-price"' in tracker
+    apps[1].update(id='bitcoin-price', html=tracker, updated=tracker, collection='')
+output.write_text(json.dumps({'apps': apps, 'widgets': widgets, 'live': live, 'bundleFiles': files, 'screenshot': str(output.with_suffix('.png'))}, ensure_ascii=False))
 print(json.dumps({'scenario': str(output), 'hostFiles': len(files), 'hostSHA256': hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()}))

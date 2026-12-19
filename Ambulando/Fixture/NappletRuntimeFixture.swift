@@ -100,6 +100,7 @@ final class NappletRuntimeFixture: @unchecked Sendable {
             if suffix == [id,"bundle"] { return (200,Data((app[app["activeUpdate"] as? Bool == true ? "updated" : "html"] as! String).utf8)) }
             let collectionId = app["collectionID"] as! String, name = app["collection"] as! String
             if suffix == [id,"collections"] {
+                if name.isEmpty { return (200,["collections":[],"next_cursor":NSNull()]) }
                 return (200,["collections":[["workspace_id":FixtureTower.studio,"app_npub":FixtureTower.appNpub,"napplet_id":id,
                                             "id":collectionId,"name":name,"scope":"personal","owner_npub":actor,"read_npubs":[],"write_npubs":[],"schema_version":1,"revision":1]],"next_cursor":NSNull()])
             }

@@ -131,6 +131,7 @@ struct NappletRuntimeView: View {
             if !isWidget {
                 NappletTopRow(label: code?.installation.manifest.title ?? "Workspace app", systemImage: "app.badge", busy: loading || host?.busy == true, menuDisabled: loading || host?.busy == true, menuId: "runtime.menu", closeId: "runtime.close", closeDisabled: host?.busy == true, close: { closeApp() }) {
                     #if os(macOS)
+                    Button("Internet Access…") { host?.network?.review() }.disabled(host?.page == nil)
                     Button("Push to Desktop") { MacDesktopWidgets.shared.push(id) }
                         .disabled(host?.page == nil || model.selectedWorkspaceId != workspace.id)
                         .accessibilityIdentifier("runtime.desktop")
@@ -377,6 +378,11 @@ struct NappletRuntimeView: View {
             guard current(), playback == nil else { throw NappletBridgeFailure.unavailable }
             playback = RuntimePlayback(id:handle,media:media,manifest:manifest,session:bridgeSession,host:owner)
         })
+        #if os(macOS)
+        h.network = MacNappletNetwork(
+            key: MacNappletNetwork.key(runtimeContext, connection: c.id, publisher: code.installation.publisher, id: id),
+            title: manifest.title, current: current)
+        #endif
         hostRef = h
         h.onDestroy = { [weak h] in
             Task { await bridgeSession.close() }
@@ -439,6 +445,8 @@ struct NappletRuntimeView: View {
         do {
             try trust.forget(context:sync.runtimeContext(c,workspace),publisher:code.installation.publisher,napplet:id)
             #if os(macOS)
+            UserDefaults.standard.removeObject(forKey: MacNappletNetwork.key(try sync.runtimeContext(c,workspace),
+                connection: c.id, publisher: code.installation.publisher, id: id))
             MacDesktopWidgets.shared.windows[id]?.runtime?.destroy("Access forgotten. Open in Ambulando to review.")
             #endif
             requestReload()

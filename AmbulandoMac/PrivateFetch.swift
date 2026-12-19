@@ -2,19 +2,19 @@ import WebKit
 import PrivateHTTP
 
 // Only the atomic cancellation flag is shared between the UI and transfers.
-private final class TransferGate: @unchecked Sendable {
+final class TransferGate: @unchecked Sendable {
     let pointer = site_gate()!
     func stop() { site_stop(pointer) }
     deinit { free(pointer) }
 }
 
-private struct APIRequest: Sendable {
+struct APIRequest: Sendable {
     let url: String
     let method: String
     let headers: [String: String]
     let data: Data
 
-    func send(_ gate: TransferGate) -> (Int, Data, [String:String])? {
+    func send(_ gate: TransferGate, limit: Int = 8388608) -> (Int, Data, [String:String])? {
         var list: UnsafeMutablePointer<curl_slist>?
         defer { curl_slist_free_all(list) }
         for (key, value) in headers {
@@ -22,6 +22,8 @@ private struct APIRequest: Sendable {
             list = next
         }
         var bytes = SiteBuffer(), fields = SiteBuffer()
+        bytes.limit = limit
+        fields.limit = limit
         defer { free(bytes.bytes); free(fields.bytes) }
         let status = data.withUnsafeBytes {
             site_request(gate.pointer, url, method, list, $0.baseAddress, $0.count, &bytes, &fields)

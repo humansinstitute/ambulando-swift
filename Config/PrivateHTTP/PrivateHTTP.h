@@ -5,6 +5,7 @@
 #include <zlib.h>
 #include <arpa/inet.h>
 #include <stdatomic.h>
+#include <time.h>
 
 // Check the actual socket destination, including after DNS changes. IPv4 only
 // until we can enforce equivalent rules for NAT64 and tunnel addresses.
@@ -22,17 +23,18 @@ static curl_socket_t site_open(void *ctx, curlsocktype purpose, struct curl_sock
         return CURL_SOCKET_BAD;
     return socket(addr->family, addr->socktype, addr->protocol);
 }
-typedef struct { atomic_bool stopped; } SiteGate;
+typedef struct { atomic_bool stopped; double deadline; } SiteGate;
 static inline SiteGate *site_gate(void) { return calloc(1, sizeof(SiteGate)); }
 static inline void site_stop(SiteGate *gate) { atomic_store(&gate->stopped, 1); }
 static int site_progress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
-    return atomic_load(&((SiteGate *)p)->stopped);
+    SiteGate *gate = p;
+    return atomic_load(&gate->stopped) || (gate->deadline && (double)clock_gettime_nsec_np(CLOCK_REALTIME) / 1e9 >= gate->deadline);
 }
-typedef struct { char *bytes; size_t size; } SiteBuffer;
+typedef struct { char *bytes; size_t size, limit; } SiteBuffer;
 static size_t site_write(char *bytes, size_t width, size_t count, void *ctx) {
     SiteBuffer *b = ctx;
     size_t n = width * count;
-    if (n > 8388608 - b->size) return 0;
+    if (n > (b->limit ? b->limit : 8388608) - b->size) return 0;
     char *next = realloc(b->bytes, b->size + n);
     if (!next) return 0;
     memcpy(next + b->size, bytes, n);
@@ -46,7 +48,7 @@ static inline long site_request(SiteGate *gate, const char *url, const char *met
                                 SiteBuffer *out, SiteBuffer *fields) {
     CURL *c = curl_easy_init();
     long status = 0;
-    if (!c || atomic_load(&gate->stopped)) goto done;
+    if (!c || site_progress(gate, 0, 0, 0, 0)) goto done;
 #define SITE_SET(key, value) if (curl_easy_setopt(c, CURLOPT_##key, value) != CURLE_OK) goto done
     SITE_SET(URL, url);
     SITE_SET(PROXY, "");

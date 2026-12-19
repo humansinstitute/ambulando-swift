@@ -168,6 +168,18 @@ extension MacThreadRegression {
             try require(manager.windows.count == 3 && manager.windows.values.allSatisfy {
                 $0.level == .floating && $0.frame.width == 382 && $0.runtime?.page?.ready == true
             }, "restore verified and ready widgets after restart")
+            if root["live"] as? Bool == true {
+                let id = apps[1]["id"] as! String
+                guard let installation = installations.first(where: { $0.id == id }),
+                      let view = manager.windows[id]?.runtime?.page?.webView else {
+                    throw Failure(description: "restored tracker")
+                }
+                let grant = MacNappletNetwork.key(context, connection: c.id, publisher: installation.publisher, id: id)
+                defer { UserDefaults.standard.removeObject(forKey: grant) }
+                try require(MacNappletNetwork.decision(grant) == true, "grant survived restart")
+                try await probe(view)
+                print("NETWORK_RESTORE_PASS")
+            }
             guard let main = NSApp.windows.first(where: { find($0, "fixture.banner") != nil }) else {
                 throw Failure(description: "main window before close")
             }
@@ -201,6 +213,57 @@ extension MacThreadRegression {
             let state = try fixture.tower.runtimeNapplet.scenario(), rows = state["apps"] as! [[String:Any]]
             return rows.first { $0["id"] as? String == id }?["history"] as? [[String:Any]] ?? []
         }
+        func probe(_ web: WKWebView, confirm: Bool = false) async throws {
+            for _ in 0..<100 {
+                if let frame = (web.navigationDelegate as? NappletPage)?.bundleFrame,
+                   let state = try? await web.callAsyncJavaScript("""
+                       if(!document.querySelector('#refresh'))return null;
+                       return [document.hidden,typeof window.runtime?.network?.fetch,document.querySelector('#status').innerText,typeof refresh].join(' ')
+                       """, in: frame, contentWorld: .page) as? String {
+                    print("TRACKER_STATE", state)
+                    if state.hasPrefix("true "), ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetLockedConsole") {
+                        _ = try await web.callAsyncJavaScript("""
+                            Object.defineProperty(document,'hidden',{value:false,configurable:true});
+                            document.dispatchEvent(new Event('visibilitychange'));return true
+                            """, in: frame, contentWorld: .page)
+                        print("TRACKER_SIMULATED_VISIBILITY locked console")
+                    }
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            if confirm {
+                func descendants(_ view: NSView) -> [NSView] {
+                    [view] + view.subviews.flatMap(descendants)
+                }
+                for _ in 0..<100 {
+                    if web.window?.attachedSheet != nil { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard let content = web.window?.attachedSheet?.contentView else { throw Failure(description: "internet sheet") }
+                let controls = descendants(content)
+                guard let choices = controls.compactMap({ $0 as? NSPopUpButton }).first,
+                      choices.itemTitles == MacNappletNetwork.Choice.allCases.map(\.rawValue),
+                      choices.indexOfSelectedItem == 0,
+                      let button = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "Confirm" })
+                else { throw Failure(description: "internet consent controls") }
+                button.performClick(nil)
+            }
+            var status = ""
+            for _ in 0..<400 {
+                try await Task.sleep(for: .milliseconds(100))
+                guard let frame = (web.navigationDelegate as? NappletPage)?.bundleFrame else { continue }
+                status = try await web.callAsyncJavaScript("""
+                    return ['#status','h1','#stamp'].map(s=>document.querySelector(s)?.innerText).join(' ')
+                    """, in: frame, contentWorld: .page) as? String ?? ""
+                if status.contains("Auto-refresh") {
+                    print("TRACKER_LIVE",status)
+                    return
+                }
+                if status.contains("failed") || status.contains("unavailable") { break }
+            }
+            throw Failure(description: "tracker did not refresh: " + status)
+        }
         for (index,app) in apps.enumerated() {
             let id = app["id"] as! String, collection = app["collection"] as! String
             await mount(RuntimeAppsSection(workspace:w,store:store,cards:true))
@@ -213,21 +276,27 @@ extension MacThreadRegression {
             var page: WKWebView?
             for _ in 0..<300 { if let v = web(window.contentView), (try? await v.evaluateJavaScript("document.getElementById('napplet')!==null")) as? Bool == true { page = v; break }; try await Task.sleep(for:.milliseconds(30)) }
             guard let page else { throw Failure(description:"approved WK host") }
-            // Initial list must finish before the one-in-flight bridge admits Save.
-            let resultKey = WorkspaceSync.runtimeKey(c,w) + ":result:" + id + ":" + collection
-            for _ in 0..<200 { if try await store.reader.state(resultKey) != nil { break }; try await Task.sleep(for:.milliseconds(30)) }
-            _ = try await page.evaluateJavaScript("window.runtimeRequests=[];addEventListener('message',e=>window.runtimeRequests.push(e.data));true")
-            _ = try await page.evaluateJavaScript("document.getElementById('napplet').contentWindow.postMessage({command:'save'},'*');true")
-            for _ in 0..<200 { if try history(id).count == 1 { break }; try await Task.sleep(for:.milliseconds(30)) }
-            let saved = try history(id)
-            if saved.count != 1 {
-                print("RUNTIME_DEBUG localResult=\(try await store.reader.state(resultKey) ?? "nil")")
-                print("RUNTIME_DEBUG requests=\(String(describing:try? await page.evaluateJavaScript("JSON.stringify(window.runtimeRequests)")))")
-                dump(window)
+            let live = index == 1 && root["live"] as? Bool == true
+            var saved: [[String:Any]] = []
+            if live {
+                try await probe(page, confirm: true)
+            } else {
+                // Initial list must finish before the one-in-flight bridge admits Save.
+                let resultKey = WorkspaceSync.runtimeKey(c,w) + ":result:" + id + ":" + collection
+                for _ in 0..<200 { if try await store.reader.state(resultKey) != nil { break }; try await Task.sleep(for:.milliseconds(30)) }
+                _ = try await page.evaluateJavaScript("window.runtimeRequests=[];addEventListener('message',e=>window.runtimeRequests.push(e.data));true")
+                _ = try await page.evaluateJavaScript("document.getElementById('napplet').contentWindow.postMessage({command:'save'},'*');true")
+                for _ in 0..<200 { if try history(id).count == 1 { break }; try await Task.sleep(for:.milliseconds(30)) }
+                saved = try history(id)
+                if saved.count != 1 {
+                    print("RUNTIME_DEBUG localResult=\(try await store.reader.state(resultKey) ?? "nil")")
+                    print("RUNTIME_DEBUG requests=\(String(describing:try? await page.evaluateJavaScript("JSON.stringify(window.runtimeRequests)")))")
+                    dump(window)
+                }
+                try require(saved.count == 1,"v3 native save confirmed through signed Sync transport")
+                let result = try await store.reader.state(resultKey) ?? ""
+                try require(result.contains("false") && result.contains("zero"),"native local store confirms false/zero record data")
             }
-            try require(saved.count == 1,"v3 native save confirmed through signed Sync transport")
-            let result = try await store.reader.state(resultKey) ?? ""
-            try require(result.contains("false") && result.contains("zero"),"native local store confirms false/zero record data")
             if widgets {
                 let manager = MacDesktopWidgets.shared
                 let owner = model.fileNappletNavigationOwner
@@ -243,6 +312,45 @@ extension MacThreadRegression {
                 try require(!widget.isOpaque && !widget.styleMask.contains(.titled) && widget.styleMask.contains(.resizable)
                             && widget.canBecomeKey && widget.level.rawValue < NSWindow.Level.normal.rawValue, "desktop window policy")
                 try require(owner == model.fileNappletNavigationOwner, "main navigation guard preserved")
+                if live,
+                   let installation = installations.first(where: { $0.id == id }) {
+                    typealias Net = MacNappletNetwork
+                    let key = Net.key(context, connection: c.id, publisher: installation.publisher, id: id)
+                    var retain = false
+                    defer { if !retain { UserDefaults.standard.removeObject(forKey: key) } }
+                    try await probe(view)
+                    guard let frame = (view.navigationDelegate as? NappletPage)?.bundleFrame else {
+                        throw Failure(description: "tracker frame")
+                    }
+                    let check = """
+                        const get=window.runtime.network.fetch;
+                        const url='https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd,aud&include_last_updated_at=true&include_24hr_change=true';
+                        const results=await Promise.allSettled(['http://example.com','https://127.0.0.1','https://user@example.com'].map(u=>get(u)));
+                        if(results.some(r=>r.status!=='rejected'))return false;
+                        const r=await get(url,{method:'GET'});
+                        return r instanceof Response && r.ok && r.status===200 && JSON.parse(await r.text()).bitcoin.usd>0
+                        """
+                    let ok = try await view.callAsyncJavaScript(check, in: frame, contentWorld: .page)
+                    try require(ok as? Bool == true, "GET Response, text, repeat and blocked destinations")
+                    let now = Date()
+                    for (choice, seconds) in [(Net.Choice.day,86400.0),(.week,604800.0)] {
+                        Net.save(choice, key: key, now: now)
+                        try require(Net.decision(key, now: now.addingTimeInterval(seconds-1)) == true &&
+                                    Net.decision(key, now: now.addingTimeInterval(seconds)) == nil, "grant expires")
+                    }
+                    try require(Net.decision(Net.key(context, connection: c.id, publisher: installation.publisher, id: id+"2")) == nil, "isolated grant")
+                    Net.save(.deny, key: key)
+                    let denied = try await view.callAsyncJavaScript("""
+                        try { await window.runtime.network.fetch('https://example.com');return false }
+                        catch(e){return e.message.includes('denied')}
+                        """, in: frame, contentWorld: .page)
+                    try require(denied as? Bool == true, "revoked access")
+                    if ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetRun") {
+                        Net.save(.forever, key: key)
+                        retain = true
+                    }
+                    print("NETWORK_PASS Apps Desktop expiry denial revocation isolation")
+                }
                 widget.toggleLevel()
                 widget.setContentSize(NSSize(width: 382, height: 296))
                 NSApp.activate(ignoringOtherApps: true)
@@ -310,7 +418,7 @@ extension MacThreadRegression {
             try require(updatedPage.superview == nil,"context teardown removes WK private frame")
             print("RUNTIME_CARTRIDGE_PASS \(id) Apps consent signedSave autoUpdate noReconsent historyRetained teardown")
         }
-        try require(try history(apps[0]["id"] as! String).count == 1 && history(apps[1]["id"] as! String).count == 1,"independent napplet histories")
+        try require(try history(apps[0]["id"] as! String).count == 1 && history(apps.last!["id"] as! String).count == 1,"independent napplet histories")
         if widgets {
             let manager = MacDesktopWidgets.shared
             let key = MacDesktopWidgets.storageKey(context, connection: c.id)

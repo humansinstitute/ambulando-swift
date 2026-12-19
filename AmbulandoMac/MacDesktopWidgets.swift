@@ -227,6 +227,7 @@ private struct DesktopContent: View {
                         window.toggleLevel()
                         floating = window.placement.floating
                     }
+                    Button("Internet Access…") { window.runtime?.network?.review() }
                     Button("Open in Ambulando") {
                         guard MacDesktopWidgets.scope(model) == window.scope else { return }
                         MacDesktopWidgets.shared.openMain?()

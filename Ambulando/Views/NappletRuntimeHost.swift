@@ -22,6 +22,9 @@ final class NappletRuntimeHost {
     let bridge: (NappletRuntimeRequest) async throws -> Data
     /// Validates a media handle and schedules the host-owned player; returns once it is scheduled.
     let present: (String) async throws -> Void
+    #if os(macOS)
+    var network: MacNappletNetwork?
+    #endif
     var onDestroy: () -> Void = {}
     init(html: String, manifest: NappletRuntimeManifest, authorize: @escaping () async throws -> Void,
          cachedRead: @escaping (NappletRuntimeRequest) async -> Data? = { _ in nil },
@@ -36,10 +39,18 @@ final class NappletRuntimeHost {
         if let reason = manifest.unsupportedReason { failure = reason; return }
         let p = NappletPage(html:html,manifest:manifest) { [weak self] in self?.receive($0) ?? false }
         p.didFail = { [weak self] reason in self?.destroy(reason) }
+        #if os(macOS)
+        p.network = network
+        network?.page = p
+        #endif
         page = p; p.visible = true; p.install()
     }
     func destroy(_ reason: String? = nil) {
         closed = true; generation = UUID(); task?.cancel(); deadline?.cancel(); task = nil; deadline = nil
+        #if os(macOS)
+        network?.close()
+        network = nil
+        #endif
         page?.destroy(); page = nil; dirty = false; busy = false; failure = reason
         let done = onDestroy; onDestroy = {}; done()
     }
