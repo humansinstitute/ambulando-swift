@@ -2,6 +2,7 @@ import CryptoKit
 import AmbulandoCore
 import SwiftUI
 import WebKit
+import os
 
 struct PrivateSite: Identifiable, Codable, Equatable, Sendable {
     let scope: String
@@ -774,6 +775,10 @@ extension MacThreadRegression {
             }
             #endif
         }
+        // The browser can already contain an unrelated tab. All three
+        // reopen paths must preserve the complete set and select this installation.
+        let initialTabs = Set(browser.tabs.map(\.id))
+        try require(browser.tabs.filter { $0.installationID == site.id }.count == 1, "single installation tab")
         browser.presented = false
         await settle()
         model.sidebarOpen = true; await settle()
@@ -789,7 +794,9 @@ extension MacThreadRegression {
         let previous = browser.presentationRequest
         _ = model.handleAppLink(URL(string: "https://\(manifest.alias)/")!)
         for _ in 0..<80 where browser.presentationRequest == previous { try await Task.sleep(for: .milliseconds(100)) }
-        try require(browser.presentationRequest > previous && browser.selected === tab && browser.tabs.count == 1, "link reused tab")
+        try require(browser.presentationRequest > previous, "link presented browser")
+        try require(browser.selected === tab, "link reused tab")
+        try require(Set(browser.tabs.map(\.id)) == initialTabs, "reopen changed browser tabs")
         try require(!browser.go("https://\(manifest.alias)/path", in: tab) && tab.url?.host == manifest.label + ".invalid", "invalid alias stays local")
         _ = try await web.evaluateJavaScript("window.nostr.getPublicKey().catch(() => {}); true")
         for _ in 0..<60 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }

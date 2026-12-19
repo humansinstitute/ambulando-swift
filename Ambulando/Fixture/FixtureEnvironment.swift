@@ -651,6 +651,14 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
 
     private func route(_ request: URLRequest) throws -> (Int, Any) {
         let path = request.url!.path
+        #if os(macOS) && DEBUG
+        if PrivateSiteFixture.enabled && (PrivateSiteFixture.links || PrivateSiteFixture.localInstall),
+           request.value(forHTTPHeaderField: "Authorization") != nil {
+            let base = "/api/v4/flightdeck-pg/workspaces/\(FixtureTower.studio)"
+            if path == base + "/encryption/state" { return (200, ["workspace_id": FixtureTower.studio, "mode": "standard"]) }
+            if path == base + "/sync-encryption" { return (200, ["workspace_id": FixtureTower.studio, "enabled": false]) }
+        }
+        #endif
         if path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
         if path.hasPrefix("/api/v5/") { return appData?.handle(request) ?? (404, ["code": "unavailable"]) }
         if path.hasSuffix("/events"), lock.withLock({ _denyEvents }) { return (403, ["code": "forbidden"]) }

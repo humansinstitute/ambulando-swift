@@ -52,12 +52,34 @@ struct PrivateSiteDirectory: Sendable {
         let data: PrivateSiteLink
     }
 
+    // App rows have no protection envelope. A cached sync decision cannot
+    // authorize a later page or write, even within the same refresh.
+    private func requireStandardWorkspace() async throws {
+        struct State: Decodable { let workspace_id, mode: String }
+        struct SyncState: Decodable { let workspace_id: String; let enabled: Bool }
+        let workspace = boundary.workspaceId
+        let base = try TowerAPI.base(workspace)
+        let state = try await client.exchange(method: "GET", path: base + "/encryption/state",
+                                              appNpub: boundary.appNpub, jsonBody: nil)
+        guard state.status == 200, let mode = try? JSONDecoder().decode(State.self, from: state.body),
+              mode.workspace_id == workspace, mode.mode == "standard" else {
+            throw FreshCoreError("standard_workspace_required")
+        }
+        let sync = try await client.exchange(method: "GET", path: base + "/sync-encryption",
+                                             appNpub: boundary.appNpub, jsonBody: nil)
+        guard sync.status == 200, let protection = try? JSONDecoder().decode(SyncState.self, from: sync.body),
+              protection.workspace_id == workspace, !protection.enabled else {
+            throw FreshCoreError("standard_workspace_required")
+        }
+    }
+
     func list() async throws -> (links: [PrivateSiteLink], occupied: Set<String>) {
         var occupied = Set<String>()
         let owner = boundary.signerNpub
         var found = [String: PrivateSiteLink]()
         var offset = 0
         while true {
+            try await requireStandardWorkspace()
             let bytes = try await client.request(path: path, query: [
                 .init(name: "visibility", value: "private"), .init(name: "owner_npub", value: owner),
                 .init(name: "limit", value: "100"), .init(name: "offset", value: String(offset))
@@ -85,6 +107,7 @@ struct PrivateSiteDirectory: Sendable {
     func create(_ link: PrivateSiteLink) async throws {
         guard link.valid(in: boundary) else { throw TowerError.malformed("private site link") }
         let owner = boundary.signerNpub
+        try await requireStandardWorkspace()
         let row = Row(row_id: link.key(owner), owner_npub: owner, visibility: "private", data: link)
         do {
             _ = try await client.request(method: "POST", path: path, appNpub: boundary.appNpub,

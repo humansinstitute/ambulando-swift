@@ -171,7 +171,7 @@ read its catalogue. Retain the original backup for any future migration.
 Public and private installs reject conflicting aliases. Loss of access does
 not redirect a private alias to a public app.
 
-### Personal links across devices (Mac build 366)
+### Personal links across devices (Mac build 367)
 
 On startup, foreground refresh and installation, each enabled workspace syncs
 private links in the background. Open **Apps → Download and review** to fetch a
@@ -193,6 +193,11 @@ File row `revision`, ZIP `sha256` and optional immutable `version_id`. Clients
 never replace or delete a remote row. Fresh Core uses the same app database
 contract while its File service remains responsible for File reads. Encrypted
 workspaces skip link exchange because the row format has no E1 envelope.
+Before each list page and each create, including retries, the Mac signs two
+workspace GETs. Both must return HTTP 200 and the exact workspace ID.
+`encryption/state` must report `mode: "standard"` and `sync-encryption` must
+report `enabled: false`. If either check fails, the Mac keeps the local
+catalogue and cached links for the next refresh.
 
 Use `fetch` with an absolute URL and explicit authorization headers. A native
 bridge accepts GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, with buffered
