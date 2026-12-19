@@ -1,4 +1,5 @@
 import Foundation
+import AmbulandoCore
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -40,6 +41,23 @@ public struct PrimalAvatar: Sendable {
         guard CGImageDestinationFinalize(destination), output.length <= 2_000_000 else { throw invalid }
         bytes = output as Data
         hash = SHA256Hex.of(bytes)
+    }
+
+    /// The signed-in Mac user explicitly approved publication of this image.
+    public func uploadThumbnail(identity: IdentityService, signer: String) async throws -> URL {
+        let event = try await thumbnailAuthorization(identity: identity, signer: signer)
+        return try await upload(event: event)
+    }
+
+    func thumbnailAuthorization(identity: IdentityService, signer: String) async throws -> NostrEvent {
+        try Task.checkCancellation()
+        guard let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: signer) else { throw IdentityError.signerMismatch }
+        let expires = Int(Date().timeIntervalSince1970) + 120
+        let tags = [["t", "upload"], ["x", hash], ["server", "blossom.primal.net"], ["expiration", String(expires)]]
+        let event = try await identity.signForBrowser(.init(kind: 24242, tags: tags, content: "Upload app thumbnail"),
+                                                      expectedPublicKey: key)
+        return NostrEvent(id: event.id, pubkey: event.pubkey, created_at: Int64(event.created_at),
+                          kind: event.kind, tags: event.tags, content: event.content, sig: event.sig)
     }
 
     func upload(event: NostrEvent, transport: (URLRequest) async throws -> (Int, Data) = PrimalAvatar.put) async throws -> URL {

@@ -90,6 +90,15 @@ extension MacThreadRegression {
         try press(window, "apps.manage"); await settle()
         guard let management = window.attachedSheet else { throw Failure(description: "Manage apps opens a sheet") }
         try require(find(management, "generic.add") != nil, "Manage apps exposes existing File installation")
+        for action in ["edit", "archive", "delete"] {
+            try require(find(management, "listing.\(action).\(app.id)") != nil, "Web listing exposes \(action)")
+        }
+        try press(management, "listing.edit.\(app.id)"); await settle()
+        guard let editor = management.attachedSheet else { throw Failure(description: "Listing editor opens") }
+        try require(find(editor, "listing.save") != nil, "Listing editor offers save")
+        try press(editor, "listing.cancel"); await settle()
+        let unchanged = try await store.reader.personalWapp(connectionId: connection.id, workspaceId: workspace.id, id: app.id)
+        try require(unchanged == app && management.attachedSheet == nil, "Cancel leaves the listing intact")
         await model.lock(); await settle()
         try require(window.attachedSheet == nil, "lock closes management sheet")
         try require(find(window, "wapp.\(app.title)") == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")

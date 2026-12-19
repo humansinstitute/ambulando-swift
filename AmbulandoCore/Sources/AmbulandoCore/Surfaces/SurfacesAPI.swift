@@ -176,8 +176,25 @@ extension TowerAPI {
     public static let personalWappLimit = 200
 
     public func personalWapps(workspaceId: String, appNpub: String) async throws -> (wapps: [PersonalWappRecord], complete: Bool) {
+        #if os(macOS)
+        let combined = try await listingPage(workspaceId: workspaceId, appNpub: appNpub, archived: true)
+        // Archived rows must not displace active cards at the server's page limit.
+        if !combined.complete && combined.wapps.contains(where: { $0.status == "archived" }) {
+            let active = try await listingPage(workspaceId: workspaceId, appNpub: appNpub, archived: false)
+            let ids = Set(active.wapps.map(\.id))
+            return (active.wapps + combined.wapps.filter { $0.status == "archived" && !ids.contains($0.id) }, false)
+        }
+        return combined
+        #else
+        return try await listingPage(workspaceId: workspaceId, appNpub: appNpub, archived: false)
+        #endif
+    }
+
+    private func listingPage(workspaceId: String, appNpub: String, archived: Bool) async throws -> (wapps: [PersonalWappRecord], complete: Bool) {
+        var query = [URLQueryItem(name: "limit", value: String(Self.personalWappLimit))]
+        if archived { query.append(URLQueryItem(name: "include_archived", value: "true")) }
         let o = try object(try await client.request(path: try Self.base(workspaceId) + "/personal-wapps",
-                                                    query: [URLQueryItem(name: "limit", value: String(Self.personalWappLimit))], appNpub: appNpub), "personal WApps")
+                                                    query: query, appNpub: appNpub), "personal WApps")
         guard let rows = o["personal_wapps"] as? [[String: Any]] else { throw TowerError.malformed("personal WApps") }
         let wapps = try rows.map { try PersonalWappRecord(raw: rawJSON($0)) }
         guard wapps.allSatisfy({ $0.workspaceId == workspaceId }) else { throw TowerError.malformed("personal WApps") }

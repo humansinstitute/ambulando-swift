@@ -367,6 +367,9 @@ public struct PersonalWappRecord: Sendable, Equatable, Identifiable {
     /// manifest icon, icon and favicon, then `/favicon.ico` at the launch origin. Only `storage://<uuid>` objects and
     /// HTTPS addresses on public hosts are kept; the caller shows initials when none loads.
     public var logoCandidates: [LauncherLogoSource] {
+        #if os(macOS)
+        if hidesThumbnail { return [] }
+        #endif
         let metadata = ((try? JSONSerialization.jsonObject(with: raw)) as? [String: Any])?["metadata"] as? [String: Any] ?? [:]
         var texts = [iconURL] + ["manifest_icon_url", "icon_url", "favicon_url"].map { nonEmpty(metadata[$0]) }
         if let launch = safeLaunchURL, let origin = WebContentPolicy.origin(of: launch) { texts.append(origin + "/favicon.ico") }

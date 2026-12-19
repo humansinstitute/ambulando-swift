@@ -1,0 +1,108 @@
+#if os(macOS)
+import XCTest
+@testable import AmbulandoCore
+
+@MainActor
+final class AppListingTests: XCTestCase {
+    func testArchivedListingDoesNotDisplaceLastActiveCard() async throws {
+        let h = try await SurfaceHarness.make()
+        h.tower.seedWapp(title: "Old", launchURL: "https://old.example", sortOrder: 0, owner: TestKeys.npub, status: "archived")
+        for index in 1...TowerAPI.personalWappLimit {
+            h.tower.seedWapp(title: "App \(index)", launchURL: "https://apps.example/\(index)", sortOrder: index, owner: TestKeys.npub)
+        }
+        await h.sync.refreshToolbox(h.connection, h.workspace)
+        await h.idle()
+        let active = try await h.store.reader.personalWapps(connectionId: h.connection.id, workspaceId: h.workspace.id)
+        XCTAssertEqual(active.count, TowerAPI.personalWappLimit)
+        XCTAssertEqual(active.last?.title, "App \(TowerAPI.personalWappLimit)")
+    }
+
+    func testListingLifecycle() async throws {
+        let h = try await SurfaceHarness.make()
+        let id = h.tower.seedWapp(title: "Library", launchURL: "https://old.example", sortOrder: 1, owner: TestKeys.npub)
+        let c = h.connection, w = h.workspace
+        func reload() async throws -> [PersonalWappRecord] {
+            await h.sync.refreshToolbox(c, w, force: true)
+            await h.idle()
+            return try await h.store.reader.personalWapps(connectionId: c.id, workspaceId: w.id)
+        }
+        let initial = try await reload()
+        let row = try XCTUnwrap(initial.first)
+        let otherWorkspace = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(Fixtures.workspaceId2, label: "Other")))
+        do {
+            try await h.sync.changeListing(.delete, row: row, connection: c, workspace: otherWorkspace)
+            XCTFail("Cross-workspace mutation")
+        } catch {}
+        let store = h.store
+        let live = LiveQuery<[PersonalWappRecord]>(initial: [])
+        live.start(store: store, matches: { $0.workspaceId == w.id && $0.table == .toolbox }) {
+            try await store.reader.personalWapps(connectionId: c.id, workspaceId: w.id)
+        }
+        defer { live.stop() }
+        func expectGrid(_ rows: [PersonalWappRecord]) async throws {
+            for _ in 0..<150 where !live.loaded || live.value != rows {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(live.loaded)
+            XCTAssertEqual(live.value, rows)
+        }
+        try await expectGrid([row])
+        var draft = AppListingDraft(row)
+        for url in ["http://old.example", "https://user@host.example", "file:///tmp", "https://a b.com", "https://example.org:99999"] {
+            draft.destination = url
+            XCTAssertNotNil(draft.validationError)
+        }
+        draft.destination = "https://new.example/open"
+        draft.name = "Books"
+        draft.detail = "Read"
+        draft.thumbnail = "https://127.0.0.1/image"
+        XCTAssertNotNil(draft.validationError)
+        draft.thumbnail = "https://cdn.example/books.png"
+        let edited = try await h.sync.changeListing(.edit(draft), row: row, connection: c, workspace: w)
+        try await expectGrid([edited])
+        do {
+            try await h.sync.changeListing(.archive, row: row, connection: c, workspace: w)
+            XCTFail("Stale edit")
+        } catch {}
+        let afterEdit = try await reload()
+        XCTAssertEqual(afterEdit, [edited])
+        XCTAssertEqual(edited.title, draft.name)
+        XCTAssertEqual(edited.description, draft.detail)
+        XCTAssertEqual(edited.safeLaunchURL?.absoluteString, draft.destination)
+        XCTAssertEqual(edited.iconURL, draft.thumbnail)
+        draft.thumbnail = ""
+        let cleared = try await h.sync.changeListing(.edit(draft), row: edited, connection: c, workspace: w)
+        XCTAssertTrue(cleared.logoCandidates.isEmpty)
+        h.tower.deny(record: id)
+        do {
+            try await h.sync.changeListing(.delete, row: cleared, connection: c, workspace: w)
+            XCTFail("denied delete")
+        } catch {}
+        h.tower.allow(record: id)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await h.sync.changeListing(.delete, row: cleared, connection: c, workspace: w)
+        }
+        do { try await cancelled.value; XCTFail("cancelled delete") } catch is CancellationError {}
+        let remaining = try await reload()
+        XCTAssertEqual(remaining, [cleared])
+        let archived = try await h.sync.changeListing(.archive, row: cleared, connection: c, workspace: w)
+        try await expectGrid([])
+        let grid = try await reload()
+        XCTAssertTrue(grid.isEmpty)
+        let archive = try await h.store.reader.archivedListings(connectionId: c.id, workspaceId: w.id)
+        XCTAssertEqual(archive, [archived])
+        let other = try await h.store.reader.archivedListings(connectionId: c.id, workspaceId: Fixtures.workspaceId2)
+        XCTAssertTrue(other.isEmpty)
+        let restored = try await h.sync.changeListing(.restore, row: archived, connection: c, workspace: w)
+        try await expectGrid([restored])
+        let active = try await reload()
+        XCTAssertEqual(active, [restored])
+        try await h.sync.changeListing(.delete, row: restored, connection: c, workspace: w)
+        try await expectGrid([])
+        let deleted = try await reload()
+        let deletedArchive = try await h.store.reader.archivedListings(connectionId: c.id, workspaceId: w.id)
+        XCTAssertTrue(deleted.isEmpty && deletedArchive.isEmpty)
+    }
+}
+#endif

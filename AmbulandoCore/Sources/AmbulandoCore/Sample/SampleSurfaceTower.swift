@@ -500,8 +500,32 @@ public final class SampleSurfaceTower: @unchecked Sendable {
             return nappletRoute(p, method: method, object: object)
         // Toolbox
         case ("GET", 1, "personal-wapps"):
-            let rows = table("wapps").values.sorted { ($0["sort_order"] as! Int) < ($1["sort_order"] as! Int) }
+            let includeArchived = q(query, "include_archived") == "true"
+            let sorted = table("wapps").values.filter { includeArchived || $0["status"] as? String == "active" }
+                .sorted { ($0["sort_order"] as! Int) < ($1["sort_order"] as! Int) }
+            let rows = Array(sorted.prefix(TowerAPI.personalWappLimit))
             return (200, ["personal_wapps": rows, "next_cursor": NSNull()])
+        #if os(macOS)
+        case (_, 2, "personal-wapps"):
+            guard var row = table("wapps")[p[1]] else { return error(404, "not_found") }
+            if method == "GET" { return (200, ["personal_wapp": row]) }
+            guard !list("denied_records").contains(p[1]) else { return error(403, "forbidden") }
+            guard method == "PATCH" || method == "DELETE" else { return error(405, "method") }
+            for (key, value) in object {
+                if key == "icon_url", value as? String == "" { continue }
+                row[key] = value
+            }
+            row["row_version"] = (row["row_version"] as? Int ?? 0) + 1
+            if method == "DELETE" {
+                row["status"] = "archived"
+                row["owner_npub"] = NSNull()
+                row["owner_actor_npub"] = NSNull()
+                put("wapps", p[1], nil)
+                return (200, ["personal_wapp": row, "deleted": true])
+            }
+            put("wapps", p[1], row)
+            return (200, ["personal_wapp": row])
+        #endif
         // Pins
         case ("POST", 2, "me") where p[1] == "pin-order": return movePin(object)
         case ("GET", 1, "record-sync"):

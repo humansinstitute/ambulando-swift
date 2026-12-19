@@ -416,6 +416,15 @@ extension StoreReader {
         """, [.text(connectionId), .text(workspaceId)], PersonalWappRecord.init(raw:))
     }
 
+    #if os(macOS)
+    public func archivedListings(connectionId: String, workspaceId: String) throws -> [PersonalWappRecord] {
+        try rows("""
+        SELECT raw FROM personal_wapps WHERE connection_id = ? AND workspace_id = ? AND status = 'archived'
+        ORDER BY title COLLATE NOCASE, id
+        """, [.text(connectionId), .text(workspaceId)], PersonalWappRecord.init(raw:))
+    }
+    #endif
+
     public func personalWapp(connectionId: String, workspaceId: String, id: String) throws -> PersonalWappRecord? {
         try rows("SELECT raw FROM personal_wapps WHERE connection_id = ? AND workspace_id = ? AND id = ?",
                  [.text(connectionId), .text(workspaceId), .text(id)], PersonalWappRecord.init(raw:)).first

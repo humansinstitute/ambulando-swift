@@ -12,6 +12,9 @@ struct ToolboxView: View {
     @Environment(AppModel.self) private var model
     let workspace: WorkspaceRecord
     let store: LocalStore
+    #if os(macOS)
+    @State private var archived = LiveQuery<[PersonalWappRecord]>(initial: [])
+    #endif
     @State private var wapps = LiveQuery<[PersonalWappRecord]>(initial: [])
     @State private var complete = LiveQuery<Bool>(initial: true)
     @State private var napplets = LiveQuery<[InstalledNapplet]>(initial: [])
@@ -64,21 +67,35 @@ struct ToolboxView: View {
                     Text(model.canRead ? "WApps you add in the web app appear here." : "Unlock to load your Toolbox.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
                 }
                 ForEach(wapps.value) { wapp in
-                    if let url = wapp.safeLaunchURL {
-                        Button { model.browser.launch(url) } label: { row(wapp, origin: WebContentPolicy.origin(of: url)) }
-                            .accessibilityIdentifier("wapp.\(wapp.title)")
-                    } else {
-                        row(wapp, origin: nil).opacity(0.6)
-                            .accessibilityIdentifier("wapp.\(wapp.title)")
+                    #if os(macOS)
+                    MacListingRow(row: wapp, workspace: workspace, store: store) {
+                        launchButton(wapp)
                     }
+                    #else
+                    launchButton(wapp)
+                    #endif
                 }
             } footer: {
                 if !complete.value {
                     Text("Tower lists at most \(TowerAPI.personalWappLimit) WApps, so this list may be incomplete.").font(.amb(.caption)).foregroundStyle(Amb.warning)
                 }
+                #if os(macOS)
+                Text("Web apps open in Ambulando. Each signature requires your approval. Listing changes require a connection and write access.")
+                    .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
+                #else
                 Text("WApps are web apps their publishers own. They open as tabs in the Ambulando browser, where a WApp must ask before it can see your Nostr key and you approve each signature. Adding, editing and placing WApps is done in the web app.")
                     .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
+                #endif
             }
+            #if os(macOS)
+            if !archived.value.isEmpty {
+                Section("Archived web apps") {
+                    ForEach(archived.value) { app in
+                        MacListingRow(row: app, workspace: workspace, store: store) { Text(app.title) }
+                    }
+                }
+            }
+            #endif
         }
         .groupedList()
         .scrollContentBackground(.hidden)
@@ -86,12 +103,26 @@ struct ToolboxView: View {
         .refreshable { model.openToolbox(workspace, force: true) }
         .task {
             let w = workspace.id, store = store, connection = model.connection?.id ?? ""
+            #if os(macOS)
+            archived.start(store: store, matches: { $0.workspaceId == w && $0.table == .toolbox }) {
+                try await store.reader.archivedListings(connectionId: connection, workspaceId: w)
+            }
+            #endif
             wapps.start(store: store, matches: { $0.workspaceId == w && $0.table == .toolbox }) { try await store.reader.personalWapps(connectionId: connection, workspaceId: w) }
             complete.start(store: store, matches: { $0.workspaceId == w && $0.table == .toolbox }) {
                 try await store.reader.listSyncComplete(workspaceId: w, key: WorkspaceSync.toolboxKey(w)) ?? true
             }
             napplets.start(store: store, matches: { $0.table == .appState }) { try await store.reader.installedNapplets(connectionId: connection, workspaceId: w) }
             model.openToolbox(workspace)
+        }
+    }
+
+    @ViewBuilder private func launchButton(_ wapp: PersonalWappRecord) -> some View {
+        if let url = wapp.safeLaunchURL {
+            Button { model.browser.launch(url) } label: { row(wapp, origin: WebContentPolicy.origin(of: url)) }
+                .accessibilityIdentifier("wapp.\(wapp.title)")
+        } else {
+            row(wapp, origin: nil).opacity(0.6).accessibilityIdentifier("wapp.\(wapp.title)")
         }
     }
 
@@ -532,7 +563,12 @@ struct AppCard: View {
         HStack(alignment: .top, spacing: 14) {
             Group {
                 if let person { PersonAvatar(person: person, size: 44) }
-                else if let workspace { LauncherLogoView(sources: sources, initials: PersonInitials.of(title), workspace: workspace, size: 44) }
+                else if let workspace {
+                    LauncherLogoView(sources: sources, initials: PersonInitials.of(title), workspace: workspace, size: 44)
+                        #if os(macOS)
+                        .id(sources)
+                        #endif
+                }
                 else if let textIcon { Text(textIcon).font(.amb(.title)) }
                 else { Image(systemName: symbol).font(.amb(.title2)).foregroundStyle(Amb.primaryText) }
             }

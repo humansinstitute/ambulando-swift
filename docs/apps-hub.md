@@ -1,4 +1,4 @@
-# Mac Apps navigation (source build 202)
+# Mac Apps navigation
 
 Apps is the fixed sidebar shortcut below Routines and above Solo. It reuses the
 `toolbox` route and stack, preserving existing direct links. The Mac section strip
@@ -15,9 +15,29 @@ and their native host paths. Equal names or URLs do not establish duplicate iden
 Daily Metrics keeps its existing visibility/order preference and direct links.
 
 Manage apps opens the existing management controls, including File installation,
-runtime reconnect and built-in placement. WApp creation/editing and installed
-bundle publication retain their existing web/agent ownership. No catalogue,
-backend route, schema or authority has been added.
+runtime reconnect and built-in placement. WApp creation and installed bundle
+publication retain their existing web/agent ownership.
+
+## Manage web apps on Mac
+
+Choose **Apps → Manage apps**. Click the title to open a web app or **Edit**
+to change its name, description, HTTPS destination or thumbnail. A Blossom
+upload publishes the image immediately after confirmation. Canceling the edit
+leaves the listing unchanged and the image public. **Clear** hides the thumbnail
+on Mac using the listing metadata flag `ambulando_mac_hide_thumbnail`. The
+server may retain or infer an icon URL, so other clients may still display it.
+
+**Archive** hides the card until you choose **Restore** under Archived web apps.
+**Delete** removes the listing from both lists after confirmation. The server
+sets `deleted_at` and offers no restore operation for deleted listings. Neither
+action removes a hosted app, an installation or a Blossom image.
+
+The grid and manager observe local SQLite. Changes require connectivity and
+server write access. Mac checks the listing revision before PATCH or DELETE
+and merges the confirmed row into its originating connection and workspace.
+The server has no atomic conditional write on these routes. Refresh before
+retrying an unconfirmed write. The list is capped at 200 with no continuation
+cursor, so older archived listings may be unavailable.
 
 ## Local reads and boundaries
 
