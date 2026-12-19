@@ -67,3 +67,66 @@ without rewriting the original. The user must confirm target schema compatibilit
 and team sharing. This is not an automatic conversion of tracker days or a claim
 that existing File apps already use collections. Conflicting records fail rather
 than overwrite; destructive migrations are unsupported.
+
+## Mac desktop widgets (build 363)
+
+Open an approved v3 workspace app in Apps and choose **Push to Desktop** in its
+ellipsis menu. The original view stays open. Each distinct app gets one window
+in the current workspace. Pushing again brings its existing window forward
+within its level. Drag the bottom grip to move it and drag a window edge to
+resize. Use the bottom menu to float above ordinary windows, return to desktop
+level, open in Ambulando or remove just the widget. Closing the main window
+leaves the app and its widgets running. Quitting ends them until the next
+launch and unlock. There is no login item or shared layout.
+
+The window owns a separate NappletRuntimeView with its own nonpersistent
+WKWebView, session and close guard. It uses the same signed release checks,
+approved access receipt, local cache, collection checks and sync paths as Apps.
+Unsaved edits in another view do not transfer. Review access in the main app.
+Widget content has no additional signing, payment, browser or approval API.
+This entry point excludes legacy installations, arbitrary URLs and canvas HTML.
+
+Local defaults contain app IDs, frames in screen points and floating flags
+under a digest of connection, origin, backend and workspace service identities,
+workspace, app namespace and viewer. Losing the active scope tears down its
+windows. Returning restores them through normal runtime verification. The
+window level sits just above desktop icons or at AppKit floating level. The
+window joins all Spaces with stationary collection behavior. On a display
+change the frame is fitted to the visible screen with the largest overlap,
+falling back to the primary screen.
+
+### Regression and desktop acceptance
+
+Build the AmbulandoMacTest scheme in Test configuration. Use its executable
+as APP, and a new ignored scratch directory as WORK. Run both launches on a
+logged-in Mac desktop. The generated apps use synthetic activity, price and
+question data. The keyboard check sends an AppKit event to the widget only.
+
+```sh
+run=$(uuidgen)
+python3 scripts/tests/napplet-runtime-scenario.py "$WORK/apps.json" "$APP" --widgets
+for stage in -AmbulandoWidgetCreate -AmbulandoWidgetRestore; do
+  "$APP" -AmbulandoUITestFixture -AmbulandoMacThreadRegression \
+    -AmbulandoMacRuntimeV3Check -AmbulandoRuntimeScenario "$WORK/apps.json" \
+    -AmbulandoWidgetRun "$run" "$stage" || exit 1
+done
+```
+
+Check the following separately with real approved apps and an external display.
+
+- Compare activity and price freshness with Apps. Type and submit in Ask Rick,
+  then check focus and keyboard shortcuts in the main window.
+- Move, resize and overlap widgets in both modes. Close the main window, use
+  each widget and reopen Ambulando from the widget menu. Confirm removal
+  leaves app data intact.
+- Change Spaces, invoke Show Desktop and Mission Control, then enable Stage
+  Manager. Check stacking, clicks and focus on each screen in both modes.
+- Unplug and reconnect a display, change scaling and relaunch. Verify the
+  grip remains reachable and a removed widget stays removed.
+- Lock, sign out, change workspace and revoke approval. Check that no previous
+  content or commands remain available and approval happens in Ambulando.
+
+On a locked build machine, adding `-AmbulandoWidgetLockedConsole` permits
+the keyboard event check to report a skip when the widget cannot become key.
+First-responder acceptance alone does not establish that typing works.
+Rerun without this flag on an unlocked desktop.

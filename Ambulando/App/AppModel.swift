@@ -2130,6 +2130,11 @@ extension AppModel {
         do { try await ensureRuntime(entry) } catch { notice = error.localizedDescription; return }
         guard let runtime = entry.runtime, entry.enabled else { return }
         if selectedWorkspaceBoundary == entry.boundary, store === runtime.store { return }
+        #if os(macOS)
+        if MacDesktopWidgets.shared.interceptExit({ [weak self] in
+            Task { await self?.activateWorkspace(entry, restoreSavedNavigation: restoreSavedNavigation) }
+        }) { return }
+        #endif
         let restoreSavedNavigation = restoreSavedNavigation && hasActivatedWorkspaceNavigation
         hasActivatedWorkspaceNavigation = true
         // Stop UI observers before swapping the selected store; live sync for other entries continues.

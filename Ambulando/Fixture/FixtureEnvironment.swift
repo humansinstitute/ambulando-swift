@@ -195,7 +195,10 @@ final class FixtureEnvironment {
         if args.contains("-AmbulandoMacThreadRegression") {
             // Each in-process interaction run is disposable, including its credentials.
             #if AMBULANDO_TEST
-            if args.contains("-AmbulandoMacMultiWorkspaceCheck"), let at = args.firstIndex(of: "-AmbulandoWorkspaceRun"), args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
+            if args.contains("-AmbulandoMacRuntimeV3Check"), let at = args.firstIndex(of: "-AmbulandoWidgetRun"),
+               args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
+                directory = directory.appendingPathComponent("desktop-widgets-" + args[at + 1], isDirectory: true)
+            } else if args.contains("-AmbulandoMacMultiWorkspaceCheck"), let at = args.firstIndex(of: "-AmbulandoWorkspaceRun"), args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
                 directory = directory.appendingPathComponent("workspace-switch-" + args[at + 1], isDirectory: true)
             } else if args.contains("-AmbulandoMacCachedContentCheck"), let at = args.firstIndex(of: "-AmbulandoCacheRun"), args.indices.contains(at + 1), UUID(uuidString: args[at + 1]) != nil {
                 directory = directory.appendingPathComponent("cached-content-" + args[at + 1], isDirectory: true)

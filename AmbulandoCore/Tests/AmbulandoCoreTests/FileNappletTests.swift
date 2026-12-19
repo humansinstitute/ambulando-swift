@@ -127,6 +127,9 @@ final class FileNappletFixture: @unchecked Sendable {
             _ = try decodeAuthorization(request)
             let path = request.url!.path, method = request.httpMethod ?? "GET"
             if denied { return (403, ["code": "permission_denied"]) }
+            if method == "GET", path.hasSuffix("/workspaces/\(Fixtures.workspaceId)/sync-encryption") {
+                return (200, ["enabled": false])
+            }
             if reportMode, path.hasSuffix("/me") { return (200, ["identity": ["workspace_id": Fixtures.workspaceId, "app_npub": Fixtures.appNpub]]) }
             if reportMode, path.hasSuffix("/workspace-report") { reportRequests.append(request); return (reportStatus, reportPayload) }
             if path.hasSuffix("/scopes") {

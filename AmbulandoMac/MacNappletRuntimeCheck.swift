@@ -152,12 +152,40 @@ extension MacThreadRegression {
         try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test" && NappletRuntimeFixture.enabled,"isolated post-build Test scenario")
         guard let w = model.selectedWorkspace, let c = model.connection, let sync = model.sync, let store = model.store, let fixture = model.fixture else { throw Failure(description:"fixture context") }
         let root = try fixture.tower.runtimeNapplet.scenario(), apps = root["apps"] as! [[String:Any]]
-        try require(apps.count == 2,"two cartridges generated after host build")
+        let widgets = root["widgets"] as? Bool == true
+        try require(apps.count == (widgets ? 3 : 2), "post-build cartridge count")
         try await sync.refreshRuntimeApps(c,w)
         let context = try sync.runtimeContext(c,w)
         let installations = try await store.reader.runtimeApps(connection:c,workspace:w,context:context)
-        try require(installations.count == 2,"requester-only Apps discovery projects both arbitrary installations")
+        try require(installations.count == apps.count,"requester-only Apps discovery projects both arbitrary installations")
         let trust = NappletRuntimeTrust()
+        if widgets && ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetRestore") {
+            let manager = MacDesktopWidgets.shared
+            for _ in 0..<300 {
+                if manager.windows.count == 3 && manager.windows.values.allSatisfy({ $0.runtime?.page?.ready == true }) { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            try require(manager.windows.count == 3 && manager.windows.values.allSatisfy {
+                $0.level == .floating && $0.frame.width == 382 && $0.runtime?.page?.ready == true
+            }, "restore verified and ready widgets after restart")
+            guard let main = NSApp.windows.first(where: { find($0, "fixture.banner") != nil }) else {
+                throw Failure(description: "main window before close")
+            }
+            main.performClose(nil)
+            await settle()
+            try require(!main.isVisible && manager.windows.values.allSatisfy { $0.isVisible && $0.runtime?.page?.ready == true },
+                        "widgets remain active with main window closed")
+            manager.openMain?()
+            await settle()
+            try require(NSApp.windows.contains { $0.isVisible && find($0, "fixture.banner") != nil }, "reopen main from widget")
+            let key = MacDesktopWidgets.storageKey(context, connection: c.id)
+            for widget in Array(manager.windows.values) { manager.remove(widget) }
+            try require(manager.windows.isEmpty, "remove restored widgets")
+            UserDefaults.standard.removeObject(forKey: key)
+            for app in installations { try trust.forget(context: context, publisher: app.publisher, napplet: app.id) }
+            print("DESKTOP_RESTORE_PASS")
+            return
+        }
         for app in installations { try trust.forget(context:context,publisher:app.publisher,napplet:app.id) }
         let window = NSWindow(contentRect:NSRect(x:0,y:0,width:430,height:720),styleMask:[.titled],backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false; defer { window.orderOut(nil) }
@@ -200,6 +228,59 @@ extension MacThreadRegression {
             try require(saved.count == 1,"v3 native save confirmed through signed Sync transport")
             let result = try await store.reader.state(resultKey) ?? ""
             try require(result.contains("false") && result.contains("zero"),"native local store confirms false/zero record data")
+            if widgets {
+                let manager = MacDesktopWidgets.shared
+                let owner = model.fileNappletNavigationOwner
+                manager.push(id)
+                guard let widget = manager.windows[id] else { throw Failure(description: "widget creation") }
+                for _ in 0..<300 {
+                    if let v = web(widget.contentView),
+                       (try? await v.evaluateJavaScript("!!document.getElementById('napplet')")) as? Bool == true { break }
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+                guard let view = web(widget.contentView) else { throw Failure(description: "widget WKWebView") }
+                try require(view !== page && !view.configuration.websiteDataStore.isPersistent, "private widget session")
+                try require(!widget.isOpaque && !widget.styleMask.contains(.titled) && widget.styleMask.contains(.resizable)
+                            && widget.canBecomeKey && widget.level.rawValue < NSWindow.Level.normal.rawValue, "desktop window policy")
+                try require(owner == model.fileNappletNavigationOwner, "main navigation guard preserved")
+                widget.toggleLevel()
+                widget.setContentSize(NSSize(width: 382, height: 296))
+                NSApp.activate(ignoringOtherApps: true)
+                widget.makeKeyAndOrderFront(nil)
+                await settle()
+                try require(widget.level == .floating && widget.makeFirstResponder(view), "floating keyboard focus")
+                try require(manager.windows.count == index + 1, "simultaneous apps")
+                if index == 2 && !widget.isKeyWindow && ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetLockedConsole") {
+                    print("WIDGET_KEYBOARD_SKIPPED locked console, first responder only")
+                } else if index == 2 {
+                    // Focus the fixture input inside its opaque sandbox and send a native key to this window.
+                    _ = try await view.evaluateJavaScript("""
+                        window.typed = '';
+                        addEventListener('message', e => { if (e.data?.typed) window.typed = e.data.typed });
+                        true
+                        """)
+                    let point = view.convert(NSPoint(x: 90, y: view.isFlipped ? 105 : view.bounds.height - 105), to: nil)
+                    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        if let click = NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: widget.windowNumber,
+                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1) { widget.sendEvent(click) }
+                    }
+                    await settle()
+                    try require(widget.isKeyWindow, "keyboard check requires an active widget window")
+                    guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: widget.windowNumber,
+                        context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)
+                    else { throw Failure(description: "keyboard event") }
+                    widget.sendEvent(event)
+                    await settle()
+                    _ = try await view.evaluateJavaScript("document.getElementById('napplet').contentWindow.postMessage({command:'typed'}, '*'); true")
+                    await settle()
+                    let typed = try await view.evaluateJavaScript("window.typed") as? String
+                    try require(typed == "a", "Ask Rick widget receives keyboard input")
+                }
+                print("WIDGET_PASS", widget.title)
+                continue
+            }
             try fixture.tower.runtimeNapplet.update(id)
             // The active production view checks for publisher updates; no host rebuild or reinstall.
             var updatedPage: WKWebView?
@@ -230,6 +311,26 @@ extension MacThreadRegression {
             print("RUNTIME_CARTRIDGE_PASS \(id) Apps consent signedSave autoUpdate noReconsent historyRetained teardown")
         }
         try require(try history(apps[0]["id"] as! String).count == 1 && history(apps[1]["id"] as! String).count == 1,"independent napplet histories")
+        if widgets {
+            let manager = MacDesktopWidgets.shared
+            let key = MacDesktopWidgets.storageKey(context, connection: c.id)
+            try require(key != MacDesktopWidgets.storageKey(context, connection: "other"), "connection isolation")
+            let data = try JSONDecoder().decode([WidgetPlacement].self, from: UserDefaults.standard.data(forKey: key) ?? Data())
+            try require(data.count == 3 && data.allSatisfy { $0.floating && $0.frame.width == 382 }, "placement round trip")
+            let screen = CGRect(x: -1280, y: 0, width: 1280, height: 800)
+            let lost = WidgetPlacement(app: "lost", frame: CGRect(x: 3000, y: 900, width: 2000, height: 400))
+            try require(screen.contains(lost.fitted(to: [screen])), "disconnected display recovery")
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoWidgetRun") {
+                UserDefaults.standard.synchronize()
+                print("DESKTOP_WIDGETS_PASS retained for restart")
+                return
+            }
+            for window in Array(manager.windows.values) { manager.remove(window) }
+            try require(manager.windows.isEmpty, "remove all widget windows")
+            UserDefaults.standard.removeObject(forKey: key)
+            print("DESKTOP_WIDGETS_PASS")
+            return
+        }
         print("RUNTIME_NATIVE_PASS twoPostBuildBundles nativeApps v3Sandbox signedSync localStore CAS autoUpdate dataHistoryRetained teardown syntheticBackend")
     }
 }

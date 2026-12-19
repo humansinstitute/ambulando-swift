@@ -101,6 +101,12 @@ struct NappletRuntimeView: View {
     @Environment(\.scenePhase) private var scenePhase
     let workspace: WorkspaceRecord
     let id: String
+    #if os(macOS)
+    var desktop: DesktopWidget? = nil
+    private var isWidget: Bool { desktop != nil }
+    #else
+    private var isWidget: Bool { false }
+    #endif
     @State private var cachedRevision = LiveQuery<String?>(initial: nil)
     @State private var restoredLocal = false
     @State private var code: RuntimeCode?
@@ -122,19 +128,28 @@ struct NappletRuntimeView: View {
     private var context: [String] { [model.connection?.id ?? "",model.connection?.origin ?? "",model.connection?.signerNpub ?? "",model.selectedWorkspaceId ?? "",workspace.id,String(model.wikiContextEpoch),String(model.isUnlocked),String(reopen)] }
     var body: some View {
         VStack(spacing:8) {
-            NappletTopRow(label: code?.installation.manifest.title ?? "Workspace app", systemImage: "app.badge", busy: loading || host?.busy == true, menuDisabled: loading || host?.busy == true, menuId: "runtime.menu", closeId: "runtime.close", closeDisabled: host?.busy == true, close: { closeApp() }) {
-                Button("Update app") { requestReload() }.accessibilityIdentifier("runtime.update")
-                Button("Reload") { requestReload() }.accessibilityIdentifier("runtime.reload")
-                Button("Access and data") { management = true }.disabled(code == nil || host?.busy == true || host?.dirty == true).accessibilityIdentifier("runtime.access")
-                if code?.installation.pendingManifest != nil { Button("Review expanded access") { confirmExpansion = true } }
-                Button("Forget approval") { forget() }.accessibilityIdentifier("runtime.forget")
-                Divider()
-                Button("Remove and keep data") { removal = false }.disabled(host?.busy == true)
-                Button("Remove and delete data",role:.destructive) { removal = true }.disabled(host?.busy == true)
+            if !isWidget {
+                NappletTopRow(label: code?.installation.manifest.title ?? "Workspace app", systemImage: "app.badge", busy: loading || host?.busy == true, menuDisabled: loading || host?.busy == true, menuId: "runtime.menu", closeId: "runtime.close", closeDisabled: host?.busy == true, close: { closeApp() }) {
+                    #if os(macOS)
+                    Button("Push to Desktop") { MacDesktopWidgets.shared.push(id) }
+                        .disabled(host?.page == nil || model.selectedWorkspaceId != workspace.id)
+                        .accessibilityIdentifier("runtime.desktop")
+                    #endif
+                    Button("Update app") { requestReload() }.accessibilityIdentifier("runtime.update")
+                    Button("Reload") { requestReload() }.accessibilityIdentifier("runtime.reload")
+                    Button("Access and data") { management = true }.disabled(code == nil || host?.busy == true || host?.dirty == true).accessibilityIdentifier("runtime.access")
+                    if code?.installation.pendingManifest != nil { Button("Review expanded access") { confirmExpansion = true } }
+                    Button("Forget approval") { forget() }.accessibilityIdentifier("runtime.forget")
+                    Divider()
+                    Button("Remove and keep data") { removal = false }.disabled(host?.busy == true)
+                    Button("Remove and delete data",role:.destructive) { removal = true }.disabled(host?.busy == true)
+                }
             }
             if let host, let page = host.page {
                 GenericNappletWebView(page:page).id(page.session).opacity(scenePhase == .active ? 1 : 0)
                     .allowsHitTesting(scenePhase == .active && !host.busy)
+            } else if isWidget && code != nil {
+                Text("Open in Ambulando to review access.").padding()
             } else if let code {
                 if let unsupported = code.installation.manifest.unsupportedReason { EmptyNote(title:"Host update required",systemImage:"exclamationmark.shield",detail:unsupported) }
                 else {
@@ -311,13 +326,21 @@ struct NappletRuntimeView: View {
                 guard boundary == context else { return }
                 try trust.remember(context:sync.runtimeContext(c,workspace),publisher:code.installation.publisher,manifest:code.installation.manifest)
                 start(code,boundary:boundary)
+                #if os(macOS)
+                MacDesktopWidgets.shared.reloadAfterApproval(id)
+                #endif
             } catch { failure = "Approval could not be confirmed. Reopen to review access." }
         }
     }
     private func start(_ code: RuntimeCode, boundary: [String], replaceWhenReady: Bool = false) {
         guard let c = model.connection, let sync = model.sync else { return }
         let approvedAuthority = dataAuthority
-        let current = { context == boundary && model.isUnlocked && model.selectedWorkspaceId == workspace.id }
+        let current = {
+            #if os(macOS)
+            if let desktop, MacDesktopWidgets.scope(model) != desktop.scope { return false }
+            #endif
+            return context == boundary && model.isUnlocked && model.selectedWorkspaceId == workspace.id
+        }
         var cachedRequests = Set<String>()
         guard let runtimeContext = try? sync.runtimeContext(c,workspace) else { return }
         let manifest = code.installation.manifest
@@ -372,6 +395,13 @@ struct NappletRuntimeView: View {
         } else { host = h; h.open(); bindNavigation(h) }
     }
     private func bindNavigation(_ h: NappletRuntimeHost) {
+        #if os(macOS)
+        if let desktop {
+            desktop.title = code?.installation.manifest.title ?? "Workspace app"
+            desktop.runtime = h
+            return
+        }
+        #endif
         model.fileNappletNavigationOwner = owner
         model.fileNappletContextLost = { [weak h] in h?.destroy(); deferred = nil; discard = false }
         model.fileNappletNavigation = { [weak h] action in
@@ -406,7 +436,13 @@ struct NappletRuntimeView: View {
     }
     private func forget() {
         guard let code, let c = model.connection, let sync = model.sync else { return }
-        do { try trust.forget(context:sync.runtimeContext(c,workspace),publisher:code.installation.publisher,napplet:id); requestReload() }
+        do {
+            try trust.forget(context:sync.runtimeContext(c,workspace),publisher:code.installation.publisher,napplet:id)
+            #if os(macOS)
+            MacDesktopWidgets.shared.windows[id]?.runtime?.destroy("Access forgotten. Open in Ambulando to review.")
+            #endif
+            requestReload()
+        }
         catch { failure = "Approval could not be forgotten." }
     }
     private func manage(_ action: RuntimeManagement, close: Bool = false) async {
@@ -415,6 +451,9 @@ struct NappletRuntimeView: View {
         do {
             try await sync.runtimeManage(c,workspace,installation:code.installation,action:action)
             guard boundary == context else { return }
+            #if os(macOS)
+            if close, let widget = MacDesktopWidgets.shared.windows[id] { MacDesktopWidgets.shared.remove(widget) }
+            #endif
             cleanup(); if close { dismiss() } else { reopen += 1 }
         } catch { if boundary == context { notice = "NStack did not confirm this change. Check your authority and current revision before trying again." } }
     }

@@ -37,6 +37,9 @@ final class RuntimeAPIFixture: @unchecked Sendable {
         var status = 200, value: Any = ["error":"unexpected"]
         var mime = "application/json"
         if deny { status = 403; value = ["code":"denied","error":"Denied"] }
+        else if method == "GET", path.hasSuffix("/workspaces/\(context.workspace)/sync-encryption") {
+            value = ["enabled": false]
+        }
         else if path.hasSuffix("/bundle") { mime = "application/octet-stream"; value = Data((html + (corrupt ? "corrupt" : "")).utf8) }
         else if path.hasSuffix("/napplets") { value = ["installations":[try installation()],"next_cursor":NSNull()] }
         else if path.hasSuffix("/field-notes") {

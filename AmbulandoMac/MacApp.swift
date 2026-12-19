@@ -12,6 +12,8 @@ struct AmbulandoMacApp: App {
     @AppStorage("appearance") private var appearance = AppearancePreference.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
 
+    @Environment(\.openWindow) private var openWindow
+
     @ViewBuilder private var mainContent: some View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAccountAgentsCheck") {
@@ -31,6 +33,9 @@ struct AmbulandoMacApp: App {
 
     private var normalContent: some View {
         RootView()
+            .onAppear {
+                MacDesktopWidgets.shared.bind(delegate.model) { [openWindow] in openWindow(id: MacWindow.main) }
+            }
             .background(MacMainWindowCloseGuard(model: delegate.model))
             .onChange(of: delegate.model.installedPrivateSites) { _, current in
                 let browser = delegate.model.browser
@@ -166,6 +171,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if model.fileNappletNavigation?({ sender.terminate(nil) }) == true { return .terminateCancel }
+        if MacDesktopWidgets.shared.interceptExit({ sender.terminate(nil) }) { return .terminateCancel }
         let artefacts = Array(MacArtefactSession.sessions.values).filter { $0.window != nil }
         if artefacts.contains(where: { session in
             session.requestClose?({ sender.terminate(nil) }) == true
