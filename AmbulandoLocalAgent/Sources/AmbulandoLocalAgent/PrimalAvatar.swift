@@ -1,11 +1,10 @@
 import Foundation
-import AmbulandoCore
 import ImageIO
 import UniformTypeIdentifiers
 
 public struct PrimalAvatar: Sendable {
+    public let hash: String
     let bytes: Data
-    let hash: String
 
     public init(file: URL) throws {
         let invalid = LocalAgentError.message("Choose a single JPEG, PNG or HEIC image up to 10 MB and 40 megapixels.")
@@ -43,21 +42,16 @@ public struct PrimalAvatar: Sendable {
         hash = SHA256Hex.of(bytes)
     }
 
-    /// The signed-in Mac user explicitly approved publication of this image.
-    public func uploadThumbnail(identity: IdentityService, signer: String) async throws -> URL {
-        let event = try await thumbnailAuthorization(identity: identity, signer: signer)
-        return try await upload(event: event)
+    /// Uploads the prepared PNG using a caller-signed Blossom kind-24242 authorization event.
+    public func upload(authorize: @Sendable (_ sha256Hex: String) async throws -> NostrEvent) async throws -> URL {
+        try await upload(authorize: authorize, transport: PrimalAvatar.put)
     }
 
-    func thumbnailAuthorization(identity: IdentityService, signer: String) async throws -> NostrEvent {
+    func upload(authorize: @Sendable (_ sha256Hex: String) async throws -> NostrEvent,
+                transport: (URLRequest) async throws -> (Int, Data)) async throws -> URL {
         try Task.checkCancellation()
-        guard let key = AmbulandoCore.NostrKeys.publicKeyHex(npub: signer) else { throw IdentityError.signerMismatch }
-        let expires = Int(Date().timeIntervalSince1970) + 120
-        let tags = [["t", "upload"], ["x", hash], ["server", "blossom.primal.net"], ["expiration", String(expires)]]
-        let event = try await identity.signForBrowser(.init(kind: 24242, tags: tags, content: "Upload app thumbnail"),
-                                                      expectedPublicKey: key)
-        return NostrEvent(id: event.id, pubkey: event.pubkey, created_at: Int64(event.created_at),
-                          kind: event.kind, tags: event.tags, content: event.content, sig: event.sig)
+        let event = try await authorize(hash)
+        return try await upload(event: event, transport: transport)
     }
 
     func upload(event: NostrEvent, transport: (URLRequest) async throws -> (Int, Data) = PrimalAvatar.put) async throws -> URL {

@@ -5,9 +5,14 @@ repo=${0:A:h:h:h}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 cd "$root"
-mkdir -p scripts Config LocalAgentRuntime AmbulandoLocalAgent/Sources home/.local/bin
+mkdir -p scripts Config LocalAgentRuntime AmbulandoLocalAgent/Sources \
+         AmbulandoCore/Sources/AmbulandoSyncCrypto AmbulandoCore/Sources/AmbulandoCore home/.local/bin
 cp "$repo/scripts/local-agent-xcode.sh" scripts/
+cp "$repo/scripts/build-diagnostics.sh" scripts/
 touch scripts/mac-dp-keychain-sign.sh AmbulandoLocalAgent/{Package.swift,Package.resolved} \
+      AmbulandoCore/{Package.swift,Package.resolved} \
+      AmbulandoCore/Sources/AmbulandoSyncCrypto/SyncCipher.swift \
+      AmbulandoCore/Sources/AmbulandoCore/Unrelated.swift \
       LocalAgentRuntime/{package.json,package-lock.json,worker.mjs,managed.mjs,inactivity.mjs} \
       Config/{AmbulandoAgentHost-Info.plist,AmbulandoFxHelper-Info.plist,RoutineService-Info.plist} \
       Config/{RoutineService,FxHelper,LocalAgentHost,LocalAgentNode}.entitlements
@@ -39,15 +44,23 @@ stage() {
 stage
 stage
 [[ $(wc -l < app/stages) -eq 1 ]]
-touch home/broken
+# Unrelated AmbulandoCore edits must NOT invalidate the companion staging stamp.
+print "// unrelated core edit" >> AmbulandoCore/Sources/AmbulandoCore/Unrelated.swift
+stage
+[[ $(wc -l < app/stages) -eq 1 ]]
+# Shared AmbulandoSyncCrypto edits MUST invalidate the companion staging stamp.
+print "// shared crypto edit" >> AmbulandoCore/Sources/AmbulandoSyncCrypto/SyncCipher.swift
 stage
 [[ $(wc -l < app/stages) -eq 2 ]]
+touch home/broken
+stage
+[[ $(wc -l < app/stages) -eq 3 ]]
 rm home/broken
 stage AMBULANDO_REQUIRE_DP_KEYCHAIN=1
-[[ $(wc -l < app/stages) -eq 3 ]]
+[[ $(wc -l < app/stages) -eq 4 ]]
 stage EXPANDED_CODE_SIGN_IDENTITY=apple
 stage EXPANDED_CODE_SIGN_IDENTITY=apple
-[[ $(wc -l < app/stages) -eq 5 ]]
+[[ $(wc -l < app/stages) -eq 6 ]]
 print "Routine XPC staging cache checks passed"
 
 # Stop at lipo, before staging or signing. Each SwiftPM invocation must

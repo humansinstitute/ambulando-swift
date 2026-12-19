@@ -29,6 +29,18 @@ RUNTIME_SRC="$ROOT/LocalAgentRuntime"
 MIN_NODE="22.19.0"
 
 [[ -d "$APP" ]] || { print -u2 "error: app bundle not found: $APP"; exit 1; }
+[[ -f "$ROOT/scripts/build-diagnostics.sh" ]] && source "$ROOT/scripts/build-diagnostics.sh"
+
+typeset -F 3 SECONDS=0 comp_phase_start=0
+comp_phase=deps
+comp_timings=""
+comp_begin_phase() {
+    local -F 3 now=$SECONDS
+    local -F 3 elapsed=$(( now - comp_phase_start ))
+    comp_timings+=" $comp_phase=${elapsed}s"
+    comp_phase=$1
+    comp_phase_start=$now
+}
 
 # Find a real Node >= 22.19.0 binary (checking explicit override, PATH, and standard macOS / version-manager paths).
 # Resolves symlinks and shim wrappers via process.execPath so the bundled binary is always a real Mach-O executable.
@@ -130,6 +142,7 @@ for a in $req_archs; do
 done
 (( ${#valid_archs} )) || valid_archs=("$(uname -m)")
 
+comp_begin_phase swift
 local -a built_bins=() fx_bins=() routine_bins=()
 for a in $valid_archs; do
     print "==> Building AmbulandoAgentHost (Release, $a)"
@@ -139,15 +152,31 @@ for a in $valid_archs; do
     if (( ${#valid_archs} > 1 )); then
         slice_scratch="$SCRATCH/$a"
     fi
+    mkdir -p "$slice_scratch"
+    local slice_cold=0
+    [[ ! -f "$slice_scratch/build.db" ]] && slice_cold=1
+    local prev_stamps="$slice_scratch/.ambulando-companion-inputs-$a.tsv"
+    local curr_stamps="$slice_scratch/.ambulando-companion-inputs-$a.current.tsv"
+    local swift_log="$slice_scratch/swift-build-$a.log"
+    if (( $+functions[diag_write_companion_stamps] )); then
+        diag_write_companion_stamps "$ROOT" "$curr_stamps"
+    fi
+    local -F 3 slice_t0=$SECONDS
     swift build -c release --arch "$a" \
         --package-path "$ROOT/AmbulandoLocalAgent" \
-        --scratch-path "$slice_scratch"
+        --scratch-path "$slice_scratch" 2>&1 | /usr/bin/tee "$swift_log"
+    local -F 3 slice_elapsed=$(( SECONDS - slice_t0 ))
+    if (( $+functions[diag_summarize_swiftpm] )); then
+        diag_summarize_swiftpm "$swift_log" "$a" "$slice_elapsed" "$slice_cold" "$prev_stamps" "$curr_stamps"
+        [[ -f "$curr_stamps" ]] && /bin/mv -f "$curr_stamps" "$prev_stamps"
+    fi
     local bin="$slice_scratch/${a}-apple-macosx/release/AmbulandoAgentHost"
     [[ -x "$bin" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $bin"; exit 1; }
     routine_bins+=("${bin:h}/AmbulandoRoutineService")
     fx_bins+=("${bin:h}/AmbulandoFxHelper")
     built_bins+=("$bin")
 done
+comp_begin_phase stage
 
 if (( ${#built_bins} == 1 )); then
     HOST_BIN=${built_bins[1]}
@@ -190,6 +219,7 @@ if [[ $IDENTITY == "Developer ID Application"* || $IDENTITY_NAME == "Developer I
     timestamp=--timestamp
 fi
 
+comp_begin_phase sign
 print "==> Signing bundled LocalAgentRuntime Mach-O leaves with $IDENTITY"
 find "$RUNTIME_DST" -type f \( -perm -111 -o -name '*.node' -o -name '*.dylib' -o -name '*.so' \) -print0 | while IFS= read -r -d '' file; do
     if file -b "$file" | grep -q "Mach-O"; then
@@ -270,4 +300,6 @@ if (( host_required )); then
 fi
 codesign --verify --strict --verbose=1 "$HELPER_APP"
 codesign --verify --strict --verbose=1 "$RUNTIME_DST/node/bin/node"
+comp_begin_phase done
+print -r -- "==> Companion timing archs=${(j:+:)valid_archs}$comp_timings total=${SECONDS}s"
 print "==> Staged and signed AmbulandoAgentHost ($HOST_ARCHS) + Pi Durable 1.5.0 inside $APP"

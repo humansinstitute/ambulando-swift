@@ -104,5 +104,39 @@ final class AppListingTests: XCTestCase {
         let deletedArchive = try await h.store.reader.archivedListings(connectionId: c.id, workspaceId: w.id)
         XCTAssertTrue(deleted.isEmpty && deletedArchive.isEmpty)
     }
+
+    func testBlossomThumbnailAuthorizationRequiresUnlockedMatchingSigner() async throws {
+        struct FixtureSecrets: VaultSecretStore {
+            func read() throws -> Data? { Data(repeating: 7, count: 32) }
+            func write(_ data: Data) throws {}
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let identity = IdentityService(vaultURL: directory.appendingPathComponent("test"), secrets: FixtureSecrets())
+        let key = Bech32.encode(hrp: "nsec", data: Data(repeating: 3, count: 32))
+        let state = try await identity.importIdentity(nsec: key, pin: "123456")
+        let signer = try XCTUnwrap(state.npub)
+        let hash = String(repeating: "ab", count: 32)
+        let authorization = try await identity.authorizeBlossomThumbnailUpload(sha256Hex: hash, signer: signer)
+        XCTAssertTrue(SignatureVerifier.verify(authorization))
+        XCTAssertEqual(authorization.kind, 24242)
+        XCTAssertTrue(authorization.tags.contains(["t", "upload"]))
+        XCTAssertTrue(authorization.tags.contains(["x", hash]))
+        XCTAssertTrue(authorization.tags.contains(["server", "blossom.primal.net"]))
+        XCTAssertEqual(authorization.content, "Upload app thumbnail")
+        do {
+            _ = try await identity.authorizeBlossomThumbnailUpload(sha256Hex: hash, signer: "not-an-npub")
+            XCTFail("Invalid signer authorized publication")
+        } catch let error as IdentityError {
+            XCTAssertEqual(error, .signerMismatch)
+        }
+        _ = await identity.lock()
+        do {
+            _ = try await identity.authorizeBlossomThumbnailUpload(sha256Hex: hash, signer: signer)
+            XCTFail("Locked identity authorized publication")
+        } catch let error as IdentityError {
+            XCTAssertEqual(error, .locked)
+        }
+    }
 }
 #endif

@@ -1,8 +1,8 @@
 import Foundation
-import enum AmbulandoCore.SyncCipher
-import enum AmbulandoCore.SyncPayload
-import struct AmbulandoCore.SyncEnvelope
-import struct AmbulandoCore.SyncEncryptionContext
+import enum AmbulandoSyncCrypto.SyncCipher
+import enum AmbulandoSyncCrypto.SyncPayload
+import struct AmbulandoSyncCrypto.SyncEnvelope
+import struct AmbulandoSyncCrypto.SyncEncryptionContext
 
 extension NStackAgentClient {
     struct KeyReport: Decodable, Sendable {

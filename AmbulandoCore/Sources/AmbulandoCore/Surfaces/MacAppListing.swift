@@ -138,4 +138,18 @@ extension WorkspaceSync {
         return saved
     }
 }
+
+public extension IdentityService {
+    /// Signs a Blossom kind-24242 upload authorization for an explicitly approved public thumbnail.
+    func authorizeBlossomThumbnailUpload(sha256Hex: String, signer: String,
+                                         server: String = "blossom.primal.net",
+                                         content: String = "Upload app thumbnail",
+                                         expiresAt: Int = Int(Date().timeIntervalSince1970) + 120) async throws -> NostrEvent {
+        try Task.checkCancellation()
+        guard let key = NostrKeys.publicKeyHex(npub: signer) else { throw IdentityError.signerMismatch }
+        let tags = [["t", "upload"], ["x", sha256Hex], ["server", server], ["expiration", String(expiresAt)]]
+        return try await signForBrowser(.init(kind: 24242, tags: tags, content: content),
+                                        expectedPublicKey: key)
+    }
+}
 #endif

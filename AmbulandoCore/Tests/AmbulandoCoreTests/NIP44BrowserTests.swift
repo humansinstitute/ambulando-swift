@@ -3,6 +3,7 @@ import Foundation
 import P256K
 import XCTest
 @testable import AmbulandoCore
+@testable import AmbulandoSyncCrypto
 
 // NIP-44 v2 against the official vectors (Fixtures/nip44.vectors.json, paulmillr/nip44), and the browser boundary for
 // `window.nostr.nip44`: strict parameters, per-request approval, account/document/lock binding. Synthetic keys only.

@@ -170,7 +170,15 @@ private struct ListingEditor: View {
                 }.value
                 try Task.checkCancellation()
                 guard model.listingContext(workspace, store)?.connection.id == context.connection.id else { throw CancellationError() }
-                let address = try await image.uploadThumbnail(identity: context.sync.identity, signer: context.connection.signerNpub)
+                let identity = context.sync.identity
+                let signer = context.connection.signerNpub
+                let address = try await image.upload { sha256Hex in
+                    let event = try await identity.authorizeBlossomThumbnailUpload(
+                        sha256Hex: sha256Hex, signer: signer)
+                    return AmbulandoLocalAgent.NostrEvent(
+                        id: event.id, pubkey: event.pubkey, created_at: Int64(event.created_at),
+                        kind: event.kind, tags: event.tags, content: event.content, sig: event.sig)
+                }
                 try Task.checkCancellation()
                 draft.thumbnail = address.absoluteString
                 uploaded = true

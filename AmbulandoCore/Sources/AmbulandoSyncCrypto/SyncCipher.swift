@@ -52,7 +52,7 @@ public struct SyncEnvelope: Sendable, Equatable {
 
     /// `{"v":1,"alg":"A256GCM","epoch":E,"nonce":"..","ct":".."}` in this key order with no whitespace.
     public var canonicalJSON: String { "{\"v\":1,\"alg\":\"A256GCM\",\"epoch\":\(epoch),\"nonce\":\"\(nonce)\",\"ct\":\"\(ct)\"}" }
-    public var sha256Hex: String { Data(SHA256.hash(data: Data(canonicalJSON.utf8))).hex }
+    public var sha256Hex: String { SyncCryptoHex.encode(Data(SHA256.hash(data: Data(canonicalJSON.utf8)))) }
     /// The string the instruction signature covers in an encrypted workspace.
     public var signedBody: String { "nstack-sync-v1:" + sha256Hex }
     public var object: [String: Any] { ["v": 1, "alg": "A256GCM", "epoch": epoch, "nonce": nonce, "ct": ct] }
@@ -91,7 +91,7 @@ public struct SyncEncryptionContext: Sendable, Equatable {
 public enum SyncCipher {
     public static let nonceBytes = 12
     public static let tagBytes = 16
-    static let blobMagic = Data("NSSYNC1".utf8) + Data([0])
+    public static let blobMagic = Data("NSSYNC1".utf8) + Data([0])
 
     public static func randomKey() -> Data { SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) } }
 

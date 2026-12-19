@@ -1,7 +1,7 @@
-import enum AmbulandoCore.NIP44
-import enum AmbulandoCore.SyncCipher
-import enum AmbulandoCore.SyncPayload
-import struct AmbulandoCore.SyncEnvelope
+import enum AmbulandoSyncCrypto.NIP44
+import enum AmbulandoSyncCrypto.SyncCipher
+import enum AmbulandoSyncCrypto.SyncPayload
+import struct AmbulandoSyncCrypto.SyncEnvelope
 import Foundation
 import Network
 import P256K

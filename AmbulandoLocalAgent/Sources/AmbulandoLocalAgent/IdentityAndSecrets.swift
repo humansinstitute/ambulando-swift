@@ -1,5 +1,5 @@
-import enum AmbulandoCore.NIP44
-import enum AmbulandoCore.SyncCipher
+import enum AmbulandoSyncCrypto.NIP44
+import enum AmbulandoSyncCrypto.SyncCipher
 import Foundation
 import P256K
 import Security

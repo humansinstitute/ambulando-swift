@@ -118,6 +118,7 @@ setup() {
     ROOT=$T/repo BIN=$T/bin
     mkdir -p "$ROOT/scripts" "$ROOT/Config" "$ROOT/Ambulando.xcodeproj" "$BIN" "$T/home" "$T/Applications" "$T/cs-meta"
     cp "$REPO/scripts/mac-install.sh" "$ROOT/scripts/"
+    cp "$REPO/scripts/build-diagnostics.sh" "$ROOT/scripts/"
     # No test fixture may invoke the native login-keychain prompt.
     sed 's|/usr/bin/security|/usr/bin/false|g' "$REPO/scripts/mac-dp-keychain-sign.sh" > "$ROOT/scripts/mac-dp-keychain-sign.sh"
     print '<plist version="1.0"><dict/></plist>' > "$ROOT/Config/AmbulandoMac.entitlements"
@@ -699,6 +700,7 @@ STUB_ENV+=(AMBULANDO_DIST_DIR=$T/isolated-dist)
 run --no-install --package
 check "package uses universal cache" [ "$(<$ROOT/scratch)" = default ]
 check "package keeps project compilation mode" not called "SWIFT_COMPILATION_MODE="
+check "package keeps project optimization level" not called "SWIFT_OPTIMIZATION_LEVEL="
 check "package builds both helper slices" [ "$(<$ROOT/agent-archs)" = "arm64 x86_64" ]
 check "succeeds packaging ad-hoc" [ $RC -eq 0 ]
 check "writes ZIP to isolated dist dir" [ -f "$T/isolated-dist/Ambulando-mac-0.1.0-5.zip" ]
@@ -930,6 +932,7 @@ check "nothing opened" not called "open "
 check "verifies ad-hoc bundles" has "Verified ad-hoc/unprovisioned app"
 
 check "default uses incremental compilation" called "SWIFT_COMPILATION_MODE=singlefile"
+check "default keeps Release -O for package targets" called "SWIFT_OPTIMIZATION_LEVEL=-O"
 check "defers agent staging" called "AMBULANDO_INSTALLER_STAGES_AGENT=YES"
 check "default helper is native" [ "$(<$ROOT/agent-archs)" = arm64 ]
 check "native helper cache" [ "$(<$ROOT/scratch)" = "${ROOT:A}/build/local-agent-release-arm64" ]
@@ -1271,6 +1274,112 @@ start explicit-missing-identity-fails-closed STUB_IDENTITIES=none AMBULANDO_SIGN
 run --no-install
 check "exits non-zero when explicit identity is missing" [ $RC -ne 0 ]
 check "reports signing identity validation failed" has "signing identity validation failed"
+
+# 41. Build diagnostics: evidence-based per-module reporting, plugin/wrapper vs C distinction, no guessing.
+CASE=build-diagnostics-evidence; print -r -- "- $CASE"
+D=$WORK/$CASE
+mkdir -p "$D/repo/AmbulandoCore/Sources/AmbulandoSyncCrypto" \
+         "$D/repo/AmbulandoCore/Sources/AmbulandoCore" \
+         "$D/repo/AmbulandoLocalAgent/Sources/AmbulandoLocalAgent" \
+         "$D/repo/AmbulandoLocalAgent/Sources/FxProtocol" \
+         "$D/repo/AmbulandoLocalAgent/Sources/AmbulandoAgentHost" \
+         "$D/repo/AmbulandoLocalAgent/Sources/AmbulandoRoutineService" \
+         "$D/repo/AmbulandoLocalAgent/Sources/AmbulandoFxHelper" \
+         "$D/repo/AmbulandoMac" "$D/repo/Ambulando.xcodeproj"
+print 'v1' > "$D/repo/AmbulandoCore/Sources/AmbulandoSyncCrypto/SyncCipher.swift"
+print 'v1' > "$D/repo/AmbulandoCore/Sources/AmbulandoCore/App.swift"
+print 'v1' > "$D/repo/AmbulandoLocalAgent/Sources/AmbulandoLocalAgent/Host.swift"
+print 'v1' > "$D/repo/AmbulandoMac/App.swift"
+print 'pkg' > "$D/repo/AmbulandoCore/Package.swift"
+print 'pkg' > "$D/repo/AmbulandoLocalAgent/Package.swift"
+print 'pbx' > "$D/repo/Ambulando.xcodeproj/project.pbxproj"
+
+cat > "$D/swift-warm-plugin.log" <<'LOG'
+[0/1] Planning build
+[1/1] Compiling plugin SharedSourcesPlugin
+Building for production...
+[1/5] Write swift-version--58304C5D6DBC2206.txt
+[3/5] Compiling P256K Placeholder.swift
+Build complete! (5.81s)
+LOG
+cat > "$D/swift-cold-c.log" <<'LOG'
+[1/1] Compiling plugin SharedSourcesPlugin
+Building for production...
+[17/29] Compiling precomputed_ecmult_gen.c
+[18/29] Compiling Utility.c
+[19/29] Compiling precomputed_ecmult.c
+[23/30] Compiling secp256k1.c
+[26/31] Compiling P256K Placeholder.swift
+[27/31] Compiling AmbulandoSyncCrypto SyncCipher.swift
+[28/31] Compiling AmbulandoLocalAgent Host.swift
+[30/31] Linking AmbulandoAgentHost
+Build complete! (25.00s)
+LOG
+cat > "$D/swift-shared-edit.log" <<'LOG'
+[1/1] Compiling plugin SharedSourcesPlugin
+Building for production...
+[1/6] Compiling AmbulandoSyncCrypto SyncCipher.swift
+[2/6] Compiling AmbulandoLocalAgent Host.swift
+[3/6] Linking AmbulandoRoutineService
+[4/6] Linking AmbulandoAgentHost
+Build complete! (4.20s)
+LOG
+cat > "$D/xcode-edit.log" <<'LOG'
+SwiftDriver AmbulandoCore normal arm64 com.apple.xcode.tools.swift.compiler (in target 'AmbulandoCore' from project 'AmbulandoCore')
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc -incremental -O -module-name AmbulandoCore
+SwiftCompile normal arm64 Compiling\ App.swift (in target 'AmbulandoCore' from project 'AmbulandoCore')
+SwiftEmitModule normal arm64 Emitting\ module\ for\ AmbulandoCore (in target 'AmbulandoCore' from project 'AmbulandoCore')
+Build Timing Summary
+SwiftEmitModule (1 task) | 6.100 seconds
+SwiftCompile (1 task) | 1.200 seconds
+** BUILD SUCCEEDED **
+LOG
+
+OUT=$(zsh -c '
+    source "$1"
+    diag_write_companion_stamps "$2" "$3/prev.tsv"
+    print 'v1' > "$2/AmbulandoCore/Sources/AmbulandoSyncCrypto/SyncCipher.swift"
+    diag_write_companion_stamps "$2" "$3/curr.tsv"
+    diag_summarize_swiftpm "$3/swift-warm-plugin.log" arm64 6.100 0 "$3/prev.tsv" "$3/curr.tsv"
+' _ "$REPO/scripts/build-diagnostics.sh" "$D/repo" "$D" 2>&1); RC=$?
+check "warm plugin/wrapper summary succeeds" [ $RC -eq 0 ]
+check "labels plugin separately from C" has "plugin: SharedSourcesPlugin (SwiftPM build-tool plugin, not C)"
+check "proves C was reused" has "C (libsecp256k1): reused (0 .c files compiled)"
+check "labels P256K wrapper without guessing" has "wrapper (P256K): compiled (1 Swift step: Placeholder.swift; reason: not evidenced in tracked inputs)"
+check "confirms Core and CryptoSwift excluded" has "excluded from companion: AmbulandoCore=not built, CryptoSwift=not built"
+
+OUT=$(zsh -c '
+    source "$1"
+    diag_write_companion_stamps "$2" "$3/cold.tsv"
+    diag_summarize_swiftpm "$3/swift-cold-c.log" arm64 25.400 1 "$3/missing.tsv" "$3/cold.tsv"
+' _ "$REPO/scripts/build-diagnostics.sh" "$D/repo" "$D" 2>&1); RC=$?
+check "cold C summary succeeds" [ $RC -eq 0 ]
+check "reports 4 libsecp256k1 C files on cold build" has "C (libsecp256k1): compiled (4 .c files: precomputed_ecmult_gen.c,Utility.c,precomputed_ecmult.c,secp256k1.c; reason: cold cache)"
+
+OUT=$(zsh -c '
+    source "$1"
+    diag_write_companion_stamps "$2" "$3/p2.tsv"
+    print 'v2' > "$2/AmbulandoCore/Sources/AmbulandoSyncCrypto/SyncCipher.swift"
+    diag_write_companion_stamps "$2" "$3/c2.tsv"
+    diag_summarize_swiftpm "$3/swift-shared-edit.log" arm64 4.300 0 "$3/p2.tsv" "$3/c2.tsv"
+' _ "$REPO/scripts/build-diagnostics.sh" "$D/repo" "$D" 2>&1); RC=$?
+check "shared edit summary succeeds" [ $RC -eq 0 ]
+check "evidences shared crypto input change" has "AmbulandoSyncCrypto=compiled (1 step: SyncCipher.swift; reason: inputs changed)"
+check "evidences upstream propagation to LocalAgent" has "AmbulandoLocalAgent=compiled (1 step: Host.swift; reason: upstream AmbulandoSyncCrypto changed)"
+check "reports linked companion binaries" has "linked: AmbulandoRoutineService,AmbulandoAgentHost"
+
+OUT=$(zsh -c '
+    source "$1"
+    diag_write_xcode_stamps "$2" "$3/xp.tsv"
+    print 'v2' > "$2/AmbulandoCore/Sources/AmbulandoCore/App.swift"
+    diag_write_xcode_stamps "$2" "$3/xc.tsv"
+    diag_summarize_xcode "$3/xcode-edit.log" arm64 8.500 0 "$3/xp.tsv" "$3/xc.tsv"
+' _ "$REPO/scripts/build-diagnostics.sh" "$D/repo" "$D" 2>&1); RC=$?
+check "xcode summary succeeds" [ $RC -eq 0 ]
+check "xcode reports C reused" has "C (CompileC / libsecp256k1): reused (0 CompileC tasks)"
+check "xcode reports Core compiled with mode and reason" has "AmbulandoCore=compiled (1 SwiftCompile, 1 EmitModule; mode: singlefile -O; reason: inputs changed)"
+check "xcode reports LocalAgent reused on Core edit" has "AmbulandoLocalAgent=reused"
+check "xcode includes timing summary" has "timing summary: SwiftEmitModule (1 task)=6.100 seconds; SwiftCompile (1 task)=1.200 seconds"
 
 print "\n$passed passed, $failed failed"
 (( failed == 0 ))

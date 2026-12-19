@@ -22,7 +22,7 @@ let package = Package(
             name: "AmbulandoLocalAgent",
             dependencies: [
                 "FxProtocol",
-                "AmbulandoCore",
+                .product(name: "AmbulandoSyncCrypto", package: "AmbulandoCore"),
                 .product(name: "P256K", package: "swift-secp256k1"),
             ],
             linkerSettings: [.linkedLibrary("sqlite3")]

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import AmbulandoCore
+@testable import AmbulandoSyncCrypto
 
 /// Vectors from NStack `workspace-sync-encryption-v1` (test-only keys; public values).
 @Suite struct SyncEncryptionTests {

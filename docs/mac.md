@@ -140,20 +140,30 @@ For a build and signature check without installing, quitting or opening anything
 Use a native Node installation for the bundled runtime.
 
 Keep the checkout and its `build/` directory between updates. Xcode uses incremental Release
-compilation (`-O`) for the app target without IDE indexing in `build/mac-release-<arch>`. SwiftPM reuses unchanged
-Release targets in `build/local-agent-release-<arch>`. The architecture is `arm64` on Apple Silicon
-(even under Rosetta) or `x86_64` on Intel. Changes to shared code, dependencies, settings or
-Xcode may trigger larger rebuilds. In particular, Xcode and SwiftPM each compile
-AmbulandoCore with whole-module optimisation when its sources change. The installer stages the companion and runtime once after
-Xcode finishes and signs and verifies every run. Direct Xcode builds keep their own staging phase.
+compilation (`SWIFT_COMPILATION_MODE=singlefile` with `SWIFT_OPTIMIZATION_LEVEL=-O`, keeping
+full `-O` Release optimisations across both app and Swift package targets) without IDE indexing in
+`build/mac-release-<arch>`. SwiftPM reuses unchanged Release targets in
+`build/local-agent-release-<arch>`. `AmbulandoLocalAgent` depends only on the minimal
+`AmbulandoSyncCrypto` target (`NIP44` + `SyncCipher`) rather than all of `AmbulandoCore`, so
+unrelated `AmbulandoCore` edits do not rebuild the companion helper or compile `AmbulandoCore` /
+`CryptoSwift` under SwiftPM. The architecture is `arm64` on Apple Silicon (even under Rosetta) or
+`x86_64` on Intel. Changes to shared code (`AmbulandoSyncCrypto`), dependencies, settings or Xcode
+may trigger larger rebuilds. The installer stages the companion and runtime once after Xcode
+finishes and signs and verifies every run. Direct Xcode builds keep their own staging phase
+(`scripts/local-agent-xcode.sh`), whose cache stamp tracks `AmbulandoLocalAgent` and
+`AmbulandoSyncCrypto` sources.
 
 Use `scripts/mac-install.sh --package --no-install` for a universal ZIP. Packaging retains
-whole-module optimisation, uses `build/mac-release` and `build/local-agent-release/<arch>`, and rejects
-`--local`. The bundled Node executable still comes from the build Mac.
+whole-module optimisation (`-Owholemodule`), uses `build/mac-release` and
+`build/local-agent-release/<arch>`, and rejects `--local`. The bundled Node executable still comes
+from the build Mac.
 
 Run `tail build/mac-install-timings.log` to compare runs. Each line records UTC completion time,
 architecture, package and install flags, exit status, elapsed seconds for each phase reached
-and the total. The companion phase includes SwiftPM, runtime staging and nested signing.
+and the total. The companion phase prints its own sub-phase breakdown (`deps`, `swift`, `stage`,
+`sign`) and both Xcode and companion steps print evidence-based module diagnostics distinguishing
+SwiftPM build-tool plugins (`SharedSourcesPlugin`), Swift wrappers (`P256K`), C compilation
+(`libsecp256k1`), per-module compiled vs reused status, and evidenced reasons without guessing.
 The Xcode log beside each derived data directory includes its build timing summary.
 
 ### First native build

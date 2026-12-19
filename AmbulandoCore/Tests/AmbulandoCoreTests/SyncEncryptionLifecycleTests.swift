@@ -1,5 +1,6 @@
 import XCTest
 @testable import AmbulandoCore
+@testable import AmbulandoSyncCrypto
 
 /// Creation, key delivery, rotation and encrypted file upload against a fake NStack that stores only wraps, envelopes
 /// and sealed blobs (protocol `workspace-sync-encryption-v1`).

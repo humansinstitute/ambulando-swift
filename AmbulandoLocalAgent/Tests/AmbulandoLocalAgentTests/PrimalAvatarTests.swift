@@ -1,7 +1,4 @@
 import Foundation
-import class AmbulandoCore.IdentityService
-import protocol AmbulandoCore.VaultSecretStore
-import enum AmbulandoCore.Bech32
 import ImageIO
 import XCTest
 @testable import AmbulandoLocalAgent
@@ -18,25 +15,6 @@ final class PrimalAvatarTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         XCTAssertNotNil(try Data(contentsOf: file).range(of: Data("private-caption".utf8)))
         let image = try PrimalAvatar(file: file)
-        struct FixtureSecrets: VaultSecretStore {
-            func read() throws -> Data? { Data(repeating: 7, count: 32) }
-            func write(_ data: Data) throws {}
-        }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let identity = IdentityService(vaultURL: directory.appendingPathComponent("test"), secrets: FixtureSecrets())
-        let key = Bech32.encode(hrp: "nsec", data: Data(repeating: 3, count: 32))
-        let state = try await identity.importIdentity(nsec: key, pin: "123456")
-        let signer = try XCTUnwrap(state.npub)
-        let authorization = try await image.thumbnailAuthorization(identity: identity, signer: signer)
-        XCTAssertTrue(NostrSerialization.verify(authorization))
-        XCTAssertEqual(authorization.kind, 24242)
-        XCTAssertTrue(authorization.tags.contains(["x", image.hash]))
-        _ = await identity.lock()
-        do {
-            _ = try await image.thumbnailAuthorization(identity: identity, signer: signer)
-            XCTFail("Locked identity authorized publication")
-        } catch {}
         XCTAssertNil(image.bytes.range(of: Data("private-caption".utf8)))
         let source = try XCTUnwrap(CGImageSourceCreateWithData(image.bytes as CFData, nil))
         XCTAssertEqual(CGImageSourceCreateImageAtIndex(source, 0, nil)?.width, 512)
@@ -54,6 +32,21 @@ final class PrimalAvatarTests: XCTestCase {
             try JSONSerialization.data(withJSONObject: ["url": asset, "sha256": hash,
                 "size": image.bytes.count, "type": "image/png"])
         }
+        let delegated = try await image.upload(authorize: { hash in
+            XCTAssertEqual(hash, image.hash)
+            return event
+        }, transport: { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-SHA-256"), image.hash)
+            return (201, try descriptor(url, image.hash))
+        })
+        XCTAssertEqual(delegated.absoluteString, url)
+        do {
+            _ = try await image.upload(authorize: { _ in throw LocalAgentError.message("locked") }, transport: { _ in
+                XCTFail("Transport called when authorizer failed")
+                return (200, Data())
+            })
+            XCTFail("Failed authorization uploaded image")
+        } catch is LocalAgentError {}
         let result = try await image.upload(event: event) { request in
             XCTAssertEqual(request.url?.absoluteString, "https://blossom.primal.net/upload")
             XCTAssertEqual(request.httpMethod, "PUT")

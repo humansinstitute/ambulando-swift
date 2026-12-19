@@ -4,7 +4,10 @@ import PackageDescription
 let package = Package(
     name: "AmbulandoCore",
     platforms: [.iOS(.v18), .macOS(.v15)],
-    products: [.library(name: "AmbulandoCore", targets: ["AmbulandoCore"])],
+    products: [
+        .library(name: "AmbulandoCore", targets: ["AmbulandoCore"]),
+        .library(name: "AmbulandoSyncCrypto", targets: ["AmbulandoSyncCrypto"]),
+    ],
     dependencies: [
         // Same pinned secp256k1 implementation as the shipped NoteToSelf app.
         .package(url: "https://github.com/21-DOT-DEV/swift-secp256k1", exact: "0.23.2"),
@@ -14,14 +17,22 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "AmbulandoSyncCrypto",
+            dependencies: [
+                .product(name: "P256K", package: "swift-secp256k1"),
+            ]
+        ),
+        .target(
             name: "AmbulandoCore",
             dependencies: [
+                "AmbulandoSyncCrypto",
                 .product(name: "P256K", package: "swift-secp256k1"),
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
             ],
             resources: [.copy("TypedInbox/Resources/ambulando-routines-v6.json"), .copy("FreshCore/Resources/ambulando-core-v1.json"), .copy("FreshCore/Resources/ambulando-core-v1-60.json"), .copy("TypedInbox/Resources/ambulando-typed-inbox-v1.json"), .copy("TypedInbox/Resources/inbox-channel-defaults.md"), .copy("TypedInbox/ChiefOfStaff/Resources/ambulando-typed-chief-of-staff-v1.json")],
             linkerSettings: [.linkedLibrary("sqlite3")]
         ),
-        .testTarget(name: "AmbulandoCoreTests", dependencies: ["AmbulandoCore"], exclude: ["Fixtures"]),
+        .testTarget(name: "AmbulandoSyncCryptoTests", dependencies: ["AmbulandoSyncCrypto"]),
+        .testTarget(name: "AmbulandoCoreTests", dependencies: ["AmbulandoCore", "AmbulandoSyncCrypto"], exclude: ["Fixtures"]),
     ]
 )

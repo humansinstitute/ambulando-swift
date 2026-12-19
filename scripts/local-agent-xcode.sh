@@ -72,6 +72,12 @@ stamp=$({
         scripts/build-local-agent-runtime.sh \
         scripts/mac-dp-keychain-sign.sh \
         scripts/local-agent-xcode.sh
+    [[ -f AmbulandoCore/Package.swift ]] && cat AmbulandoCore/Package.swift
+    [[ -f AmbulandoCore/Package.resolved ]] && cat AmbulandoCore/Package.resolved
+    [[ -f scripts/build-diagnostics.sh ]] && cat scripts/build-diagnostics.sh
+    if [[ -d AmbulandoCore/Sources/AmbulandoSyncCrypto ]]; then
+        find AmbulandoCore/Sources/AmbulandoSyncCrypto -type f | LC_ALL=C sort | xargs cat
+    fi
     find AmbulandoLocalAgent/Sources -type f | LC_ALL=C sort | xargs cat
     print -r -- "sign=$sign_id|name=$sign_name|archs=$target_archs|ver=$app_build_ver|node=${AMBULANDO_NODE_BIN:-}|routine=${AMBULANDO_ROUTINE_PROVISIONING_PROFILE:-}|profile=${AMBULANDO_AGENT_HOST_PROVISIONING_PROFILE:-}"
 } | shasum -a 256 | cut -d' ' -f1)

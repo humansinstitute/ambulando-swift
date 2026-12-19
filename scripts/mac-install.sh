@@ -166,6 +166,7 @@ fi
 begin_phase identity
 stage="checking signing identity and vault signing mode"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"
+[[ -f "$ROOT/scripts/build-diagnostics.sh" ]] && source "$ROOT/scripts/build-diagnostics.sh"
 
 # Resolve target install path early so we can refuse downgrading an existing Data Protection Keychain install before building.
 target="" dest=""
@@ -224,8 +225,11 @@ fi
 if [[ $identity == - ]]; then
     print "==> Signing ad-hoc (AMBULANDO_SIGN_IDENTITY=-)."
 elif [[ -z $identity ]]; then
-    if [[ -d $dest ]] && codesign -dvv "$dest" 2>&1 | grep -q '^Authority='; then
-        fail "No valid signing identity visible. Refusing to replace a certificate-signed installation with automatic ad-hoc signing."
+    if [[ -d $dest ]]; then
+        dest_sig=$(codesign -dvv "$dest" 2>&1 || true)
+        if [[ $dest_sig == Authority=* || $dest_sig == *$'\n'Authority=* ]]; then
+            fail "No valid signing identity visible. Refusing to replace a certificate-signed installation with automatic ad-hoc signing."
+        fi
     fi
     identity=-
     print "==> Signing ad-hoc: no Developer ID Application or Apple Development identity found in your keychain."
@@ -353,7 +357,9 @@ print "    This takes several minutes, longer the first time. To watch it: tail 
 # local edits. Universal builds retain the project's whole-module settings.
 typeset -a local_settings=()
 if (( local_only )); then
-    local_settings=(SWIFT_COMPILATION_MODE=singlefile COMPILER_INDEX_STORE_ENABLE=NO "ARCHS=$archs_requested")
+    # SwiftPM's Xcode PIF sets SWIFT_OPTIMIZATION_LEVEL=-Owholemodule in Release,
+    # which overrides SWIFT_COMPILATION_MODE=singlefile unless SWIFT_OPTIMIZATION_LEVEL=-O is set too.
+    local_settings=(SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL=-O COMPILER_INDEX_STORE_ENABLE=NO "ARCHS=$archs_requested")
 fi
 # Interrupted runtime staging can leave unsigned nested code that prevents
 # Xcode from signing its intermediate product. Both are regenerated below.
@@ -402,10 +408,19 @@ build_release() {
 # A repair from a previous run also consumes this invocation's one repair.
 repaired=0
 if repair_missing_pcm; then repaired=1; fi
+xcode_cold=0
+[[ ! -f "$DERIVED/Build/Intermediates.noindex/XCBuildData/build.db" ]] && xcode_cold=1
+xcode_prev_stamps="$DERIVED/.ambulando-xcode-inputs.tsv"
+xcode_curr_stamps="$DERIVED/.ambulando-xcode-inputs.current.tsv"
+if (( $+functions[diag_write_xcode_stamps] )); then
+    diag_write_xcode_stamps "$ROOT" "$xcode_curr_stamps"
+fi
+typeset -F 3 xcode_t0=$SECONDS
 build_rc=0
 build_release || build_rc=$?
 if (( build_rc == 65 && ! repaired )) && repair_missing_pcm; then
     print "==> Retrying xcodebuild once. Log: $LOG"
+    xcode_cold=1
     build_rc=0
     build_release || build_rc=$?
 fi
@@ -425,6 +440,11 @@ if (( build_rc )); then
     fail "the app did not build; see the lines above and $LOG."
 fi
 [[ -d $APP ]] || fail "xcodebuild reported success but $APP does not exist."
+typeset -F 3 xcode_elapsed=$(( SECONDS - xcode_t0 ))
+if (( $+functions[diag_summarize_xcode] )); then
+    diag_summarize_xcode "$LOG" "$archs_requested" "$xcode_elapsed" "$xcode_cold" "$xcode_prev_stamps" "$xcode_curr_stamps"
+    [[ -f "$xcode_curr_stamps" ]] && /bin/mv -f "$xcode_curr_stamps" "$xcode_prev_stamps"
+fi
 
 begin_phase companion
 stage="staging and signing local Pi Durable agent host"
