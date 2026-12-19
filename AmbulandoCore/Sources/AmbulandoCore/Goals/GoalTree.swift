@@ -94,7 +94,7 @@ public struct GoalGraph: Sendable {
         return prerequisitesDone(tree)
     }
 
-    private func prerequisitesDone(_ tree: GoalTree) -> Bool {
+    fileprivate func prerequisitesDone(_ tree: GoalTree) -> Bool {
         var stack = Array(tree.predecessors), seen = Set<String>()
         while let id = stack.popLast() {
             guard seen.insert(id).inserted else { continue }
@@ -346,5 +346,70 @@ public extension GoalDocument {
                 throw GoalError.invalid("Unlink goal references, parents and prerequisites first. Check archived goals too.")
             }
         }
+    }
+}
+
+/// Project one channel's dependencies without removing completed nodes from readiness checks.
+public struct GoalOutcome {
+    public let graph: GoalGraph
+    public let goals: [String: Goal]
+    public let outputs: [String]
+    public let ready: Set<String>
+    private let children: [String: Set<String>]
+
+    public init(_ values: [String: Goal], hideCompleted: Bool = false) throws {
+        let graph = try GoalGraph(values)
+        self.graph = graph
+        goals = values
+        var groups = [String: Set<String>]()
+        var sources = Set<String>()
+        for (id, node) in graph.nodes {
+            for parent in node.parents { groups[parent, default: []].insert(id) }
+            sources.formUnion(node.predecessors)
+        }
+        children = groups
+        ready = Set(values.keys.filter { id in
+            guard values[id]?.status == .active, let node = graph.nodes[id],
+                  node.phase == .waiting || node.phase == .underway else { return false }
+            return graph.prerequisitesDone(node)
+        })
+        outputs = values.keys.filter { id in
+            guard let goal = values[id], goal.status != .archived, let node = graph.nodes[id],
+                  node.parents.isEmpty, !hideCompleted || node.phase != .done else { return false }
+            return node.deliverable || (!sources.contains(id) && goal.extra[GoalTree.key]?["whiteboard_source_id"] == nil)
+        }.sorted { a, b in
+            let lhs = graph.nodes[a]!, rhs = graph.nodes[b]!
+            if lhs.deliverable != rhs.deliverable { return lhs.deliverable }
+            if lhs.phase != rhs.phase && (lhs.phase == .done || rhs.phase == .done) { return rhs.phase == .done }
+            if lhs.predecessors.count != rhs.predecessors.count { return lhs.predecessors.count > rhs.predecessors.count }
+            return a < b
+        }
+    }
+
+    public func branches(_ id: String) -> [String] {
+        let links = graph.nodes[id]?.predecessors ?? []
+        return links.union(children[id] ?? []).filter { goals[$0] != nil }.sorted {
+            let a = goals[$0]!.name, b = goals[$1]!.name
+            return a == b ? $0 < $1 : a < b
+        }
+    }
+
+    public func summary(_ id: String) -> String {
+        guard let node = graph.nodes[id] else { return "" }
+        if goals[id]?.status == .archived { return "Archived" }
+        if node.phase == .done { return "Completed" }
+        var parts = [String]()
+        if node.phase == .blocked { parts.append(node.blocker.isEmpty ? "Blocked" : "Blocked · " + node.blocker) }
+        if node.phase == .underway { parts.append("Underway") }
+        if ready.contains(id) { parts.append("Ready to work on") }
+        var pending = Array(node.predecessors), seen = Set<String>(), waiting = [String]()
+        while let key = pending.popLast() {
+            guard seen.insert(key).inserted else { continue }
+            if let prior = graph.nodes[key], prior.phase == .done {
+                pending.append(contentsOf: prior.predecessors)
+            } else { waiting.append(goals[key]?.name ?? "Unavailable prerequisite") }
+        }
+        if !waiting.isEmpty { parts.append("Waiting for " + waiting.sorted().joined(separator: ", ")) }
+        return parts.joined(separator: " · ")
     }
 }

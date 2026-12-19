@@ -122,3 +122,47 @@ extension GoalBoardTests {
         #expect(moved == CGPoint(x: 300, y: 15))
     }
 }
+
+extension GoalBoardTests {
+    @Test func outcomeBranchesAndReadiness() throws {
+        let ids = (0..<13).map { _ in UUID().uuidString.lowercased() }
+        var values = [String: Goal]()
+        func add(_ index: Int, _ name: String, _ inputs: [Int], _ phase: GoalTree.Phase = .waiting,
+                 output: Bool = false, group: Int? = nil) throws {
+            let goal = Goal(name: name, description: "Test")
+            var node = try GoalTree(goal)
+            node.phase = phase
+            node.deliverable = output
+            node.predecessors = Set(inputs.map { ids[$0] })
+            if let group { node.parents = [ids[group]] }
+            if phase == .blocked { node.blocker = "Access" }
+            values[ids[index]] = try node.applying(to: goal)
+        }
+        try add(0, "Release", [1,2,3], output: true)
+        try add(1, "Publish", [4])
+        try add(2, "Review", [5], .blocked)
+        try add(3, "Sign", [6], .done)
+        try add(4, "Write", [6], .underway)
+        try add(5, "Check", [])
+        try add(6, "Draft", [], .done)
+        try add(7, "Film", [8,9], output: true)
+        try add(8, "Cast", [6])
+        try add(9, "Sets", [6])
+        try add(10, "Platforms", [], output: true)
+        try add(11, "Package", [], group: 10)
+        try add(12, "Beta", [11], group: 10)
+        let plan = try GoalOutcome(values)
+        #expect(plan.outputs.first == ids[0])
+        #expect(plan.branches(ids[0]).count == 3)
+        #expect(Set(plan.branches(ids[10])) == [ids[11], ids[12]])
+        #expect(plan.branches(ids[12]) == [ids[11]])
+        #expect(plan.ready.contains(ids[4]))
+        #expect(!plan.graph.ready(ids[4]))
+        #expect(plan.summary(ids[1]) == "Waiting for Write")
+        #expect(plan.summary(ids[2]) == "Blocked · Access · Waiting for Check")
+        #expect(plan.ready.isSuperset(of: [ids[8], ids[9]]))
+        let hidden = try GoalOutcome(values, hideCompleted: true)
+        #expect(hidden.ready == plan.ready)
+        #expect(hidden.graph.nodes == plan.graph.nodes)
+    }
+}

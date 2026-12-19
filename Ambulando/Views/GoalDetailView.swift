@@ -71,6 +71,14 @@ struct GoalDetailView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header(goal)
+                #if os(macOS)
+                if goal.extra[GoalTree.key] != nil,
+                   let plan = try? GoalOutcome(Dictionary(uniqueKeysWithValues: goals.goals.filter {
+                       $0.file.channelId == document.file.channelId && (try? GoalTree($0.goal)) != nil
+                   }.map { ($0.id, $0.goal) })) {
+                    Text(plan.summary(document.id)).font(.headline).textSelection(.enabled)
+                }
+                #endif
                 Text(goal.description).font(.amb(.body)).foregroundStyle(Amb.foreground).textSelection(.enabled)
                 dates(goal)
                 GoalDiscussionControls(goals: goals, document: document, workspace: workspace, store: store)

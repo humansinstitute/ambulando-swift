@@ -210,7 +210,7 @@ public struct GoalsService: Sendable {
         }
     }
 
-    public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String, requireFullBaseline: Bool = false) async throws -> [GoalDocument] {
+    public func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channelId: String, requireFullBaseline: Bool = false, reviewedChanges: Data? = nil) async throws -> [GoalDocument] {
         try await mutations.run {
             try await requireSigner()
             let epoch = try await cache?.epoch()
@@ -224,10 +224,22 @@ public struct GoalsService: Sendable {
                 throw GoalError.invalid("Goal Tree requires active relational storage.")
             }
             let current = try snapshot.documents(workspaceId: workspaceId, channelId: channelId, owner: repository.owner)
-            if requireFullBaseline {
+            if requireFullBaseline || reviewedChanges != nil {
                 guard baseline.count == current.count, baseline.allSatisfy({ row in
                     current.contains { $0.id == row.id && $0.versionId == row.versionId && $0.file.channelId == row.file.channelId }
                 }) else { throw GoalError.conflict("The channel changed. Refresh and review the import again.") }
+            }
+            var batch = edits
+            if let reviewedChanges {
+                let fresh = try GoalPlanChanges.preview(data: reviewedChanges, baseline: current,
+                                                        workspaceId: workspaceId, channelId: channelId)
+                guard fresh.canApply, fresh.edits == edits else {
+                    throw GoalError.conflict("The plan changed. Review it again before saving.")
+                }
+                // Unchanged endpoints participate in the same revision checks as linked edits.
+                for row in current where fresh.referenced.contains(row.id) && batch[row.id] == nil {
+                    batch[row.id] = row.goal
+                }
             }
             for (id, goal) in edits {
                 let old = baseline.first { $0.id == id }
@@ -237,7 +249,21 @@ public struct GoalsService: Sendable {
                 else { throw GoalError.conflict("Goals changed elsewhere. Reload before saving.") }
                 try await verifyAddedReferences(before: head?.goal ?? Goal(name: "", description: ""), after: goal)
             }
-            let saved = try await repository.saveBatch(edits, before: snapshot, actor: viewer, importOnly: requireFullBaseline)
+            let saved = try await repository.saveBatch(batch, before: snapshot, actor: viewer, importOnly: requireFullBaseline)
+            if let reviewedChanges {
+                // Native batches guard rows, not concurrent inserts. Confirm the resulting graph independently.
+                do {
+                    guard let after = try await repository.snapshot() else { throw GoalsRelationalRows.invalid }
+                    let rows = try after.documents(workspaceId: workspaceId, channelId: channelId, owner: repository.owner)
+                    let check = try GoalPlanChanges.preview(data: reviewedChanges, baseline: rows,
+                                                            workspaceId: workspaceId, channelId: channelId)
+                    guard !check.canApply, saved.allSatisfy({ result in
+                        rows.contains { $0.id == result.id && $0.versionId == result.versionId && $0.goal == batch[result.id] }
+                    }) else { throw GoalsRelationalRows.invalid }
+                } catch {
+                    throw GoalError.conflict("The batch was accepted but verification failed. Refresh and review before trying again.")
+                }
+            }
             if var local = await cached(), case .ready(let channel, _) = local.space, channel.id == channelId {
                 let ids = Set(saved.map(\.id))
                 local.goals = (local.goals.filter { !ids.contains($0.id) } + saved).sorted(by: Self.order)

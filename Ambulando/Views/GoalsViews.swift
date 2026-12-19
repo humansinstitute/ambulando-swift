@@ -67,6 +67,7 @@ struct GoalsView: View {
     @ViewBuilder private func list(_ goals: GoalsModel) -> some View {
         #if os(macOS)
         GoalsOverview(goals: goals, workspace: workspace, newGoal: { newGoal(goals) })
+            .id(goals.boundary.id)
             .sheet(isPresented: $creating) {
                 GoalFormSheet(goals: goals, existing: nil) { document in
                     model.push(.goal(workspaceId: workspace.id, fileId: document.id), in: model.mode)

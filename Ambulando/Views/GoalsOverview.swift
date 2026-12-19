@@ -12,13 +12,18 @@ struct GoalsOverview: View {
     let workspace: WorkspaceRecord
     let newGoal: () -> Void
     @State private var filter = GoalBoardFilter.all
-    @State private var mode = "Cards"
+    @State private var mode = "Focus"
+    @State private var hideCompleted = false
+    @State private var fullBoardRequest = 0
+    @State private var seenPlan = false
     @State private var selected: String?
-    @State private var editing: String?
+    @State private var editing: GoalDocument?
     @State private var showArchived = false
     @State private var showAccess = false
     @State private var importing = false
     @State private var message: String?
+
+    private var viewKey: String { "goals.view." + goals.boundary.id }
 
     private static let columns = [GridItem(.adaptive(minimum: 340, maximum: 620), spacing: 16, alignment: .top)]
 
@@ -33,12 +38,28 @@ struct GoalsOverview: View {
     }
 
     var body: some View {
-        let results = matches
+        let results = matches.filter { !hideCompleted || $0.goal.status != .completed }
+        let hasPlan = goals.goals.contains { $0.goal.extra[GoalTree.key] != nil }
         VStack(alignment: .leading, spacing: 10) {
             header
-            Picker("View", selection: $mode) {
-                ForEach(["Cards", "Table", "Split", "Tree"], id: \.self) { Text($0) }
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 410)
+            HStack {
+                Picker("View", selection: $mode) {
+                    ForEach(["Focus", "Cards", "Table", "Split", "Tree"], id: \.self) { Text($0) }
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 410)
+                Button("Full board") { filter = .all; mode = "Tree"; fullBoardRequest += 1 }
+                    .accessibilityIdentifier("goals.full")
+                Toggle("Hide completed", isOn: $hideCompleted)
+                    .accessibilityIdentifier("goals.hide")
+            }
+            .onAppear {
+                if let saved = UserDefaults.standard.string(forKey: viewKey) { mode = saved }
+            }
+            .onChange(of: hasPlan, initial: true) { if hasPlan { seenPlan = true } }
+            .onChange(of: mode) {
+                if mode == "Focus" { filter = .all }
+                UserDefaults.standard.set(mode, forKey: viewKey)
+            }
+            .onChange(of: filter) { if mode == "Focus", filter != .all { mode = "Table" } }
             ViewThatFits(in: .horizontal) {
                 Picker("Filter goals", selection: $filter) {
                     ForEach(GoalBoardFilter.allCases, id: \.self) { Text($0.rawValue) }
@@ -47,10 +68,10 @@ struct GoalsOverview: View {
                     ForEach(GoalBoardFilter.allCases, id: \.self) { Text($0.rawValue) }
                 }.pickerStyle(.menu)
             }
-            if results.isEmpty && filter != .all {
+            if results.isEmpty && (filter != .all || hideCompleted) {
                 HStack {
                     Text("No matching goals").foregroundStyle(.secondary)
-                    Button("Show all") { filter = .all }
+                    Button("Show all") { filter = .all; hideCompleted = false }
                 }
             }
             if let error = goals.error {
@@ -61,15 +82,25 @@ struct GoalsOverview: View {
             }
             if let message { Notice(tone: .warning, text: message).accessibilityIdentifier("goals.message") }
             HStack(spacing: 12) {
-                if mode == "Cards" {
+                if mode == "Cards" || (mode == "Focus" && !hasPlan && !seenPlan) {
                     cards(results)
                 } else {
-                    PlanBoard(goals: goals, mode: mode, filter: filter, docs: results, selected: $selected, editing: $editing)
+                    PlanBoard(goals: goals, mode: mode, filter: filter, docs: results, selected: $selected, editing: $editing, hideCompleted: hideCompleted, fullBoardRequest: fullBoardRequest)
                 }
-                if let editing, let doc = goals.goal(editing) {
+                if let editing {
                     Divider()
-                    PlanInspector(goals: goals, doc: doc) { self.editing = nil }
-                        .frame(width: 320).id(editing)
+                    let missing = goals.goal(editing.id) == nil
+                    PlanInspector(goals: goals, doc: editing) { self.editing = nil }
+                        .frame(width: 320).id(editing.id)
+                        .opacity(missing ? 0 : 1).disabled(missing).accessibilityHidden(missing)
+                        .overlay {
+                            if missing {
+                                VStack {
+                                    Text("This goal is unavailable.")
+                                    Button("Discard draft") { self.editing = nil }
+                                }
+                            }
+                        }
                 }
             }
         }
@@ -184,7 +215,7 @@ struct GoalsOverview: View {
                         Button("Tree") { selected = doc.id; mode = "Tree" }
                             .accessibilityIdentifier("goals.tree")
                         GoalActions(goals: goals, doc: doc)
-                        Button("Edit plan") { selected = doc.id; editing = doc.id }
+                        Button("Edit plan") { selected = doc.id; editing = doc }
                             .disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }
                     if reorder {
@@ -302,7 +333,9 @@ struct PlanBoard: View {
     let docs: [GoalDocument]
     @State private var compact = true
     @Binding var selected: String?
-    @Binding var editing: String?
+    @Binding var editing: GoalDocument?
+    var hideCompleted = false
+    var fullBoardRequest = 0
     @State private var maximumMagnification = 3.0
     @State private var magnification = 1.0
     @State private var focusedID: String?
@@ -323,24 +356,27 @@ struct PlanBoard: View {
     }
     @State private var undo = [Move]()
     @State private var redo = [Move]()
-    private var context: [GoalDocument] { filter == .ready ? goals.goals : docs }
+    private var context: [GoalDocument] { filter == .ready ? goals.goals.filter { !hideCompleted || $0.goal.status != .completed } : docs }
     private var focus: GoalDocument? { context.first { $0.id == selected } ?? docs.first }
 
     var body: some View {
         VStack(alignment: .leading) {
             if goals.goals.isEmpty { ContentUnavailableView("No goals", systemImage: "target") }
             if let message { Text(message).foregroundStyle(.red) }
-            if mode != "Table", !context.isEmpty {
+            if mode == "Focus" {
+                OutcomeView(goals: goals, hideCompleted: hideCompleted, editing: $editing, open: open)
+                    .id(goals.boundary.id)
+            } else if mode != "Table", !context.isEmpty {
                 controls(focus)
                 Text("→ Prerequisite     ⋯ Parent     Blue outline · Deliverable     Scroll or pinch to zoom · Drag space to pan").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                if mode != "Tree" { table.frame(maxWidth: mode == "Split" ? 280 : .infinity) }
-                if mode != "Table", !context.isEmpty {
+                if mode != "Tree" && mode != "Focus" { table.frame(maxWidth: mode == "Split" ? 280 : .infinity) }
+                if mode != "Table" && mode != "Focus", !context.isEmpty {
                     let channels = Dictionary(grouping: goals.goals, by: { $0.file.channelId }).mapValues {
                         Dictionary(uniqueKeysWithValues: $0.map { ($0.id, $0.goal) })
                     }
-                    let layout = GoalBoardLayout(channels: channels, focus: focusedID, collapsed: collapsed, compact: compact, visible: Set(context.map(\.id)))
+                    let layout = GoalBoardLayout(channels: channels, focus: context.contains { $0.id == focusedID } ? focusedID : nil, collapsed: collapsed, compact: compact, visible: Set(context.map(\.id)))
                     board(layout, focus?.id)
                 }
             }
@@ -348,11 +384,14 @@ struct PlanBoard: View {
         .sheet(item: $links) { LinkEditor(goals: goals, selection: $0) }
         .sheet(item: $menuDoc) { GoalFormSheet(goals: goals, existing: $0) }
         .sheet(item: $removal) { GoalRemoval(goals: goals, doc: $0) }
+        .onChange(of: fullBoardRequest) { focusedID = nil; collapsed = false }
         .onChange(of: filter) { fitAll() }
-        .onChange(of: mode) { fitAll() }
-        .onChange(of: docs.map(\.id)) {
-            if let focusedID, !docs.contains(where: { $0.id == focusedID }) { fitAll() }
+        .onChange(of: mode) {
+            drag = nil
+            panning = .zero
+            if mode == "Focus" { focusedID = nil; collapsed = false }
         }
+
     }
 
     private func select(_ id: String) {
@@ -375,7 +414,7 @@ struct PlanBoard: View {
                 GoalSearchButton(title: focus?.goal.name ?? "Select a goal", rows: context.goalChoices, choose: select)
                     .frame(maxWidth: 200)
                 if let focus { GoalActions(goals: goals, doc: focus) }
-                Button("Edit & links") { selected = focus?.id; editing = focus?.id }
+                Button("Edit & links") { selected = focus?.id; editing = focus }
                     .disabled(focus?.storage != .relational || focus?.goal.status == .archived)
                 Toggle("Compact", isOn: $compact).toggleStyle(.button)
                     .help("Tighten spacing without changing saved positions")
@@ -417,7 +456,7 @@ struct PlanBoard: View {
                         }.buttonStyle(.plain)
                         if let date = doc.goal.targetDate { Text(date).font(.caption) }
                         GoalActions(goals: goals, doc: doc)
-                        Button("Edit") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived)
+                        Button("Edit") { selected = doc.id; editing = doc }.disabled(doc.storage != .relational || doc.goal.status == .archived)
                     }.padding(8).background(focus?.id == doc.id ? Color.accentColor.opacity(0.12) : .clear)
                     Divider()
                 }
@@ -622,7 +661,7 @@ struct PlanBoard: View {
         .contextMenu {
             Button("Open goal") { open(doc) }
             Button("Edit goal…") { menuDoc = doc }.disabled(doc.goal.status == .archived)
-            Button("Edit plan") { selected = doc.id; editing = doc.id }.disabled(doc.storage != .relational || doc.goal.status == .archived)
+            Button("Edit plan") { selected = doc.id; editing = doc }.disabled(doc.storage != .relational || doc.goal.status == .archived)
             Button("Delete goal…", role: .destructive) { removal = doc }
         }
     }
@@ -979,6 +1018,128 @@ struct GoalRemoval: View {
                 }.disabled(blocked != nil)
             }
         }.padding(24).frame(width: 420).disabled(busy).interactiveDismissDisabled(busy)
+    }
+}
+
+private struct OutcomeView: View {
+    let goals: GoalsModel
+    let hideCompleted: Bool
+    @Binding var editing: GoalDocument?
+    let open: (GoalDocument) -> Void
+    @State private var choice: String?
+    @State private var expanded = Set<String>()
+
+    private var preference: String { "goals.outcome." + goals.boundary.id }
+
+    var body: some View {
+        let groups = Dictionary(grouping: goals.goals, by: { $0.file.channelId })
+        let plans = groups.compactMapValues { docs in
+            try? GoalOutcome(Dictionary(uniqueKeysWithValues: docs.compactMap { doc in
+                (try? GoalTree(doc.goal)) == nil ? nil : (doc.id, doc.goal)
+            }), hideCompleted: hideCompleted)
+        }
+        let candidates = Set(plans.values.flatMap(\.outputs))
+        let outputs = goals.goals.filter { candidates.contains($0.id) }.sorted { a, b in
+            let left = plans[a.file.channelId]?.graph.nodes[a.id]
+            let right = plans[b.file.channelId]?.graph.nodes[b.id]
+            if left?.deliverable != right?.deliverable { return left?.deliverable == true }
+            if a.goal.status != b.goal.status { return a.goal.status == .active }
+            let x = left?.predecessors.count ?? 0, y = right?.predecessors.count ?? 0
+            return x == y ? GoalFocus.precedes(a, b) : x > y
+        }
+        let saved = choice ?? UserDefaults.standard.string(forKey: preference)
+        let current = outputs.first { $0.id == saved } ?? outputs.first
+        ScrollView {
+            if let current, let plan = plans[current.file.channelId] {
+                VStack(spacing: 14) {
+                    Button(current.goal.name) { open(current) }.font(.title2.bold()).buttonStyle(.plain)
+                        .accessibilityIdentifier("goals.outcome")
+                    Text(plan.summary(current.id)).foregroundStyle(.secondary)
+                    HStack {
+                        GoalSearchButton(title: "Switch outcome", rows: outputs.goalChoices, choose: choose)
+                        edit(current)
+                    }
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(outputs.filter { $0.id != current.id }) { doc in
+                                Button(doc.goal.name) { choose(doc.id) }.accessibilityIdentifier("goals.switch")
+                            }
+                        }
+                    }
+                    ForEach(visible(current.id, plan), id: \.self) { id in
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                branch(id, parent: current.id, plan, path: [current.id])
+                                let work = frontier(id, plan)
+                                ForEach(work, id: \.self) { step in
+                                    if let doc = goals.goal(step) {
+                                        Button { open(doc) } label: {
+                                            Text(doc.goal.name + " · " + plan.summary(step))
+                                                .foregroundStyle(plan.ready.contains(step) ? Color.blue : Color.red)
+                                        }.buttonStyle(.plain)
+                                    }
+                                }
+                            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }.frame(maxWidth: 840).padding().frame(maxWidth: .infinity)
+            } else {
+                ContentUnavailableView("No visible outcomes", systemImage: "target",
+                                       description: Text("Open Full board to see individual goals."))
+            }
+        }
+    }
+
+    private func choose(_ id: String) {
+        choice = id
+        UserDefaults.standard.set(id, forKey: preference)
+        expanded.removeAll()
+    }
+
+    private func visible(_ id: String, _ plan: GoalOutcome) -> [String] {
+        plan.branches(id).filter { !hideCompleted || plan.graph.nodes[$0]?.phase != .done }
+    }
+
+    private func frontier(_ id: String, _ plan: GoalOutcome) -> [String] {
+        guard !expanded.contains(id) else { return [] }
+        var stack = plan.branches(id), seen: Set<String> = [id], result = [String]()
+        while let next = stack.popLast() {
+            guard seen.insert(next).inserted else { continue }
+            if plan.ready.contains(next) || plan.graph.nodes[next]?.phase == .blocked { result.append(next) }
+            stack += plan.branches(next)
+        }
+        return result.sorted { (plan.goals[$0]?.name ?? "") < (plan.goals[$1]?.name ?? "") }
+    }
+
+    private func edit(_ doc: GoalDocument) -> some View {
+        Button("Add step…") { editing = doc }.help("Open the plan editor to add a prerequisite or edit links")
+            .disabled(doc.storage != .relational || doc.goal.status == .archived)
+    }
+
+    private func branch(_ id: String, parent: String, _ plan: GoalOutcome, path: Set<String>) -> some View {
+        let next = path.union([id])
+        let children = visible(id, plan).filter { !next.contains($0) }
+        return VStack(alignment: .leading, spacing: 5) {
+            if let doc = goals.goal(id) {
+                HStack {
+                    if !children.isEmpty {
+                        Button(expanded.contains(id) ? "Collapse" : "Expand", systemImage: expanded.contains(id) ? "chevron.down" : "chevron.right") {
+                            if !expanded.insert(id).inserted { expanded.remove(id) }
+                        }.labelStyle(.iconOnly).accessibilityIdentifier("goals.expand")
+                    }
+                    Button(doc.goal.name) { open(doc) }.font(.headline).buttonStyle(.plain).accessibilityIdentifier("goals.branch")
+                    if plan.graph.nodes[parent]?.predecessors.contains(id) != true { Text("Child").font(.caption) }
+                    Spacer()
+                    edit(doc)
+                }
+                Text(plan.summary(id)).foregroundStyle(plan.graph.nodes[id]?.phase == .blocked ? Color.red : Color.secondary)
+                if expanded.contains(id) {
+                    ForEach(children, id: \.self) { child in
+                        AnyView(branch(child, parent: id, plan, path: next)).padding(.leading, 18)
+                    }
+                }
+            }
+        }
     }
 }
 #endif

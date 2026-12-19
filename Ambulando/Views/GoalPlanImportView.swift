@@ -14,7 +14,13 @@ struct GoalPlanImportView: View {
     @State private var filePicker = false
     @State private var fileName = ""
     @State private var data: Data?
+    private struct Destination: Decodable, Sendable {
+        let schema: String
+        let workspace, channel: String?
+    }
+    @State private var isUpdate = false
     @State private var baseline = [GoalDocument]()
+    @State private var changes: GoalPlanChanges.Preview?
     @State private var preview: GoalPlanImport.Preview?
     @State private var error: String?
     @State private var busy = false
@@ -48,45 +54,77 @@ struct GoalPlanImportView: View {
                 Text("Destination · \(label(channel))")
             }
             HStack {
-                Button("Choose plan JSON…") { filePicker = true }.disabled(rows.isEmpty)
+                Button("Choose plan or changes JSON…") { filePicker = true }.disabled(channels.isEmpty)
                 Text(fileName).lineLimit(1)
             }
-            if let error { Text(error).foregroundStyle(.red) }
-            if baseline != rows && preview != nil {
+            if let error {
+                Text(error).foregroundStyle(.red)
+                if data != nil {
+                    Button("Refresh and review") {
+                        busy = true
+                        Task { await goals.refresh(); review() }
+                    }
+                }
+            }
+            if baseline != rows && (preview != nil || changes != nil) {
                 Text("Goals changed. Review the updated summary before importing.").foregroundStyle(.orange)
                 Button("Update summary") { review() }
+            } else if let changes {
+                Text(changes.summary).font(.headline)
+                Text("\(changes.edits.count) goals to update · \(changes.skipped) already applied")
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(changes.changes.enumerated()), id: \.offset) { _, line in
+                            Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
             } else if let preview {
                 Text(preview.canApply
                      ? "\(preview.edits.count) new goals · \(preview.dependencies) dependencies · \(preview.deliverables) deliverables · \(preview.underway) underway · \(preview.skipped) already imported"
                      : "All \(preview.skipped) goals were already imported. No changes needed.")
             }
-            Text("Existing goals and checkpoints stay unchanged. The server checks write access on import.")
+            Text(changes != nil ? "Apply changes saves all edits together. Linked goals also receive revision updates to check for conflicts." : "Existing goals and checkpoints stay unchanged. The server checks write access on import.")
                 .foregroundStyle(.secondary)
             Spacer()
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Close") { dismiss() }
-                Button("Import") { apply() }
-                    .disabled(preview?.canApply != true || baseline != rows || rows.isEmpty)
+                Button(changes == nil ? "Import" : "Apply changes") { apply() }
+                    .disabled(error != nil || (preview?.canApply != true && changes?.canApply != true) || baseline != rows || rows.isEmpty)
             }
         }
-        .padding(20).frame(width: 540, height: 300).disabled(busy).interactiveDismissDisabled(busy)
+        .padding(20).frame(width: 540, height: changes == nil ? 360 : 560).disabled(busy).interactiveDismissDisabled(busy)
         .fileImporter(isPresented: $filePicker, allowedContentTypes: [.json]) { result in
             guard case .success(let url) = result else { return }
             busy = true
             preview = nil
+            changes = nil
             data = nil
             fileName = url.lastPathComponent
             Task {
                 do {
-                    data = try await Task.detached {
+                    let (bytes, destination) = try await Task.detached {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                         let file = try FileHandle(forReadingFrom: url)
                         defer { try? file.close() }
-                        return try file.read(upToCount: 1_048_577) ?? Data()
+                        let bytes = try file.read(upToCount: 1_048_577) ?? Data()
+                        return (bytes, try? JSONDecoder().decode(Destination.self, from: bytes))
                     }.value
+                    data = bytes
+                    isUpdate = destination?.schema == "ambulando.goal-edits.v1"
+                    if isUpdate {
+                        guard destination?.workspace == workspaceID,
+                              let destination = destination?.channel, channels.contains(destination) else {
+                            error = "These changes belong to a different workspace or unavailable channel."
+                            self.data = nil
+                            busy = false
+                            return
+                        }
+                        if destination != channel { channel = destination; return }
+                    }
                     review()
                 } catch { self.error = "Could not open this plan."; busy = false }
             }
@@ -126,6 +164,7 @@ struct GoalPlanImportView: View {
 
     private func review() {
         preview = nil
+        changes = nil
         error = nil
         baseline = rows
         guard let data, !baseline.isEmpty else { busy = false; return }
@@ -133,6 +172,12 @@ struct GoalPlanImportView: View {
         Task { [baseline, workspaceID, channel] in
             defer { busy = false }
             do {
+                if isUpdate {
+                    changes = try await Task.detached {
+                        try GoalPlanChanges.preview(data: data, baseline: baseline, workspaceId: workspaceID, channelId: channel)
+                    }.value
+                    return
+                }
                 preview = try await Task.detached {
                     try GoalPlanImport.preview(data: data, baseline: baseline, workspaceId: workspaceID,
                                                channelId: channel)
@@ -144,14 +189,18 @@ struct GoalPlanImportView: View {
     }
 
     private func apply() {
-        guard let preview, preview.canApply, !busy, !rows.isEmpty, rows == baseline else { return }
+        guard let edits = changes?.edits ?? preview?.edits, !edits.isEmpty, !busy, !rows.isEmpty, rows == baseline else { return }
         busy = true
         Task { [baseline, channel] in
             defer { busy = false }
             do {
-                try await goals.saveTree(preview.edits, baseline: baseline, channel: channel, requireFullBaseline: true)
+                if changes != nil, let data {
+                    try await goals.saveTree(edits, baseline: baseline, channel: channel, reviewedChanges: data)
+                } else {
+                    try await goals.saveTree(edits, baseline: baseline, channel: channel, requireFullBaseline: true)
+                }
                 dismiss()
-            } catch { self.error = GoalsModel.message(error); self.preview = nil }
+            } catch { self.error = GoalsModel.message(error) }
         }
     }
 }

@@ -11,6 +11,11 @@ extension MacThreadRegression {
               let workspace = model.selectedWorkspace else {
             throw Failure(description: "Goals overview check requires the isolated Test app with -AmbulandoFixtureGoals")
         }
+        let keys = ["goals.view.", "goals.outcome."].map { $0 + (model.selectedWorkspaceBoundary?.id ?? "") }
+        let defaults = UserDefaults.standard
+        let old = keys.map { defaults.string(forKey: $0) }
+        keys.forEach { defaults.removeObject(forKey: $0) }
+        defer { for (key, value) in zip(keys, old) { defaults.set(value, forKey: key) } }
         let capturePause = Double(ProcessInfo.processInfo.environment["AMBULANDO_CAPTURE_PAUSE"] ?? "") ?? 2.0
         print("GOALS_FIXTURE_DIRECTORY \(model.fixture!.directory.path)"); fflush(stdout)
         let savedAppearance = UserDefaults.standard.string(forKey: "appearance")
@@ -249,7 +254,30 @@ extension MacThreadRegression {
             return tower.seed(try tree.applying(to: goal))
         }
         let a = try seed(-600, []), b = try seed(0, []), c = try seed(800, [a, b])
+        let release = Goal(name: "Publish", description: "Outcome fixture")
+        var output = try GoalTree(release)
+        output.predecessors = [c]
+        output.deliverable = true
+        _ = tower.seed(try output.applying(to: release))
         await goals.refresh()
+        UserDefaults.standard.removeObject(forKey: "goals.view." + goals.boundary.id)
+        let overview = GoalsOverview(goals: goals, workspace: workspace, newGoal: {}).environment(model)
+        window.contentView = NSHostingView(rootView: overview)
+        try await Task.sleep(for: .milliseconds(700))
+        try require(find(window, "goals.outcome") != nil, "Focus opens the marked output")
+        try press(window, "goals.expand")
+        try await Task.sleep(for: .milliseconds(300))
+        try require(findAll(window, "goals.branch").count == 3, "Expand reveals both branches")
+        try press(window, "goals.hide")
+        try await Task.sleep(for: .milliseconds(250))
+        try press(window, "goals.hide")
+        try press(window, "goals.switch")
+        try await Task.sleep(for: .milliseconds(300))
+        try require(UserDefaults.standard.string(forKey: "goals.outcome." + goals.boundary.id) != nil, "Choice persisted")
+        try press(window, "goals.full")
+        try await Task.sleep(for: .milliseconds(450))
+        try require(window.contentView.flatMap(findBoard) != nil, "Full board opens Tree")
+        print("PASS outcome, branch expansion, visibility toggle, saved choice and Full board")
         let docs = goals.goals.filter { [a, b, c].contains($0.id) }
         let split = PlanBoard(goals: goals, mode: "Split", filter: .all, docs: docs,
                               selected: .constant(c), editing: .constant(nil)).environment(model)

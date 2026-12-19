@@ -234,3 +234,11 @@ Scroll or pinch over the board to zoom at the pointer. Drag empty space to pan, 
 For an isolated Mac regression, launch the Test configuration of AmbulandoMacTest with
 `-AmbulandoFixtureGoals -AmbulandoMacThreadRegression -AmbulandoMacGoalsOverviewCheck -AmbulandoBoardInputCheck`.
 The check opens Tree from a card and sends synthetic wheel, precise scroll, magnify and mouse events through AppKit. Also verify physical input on a Mac with a trackpad, including a pinch during a move and dragging a node at multiple zoom levels.
+
+### Mac outcome focus
+
+On a structured plan, Focus opens a marked outcome with the most direct prerequisites, preferring active marked outcomes. Switch outcome searches the outputs. The chosen output and view are local to the workspace and account. Full board opens Tree with the complete dependency layout. Moving between Focus and Tree retains the board zoom and pan. Unstructured collections still show cards.
+
+Expand shows prerequisites and grouped children in place. A child belongs to a group without becoming a prerequisite. Ready to work on includes underway work with finished prerequisites. Ready to build keeps its narrower meaning. Waiting names unfinished prerequisites, while Blocked shows an explicit blocker. Hide completed changes visibility only. In the plan editor, enter a name and choose Add step to save the prerequisite and its link together.
+
+Import plan also accepts reviewed updates to imported goals. Choose a changes JSON file to preview the destination, renames, completion criteria and grouping. Apply changes checks the full channel revisions and recomputes the preview against the current snapshot before saving one batch. A mismatch in provenance, scope, names, relationships or reviewed versions stops the save. An already applied update requires no write.

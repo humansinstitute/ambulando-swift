@@ -331,3 +331,6 @@ parent and prerequisite editing, goal menus, confirmed relational deletion
 and searchable goal selectors. iPhone shares the Swift storage guards but
 still needs the board interactions, deletion confirmation and searchable
 selectors. Phone build 130 was not rebuilt or device-tested for this change.
+
+
+Mac source build 378 adds outcome focus. iPhone still needs the saved view and output choice, expandable prerequisites and grouped children, named waiting and blocker details, underway readiness, Full board viewport retention, Add step, Hide completed and reviewed plan changes. Verify these on a phone before closing parity.

@@ -63,22 +63,29 @@ struct PlanInspector: View {
             if let current = drafts.first {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        fields($drafts[0])
+
+                        if current.tree.phase == .done {
+                            Text("Reopen and save this goal before adding a prerequisite.").font(.caption)
+                        }
                         if drafts.count > baseline.count {
                             Text("Review the new goals and links below. Save commits them together. Closing discards this draft.")
                             Button("Discard draft and reload") { load() }
                         }
                         Divider()
-                        TextField("Name of new goal", text: $newName)
+                        TextField("New prerequisite name", text: $newName)
                         HStack {
-                            Button("Add predecessor") { create(.predecessor) }
+                            Button("Add step") { create(.predecessor) }
+                                .disabled(current.tree.phase == .done || baseline.first?.goal.status == .completed)
+                                .accessibilityIdentifier("goals.addStep")
                             Menu("Other direction") {
                                 Button("Add following goal") { create(.dependant) }
                                 Button("Add child") { create(.child) }
                                 Button("Add parent") { create(.parent) }
                             }
                         }.disabled(drafts.count > baseline.count || newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Text("Adding a goal saves this plan and its links together.").font(.caption).foregroundStyle(.secondary)
+                        Text("Add step saves this plan and connects the new prerequisite.").font(.caption).foregroundStyle(.secondary)
+                        Divider()
+                        fields($drafts[0])
                         ForEach(Relation.allCases, id: \.self) { relation in
                             section(relation, current)
                         }

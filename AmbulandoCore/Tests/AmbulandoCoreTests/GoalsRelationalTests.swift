@@ -679,3 +679,45 @@ extension GoalsRelationalTests {
         #expect(fixture.commits == 1 && fixture.batchAttempts == 3)
     }
 }
+
+extension GoalsRelationalTests {
+    @Test func reviewedEditsRequireExactSnapshotAndOneBatch() async throws {
+        let fixture = try Fixture(), identity = try await makeIdentity()
+        let api = TowerAPI(client: TowerClient(origin: try TowerOrigin("https://tower.example"),
+            transport: StubTransport { try fixture.handle($0) }, signer: identity))
+        let repository = Self.repository(api)
+        var service = GoalsService(api: api, workspaceId: Self.workspace, appNpub: Fixtures.appNpub, viewer: TestKeys.npub, identity: identity)
+        service.workspaceOwner = TestKeys.npub
+        let source = """
+        "file":"\(Self.id)","version":"\(Self.workspace)","sha256":"\(String(repeating: "b", count: 64))"
+        """
+        let plan = Data("""
+        {"schema":"ambulando.goal-plan.v1",\(source),"nodes":[
+        {"id":"a","name":"Build","aliases":[],"status":"completed","x":10,"y":20,"deliverable":false,"predecessors":[]},
+        {"id":"b","name":"Ship","aliases":[],"status":"not_started","x":50,"y":20,"deliverable":true,"predecessors":[]}]}
+        """.utf8)
+        let manifest = Data("""
+        {"schema":"ambulando.goal-edits.v1","summary":"Group work","workspace":"\(Self.workspace)",
+        "channel":"\(Self.channel)","source":{"schema":"ambulando.goal-plan.v1",\(source)},
+        "parent":{"sourceId":"b","oldName":"Ship","predecessors":[],"successors":[]},
+        "edits":[{"sourceId":"a","oldName":"Build","predecessors":[],"successors":[],"addParent":"b"}]}
+        """.utf8)
+        let before = try #require(try await repository.snapshot())
+        let inserts = try GoalPlanImport.preview(data: plan, baseline: [], workspaceId: Self.workspace, channelId: Self.channel)
+        _ = try await repository.saveBatch(inserts.edits, before: before, actor: TestKeys.npub, importOnly: true)
+        let snapshot = try #require(try await repository.snapshot())
+        let docs = try snapshot.documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
+        let review = try GoalPlanChanges.preview(data: manifest, baseline: docs, workspaceId: Self.workspace, channelId: Self.channel)
+        await #expect(throws: GoalError.self) {
+            try await service.saveTree(inserts.edits, baseline: docs, channelId: Self.channel, reviewedChanges: manifest)
+        }
+        let saved = try await service.saveTree(review.edits, baseline: docs, channelId: Self.channel, reviewedChanges: manifest)
+        let child = try #require(saved.first { $0.goal.name == "Build" })
+        #expect(child.goal.status == .completed)
+        #expect(try GoalTree(child.goal).parents.count == 1)
+        await #expect(throws: GoalError.self) {
+            try await service.saveTree(review.edits, baseline: docs, channelId: Self.channel, reviewedChanges: manifest)
+        }
+        #expect(fixture.commits == 2 && fixture.fileWrites == 0)
+    }
+}

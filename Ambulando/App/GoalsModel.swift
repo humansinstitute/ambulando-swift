@@ -135,9 +135,9 @@ final class GoalsModel {
         goals.removeAll { $0.id == id }
     }
 
-    func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channel: String, requireFullBaseline: Bool = false) async throws {
+    func saveTree(_ edits: [String: Goal], baseline: [GoalDocument], channel: String, requireFullBaseline: Bool = false, reviewedChanges: Data? = nil) async throws {
         guard isCurrent(boundary) else { throw CancellationError() }
-        let saved = try await service.saveTree(edits, baseline: baseline, channelId: channel, requireFullBaseline: requireFullBaseline)
+        let saved = try await service.saveTree(edits, baseline: baseline, channelId: channel, requireFullBaseline: requireFullBaseline, reviewedChanges: reviewedChanges)
         guard isCurrent(boundary) else { throw CancellationError() }
         planGeneration += 1
         let updated = Set(saved.map(\.id))
