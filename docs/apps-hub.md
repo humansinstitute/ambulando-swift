@@ -3,14 +3,13 @@
 Apps is the fixed sidebar shortcut below Routines and above Solo. It reuses the
 `toolbox` route and stack, preserving existing direct links. The Mac section strip
 no longer has a second Toolbox button. Deck welcome retains its greeting/context;
-the Apps and My Agents stacks have moved without removing their records. Solo and
+the former launcher stacks are gone. Solo and
 other agent navigation remain available.
 
 The Apps surface uses adaptive named cards for the existing personal WApps,
-personal agent browser launchers, Goals, Workspace Report, Daily Metrics,
+NSites, manual links, Goals, Workspace Report, Daily Metrics,
 workspace-installed Napplets, generic File pins and v3 runtime installations.
-WApps retain their stored logo candidates and HTTPS browser launch policy; agents
-retain their portrait/name resolution. File/v3 apps retain verified manifest icons
+WApps retain their stored logo candidates and HTTPS browser launch policy. File/v3 apps retain verified manifest icons
 and their native host paths. Equal names or URLs do not establish duplicate identity.
 Daily Metrics keeps its existing visibility/order preference and direct links.
 
@@ -18,7 +17,29 @@ Manage apps opens the existing management controls, including File installation,
 runtime reconnect and built-in placement. WApp creation and installed bundle
 publication retain their existing web/agent ownership.
 
-## Manage web apps on Mac
+## Manage sites on Mac
+
+Build 372 attached the editor to personal web records. Public NSites come from
+signed pins, private sites from installations or download links, and automatic
+agent shortcuts came from a separate launcher list. The Mac grid and manager
+now omit those shortcuts. Solo and agent records are unchanged.
+
+Choose **Add site** for an external HTTPS link, including an agent URL, or
+a shortcut to an available NSite. Use **Add public site** to verify a new signed
+manifest and the existing File review flow for a private installation.
+Existing sites appear automatically. The same editor handles site names,
+descriptions, destinations and thumbnails.
+
+Under **Sites on this Mac**, changes are local to this account and workspace.
+Changing a destination to `inventory.ambulando` or its HTTPS URL selects an available
+site by address. New bindings require a unique match. Launch checks the pinned
+publisher coordinate or private File identity and address again. Editing a
+shortcut cannot rename a signed alias, change the target’s permissions or
+redirect other links to it. Delete suppresses that card across reloads.
+The original address still uses the usual access and identity checks. A new shortcut
+can be added separately.
+
+### Personal web records
 
 Choose **Apps → Manage apps**. Click the title to open a web app or **Edit**
 to change its name, description, HTTPS destination or thumbnail. A Blossom
@@ -27,7 +48,7 @@ leaves the listing unchanged and the image public. **Clear** hides the thumbnail
 on Mac using the listing metadata flag `ambulando_mac_hide_thumbnail`. The
 server may retain or infer an icon URL, so other clients may still display it.
 
-**Archive** hides the card until you choose **Restore** under Archived web apps.
+**Archive** hides the card until you choose **Restore** under Archived apps.
 **Delete** removes the listing from both lists after confirmation. The server
 sets `deleted_at` and offers no restore operation for deleted listings. Neither
 action removes a hosted app, an installation or a Blossom image.
@@ -42,8 +63,8 @@ cursor, so older archived listings may be unavailable.
 ## Local reads and boundaries
 
 The shell recreates Apps for the full selected workspace boundary. Its launcher
-snapshot observes the selected SQLite partition, with connection-qualified WApps,
-installed Napplets and personal agent state. Refresh is scheduled independently
+snapshot observes the selected SQLite partition, with connection-qualified WApps
+and installed Napplets. Refresh is scheduled independently
 of rendering. Generic File and runtime sections retain their existing observation,
 verification, access invalidation and host lifecycle paths. Mac File cards restore
 verified descriptors from the existing encrypted host cache before any uncached
@@ -261,7 +282,7 @@ above the browser bar. A pending local snapshot limits which saved permissions
 can be restored after a restart. File selection and network permissions
 remain separate. The app receives no workspace bridge or private keys.
 Lock, workspace changes, channel loss and removal invalidate the tab.
-Manage apps → Private NSites → Remove from Apps keeps the local WebKit data.
+Archiving or deleting a listing keeps the installation and local WebKit data.
 Back up important data before clearing that store.
 
 ### Regression checks

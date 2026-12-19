@@ -45,6 +45,7 @@ struct SiteRequest: Identifiable {
     var linksByScope: [String: [PrivateSiteLink]] = [:]
     var privateRequest: PrivateSite?
     var openingPrivateSite: UUID?
+    var pins: [PublicNSite] = []
     var revision = 0
     var generation = 0
 }

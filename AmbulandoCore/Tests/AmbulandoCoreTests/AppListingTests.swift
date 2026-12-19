@@ -4,6 +4,63 @@ import XCTest
 
 @MainActor
 final class AppListingTests: XCTestCase {
+    func testSiteOverridesReloadAndPinIdentity() throws {
+        let inventory = MacSiteListing(scope: "a", siteID: "file", name: "Inventory", host: "inventory.ambulando")
+        let other = MacSiteListing(scope: "a", siteID: "signed", name: "Other", host: "other.ambulando")
+        let foreign = MacSiteListing(scope: "b", siteID: "foreign", name: "Other", host: "other.ambulando")
+        let sites = [inventory, other, foreign]
+        var saved = MacSiteCatalog()
+        func reload() throws -> MacSiteListing {
+            saved = try JSONDecoder().decode(MacSiteCatalog.self, from: JSONEncoder().encode(saved))
+            return try XCTUnwrap(saved.listings(scope: "a", sites: sites).first)
+        }
+        XCTAssertEqual(try reload(), inventory)
+        var draft = AppListingDraft(name: "Stock", destination: "https://other.ambulando/", detail: "Count", thumbnail: "https://example.org/icon.png")
+        XCTAssertThrowsError(try inventory.applying(.edit(draft), sites: [inventory, foreign]))
+        let duplicate = MacSiteListing(scope: "a", siteID: "another", name: "Duplicate", host: "other.ambulando")
+        XCTAssertThrowsError(try inventory.applying(.edit(draft), sites: sites + [duplicate]))
+        try saved.change(.edit(draft), row: inventory, sites: sites)
+        var row = try reload()
+        XCTAssertEqual(row.draft, draft)
+        XCTAssertEqual(row.target, other.id)
+        XCTAssertEqual(row.id, inventory.id)
+        XCTAssertEqual(saved.listings(scope: "b", sites: sites), [foreign])
+        XCTAssertThrowsError(try saved.change(.archive, row: inventory, sites: sites))
+        draft.thumbnail = ""
+        draft.destination = "inventory.ambulando"
+        XCTAssertEqual(draft.normalizedDestination, "https://inventory.ambulando")
+        XCTAssertNil(LauncherLogoSource("https://inventory.ambulando/icon.png"))
+        try saved.change(.edit(draft), row: row, sites: sites)
+        row = try reload()
+        XCTAssertEqual(row.target, inventory.id)
+        XCTAssertEqual(row.draft.thumbnail, "")
+        try saved.change(.archive, row: row, sites: sites)
+        row = try reload()
+        XCTAssertEqual(row.status, "archived")
+        try saved.change(.restore, row: row, sites: sites)
+        row = try reload()
+        XCTAssertEqual(row.status, "active")
+        try saved.change(.delete, row: row, sites: sites)
+        XCTAssertEqual(try reload(), other)
+        XCTAssertEqual(sites.first, inventory)
+    }
+
+    func testManualAgentLinkAndInvalidNSite() throws {
+        var saved = MacSiteCatalog()
+        let manual = MacSiteListing(scope: "a")
+        var draft = AppListingDraft(name: "Agent", destination: "https://inventory.ambulando/path")
+        XCTAssertNotNil(draft.validationError)
+        draft.destination = "https://agent.example.org/profile"
+        try saved.change(.edit(draft), row: manual, sites: [])
+        let row = try XCTUnwrap(saved.listings(scope: "a", sites: []).first)
+        XCTAssertNil(row.target)
+        XCTAssertEqual(row.draft, draft)
+        draft.destination += "/new"
+        try saved.change(.edit(draft), row: row, sites: [])
+        XCTAssertEqual(saved.listings(scope: "a", sites: []).first?.draft, draft)
+        XCTAssertTrue(saved.listings(scope: "b", sites: []).isEmpty)
+    }
+
     func testArchivedListingDoesNotDisplaceLastActiveCard() async throws {
         let h = try await SurfaceHarness.make()
         h.tower.seedWapp(title: "Old", launchURL: "https://old.example", sortOrder: 0, owner: TestKeys.npub, status: "archived")

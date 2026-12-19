@@ -13,6 +13,7 @@ struct ToolboxView: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
     #if os(macOS)
+    @State private var addingLink: MacSiteListing?
     @State private var archived = LiveQuery<[PersonalWappRecord]>(initial: [])
     #endif
     @State private var wapps = LiveQuery<[PersonalWappRecord]>(initial: [])
@@ -21,20 +22,40 @@ struct ToolboxView: View {
     @AppStorage(AppModel.legacyScreeningPreference) private var legacyScreening = false
 
     var body: some View {
-        let key = WorkspaceSync.toolboxKey(workspace.id)
         let nappletKey = WorkspaceSync.nappletsKey(model.connection?.id ?? "", workspace.id)
         List {
             Section("Workspace apps") { RuntimeAppsSection(workspace: workspace, store: store, active: model.mode == .toolbox && model.toolboxPath.isEmpty, management: true) }
             #if os(macOS)
-            ForEach(model.installedPrivateSites + model.linkedPrivateSites) { site in
-                Section("Private NSites") {
-                    HStack {
-                        Text(site.manifest?.alias ?? site.link?.alias ?? "")
-                        Spacer()
-                        Button("Remove from Apps") { model.removePrivateSite(site) }
-                            .accessibilityIdentifier("apps.private.remove")
+            let localRows = model.siteCards
+            Section("Sites on this Mac") {
+                Button("Add site…") {
+                    if let scope = model.siteScope { addingLink = MacSiteListing(scope: scope) }
+                }.accessibilityIdentifier("listing.add")
+                ForEach(localRows.filter { $0.row.status == "active" }) { card in
+                    let site = card.row
+                    MacListingRow(row: .local(site), workspace: workspace, store: store) {
+                        Button { model.openListing(site) } label: {
+                            VStack(alignment: .leading) {
+                                Text(site.draft.name)
+                                Text(card.origin).font(.caption).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
                     }
-                    Text("Removing this app keeps its local data on this Mac.").font(.caption)
+                }
+            }
+            .sheet(item: $addingLink) { site in
+                ListingEditor(row: .local(site), workspace: workspace, store: store)
+            }
+            webListings
+            if !archived.value.isEmpty || localRows.contains(where: { $0.row.status == "archived" }) {
+                Section("Archived apps") {
+                    ForEach(localRows.filter { $0.row.status == "archived" }) { card in
+                        let site = card.row
+                        MacListingRow(row: .local(site), workspace: workspace, store: store) { Text(site.draft.name) }
+                    }
+                    ForEach(archived.value) { app in
+                        MacListingRow(row: .web(app), workspace: workspace, store: store) { Text(app.title) }
+                    }
                 }
             }
             #endif
@@ -60,41 +81,8 @@ struct ToolboxView: View {
                     }.accessibilityIdentifier("napplet.\(napplet.key)")
                 }
             }
-            Section {
-                if let error = model.syncError(forKey: key) {
-                    Label(error, systemImage: "exclamationmark.icloud").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                } else if wapps.loaded && wapps.value.isEmpty {
-                    Text(model.canRead ? "WApps you add in the web app appear here." : "Unlock to load your Toolbox.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                }
-                ForEach(wapps.value) { wapp in
-                    #if os(macOS)
-                    MacListingRow(row: wapp, workspace: workspace, store: store) {
-                        launchButton(wapp)
-                    }
-                    #else
-                    launchButton(wapp)
-                    #endif
-                }
-            } footer: {
-                if !complete.value {
-                    Text("Tower lists at most \(TowerAPI.personalWappLimit) WApps, so this list may be incomplete.").font(.amb(.caption)).foregroundStyle(Amb.warning)
-                }
-                #if os(macOS)
-                Text("Web apps open in Ambulando. Each signature requires your approval. Listing changes require a connection and write access.")
-                    .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
-                #else
-                Text("WApps are web apps their publishers own. They open as tabs in the Ambulando browser, where a WApp must ask before it can see your Nostr key and you approve each signature. Adding, editing and placing WApps is done in the web app.")
-                    .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
-                #endif
-            }
-            #if os(macOS)
-            if !archived.value.isEmpty {
-                Section("Archived web apps") {
-                    ForEach(archived.value) { app in
-                        MacListingRow(row: app, workspace: workspace, store: store) { Text(app.title) }
-                    }
-                }
-            }
+            #if !os(macOS)
+            webListings
             #endif
         }
         .groupedList()
@@ -117,9 +105,40 @@ struct ToolboxView: View {
         }
     }
 
+    private var webListings: some View {
+        let key = WorkspaceSync.toolboxKey(workspace.id)
+        return Section {
+            if let error = model.syncError(forKey: key) {
+                Label(error, systemImage: "exclamationmark.icloud").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+            } else if wapps.loaded && wapps.value.isEmpty {
+                Text(model.canRead ? "WApps you add in the web app appear here." : "Unlock to load your Toolbox.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
+            }
+            ForEach(wapps.value) { wapp in
+                #if os(macOS)
+                MacListingRow(row: .web(wapp), workspace: workspace, store: store) {
+                    launchButton(wapp)
+                }
+                #else
+                launchButton(wapp)
+                #endif
+            }
+        } footer: {
+            if !complete.value {
+                Text("Tower lists at most \(TowerAPI.personalWappLimit) WApps, so this list may be incomplete.").font(.amb(.caption)).foregroundStyle(Amb.warning)
+            }
+            #if os(macOS)
+            Text("Web apps open in Ambulando. Each signature requires your approval. Listing changes require a connection and write access.")
+                .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
+            #else
+            Text("WApps are web apps their publishers own. They open as tabs in the Ambulando browser, where a WApp must ask before it can see your Nostr key and you approve each signature. Adding, editing and placing WApps is done in the web app.")
+                .font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
+            #endif
+        }
+    }
+
     @ViewBuilder private func launchButton(_ wapp: PersonalWappRecord) -> some View {
         if let url = wapp.safeLaunchURL {
-            Button { model.browser.launch(url) } label: { row(wapp, origin: WebContentPolicy.origin(of: url)) }
+            Button { model.launchAppListing(url) } label: { row(wapp, origin: WebContentPolicy.origin(of: url)) }
                 .accessibilityIdentifier("wapp.\(wapp.title)")
         } else {
             row(wapp, origin: nil).opacity(0.6).accessibilityIdentifier("wapp.\(wapp.title)")
@@ -228,7 +247,7 @@ struct LabelledWebView: View {
         }
         .navigationTitle(title)
         .confirmationDialog("This link leaves \(title).", isPresented: Binding(get: { external != nil }, set: { if !$0 { external = nil } }), titleVisibility: .visible) {
-            if let url = external { Button("Open \(url.host ?? "link") in a browser tab") { model.browser.launch(url); external = nil } }
+            if let url = external { Button("Open \(url.host ?? "link") in a browser tab") { model.launchAppListing(url); external = nil } }
             Button("Stay here", role: .cancel) { external = nil }
         } message: {
             Text("It opens in a separate browser tab, outside \(title).")
@@ -330,7 +349,6 @@ struct AppsView: View {
     @State private var launchers = LiveQuery<AppsSnapshot>(initial: AppsSnapshot())
     @State private var managing = false
     #if os(macOS)
-    @State private var sites: [PublicNSite] = []
     @State private var addingSite: SiteRequest?
     #endif
     @AppStorage(AppModel.legacyScreeningPreference) private var legacyScreening = false
@@ -385,32 +403,27 @@ struct AppsView: View {
                     }
                     if model.dailyMetricsVisible(workspace), !model.dailyMetricsLast(workspace) { dailyMetrics }
                     #if os(macOS)
-                    ForEach(permitted ? model.installedPrivateSites : []) { site in
-                        Button { if canLaunch { model.requestPrivateSite(site) } } label: {
-                            AppCard(title: site.manifest?.name ?? "", subtitle: site.manifest?.alias ?? "", symbol: "lock.app")
-                        }.accessibilityIdentifier("apps.private." + (site.manifest?.label ?? ""))
-                    }
-                    ForEach(permitted ? model.linkedPrivateSites : [], id: \.fileID) { site in
-                        Button { if canLaunch { model.requestPrivateSite(site) } } label: {
-                            AppCard(title: site.link?.title ?? "Private NSite", subtitle: "Download and review · " + (site.link?.alias ?? ""), symbol: "icloud.and.arrow.down")
-                        }.accessibilityIdentifier("apps.private.download." + site.fileID)
-                    }
-                    ForEach(sites.filter { $0.scope == currentBoundary && permitted }) { site in
-                        Button { if canLaunch { model.openSite(site) } } label: {
-                            AppCard(title: site.alias, subtitle: "Public site · " + site.event.pubkey.prefix(12), symbol: "globe")
-                        }.accessibilityIdentifier("apps.site.\(site.id)")
+                    ForEach(permitted ? model.siteCards.filter { $0.row.status == "active" } : []) { card in
+                        let site = card.row
+                        Button { if canLaunch { model.openListing(site) } } label: {
+                            AppCard(title: site.draft.name,
+                                    subtitle: card.subtitle,
+                                    sources: LauncherLogoSource(site.draft.thumbnail).map { [$0] } ?? [], workspace: workspace)
+                        }.accessibilityIdentifier(card.identifier)
                     }
                     #endif
                     ForEach(snapshot.apps) { app in
-                        Button { if canLaunch, let url = app.safeLaunchURL { model.browser.launch(url) } } label: {
+                        Button { if canLaunch, let url = app.safeLaunchURL { model.launchAppListing(url) } } label: {
                             AppCard(title: app.title, subtitle: app.safeLaunchURL == nil ? "Secure launch URL unavailable" : (app.description ?? "Web app"), sources: app.logoCandidates, workspace: workspace)
                         }.disabled(app.safeLaunchURL == nil).accessibilityIdentifier("wapp.\(app.title)")
                     }
+                    #if !os(macOS)
                     ForEach(snapshot.agents, id: \.npub) { agent in
-                        Button { if canLaunch, let url = agent.safeURL { model.browser.launch(url) } } label: {
+                        Button { if canLaunch, let url = agent.safeURL { model.launchAppListing(url) } } label: {
                             AppCard(title: snapshot.people.name(agent.npub), subtitle: agent.safeURL == nil ? "Secure launch URL unavailable" : "Dive deeper in Autopilot", person: snapshot.people.person(agent.npub))
                         }.disabled(agent.safeURL == nil).accessibilityIdentifier("apps.agent.\(agent.npub)")
                     }
+                    #endif
                     ForEach(snapshot.napplets) { app in
                         Button { if canLaunch { model.push(.webContent(workspaceId: workspace.id, source: .installedNapplet(key: app.key, title: app.title)), in: .toolbox) } } label: {
                             AppCard(title: app.title, subtitle: "Workspace napplet", symbol: "app.badge")
@@ -446,9 +459,9 @@ struct AppsView: View {
         .accessibilityIdentifier("apps.hub")
         #if os(macOS)
         .task(id: [model.siteScope ?? "", String(model.publicSites.revision)]) {
-            guard let scope = model.siteScope else { sites = []; return }
+            guard let scope = model.siteScope else { model.publicSites.pins = []; return }
             let saved = await model.publicSites.store.list(scope: scope)
-            if !Task.isCancelled && scope == model.siteScope { sites = saved }
+            if !Task.isCancelled && scope == model.siteScope { model.publicSites.pins = saved }
         }
         #endif
         .sheet(isPresented: $managing) {
@@ -497,20 +510,28 @@ struct AppsView: View {
         if ownerBoundary != currentBoundary { launchers.stop() }
         ownerBoundary = currentBoundary
         let w = workspace.id, c = model.connection?.id ?? ""
+        #if !os(macOS)
         let agentKey = WorkspaceSync.personalAgentsKey(c, w)
+        #endif
         launchers.start(store: store, keepingValue: true, matches: {
             $0.table == .access || $0.table == .appState || $0.table == .profiles || ($0.workspaceId == w && [.toolbox, .members, .agents].contains($0.table))
         }) {
             let apps = try await store.reader.personalWapps(connectionId: c, workspaceId: w)
+            #if os(macOS)
+            let agents: [PersonalAgentLauncher] = []
+            let people = PeopleDirectory()
+            #else
+            let people = try await store.reader.people(workspaceId: w)
             let saved = try await store.reader.state(agentKey)
             let agents = saved.flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode([PersonalAgentLauncher].self, from: $0) } ?? []
+            #endif
             let napplets = try await store.reader.installedNapplets(connectionId: c, workspaceId: w)
             // Durable identity within each source; equal display names and URLs are not identities.
             var appIDs = Set<String>(), agentIDs = Set<String>(), nappletIDs = Set<String>()
             return AppsSnapshot(apps: apps.filter { appIDs.insert($0.id).inserted },
                 agents: agents.filter { agentIDs.insert($0.npub).inserted },
                 napplets: napplets.filter { nappletIDs.insert($0.key).inserted },
-                people: try await store.reader.people(workspaceId: w),
+                people: people,
                 complete: try await store.reader.listSyncComplete(workspaceId: w, key: WorkspaceSync.toolboxKey(w)) ?? true)
         }
         refresh()
@@ -521,7 +542,12 @@ struct AppsView: View {
         }.accessibilityIdentifier("apps.daily-tracker")
     }
     private var refreshKeys: [String] {
-        [WorkspaceSync.toolboxKey(workspace.id), WorkspaceSync.nappletsKey(model.connection?.id ?? "", workspace.id), WorkspaceSync.personalAgentsKey(model.connection?.id ?? "", workspace.id)]
+        let keys = [WorkspaceSync.toolboxKey(workspace.id), WorkspaceSync.nappletsKey(model.connection?.id ?? "", workspace.id)]
+        #if os(macOS)
+        return keys
+        #else
+        return keys + [WorkspaceSync.personalAgentsKey(model.connection?.id ?? "", workspace.id)]
+        #endif
     }
     private func refresh(force: Bool = false) {
         guard canLaunch else { return }
@@ -531,7 +557,9 @@ struct AppsView: View {
         }
         #endif
         model.openToolbox(workspace, force: force)
+        #if !os(macOS)
         if let sync = model.sync, let c = model.connection { Task { await sync.refreshPersonalAgentLaunchers(c, workspace, force: force) } }
+        #endif
     }
 }
 private struct AppsSnapshot: Equatable, Sendable {
@@ -585,5 +613,14 @@ struct AppCard: View {
         .shadow(color: .black.opacity(hovering ? 0.08 : 0.03), radius: 8, y: 3)
         .contentShape(RoundedRectangle(cornerRadius: 14))
         .onHover { hovering = $0 }
+    }
+}
+
+private extension AppModel {
+    func launchAppListing(_ url: URL) {
+        #if os(macOS)
+        if NSiteAddress.reserved(url) { resolveSite(url); return }
+        #endif
+        browser.launch(url)
     }
 }

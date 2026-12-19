@@ -391,6 +391,9 @@ public enum LauncherLogoSource: Sendable, Hashable {
             guard UUID(uuidString: id) != nil else { return nil }
             self = .storage(objectId: id.lowercased())
         } else if let url = AvatarURLPolicy.validate(value) {
+            #if os(macOS)
+            guard !NSiteAddress.reserved(url) else { return nil }
+            #endif
             self = .web(url)
         } else {
             return nil

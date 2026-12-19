@@ -10,7 +10,14 @@ extension PersonalWappRecord {
     public var hidesThumbnail: Bool { listingMetadata[Self.hideKey] as? Bool == true }
 }
 
-public struct AppListingDraft: Sendable, Equatable {
+public struct AppListingDraft: Sendable, Equatable, Codable {
+    public init(name: String, destination: String, detail: String = "", thumbnail: String = "") {
+        self.name = name
+        self.destination = destination
+        self.detail = detail
+        self.thumbnail = thumbnail
+    }
+
     public var name, detail, destination, thumbnail: String
     public var clearThumbnail = false
 
@@ -21,10 +28,21 @@ public struct AppListingDraft: Sendable, Equatable {
         thumbnail = row.hidesThumbnail ? "" : row.iconURL ?? ""
     }
 
+    public var normalizedDestination: String {
+        let value = destination.trimmed
+        if !value.contains("://"), let url = URL(string: "https://" + value), NSiteAddress.alias(url) != nil {
+            return "https://" + value
+        }
+        return value
+    }
+
     public var validationError: String? {
         if name.trimmed.isEmpty { return "Enter an app name." }
-        guard let url = WebContentPolicy.launchURL(destination), Self.valid(url, destination) else {
+        guard let url = WebContentPolicy.launchURL(normalizedDestination), Self.valid(url, normalizedDestination) else {
             return "Enter an HTTPS destination without spaces or credentials."
+        }
+        if NSiteAddress.reserved(url), NSiteAddress.alias(url) == nil {
+            return "Use an NSite address like https://inventory.ambulando without a path."
         }
         if !thumbnail.trimmed.isEmpty {
             guard let source = LauncherLogoSource(thumbnail) else { return "Choose a public HTTPS image URL." }
@@ -56,7 +74,7 @@ public enum AppListingChange: Sendable {
             var patch: [String: Any] = [:]
             if draft.name.trimmed != row.title { patch["title"] = draft.name.trimmed }
             if draft.detail.trimmed != (row.description ?? "") { patch["description"] = draft.detail.trimmed }
-            if draft.destination.trimmed != row.launchURL { patch["launch_url"] = draft.destination.trimmed }
+            if draft.normalizedDestination != row.launchURL { patch["launch_url"] = draft.normalizedDestination }
             let icon = draft.thumbnail.trimmed
             if (icon.isEmpty && draft.clearThumbnail) || icon != (row.hidesThumbnail ? "" : row.iconURL ?? "") {
                 patch["icon_url"] = icon
@@ -116,7 +134,7 @@ extension WorkspaceSync {
             let icon = draft.thumbnail.trimmed
             let clearing = icon.isEmpty && (draft.clearThumbnail || !AppListingDraft(row).thumbnail.isEmpty)
             guard saved.title == draft.name.trimmed, (saved.description ?? "") == draft.detail.trimmed,
-                  saved.launchURL == draft.destination.trimmed,
+                  saved.launchURL == draft.normalizedDestination,
                   !clearing || saved.hidesThumbnail,
                   icon.isEmpty || (saved.iconURL == icon && !saved.hidesThumbnail) else {
                 throw TowerError.malformed("listing fields")
@@ -150,6 +168,82 @@ public extension IdentityService {
         let tags = [["t", "upload"], ["x", sha256Hex], ["server", server], ["expiration", String(expiresAt)]]
         return try await signForBrowser(.init(kind: 24242, tags: tags, content: content),
                                         expectedPublicKey: key)
+    }
+}
+
+/// Local presentation only. A target is an installed coordinate or a File identity,
+/// never a mutable alias. No executable manifest or authority is serialized here.
+public struct MacSiteListing: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let scope: String
+    public private(set) var draft: AppListingDraft
+    public private(set) var target: String?
+    public private(set) var status = "active"
+
+    public init(scope: String, siteID: String, name: String, host: String) {
+        self.scope = scope
+        id = siteID
+        target = siteID
+        draft = AppListingDraft(name: name, destination: "https://" + host)
+    }
+
+    public init(scope: String) {
+        self.scope = scope
+        id = "manual-" + UUID().uuidString
+        draft = AppListingDraft(name: "", destination: "")
+    }
+
+    public func applying(_ change: AppListingChange, sites: [Self]) throws -> Self {
+        guard status != "deleted" else { throw NSiteFailure.stale }
+        var result = self
+        switch change {
+        case .archive: result.status = "archived"
+        case .restore: result.status = "active"
+        case .delete:
+            result.status = "deleted"
+            result.target = nil
+            result.draft = AppListingDraft(name: "", destination: "")
+        case .edit(let input):
+            guard input.validationError == nil, let url = WebContentPolicy.launchURL(input.normalizedDestination) else {
+                throw NSiteFailure.invalid
+            }
+            if let alias = NSiteAddress.alias(url) {
+                let matches = sites.filter {
+                    $0.scope == scope && $0.draft.destination == "https://" + alias + ".ambulando"
+                }
+                if let target, matches.contains(where: { $0.id == target }),
+                   WebContentPolicy.launchURL(draft.destination).flatMap(NSiteAddress.alias) == alias {
+                    result.target = target
+                } else {
+                    guard matches.count == 1 else { throw NSiteFailure.unavailable }
+                    result.target = matches[0].id
+                }
+            } else {
+                guard !NSiteAddress.reserved(url) else { throw NSiteFailure.invalid }
+                result.target = nil
+            }
+            result.draft = AppListingDraft(name: input.name.trimmed, destination: input.normalizedDestination,
+                                           detail: input.detail.trimmed, thumbnail: input.thumbnail.trimmed)
+        }
+        return result
+    }
+}
+
+public struct MacSiteCatalog: Codable, Sendable {
+    private var overrides: [String: MacSiteListing] = [:]
+    public init() {}
+
+    public func listings(scope: String, sites: [MacSiteListing]) -> [MacSiteListing] {
+        let installed = sites.filter { $0.scope == scope }.map { overrides[$0.id] ?? $0 }
+        let manual = overrides.values.filter { $0.id.hasPrefix("manual-") }.sorted { $0.id < $1.id }
+        return (installed + manual).filter { $0.scope == scope && $0.status != "deleted" }
+    }
+
+    public mutating func change(_ change: AppListingChange, row: MacSiteListing, sites: [MacSiteListing]) throws {
+        let current = overrides[row.id] ?? sites.first { $0.id == row.id && $0.scope == row.scope }
+        guard current == row || (current == nil && row.id.hasPrefix("manual-") && row.draft.name.isEmpty)
+        else { throw NSiteFailure.stale }
+        overrides[row.id] = try row.applying(change, sites: sites)
     }
 }
 #endif

@@ -23,6 +23,22 @@ extension MacThreadRegression {
         try await store.writer.replacePersonalWapps(connectionId: other.id, workspaceId: workspace.id, [foreign])
         let agentData = try JSONSerialization.data(withJSONObject: [["npub": connection.signerNpub, "address": "https://apps.example.invalid/agent"]])
         try await store.writer.setState(WorkspaceSync.personalAgentsKey(connection.id, workspace.id), String(decoding: agentData, as: UTF8.self))
+        guard let scope = model.siteScope, let identity = model.sync?.identity else { throw Failure(description: "site scope") }
+        let key = "SiteListings." + scope
+        let prior = UserDefaults.standard.data(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        defer { UserDefaults.standard.set(prior, forKey: key) }
+        print("APPS_FIXTURE_DIRECTORY \(fixture.directory.path)")
+        model.publicSites.store = PublicSiteStore(root: fixture.directory.appendingPathComponent("test-public"))
+        let html = Data("<title>Inventory</title>".utf8)
+        let event = try await identity.sign(.init(kind: 35128, tags: [
+            ["d", "inventory"], ["path", "/index.html", SHA256Hex.of(html)]
+        ], content: ""))
+        let pin = try PublicNSite(event: event, scope: scope)
+        try await model.publicSites.store.install(pin, fetch: { _ in html })
+        model.publicSites.revision += 1
+        let manual = MacSiteListing(scope: scope)
+        try model.updateSiteRow(manual, .edit(.init(name: "Manual agent", destination: "https://apps.example.invalid/agent")))
         model.setDailyMetricsVisible(true, in: workspace)
         model.sidebarOpen = true
         await settle()
@@ -33,7 +49,7 @@ extension MacThreadRegression {
         window.isReleasedWhenClosed = false
         defer { window.orderOut(nil) }
         func mount(_ width: CGFloat) async {
-            window.setContentSize(NSSize(width: width, height: 760))
+            window.setContentSize(NSSize(width: width, height: width < 500 ? 1200 : 760))
             window.contentView = NSHostingView(rootView: AppsView(workspace: workspace, store: store).environment(model).environment(\.scenePhase, .active))
             window.makeKeyAndOrderFront(nil)
             await settle()
@@ -50,8 +66,9 @@ extension MacThreadRegression {
             try require(width < 500 ? abs(reportFrame.minX - goalsFrame.minX) < 2 : abs(reportFrame.minY - goalsFrame.minY) < 2, "one narrow column, multiple wide columns")
             try press(window, id)
             try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/cached", "existing browser launch")
-            try press(window, "apps.agent.\(connection.signerNpub)")
-            try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/agent", "personal agent existing browser launch")
+            try require(find(window, "apps.agent.\(connection.signerNpub)") == nil, "no automatic agent launcher")
+            try press(window, "apps.site." + manual.id)
+            try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/agent", "explicit agent browser launch")
             try press(window, "apps.workspace-report")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .workspaceReport), "direct native report host")
             model.toolboxPath = []
@@ -85,11 +102,29 @@ extension MacThreadRegression {
         let kept = try await store.reader.personalWapps(connectionId: connection.id, workspaceId: workspace.id)
         try require(kept.contains { $0.id == app.id }, "moving presentation preserves records")
         await mount(1100)
+        guard let installed = model.siteRows.first(where: { $0.id == pin.id }) else { throw Failure(description: "Inventory listing") }
+        try model.updateSiteRow(installed, .edit(.init(name: "Stock", destination: "https://inventory.ambulando", detail: "Inventory")))
+        await settle()
+        try press(window, "apps.site." + pin.id)
+        for _ in 0..<60 where model.browser.selected?.viewer == nil { try await Task.sleep(for: .milliseconds(100)) }
+        try require(model.browser.selected?.viewer?.site.id == pin.id, "edited Inventory opens verified viewer")
+        guard let link = model.siteRows.first(where: { $0.id == manual.id }) else { throw Failure(description: "manual listing") }
+        try model.updateSiteRow(link, .edit(.init(name: "Updated", destination: "https://apps.example.invalid/changed")))
+        await settle()
+        try press(window, "apps.site." + manual.id)
+        try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/changed", "updated destination")
         guard let staleCard = find(window, "wapp.\(app.title)") else { throw Failure(description: "cached card before lock") }
-        let browserCount = model.browser.tabs.count
         try press(window, "apps.manage"); await settle()
         guard let management = window.attachedSheet else { throw Failure(description: "Manage apps opens a sheet") }
         try require(find(management, "generic.add") != nil, "Manage apps exposes existing File installation")
+        try require(find(management, "apps.agent.\(connection.signerNpub)") == nil, "no automatic agent in management")
+        try require(find(management, "listing.edit." + manual.id) != nil, "manual agent editable")
+        try press(management, "listing.edit." + pin.id); await settle()
+        guard let siteEditor = management.attachedSheet else { throw Failure(description: "Inventory editor") }
+        try require(find(siteEditor, "listing.save") != nil, "Inventory uses listing editor")
+        try press(siteEditor, "listing.cancel"); await settle()
+        try press(management, "listing.archive." + pin.id); await settle()
+        try press(management, "listing.restore." + pin.id); await settle()
         for action in ["edit", "archive", "delete"] {
             try require(find(management, "listing.\(action).\(app.id)") != nil, "Web listing exposes \(action)")
         }
@@ -102,11 +137,12 @@ extension MacThreadRegression {
         await model.lock(); await settle()
         try require(window.attachedSheet == nil, "lock closes management sheet")
         try require(find(window, "wapp.\(app.title)") == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")
+        let browserCount = model.browser.tabs.count
         let selector = NSSelectorFromString("accessibilityPerformPress")
         typealias PressAction = @convention(c) (AnyObject, Selector) -> Bool
         if staleCard.responds(to: selector) { _ = unsafeBitCast(staleCard.method(for: selector), to: PressAction.self)(staleCard, selector) }
         try require(model.browser.tabs.count == browserCount, "retained stale card cannot launch after lock")
-        print("APPS_HUB_PASS sidebar route stripRemoval cachedOffline accountIsolation adaptive3901100 browser personalAgent nativeBuiltins goals deckRemoval recordsPreserved managementInstall lockedStaleLaunchBlocked")
+        print("APPS_HUB_PASS sidebar route stripRemoval cachedOffline accountIsolation adaptive3901100 browser manualAgent noAutoAgent signedInventory nativeBuiltins goals deckRemoval recordsPreserved managementInstall lockedStaleLaunchBlocked")
     }
 
     /// Everyday Apps is a launcher; installation/recovery belongs in Toolbox.

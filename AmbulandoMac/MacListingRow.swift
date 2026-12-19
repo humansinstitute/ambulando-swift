@@ -5,11 +5,11 @@ import UniformTypeIdentifiers
 
 struct MacListingRow<Label: View>: View {
     @Environment(AppModel.self) private var model
-    let row: PersonalWappRecord
+    let row: ManagedListing
     let workspace: WorkspaceRecord
     let store: LocalStore
     @ViewBuilder let label: () -> Label
-    @State private var editing: PersonalWappRecord?
+    @State private var editing: ManagedListing?
     @State private var deleting = false
     @State private var busy = false
     @State private var error: String?
@@ -37,7 +37,7 @@ struct MacListingRow<Label: View>: View {
             .disabled(busy)
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
         }
-        .alert("Delete “\(row.title)”?", isPresented: $deleting) {
+        .alert("Delete “\(row.draft.name)”?", isPresented: $deleting) {
             Button("Cancel", role: .cancel) {}
             Button("Delete listing", role: .destructive) { submit(.delete) }
         } message: {
@@ -55,7 +55,14 @@ struct MacListingRow<Label: View>: View {
         }
         busy = true
         error = nil
-        let original = row
+        guard case .web(let original) = row else {
+            defer { busy = false }
+            if case .local(let site) = row {
+                do { try model.updateSiteRow(site, change) }
+                catch { self.error = "Listing changed. Reopen Manage apps and try again." }
+            }
+            return
+        }
         Task {
             defer { busy = false }
             do {
@@ -77,10 +84,10 @@ private extension AppModel {
     }
 }
 
-private struct ListingEditor: View {
+struct ListingEditor: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    let row: PersonalWappRecord
+    let row: ManagedListing
     let workspace: WorkspaceRecord
     let store: LocalStore
     @State private var draft: AppListingDraft
@@ -92,25 +99,27 @@ private struct ListingEditor: View {
     @State private var failure: String?
     @State private var uploaded = false
 
-    init(row: PersonalWappRecord, workspace: WorkspaceRecord, store: LocalStore) {
+    init(row: ManagedListing, workspace: WorkspaceRecord, store: LocalStore) {
         self.row = row
         self.workspace = workspace
         self.store = store
-        _draft = State(initialValue: AppListingDraft(row))
+        _draft = State(initialValue: row.draft)
     }
 
     private var preview: [LauncherLogoSource] {
-        if draft.thumbnail == AppListingDraft(row).thumbnail && !draft.clearThumbnail { return row.logoCandidates }
+        if case .web(let web) = row, draft.thumbnail == row.draft.thumbnail && !draft.clearThumbnail { return web.logoCandidates }
         return LauncherLogoSource(draft.thumbnail).map { [$0] } ?? []
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Edit web app").font(.title2.bold())
+            Text(row.draft.name.isEmpty ? "Add site" : "Edit app").font(.title2.bold())
             Form {
                 TextField("Name", text: $draft.name)
                 TextField("Description", text: $draft.detail, axis: .vertical).lineLimit(2...4)
                 TextField("Destination URL", text: $draft.destination)
+                Text("Use HTTPS or an available NSite address such as https://inventory.ambulando.")
+                    .font(.caption).foregroundStyle(.secondary)
                 TextField("Thumbnail URL", text: $draft.thumbnail)
                 HStack {
                     LauncherLogoView(sources: preview,
@@ -124,8 +133,13 @@ private struct ListingEditor: View {
                 }
             }
             .disabled(saving || upload != nil)
-            Text("Clear hides the thumbnail on Mac. The server may keep the original URL. Uploads to Blossom are public and can remain public even if you cancel.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if case .local = row {
+                Text("Saved on this Mac. Changing the destination leaves installations and permissions intact. Blossom uploads are public even if you cancel.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Clear hides the thumbnail on Mac. The server may keep the original URL. Uploads to Blossom are public and can remain public even if you cancel.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if uploaded { Text("Image published. Save to use the URL in this listing.").font(.caption) }
             if let message = draft.validationError ?? failure {
                 Text(message).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -137,7 +151,7 @@ private struct ListingEditor: View {
                     .accessibilityIdentifier("listing.cancel")
                 Button("Save") { save() }.keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("listing.save")
-                    .disabled(saving || upload != nil || draft.validationError != nil || draft == AppListingDraft(row))
+                    .disabled(saving || upload != nil || draft.validationError != nil || draft == row.draft)
             }
         }
         .padding(24).frame(width: 520)
@@ -190,6 +204,16 @@ private struct ListingEditor: View {
 
     private func save() {
         guard let context = model.listingContext(workspace, store) else { failure = "Workspace unavailable."; return }
+        if case .local(let site) = row {
+            do {
+                try model.updateSiteRow(site, .edit(draft))
+                dismiss()
+            } catch {
+                failure = "Check that the NSite address matches one available site, or reopen the listing."
+            }
+            return
+        }
+        guard case .web(let row) = row else { return }
         saving = true
         Task {
             defer { saving = false }
@@ -200,6 +224,117 @@ private struct ListingEditor: View {
                 failure = "Save not confirmed. Check access and connectivity. If the listing changed, reopen it before retrying."
                 await context.sync.refreshToolbox(context.connection, workspace, force: true)
             }
+        }
+    }
+}
+
+enum ManagedListing: Identifiable {
+    case web(PersonalWappRecord)
+    case local(MacSiteListing)
+
+    var id: String {
+        switch self {
+        case .web(let row): row.id
+        case .local(let row): row.id
+        }
+    }
+    var draft: AppListingDraft {
+        switch self {
+        case .web(let row): AppListingDraft(row)
+        case .local(let row): row.draft
+        }
+    }
+    var status: String {
+        switch self {
+        case .web(let row): row.status
+        case .local(let row): row.status
+        }
+    }
+}
+
+extension AppModel {
+    private var siteSources: [MacSiteListing] {
+        guard let scope = siteScope else { return [] }
+        let pins = publicSites.pins.filter { $0.scope == scope }.map {
+            MacSiteListing(scope: scope, siteID: $0.id, name: $0.alias, host: $0.alias + ".ambulando")
+        }
+        return pins + (installedPrivateSites + linkedPrivateSites).compactMap { site in
+            guard let host = site.manifest?.alias ?? site.link?.alias else { return nil }
+            return MacSiteListing(scope: scope, siteID: site.id,
+                                  name: site.manifest?.name ?? site.link?.title ?? host, host: host)
+        }
+    }
+
+    private func catalog(_ scope: String) throws -> MacSiteCatalog {
+        _ = publicSites.revision
+        guard let data = UserDefaults.standard.data(forKey: "SiteListings." + scope) else { return MacSiteCatalog() }
+        return try JSONDecoder().decode(MacSiteCatalog.self, from: data)
+    }
+
+    var siteRows: [MacSiteListing] {
+        guard let scope = siteScope, let saved = try? catalog(scope) else { return [] }
+        return saved.listings(scope: scope, sites: siteSources)
+    }
+
+    func updateSiteRow(_ row: MacSiteListing, _ change: AppListingChange) throws {
+        guard let scope = siteScope, row.scope == scope else { throw NSiteFailure.stale }
+        var saved = try catalog(scope)
+        try saved.change(change, row: row, sites: siteSources)
+        UserDefaults.standard.set(try JSONEncoder().encode(saved), forKey: "SiteListings." + scope)
+        publicSites.revision += 1
+    }
+
+    func openListing(_ row: MacSiteListing) {
+        guard row.status == "active", siteRows.contains(row),
+              let url = WebContentPolicy.launchURL(row.draft.destination) else { return }
+        guard let target = row.target else {
+            if !NSiteAddress.reserved(url) { browser.launch(url) }
+            return
+        }
+        guard let alias = NSiteAddress.alias(url) else { return }
+        if let pin = publicSites.pins.first(where: { $0.id == target && $0.alias == alias && $0.scope == row.scope }) {
+            openSite(pin)
+        } else if let site = (installedPrivateSites + linkedPrivateSites).first(where: {
+            $0.id == target && ($0.manifest?.alias ?? $0.link?.alias) == alias + ".ambulando"
+        }) {
+            requestPrivateSite(site)
+        } else {
+            notice = "This NSite is unavailable. Check its installation and access."
+        }
+    }
+
+    struct SiteCard: Identifiable {
+        let row: MacSiteListing
+        let identifier: String
+        let origin: String
+        var id: String { row.id }
+        var subtitle: String {
+            row.draft.detail.isEmpty ? origin : row.draft.detail + " · " + origin
+        }
+    }
+
+    var siteCards: [SiteCard] {
+        let installed = installedPrivateSites
+        let linked = linkedPrivateSites
+        let pins = publicSites.pins
+        return siteRows.map { row in
+            var identifier = "apps.site." + row.id
+            if let site = installed.first(where: { $0.id == row.id }) {
+                identifier = "apps.private." + (site.manifest?.label ?? "")
+            } else if let site = linked.first(where: { $0.id == row.id }) {
+                identifier = "apps.private.download." + site.fileID
+            }
+            let origin: String
+            if let pin = pins.first(where: { $0.id == row.target }) {
+                origin = "Public · " + pin.alias + ".ambulando · " + pin.event.pubkey.prefix(12)
+            } else if let site = linked.first(where: { $0.id == row.target }) {
+                origin = "Download and review · " + (site.link?.alias ?? "")
+            } else if let site = installed.first(where: { $0.id == row.target }) {
+                origin = "Private · " + (site.manifest?.alias ?? "")
+            } else {
+                origin = row.target == nil ? row.draft.destination : "Unavailable · " + row.draft.destination
+            }
+            return SiteCard(row: row, identifier: identifier, origin: origin)
         }
     }
 }

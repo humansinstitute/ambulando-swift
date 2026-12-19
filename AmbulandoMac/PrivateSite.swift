@@ -520,7 +520,7 @@ enum PrivateSiteFixture {
         row["workspace_id"] = FixtureTower.studio
         if path.hasSuffix("/object") {
             downloads.withLock { $0 += 1 }
-            return (200, ["file": row, "object": ["encoding": "base64", "base64_data": try data("AMBULANDO_SITE_ZIP").base64EncodedString()]])
+            return (200, ["file": row, "object": ["object_id": row["storage_object_id"] as? String ?? "", "encoding": "base64", "base64_data": try data("AMBULANDO_SITE_ZIP").base64EncodedString()]])
         }
         return (200, ["file": row])
     }
@@ -531,6 +531,7 @@ extension MacThreadRegression {
         let row = try PrivateSiteFixture.record()
         guard let id = row["id"] as? String, model.fixture != nil, let connection = model.connection,
               let site = PrivateSite(model, fileID: id) else { throw Failure(description: "isolated private site context") }
+        if let fixture = model.fixture { print("PRIVATE_FIXTURE_DIRECTORY \(fixture.directory.path)") }
         let package = try PrivatePackage(PrivateSiteFixture.data("AMBULANDO_SITE_ZIP"))
         var installation = site
         installation.digest = package.digest
@@ -867,8 +868,10 @@ extension MacThreadRegression {
         await settle()
         try press(window, "apps.manage"); await settle()
         guard let manage = window.attachedSheet else { throw Failure(description: "manage") }
-        try press(manage, "apps.private.remove"); await settle()
-        try require(model.installedPrivateSites.isEmpty && model.linkedPrivateSites.isEmpty, "removed card")
+        try press(manage, "listing.archive." + site.id); await settle()
+        try require(model.siteRows.contains { $0.id == site.id && $0.status == "archived" } &&
+                    model.installedPrivateSites.contains { $0.id == site.id }, "archive preserves installation")
+        try press(manage, "listing.restore." + site.id); await settle()
         if PrivateSiteFixture.localInstall {
             try require(PrivateSiteFixture.created.withLock { $0 } == [site.fileID], "create after explicit install")
             print("PRIVATE_CREATE_PASS signed metadata after install")
