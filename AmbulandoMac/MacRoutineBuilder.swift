@@ -122,7 +122,7 @@ struct MacRoutineBuilder: View {
           agentNpub: "",
           timezone: TimeZone.current.identifier
         )
-    if initial == nil { starting.scheduleEnabled = false }
+    if initial == nil { starting.scheduleEnabled = false; starting.postScheduledResults = false }
     _draft = State(initialValue: starting)
   }
 
@@ -478,7 +478,7 @@ struct MacRoutineBuilder: View {
           }
           .font(.caption)
         } else {
-          Text("Manual only. Use Test Run in Routine details.")
+          Text("Manual only. Use Run in Routine details.")
             .font(.callout)
             .foregroundStyle(.secondary)
         }
@@ -928,15 +928,33 @@ struct MacRoutineBuilder: View {
         }
 
         Divider()
-        Toggle("Post scheduled results to this channel", isOn: $draft.postScheduledResults)
-          .accessibilityIdentifier("routine.builder.postScheduled")
+        Text("When finished").font(.headline)
         if draft.terminalKeys.count > 1 {
-          Picker("Final result", selection: $draft.outputStepID) {
+          Picker("Final step answer", selection: $draft.outputStepID) {
             Text("Choose a final step").tag("")
             ForEach(draft.terminalKeys, id: \.self) { Text($0).tag($0) }
           }
         }
-        Text("Test runs post only when you opt in. Changes require a new assignment.")
+        if let key = draft.finalAnswerStep {
+          Text("Final step answer · " + (draft.steps.first { $0.stepKey == key }?.title ?? key))
+        }
+        Picker("Destination", selection: Binding(
+          get: { draft.postScheduledResults ? draft.channelId : "" },
+          set: { destination in
+            draft.postScheduledResults = !destination.isEmpty
+            if !destination.isEmpty { draft.channelId = destination }
+          })) {
+          Text("Keep private").tag("")
+          ForEach(channels) { channel in
+            Text("Post to " + model.navigation.value.label(channel)).tag(channel.id)
+          }
+        }.accessibilityIdentifier("routine.builder.destination")
+        if draft.postScheduledResults, let channel = channels.first(where: { $0.id == draft.channelId }) {
+          Text("Scheduled runs and Run & post send the final answer to " + model.navigation.value.label(channel) + ". This is also the Routine’s channel.")
+        } else {
+          Text("Keep the answer in run history without a chat post.")
+        }
+        Text("Preview never posts the result. Channel readers can see run history. Changes require a new assignment.")
           .font(.caption)
       }
       .padding(8)
@@ -1037,7 +1055,7 @@ struct MacRoutineBuilder: View {
               proposal.channel == toSave.channelId else { throw FreshCoreError("edition_changed") }
             _ = try await runtime.routineExecution(proposal, assigning: false,
               prepareLocal: MacRoutineExecution.localCheck(target, model), validate: MacRoutineExecution.validator)
-            outcome = "Assigned to this Mac. Use Test Run when ready."
+            outcome = "Assigned to this Mac. Use Run when ready."
           } catch {
             outcome = "Setup incomplete. " + MacRoutineExecution.message(error)
           }

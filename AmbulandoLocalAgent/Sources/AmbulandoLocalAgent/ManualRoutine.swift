@@ -251,7 +251,7 @@ struct ManualRoutine: Sendable {
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 _ = try result.fields()
                                 try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, result: result)
-                                let refreshed = try await checkLease(active, occurrence: occurrence)
+                                let refreshed = await driver.activeLease() ?? active
                                 return (step.key, result, refreshed)
                             } catch {
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
@@ -278,6 +278,12 @@ struct ManualRoutine: Sendable {
                         latestLease = stepLease
                         do {
                             let final = try results.count == plan.order.count ? mapped(plan.draft.outputs, using: results) : nil
+                            // Stage a finished answer before any fallible network checks.
+                            // The ledger rechecks authority and the live lease before signing.
+                            if let final, let ledger = driver as? LedgerRoutineDriver, await ledger.stagesCompletion {
+                                try await ledger.complete(scope, lease: stepLease, step: stepKey, result: result, finalOutputs: final)
+                                return final
+                            }
                             try await verify()
                             let live = try await checkLease(stepLease, occurrence: occurrence)
                             latestLease = live

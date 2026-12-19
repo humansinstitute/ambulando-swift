@@ -515,7 +515,15 @@ extension RoutineEngineTests {
 }
 
 private actor LedgerFixture {
-    private let expiry = Date().addingTimeInterval(100)
+    private var expiry = Date().addingTimeInterval(100)
+    private var rejectCompletion = false
+    private(set) var renewals = 0
+    private var priorClaim: String?
+    func simulateLongRun() {
+        expiry = Date().addingTimeInterval(40)
+        rejectCompletion = true
+    }
+    func replaceLease() { claim = id() }
     let scope: RoutineAuthority
     let executor: String
     let occurrence = id()
@@ -552,6 +560,10 @@ private actor LedgerFixture {
             var intent = pins
             intent["action"] = completion != nil ? "complete" : claim != nil ? "claim" : "assign"
             intent["occurrence_id"] = occurrence
+            if let priorClaim, completion == nil {
+                intent["action"] = "renew"
+                intent["previous_id"] = priorClaim
+            }
             value = ["head": ["id": completion ?? claim ?? assignment, "intent": intent,
                 "expires_at": ISO8601DateFormatter().string(from: expiry)] as RoutineObject]
         case .deliver(let requested):
@@ -612,7 +624,20 @@ private actor LedgerFixture {
             let event = id()
             claim = event
             return Data(try routineJSON(["id":event]).utf8)
+        case .renew:
+            guard case .leased(let previous, _, _) = head, previous == claim else { throw RoutineError.staleVersion }
+            renewals += 1
+            priorClaim = claim
+            claim = id()
+            expiry = Date().addingTimeInterval(120)
+            throw URLError(.networkConnectionLost)
         case .complete(let digest):
+            guard case .leased(let previous, _, _) = head, previous == claim, completion == nil
+            else { throw RoutineError.staleVersion }
+            if rejectCompletion {
+                rejectCompletion = false
+                throw URLError(.notConnectedToInternet)
+            }
             let bytes = try XCTUnwrap(inline)
             XCTAssertEqual(SHA256Hex.of(bytes), digest)
             stored = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject
@@ -1340,6 +1365,122 @@ extension RoutineEngineTests {
         do { _ = try await journal.perform(id()) { throw RoutineError.profileUnavailable }; XCTFail() }
         catch { XCTAssertTrue(error.localizedDescription.contains("profile")) }
         XCTAssertEqual(try reopened.list().first?.state, "failed")
+    }
+
+    func testLegacySavedStepDoesNotProveFailureOrAuthorizeDelivery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let plan = try RoutinePlan(branchJoinDraft(), channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let journal = try AttemptJournal(root: root, scope: scope)
+        let answers = try RoutineAnswers(root: root, scope: scope)
+        let source = id(), occurrence = id()
+        try journal.begin(source)
+        try journal.update(source, "running", occurrence: occurrence)
+        try answers.save(.init(step: "ada", partial: false, text: "Saved", data: nil), occurrence: occurrence)
+        try journal.update(source, "failed", error: RoutineError.writeUnconfirmed)
+        XCTAssertEqual(try journal.list(readOnly: true).first?.state, "unconfirmed")
+        XCTAssertEqual(try journal.list().first?.state, "failed")
+        XCTAssertNil(try answers.status(occurrence))
+        let store = InMemorySecretStore()
+        let queue = DeliveryOutbox()
+        let pending = try await queue.pending(store)
+        XCTAssertTrue(pending.isEmpty)
+        let item = PendingDelivery(scope: scope, occurrence: occurrence, digest: SHA256Hex.of(Data("Saved".utf8)))
+        try await queue.enqueue(item, store: store)
+        let wrong = try makeScope(plan)
+        let ledger = RoutineLedger(scope: wrong, executorID: id(), query: { _ in
+            XCTFail("Different authority must never query the ledger")
+            throw RoutineError.unsupportedAuthority
+        }, transition: { _, _, _ in
+            XCTFail("Different authority must never sign a transition")
+            throw RoutineError.unsupportedAuthority
+        })
+        do {
+            try await queue.flush(item, ledger: ledger, store: store)
+            XCTFail("Expected authority mismatch")
+        } catch RoutineError.unsupportedAuthority {}
+        let remaining = try await queue.pending(store)
+        XCTAssertEqual(remaining, [item])
+    }
+
+    func testSavedInstructionPreviewRenewalAndPendingSync() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        for mode in ["private", "preview", "post", "replaced"] {
+            let scopeID = id()
+            let enabled = mode != "private"
+            let spec = RoutineDraft(base: nil, name: "Answer", summary: "Fixture", device: device, inputs: [],
+                outputs: ["result":"result.result"], steps: [
+                    .init(key: "result", title: "Answer", prompt: "Fixture", dependencies: [], permissions: [], inputs: [:])
+                ], manualTriggerExtra: ["scope_id": .string(scopeID), "channel_id": .string(channel),
+                    "post_to_chat": .bool(enabled), "output_step_id": .string("result")])
+            let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
+            let scope = try makeScope(plan, direct: true)
+            var launch = try RoutineLaunch(origin: scope.origin, service: scope.service, workspace: workspace,
+                app: scope.app, channel: channel, owner: scope.owner, executor: scope.executor, point: scope.installation,
+                fingerprint: scope.fingerprint, routine: plan.routine, binding: device, decision: scope.decision,
+                version: plan.version, grant: plan.version, digest: plan.digest(), creator: id(), reviewer: id(),
+                edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+            launch.trigger = "schedule"
+            XCTAssertEqual(try RoutineDelivery(launch, plan: plan).enabled, enabled)
+            launch.trigger = "manual"
+            launch.postToChat = mode != "preview"
+            let delivery = try RoutineDelivery(launch, plan: plan)
+            XCTAssertEqual(delivery.enabled, enabled && mode != "preview")
+            let server = LedgerFixture(scope, scopeID: scopeID)
+            await server.simulateLongRun()
+            let ledger = RoutineLedger(scope: scope, executorID: server.executor,
+                query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) })
+            let reviewer = Fixture(scope: scope)
+            let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) { _, _, _, _, _ in
+                for _ in 0..<100 {
+                    if await server.renewals > 0 { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                return RoutineResult(result: "Saved answer")
+            }
+            let store = InMemorySecretStore()
+            let answers = try RoutineAnswers(root: root, scope: scope)
+            let journal = try AttemptJournal(root: root, scope: scope)
+            await driver.configure(delivery: delivery, store: store, journal: journal, answers: answers)
+            let request = launch
+            do {
+                _ = try await journal.perform(request.source) {
+                    try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
+                        localDevice: device).run(edition: request.edition, occurrence: request.source, inputs: request.inputs)
+                }
+                XCTFail("Missing completion must stay pending")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("Sync unconfirmed"), error.localizedDescription) }
+            let occurrence = server.occurrence
+            XCTAssertEqual(try journal.list().first?.state, "pendingSync")
+            XCTAssertEqual(try answers.status(occurrence), .pendingSync)
+            XCTAssertEqual(try answers.load(occurrence).first?.text, "Saved answer")
+            let queue = DeliveryOutbox()
+            let pending = try await queue.pending(store)
+            let item = try XCTUnwrap(pending.first)
+            if mode == "replaced" { await server.replaceLease() }
+            do {
+                try await queue.flush(item, ledger: ledger, store: store, answers: answers)
+                XCTAssertFalse(delivery.enabled)
+            } catch {
+                if mode == "replaced" {
+                    XCTAssertEqual(try answers.status(occurrence), .pendingSync)
+                } else {
+                    XCTAssertEqual(try answers.status(occurrence), .pendingDelivery)
+                    let queued = try await queue.pending(store)
+                    let locator = try XCTUnwrap(queued.first)
+                    XCTAssertNil(locator.inline)
+                    try await queue.flush(locator, ledger: ledger, store: store, answers: answers)
+                    XCTAssertEqual(try answers.status(occurrence), .posted)
+                }
+            }
+            if !delivery.enabled { XCTAssertEqual(try answers.status(occurrence), .privateResult) }
+            let claims = await server.claims, renewals = await server.renewals, messages = await server.messages
+            XCTAssertEqual(claims, 1)
+            XCTAssertEqual(renewals, 1)
+            XCTAssertEqual(messages.count, mode == "post" ? 1 : 0)
+        }
     }
 
     func testRuntimeLinePreservesLargeSplitUnicodeFrame() throws {

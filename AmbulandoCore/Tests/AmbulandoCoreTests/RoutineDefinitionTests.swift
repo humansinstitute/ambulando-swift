@@ -180,6 +180,20 @@ final class RoutineDefinitionTests: XCTestCase {
     XCTAssertEqual(run.steps[1].errorCode, "cli_exit_2")
   }
 
+  func testFinalAnswerFollowsTerminalStepUnlessLegacyMappingsAreExplicit() {
+    var draft = RoutineDefinition.defaultNew()
+    draft.steps[0].stepKey = "result"
+    XCTAssertEqual(draft.effectiveOutputs(), ["result": "result.result"])
+    let other = draft.addAgentStep(agentNpub: "", after: [])
+    draft.outputStepID = other.stepKey
+    XCTAssertEqual(draft.effectiveOutputs(), ["result": other.stepKey + ".result"])
+    draft.hasExplicitOutputs = true
+    draft.outputs = ["brief": "result.result", "details": other.stepKey + ".data"]
+    XCTAssertEqual(draft.effectiveOutputs(), draft.outputs)
+    draft.outputs = [:]
+    XCTAssertTrue(draft.effectiveOutputs().isEmpty)
+  }
+
   func testMoveRequiresPinnedDestinationAndPausesSameRoutine() throws {
     let all = try fixture()
     let channel = try XCTUnwrap(all["channel_id"]?.text)

@@ -247,6 +247,8 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         renewing?.cancel()
     }
 
+    var stagesCompletion: Bool { delivery != nil && answers != nil && store != nil }
+
     func activeLease() -> RoutineAuthority.Head? { lease }
 
     private func sameOccurrence(_ candidate: RoutineAuthority.Head) -> Bool {
@@ -261,7 +263,13 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         guard !ended else { throw RoutineError.unsupportedAuthority }
         let review = try await authority()
         guard review.authority == ledger.scope else { throw RoutineError.unsupportedAuthority }
-        let head = try await ledger.head()
+        // A read spanning a renewal can see either head. Only compare
+        // a stable snapshot, still requiring an exact event match.
+        if let renewing { await renewing.value }
+        let before = lease
+        var head = try await ledger.head()
+        if let renewing { await renewing.value }
+        if lease != before { head = try await ledger.head() }
         if let lease {
             guard head == lease else { throw RoutineError.unsupportedAuthority }
         } else if case .ready = head {} else { throw RoutineError.unsupportedAuthority }
@@ -344,6 +352,8 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 }
                 guard !Task.isCancelled else { return }
                 await self.renewIfNeeded()
+                // Bound retry pressure when a renewal is refused or unavailable.
+                if delay == 0 { try? await Task.sleep(for: .seconds(2)) }
             }
         }
     }
@@ -363,16 +373,27 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         let currentLease = lease!
         let task = Task<Void, Never> { [ledger, authority] in
             do {
-                _ = try await authority()
+                guard try await authority().authority == ledger.scope,
+                      case .leased(let prior, _, _) = currentLease else { return }
                 let consent = RoutineConsent(scope: ledger.scope, operation: .renew, occurrence: occurrence)
-                let event = try await ledger.transition(consent, currentLease, nil)
-                let refreshed = try await ledger.head()
-                if case let .leased(previous, id, newExpires) = refreshed, id == occurrence,
-                   newExpires > expires,
-                   let reply = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
-                   reply["id"] as? String == previous {
-                    self.acceptRenewedLease(refreshed, expected: currentLease)
+                let event = try? await ledger.transition(consent, currentLease, nil)
+                try Task.checkCancellation()
+                try ledger.scope.checkBinding(await ledger.read(.binding), executorID: ledger.executorID)
+                let snapshot = try await ledger.read(.inspect)
+                let refreshed = try ledger.scope.inspect(snapshot)
+                guard case let .leased(previous, id, newExpires) = refreshed, id == occurrence,
+                      newExpires > expires, previous != prior else { return }
+                if let event {
+                    guard let reply = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
+                          reply["id"] as? String == previous else { return }
+                } else {
+                    // A lost acknowledgement is safe only for a verified direct successor.
+                    guard let head = snapshot["head"] as? RoutineObject,
+                          let intent = head["intent"] as? RoutineObject,
+                          intent["action"] as? String == "renew", intent["previous_id"] as? String == prior
+                    else { return }
                 }
+                self.acceptRenewedLease(refreshed, expected: currentLease)
             } catch {
                 // Leave lease untouched; subsequent verify/checkLease fails closed if expired.
             }
@@ -383,7 +404,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
     }
 
     private func acceptRenewedLease(_ refreshed: RoutineAuthority.Head, expected: RoutineAuthority.Head) {
-        guard !ended, lease == expected else { return }
+        guard lease == expected else { return }
         lease = refreshed
     }
 
@@ -434,7 +455,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
     private func commitTerminalResult(_ fields: RoutineObject, scope: RoutineAuthority,
                                       occurrence: String) async throws {
         await stopHeartbeat()
-        guard let liveLease = self.lease, case let .leased(_, active, _) = liveLease, active == occurrence
+        guard let liveLease = self.lease, case let .leased(previous, active, _) = liveLease, active == occurrence
         else { throw RoutineError.unsupportedAuthority }
         var fields = fields
         if let delivery {
@@ -484,10 +505,21 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 if inline.count <= 65536 { break }
             }
         }
-        guard inline.count <= 65536, try await ledger.head() == liveLease else { throw RoutineError.invalidResult }
+        guard inline.count <= 65536 else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
-        let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
         let item = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest)
+        if fields["state"] as? String == "succeeded", let store, let answers, let delivery {
+            let pending = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest,
+                                          inline: inline, previous: previous, post: delivery.enabled)
+            try answers.mark(occurrence, .pendingSync)
+            try await DeliveryOutbox.shared.enqueue(pending, store: store)
+            guard try await authority().authority == scope else { throw RoutineError.unsupportedAuthority }
+            try await DeliveryOutbox.shared.flush(pending, ledger: ledger, store: store,
+                                                   answers: answers, initial: true)
+            return
+        }
+        guard try await ledger.head() == liveLease else { throw RoutineError.unsupportedAuthority }
+        let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
         if delivery?.enabled == true {
             guard let store else { throw RoutineError.writeUnconfirmed }
             try await DeliveryOutbox.shared.enqueue(item, store: store)
@@ -532,7 +564,14 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             "outputs": try JSONSerialization.jsonObject(with: finalOutputs),
             "steps": stepMap,
         ]
-        try await commitTerminalResult(fields, scope: scope, occurrence: occurrence)
+        do {
+            try await commitTerminalResult(fields, scope: scope, occurrence: occurrence)
+        } catch {
+            guard answers != nil, delivery != nil else { throw error }
+            let failure = RoutineLaunchFailure(message: "Execution finished · Answer saved on this Mac · Sync unconfirmed. " + RoutineLaunchFailure.describe(error))
+            if let sourceID { try journal?.update(sourceID, "pendingSync", error: failure) }
+            throw failure
+        }
     }
 
     func fail(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,

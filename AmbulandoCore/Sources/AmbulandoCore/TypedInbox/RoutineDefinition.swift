@@ -831,14 +831,18 @@ public struct RoutineDefinition: Equatable, Sendable {
     set { manualTriggerConfig["output_step_id"] = newValue.isEmpty ? nil : .string(newValue) }
   }
 
+  public var finalAnswerStep: String? {
+    let keys = terminalKeys
+    if keys.count == 1 { return keys.first }
+    return keys.contains(outputStepID) ? outputStepID : nil
+  }
+
   public func effectiveOutputs() -> [String: String] {
     if hasExplicitOutputs { return outputs }
     let referencedAsDep = Set(steps.flatMap(\.dependsOn))
     let leaves = steps.filter { !referencedAsDep.contains($0.stepKey) }
     let targets = leaves.isEmpty ? steps : leaves
-    if targets.count == 1, let only = targets.first {
-      return ["result": "\(only.stepKey).result"]
-    }
+    if let finalAnswerStep { return ["result": finalAnswerStep + ".result"] }
     var map: [String: String] = [:]
     for step in targets {
       let key = Self.sanitizeIdentifier("\(step.stepKey)_result", fallback: "result")

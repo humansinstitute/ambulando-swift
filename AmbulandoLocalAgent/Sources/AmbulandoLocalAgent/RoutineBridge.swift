@@ -91,6 +91,8 @@ public struct RoutineLaunch: Codable, Sendable {
 }
 
 struct RoutineFrame: Codable {
+    var retryBoundary: [String]?
+    var retryOccurrence: String?
     var scheduleKey: String?
     var enable: Bool?
     var fingerprintOnly: Bool?
@@ -196,6 +198,18 @@ extension LocalAgentRegistry {
 
     private func handleRoutine(_ frame: RoutineFrame, desktop: Bool, pipe: RoutinePipe) async throws -> Data {
         if desktop {
+            if let boundary = frame.retryBoundary, let occurrence = frame.retryOccurrence {
+                let items = try await DeliveryOutbox.shared.pending(secretStore).filter {
+                    let s = $0.scope
+                    return $0.occurrence == occurrence &&
+                        [s.origin, s.service, s.workspace, s.app, s.owner, s.channel, s.routine, s.edition] == boundary
+                }
+                guard items.count == 1, let item = items.first else {
+                    throw RoutineLaunchFailure(message: "No matching queued result. Refresh Recent Runs.")
+                }
+                try await retryDelivery(item)
+                return Data([1])
+            }
             if let key = frame.scheduleKey, frame.enable != true {
                 return try updateSchedule(key: key, enable: frame.enable, request: nil)
             }
@@ -291,14 +305,31 @@ extension LocalAgentRegistry {
         return (engine, binding, device, current, ledger)
     }
 
+    private func retryDelivery(_ item: PendingDelivery) async throws {
+        let scope = item.scope
+        // Legacy installations need a live desktop signer to complete. They
+        // may still recover delivery from a verified server receipt.
+        let canComplete = item.inline != nil && scope.suite == RoutineMachine.suite
+        let (engine, binding, device, current, ledger) = try await connectLedger(
+            scope, pipe: nil, deliveryOnly: !canComplete)
+        if canComplete {
+            let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
+            try RoutineLaunch.requireActive(state)
+            guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
+            else { throw RoutineError.unsupportedAuthority }
+        }
+        let answers = try RoutineAnswers(root: hostRoot, scope: scope)
+        try await DeliveryOutbox.shared.flush(item, ledger: ledger, store: secretStore,
+                                             answers: item.post == nil ? nil : answers)
+    }
+
     func retryDeliveries() async {
         while !Task.isCancelled {
             if let items = try? await DeliveryOutbox.shared.pending(secretStore) {
                 for item in items {
                     guard !Task.isCancelled else { return }
                     do {
-                        let ledger = try await connectLedger(item.scope, pipe: nil, deliveryOnly: true).4
-                        try await DeliveryOutbox.shared.flush(item, ledger: ledger, store: secretStore)
+                        try await retryDelivery(item)
                     } catch { continue }
                 }
             }
@@ -454,6 +485,11 @@ public enum AgentRoutineSetup {
         return try await withTaskCancellationHandler {
             try await worker.value
         } onCancel: { connection.cancel() }
+    }
+
+    public static func retryDelivery(boundary: [String], occurrence: String) async throws {
+        guard try await exchange(.init(retryBoundary: boundary, retryOccurrence: occurrence)) == Data([1])
+        else { throw RoutineError.writeUnconfirmed }
     }
 
     public static func scheduleKey(origin: String, service: String, workspace: String, app: String,

@@ -43,6 +43,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         func respond(_ request: URLRequest) throws -> (Int, Any) {
             let signature = try decodeAuthorization(request)
             let url = try XCTUnwrap(request.url)
+            if url.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
             if url.path.hasSuffix("/encryption/state") {
                 return (200, ["workspace_id": workspace, "mode": "standard"])
             }

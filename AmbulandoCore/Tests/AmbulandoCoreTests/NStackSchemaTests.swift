@@ -144,6 +144,7 @@ extension NStackSchemaTests {
         for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] {
             let transport = StubTransport { request in
                 let signature = try decodeAuthorization(request)
+                if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
                 if let data = request.httpBody {
                     XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(data)]))
                     let body = try CoreJSON.parse(data)
@@ -176,7 +177,8 @@ extension NStackSchemaTests {
                 XCTAssertEqual(mode, "success")
             } catch is RoutinesSchema.Failure { XCTAssertNotEqual(mode, "success") }
             let count = ["changedBase": 1, "collision": 2, "wrongDigest": 2, "wrongApproval": 4][mode] ?? 5
-            XCTAssertEqual(transport.recorded.compactMap(\.httpMethod), Array(["GET", "PUT", "GET", "POST", "GET"].prefix(count)), mode)
+            let schemaRequests = transport.recorded.filter { $0.url?.lastPathComponent != "sync-encryption" }
+            XCTAssertEqual(schemaRequests.compactMap(\.httpMethod), Array(["GET", "PUT", "GET", "POST", "GET"].prefix(count)), mode)
         }
     }
 }

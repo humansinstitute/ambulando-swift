@@ -74,7 +74,7 @@ remain in history. No local schedule change revokes a server binding.
    Saving a draft skips assignment. Editing keeps the existing state and
    moving channels pauses the routine. Use **Enable Routine** with care
    because existing installed schedules can resume.
-3. Saving an active version for this Mac or confirming **Test Run** checks
+3. Saving an active version for this Mac or confirming **Run** checks
    the exact assignment. If none exists, Ambulando requests the initial
    assignment with channel management permission and verifies the result.
    A cancelled or different assignment requires **Technical details → Review assignment**.
@@ -82,10 +82,11 @@ remain in history. No local schedule change revokes a server binding.
    requires a new version. Neither saving nor testing installs a schedule.
    A 404 can indicate missing permission or an older server without direct
    assignment support. Have the administrator check both before retrying.
-4. Choose **Test Run** on the selected Mac. Fill each named field if shown.
-   A version with no inputs needs no typing. **Run now** executes real steps. Posting to chat
-   is off for each test. To post, select the test toggle and confirm **Run and
-   post**. The Routine's history
+4. Choose **Run** on the selected Mac and fill any required fields.
+   Confirm **Run privately** or **Run & post** according to the saved destination.
+   **Preview** runs real steps with real agent and folder access. It never posts
+   the result. Channel readers can still see inputs and results in run history.
+   The Routine's history
    lists every step with its agent, final reply or error. A failed step is
    recorded with `failed_step`, `error` and `error_code`; later joins do not
    start. Confirm the results again after reopening.
@@ -135,8 +136,15 @@ A server without move support can reject this save.
 
 ## Results and delivery
 
-**Post scheduled results to this channel** defaults on. For parallel branches
-choose a terminal step under **Final result**. The assigned host uses only
+Under **When finished**, choose **Keep private** or a channel. New Mac
+Routines start private. Choosing a channel also selects the Routine's own
+channel. Review the move warning before changing an existing assignment.
+The saved choice governs scheduled runs and **Run & post**. Older editions
+without a saved choice keep their existing schedule behaviour and manual
+runs stay private. A single final step supplies its answer automatically.
+For parallel branches choose a final step. The builder maps the output
+`result` to `<step_key>.result` (for example `result.result`) and retains
+existing custom output mappings. The assigned host uses only
 the selected agent's final reply or function result. Failed and empty runs
 have short fallback messages. When the reply exceeds the single 8,000-byte
 chat post, the post directs readers to the run. Open **Run** or **See Run** for the exact execution.
@@ -146,7 +154,16 @@ These references do not grant permission.
 The host records local attempts and retries pending delivery by occurrence
 without running the steps again. A completed execution does not confirm chat
 delivery. Delivery requires a compatible server and access to the original
-destination. Signed inline history accepts 65,536 bytes. If the full record
+destination. **Retry saved result sync** checks for an existing signed
+completion first. A missing completion can be submitted only with the
+original live lease, matching binding and an available signer. A legacy
+desktop-only key cannot sign in the background. **Retry delivery only**
+uses the verified completion and the original occurrence, which the server
+uses to deduplicate a lost acknowledgement. Neither retry runs the agent
+or its tools. A local answer by itself cannot authorize a new post.
+An expired or replaced lease with no completion requires reconciliation.
+
+Signed inline history accepts 65,536 bytes. If the full record
 does not fit, the signed receipt includes step status and a notice identifying
 the execution Mac as the place to read the answers.
 

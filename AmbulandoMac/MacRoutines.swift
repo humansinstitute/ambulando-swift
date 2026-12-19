@@ -6,21 +6,60 @@ import SwiftUI
 private struct LocalRoutineOutput: View {
   let boundary: WorkspaceBoundary
   let service, channel: String
-  let run: RoutineLedgerRun
+  let routine, version, occurrence: String
+  var rawResult: String?
   @State private var answers = [SavedRoutineAnswer]()
   @State private var message = ""
+  @State private var sync: RoutineSyncStatus?
+  @State private var retrying = false
+  private var partition: [String] {
+    [boundary.origin, service, boundary.workspaceId, boundary.appNpub, boundary.signerNpub, channel, routine, version]
+  }
+
+  private func refresh() async {
+    do { sync = try await AgentRoutineSetup.syncStatus(boundary: partition, occurrence: occurrence) }
+    catch { message = "Local sync status unavailable." }
+  }
 
   var body: some View {
     VStack(alignment: .leading) {
-      if let raw = run.rawResultJSON, let notice = try? CoreJSON.parse(Data(raw.utf8))["local_output"]?.text {
+      if let rawResult, let notice = try? CoreJSON.parse(Data(rawResult.utf8))["local_output"]?.text {
         Text(verbatim: notice).font(.callout)
+      }
+      switch sync {
+      case .pendingSync:
+        Text("Execution finished · Answer saved on this Mac · Sync pending")
+      case .pendingDelivery:
+        Text("Answer saved and synced · Channel delivery unconfirmed")
+      case .posted:
+        Text("Answer saved and synced · Channel post confirmed")
+      case .privateResult:
+        Text("Answer saved and synced · No chat post requested")
+      case nil:
+        if let rawResult, let result = try? CoreJSON.parse(Data(rawResult.utf8)), result["post_to_chat"] == .bool(true) {
+          Text("Channel delivery unconfirmed on this Mac")
+        }
+      }
+      if sync == .pendingSync || sync == .pendingDelivery {
+        Button(sync == .pendingSync ? "Retry saved result sync" : "Retry delivery only") {
+          retrying = true
+          Task {
+            defer { retrying = false }
+            do {
+              try await AgentRoutineSetup.retryDelivery(boundary: partition, occurrence: occurrence)
+              message = ""
+            } catch { message = error.localizedDescription }
+            await refresh()
+          }
+        }.disabled(retrying)
+        Text("Uses the original destination and permissions. No steps run again.").font(.caption)
       }
       Button("Show saved answers on this Mac") {
         Task {
           do {
             answers = try await AgentRoutineSetup.savedAnswers(origin: boundary.origin, service: service,
               workspace: boundary.workspaceId, app: boundary.appNpub, owner: boundary.signerNpub,
-              channel: channel, routine: run.subjectId, version: run.versionId, occurrence: run.occurrenceId)
+              channel: channel, routine: routine, version: version, occurrence: occurrence)
             message = answers.isEmpty ? "No saved answers for this run on this Mac." : ""
           } catch { message = "Could not read saved answers on this Mac." }
         }
@@ -35,6 +74,12 @@ private struct LocalRoutineOutput: View {
           }
         }
       }
+    }
+    .task {
+      repeat {
+        await refresh()
+        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+      } while !Task.isCancelled && (sync == .pendingSync || sync == .pendingDelivery || rawResult == nil)
     }
   }
 }
@@ -465,15 +510,20 @@ private struct RoutineBrowser: View {
                          proposal: RoutineProposal?) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Label(run.displayState, systemImage: "clock").foregroundStyle(Color.accentColor)
+        Label(attempt?.state == "unconfirmed" ? "Outcome unconfirmed" : run.displayState, systemImage: "clock").foregroundStyle(Color.accentColor)
         Text(verbatim: name).bold()
         Spacer()
-        if let date = ChatTime.date(run.recordedAt), date <= Date() {
+        if attempt?.state != "pendingSync", attempt?.state != "unconfirmed", let date = ChatTime.date(run.recordedAt), date <= Date() {
           Text("Elapsed")
           Text(date, style: .timer).monospacedDigit().fixedSize()
         }
       }.font(.headline)
-      if let sessions = attempt?.sessions, attempt?.state == "running", !sessions.isEmpty {
+      if attempt?.state == "unconfirmed" {
+        Text("Step output saved on this Mac. No confirmed outcome in run history.")
+        if let error = attempt?.error { Text(verbatim: error).font(.caption) }
+      } else if attempt?.state == "pendingSync" {
+        if let error = attempt?.error { Text(verbatim: error).font(.caption) }
+      } else if let sessions = attempt?.sessions, attempt?.state == "running", !sessions.isEmpty {
         ForEach(sessions, id: \.job) { session in
           Text(verbatim: session.step + " · " + agentName(session.agent)).bold()
           Text(activityLabel(session.activity))
@@ -489,6 +539,12 @@ private struct RoutineBrowser: View {
           Text(verbatim: "Plan · " + first.stepKey + agent + (steps.count > 1 ? " and " + String(steps.count - 1) + " more" : ""))
         }
         Text("No live step or prompt confirmation available.").foregroundStyle(.secondary)
+      }
+      if let proposal, let boundary = model.selectedWorkspaceBoundary,
+         let service = model.connection?.towerNpub, model.fixture == nil {
+        LocalRoutineOutput(boundary: boundary, service: service, channel: proposal.channel,
+          routine: run.subjectId, version: run.versionId, occurrence: run.occurrenceId)
+          .id([boundary.id, service, proposal.channel, run.subjectId, run.versionId, run.occurrenceId])
       }
       Text("Occurrence " + run.occurrenceId).font(.caption.monospaced()).foregroundStyle(.secondary)
     }
@@ -533,7 +589,8 @@ private struct RoutineBrowser: View {
         }
         if let channel, let boundary = model.selectedWorkspaceBoundary,
           let service = model.connection?.towerNpub, model.fixture == nil {
-          LocalRoutineOutput(boundary: boundary, service: service, channel: channel, run: parsed)
+          LocalRoutineOutput(boundary: boundary, service: service, channel: channel, routine: parsed.subjectId,
+            version: parsed.versionId, occurrence: parsed.occurrenceId, rawResult: parsed.rawResultJSON)
             .id([boundary.id, service, channel, parsed.subjectId, parsed.versionId, parsed.occurrenceId])
         }
         if !parsed.steps.isEmpty {
@@ -649,6 +706,11 @@ private struct RoutineBrowser: View {
               Label(historical ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : error,
                     systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
             }
+            if let occurrence = attempt.occurrenceID, let boundary = model.selectedWorkspaceBoundary,
+               let service = model.connection?.towerNpub, model.fixture == nil {
+              LocalRoutineOutput(boundary: boundary, service: service, channel: proposal.channel,
+                routine: proposal.payload.label("routine_id"), version: version, occurrence: occurrence)
+            }
             DisclosureGroup("Technical details") {
               Text("Source " + attempt.source)
               if let id = attempt.occurrenceID { Text("Run " + id) }
@@ -658,7 +720,7 @@ private struct RoutineBrowser: View {
         } label: {
             HStack {
               Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
-              Text(blocked ? "Did not start" : attempt.state.capitalized)
+              Text(blocked ? "Did not start" : attempt.state == "pendingSync" ? "Sync pending" : attempt.state.capitalized)
                 .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Color.secondary.opacity(0.12), in: Capsule())
               Spacer()
@@ -675,7 +737,7 @@ private struct RoutineBrowser: View {
     let proposal: RoutineProposal?
     let attempt: RoutineAttempt?
     var id: String { channel + run.occurrenceId + run.state }
-    var active: Bool { !run.isFailed && ["claimed", "admitted"].contains(run.state) }
+    var active: Bool { attempt?.state != "completed" && !run.isFailed && ["claimed", "admitted"].contains(run.state) }
   }
 
   private func historyRows(_ data: RoutineLibrary, filter: String?) -> [HistoryRow] {
@@ -757,7 +819,7 @@ private struct RoutineBrowser: View {
         .accessibilityIdentifier("routines.new")
         Button("Manage Routine Devices") { select(.devices) }
       }
-      Text("Build Routines visually or ask an agent via CLI. Test Run prepares an unassigned version on its selected Mac.")
+      Text("Build Routines visually or ask an agent via CLI. Run prepares an unassigned version on its selected Mac.")
         .font(.callout).foregroundStyle(.secondary)
     }
     if recent {
@@ -1499,7 +1561,7 @@ enum MacRoutineExecution {
     case "lease_expired": return "The previous lease expired without completion. Check Recent Runs for effects, then review the assignment."
     case "lease_present", "live_lease": return "A run holds or held a lease. Check Recent Runs and wait for completion before reviewing the assignment."
     case "assignment_cancelled": return "Assignment cancelled. Open Technical details to review it before restoring."
-    case "assignment_unavailable": return "No matching assignment. Use Test Run to prepare an unassigned version. Open Technical details to review an existing assignment."
+    case "assignment_unavailable": return "No matching assignment. Use Run to prepare an unassigned version. Open Technical details to review an existing assignment."
     case "legacy_assignment_unavailable": return "The original approval could not be verified. Ask a channel manager to review the assignment."
     case "routine_scope_mismatch": return "The saved scope or channel no longer matches. Check the routine in Edit Routine."
     case "child_unavailable": return "A linked routine is unavailable. Check the linked version and its channel."
@@ -1551,7 +1613,7 @@ enum MacRoutineExecution {
       else { throw FreshCoreError("routine_scope_mismatch") }
       request.scopeID = channel.scopeId
       request.postToChat = depth == 0 && (scheduleKey != nil ? definition.postScheduledResults : postToChat)
-      request.outputStepID = definition.terminalKeys.count == 1 ? definition.terminalKeys.first : definition.manualTriggerConfig["output_step_id"]?.text
+      request.outputStepID = definition.finalAnswerStep
       if request.postToChat == true && !definition.terminalKeys.contains(request.outputStepID ?? "") {
         throw FreshCoreError("choose_final_step")
       }
@@ -1611,7 +1673,14 @@ private struct RoutineRunPanel: View {
   @State private var running = false
   @State private var working = false
   @State private var status = ""
-  @State private var postToChat = false
+  private var destination: String? {
+    guard let definition = try? RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel),
+      definition.manualTriggerConfig["post_to_chat"] == .bool(true),
+      let channel = model.navigation.value.groups.flatMap(\.channels).first(where: {
+        $0.id == proposal.channel && $0.workspaceId == model.selectedWorkspaceBoundary?.workspaceId
+      }) else { return nil }
+    return model.navigation.value.label(channel)
+  }
   private var launchKey: String { (model.selectedWorkspaceBoundary?.id ?? "") + proposal.version }
   private var launches: RoutineLaunchState { .shared }
   @State private var watch = false
@@ -1685,7 +1754,7 @@ private struct RoutineRunPanel: View {
       }
     }
     HStack {
-      Button("Test Run…") {
+      Button("Run…") {
         do { _ = try schema.encode(values); status = ""; running = true }
         catch { status = (error as? FreshCoreError)?.code ?? error.localizedDescription }
       }.disabled(launches.active.contains(launchKey) || running)
@@ -1700,12 +1769,19 @@ private struct RoutineRunPanel: View {
       Text("Run v" + proposal.payload.label("version_no") + " once with real agent and folder access? If unassigned, this version will be assigned to this Mac. Schedules stay unchanged.")
         .fixedSize(horizontal: false, vertical: true)
       Text("Channel readers can see inputs and results in run history.").font(.callout)
-      Toggle("Also post the result to chat", isOn: $postToChat)
-        .accessibilityIdentifier("routine.test.post")
+      if let destination {
+        Text("Scheduled runs and Run & post send the final answer to " + destination + ". Preview runs all steps without posting the result.")
+      } else {
+        Text("Run privately without a chat post. Preview also runs all steps.")
+      }
       HStack {
-        Button(postToChat ? "Run and post" : "Run now") { running = false; execute(false) }
-          .buttonStyle(.borderedProminent).accessibilityIdentifier("routine.confirmRun")
-        Button("Cancel") { running = false; postToChat = false }
+        Button(destination == nil ? "Run privately" : "Run & post") {
+          running = false
+          execute(false, post: destination != nil)
+        }.buttonStyle(.borderedProminent).accessibilityIdentifier("routine.confirmRun")
+        Button("Preview") { running = false; execute(false) }
+          .accessibilityIdentifier("routine.preview")
+        Button("Cancel") { running = false }
       }
     }
   }
@@ -1847,7 +1923,7 @@ private struct RoutineRunPanel: View {
     }.disabled(working)
   }
 
-  private func execute(_ assign: Bool) {
+  private func execute(_ assign: Bool, post: Bool = false) {
     let key = launchKey
     guard !working, !launches.active.contains(key) else { return }
     guard let scope = model.selectedWorkspaceBoundary,
@@ -1855,12 +1931,10 @@ private struct RoutineRunPanel: View {
     else { status = "Workspace unavailable. Sign in and reopen Routines."; return }
     working = true
     let source = UUID().uuidString.lowercased()
-    let post = postToChat
     let data: Data
     do { data = assign ? Data() : try RoutineTestInputs(payload: proposal.payload).encode(values) }
     catch { working = false; status = (error as? FreshCoreError)?.code ?? error.localizedDescription; return }
     if !assign {
-      postToChat = false
       launches.active.insert(key)
       launches.messages[key] = "Checking this version and its assignment…"
     }
@@ -1885,7 +1959,7 @@ private struct RoutineRunPanel: View {
         try await launch()
         #endif
         if assign { status = "Assignment verified."; launches.messages[key] = nil }
-        else { launches.messages[key] = "Completed · See run history below." }
+        else { launches.messages[key] = "Execution completed · Check delivery in run history." }
       } catch {
         if assign {
           status = MacRoutineExecution.message(error)

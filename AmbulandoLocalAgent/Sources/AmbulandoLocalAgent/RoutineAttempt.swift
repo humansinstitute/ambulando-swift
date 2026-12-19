@@ -63,7 +63,22 @@ public struct SavedRoutineAnswer: Codable, Sendable, Identifiable {
     public let data: Data?
 }
 
+public enum RoutineSyncStatus: String, Sendable {
+    case pendingSync, pendingDelivery, posted, privateResult
+}
+
 struct RoutineAnswers: Sendable {
+    func mark(_ occurrence: String, _ status: RoutineSyncStatus) throws {
+        let url = try folder(occurrence).appendingPathExtension("status")
+        try Data(status.rawValue.utf8).write(to: url, options: .atomic)
+    }
+
+    func status(_ occurrence: String) throws -> RoutineSyncStatus? {
+        let url = try folder(occurrence).appendingPathExtension("status")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try RoutineSyncStatus(rawValue: String(contentsOf: url, encoding: .utf8))
+    }
+
     let directory: URL
 
     init(root: URL, scope: RoutineAuthority) throws {
@@ -75,6 +90,12 @@ struct RoutineAnswers: Sendable {
     private func folder(_ occurrence: String) throws -> URL {
         guard isLowercaseUUID(occurrence) else { throw RoutineError.invalidMapping }
         return directory.appendingPathComponent("answers").appendingPathComponent(occurrence)
+    }
+
+    func hasSavedStep(_ occurrence: String) throws -> Bool {
+        let url = try folder(occurrence)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        return try FileManager.default.contentsOfDirectory(atPath: url.path).contains { $0.count == 64 }
     }
 
     func save(_ answer: SavedRoutineAnswer, occurrence: String) throws {
@@ -95,6 +116,11 @@ struct RoutineAnswers: Sendable {
 }
 
 extension AgentRoutineSetup {
+    public static func syncStatus(boundary: [String], occurrence: String) async throws -> RoutineSyncStatus? {
+        let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary)
+        return try RoutineAnswers(directory: journal.directory).status(occurrence)
+    }
+
     public static func savedAnswers(origin: String, service: String, workspace: String, app: String,
                                     owner: String, channel: String, routine: String, version: String,
                                     occurrence: String) async throws -> [SavedRoutineAnswer] {
@@ -158,6 +184,19 @@ struct AttemptJournal: Sendable {
                     if !readOnly {
                         row.updatedAt = Date()
                         try JSONEncoder().encode(row).write(to: url, options: .atomic)
+                    }
+                }
+                // Older hosts collapsed sync errors into "failed". A saved
+                // step alone proves neither a complete run nor a failed one.
+                if readOnly, let occurrence = row.occurrenceID, ["failed", "pendingSync"].contains(row.state) {
+                    let answers = RoutineAnswers(directory: directory)
+                    switch try answers.status(occurrence) {
+                    case .pendingSync: row.state = "pendingSync"
+                    case .pendingDelivery, .posted, .privateResult:
+                        row.state = "completed"
+                        row.error = nil
+                    case nil:
+                        if try answers.hasSavedStep(occurrence) { row.state = "unconfirmed" }
                     }
                 }
                 return row
