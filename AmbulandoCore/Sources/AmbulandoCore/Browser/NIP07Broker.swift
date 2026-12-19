@@ -146,6 +146,9 @@ public enum NIP07Decision: Equatable, Sendable {
     /// `remember` explicitly saves only this origin/account/operation (and signing kind).
     case allow(remember: Bool)
     case deny(remember: Bool)
+    case allowHour
+    /// Wake a queued request without giving it an independent approval.
+    case reevaluate
 }
 
 /// What a request is answered with.
@@ -173,6 +176,14 @@ public final class NIP07Broker {
     public var onChange: (() -> Void)?
 
     public private(set) var grants: Set<String>
+    // Never persisted. A wall clock adjustment cannot extend the continuous deadline.
+    public struct Window {
+        public let end: Date
+        private let deadline = ContinuousClock.now.advanced(by: .seconds(3600))
+        public func active(at date: Date) -> Bool { date < end && ContinuousClock.now < deadline }
+    }
+    public private(set) var windows: [String: Window] = [:]
+    private var pendingGrants: [UUID: String] = [:]
     private let persistGrants: (Set<String>) -> Void
     private var authorizationEpoch: UInt64 = 0
     private var originEpochs: [String: UInt64] = [:]
@@ -223,21 +234,10 @@ public final class NIP07Broker {
         do {
             let own = try await publicKey()
             let grant = Self.operationGrant(context.origin, own, "getPublicKey")
-            var remember = false
-            if !grants.contains(grant) {
-                switch await ask(.connect, context: context, isCurrent: isCurrent, account: own) {
-                case .failure(let error): return .failure(error)
-                case .success(.deny(let remember)):
-                    if remember { setSite(context.origin, .denied) }
-                    return .failure(.denied)
-                case .success(.allow(let value)): remember = value
-                }
-            }
-            guard try await publicKey() == own else { return .failure(.accountChanged) }
+            if let error = await authorize(.connect, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
             guard !locked else { return .failure(.locked) }
             guard isCurrent() else { return .failure(.pageChanged) }
             guard authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
-            if remember { saveGrant(grant, origin: context.origin) }
             return .success(.publicKey(own))
         } catch { return .failure(locked ? .locked : .invalid("no identity")) }
     }
@@ -251,23 +251,12 @@ public final class NIP07Broker {
         do { own = try await publicKey() } catch { return .failure(locked ? .locked : .invalid("no identity")) }
         if let requested, requested != own { return .failure(.invalid("the event's pubkey is not this identity")) }
         let grant = Self.operationGrant(context.origin, own, "signEvent:\(template.kind)")
-        var rememberGrant = false
-        if !grants.contains(grant) {
-            switch await ask(.sign(template), context: context, isCurrent: isCurrent, account: own) {
-            case .failure(let error): return .failure(error)
-            case .success(.deny): return .failure(.denied)
-            case .success(.allow(let remember)):
-                rememberGrant = remember
-            }
-        }
-        // Re-checked after the user answered: a lock or a navigation in the meantime wins over the approval.
+        if let error = await authorize(.sign(template), grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
         guard !locked else { return .failure(.locked) }
         guard isCurrent() else { return .failure(.pageChanged) }
         do {
-            guard try await publicKey() == own else { return .failure(.accountChanged) }
             guard !locked, authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
             guard isCurrent() else { return .failure(.pageChanged) }
-            if rememberGrant { saveGrant(grant, origin: context.origin) }
             let event: NostrEvent
             if let accountSigner { event = try await accountSigner(template, own) }
             else { event = try await signer(template) }
@@ -302,25 +291,15 @@ public final class NIP07Broker {
         case .decrypt(let peer, let payload): kind = .decrypt(peer: peer, isSelf: isSelf, bytes: payload.utf8.count); method = "nip44.decrypt"
         }
         let grant = Self.operationGrant(context.origin, own, method)
-        var rememberGrant = false
-        if !grants.contains(grant) {
-            switch await ask(kind, context: context, isCurrent: isCurrent, account: own) {
-            case .failure(let error): return .failure(error)
-            case .success(.deny): return .failure(.denied)
-            case .success(.allow(let remember)):
-                rememberGrant = remember
-            }
-        }
+        if let error = await authorize(kind, grant, context, own, isCurrent, epoch: epoch, revision: originEpoch) { return .failure(error) }
         guard !locked else { return .failure(.locked) }
         guard isCurrent() else { return .failure(.pageChanged) }
         guard sites[context.origin] != .denied else { return .failure(.denied) }
         do {
-            guard try await publicKey() == own else { return .failure(.accountChanged) }
             guard !locked else { return .failure(.locked) }
             guard isCurrent() else { return .failure(.pageChanged) }
             guard sites[context.origin] != .denied,
                   authorizationEpoch == epoch, originEpochs[context.origin, default: 0] == originEpoch else { return .failure(.denied) }
-            if rememberGrant { saveGrant(grant, origin: context.origin) }
             let result = try await cipher(operation, own)
             // Both identity lookup and the cipher suspend. Never deliver output after revocation or account change.
             guard try await publicKey() == own else { return .failure(.accountChanged) }
@@ -341,23 +320,55 @@ public final class NIP07Broker {
         return false
     }
 
-    /// `account`: the public key the request was made for; if the active key differs when the sheet is built, the call fails.
-    private func ask(_ kind: NIP07Prompt.Kind, context: NIP07Context, isCurrent: @escaping @MainActor () -> Bool, account: String? = nil) async -> Result<NIP07Decision, NIP07Error> {
-        guard prompts.filter({ $0.context.tabId == context.tabId }).count < Self.maxPromptsPerTab else { return .failure(.busy) }
-        let shown = try? await publicKey()
-        if let account, shown != account { return .failure(locked ? .locked : .accountChanged) }
-        let npub = shown.flatMap(NostrKeys.npub(publicKeyHex:))
-        // The key read above suspends; the page or lock may have changed meanwhile.
-        guard !locked else { return .failure(.locked) }
-        guard isCurrent() else { return .failure(.pageChanged) }
-        let prompt = NIP07Prompt(id: UUID(), context: context, kind: kind, npub: npub)
+    private func authorize(_ kind: NIP07Prompt.Kind, _ grant: String, _ context: NIP07Context,
+                           _ account: String, _ isCurrent: @MainActor () -> Bool,
+                           epoch: UInt64, revision: UInt64) async -> NIP07Error? {
+        let origin = context.origin
+        let windowKey = Self.operationGrant(origin, account, "*")
+        func covered() -> Bool { grants.contains(grant) || windows[windowKey]?.active(at: now()) == true }
+        guard (try? await publicKey()) == account else { return locked ? .locked : .accountChanged }
+        guard !locked else { return .locked }
+        guard isCurrent() else { return .pageChanged }
+        guard epoch == authorizationEpoch, revision == originEpochs[origin, default: 0] else { return .denied }
+        if covered() { return nil }
+        guard prompts.filter({ $0.context.tabId == context.tabId }).count < Self.maxPromptsPerTab else { return .busy }
+        let prompt = NIP07Prompt(id: UUID(), context: context, kind: kind, npub: NostrKeys.npub(publicKeyHex: account))
         let decision: NIP07Decision? = await withCheckedContinuation { continuation in
+            pendingGrants[prompt.id] = grant
             waiters[prompt.id] = continuation
             prompts.append(prompt)
             onChange?()
         }
-        guard let decision else { return .failure(locked ? .locked : (isCurrent() ? .closed : .pageChanged)) }
-        return .success(decision)
+        guard let decision else { return locked ? .locked : (isCurrent() ? .closed : .pageChanged) }
+        if case .deny(let remember) = decision {
+            if remember, kind == .connect { setSite(origin, .denied) }
+            return .denied
+        }
+        guard (try? await publicKey()) == account else { return locked ? .locked : .accountChanged }
+        guard !locked else { return .locked }
+        guard isCurrent() else { return .pageChanged }
+        guard epoch == authorizationEpoch, revision == originEpochs[origin, default: 0] else { return .denied }
+        switch decision {
+        case .allow(remember: true): saveGrant(grant, origin: origin)
+        case .allowHour:
+            guard origin.hasPrefix("local://") else { return .denied }
+            if windows[windowKey]?.active(at: now()) != true {
+                windows[windowKey] = Window(end: now().addingTimeInterval(3600))
+                onChange?()
+            }
+        case .reevaluate: return covered() ? nil : .denied
+        case .allow(remember: false): return nil
+        case .deny: return .denied
+        }
+        // Resolve only queued calls for the same verified installation and account.
+        if origin.hasPrefix("local://") {
+            for item in prompts {
+                guard let key = pendingGrants[item.id],
+                      key == grant || (decision == .allowHour && key.hasPrefix(origin + "|" + account + "|")) else { continue }
+                finish(item.id, .reevaluate)
+            }
+        }
+        return nil
     }
 
     /// The user's answer to `prompt` (from the sheet).
@@ -377,6 +388,7 @@ public final class NIP07Broker {
         guard value != locked else { return }
         locked = value
         if value {
+            windows.removeAll()
             authorizationEpoch &+= 1
             cancel { _ in true }
         }
@@ -386,8 +398,10 @@ public final class NIP07Broker {
     /// Account transitions invalidate requests even if the user switches back before an await resumes.
     /// Stored grants remain isolated by account.
     public func accountChanged() {
+        windows.removeAll()
         authorizationEpoch &+= 1
         cancel { _ in true }
+        onChange?()
     }
 
     /// Revoke one account/operation, invalidating in-flight work for that site.
@@ -403,6 +417,7 @@ public final class NIP07Broker {
     /// Settings › browser: forget what was decided for `origin`.
     public func forget(_ origin: String) {
         originEpochs[origin, default: 0] &+= 1
+        windows = windows.filter { !$0.key.hasPrefix(origin + "|") }
         grants = grants.filter { !$0.hasPrefix(origin + "|") }
         persistGrants(grants)
         cancel { $0.context.origin == origin }
@@ -412,6 +427,7 @@ public final class NIP07Broker {
     /// Identity removed or disconnected: nothing a site was allowed survives.
     public func reset() {
         authorizationEpoch &+= 1
+        windows.removeAll()
         grants = []
         persistGrants(grants)
         cancel { _ in true }
@@ -432,6 +448,7 @@ public final class NIP07Broker {
     }
 
     private func finish(_ id: UUID, _ decision: NIP07Decision?) {
+        pendingGrants[id] = nil
         prompts.removeAll { $0.id == id }
         waiters.removeValue(forKey: id)?.resume(returning: decision)
         onChange?()

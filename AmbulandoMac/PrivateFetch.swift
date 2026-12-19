@@ -44,6 +44,9 @@ private struct APIRequest: Sendable {
 @MainActor final class PrivateFetch: NSObject, WKScriptMessageHandlerWithReply {
     weak var viewer: PrivateSiteViewer?
     private let gate = TransferGate()
+    #if DEBUG && AMBULANDO_TEST
+    let deployment = DisposableDeployment()
+    #endif
     private var active = 0
     func revoke() { viewer = nil; gate.stop() }
 
@@ -64,6 +67,11 @@ private struct APIRequest: Sendable {
               }), let base64 = body["data"] as? String, base64.count <= 11_184_812,
               let data = Data(base64Encoded: base64), data.count <= 8_388_608,
               data.isEmpty || !["GET","HEAD"].contains(method) else { return denied }
+        #if DEBUG && AMBULANDO_TEST
+        if PrivateSiteFixture.enabled {
+            return deployment.reply(url, method, headers, data) ?? denied
+        }
+        #endif
         active += 1
         defer { active -= 1 }
         let request = APIRequest(url: url, method: method, headers: headers, data: data)

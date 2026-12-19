@@ -183,8 +183,19 @@ blocked. Streaming, XMLHttpRequest and IPv6-only endpoints are unsupported.
 The selected top document can request `window.nostr.getPublicKey()`,
 `signEvent` and NIP-44 encrypt/decrypt with its own account key. For NIP-98
 use kind 27235 with a single `u` tag targeting a declared origin. Include
-the method and the payload hash when applicable. Every operation has its own
-native approval. The app receives no workspace bridge or private keys.
+the method and the payload hash when applicable.
+
+On Mac, deny the request, allow once, remember its type until revoked or allow
+all key requests for the next 60 minutes. A type means public key access,
+signatures of one event kind, self-encryption or self-decryption. Remembering
+kind 27235 covers all methods and paths on every origin declared by this
+installation. The hour covers all four operations and all event kinds.
+It never extends on use and ends early on lock, account change or quit.
+Approvals apply only to the current installation, File revision, package,
+workspace and account. An update or reinstall requires fresh approval.
+Review active permissions above the browser bar and revoke one remembered
+type or all key approvals there. File selection and network permissions
+remain separate. The app receives no workspace bridge or private keys.
 Lock, workspace changes, channel loss and removal invalidate the tab.
 Manage apps → Private NSites → Remove from Apps keeps the local WebKit data.
 Back up important data before clearing that store.
@@ -201,7 +212,13 @@ the test executable with `-AmbulandoUITestFixture -AmbulandoMacThreadRegression
 workspace. It exercises rendered thread mentions, trust, installation, resize,
 Apps, alias and link reuse, coalescing and a simulated stale failure after removal.
 It checks the ends of long content and tags through accessibility, then exercises
-denial, verified signing, a fresh prompt after approval and lock revocation.
+denial, verified signing, a fresh prompt after allowing once and lock revocation.
+For a network-enabled fixture the check also exercises 50 signatures under one
+kind approval, self-only encryption and decryption, and revocation. Add
+`-CheckSchemaDeployment` with the Tracker package to exercise its own sign-in
+and Deploy Schema controls through the first query. In this Test fixture
+private fetches use in-memory responses exclusively. Run the AmbulandoCore
+NIP07 and NIP44Broker tests for clock, queue and account isolation checks.
 For the standalone WebKit check compile and run from the repository root.
 
 ```sh

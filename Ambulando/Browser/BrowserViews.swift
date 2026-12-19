@@ -29,6 +29,11 @@ struct BrowserView: View {
                 notice("Ambulando is locked. Websites cannot use your Nostr key until you unlock.", systemImage: "lock")
                     .accessibilityIdentifier("browser.locked")
             }
+            #if os(macOS)
+            if let tab = browser.selected, tab.privateViewer != nil {
+                privatePermissions(tab)
+            }
+            #endif
             bottomBar
         }
         .background(Amb.background)
@@ -39,7 +44,12 @@ struct BrowserView: View {
             // Swiped away: the same as rejecting.
             if value == nil, let prompt = browser.prompt { browser.answer(prompt, .deny(remember: false)) }
         })) { prompt in
+            #if os(macOS)
+            let scope = browser.tabs.first { $0.id == prompt.context.tabId }?.installationLabel
+            NostrApprovalSheet(prompt: prompt, installation: scope) { browser.answer(prompt, $0) }
+            #else
             NostrApprovalSheet(prompt: prompt) { browser.answer(prompt, $0) }
+            #endif
         }
         .modifier(BrowserDownloadExporter(browser: browser))
         .sheet(isPresented: $browser.showingTabs) { BrowserTabsView() }
@@ -55,7 +65,35 @@ struct BrowserView: View {
         } message: { dialog in Text(dialog.message) }
     }
 
-    /// The only browser chrome. While the address is being edited the bar gives the field the full width, plus Cancel.
+    #if os(macOS)
+    private func privatePermissions(_ tab: BrowserTab) -> some View {
+        let origin = tab.localPermissionOrigin
+        let permissions = browser.permissions(origin: origin)
+        let windows = browser.keyWindows.filter { $0.key.hasPrefix(origin + "|") }
+        return TimelineView(.periodic(from: .now, by: 1)) { clock in
+            let end = windows.values.filter { $0.active(at: clock.date) }.map(\.end).max()
+            if end != nil || !permissions.isEmpty {
+                HStack {
+                    Image(systemName: "key.fill")
+                    VStack(alignment: .leading) {
+                        if let end { Text("All key requests until \(end.formatted(date: .omitted, time: .standard))") }
+                        if !permissions.isEmpty {
+                            Menu(permissions.count == 1 ? permissions[0].label + " until revoked" : "\(permissions.count) remembered key permissions") {
+                                ForEach(permissions, id: \.key) { item in
+                                    Button("Revoke " + item.label) { browser.revoke(grant: item.key) }
+                                }
+                            }.fixedSize()
+                        }
+                    }
+                    Spacer()
+                    Button("Revoke all key approvals") { browser.forget(origin: origin) }
+                        .accessibilityIdentifier("nostr.revokeAll")
+                }.font(.callout).padding(8)
+            }
+        }
+    }
+    #endif
+
     private var bottomBar: some View {
         HStack(spacing: 2) {
             if !editing {
@@ -326,6 +364,15 @@ struct BrowserTabsView: View {
 /// The native question for `window.nostr`: which site is asking and, for a signature, exactly what is signed.
 struct NostrApprovalSheet: View {
     let prompt: NIP07Prompt
+    var installation: String? = nil
+    private var operation: String {
+        switch prompt.kind {
+        case .connect: "public key requests"
+        case .sign(let event): "kind \(event.kind) signatures"
+        case .encrypt: "self-encryption requests"
+        case .decrypt: "self-decryption requests"
+        }
+    }
     let decide: (NIP07Decision) -> Void
     private var host: String { URL(string: prompt.context.origin)?.host ?? prompt.context.origin }
 
@@ -337,6 +384,7 @@ struct NostrApprovalSheet: View {
                         Label(host, systemImage: "lock.fill").font(.amb(.title3).weight(.semibold)).foregroundStyle(Amb.foreground)
                             .accessibilityIdentifier("nostr.origin")
                         Text(prompt.context.origin.hasPrefix("local://") ? "Verified local installation" : prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
+                        if let installation, !installation.isEmpty { Text(verbatim: installation).font(.caption) }
                         Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.foreground)
                     }
                     .padding(.vertical, 4)
@@ -395,6 +443,14 @@ struct NostrApprovalSheet: View {
                         Button("Always allow for this site") { decide(.allow(remember: true)) }
                             .accessibilityIdentifier("nostr.alwaysAllow")
                     }
+                    #if os(macOS)
+                    if prompt.context.origin.hasPrefix("local://") {
+                        Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
+                            .accessibilityIdentifier("nostr.allowType")
+                        Button("Allow all key requests for 60 minutes") { decide(.allowHour) }
+                            .accessibilityIdentifier("nostr.allowHour")
+                    }
+                    #endif
                     Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
                         .accessibilityIdentifier("nostr.deny")
                 } footer: {
@@ -418,7 +474,9 @@ struct NostrApprovalSheet: View {
         case .decrypt: scope = "Only decrypt, including messages with any key. Encryption and signing still ask separately."
         }
         #if os(macOS)
-        if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. Encryption and decryption are limited to your own key." }
+        if prompt.context.origin.hasPrefix("local://") {
+            return "Only this installation, version, workspace and key. HTTP signatures cover all methods and paths on declared origins. The hour allows public key access, any signing kind, self-encryption and self-decryption. Lock or quit ends it early. No extra file or network access. Revoke above the browser bar."
+        }
         #else
         if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. This local app cannot encrypt or decrypt messages." }
         #endif

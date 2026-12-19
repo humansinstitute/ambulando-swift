@@ -12,6 +12,12 @@ struct PrivateSite: Identifiable, Codable, Equatable, Sendable {
     var objectID: String?
     var channel: String?
     var sourceScope: String?
+    var installationNonce: UUID?
+    var permissionOrigin: String {
+        let version = WorkspaceBoundary.digest([id, installationNonce?.uuidString ?? "legacy",
+                                                objectID ?? "", String(revision ?? 0), digest ?? ""])
+        return "local://" + (manifest?.alias ?? "") + "/" + version
+    }
     // The original profile seed is part of the installed storage contract.
     var id: String { WorkspaceBoundary.digest([scope, fileID, MusterRelease.matches(fileID) ? MusterRelease.digest : "private-v1"]) }
     var key: String { "PrivateSite." + id }
@@ -104,7 +110,8 @@ extension AppModel {
     }
 
     private func save(_ site: PrivateSite, zip: Data?) throws {
-        var sites = catalogue(site.scope).filter { $0.id != site.id }
+        let existing = catalogue(site.scope)
+        var sites = existing.filter { $0.id != site.id }
         if let zip {
             if let label = site.manifest?.label, privateAliasClaimed(label, scope: site.scope),
                !catalogue(site.scope).contains(where: { $0.id == site.id && $0.manifest?.label == label }) {
@@ -118,6 +125,9 @@ extension AppModel {
         }
         UserDefaults.standard.set(try JSONEncoder().encode(sites), forKey: "PrivateApps." + site.scope)
         if MusterRelease.matches(site.fileID) { UserDefaults.standard.removeObject(forKey: "Muster." + site.scope) }
+        if let old = existing.first(where: { $0.id == site.id }) {
+            browser.forget(origin: old.permissionOrigin)
+        }
         publicSites.revision += 1
     }
 
@@ -210,13 +220,17 @@ extension AppModel {
             self.browser.installSigner(in: controller)
         }
         guard active() else { throw NSiteFailure.invalid }
+        var site = site
         if let zip {
+            site.installationNonce = UUID()
             try save(site, zip: zip)
             closePrivateSite(site)
         }
         let tab = browser.register(host.web)
         tab.privateViewer = host
         tab.installationID = site.id
+        tab.localPermissionOrigin = site.permissionOrigin
+        tab.installationLabel = "\(selectedWorkspace?.label ?? "") · \(selectedWorkspaceBoundary?.origin ?? "") · File \(site.fileID) · Revision \(site.revision ?? 0)"
         tab.installationValid = { [weak self] in
             self?.publicSites.generation == generation && self?.installedPrivateSites.contains(site) == true
         }
@@ -287,6 +301,55 @@ struct PrivateSiteSheet: View {
         }
     }
 }
+
+#if DEBUG && AMBULANDO_TEST
+/// No network fallback. Verify the real WebKit request before returning synthetic rows.
+@MainActor final class DisposableDeployment {
+    private var registered = false
+    private var policy = false
+    private(set) var count = 0
+    private(set) var queried = false
+
+    func reply(_ url: String, _ method: String, _ headers: [String:String], _ data: Data) -> (Any?, String?)? {
+        guard let path = URL(string: url)?.pathComponents,
+              let workspace = path.firstIndex(of: "workspaces"), workspace + 1 < path.count,
+              let auth = headers["authorization"], auth.hasPrefix("Nostr "),
+              let bytes = Data(base64Encoded: String(auth.dropFirst(6))),
+              let event = try? JSONDecoder().decode(NostrEvent.self, from: bytes),
+              event.kind == 27235, SignatureVerifier.verify(event),
+              event.tags.contains(["u", url]), event.tags.contains(["method", method]),
+              data.isEmpty || event.tags.contains(["payload", SHA256Hex.of(data)]),
+              let actor = NostrKeys.npub(publicKeyHex: event.pubkey) else { return nil }
+        let identity = ["workspace_id":path[workspace+1], "app_npub": headers["x-flightdeck-pg-app-npub"] ?? ""]
+        var status = 200
+        let body: [String:Any]
+        switch path.last {
+        case "me":
+            body = ["identity":identity, "actor":["npub":actor], "permissions":["workspace.manage"]]
+        case "registration":
+            guard let apps = path.firstIndex(of: "apps"), apps + 1 < path.count else { return nil }
+            if !data.isEmpty { registered = true }
+            let registration: [String:Any] = ["installed":registered, "app_npub":path[apps+1],
+                "enabled":true, "app_name":"Tracker", "capabilities":["app_rows.private_only"]]
+            body = ["identity":identity, "registration":registration]
+        case "status" where !policy:
+            status = 404
+            body = ["code":"policy_not_found"]
+        case "status": body = ["version":1, "available":true, "append_only":false]
+        case "policy" where registered:
+            policy = true
+            body = ["version":1]
+        case "query" where policy && method == "POST":
+            queried = true
+            body = ["version":1, "has_more":false, "rows":[]]
+        default: return nil
+        }
+        count += 1
+        guard let result = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        return (["status":status, "headers":["content-type":"application/json"], "data":result.base64EncodedString()], nil)
+    }
+}
+#endif
 
 #if DEBUG
 enum PrivateSiteFixture {
@@ -374,6 +437,17 @@ extension MacThreadRegression {
         let browser = model.browser
         await settle()
         guard let tab = browser.selected, tab.installationID == site.id else { throw Failure(description: "install tab") }
+        guard let trusted = model.installedPrivateSites.first, trusted.installationNonce != nil,
+              trusted.permissionOrigin == tab.localPermissionOrigin else { throw Failure(description: "installation binding") }
+        var variant = trusted
+        variant.installationNonce = UUID()
+        try require(variant.permissionOrigin != trusted.permissionOrigin, "reinstall isolation")
+        variant = trusted
+        variant.revision = (trusted.revision ?? 0) + 1
+        try require(variant.permissionOrigin != trusted.permissionOrigin, "revision isolation")
+        variant = trusted
+        variant.digest = "variant"
+        try require(variant.permissionOrigin != trusted.permissionOrigin, "package isolation")
         model.requestPrivateSite(site)
         let pending = model.publicSites.openingPrivateSite
         model.requestPrivateSite(site)
@@ -438,7 +512,7 @@ extension MacThreadRegression {
                 (async () => {
                   const pub = await nostr.getPublicKey();
                   const events = [];
-                  for (const method of ['GET','POST']) {
+                  for (const method of Array.from({length:50}, (_,i) => i%2 ? 'POST' : 'GET')) {
                     const tags = [['u',api+'/probe'],['method',method]];
                     if (method === 'POST') tags.push(['payload','0'.repeat(64)]);
                     events.push(await nostr.signEvent({kind:27235,content:'',tags}));
@@ -451,18 +525,60 @@ extension MacThreadRegression {
                   throw Error();
                 })().catch(() => window.probe = 'failed');
                 """, arguments: ["api":api], contentWorld: .page)
-            for _ in 0..<5 {
+            for index in 0..<3 {
                 for _ in 0..<100 where browser.prompt == nil { try await Task.sleep(for: .milliseconds(50)) }
                 guard let prompt = browser.prompt, prompt.context.origin == tab.localPermissionOrigin else {
                     throw Failure(description: "missing local signing prompt")
                 }
-                browser.answer(prompt, .allow(remember: false))
                 await settle()
+                guard let approval = popup.attachedSheet else { throw Failure(description: "missing sheet") }
+                try press(approval, ["nostr.allow", "nostr.allowType", "nostr.allowHour"][index])
+                await settle()
+            }
+            for _ in 0..<100 {
+                if try await web.evaluateJavaScript("typeof window.probe === 'string'") as? Bool == true { break }
+                try await Task.sleep(for: .milliseconds(50))
             }
             let result = try await web.evaluateJavaScript("window.probe") as? String ?? ""
             let events = try JSONDecoder().decode([NostrEvent].self, from: Data(result.utf8))
-            try require(events.count == 2 && events.allSatisfy { $0.kind == 27235 && SignatureVerifier.verify($0) }, "NIP-98 signatures")
-            print("PRIVATE_CRYPTO_PASS GET, POST and NIP-44 self only")
+            try require(events.count == 50 && events.allSatisfy { $0.kind == 27235 && SignatureVerifier.verify($0) }, "NIP-98 signatures")
+            try require(browser.permissions(origin: tab.localPermissionOrigin).count == 1 && !browser.keyWindows.isEmpty, "type and hour")
+            let blocked = try await web.callAsyncJavaScript("""
+                try { await nostr.signEvent({kind:27235,tags:[['u','https://invalid.invalid/']]}); return false }
+                catch { return true }
+                """, arguments: [:], contentWorld: .page)
+            try require(blocked as? Bool == true, "hour cannot bypass destination")
+            try press(popup, "nostr.revokeAll")
+            await settle()
+            try require(browser.permissions(origin: tab.localPermissionOrigin).isEmpty && browser.keyWindows.isEmpty, "revoke both")
+            print("PRIVATE_CRYPTO_PASS 50 GET/POST signatures with one kind prompt, self-only NIP-44, destination and revoke")
+            #if AMBULANDO_TEST
+            if ProcessInfo.processInfo.arguments.contains("-CheckSchemaDeployment"),
+               let deployment = tab.privateViewer?.network.deployment {
+                var prompts = 0
+                for _ in 0..<200 where !deployment.queried {
+                    _ = try await web.evaluateJavaScript("""
+                        if (!window.started && document.querySelector('#open')?.onclick) {
+                          window.started=true; document.querySelector('#open').click()
+                        }
+                        if (!window.deployed && document.querySelector('#setup button')) {
+                          window.deployed=true; document.querySelector('#setup button').click()
+                        }
+                        true
+                        """)
+                    if let prompt = browser.prompt {
+                        prompts += 1
+                        browser.answer(prompt, .allowHour)
+                    }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try require(deployment.queried && prompts == 1, "schema fixture \(deployment.count) requests, \(prompts) prompts")
+                print("PRIVATE_DEPLOY_PASS \(deployment.count) signed requests through query, \(prompts) prompt")
+                await settle()
+                try press(popup, "nostr.revokeAll")
+                await settle()
+            }
+            #endif
         }
         browser.presented = false
         await settle()

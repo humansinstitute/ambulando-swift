@@ -22,8 +22,9 @@ final class BrowserTab: Identifiable {
     var privateViewer: PrivateSiteViewer?
     var installationID: String?
     var installationValid: (() -> Bool)?
-    // A separate, ephemeral permission namespace. Never reuse HTTPS grants for the storage origin.
-    var localPermissionOrigin: String { "local://" + (privateViewer?.manifest.alias ?? "") + "/" + id.uuidString }
+    // Independent of both the WebKit storage origin and the document lifetime.
+    var localPermissionOrigin = ""
+    var installationLabel = ""
     #endif
     /// Bumped on every main-frame commit; `window.nostr` requests are bound to the document that made them.
     @ObservationIgnored var documentId: UInt64 = 0
@@ -129,6 +130,7 @@ final class BrowserModel {
     /// The broker's current question, mirrored for SwiftUI.
     private(set) var prompt: NIP07Prompt?
     private(set) var locked = true
+    private(set) var keyWindows: [String: NIP07Broker.Window] = [:]
     private(set) var operationGrants: Set<String> = []
     private(set) var sites: [String: NIP07SitePermission] = [:]
     /// Sites saved to the new-tab page, kept on this device apart from website data and Nostr permissions.
@@ -202,8 +204,10 @@ final class BrowserModel {
             self.prompt = broker.current
             self.locked = broker.locked
             self.sites = broker.sites
+            self.keyWindows = broker.windows
             self.operationGrants = broker.grants
         }
+        self.keyWindows = [:]
         self.broker = broker
         self.locked = locked
         self.sites = saved

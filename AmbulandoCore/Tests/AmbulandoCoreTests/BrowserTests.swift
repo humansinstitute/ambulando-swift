@@ -184,6 +184,56 @@ final class NIP07BrokerTests: XCTestCase {
 
     }
 
+    func testPrivateInstallationQueueExpiryRestartAndRevocation() async throws {
+        let service = signer!
+        let site = "local://example.ambulando/installation-v1"
+        var time = Date()
+        let broker = NIP07Broker(locked: false, publicKey: { try await service.publicKeyHex() },
+            signer: { try await service.sign($0) }, now: { time })
+        let first = await start(broker, "signEvent", ["kind": 27235], origin: site)
+        let queued = await start(broker, "signEvent", ["kind": 27235], origin: site)
+        let other = await start(broker, "signEvent", ["kind": 1], origin: site)
+        broker.resolve(try XCTUnwrap(broker.current).id, .allow(remember: true))
+        _ = try await first.value.get()
+        XCTAssertEqual(broker.prompts.count, 1)
+        if broker.prompts.count > 1 { broker.tabClosed(tab); return }
+        _ = try await queued.value.get()
+        broker.resolve(try XCTUnwrap(broker.current).id, .allowHour)
+        _ = try await other.value.get()
+        time.addTimeInterval(3599)
+        let allowed = await start(broker, "getPublicKey", origin: site)
+        XCTAssertNil(broker.current)
+        broker.tabClosed(tab)
+        _ = try await allowed.value.get()
+        let reopened = NIP07Broker(locked: false, grants: broker.grants,
+            publicKey: { try await service.publicKeyHex() }, signer: { try await service.sign($0) })
+        let repeatSign = await start(reopened, "signEvent", ["kind": 27235], origin: site)
+        XCTAssertNil(reopened.current)
+        reopened.tabClosed(tab)
+        _ = try await repeatSign.value.get()
+        func expectPrompt(_ target: NIP07Broker, _ origin: String, _ kind: Int, _ answer: NIP07Decision) async throws {
+            let task = await start(target, "signEvent", ["kind": kind], origin: origin)
+            target.resolve(try XCTUnwrap(target.current).id, answer)
+            _ = await task.value
+        }
+        let deny = NIP07Decision.deny(remember: false)
+        try await expectPrompt(reopened, site, 1, deny)
+        try await expectPrompt(broker, site + "-new", 27235, deny)
+        try await expectPrompt(broker, "https://example.ambulando", 27235, deny)
+        let foreign = NIP07Broker(locked: false, grants: broker.grants,
+            publicKey: { String(repeating: "ab", count: 32) }, signer: { _ in throw NIP07Error.denied })
+        try await expectPrompt(foreign, site, 27235, deny)
+        time.addTimeInterval(1)
+        try await expectPrompt(broker, site, 1, .allowHour)
+        broker.setLocked(true)
+        broker.setLocked(false)
+        try await expectPrompt(broker, site, 1, .allowHour)
+        broker.forget(site)
+        try await expectPrompt(broker, site, 27235, deny)
+        XCTAssertTrue(broker.windows.isEmpty)
+        XCTAssertTrue(broker.grants.isEmpty)
+    }
+
     func testDurableSigningKindIsolationAndRevocation() async throws {
         let broker = makeBroker(sites: [origin: .allowed])
         let params: [String: Any] = ["kind": 1, "content": "first"]
