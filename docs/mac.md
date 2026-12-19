@@ -18,7 +18,7 @@ the screens is shared:
 | Bundle identifier | `studio.otherstuff.ambulando.mac` (Debug builds: `studio.otherstuff.ambulando.mac.debug`) |
 | Version | 0.1.0 (see the installer output for the build number) |
 | Minimum macOS | 15.0 |
-| CPU | Default universal build or `--local` for this Mac only. Universal: Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
+| CPU | Native by default. `--package` builds universal app and companion binaries for Apple Silicon (arm64) and Intel (x86_64). Only Apple Silicon has been run; the bundled Node runtime uses the build Mac's Node architecture. |
 | Sandbox | App Sandbox for `Ambulando.app` (preserves existing container data); separately signed nested companion app `Contents/Helpers/AmbulandoAgentHost.app` (launched via LaunchServices and self-registered as a login item via `SMAppService.mainApp`) runs outside App Sandbox for broad local Pi Durable 1.5.0 execution. Bundled automatically by the Xcode `Local agent helper` build phase in Debug, Release, and Test builds as well as `scripts/mac-install.sh`. |
 | Data | `~/Library/Containers/studio.otherstuff.ambulando.mac/` (kept when the app is replaced or updated); local agent host state under `~/Library/Application Support/AmbulandoLocalAgent/` |
 | Keychain & encrypted vaults | The personal and agent vaults use separate AES-256-GCM keys. On local ad-hoc builds, personal unlock grants the helper its own key in memory. Provisioned builds use separate Data Protection Keychain access groups. See [local agent recovery](mac-local-agent.md#helper-vault-recovery). |
@@ -131,26 +131,32 @@ bun upgrade                                # update an existing bun
 From the same checkout on `main`, run:
 
 ```sh
-git pull --ff-only && ./scripts/mac-install.sh --local
+git pull --ff-only && ./scripts/mac-install.sh
 ```
 
 This builds, signs, verifies, installs and opens a Release app for this Mac's CPU only.
 For a build and signature check without installing, quitting or opening anything, use
-`zsh scripts/mac-install.sh --local --no-install`. Add `--local` to any personal update shortcut
-that calls the installer if you only need this Mac. Use a native Node installation for the bundled runtime.
+`zsh scripts/mac-install.sh --no-install`. Existing shortcuts with `--local` still work.
+Use a native Node installation for the bundled runtime.
 
-Keep the checkout and its `build/` directory between updates. The first run in each mode builds
-its own Xcode products (`build/mac-release-arm64` or `build/mac-release-x86_64` for local,
-`build/mac-release` for universal). The matching `.log` contains Xcode's timing summary.
-Changes to shared code, dependencies, build settings or Xcode can require more work than a single view edit.
+Keep the checkout and its `build/` directory between updates. Xcode uses incremental Release
+compilation (`-O`) for the app target without IDE indexing in `build/mac-release-<arch>`. SwiftPM reuses unchanged
+Release targets in `build/local-agent-release-<arch>`. The architecture is `arm64` on Apple Silicon
+(even under Rosetta) or `x86_64` on Intel. Changes to shared code, dependencies, settings or
+Xcode may trigger larger rebuilds. In particular, Xcode and SwiftPM each compile
+AmbulandoCore with whole-module optimisation when its sources change. The installer stages the companion and runtime once after
+Xcode finishes and signs and verifies every run. Direct Xcode builds keep their own staging phase.
 
-Only `--local` uses Swift's incremental compilation with Release optimisation (`-O`) and skips IDE
-indexing. Universal builds retain whole-module optimisation. Xcode and SwiftPM still check dependencies. The installer stages the agent and runtime once,
-after Xcode finishes, and signs and checks the nested components and app on every run. Direct Xcode
-builds keep their own staging phase. Omit `--local` for both CPU architectures. Distribution with
-`--package` rejects `--local`.
+Use `scripts/mac-install.sh --package --no-install` for a universal ZIP. Packaging retains
+whole-module optimisation, uses `build/mac-release` and `build/local-agent-release/<arch>`, and rejects
+`--local`. The bundled Node executable still comes from the build Mac.
 
-### First universal build
+Run `tail build/mac-install-timings.log` to compare runs. Each line records UTC completion time,
+architecture, package and install flags, exit status, elapsed seconds for each phase reached
+and the total. The companion phase includes SwiftPM, runtime staging and nested signing.
+The Xcode log beside each derived data directory includes its build timing summary.
+
+### First native build
 
 Clone the repository, then build, sign, install and open the Mac app:
 
@@ -170,7 +176,7 @@ zsh scripts/mac-install.sh
 
 The script prints a line for each step: Xcode and macOS versions, board editor (with the bun version), app build,
 signing identity, the built version and build, the app it replaces, the installed version read back from
-Applications, and which copy is running after it opens. A successful run ends with:
+Applications, and which copy is running after it opens. A successful install prints lines like these before the timing summary.
 
 ```text
 ==> Installed /Applications/Ambulando.app: Ambulando 0.1.0 (build 14)
@@ -229,7 +235,7 @@ To send the whole output and both logs for diagnosis:
 
 ```sh
 zsh scripts/mac-install.sh 2>&1 | tee ~/Desktop/ambulando-install.txt; echo "exit status: ${pipestatus[1]}"
-tail -n 80 build/mac-release.log build/board-editor.log
+tail -n 80 build/mac-release*.log build/board-editor.log
 ```
 
 Other copies of Ambulando on the Mac (for example an older one in `~/Applications`, or a Dock icon pointing at it) open

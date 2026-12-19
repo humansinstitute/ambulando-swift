@@ -49,3 +49,42 @@ stage EXPANDED_CODE_SIGN_IDENTITY=apple
 stage EXPANDED_CODE_SIGN_IDENTITY=apple
 [[ $(wc -l < app/stages) -eq 5 ]]
 print "Routine XPC staging cache checks passed"
+
+# Stop at lipo, before staging or signing. Each SwiftPM invocation must
+# own a separate database, and lipo must receive those exact products.
+cp "$repo/scripts/build-local-agent-runtime.sh" scripts/
+mkdir -p LocalAgentRuntime/node_modules/@earendil-works/pi-durable
+touch LocalAgentRuntime/node_modules/@earendil-works/pi-durable/package.json
+cat > home/.local/bin/node <<'STUB'
+#!/bin/zsh
+if [[ $2 == process.execPath ]]; then print /bin/zsh; else print 22.19.0; fi
+STUB
+cat > home/.local/bin/swift <<'STUB'
+#!/bin/zsh
+set -eu
+[[ $1 == build && $2 == -c && $3 == release && $4 == --arch && $8 == --scratch-path ]]
+bin="$9/$5-apple-macosx/release/AmbulandoAgentHost"
+mkdir -p "${bin:h}"
+touch "$bin"
+chmod +x "$bin"
+STUB
+cat > home/.local/bin/lipo <<'STUB'
+#!/bin/zsh
+print -rl -- "$@" > "$PWD/lipo.args"
+exit 77
+STUB
+chmod +x home/.local/bin/{node,swift,lipo}
+cat > home/.local/bin/npm <<'STUB'
+#!/bin/zsh
+exit 0
+STUB
+chmod +x home/.local/bin/npm
+rc=0
+env -i HOME="$root/home" PATH="$root/home/.local/bin:/usr/bin:/bin" \
+    AMBULANDO_AGENT_BUILD_SCRATCH="$root/cache" zsh scripts/build-local-agent-runtime.sh \
+    "$root/app" - "arm64 x86_64" || rc=$?
+[[ $rc == 77 ]]
+for arch in arm64 x86_64; do
+    grep -Fxq "$root/cache/$arch/$arch-apple-macosx/release/AmbulandoAgentHost" lipo.args
+done
+print "Universal companion cache checks passed"

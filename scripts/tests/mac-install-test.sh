@@ -127,6 +127,7 @@ setup() {
 #!/bin/zsh
 set -euo pipefail
 APP=$1
+print -r -- "${AMBULANDO_AGENT_BUILD_SCRATCH:-default}" > "${0:A:h:h}/scratch"
 print -r -- "$3" > "${0:A:h:h}/agent-archs"
 IDENTITY=${2:--}
 mkdir -p "$APP/Contents/Helpers/AmbulandoAgentHost.app/Contents/MacOS" \
@@ -188,6 +189,7 @@ case ${STUB_EDITOR:-ok} in
 esac
 EOF
     chmod +x "$ROOT/scripts/build-board-editor.sh"
+    stub sysctl 'print 1'
     stub xcodebuild '
 print -r -- "xcodebuild $*" >> '"$T"'/calls
 if [[ $1 == -version ]]; then
@@ -417,7 +419,7 @@ functions write_app > "$WORK/write_app.zsh"
 
 for state in unsigned valid linked; do
     start "stale-helper-$state" STUB_BUILD=noerror AMBULANDO_SIGN_IDENTITY=-
-    helper=$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app
+    helper=$ROOT/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app
     mkdir -p "${helper:h}"
     if [[ $state == linked ]]; then
         mkdir "$T/external"
@@ -439,7 +441,7 @@ done
 for parent in Helpers XPCServices; do
     for state in linked dangling empty missing; do
         start "generated-$parent-$state" STUB_BUILD=noerror AMBULANDO_SIGN_IDENTITY=-
-        dir=$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/$parent
+        dir=$ROOT/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/$parent
         mkdir -p "${dir:h}"
         case $state in
             linked) mkdir "$T/external"; ln -s "$T/external" "$dir" ;;
@@ -461,7 +463,7 @@ done
 for scenario in missing restored unrelated busy; do
     start "pcm-$scenario" STUB_BUILD=noerror
     enable_valid_dpk
-    tree=${ROOT:A}/build/mac-release/Build/Intermediates.noindex
+    tree=${ROOT:A}/build/mac-release-arm64/Build/Intermediates.noindex
     db=$tree/XCBuildData/build.db
     module=$tree/ExplicitPrecompiledModules/_Builtin_stddef-ABC
     mkdir -p "${db:h}" "${module:h}"
@@ -472,7 +474,7 @@ for scenario in missing restored unrelated busy; do
         unrelated) diagnostic="fatal error: module file '/elsewhere/Other.pcm' not found" ;;
         busy) touch "$db-journal" ;;
     esac
-    print -r -- "$diagnostic" > "$ROOT/build/mac-release.log"
+    print -r -- "$diagnostic" > "$ROOT/build/mac-release-arm64.log"
     run --no-open
     check "preserves other intermediates" [ -f "$tree/keep" ]
     if [[ $scenario == missing ]]; then
@@ -483,7 +485,7 @@ for scenario in missing restored unrelated busy; do
     fi
     if [[ $scenario == busy ]]; then
         check "stops before compilation" not called "xcodebuild -skipPackagePluginValidation"
-        check "preserves diagnostic" grep -qF "$diagnostic" "$ROOT/build/mac-release.log"
+        check "preserves diagnostic" grep -qF "$diagnostic" "$ROOT/build/mac-release-arm64.log"
     fi
 done
 
@@ -491,7 +493,7 @@ done
 for scenario in recover repeat swift foreign noscan journal symlink; do
     start "fresh-pcm-$scenario"
     enable_valid_dpk
-    log=${ROOT:A}/build/mac-release.log
+    log=${ROOT:A}/build/mac-release-arm64.log
     tree=${log:r}/Build/Intermediates.noindex
     db=$tree/XCBuildData/build.db
     module=$tree/ExplicitPrecompiledModules/_Builtin_stddef-B6KUS84PBEBCLOOQHMJ0W6MDU
@@ -667,8 +669,8 @@ check "reports ad-hoc signing" has "no Developer ID Application or Apple Develop
 check "reports ad-hoc local vault mode" has "Signing mode: Ad-hoc local build (no Apple provisioning)"
 check "one automatic approval across app and helper" has "At most one automatic Keychain approval"
 check "separate import is explicit" has "Previous agent keys may require explicit import"
-check "signs app ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app"
-check "signs helper ad-hoc" called "--sign - ${ROOT:A}/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app"
+check "signs app ad-hoc" called "--sign - ${ROOT:A}/build/mac-release-arm64/Build/Products/Release/Ambulando.app"
+check "signs helper ad-hoc" called "--sign - ${ROOT:A}/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app"
 check "app has no DPK keychain-access-groups" called "ENTITLEMENTS[Ambulando.app]=none"
 check "helper has no DPK keychain-access-groups" called "ENTITLEMENTS[AmbulandoAgentHost.app]=none"
 check "no app embedded profile" [ ! -f "$T/Applications/Ambulando.app/Contents/embedded.provisionprofile" ]
@@ -695,6 +697,7 @@ check "no temp leftovers" no_dpk_temp_leftovers
 start adhoc-package-isolated-dist STUB_IDENTITIES=none
 STUB_ENV+=(AMBULANDO_DIST_DIR=$T/isolated-dist)
 run --no-install --package
+check "package uses universal cache" [ "$(<$ROOT/scratch)" = default ]
 check "package keeps project compilation mode" not called "SWIFT_COMPILATION_MODE="
 check "package builds both helper slices" [ "$(<$ROOT/agent-archs)" = "arm64 x86_64" ]
 check "succeeds packaging ad-hoc" [ $RC -eq 0 ]
@@ -926,9 +929,35 @@ check "nothing installed" [ ! -e "$T/Applications/Ambulando.app" ]
 check "nothing opened" not called "open "
 check "verifies ad-hoc bundles" has "Verified ad-hoc/unprovisioned app"
 
-check "universal keeps whole-module compilation" not called "SWIFT_COMPILATION_MODE=singlefile"
+check "default uses incremental compilation" called "SWIFT_COMPILATION_MODE=singlefile"
 check "defers agent staging" called "AMBULANDO_INSTALLER_STAGES_AGENT=YES"
-check "default helper stays universal" [ "$(<$ROOT/agent-archs)" = "arm64 x86_64" ]
+check "default helper is native" [ "$(<$ROOT/agent-archs)" = arm64 ]
+check "native helper cache" [ "$(<$ROOT/scratch)" = "${ROOT:A}/build/local-agent-release-arm64" ]
+check "native app" called " ARCHS=arm64 "
+check "records phase times" grep -Eq 'exit=0 .*xcode=[0-9.]+s companion=[0-9.]+s .*verify=.*total=' "$ROOT/build/mac-install-timings.log"
+STUB_ENV+=(STUB_BUILD=swifterror)
+run --no-install
+check "appends failure" grep -q 'exit=1 .*xcode=.*total=' "$ROOT/build/mac-install-timings.log"
+check "retains both runs" [ "$(wc -l < "$ROOT/build/mac-install-timings.log")" -eq 2 ]
+
+start unavailable-timing-log
+mkdir -p "$ROOT/build/mac-install-timings.log"
+run --no-install
+check "timing error does not fail build" [ $RC -eq 0 ]
+check "timing warning" has "cannot append installer timings"
+check "still prints timings" has "total="
+STUB_ENV+=(STUB_BUILD=swifterror)
+run --no-install
+check "timing error preserves failure" [ $RC -eq 1 ]
+check "original failure reported" has "the app did not build"
+
+start intel-release
+stub sysctl 'print 0'
+stub uname 'if [[ $1 == -m ]]; then print x86_64; else print Darwin; fi'
+run --no-install
+check "Intel succeeds" [ $RC -eq 0 ]
+check "Intel app" called " ARCHS=x86_64 "
+check "Intel helper" [ "$(<$ROOT/agent-archs)" = x86_64 ]
 
 start local-release
 stub sysctl 'print 1'
@@ -987,8 +1016,8 @@ check "enables DP Keychain for helper" has "Data Protection Keychain enabled for
 check "signs XPC with isolated group" called "ENTITLEMENTS[studio.otherstuff.ambulando.mac.routines.xpc]=TEAM123456.studio.otherstuff.ambulando.mac.routines"
 check "signs app with app-only access group" called "ENTITLEMENTS[Ambulando.app]=TEAM123456.studio.otherstuff.ambulando.mac"
 check "signs helper with helper-only access group" called "ENTITLEMENTS[AmbulandoAgentHost.app]=TEAM123456.studio.otherstuff.ambulando.mac.agent-host"
-check "embeds app provisioning profile" [ -f "$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/embedded.provisionprofile" ]
-check "embeds helper provisioning profile" [ -f "$ROOT/build/mac-release/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
+check "embeds app provisioning profile" [ -f "$ROOT/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/embedded.provisionprofile" ]
+check "embeds helper provisioning profile" [ -f "$ROOT/build/mac-release-arm64/Build/Products/Release/Ambulando.app/Contents/Helpers/AmbulandoAgentHost.app/Contents/embedded.provisionprofile" ]
 check "no temp leftovers" no_dpk_temp_leftovers
 
 # 22. Swapped/mismatched provisioning profile is rejected before signing or installing.

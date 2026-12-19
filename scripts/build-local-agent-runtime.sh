@@ -133,10 +133,16 @@ done
 local -a built_bins=() fx_bins=() routine_bins=()
 for a in $valid_archs; do
     print "==> Building AmbulandoAgentHost (Release, $a)"
+    # SwiftPM keeps a single build database at the scratch root. Switching
+    # triples there can invalidate the other slice on the next package run.
+    slice_scratch=$SCRATCH
+    if (( ${#valid_archs} > 1 )); then
+        slice_scratch="$SCRATCH/$a"
+    fi
     swift build -c release --arch "$a" \
         --package-path "$ROOT/AmbulandoLocalAgent" \
-        --scratch-path "$SCRATCH"
-    local bin="$SCRATCH/${a}-apple-macosx/release/AmbulandoAgentHost"
+        --scratch-path "$slice_scratch"
+    local bin="$slice_scratch/${a}-apple-macosx/release/AmbulandoAgentHost"
     [[ -x "$bin" ]] || { print -u2 "error: AmbulandoAgentHost binary missing at $bin"; exit 1; }
     routine_bins+=("${bin:h}/AmbulandoRoutineService")
     fx_bins+=("${bin:h}/AmbulandoFxHelper")

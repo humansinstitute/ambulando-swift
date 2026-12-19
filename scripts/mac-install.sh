@@ -1,9 +1,9 @@
 #!/bin/zsh
-# Builds the native Mac app (Release, Apple Silicon + Intel), signs it, installs it and optionally packages a ZIP.
+# Builds the native Mac app (Release, native by default), signs it, installs it and optionally packages a ZIP.
 #
 #   scripts/mac-install.sh                     build, sign, verify, install to /Applications (or ~/Applications), open it
-#   scripts/mac-install.sh --local             build only for this Mac (cannot be packaged)
-#   scripts/mac-install.sh --package           use whole-module compilation and write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
+#   scripts/mac-install.sh --local             alias for native default (cannot be packaged)
+#   scripts/mac-install.sh --package           build universal with whole-module compilation and write dist/Ambulando-mac-<version>-<build>.zip and its SHA-256
 #   scripts/mac-install.sh --no-install        build and sign without installing (may be unprovisioned)
 #   scripts/mac-install.sh --isolated       require AMBULANDO_INSTALL_DIR, never quit or open an app
 #   scripts/mac-install.sh --no-open           install without opening the app
@@ -54,11 +54,13 @@ done
 
 archs_requested="arm64 x86_64"
 build_name=mac-release
-if (( local_only )); then
-    if (( package )); then
+if (( package )); then
+    if (( local_only )); then
         print -u2 -- "--local cannot be combined with --package. Omit --local for universal distribution."
         exit 2
     fi
+else
+    local_only=1
     archs_requested=$(uname -m)
     # A shell running under Rosetta reports x86_64 even on Apple Silicon.
     if [[ $(sysctl -n hw.optional.arm64 2>/dev/null || true) == 1 ]]; then
@@ -76,8 +78,25 @@ EXPECTED_HELPER_BUNDLE_ID="studio.otherstuff.ambulando.mac.agent-host"
 
 # What the script is doing, for the message printed if it stops. installed is the app's path once it has been replaced.
 stage="checking prerequisites" installed=""
+typeset -F 3 SECONDS=0 phase_start=0
+phase=setup
+timings=""
+begin_phase() {
+    local -F 3 now=$SECONDS
+    local -F 3 elapsed=$(( now - phase_start ))
+    timings+=" $phase=${elapsed}s"
+    phase=$1
+    phase_start=$now
+}
 report_exit() {
     local rc=$?
+    begin_phase done
+    local summary="arch=${archs_requested// /+} package=$package install=$install exit=$rc$timings total=${SECONDS}s"
+    print -r -- "==> Timing $summary"
+    if [[ -d $ROOT/build ]]; then
+        print -r -- "$(date -u +%FT%TZ) $summary" >> "$ROOT/build/mac-install-timings.log" ||
+            print -u2 "warning: cannot append installer timings"
+    fi
     (( rc == 0 )) && return
     print -u2 ""
     if [[ -n $installed ]]; then
@@ -144,6 +163,7 @@ if [[ $xcode_major == <-> ]] && (( xcode_major < 26 )); then
     print -u2 "warning: this project is built and tested with Xcode 26; $xcode_line may fail to compile it."
 fi
 
+begin_phase identity
 stage="checking signing identity and vault signing mode"
 source "$ROOT/scripts/mac-dp-keychain-sign.sh"
 
@@ -308,6 +328,7 @@ fi
 
 # The app targets also run this from an Xcode build phase, where a failure is easy to miss in the log; running it
 # first shows its result directly. Xcode's run then finds it up to date.
+begin_phase editor
 stage="preparing the board editor (scripts/build-board-editor.sh, needs bun)"
 print "==> Preparing the board editor; log: $EDITOR_LOG"
 editor_rc=0
@@ -324,6 +345,7 @@ if (( editor_rc )); then
 fi
 grep -E "^(Using bun|Board editor)" "$EDITOR_LOG" | sed 's/^/    /' || true
 
+begin_phase xcode
 stage="building the app with xcodebuild"
 print "==> Building Ambulando for Mac (Release, $archs_requested); log: $LOG"
 print "    This takes several minutes, longer the first time. To watch it: tail -f $LOG"
@@ -404,14 +426,20 @@ if (( build_rc )); then
 fi
 [[ -d $APP ]] || fail "xcodebuild reported success but $APP does not exist."
 
+begin_phase companion
 stage="staging and signing local Pi Durable agent host"
 print "==> Staging companion AmbulandoAgentHost.app ($archs_requested) and Pi Durable 1.5.0 runtime"
+# Keep SwiftPM's dependency database separate from multi-architecture packaging.
+if (( local_only )); then
+    export AMBULANDO_AGENT_BUILD_SCRATCH=${AMBULANDO_AGENT_BUILD_SCRATCH:-$ROOT/build/local-agent-release-$archs_requested}
+fi
 AMBULANDO_SIGN_IDENTITY_NAME="${identity_name:-$identity}" \
 AMBULANDO_REQUIRE_AGENT_HOST_DP_KEYCHAIN="$dpk_enabled" \
 AMBULANDO_REQUIRE_DP_KEYCHAIN="$routine_enabled" \
 AMBULANDO_DISABLE_DP_KEYCHAIN="$(( 1 - dpk_enabled ))" \
 "$ROOT/scripts/build-local-agent-runtime.sh" "$APP" "$identity" "$archs_requested"
 
+begin_phase sign
 stage="signing the app"
 app_bundle_id=$(plist_value "$APP" CFBundleIdentifier) || app_bundle_id="$EXPECTED_APP_BUNDLE_ID"
 AMBULANDO_DISABLE_DP_KEYCHAIN="$(( 1 - dpk_enabled ))" \
@@ -435,6 +463,7 @@ mac_sign --force --options runtime $timestamp --entitlements "$DPK_ENTITLEMENTS_
 }
 if [[ -n $DPK_TEMP_ENTITLEMENTS ]]; then rm -f "$DPK_TEMP_ENTITLEMENTS"; fi
 
+begin_phase verify
 stage="verifying app and helper readiness"
 verify_out=$(codesign --verify --strict --deep "$APP" 2>&1) || { print -u2 -r -- "$verify_out"; fail "the signed app did not verify."; }
 HELPER_APP="$APP/Contents/Helpers/AmbulandoAgentHost.app"
@@ -492,6 +521,7 @@ archs=$(lipo -archs "$APP/Contents/MacOS/Ambulando" 2>/dev/null) || archs="unkno
 print "==> Built Ambulando $version (build $build), architectures: $archs"
 
 if (( package )); then
+    begin_phase zip
     stage="packaging the ZIP"
     dist_dir=${AMBULANDO_DIST_DIR:-$ROOT/dist}
     mkdir -p "$dist_dir"
@@ -505,6 +535,7 @@ if (( ! install )); then
     exit 0
 fi
 
+begin_phase install
 stage="checking this Mac can run the app"
 os_version=$(sw_vers -productVersion)
 if [[ -n $min_os ]] && ! is-at-least "$min_os" "$os_version"; then
@@ -600,6 +631,7 @@ if (( ${#others} )); then
 fi
 
 if (( open_app )); then
+    begin_phase launch
     stage="opening $dest"
     open "$dest" || fail "macOS could not open $dest."
     launched=""
