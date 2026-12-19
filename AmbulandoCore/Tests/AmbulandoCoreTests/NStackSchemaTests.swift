@@ -197,6 +197,7 @@ extension NStackSchemaTests {
         for revision in [0, 3] {
             let transport = StubTransport { request in
                 let signature = try decodeAuthorization(request)
+                if request.url?.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
                 XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
                 if request.url?.lastPathComponent == "capabilities" {
                     return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": 6,
@@ -227,7 +228,8 @@ extension NStackSchemaTests {
             let row = try await TypedInboxRuntime.deviceSettings(tables: tables, id: id, name: "Mac",
                                                                    expected: Int64(revision), changes: changes)
             XCTAssertEqual(row?["max_agent_jobs"]?.number, 15)
-            XCTAssertEqual(transport.recorded.compactMap(\.httpMethod), ["GET", revision == 0 ? "POST" : "PATCH", "GET"])
+            let deviceRequests = transport.recorded.filter { $0.url?.lastPathComponent != "sync-encryption" }
+            XCTAssertEqual(deviceRequests.compactMap(\.httpMethod), ["GET", revision == 0 ? "POST" : "PATCH", "GET"])
         }
     }
 }

@@ -27,6 +27,8 @@ private struct LocalRoutineOutput: View {
         Text(verbatim: notice).font(.callout)
       }
       switch sync {
+      case .savedLocally:
+        Text("Saved locally · Sync stopped. The original lease or signer is unavailable. No channel post confirmed.")
       case .pendingSync:
         Text("Execution finished · Answer saved on this Mac · Sync pending")
       case .pendingDelivery:
@@ -79,7 +81,7 @@ private struct LocalRoutineOutput: View {
       repeat {
         await refresh()
         do { try await Task.sleep(for: .seconds(5)) } catch { return }
-      } while !Task.isCancelled && (sync == .pendingSync || sync == .pendingDelivery || rawResult == nil)
+      } while !Task.isCancelled && (sync == .pendingSync || sync == .pendingDelivery || (sync == nil && rawResult == nil))
     }
   }
 }
@@ -552,11 +554,11 @@ private struct RoutineBrowser: View {
     .accessibilityIdentifier("routine.active." + run.occurrenceId)
   }
 
-  @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary, channel: String?) -> some View {
+  @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary, channel: String?, savedLocally: Bool) -> some View {
     let badgeColor: Color = parsed.isFailed ? .red
       : parsed.state == "succeeded" ? .green
       : parsed.state == "claimed" ? .orange : .secondary
-    let stateLabel = parsed.displayState
+    let stateLabel = savedLocally && ["claimed", "admitted"].contains(parsed.state) ? "Saved locally" : parsed.displayState
     let edition = data.proposals[parsed.versionId]
     let stepNames = edition?.payload["steps"]?.values ?? []
     let stamp = ChatTime.date(parsed.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? parsed.recordedAt
@@ -720,7 +722,7 @@ private struct RoutineBrowser: View {
         } label: {
             HStack {
               Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
-              Text(blocked ? "Did not start" : attempt.state == "pendingSync" ? "Sync pending" : attempt.state.capitalized)
+              Text(blocked ? "Did not start" : attempt.state == "pendingSync" ? "Sync pending" : attempt.state == "savedLocally" ? "Saved locally" : attempt.state.capitalized)
                 .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Color.secondary.opacity(0.12), in: Capsule())
               Spacer()
@@ -737,7 +739,7 @@ private struct RoutineBrowser: View {
     let proposal: RoutineProposal?
     let attempt: RoutineAttempt?
     var id: String { channel + run.occurrenceId + run.state }
-    var active: Bool { attempt?.state != "completed" && !run.isFailed && ["claimed", "admitted"].contains(run.state) }
+    var active: Bool { attempt?.state != "completed" && attempt?.state != "savedLocally" && !run.isFailed && ["claimed", "admitted"].contains(run.state) }
   }
 
   private func historyRows(_ data: RoutineLibrary, filter: String?) -> [HistoryRow] {
@@ -777,7 +779,7 @@ private struct RoutineBrowser: View {
             }
           }
       } else {
-        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel)
+        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel, savedLocally: row.attempt?.state == "savedLocally")
       }
     }
     ForEach(attempts.keys.sorted(), id: \.self) { version in

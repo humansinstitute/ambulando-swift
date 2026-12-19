@@ -523,6 +523,11 @@ private actor LedgerFixture {
         expiry = Date().addingTimeInterval(40)
         rejectCompletion = true
     }
+    func expireLease() { expiry = Date().addingTimeInterval(-120) }
+    func acceptWithoutAcknowledgement(_ inline: Data) throws {
+        stored = try JSONSerialization.jsonObject(with: inline) as? RoutineObject
+        completion = id()
+    }
     func replaceLease() { claim = id() }
     let scope: RoutineAuthority
     let executor: String
@@ -692,6 +697,7 @@ extension RoutineEngineTests {
                       permissions: [], inputs: ["text":"ask.data"],
                       functionSource: #"{"input":"text","label":"Answer","operation":"uppercase"}"#)
             ])
+        spec.manualTriggerExtra = ["post_to_chat": .bool(true)]
         spec.schedule = RoutineSchedule(timezone: "UTC", weekdays: [1,2,3,4,5,6,7], hour: 8, minute: 0)
         let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
@@ -1282,10 +1288,12 @@ extension RoutineEngineTests {
         try await engine.setProviderConfig(.init(mode: .byoCLISDK, modelId: "cli", cliKind: .claudeCode,
                                                  cliExecutablePath: cli.path))
         let scopeID = id()
-        let spec = RoutineDraft(base: nil, name: "Fixture", summary: "Local only", device: device, inputs: [],
+        var spec = RoutineDraft(base: nil, name: "Fixture", summary: "Local only", device: device, inputs: [],
             outputs: ["final": "ask.result"], steps: [
                 .init(key: "ask", title: "Ask", prompt: "Say hello", dependencies: [], permissions: [], inputs: [:])
             ], manualTriggerExtra: ["scope_id": .string(scopeID), "channel_id": .string(channel)])
+        let legacy = try RoutinePlan(spec, channel: channel, agent: engine.identity.npub, proposed: true)
+        spec.manualTriggerExtra?["post_to_chat"] = .bool(true)
         let plan = try RoutinePlan(spec, channel: channel, agent: engine.identity.npub, proposed: true)
         var launch = try RoutineLaunch(origin: binding.origin, service: npub(1), workspace: workspace,
             app: npub(2), channel: channel, owner: npub(3), executor: engine.identity.npub, point: machine.publicKey,
@@ -1302,8 +1310,17 @@ extension RoutineEngineTests {
         XCTAssertThrowsError(try RoutineDelivery(launch, plan: plan))
         launch.scopeID = scopeID
         launch.postToChat = true
+        for trigger in ["manual", "schedule"] {
+            var old = launch
+            old.trigger = trigger
+            for requested in [nil, true, false] as [Bool?] {
+                old.postToChat = requested
+                XCTAssertFalse(try RoutineDelivery(old, plan: legacy).enabled)
+            }
+        }
         let parallel = RoutineDraft(base: nil, name: "Parallel", summary: "Test", device: device, inputs: [],
-            outputs: ["one":"rick.result","two":"brick.result"], steps: Array(branchJoinDraft().steps.dropLast()))
+            outputs: ["one":"rick.result","two":"brick.result"], steps: Array(branchJoinDraft().steps.dropLast()),
+            manualTriggerExtra: ["post_to_chat": .bool(true)])
         let graph = try RoutinePlan(parallel, channel: channel, agent: npub(4), proposed: true)
         XCTAssertThrowsError(try RoutineDelivery(launch, plan: graph))
         launch.outputStepID = "socrates"
@@ -1407,7 +1424,7 @@ extension RoutineEngineTests {
     func testSavedInstructionPreviewRenewalAndPendingSync() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }
-        for mode in ["private", "preview", "post", "replaced"] {
+        for mode in ["private", "preview", "post", "replaced", "expired", "unsigned", "lostAck"] {
             let scopeID = id()
             let enabled = mode != "private"
             let spec = RoutineDraft(base: nil, name: "Answer", summary: "Fixture", device: device, inputs: [],
@@ -1460,26 +1477,38 @@ extension RoutineEngineTests {
             let pending = try await queue.pending(store)
             let item = try XCTUnwrap(pending.first)
             if mode == "replaced" { await server.replaceLease() }
+            if mode == "expired" { await server.expireLease() }
+            if mode == "lostAck" { try await server.acceptWithoutAcknowledgement(XCTUnwrap(item.inline)) }
+            let terminal = ["replaced", "expired", "unsigned"].contains(mode)
             do {
-                try await queue.flush(item, ledger: ledger, store: store, answers: answers)
-                XCTAssertFalse(delivery.enabled)
+                try await queue.flush(item, ledger: ledger, store: store, answers: answers,
+                                      canComplete: !["unsigned", "lostAck"].contains(mode))
+                XCTAssertTrue(terminal || !delivery.enabled)
             } catch {
-                if mode == "replaced" {
-                    XCTAssertEqual(try answers.status(occurrence), .pendingSync)
-                } else {
-                    XCTAssertEqual(try answers.status(occurrence), .pendingDelivery)
-                    let queued = try await queue.pending(store)
-                    let locator = try XCTUnwrap(queued.first)
-                    XCTAssertNil(locator.inline)
-                    try await queue.flush(locator, ledger: ledger, store: store, answers: answers)
-                    XCTAssertEqual(try answers.status(occurrence), .posted)
-                }
+                guard !terminal && delivery.enabled else { throw error }
+                XCTAssertEqual(try answers.status(occurrence), .pendingDelivery)
+                let queued = try await queue.pending(store)
+                let locator = try XCTUnwrap(queued.first)
+                XCTAssertNil(locator.inline)
+                try await queue.flush(locator, ledger: ledger, store: store, answers: answers)
+                XCTAssertEqual(try answers.status(occurrence), .posted)
+            }
+            let persisted = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: journal.file(request.source)))
+            XCTAssertEqual(persisted.state, terminal ? "savedLocally" : "completed")
+            XCTAssertNil(persisted.error)
+            let remaining = try await queue.pending(store)
+            XCTAssertTrue(remaining.isEmpty)
+            if terminal {
+                XCTAssertEqual(try answers.status(occurrence), .savedLocally)
+                XCTAssertEqual(try answers.load(occurrence).first?.text, "Saved answer")
+                let completion = await server.completion
+                XCTAssertNil(completion)
             }
             if !delivery.enabled { XCTAssertEqual(try answers.status(occurrence), .privateResult) }
             let claims = await server.claims, renewals = await server.renewals, messages = await server.messages
             XCTAssertEqual(claims, 1)
             XCTAssertEqual(renewals, 1)
-            XCTAssertEqual(messages.count, mode == "post" ? 1 : 0)
+            XCTAssertEqual(messages.count, ["post", "lostAck"].contains(mode) ? 1 : 0)
         }
     }
 

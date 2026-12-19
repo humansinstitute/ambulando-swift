@@ -199,8 +199,8 @@ final class RoutineDefinitionTests: XCTestCase {
     let channel = try XCTUnwrap(all["channel_id"]?.text)
     var draft = try RoutineDefinition.fromEditionPayload(
       XCTUnwrap(all["simple_daily_v1"]?["payload"]), channelId: channel)
-    XCTAssertTrue(draft.postScheduledResults)
-    draft.postScheduledResults = false
+    XCTAssertFalse(draft.postScheduledResults)
+    draft.postScheduledResults = true
     draft.channelId = UUID().uuidString.lowercased()
     XCTAssertThrowsError(try draft.compile(propose: true, existingRoutineRowVersion: "5"))
     draft.manualTriggerConfig["scope_id"] = .string(UUID().uuidString.lowercased())
@@ -212,7 +212,7 @@ final class RoutineDefinitionTests: XCTestCase {
     XCTAssertEqual(write.ops.first?.expectedRowVersion, "5")
     XCTAssertTrue(write.ops.allSatisfy { $0.container == draft.channelId })
     let next = try RoutineDefinition.fromEditionPayload(write.payload, channelId: draft.channelId)
-    XCTAssertFalse(next.postScheduledResults)
+    XCTAssertTrue(next.postScheduledResults)
     XCTAssertEqual(next.outputStepID, draft.outputStepID)
     XCTAssertEqual(write.payload["steps"], all["simple_daily_v1"]?["payload"]?["steps"])
   }

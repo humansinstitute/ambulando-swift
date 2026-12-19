@@ -140,8 +140,7 @@ Under **When finished**, choose **Keep private** or a channel. New Mac
 Routines start private. Choosing a channel also selects the Routine's own
 channel. Review the move warning before changing an existing assignment.
 The saved choice governs scheduled runs and **Run & post**. Older editions
-without a saved choice keep their existing schedule behaviour and manual
-runs stay private. A single final step supplies its answer automatically.
+without a saved choice stay private for both scheduled and manual runs. A single final step supplies its answer automatically.
 For parallel branches choose a final step. The builder maps the output
 `result` to `<step_key>.result` (for example `result.result`) and retains
 existing custom output mappings. The assigned host uses only
@@ -161,7 +160,10 @@ desktop-only key cannot sign in the background. **Retry delivery only**
 uses the verified completion and the original occurrence, which the server
 uses to deduplicate a lost acknowledgement. Neither retry runs the agent
 or its tools. A local answer by itself cannot authorize a new post.
-An expired or replaced lease with no completion requires reconciliation.
+If the host confirms there is no completion and the original lease has
+expired or changed, or the legacy signer is unavailable, the run shows
+**Saved locally**. Automatic retries stop. Open **Show saved answers on
+this Mac** to read the output. A failed receipt lookup leaves sync pending.
 
 Signed inline history accepts 65,536 bytes. If the full record
 does not fit, the signed receipt includes step status and a notice identifying

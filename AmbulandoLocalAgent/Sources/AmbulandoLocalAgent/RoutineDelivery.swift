@@ -22,11 +22,11 @@ struct RoutineDelivery: Sendable {
                 guard case .bool(let flag) = value, launch.postToChat == nil || launch.postToChat == flag
                 else { throw RoutineError.staleVersion }
                 enabled = flag
-            } else { enabled = launch.postToChat ?? true }
+            } else { enabled = false }
         } else {
             // A manual Preview can suppress a saved post, never upgrade a private edition.
             enabled = launch.trigger == "manual" && launch.postToChat == true
-                && (config["post_to_chat"] == nil || config["post_to_chat"] == .bool(true))
+                && config["post_to_chat"] == .bool(true)
         }
         let dependencies = Set(plan.order.flatMap(\.dependencies))
         let leaves = plan.order.map(\.key).filter { !dependencies.contains($0) }
@@ -58,7 +58,9 @@ struct PendingDelivery: Codable, Sendable, Equatable {
     var previous: String?
     var post: Bool?
 
-    func confirm(_ ledger: RoutineLedger, initial: Bool) async throws {
+    enum Confirmation { case verified, savedLocally }
+
+    func confirm(_ ledger: RoutineLedger, initial: Bool, canComplete: Bool) async throws -> Confirmation {
         guard ledger.scope == scope else { throw RoutineError.unsupportedAuthority }
         if let inline, let previous {
             guard SHA256Hex.of(inline) == digest else { throw RoutineError.invalidResult }
@@ -87,10 +89,20 @@ struct PendingDelivery: Codable, Sendable, Equatable {
                 }
             }
             if missing {
-                let head = try await ledger.head()
+                // Only a validated empty admission can retire a replay. A read
+                // failure or an inconsistent receipt must remain retryable.
+                guard canComplete else {
+                    guard !initial else { throw RoutineError.unsupportedAuthority }
+                    return .savedLocally
+                }
+                let head = try await ledger.head(includeExpired: true)
                 guard case .leased(let id, let active, let expiry) = head, id == previous,
                       active == occurrence, expiry > Int64(Date().timeIntervalSince1970)
-                else { throw RoutineLaunchFailure(message: "Original lease unavailable. No new run or chat post attempted.") }
+                else {
+                    // The head can advance between reads after a lost acknowledgement.
+                    guard !initial else { throw RoutineError.writeUnconfirmed }
+                    return try await confirm(ledger, initial: false, canComplete: false)
+                }
                 let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
                 do { _ = try await ledger.transition(consent, head, inline) }
                 catch { try Task.checkCancellation() }
@@ -103,6 +115,7 @@ struct PendingDelivery: Codable, Sendable, Equatable {
               let result = receipt["result"] as? RoutineObject, (result["delivery"] is RoutineObject) == (post ?? true),
               SHA256Hex.of(Data(try routineJSON(result).utf8)) == digest else { throw RoutineError.writeUnconfirmed }
         try scope.checkPins(intent)
+        return .verified
     }
 
     func deliver(_ ledger: RoutineLedger) async throws {
@@ -135,12 +148,21 @@ actor DeliveryOutbox {
     }
 
     func flush(_ item: PendingDelivery, ledger: RoutineLedger, store: LocalAgentSecretStore,
-               answers: RoutineAnswers? = nil, initial: Bool = false) async throws {
+               answers: RoutineAnswers? = nil, initial: Bool = false, canComplete: Bool = true) async throws {
         guard !sending.contains(where: { matches($0, item) }), try pending(store).contains(item) else { throw RoutineError.writeUnconfirmed }
         sending.append(item)
         defer { sending.removeAll { $0 == item } }
-        try await item.confirm(ledger, initial: initial)
-        if item.post != false {
+        func record(_ status: RoutineSyncStatus) throws {
+            try answers?.mark(item.occurrence, status)
+            if !initial, let answers {
+                try AttemptJournal(directory: answers.directory).reconcile(item.occurrence, status: status)
+            }
+        }
+        if try await item.confirm(ledger, initial: initial, canComplete: canComplete) == .savedLocally {
+            guard answers != nil else { throw RoutineError.writeUnconfirmed }
+            try record(.savedLocally)
+        } else if item.post != false {
+            try record(.pendingDelivery)
             // Once confirmed, discard the replayable envelope. Even if a later
             // read omits the receipt, this queue entry can only deliver it.
             if item.inline != nil {
@@ -150,7 +172,6 @@ actor DeliveryOutbox {
                 let items = try pending(store).map { $0 == item ? locator : $0 }
                 try store.upsert(service: service, account: account, data: JSONEncoder().encode(items))
             }
-            try answers?.mark(item.occurrence, .pendingDelivery)
             do { try await item.deliver(ledger) }
             catch {
                 if initial { return }
@@ -158,7 +179,7 @@ actor DeliveryOutbox {
             }
             try answers?.mark(item.occurrence, .posted)
         } else {
-            try answers?.mark(item.occurrence, .privateResult)
+            try record(.privateResult)
         }
         let remaining = try pending(store).filter { !matches($0, item) }
         try store.upsert(service: service, account: account, data: JSONEncoder().encode(remaining))

@@ -64,7 +64,7 @@ public struct SavedRoutineAnswer: Codable, Sendable, Identifiable {
 }
 
 public enum RoutineSyncStatus: String, Sendable {
-    case pendingSync, pendingDelivery, posted, privateResult
+    case pendingSync, pendingDelivery, posted, privateResult, savedLocally
 }
 
 struct RoutineAnswers: Sendable {
@@ -147,6 +147,20 @@ struct AttemptJournal: Sendable {
                                     appropriateFor: nil, create: true).appendingPathComponent("AmbulandoDesktop")
     }
 
+    init(directory: URL) { self.directory = directory }
+
+    func reconcile(_ occurrence: String, status: RoutineSyncStatus) throws {
+        guard let execution = try acquire(".execution") else { throw RoutineError.writeUnconfirmed }
+        defer { close(execution) }
+        for var row in try rows(recover: false, readOnly: false)
+            where row.occurrenceID == occurrence && ["running", "pendingSync", "failed"].contains(row.state) {
+            row.state = status == .savedLocally ? "savedLocally" : "completed"
+            row.error = nil
+            row.updatedAt = Date()
+            try JSONEncoder().encode(row).write(to: file(row.source), options: .atomic)
+        }
+    }
+
     init(root: URL, boundary: [String]) throws {
         directory = root.appendingPathComponent("routine-attempts")
             .appendingPathComponent(SHA256Hex.of(try JSONEncoder().encode(boundary)))
@@ -192,6 +206,9 @@ struct AttemptJournal: Sendable {
                     let answers = RoutineAnswers(directory: directory)
                     switch try answers.status(occurrence) {
                     case .pendingSync: row.state = "pendingSync"
+                    case .savedLocally:
+                        row.state = "savedLocally"
+                        row.error = nil
                     case .pendingDelivery, .posted, .privateResult:
                         row.state = "completed"
                         row.error = nil

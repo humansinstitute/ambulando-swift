@@ -72,7 +72,7 @@ extension RoutineAuthority {
         else { throw RoutineError.unsupportedAuthority }
     }
 
-    func inspect(_ response: RoutineObject) throws -> Head {
+    func inspect(_ response: RoutineObject, includeExpired: Bool = false) throws -> Head {
         guard let head = response["head"] as? RoutineObject, let id = head["id"] as? String,
               isLowercaseUUID(id), let intent = head["intent"] as? RoutineObject
         else { throw RoutineError.unsupportedAuthority }
@@ -81,7 +81,7 @@ extension RoutineAuthority {
         case "assign", "complete": return .ready(previous: id)
         case "claim", "renew":
             guard let raw = head["expires_at"] as? String, let expiry = InstructionVerifier.parseISO8601(raw),
-                  expiry > Date(), let occurrence = intent["occurrence_id"] as? String,
+                  includeExpired || expiry > Date(), let occurrence = intent["occurrence_id"] as? String,
                   isLowercaseUUID(occurrence) else { throw RoutineError.unsupportedAuthority }
             return .leased(previous: id, occurrence: occurrence, expires: Int64(expiry.timeIntervalSince1970))
         default: throw RoutineError.unsupportedAuthority
@@ -103,9 +103,9 @@ struct RoutineLedger: Sendable {
         return value
     }
 
-    func head() async throws -> RoutineAuthority.Head {
+    func head(includeExpired: Bool = false) async throws -> RoutineAuthority.Head {
         try scope.checkBinding(await read(.binding), executorID: executorID)
-        return try scope.inspect(await read(.inspect))
+        return try scope.inspect(await read(.inspect), includeExpired: includeExpired)
     }
 
     func validate(_ row: RoutineObject, trigger: String, source: String, inputs: Data) throws -> String {

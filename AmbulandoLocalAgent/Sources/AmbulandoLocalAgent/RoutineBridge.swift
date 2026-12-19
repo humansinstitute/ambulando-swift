@@ -320,7 +320,7 @@ extension LocalAgentRegistry {
         }
         let answers = try RoutineAnswers(root: hostRoot, scope: scope)
         try await DeliveryOutbox.shared.flush(item, ledger: ledger, store: secretStore,
-                                             answers: item.post == nil ? nil : answers)
+                                             answers: item.post == nil ? nil : answers, canComplete: canComplete)
     }
 
     func retryDeliveries() async {

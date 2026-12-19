@@ -822,7 +822,7 @@ public struct RoutineDefinition: Equatable, Sendable {
   }
 
   public var postScheduledResults: Bool {
-    get { manualTriggerConfig["post_to_chat"].map { $0 == .bool(true) } ?? true }
+    get { manualTriggerConfig["post_to_chat"] == .bool(true) }
     set { manualTriggerConfig["post_to_chat"] = .bool(newValue) }
   }
 
