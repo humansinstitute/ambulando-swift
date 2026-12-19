@@ -28,7 +28,7 @@ def main(executable):
             "current_version": {"id": str(uuid.uuid4()), "sha256_hex": hashlib.sha256(package.read_bytes()).hexdigest()},
         }
         record.write_text(json.dumps({"file": row}))
-        for mode in ("-CheckPrivateLinks", "-CheckPrivateCreate"):
+        for mode in ("-CheckPrivateLinks", "-CheckStalePrivateLink", "-CheckPrivateCreate"):
             subprocess.run([executable, "-AmbulandoUITestFixture", "-AmbulandoMacThreadRegression",
                             "-AmbulandoMacPrivateSiteCheck", mode],
                            env=dict(os.environ, AMBULANDO_SITE_ROW=str(record), AMBULANDO_SITE_ZIP=str(package)),

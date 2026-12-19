@@ -82,7 +82,7 @@ struct MacThreadArtefactLayout<Content: View>: View {
         }
         #if DEBUG
         .onAppear {
-            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacThreadArtefactsCheck") { MacThreadArtefacts.testingState = state }
+            if PrivateSiteFixture.localInstall || ProcessInfo.processInfo.arguments.contains("-AmbulandoMacThreadArtefactsCheck") { MacThreadArtefacts.testingState = state }
         }
         #endif
         .task(id: model.selectedWorkspaceBoundary?.id) {

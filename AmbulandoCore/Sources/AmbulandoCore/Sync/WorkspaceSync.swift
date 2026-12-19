@@ -115,14 +115,14 @@ public struct WorkspaceSync: Sendable {
 extension WorkspaceSync {
     /// The local installation catalogue is the durable source for create-only backfill.
     public func refreshPrivateSiteLinks(
-        installationChanged: Bool,
+        replacePending: Bool,
         installed: @escaping @MainActor @Sendable () -> [PrivateSiteLink],
         receive: @escaping @MainActor @Sendable ([PrivateSiteLink]) -> Void
     ) async {
         guard let boundary, let writeActivity else { return }
         let key = "private-site-links:" + boundary.id
         await engine.enqueue(key, priority: .background, force: true, retries: SyncBackoff.readRetries,
-                             replacePending: installationChanged) {
+                             replacePending: replacePending) {
             try await identity.requireSigner(npub: boundary.signerNpub)
             let lease = try writeActivity.lease()
             let cached = try await store.reader.state(key)

@@ -113,6 +113,22 @@ struct MacFileDetail: View {
                     .buttonStyle(.ambCompactPrimary)
                     .disabled(!model.isUnlocked)
                     .accessibilityIdentifier("file.download")
+                if model.isUnlocked, let boundary = openedBoundary, boundary == model.selectedWorkspaceBoundary,
+                   boundary.workspaceId == file.workspaceId, file.displayName.lowercased().hasSuffix(".zip"),
+                   let candidate = PrivateSite(model, fileID: file.id), candidate.accepts(file) {
+                    let installed = model.installedPrivateSites.first { $0.id == candidate.id }
+                    Button {
+                        guard model.selectedWorkspaceBoundary == boundary, model.isUnlocked else { return }
+                        var source = installed ?? candidate
+                        source.channel = file.channelId
+                        source.sourceScope = file.scopeId
+                        model.publicSites.privateRequest = source
+                    } label: {
+                        Label(installed == nil ? "Review NSite" : "Review NSite update", systemImage: "lock.app")
+                    }
+                    .buttonStyle(.ambCompactSecondary)
+                    .accessibilityIdentifier("file.reviewNSite")
+                }
                 if let cached, model.isUnlocked {
                     Button { quickLook = cached } label: { Label("Quick Look", systemImage: "eye") }
                         .buttonStyle(.ambCompactSecondary)

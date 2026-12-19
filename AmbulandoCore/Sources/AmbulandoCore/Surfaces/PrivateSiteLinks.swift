@@ -55,20 +55,33 @@ struct PrivateSiteDirectory: Sendable {
     // App rows have no protection envelope. A cached sync decision cannot
     // authorize a later page or write, even within the same refresh.
     private func requireStandardWorkspace() async throws {
-        struct State: Decodable { let workspace_id, mode: String }
-        struct SyncState: Decodable { let workspace_id: String; let enabled: Bool }
+        struct Identity: Decodable { let workspace_id, app_npub: String }
+        struct State: Decodable { let workspace_id, mode: String; let identity: Identity? }
+        struct SyncState: Decodable { let workspace_id, app_npub: String?; let identity: Identity?; let enabled: Bool }
+        func matches(_ identity: Identity?) -> Bool {
+            guard let identity else { return true }
+            return identity.workspace_id == boundary.workspaceId && identity.app_npub == boundary.appNpub
+        }
+        func absent(_ fields: [String], in data: Data) -> Bool {
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            return fields.allSatisfy { object[$0] == nil || object[$0] is NSNull }
+        }
         let workspace = boundary.workspaceId
         let base = try TowerAPI.base(workspace)
         let state = try await client.exchange(method: "GET", path: base + "/encryption/state",
                                               appNpub: boundary.appNpub, jsonBody: nil)
         guard state.status == 200, let mode = try? JSONDecoder().decode(State.self, from: state.body),
-              mode.workspace_id == workspace, mode.mode == "standard" else {
+              mode.workspace_id == workspace, matches(mode.identity), mode.mode == "standard",
+              absent(["active_epoch", "key_id"], in: state.body) else {
             throw FreshCoreError("standard_workspace_required")
         }
         let sync = try await client.exchange(method: "GET", path: base + "/sync-encryption",
                                              appNpub: boundary.appNpub, jsonBody: nil)
         guard sync.status == 200, let protection = try? JSONDecoder().decode(SyncState.self, from: sync.body),
-              protection.workspace_id == workspace, !protection.enabled else {
+              !protection.enabled, absent(["epoch", "protocol", "encryption_epoch"], in: sync.body),
+              // v4 returns identity alongside enabled. Check every supplied boundary.
+              (protection.workspace_id ?? protection.identity?.workspace_id) == workspace,
+              matches(protection.identity), protection.app_npub == nil || protection.app_npub == boundary.appNpub else {
             throw FreshCoreError("standard_workspace_required")
         }
     }

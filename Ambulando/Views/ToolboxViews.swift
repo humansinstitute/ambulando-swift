@@ -328,6 +328,18 @@ struct AppsView: View {
                     Button("Manage apps", systemImage: "slider.horizontal.3") { if permitted { managing = true } }.disabled(!permitted)
                         .accessibilityIdentifier("apps.manage")
                 }
+                #if os(macOS)
+                if permitted, let scope = currentBoundary {
+                    let key = "private-site-links:" + scope
+                    if let error = model.syncError(forKey: key) {
+                        privateSyncWarning(error.contains("app_not_found")
+                            ? "Private apps need an enabled workspace app registration."
+                            : "Couldn’t sync private apps. Check workspace protection and app access.")
+                    } else if model.syncStatus.connectionFailures.contains(key) {
+                        privateSyncWarning("Couldn’t sync private apps. Check your connection.")
+                    }
+                }
+                #endif
                 AppCardGrid {
                     Button { if canLaunch { model.openGoals() } } label: {
                         AppCard(title: "Goals", subtitle: "Your goals and progress", symbol: "target")
@@ -437,6 +449,14 @@ struct AppsView: View {
         .onChange(of: model.canRead) { _, readable in if !readable { managing = false } }
         .onChange(of: model.navigation.value.accessLost) { _, lost in if lost { managing = false } }
     }
+    #if os(macOS)
+    private func privateSyncWarning(_ message: String) -> some View {
+        HStack {
+            Label(message, systemImage: "exclamationmark.icloud")
+            Button("Retry") { refresh(force: true) }.disabled(!canLaunch).accessibilityIdentifier("apps.private.retry")
+        }
+    }
+    #endif
     private func startLaunchers() {
         guard model.isUnlocked, model.canRead, !model.navigation.value.accessLost, currentBoundary != nil,
               workspace.id == model.selectedWorkspace?.id, workspace.appNpub == model.selectedWorkspace?.appNpub else {
@@ -474,6 +494,11 @@ struct AppsView: View {
     }
     private func refresh(force: Bool = false) {
         guard canLaunch else { return }
+        #if os(macOS)
+        if let entry = model.enabledWorkspaceEntries.first(where: { $0.id == currentBoundary }) {
+            model.refreshPrivateSites(entry, replacePending: force)
+        }
+        #endif
         model.openToolbox(workspace, force: force)
         if let sync = model.sync, let c = model.connection { Task { await sync.refreshPersonalAgentLaunchers(c, workspace, force: force) } }
     }

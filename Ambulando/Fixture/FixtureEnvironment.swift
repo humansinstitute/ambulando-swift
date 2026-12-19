@@ -656,7 +656,7 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
            request.value(forHTTPHeaderField: "Authorization") != nil {
             let base = "/api/v4/flightdeck-pg/workspaces/\(FixtureTower.studio)"
             if path == base + "/encryption/state" { return (200, ["workspace_id": FixtureTower.studio, "mode": "standard"]) }
-            if path == base + "/sync-encryption" { return (200, ["workspace_id": FixtureTower.studio, "enabled": false]) }
+            if path == base + "/sync-encryption" { return (200, ["identity": ["workspace_id": FixtureTower.studio, "app_npub": FixtureTower.appNpub], "enabled": false, "protocol": NSNull(), "epoch": NSNull()]) }
         }
         #endif
         if path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }

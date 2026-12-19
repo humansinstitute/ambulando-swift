@@ -171,16 +171,23 @@ read its catalogue. Retain the original backup for any future migration.
 Public and private installs reject conflicting aliases. Loss of access does
 not redirect a private alias to a public app.
 
-### Personal links across devices (Mac build 367)
+### Personal links across devices (Mac build 368)
 
-On startup, foreground refresh and installation, each enabled workspace syncs
-private links in the background. Open **Apps → Download and review** to fetch a
+Open a ZIP File in a chat preview or Files and select **Review NSite**.
+For a local installation use **Review NSite update**. Review checks the current
+File and package before showing **Trust and install** or **Trust and update**.
+A ZIP extension alone never establishes trust. Ordinary download and reference
+actions remain available. Opening the preview does not download a ZIP.
+
+Each enabled workspace syncs private links in the background on startup,
+foreground refresh and installation. Opening Apps refreshes the selected
+workspace. Open **Apps → Download and review** to fetch a
 package. The Mac checks current File access, channel, revision, optional version
 and digest before download. A changed release requires **Review latest version**
 and the normal trust decision. An unavailable File can be retried. The Mac
 rechecks the File on approval and on later launches, reusing verified local bytes.
 Existing installations take precedence. Removing a card hides that File on
-this Mac until you explicitly install it again through its install mention.
+this Mac until you explicitly install it again through File review or its install mention.
 Other devices keep their links. Permissions, browser data and keys stay local.
 
 The SQLite link cache is partitioned by the workspace boundary. The existing
@@ -196,8 +203,13 @@ workspaces skip link exchange because the row format has no E1 envelope.
 Before each list page and each create, including retries, the Mac signs two
 workspace GETs. Both must return HTTP 200 and the exact workspace ID.
 `encryption/state` must report `mode: "standard"` and `sync-encryption` must
-report `enabled: false`. If either check fails, the Mac keeps the local
-catalogue and cached links for the next refresh.
+report `enabled: false`. The v4 sync response identifies the workspace and app
+under `identity`. Older responses with a top-level workspace ID are supported.
+Conflicting identifiers or active encryption metadata stop the exchange.
+If checks fail the Mac keeps local installations and cached links. Apps shows
+a retry action for discovery errors. An `app_not_found` response requires a
+workspace administrator to check registration. The Mac does not register an app
+on behalf of the user.
 
 Use `fetch` with an absolute URL and explicit authorization headers. A native
 bridge accepts GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, with buffered
@@ -238,7 +250,8 @@ For a synthetic cross-device check, run
 `python3 scripts/check-private-links.py "/path/to/Ambulando Test.app/Contents/MacOS/Ambulando Test"`
 with an unsandboxed Test build. This creates a disposable Tracker ZIP, serves
 only metadata on startup, then checks the card, download count, consent,
-cached launches, removal, stale sources and older catalogue backfill.
+cached launches, removal, stale version review, chat preview installation and
+updates, and older catalogue backfill.
 
 For the separate install-mention check, use an authorized File download and its matching File show JSON in ignored
 scratch storage. Build the isolated AmbulandoMacTest scheme with the Test

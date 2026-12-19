@@ -99,14 +99,14 @@ extension MusterRelease {
 }
 
 extension AppModel {
-    func refreshPrivateSites(_ entry: EnabledWorkspaceEntry, installationChanged: Bool = false) {
+    func refreshPrivateSites(_ entry: EnabledWorkspaceEntry, replacePending: Bool = false) {
         guard isUnlocked, entry.enabled, let runtime = entry.runtime, runtime.writeActivity.isEnabled,
               currentSigner == entry.boundary.signerNpub else { return }
         let scope = entry.boundary.id
         let workspace = entry.boundary.workspaceId
         let sync = runtime.sync
         Task {
-            await sync.refreshPrivateSiteLinks(installationChanged: installationChanged) { [weak self, weak entry] in
+            await sync.refreshPrivateSiteLinks(replacePending: replacePending) { [weak self, weak entry] in
                 guard let self, let entry, entry.enabled, self.isUnlocked,
                       entry.boundary.signerNpub == self.currentSigner else { return [] }
                 return self.catalogue(scope).compactMap { site in
@@ -194,7 +194,7 @@ extension AppModel {
         else {
             defaults.removeObject(forKey: site.hiddenKey)
             if let entry = enabledWorkspaceEntries.first(where: { $0.id == site.scope }) {
-                refreshPrivateSites(entry, installationChanged: true)
+                refreshPrivateSites(entry, replacePending: true)
             }
         }
         publicSites.revision += 1
@@ -345,11 +345,12 @@ struct PrivateSiteSheet: View {
             if changed {
                 Text("This File differs from the app added on your other device. Review the current version before installing.")
                 Button("Review latest version") { changed = false; latest = true; reviewed = nil; attempt += 1 }
+                    .accessibilityIdentifier("apps.private.latest")
             } else if failed {
                 Text("Couldn’t verify this package. Check File access, package format, alias conflicts and your connection.")
                 Button("Retry") { reviewed = nil; failed = false; attempt += 1 }
             } else if let verified = reviewed, let manifest = verified.manifest {
-                Text("Trust and install \(manifest.alias) in Apps?").font(.headline)
+                Text(site.manifest == nil ? "Trust and install \(manifest.alias) in Apps?" : "Trust and update \(manifest.alias) in Apps?").font(.headline)
                 Text("This app runs JavaScript and can read its saved data and files you choose. It can request signatures, your public key and self-encryption or decryption. Only install software you trust.")
                 if manifest.origins.isEmpty { Text("Network access blocked") }
                 else {
@@ -362,7 +363,7 @@ struct PrivateSiteSheet: View {
                 }
                 Text("Server \(model.selectedWorkspaceBoundary?.origin ?? "")\nWorkspace \(model.selectedWorkspace?.label ?? "")\nAccount \(model.currentSigner ?? "")\nFile \(site.fileID) · Revision \(verified.revision ?? 0)\nSHA-256 \(verified.digest ?? "")")
                     .font(.caption.monospaced()).textSelection(.enabled)
-                Button("Trust and install") { attempt += 1 }.disabled(model.publicSites.openingPrivateSite != nil)
+                Button(site.manifest == nil ? "Trust and install" : "Trust and update") { attempt += 1 }.disabled(model.publicSites.openingPrivateSite != nil)
                     .accessibilityIdentifier("apps.private.install")
             } else { ProgressView("Verifying File…") }
         }
@@ -446,9 +447,17 @@ enum PrivateSiteFixture {
     static func record() throws -> [String: Any] {
         guard let result = try JSONSerialization.jsonObject(with: data("AMBULANDO_SITE_ROW")) as? [String: Any],
               let row = result["file"] as? [String: Any] else { throw NSiteFailure.invalid }
+        if updated.withLock({ $0 }), let revision = row["row_version"] as? Int {
+            var next = row
+            next["row_version"] = revision + 1
+            return next
+        }
         return row
     }
-    static let links = ProcessInfo.processInfo.arguments.contains("-CheckPrivateLinks")
+    static let missingRegistration = OSAllocatedUnfairLock(initialState: localInstall)
+    static let updated = OSAllocatedUnfairLock(initialState: false)
+    static let staleLink = ProcessInfo.processInfo.arguments.contains("-CheckStalePrivateLink")
+    static let links = staleLink || ProcessInfo.processInfo.arguments.contains("-CheckPrivateLinks")
     static let localInstall = ProcessInfo.processInfo.arguments.contains("-CheckPrivateCreate")
     static let denyFile = OSAllocatedUnfairLock(initialState: false)
     static let downloads = OSAllocatedUnfairLock(initialState: 0)
@@ -461,6 +470,7 @@ enum PrivateSiteFixture {
         if links || localInstall, path == "/api/v4/flightdeck-pg/workspaces/\(FixtureTower.studio)/apps/\(FixtureTower.appNpub)/db/\(collection)/rows" {
             guard request.value(forHTTPHeaderField: "Authorization") != nil,
                   request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub") == FixtureTower.appNpub else { throw NSiteFailure.invalid }
+            if missingRegistration.withLock({ $0 }) { return (404, ["code": "app_not_found"]) }
             if request.httpMethod == "POST" {
                 guard let body = request.httpBody,
                       let row = try JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -490,8 +500,9 @@ enum PrivateSiteFixture {
             let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: record()))
             guard let digest = file.sha256, let version = PrivateSite.version(file) else { throw NSiteFailure.invalid }
             let data: [String: Any] = ["schema": 1, "workspace_id": FixtureTower.studio, "channel_id": file.channelId,
-                "file_id": file.id, "title": "Tracker", "alias": "tracker.ambulando", "revision": file.rowVersion,
-                "sha256": digest, "version_id": version]
+                "file_id": file.id, "title": "Tracker", "alias": "tracker.ambulando", "revision": staleLink ? file.rowVersion - 1 : file.rowVersion,
+                "sha256": staleLink ? String(repeating: "1", count: 64) : digest,
+                "version_id": staleLink ? FixtureTower.generalChannel : version]
             let row: [String: Any] = ["app_npub": FixtureTower.appNpub, "collection": collection, "visibility": "private",
                 "owner_npub": owner, "row_id": SHA256Hex.of(owner + "-" + FixtureTower.studio + "-" + file.id), "data": data]
             var invalid = row
@@ -594,7 +605,7 @@ extension MacThreadRegression {
                 .compactMap(RichLinks.mentionTarget).first else { throw Failure(description: "rendered File link") }
             return link
         }
-        let ordinary = try rendered("Download Muster.zip", id)
+        let ordinary = try rendered("Tracker — revision 3", id)
         let unrelated = try rendered("Install " + manifest.name, FixtureTower.generalChannel)
         try require(ordinary.kind == "file" && unrelated.kind == "private-site-install", "ordinary File routing")
         let link = try rendered("Install " + manifest.name, id)
@@ -607,18 +618,56 @@ extension MacThreadRegression {
             await settle()
             try await waitFor(window, "apps.private.download." + id, "download card")
             try press(window, "apps.private.download." + id)
+        } else if PrivateSiteFixture.localInstall {
+            guard let store = model.store else { throw NSiteFailure.invalid }
+            var local = row
+            local["workspace_id"] = FixtureTower.studio
+            let source = try FileRecord(raw: JSONSerialization.data(withJSONObject: local))
+            _ = try await store.writer.upsertFiles(workspaceId: FixtureTower.studio, [source])
+            model.focusThread(ThreadFocus(workspaceId: FixtureTower.studio, channelId: FixtureTower.generalChannel,
+                                          threadId: FixtureTower.threadReview))
+            for _ in 0..<50 where MacThreadArtefacts.testingState == nil { await settle() }
+            guard let mounted = MacThreadArtefacts.testingState else { throw Failure(description: "mounted thread") }
+            mounted.followMacMention(ordinary.kind, id: id, target: target, model: model,
+                                     open: OpenMentionAction { model.openRecord(kind: $0, id: $1) })
+            try await waitFor(window, "file.reviewNSite", "chat File preview")
+            try require(mounted.tabs.first?.isPreview == true && find(window, "file.download") != nil &&
+                        PrivateSiteFixture.downloads.withLock { $0 } == 0, "ordinary ZIP preview before consent")
+            try press(window, "file.reviewNSite")
         } else {
             state.followMacMention(link.kind, id: link.id, target: target, model: model, open: OpenMentionAction { model.openRecord(kind: $0, id: $1) })
         }
         await settle()
         guard let sheet = window.attachedSheet, state.tabs.isEmpty else { throw Failure(description: "native trust sheet") }
         try require(model.installedPrivateSites.isEmpty, "no automatic trust")
+        if PrivateSiteFixture.staleLink {
+            try await waitFor(sheet, "apps.private.latest", "stale phone version")
+            try require(PrivateSiteFixture.downloads.withLock { $0 } == 0, "stale row fetched no package")
+            try press(sheet, "apps.private.latest")
+        }
         try await waitFor(sheet, "apps.private.install", "package verification")
         try press(sheet, "apps.private.install")
         for _ in 0..<100 where model.installedPrivateSites.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
-        try require(model.installedPrivateSites.first?.id == site.id, "installed verified package")
+        try require(model.installedPrivateSites.first?.id == site.id && model.installedPrivateSites.first?.revision == file.rowVersion, "installed verified package")
         let browser = model.browser
         await settle()
+        if PrivateSiteFixture.localInstall {
+            let previous = model.installedPrivateSites.first
+            browser.presented = false
+            await settle()
+            PrivateSiteFixture.updated.withLock { $0 = true }
+            try press(window, "file.reviewNSite")
+            await settle()
+            guard let update = window.attachedSheet else { throw Failure(description: "update sheet") }
+            try await waitFor(update, "apps.private.install", "review latest File revision")
+            try require(model.installedPrivateSites.first == previous, "review leaves current installation intact")
+            try press(update, "apps.private.install")
+            for _ in 0..<100 where model.installedPrivateSites.first == previous { try await Task.sleep(for: .milliseconds(100)) }
+            guard let next = model.installedPrivateSites.first, next.revision == file.rowVersion + 1,
+                  next.permissionOrigin != previous?.permissionOrigin else { throw Failure(description: "trusted update") }
+            await settle()
+            print("PRIVATE_PREVIEW_PASS ordinary File preview, explicit install and update with fresh permissions")
+        }
         guard let tab = browser.selected, tab.installationID == site.id else { throw Failure(description: "install tab") }
         guard let trusted = model.installedPrivateSites.first, trusted.installationNonce != nil,
               trusted.permissionOrigin == tab.localPermissionOrigin else { throw Failure(description: "installation binding") }
@@ -781,9 +830,20 @@ extension MacThreadRegression {
         try require(browser.tabs.filter { $0.installationID == site.id }.count == 1, "single installation tab")
         browser.presented = false
         await settle()
+        if PrivateSiteFixture.localInstall {
+            try press(window, "thread.focus.close")
+            await settle()
+        }
         model.sidebarOpen = true; await settle()
         try press(window, "sidebar.apps"); await settle()
         try await waitFor(window, "apps.private." + manifest.label, "private app card")
+        if PrivateSiteFixture.localInstall {
+            try await waitFor(window, "apps.private.retry", "registration failure visible")
+            PrivateSiteFixture.missingRegistration.withLock { $0 = false }
+            try press(window, "apps.private.retry")
+            for _ in 0..<100 where PrivateSiteFixture.created.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(100)) }
+            try require(PrivateSiteFixture.created.withLock { $0 } == [id], "retry after registration recovery")
+        }
         try press(window, "apps.private." + manifest.label)
         for _ in 0..<80 where !browser.presented { try await Task.sleep(for: .milliseconds(100)) }
         try require(browser.presented && browser.selected === tab, "Apps reused tab")
