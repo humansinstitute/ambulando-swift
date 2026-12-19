@@ -1190,6 +1190,9 @@ final class AppModel {
                 await resumeWorkspace(entry, force: force)
                 guard let runtime = entry.runtime else { return }
                 await runtime.sync.refreshWorkspace(entry.connection, entry.workspace, priority: .background, force: force)
+                #if os(macOS)
+                refreshPrivateSites(entry)
+                #endif
                 await runtime.sync.refreshPins(entry.connection, entry.workspace, priority: .background, force: force)
                 await runtime.sync.refreshNotifications(entry.connection, entry.workspace, priority: .background, force: force)
                 await runtime.sync.refreshInbox(entry.connection, entry.workspace, priority: .background, force: force)
@@ -2235,6 +2238,9 @@ extension AppModel {
                 await runtime.outbox.kick(entry.connection, force: true)
                 await runtime.writes.kick(entry.connection, force: true)
                 await runtime.personalInbox?.kickIfNeeded(force: true)
+                #if os(macOS)
+                refreshPrivateSites(entry)
+                #endif
             }
         }
         var stage = "access"

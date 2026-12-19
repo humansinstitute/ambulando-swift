@@ -171,6 +171,29 @@ read its catalogue. Retain the original backup for any future migration.
 Public and private installs reject conflicting aliases. Loss of access does
 not redirect a private alias to a public app.
 
+### Personal links across devices (Mac build 366)
+
+On startup, foreground refresh and installation, each enabled workspace syncs
+private links in the background. Open **Apps → Download and review** to fetch a
+package. The Mac checks current File access, channel, revision, optional version
+and digest before download. A changed release requires **Review latest version**
+and the normal trust decision. An unavailable File can be retried. The Mac
+rechecks the File on approval and on later launches, reusing verified local bytes.
+Existing installations take precedence. Removing a card hides that File on
+this Mac until you explicitly install it again through its install mention.
+Other devices keep their links. Permissions, browser data and keys stay local.
+
+The SQLite link cache is partitioned by the workspace boundary. The existing
+installation catalogue supplies pending additions after restart. The client
+lists private rows owned by the signer in `ambulando_nsite_installs_v1` via
+the registered workspace app's v4 app database. Each create uses the lowercase
+SHA-256 hex of UTF-8 `userNpub-workspaceUUID-fileUUID` with lowercase UUIDs.
+Schema 1 stores `workspace_id`, `file_id`, `channel_id`, `title`, `alias`, numeric
+File row `revision`, ZIP `sha256` and optional immutable `version_id`. Clients
+never replace or delete a remote row. Fresh Core uses the same app database
+contract while its File service remains responsible for File reads. Encrypted
+workspaces skip link exchange because the row format has no E1 envelope.
+
 Use `fetch` with an absolute URL and explicit authorization headers. A native
 bridge accepts GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, with buffered
 request and response bodies up to 8 MiB each. It allows Accept, Authorization,
@@ -206,7 +229,13 @@ Back up important data before clearing that store.
 
 ### Regression checks
 
-Use an authorized File download and its matching File show JSON in ignored
+For a synthetic cross-device check, run
+`python3 scripts/check-private-links.py "/path/to/Ambulando Test.app/Contents/MacOS/Ambulando Test"`
+with an unsandboxed Test build. This creates a disposable Tracker ZIP, serves
+only metadata on startup, then checks the card, download count, consent,
+cached launches, removal, stale sources and older catalogue backfill.
+
+For the separate install-mention check, use an authorized File download and its matching File show JSON in ignored
 scratch storage. Build the isolated AmbulandoMacTest scheme with the Test
 configuration. For a sandboxed run, stage temporary copies under the Test
 container’s Data/tmp directory and remove them after the check. Set

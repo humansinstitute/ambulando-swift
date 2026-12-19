@@ -12,6 +12,9 @@ struct PrivateSite: Identifiable, Codable, Equatable, Sendable {
     var objectID: String?
     var channel: String?
     var sourceScope: String?
+    var link: PrivateSiteLink?
+    var versionID: String?
+    var hiddenKey: String { "HiddenPrivateSite." + id }
     var installationNonce: UUID?
     var permissionOrigin: String {
         let version = WorkspaceBoundary.digest([id, installationNonce?.uuidString ?? "legacy",
@@ -53,9 +56,27 @@ struct PrivateSite: Identifiable, Codable, Equatable, Sendable {
         } == true
     }
 
+    static func version(_ file: FileRecord) -> String? {
+        guard let row = try? JSONSerialization.jsonObject(with: file.raw) as? [String: Any],
+              let value = row["current_version_id"] as? String ?? (row["current_version"] as? [String: Any])?["id"] as? String,
+              UUID(uuidString: value) != nil else { return nil }
+        return value.lowercased()
+    }
+
+    func checkSource(_ file: FileRecord, latest: Bool) throws {
+        guard channel == nil || channel == file.channelId else { throw NSiteFailure.invalid }
+        guard let link, !latest else { return }
+        guard link.workspace_id == file.workspaceId, link.file_id == file.id,
+              link.channel_id == file.channelId else { throw NSiteFailure.invalid }
+        guard link.sha256 == file.sha256, link.revision == file.rowVersion,
+              link.version_id == nil || link.version_id == Self.version(file) else { throw NSiteFailure.stale }
+    }
+
     func verified(_ file: FileRecord, package: PrivatePackage) throws -> Self {
         guard accepts(file), file.sha256 == package.digest else { throw NSiteFailure.invalid }
         var copy = self
+        copy.link = nil
+        if manifest == nil || versionID != nil { copy.versionID = Self.version(file) }
         copy.manifest = package.manifest
         copy.revision = file.rowVersion
         copy.digest = package.digest
@@ -77,12 +98,51 @@ extension MusterRelease {
 }
 
 extension AppModel {
+    func refreshPrivateSites(_ entry: EnabledWorkspaceEntry, installationChanged: Bool = false) {
+        guard isUnlocked, entry.enabled, let runtime = entry.runtime, runtime.writeActivity.isEnabled,
+              currentSigner == entry.boundary.signerNpub else { return }
+        let scope = entry.boundary.id
+        let workspace = entry.boundary.workspaceId
+        let sync = runtime.sync
+        Task {
+            await sync.refreshPrivateSiteLinks(installationChanged: installationChanged) { [weak self, weak entry] in
+                guard let self, let entry, entry.enabled, self.isUnlocked,
+                      entry.boundary.signerNpub == self.currentSigner else { return [] }
+                return self.catalogue(scope).compactMap { site in
+                    guard let manifest = site.manifest, let channel = site.channel,
+                          let digest = site.digest, let revision = site.revision else { return nil }
+                    return PrivateSiteLink(workspace: workspace, file: site.fileID, channel: channel,
+                                           title: manifest.name, alias: manifest.alias, sha256: digest,
+                                           revision: revision, version: site.versionID)
+                }
+            } receive: { [weak self, weak entry] links in
+                guard let self, let entry, entry.enabled, self.isUnlocked,
+                      entry.boundary.signerNpub == self.currentSigner else { return }
+                if self.publicSites.linksByScope[scope] != links { self.publicSites.linksByScope[scope] = links }
+            }
+        }
+    }
+
+    var linkedPrivateSites: [PrivateSite] {
+        _ = publicSites.revision
+        guard let scope = siteScope, let links = publicSites.linksByScope[scope] else { return [] }
+        var known = Set(catalogue(scope).map { $0.fileID.lowercased() })
+        return links.compactMap { link in
+            guard known.insert(link.file_id).inserted, var site = PrivateSite(self, fileID: link.file_id),
+                  !UserDefaults.standard.bool(forKey: site.hiddenKey),
+                  SiteManifest(version: 1, name: link.title, alias: link.alias, origins: []).valid else { return nil }
+            site.channel = link.channel_id
+            site.link = link
+            return site.accessible(self) ? site : nil
+        }
+    }
+
     private func catalogue(_ scope: String) -> [PrivateSite] {
         let defaults = UserDefaults.standard
         var sites = (defaults.data(forKey: "PrivateApps." + scope).flatMap {
             try? JSONDecoder().decode([PrivateSite].self, from: $0)
         } ?? []).filter { $0.scope == scope && $0.manifest?.valid == true }
-        if let file = defaults.string(forKey: "Muster." + scope), MusterRelease.matches(file),
+        if scope == siteScope, let file = defaults.string(forKey: "Muster." + scope), MusterRelease.matches(file),
            var old = PrivateSite(self, fileID: file), !sites.contains(where: { $0.id == old.id }) {
             old.manifest = .legacy
             old.digest = MusterRelease.digest
@@ -128,6 +188,14 @@ extension AppModel {
         if let old = existing.first(where: { $0.id == site.id }) {
             browser.forget(origin: old.permissionOrigin)
         }
+        let defaults = UserDefaults.standard
+        if zip == nil { defaults.set(true, forKey: site.hiddenKey) }
+        else {
+            defaults.removeObject(forKey: site.hiddenKey)
+            if let entry = enabledWorkspaceEntries.first(where: { $0.id == site.scope }) {
+                refreshPrivateSites(entry, installationChanged: true)
+            }
+        }
         publicSites.revision += 1
     }
 
@@ -136,13 +204,17 @@ extension AppModel {
         publicSites.openingPrivateSite = nil
         publicSites.privateRequest = nil
         closePrivateSite(site)
-        try? save(site, zip: nil)
+        if site.link != nil {
+            UserDefaults.standard.set(true, forKey: site.hiddenKey)
+            publicSites.revision += 1
+        } else { try? save(site, zip: nil) }
     }
 
-    fileprivate func review(_ site: PrivateSite, cached: Bool) async throws -> (PrivateSite, PrivatePackage, Data) {
+    fileprivate func review(_ site: PrivateSite, cached: Bool, latest: Bool = false) async throws -> (PrivateSite, PrivatePackage, Data) {
         guard site.accessible(self), let sync, let connection, let workspace = selectedWorkspace else { throw NSiteFailure.invalid }
         let file = try await sync.readFileRecord(connection, workspace, fileId: site.fileID)
         guard site.accessible(self), site.accepts(file), file.workspaceId == workspace.id else { throw NSiteFailure.invalid }
+        try site.checkSource(file, latest: latest)
         let url = cached ? nil : try await fileForExport(file, in: workspace)
         let (package, data) = try await Task.detached {
             let bytes: Data
@@ -157,7 +229,11 @@ extension AppModel {
             guard bytes.count == file.sizeBytes else { throw NSiteFailure.invalid }
             return (try PrivatePackage(bytes), bytes)
         }.value
-        let verified = try site.verified(file, package: package)
+        var verified = try site.verified(file, package: package)
+        if !cached { verified.versionID = PrivateSite.version(file) }
+        if let link = site.link, !latest, package.manifest.alias != link.alias || package.manifest.name != link.title {
+            throw NSiteFailure.stale
+        }
         if !cached {
             let publicApps = await publicSites.store.list(scope: site.scope)
             guard !publicApps.contains(where: { $0.alias == package.manifest.label }) else { throw NSiteFailure.invalid }
@@ -168,7 +244,7 @@ extension AppModel {
 
     func requestPrivateSite(_ site: PrivateSite) {
         guard let installed = installedPrivateSites.first(where: { $0.id == site.id }) else {
-            publicSites.privateRequest = site
+            publicSites.privateRequest = linkedPrivateSites.first(where: { $0.id == site.id }) ?? site
             return
         }
         guard publicSites.openingPrivateSite == nil else { return }
@@ -253,6 +329,8 @@ struct PrivateSiteSheet: View {
     @Environment(\.dismiss) private var dismiss
     let site: PrivateSite
     @State private var reviewed: PrivateSite?
+    @State private var changed = false
+    @State private var latest = false
     @State private var failed = false
     @State private var attempt = 0
 
@@ -263,7 +341,10 @@ struct PrivateSiteSheet: View {
                 Spacer()
                 Button("Close") { dismiss() }.accessibilityIdentifier("apps.private.close").keyboardShortcut(.cancelAction)
             }
-            if failed {
+            if changed {
+                Text("This File differs from the app added on your other device. Review the current version before installing.")
+                Button("Review latest version") { changed = false; latest = true; reviewed = nil; attempt += 1 }
+            } else if failed {
                 Text("Couldn’t verify this package. Check File access, package format, alias conflicts and your connection.")
                 Button("Retry") { reviewed = nil; failed = false; attempt += 1 }
             } else if let verified = reviewed, let manifest = verified.manifest {
@@ -291,18 +372,21 @@ struct PrivateSiteSheet: View {
             model.publicSites.openingPrivateSite = launch
             defer { if model.publicSites.openingPrivateSite == launch { model.publicSites.openingPrivateSite = nil } }
             do {
-                let (verified, package, zip) = try await model.review(site, cached: false)
+                let (verified, package, zip) = try await model.review(site, cached: false, latest: latest)
                 guard model.publicSites.openingPrivateSite == launch else { return }
                 guard let reviewed else { self.reviewed = verified; return }
                 guard verified == reviewed else { throw NSiteFailure.stale }
                 try await model.launchPrivateSite(verified, package, zip, launch)
                 dismiss()
+            } catch NSiteFailure.stale where site.link != nil && !latest {
+                if !Task.isCancelled { changed = true }
             } catch { if !Task.isCancelled { failed = true } }
         }
     }
 }
 
 #if DEBUG && AMBULANDO_TEST
+import os
 /// No network fallback. Verify the real WebKit request before returning synthetic rows.
 @MainActor final class DisposableDeployment {
     private var registered = false
@@ -363,12 +447,67 @@ enum PrivateSiteFixture {
               let row = result["file"] as? [String: Any] else { throw NSiteFailure.invalid }
         return row
     }
+    static let links = ProcessInfo.processInfo.arguments.contains("-CheckPrivateLinks")
+    static let localInstall = ProcessInfo.processInfo.arguments.contains("-CheckPrivateCreate")
+    static let denyFile = OSAllocatedUnfairLock(initialState: false)
+    static let downloads = OSAllocatedUnfairLock(initialState: 0)
+    static let created = OSAllocatedUnfairLock(initialState: Set<String>())
+
     static func handle(_ request: URLRequest) throws -> (Int, Any)? {
-        guard enabled, let path = request.url?.path, path.contains("/files/") else { return nil }
+        guard enabled, let url = request.url else { return nil }
+        let path = url.path
+        let collection = "ambulando_nsite_installs_v1"
+        if links || localInstall, path == "/api/v4/flightdeck-pg/workspaces/\(FixtureTower.studio)/apps/\(FixtureTower.appNpub)/db/\(collection)/rows" {
+            guard request.value(forHTTPHeaderField: "Authorization") != nil,
+                  request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub") == FixtureTower.appNpub else { throw NSiteFailure.invalid }
+            if request.httpMethod == "POST" {
+                guard let body = request.httpBody,
+                      let row = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let owner = row["owner_npub"] as? String, row["visibility"] as? String == "private",
+                      let data = row["data"] as? [String: Any], let file = data["file_id"] as? String,
+                      row["row_id"] as? String == SHA256Hex.of(owner + "-" + FixtureTower.studio + "-" + file),
+                      Set(row.keys) == ["row_id", "owner_npub", "visibility", "data"],
+                      Set(data.keys).subtracting(["version_id"]) == ["schema", "workspace_id", "file_id", "channel_id", "title", "alias", "revision", "sha256"],
+                      data["schema"] as? Int == 1, data["workspace_id"] as? String == FixtureTower.studio else { throw NSiteFailure.invalid }
+                if localInstall {
+                    let source = try FileRecord(raw: JSONSerialization.data(withJSONObject: record()))
+                    guard file == source.id, data["channel_id"] as? String == source.channelId,
+                          data["version_id"] as? String == PrivateSite.version(source),
+                          data["sha256"] as? String == source.sha256, data["revision"] as? Int == source.rowVersion,
+                          data["title"] as? String == "Tracker", data["alias"] as? String == "tracker.ambulando" else {
+                        throw NSiteFailure.invalid
+                    }
+                    created.withLock { _ = $0.insert(file) }
+                    return (201, ["row": row])
+                }
+                created.withLock { _ = $0.insert(file) }
+                return (409, ["code": "row_conflict"])
+            }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            guard request.httpMethod == "GET", query.contains(URLQueryItem(name: "visibility", value: "private")),
+                  let owner = query.first(where: { $0.name == "owner_npub" })?.value else { throw NSiteFailure.invalid }
+            let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: record()))
+            guard let digest = file.sha256, let version = PrivateSite.version(file) else { throw NSiteFailure.invalid }
+            let data: [String: Any] = ["schema": 1, "workspace_id": FixtureTower.studio, "channel_id": file.channelId,
+                "file_id": file.id, "title": "Tracker", "alias": "tracker.ambulando", "revision": file.rowVersion,
+                "sha256": digest, "version_id": version]
+            let row: [String: Any] = ["app_npub": FixtureTower.appNpub, "collection": collection, "visibility": "private",
+                "owner_npub": owner, "row_id": SHA256Hex.of(owner + "-" + FixtureTower.studio + "-" + file.id), "data": data]
+            var invalid = row
+            invalid["owner_npub"] = FixtureTower.rick
+            var wrong = data
+            wrong["sha256"] = "bad"
+            invalid["data"] = wrong
+            return (200, ["workspace_id": FixtureTower.studio, "app_npub": FixtureTower.appNpub,
+                          "collection": collection, "rows": localInstall ? [] : [invalid, row, row]])
+        }
+        guard path.contains("/files/") else { return nil }
         var row = try record()
         guard let id = row["id"] as? String, path.hasSuffix("/files/" + id) || path.hasSuffix("/files/" + id + "/object") else { return nil }
+        if denyFile.withLock({ $0 }) { return (403, ["code": "access_denied"]) }
         row["workspace_id"] = FixtureTower.studio
         if path.hasSuffix("/object") {
+            downloads.withLock { $0 += 1 }
             return (200, ["file": row, "object": ["encoding": "base64", "base64_data": try data("AMBULANDO_SITE_ZIP").base64EncodedString()]])
         }
         return (200, ["file": row])
@@ -392,7 +531,41 @@ extension MacThreadRegression {
         model.publicSites.openingPrivateSite = stale
         model.removePrivateSite(site)
         try require(model.publicSites.openingPrivateSite == nil, "remove invalidates launch")
-        defer { model.removePrivateSite(site) }
+        defer {
+            model.removePrivateSite(site)
+            UserDefaults.standard.removeObject(forKey: site.hiddenKey)
+        }
+        if PrivateSiteFixture.links {
+            UserDefaults.standard.removeObject(forKey: site.hiddenKey)
+            model.publicSites.revision += 1
+            for _ in 0..<100 where model.linkedPrivateSites.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
+            guard model.linkedPrivateSites.count == 1, let link = model.linkedPrivateSites.first, link.id == site.id else {
+                throw Failure(description: "startup link discovery")
+            }
+            try require(PrivateSiteFixture.downloads.withLock { $0 } == 0 && model.installedPrivateSites.isEmpty, "no startup download or consent")
+            PrivateSiteFixture.denyFile.withLock { $0 = true }
+            do {
+                _ = try await model.review(link, cached: false)
+                throw Failure(description: "denied File opened")
+            } catch TowerError.http(403, _, _) {}
+            PrivateSiteFixture.denyFile.withLock { $0 = false }
+            try require(PrivateSiteFixture.downloads.withLock { $0 } == 0, "no bytes on revoked File")
+            var changed = row
+            changed["workspace_id"] = FixtureTower.studio
+            changed["current_version"] = ["sha256_hex": String(repeating: "0", count: 64)]
+            let source = try FileRecord(raw: JSONSerialization.data(withJSONObject: changed))
+            do { try link.checkSource(source, latest: false); throw Failure(description: "changed digest accepted") }
+            catch NSiteFailure.stale {}
+            try link.checkSource(source, latest: true)
+            changed["channel_id"] = UUID().uuidString.lowercased()
+            let moved = try FileRecord(raw: JSONSerialization.data(withJSONObject: changed))
+            do { try link.checkSource(moved, latest: true); throw Failure(description: "moved source accepted") }
+            catch NSiteFailure.invalid {}
+            model.removePrivateSite(link)
+            try require(model.linkedPrivateSites.isEmpty, "hide remote link")
+            UserDefaults.standard.removeObject(forKey: site.hiddenKey)
+            model.publicSites.revision += 1
+        }
         try await exercisePrivateSite(window, model: model, connection: connection, site: site, staleLaunch: stale)
         for retry in 0...10 {
             do { try await WKWebsiteDataStore.remove(forIdentifier: installation.profile); break }
@@ -426,7 +599,16 @@ extension MacThreadRegression {
         let link = try rendered("Install " + manifest.name, id)
         let target = ChatTarget(connectionId: connection.id, workspaceId: FixtureTower.studio, channelId: FixtureTower.generalChannel)
         let state = MacThreadArtefacts()
-        state.followMacMention(link.kind, id: link.id, target: target, model: model, open: OpenMentionAction { model.openRecord(kind: $0, id: $1) })
+        if PrivateSiteFixture.links {
+            model.sidebarOpen = true
+            await settle()
+            try press(window, "sidebar.apps")
+            await settle()
+            try await waitFor(window, "apps.private.download." + id, "download card")
+            try press(window, "apps.private.download." + id)
+        } else {
+            state.followMacMention(link.kind, id: link.id, target: target, model: model, open: OpenMentionAction { model.openRecord(kind: $0, id: $1) })
+        }
         await settle()
         guard let sheet = window.attachedSheet, state.tabs.isEmpty else { throw Failure(description: "native trust sheet") }
         try require(model.installedPrivateSites.isEmpty, "no automatic trust")
@@ -619,7 +801,32 @@ extension MacThreadRegression {
         try press(window, "apps.manage"); await settle()
         guard let manage = window.attachedSheet else { throw Failure(description: "manage") }
         try press(manage, "apps.private.remove"); await settle()
-        try require(model.installedPrivateSites.isEmpty, "removed card")
+        try require(model.installedPrivateSites.isEmpty && model.linkedPrivateSites.isEmpty, "removed card")
+        if PrivateSiteFixture.localInstall {
+            try require(PrivateSiteFixture.created.withLock { $0 } == [site.fileID], "create after explicit install")
+            print("PRIVATE_CREATE_PASS signed metadata after install")
+        }
+        if PrivateSiteFixture.links {
+            try require(PrivateSiteFixture.downloads.withLock { $0 } == 1, "one download including cached launches")
+            try require(PrivateSiteFixture.created.withLock { $0.isEmpty }, "existing row preserved")
+            // Simulate the old catalogue, before version IDs and sync were recorded.
+            let oldID = UUID().uuidString.lowercased()
+            guard var old = PrivateSite(model, fileID: oldID) else { throw NSiteFailure.invalid }
+            old.manifest = manifest
+            old.digest = package.digest
+            old.revision = 1
+            old.channel = file.channelId
+            let key = "PrivateApps." + site.scope
+            let previous = UserDefaults.standard.data(forKey: key)
+            defer { UserDefaults.standard.set(previous, forKey: key) }
+            let bytes = try JSONEncoder().encode([old])
+            UserDefaults.standard.set(bytes, forKey: key)
+            guard let entry = model.enabledWorkspaceEntries.first(where: { $0.id == site.scope }) else { throw NSiteFailure.invalid }
+            model.refreshPrivateSites(entry)
+            for _ in 0..<100 where PrivateSiteFixture.created.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(100)) }
+            try require(PrivateSiteFixture.created.withLock { $0 } == [oldID] && UserDefaults.standard.data(forKey: key) == bytes, "legacy backfill preserves catalogue on conflict")
+            print("PRIVATE_LINKS_PASS startup, first open, cache, changed source, suppression, legacy backfill and collision")
+        }
     }
 }
 #endif

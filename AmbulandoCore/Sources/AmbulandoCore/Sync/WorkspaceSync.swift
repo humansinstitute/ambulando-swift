@@ -111,3 +111,51 @@ public struct WorkspaceSync: Sendable {
         }
     }
 }
+
+extension WorkspaceSync {
+    /// The local installation catalogue is the durable source for create-only backfill.
+    public func refreshPrivateSiteLinks(
+        installationChanged: Bool,
+        installed: @escaping @MainActor @Sendable () -> [PrivateSiteLink],
+        receive: @escaping @MainActor @Sendable ([PrivateSiteLink]) -> Void
+    ) async {
+        guard let boundary, let writeActivity else { return }
+        let key = "private-site-links:" + boundary.id
+        await engine.enqueue(key, priority: .background, force: true, retries: SyncBackoff.readRetries,
+                             replacePending: installationChanged) {
+            try await identity.requireSigner(npub: boundary.signerNpub)
+            let lease = try writeActivity.lease()
+            let cached = try await store.reader.state(key)
+            if let cached, let links = try? JSONDecoder().decode([PrivateSiteLink].self, from: Data(cached.utf8)) {
+                await receive(links.filter { $0.valid(in: boundary) })
+            }
+            // Generic app rows have a dedicated NStack contract. FreshCoreTransport only
+            // projects File operations locally. Keep its backend and boundary checks here.
+            let network: any HTTPTransport
+            if let app = (transport as? CoreServiceProviding)?.coreServices?.app {
+                guard app.boundary == boundary else { throw TowerError.unsafePath }
+                network = CoreHostTransport(base: app.backend.transport, app: app)
+            } else { network = transport }
+            let gated = WorkspaceHTTPTransport(base: network, activity: writeActivity)
+            let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: gated,
+                                     signer: BoundarySigner(inner: identity, signerNpub: boundary.signerNpub))
+            let directory = try PrivateSiteDirectory(boundary: boundary, client: client)
+            guard try await client.encryptedScope(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub) == nil else { return }
+            let (links, occupied) = try await directory.list()
+            try writeActivity.check(lease)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let value = String(decoding: try encoder.encode(links), as: UTF8.self)
+            if value != cached {
+                try await store.writer.setState(key, value)
+                await receive(links)
+            }
+            var seen = occupied
+            for link in await installed() where link.valid(in: boundary) && seen.insert(link.key(boundary.signerNpub)).inserted {
+                try writeActivity.check(lease)
+                try await identity.requireSigner(npub: boundary.signerNpub)
+                try await directory.create(link)
+            }
+        }
+    }
+}

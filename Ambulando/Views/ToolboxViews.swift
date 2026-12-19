@@ -23,10 +23,10 @@ struct ToolboxView: View {
         List {
             Section("Workspace apps") { RuntimeAppsSection(workspace: workspace, store: store, active: model.mode == .toolbox && model.toolboxPath.isEmpty, management: true) }
             #if os(macOS)
-            ForEach(model.installedPrivateSites) { site in
+            ForEach(model.installedPrivateSites + model.linkedPrivateSites) { site in
                 Section("Private NSites") {
                     HStack {
-                        Text(site.manifest?.alias ?? "")
+                        Text(site.manifest?.alias ?? site.link?.alias ?? "")
                         Spacer()
                         Button("Remove from Apps") { model.removePrivateSite(site) }
                             .accessibilityIdentifier("apps.private.remove")
@@ -346,6 +346,11 @@ struct AppsView: View {
                         Button { if canLaunch { model.requestPrivateSite(site) } } label: {
                             AppCard(title: site.manifest?.name ?? "", subtitle: site.manifest?.alias ?? "", symbol: "lock.app")
                         }.accessibilityIdentifier("apps.private." + (site.manifest?.label ?? ""))
+                    }
+                    ForEach(permitted ? model.linkedPrivateSites : [], id: \.fileID) { site in
+                        Button { if canLaunch { model.requestPrivateSite(site) } } label: {
+                            AppCard(title: site.link?.title ?? "Private NSite", subtitle: "Download and review · " + (site.link?.alias ?? ""), symbol: "icloud.and.arrow.down")
+                        }.accessibilityIdentifier("apps.private.download." + site.fileID)
                     }
                     ForEach(sites.filter { $0.scope == currentBoundary && permitted }) { site in
                         Button { if canLaunch { model.openSite(site) } } label: {

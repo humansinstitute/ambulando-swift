@@ -42,6 +42,7 @@ struct SiteRequest: Identifiable {
         .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Ambulando")
         .appendingPathComponent("PublicSites"))
     var request: SiteRequest?
+    var linksByScope: [String: [PrivateSiteLink]] = [:]
     var privateRequest: PrivateSite?
     var openingPrivateSite: UUID?
     var revision = 0
