@@ -48,6 +48,9 @@ final class EnabledWorkspaceEntry: Identifiable {
 
 @MainActor
 final class NativeWorkspaceRuntime {
+    #if os(macOS)
+    var routineListCache: MacRoutineListCache?
+    #endif
     let store: LocalStore
     let coreRuntime: CoreApplicationRuntime?
     /// Personal Inbox outbox/hydration for this exact boundary: the core engine on a generic workspace, the typed engine on a typed one.

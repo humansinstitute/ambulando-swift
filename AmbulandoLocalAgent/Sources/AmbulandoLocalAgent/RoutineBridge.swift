@@ -343,6 +343,7 @@ extension LocalAgentRegistry {
             else { throw RoutineError.unsupportedAuthority }
             stepEngines[agentNpub] = (stepEngine, stepBinding)
         }
+        let journal = try pipe != nil && request.trigger == "manual" ? AttemptJournal(root: hostRoot, scope: scope) : nil
         let routedEngines = stepEngines
         let driver = LedgerRoutineDriver(ledger: ledger, authority: {
             guard try current() else { throw RoutineError.unsupportedAuthority }
@@ -355,9 +356,9 @@ extension LocalAgentRegistry {
             if step.provider == "apple_on_device" { return try await restrictedRoutineAgent(step.prompt, data) }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
-                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence)
+                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence,
+                                                        journal: journal, source: request.source)
         })
-        let journal = try pipe != nil && request.trigger == "manual" ? AttemptJournal(root: hostRoot, scope: scope) : nil
         await driver.configure(delivery: delivery, store: secretStore, journal: journal)
         let runner = ManualRoutine(pool: capacity, driver: driver, scope: scope, localDevice: scope.binding)
         return (runner, ledger)

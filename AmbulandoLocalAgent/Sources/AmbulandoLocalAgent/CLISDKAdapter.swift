@@ -125,6 +125,7 @@ public actor CLISDKAdapter {
         readOnlyFolders: [String],
         readWriteFolders: [String] = [],
         bridge: HostLaunchBridge.Lease? = nil,
+        routineActivity: (@Sendable (RoutineActivity, UUID?) -> Void)? = nil,
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil
     ) async throws -> CLISDKRunOutput {
         guard activeProcess == nil else { throw LocalAgentError.message("A CLI is already running.") }
@@ -283,6 +284,7 @@ public actor CLISDKAdapter {
         } else {
             // Codex reads supplemental stdin even with an argv prompt.
             proc.closeInput()
+            routineActivity?(.promptSent, nil)
         }
         progress?.yield(.starting(kind))
         func watchdog(finishing: Bool = false) -> Task<Bool, Never> {
@@ -302,6 +304,7 @@ public actor CLISDKAdapter {
             if activeProcess === proc { activeProcess = nil }
             acp = nil
         }
+        var providerSession: UUID?
         var finalText = ""
         var failed = acp?.failed == true
         var failure: String?
@@ -328,10 +331,24 @@ public actor CLISDKAdapter {
             var activity = !updates.isEmpty
             switch kind {
             case .codex:
+                if type == "thread.started", let id = obj["thread_id"] as? String,
+                   let session = UUID(uuidString: id) {
+                    providerSession = session
+                    routineActivity?(.promptSent, session)
+                }
+                if type == "turn.started" { routineActivity?(.turnStarted, providerSession) }
+                if type == "item.completed", let item = obj["item"] as? [String: Any],
+                   ["command_execution", "file_change", "mcp_tool_call", "web_search"].contains(item["type"] as? String ?? "") {
+                    routineActivity?(.toolEvent, providerSession)
+                }
                 if ["turn.started", "item.started", "item.completed", "event_msg"].contains(type) {
                     timer.cancel()
                 }
-                if type == "result", let result = obj["result"] as? String, !result.isEmpty {
+                if routineActivity != nil, type == "event_msg", let payload = obj["payload"] as? [String: Any],
+                   payload["type"] as? String == "agent_message", payload["phase"] as? String == "final_answer",
+                   let text = payload["message"] as? String, !text.isEmpty {
+                    finalText = text
+                } else if type == "result", let result = obj["result"] as? String, !result.isEmpty {
                     finalText = result
                 } else if type == "item.completed",
                           let item = obj["item"] as? [String: Any], item["type"] as? String == "agent_message",
@@ -340,6 +357,10 @@ public actor CLISDKAdapter {
                     finalText = text
                 }
             case .claudeCode:
+                if type == "system", obj["subtype"] as? String == "init", let id = obj["session_id"] as? String,
+                   let session = UUID(uuidString: id) {
+                    routineActivity?(.promptSent, session)
+                }
                 let error = obj["error"] as? [String: Any]
                 let tag = error?["type"] as? String ?? obj["error"] as? String
                 if type == "error" || obj["is_error"] as? Bool == true || (type == "assistant" && tag != nil) {
@@ -438,7 +459,7 @@ public actor CLISDKAdapter {
             }
             let status = code == 0 ? "completed" : "failed"
             let issue = Self.failureCategory(proc.stderrDiagnostic) ?? "failed"
-            let text = code == 0 ? (finalText.isEmpty ? "Completed." : finalText) : "Codex \(issue) (exit \(code))."
+            let text = code == 0 ? (finalText.isEmpty && routineActivity == nil ? "Completed." : finalText) : "Codex \(issue) (exit \(code))."
             return CLISDKRunOutput(status: status, text: text, exitCode: code)
         }
         let complete = switch kind {

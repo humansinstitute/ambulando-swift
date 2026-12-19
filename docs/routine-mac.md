@@ -92,6 +92,18 @@ remain in history. No local schedule change revokes a server binding.
    If unconfirmed, check history before retrying. A second manual launch
    is a new request. A failed or expired claim needs custodian reconciliation.
 
+## Reading a run in progress
+
+A claim shows that an executor took the run. Elapsed time starts at admission.
+For manual runs on this Mac, the host can also report the active step, agent,
+local job and a provider session ID when supplied. Prompt sent means the Mac
+passed the prompt to the worker. It does not confirm a model response. The
+local activity record contains identifiers and fixed status labels only.
+
+When opening Routines again, the Mac can display recent names and states for
+up to two minutes in the same signed-in workspace and channel context. Opening
+a cached row waits for the refreshed library to confirm access.
+
 ## When a Test run stops before launch
 
 From Mac build 337, **Run did not start** with an HTTP status identifies
@@ -147,7 +159,11 @@ may be omitted and a result too large to record may fail.
   limited to that agent's existing explicit folder, internet and unattended-tool
   grants. An agent without folder grants stays tool-free. Mapped inputs are
   passed as data. The final reply becomes `<step>.result`; a JSON object with
-  `result` and `data` is still accepted. Explicit
+  only a nonempty `result` string and a `data` value is also accepted. The
+  structured reply limit is 65,536 bytes, with at most 32,768 UTF-16 units
+  of result text and 32,768 bytes of JSON data. An empty or incomplete final
+  reply fails the step. Ask the agent for a short explicit final answer and
+  check any side effects before retrying. Explicit
   `provider: "apple_on_device"` selects Foundation Models on macOS 26.
 - Unattended session sandbox, verified by `RoutineSandboxTests` under the real
   `sandbox-exec` profile in a synthetic workspace:

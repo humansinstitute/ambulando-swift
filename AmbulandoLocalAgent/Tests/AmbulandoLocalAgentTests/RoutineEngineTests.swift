@@ -1135,7 +1135,14 @@ extension RoutineEngineTests {
         let result = try await journal.perform(source) {
             try await journal.runOnHost(source) {
                 XCTAssertEqual(try journal.list(readOnly: true).first?.state, "starting")
-                try journal.update(source, "running")
+                try journal.update(source, "running", occurrence: "run")
+                let session = RoutineSession(step: "one", agent: "agent", job: "job", activity: .promptSent)
+                try journal.activity(source, occurrence: "other", session: session)
+                XCTAssertNil(try journal.list(readOnly: true).first?.sessions)
+                try journal.activity(source, occurrence: "run", session: session)
+                XCTAssertEqual(try journal.list(readOnly: true).first?.sessions?.first?.activity, .promptSent)
+                try journal.activity(source, occurrence: "run", session: session, ended: true)
+                XCTAssertEqual(try journal.list(readOnly: true).first?.sessions?.count, 0)
                 XCTAssertEqual(try journal.list(readOnly: true).first?.state, "running")
                 return Data("ok".utf8)
             }
@@ -1331,6 +1338,31 @@ extension RoutineEngineTests {
         do { _ = try await journal.perform(id()) { throw RoutineError.profileUnavailable }; XCTFail() }
         catch { XCTAssertTrue(error.localizedDescription.contains("profile")) }
         XCTAssertEqual(try reopened.list().first?.state, "failed")
+    }
+
+    func testRoutineFinalAnswerBoundary() throws {
+        let parse = LocalAgentHostEngine.parseRoutinePiOutput
+        XCTAssertEqual(try parse(#"{"status":"done","answer":{"text":"OK","stopReason":"stop"}}"#).result, "OK")
+        for raw in [
+            #"{"status":"done","answer":null,"detail":"private","entries":[{"text":"private"}]}"#,
+            #"{"status":"done","answer":{"text":"private","stopReason":"length"}}"#,
+            #"{"status":"failed","answer":{"text":"private"}}"#
+        ] {
+            XCTAssertThrowsError(try parse(raw)) {
+                let failure = RoutineStepFailure.classify($0, step: "one")
+                XCTAssertTrue(["emptyReply", "incompleteReply"].contains(failure.code))
+                XCTAssertFalse(failure.message.contains("private"))
+            }
+        }
+        let reply = LocalAgentHostEngine.parseRoutineSessionOutput
+        XCTAssertEqual(try reply("```json\n{\"result\":\"OK\",\"data\":null}\n```").result, "OK")
+        XCTAssertThrowsError(try reply(#"{"result":"OK","data":null,"files":[]}"#)) {
+            XCTAssertEqual($0 as? RoutineError, .malformedReply)
+        }
+        let huge = String(repeating: "x", count: 32768)
+        XCTAssertThrowsError(try reply(#"{"result":"OK","data":"\#(huge)"}"#)) {
+            XCTAssertEqual($0 as? RoutineError, .oversizedData)
+        }
     }
 
     func testRoutineSessionOutputAcceptsPlainFinalReplies() throws {

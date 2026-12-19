@@ -8,9 +8,10 @@ struct RoutineResult: Sendable, Equatable {
     var dir: String?
 
     func fields() throws -> RoutineObject {
-        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            result.utf16.count <= 32768, data.count <= 32768,
-            files.allSatisfy(isLowercaseUUID), dir.map(isLowercaseUUID) ?? true,
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RoutineError.emptyReply }
+        guard result.utf16.count <= 32768 else { throw RoutineError.oversizedReply }
+        guard data.count <= 32768 else { throw RoutineError.oversizedData }
+        guard files.allSatisfy(isLowercaseUUID), dir.map(isLowercaseUUID) ?? true,
             let value = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
         else { throw RoutineError.invalidResult }
         return ["result": result, "data": value, "files": files, "dir": dir as Any? ?? NSNull()]
@@ -64,7 +65,8 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
         if let routine = error as? RoutineError {
             let fatal: Bool = switch routine {
             case .unsupportedAuthority, .writeUnconfirmed, .staleVersion: true
-            case .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult: false
+            case .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult,
+                 .emptyReply, .incompleteReply, .malformedReply, .oversizedReply, .oversizedData: false
             }
             return .init(step: step, code: routine.rawValue,
                          message: SecretRedactor.redact(routine.localizedDescription), fatalAuthority: fatal)

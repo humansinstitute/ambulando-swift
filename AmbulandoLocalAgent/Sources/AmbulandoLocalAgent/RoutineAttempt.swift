@@ -1,6 +1,16 @@
 import Foundation
 import Darwin
 
+public enum RoutineActivity: String, Codable, Sendable {
+    case preparing, promptSent, turnStarted, modelRequest, toolEvent
+}
+
+public struct RoutineSession: Codable, Sendable {
+    public let step, agent, job: String
+    public let activity: RoutineActivity
+    public var providerSession: UUID?
+}
+
 public struct RoutineAttempt: Codable, Sendable {
     public let source: String
     public var occurrenceID: String?
@@ -9,6 +19,7 @@ public struct RoutineAttempt: Codable, Sendable {
     public var preflightCode: String?
     public let startedAt: Date
     public var updatedAt: Date
+    public var sessions: [RoutineSession]?
 }
 
 public enum RoutineReplyLost: LocalizedError {
@@ -134,6 +145,22 @@ struct AttemptJournal: Sendable {
         do { try FileManager.default.linkItem(at: temporary, to: file(source)) }
         catch CocoaError.fileWriteFileExists {
             throw RoutineLaunchFailure(message: "This run was already requested. Open Recent Runs.")
+        }
+    }
+
+    // Parallel steps can share one occurrence. Only the host writes active
+    // rows, synchronously within the lifetime of the corresponding worker.
+    private static let activityLock = NSLock()
+    func activity(_ source: String, occurrence: String, session: RoutineSession, ended: Bool = false) throws {
+        try Self.activityLock.withLock {
+            let url = try file(source)
+            var row = try JSONDecoder().decode(RoutineAttempt.self, from: Data(contentsOf: url))
+            guard row.source == source, row.state == "running", row.occurrenceID == occurrence else { return }
+            var sessions = (row.sessions ?? []).filter { $0.job != session.job }
+            if !ended { sessions.append(session) }
+            row.sessions = sessions
+            row.updatedAt = Date()
+            try JSONEncoder().encode(row).write(to: url, options: .atomic)
         }
     }
 

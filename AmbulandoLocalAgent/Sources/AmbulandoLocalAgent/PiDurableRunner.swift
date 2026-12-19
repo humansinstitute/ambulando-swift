@@ -285,6 +285,7 @@ public actor PiDurableRunner {
         instructions: String? = nil,
         history: [[String: String]] = [],
         onHostTool: (@Sendable (String, [String: Any]) async throws -> String)? = nil,
+        routineActivity: (@Sendable (RoutineActivity) -> Void)? = nil,
         progress: AsyncStream<LocalAgentProgress>.Continuation? = nil,
         onEvent: (@Sendable (String) -> Void)? = nil
     ) async throws -> PiDurableRunOutput {
@@ -394,7 +395,7 @@ public actor PiDurableRunner {
             case "hello":
                 let startFrame: [String: Any] = ["t": "start", "run": runSpec]
                 let startData = try JSONSerialization.data(withJSONObject: startFrame)
-                _ = proc.send(String(decoding: startData, as: UTF8.self))
+                if proc.send(String(decoding: startData, as: UTF8.self)) { routineActivity?(.promptSent) }
 
             case "managed_rejected":
                 do {
@@ -421,6 +422,7 @@ public actor PiDurableRunner {
                     lastGatewayErrorCode = stage == .attestation ? "managed_attestation_failed" : reason.rawValue
                 }
             case "gw_req":
+                routineActivity?(.modelRequest)
                 let reqId = frame["id"] as? Int ?? 0
                 let gatewayOutcome = await handleGatewayRequest(
                     reqId: reqId,
@@ -460,6 +462,7 @@ public actor PiDurableRunner {
                 }
 
             case "tool_event":
+                routineActivity?(.toolEvent)
                 let tool = frame["tool"] as? String ?? "tool"
                 let ok = frame["ok"] as? Bool ?? false
                 let summary = frame["summary"] as? String ?? ""

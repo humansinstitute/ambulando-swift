@@ -1606,9 +1606,21 @@ extension LocalAgentHostEngine {
 
     static func parseRoutineSessionOutput(_ rawText: String) throws -> RoutineResult {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw RoutineError.invalidResult }
-        if let structured = try? routineAgentResult(Data(trimmed.utf8)) {
-            return structured
+        guard !trimmed.isEmpty else { throw RoutineError.emptyReply }
+        // A declared result envelope must pass the strict adapter. Never rescue
+        // invalid structured data by truncating its serialized representation.
+        var body = trimmed
+        if let newline = body.firstIndex(where: \.isNewline),
+           ["```json", "```"].contains(body[..<newline].lowercased()), body.hasSuffix("```") {
+            body = String(body[body.index(after: newline)...].dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if body.first == "{" {
+            let bytes = Data(body.utf8)
+            if bytes.count <= 65536, let fields = try? JSONSerialization.jsonObject(with: bytes) as? RoutineObject {
+                if fields["result"] != nil { return try routineAgentResult(bytes) }
+            } else if body.contains(#""result""#) {
+                throw bytes.count > 65536 ? RoutineError.oversizedReply : RoutineError.malformedReply
+            }
         }
         let maxUTF16 = 32768
         let bounded: String
@@ -1632,6 +1644,18 @@ extension LocalAgentHostEngine {
         return result
     }
 
+    static func parseRoutinePiOutput(_ raw: String) throws -> RoutineResult {
+        // Diagnostics and transcript entries are never substitutes for a final answer.
+        guard let frame = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? RoutineObject,
+              frame["status"] as? String == "done" else { throw RoutineError.incompleteReply }
+        guard let answer = frame["answer"] as? RoutineObject else { throw RoutineError.emptyReply }
+        if let reason = answer["stopReason"], !(reason is NSNull), reason as? String != "stop" {
+            throw RoutineError.incompleteReply
+        }
+        guard let text = answer["text"] as? String else { throw RoutineError.emptyReply }
+        return try parseRoutineSessionOutput(text)
+    }
+
     /// Runs a real scoped local agent session for a Routine step, respecting only this
     /// agent's existing explicit folder, internet, provider, and workspace grants.
     func routineAgent(
@@ -1641,7 +1665,7 @@ extension LocalAgentHostEngine {
         routineScope: RoutineAuthority? = nil,
         scopeID: String? = nil,
         stepKey: String? = nil,
-        occurrence: String? = nil
+        occurrence: String? = nil, journal: AttemptJournal? = nil, source: String? = nil
     ) async throws -> RoutineResult {
         guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.profileUnavailable }
         let original = try db.providerConfig()
@@ -1681,6 +1705,14 @@ extension LocalAgentHostEngine {
         defer { if let scratchDir { try? FileManager.default.removeItem(at: scratchDir) } }
 
         let jobId = UUID().uuidString.lowercased()
+        let agent = identity.npub
+        @Sendable func record(_ activity: RoutineActivity, session: UUID? = nil, ended: Bool = false) {
+            guard let journal, let source, let stepKey, let occurrence else { return }
+            try? journal.activity(source, occurrence: occurrence,
+                session: .init(step: stepKey, agent: agent, job: jobId, activity: activity, providerSession: session), ended: ended)
+        }
+        record(.preparing)
+        defer { record(.preparing, ended: true) }
         let stepPrompt = Self.formatRoutinePrompt(prompt, inputs: inputs)
         var metadataObject: RoutineObject = [
             "type": "ambulando_routine_step_v1",
@@ -1742,7 +1774,7 @@ extension LocalAgentHostEngine {
                     workDir: workDir,
                     readOnlyFolders: roPaths,
                     readWriteFolders: rwPaths,
-                    bridge: bridgeLease
+                    bridge: bridgeLease, routineActivity: { record($0, session: $1) }
                 )
             } onCancel: { Task { await cliWorker.cancelActive() } }
             guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
@@ -1786,7 +1818,7 @@ extension LocalAgentHostEngine {
                     provider: scoped,
                     routineOnly: noFolders,
                     confineWritesToGrants: true,
-                    instructions: instructions
+                    instructions: instructions, routineActivity: { record($0) }
                 )
             } onCancel: { Task { await runner.cancelActive() } }
             guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
@@ -1804,7 +1836,7 @@ extension LocalAgentHostEngine {
                     fatalAuthority: false
                 )
             }
-            return try Self.parseRoutineSessionOutput(result.answerText)
+            return try Self.parseRoutinePiOutput(result.rawResultJSON)
         }
     }
 }

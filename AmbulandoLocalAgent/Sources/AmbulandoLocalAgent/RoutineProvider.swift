@@ -15,9 +15,10 @@ func restrictedRoutineAgent(_ prompt: String, _ inputs: Data) async throws -> Ro
 }
 
 func routineAgentResult(_ data: Data) throws -> RoutineResult {
-    guard data.count <= 65536, let fields = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+    guard data.count <= 65536 else { throw RoutineError.oversizedReply }
+    guard let fields = try? JSONSerialization.jsonObject(with: data) as? RoutineObject,
           fields.count == 2, let result = fields["result"] as? String, let value = fields["data"]
-    else { throw RoutineError.invalidResult }
+    else { throw RoutineError.malformedReply }
     let parsed = RoutineResult(result: result, data: Data(try routineJSON(value).utf8))
     _ = try parsed.fields()
     return parsed

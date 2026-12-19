@@ -65,6 +65,14 @@
         "routine_assignments", "routine_decisions", "routine_runs", "step_results", "artifact_refs", "devices",
       ]
       if path.hasSuffix("/execution/admission") {
+        print("Fixture history", mode ?? "", execution.load() != nil)
+        if mode == "active" {
+          let admission: Row = ["workspace_id": workspace, "channel_id": FixtureTower.generalChannel,
+            "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
+            "decision_id": id(6), "occurrence_id": id(8), "source_id": id(1), "kind": "manual",
+            "recorded_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(-45))]
+          return try answer(["items": [["admission": admission, "claim_id": id(9)]]])
+        }
         guard let source = execution.load() else { return try answer(["items": []]) }
         let admission: Row = ["workspace_id": workspace, "channel_id": FixtureTower.generalChannel,
           "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
@@ -340,6 +348,16 @@
       try press(window, "sidebar.loops")
       try await waitFor(window, "routine.item." + F.id(3), "Routines list")
       try require(model.loopsSelected, "original loops route")
+      model.showWorkspaceHome()
+      await settle()
+      F.scenario.save("slow")
+      let opened = ContinuousClock.now
+      try press(window, "sidebar.loops")
+      try await waitFor(window, "routine.cached." + F.id(3), "cached Routines before fresh access")
+      print("Cached routine visible after \(opened.duration(to: .now))")
+      try require(find(window, "routine.testRun." + F.id(4)) == nil, "cache grants no launch authority")
+      try await waitFor(window, "routine.item." + F.id(3), "Routines background refresh")
+      F.scenario.save("ready")
       try press(window, "routines.devices")
       try await waitFor(window, "routine.device." + F.id(8), "revoked workspace device")
       try snapshot(window, model: model, name: "devices")
@@ -349,7 +367,11 @@
       }
       try await waitFor(window, "routine.item." + F.id(3), "overview after tab changes")
       try snapshot(window, model: model, name: "routines")
+      F.scenario.save("active")
       try press(window, "routine.item." + F.id(3))
+      try await waitFor(window, "routine.active." + F.id(8), "claimed history")
+      try require(containsText(window, "No live step or prompt confirmation available."), "claim alone proves no prompt delivery")
+      F.scenario.save("ready")
       try await waitFor(window, "routine.run." + F.id(7), "individual history")
       try await waitFor(window, "routine.testRun." + F.id(4), "test launch")
       await settle()

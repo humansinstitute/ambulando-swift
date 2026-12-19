@@ -46,11 +46,51 @@ enum MacRunHistory {
   }
 }
 
+// Runtime ownership bounds lifetime to one signed-in workspace. Only retain
+// display rows. Definitions, history and actions require a fresh library.
+struct MacRoutineListCache {
+  struct Key: Hashable {
+    let boundary: WorkspaceBoundary
+    let runtime: ObjectIdentifier
+    let channel: String?
+    let channels: [String: Int]
+  }
+  struct Row: Identifiable {
+    let id, channel, name, state: String
+  }
+  let key: Key
+  let rows: [Row]
+  let saved = Date()
+}
+
 struct MacRoutines: View {
+  @Environment(AppModel.self) private var model
+  var chat: ChatTarget?
+  var change: ((String) -> Void)?
+
+  var body: some View {
+    if let scope = model.selectedWorkspaceBoundary, model.agentAccount != nil,
+       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
+       target.boundary == scope, !target.entry.navigation.accessLost,
+       chat == nil || (chat?.workspaceId == scope.workspaceId && chat?.connectionId == model.connection?.id) {
+      let channels = target.entry.navigation.groups.flatMap(\.channels)
+      let key = MacRoutineListCache.Key(boundary: scope, runtime: ObjectIdentifier(target.runtime),
+        channel: chat?.channelId, channels: Dictionary(channels.map { ($0.id, $0.rowVersion) }, uniquingKeysWith: max))
+      RoutineBrowser(chat: chat, change: change, cacheKey: key, runtimeOwner: target.runtime).id(key)
+    } else {
+      Text("Routines unavailable. Check workspace access.")
+    }
+  }
+}
+
+private struct RoutineBrowser: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   var chat: ChatTarget?
   var change: ((String) -> Void)?
+  let cacheKey: MacRoutineListCache.Key
+  let runtimeOwner: NativeWorkspaceRuntime
+  @State private var pendingRow: MacRoutineListCache.Row?
   @State private var library: RoutineLibrary?
   private enum Page: String, CaseIterable {
     case overview = "Overview", all = "All Routines", schedule = "Schedule"
@@ -126,7 +166,34 @@ struct MacRoutines: View {
       if page == .devices, let scope = model.selectedWorkspaceBoundary {
         ScrollView { RoutineDevicesPanel(scope: scope, changed: { devices = $0 }).id(scope.id) }
       } else if busy {
-        ProgressView("Loading Routines…")
+        if let cache = runtimeOwner.routineListCache, cache.key == cacheKey,
+           cache.saved.timeIntervalSinceNow > -120, !cache.rows.isEmpty,
+           page == .overview || page == .all {
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+              HStack {
+                Text("Recent routines").font(.headline)
+                ProgressView().controlSize(.small)
+                Text("Refreshing…").foregroundStyle(.secondary)
+              }
+              ForEach(cache.rows) { row in
+                Button {
+                  pendingRow = row
+                } label: {
+                  GroupBox {
+                    HStack {
+                      Text(verbatim: row.name).font(.headline)
+                      Text(row.state.capitalized).foregroundStyle(.secondary)
+                      Spacer()
+                      if pendingRow?.id == row.id { Text("Checking access…") }
+                      Image(systemName: "chevron.right")
+                    }.padding(6)
+                  }
+                }.buttonStyle(.plain).accessibilityIdentifier("routine.cached." + row.id)
+              }
+            }
+          }
+        } else { ProgressView("Loading Routines…") }
       } else if let library {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 14) {
@@ -193,6 +260,7 @@ struct MacRoutines: View {
   }
 
   private func select(_ destination: Page) {
+    pendingRow = nil
     page = destination
     routine = nil
     run = nil
@@ -226,6 +294,11 @@ struct MacRoutines: View {
         try RoutineEditionReview.validate(
           $0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
       }
+      #if DEBUG
+      if MacRoutineFixture.enabled, model.fixture != nil, MacRoutineFixture.scenario.load() == "slow" {
+        try await Task.sleep(for: .milliseconds(900))
+      }
+      #endif
       let fresh = try await target.runtime.engine.perform("routine-library", priority: .user) {
         try await runtime.routineLibrary(validate: validator)
       }
@@ -240,6 +313,14 @@ struct MacRoutines: View {
       if let old = run {
         run = fresh.runs.first { $0.key == old.key && $0["container_id"] == old["container_id"] }
       }
+      guard target.runtime === runtimeOwner else { return }
+      let rows = fresh.rows["routines", default: []].compactMap { item -> MacRoutineListCache.Row? in
+        let channel = item.label("container_id")
+        guard item.label("state") != "archived", cacheKey.channels[channel] != nil,
+              chat == nil || chat?.channelId == channel else { return nil }
+        return .init(id: item.key, channel: channel, name: item.label("name"), state: item.label("state"))
+      }
+      runtimeOwner.routineListCache = .init(key: cacheKey, rows: rows)
       library = fresh
       let members = (try? await target.store.reader.members(workspaceId: scope.workspaceId)) ?? []
       guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
@@ -255,6 +336,12 @@ struct MacRoutines: View {
         }
         model.pendingRoutineTarget = nil
       }
+      if let row = pendingRow {
+        routine = fresh.rows["routines"]?.first {
+          $0.key == row.id && $0.label("container_id") == row.channel && $0.label("state") != "archived"
+        }
+        pendingRow = nil
+      }
       busy = false
       if recent {
         await ledgerHistory(fresh)
@@ -268,6 +355,8 @@ struct MacRoutines: View {
       }
     } catch {
       guard !Task.isCancelled else { return }
+      runtimeOwner.routineListCache = nil
+      pendingRow = nil
       switch (error as? FreshCoreError)?.code {
       case "standard_workspace_required":
         notice = "Routines require a verified standard workspace."
@@ -278,9 +367,10 @@ struct MacRoutines: View {
     }
   }
 
-  private func ledgerHistory(_ data: RoutineLibrary, more: String? = nil, channelOnly: String? = nil) async {
+  private func ledgerHistory(_ data: RoutineLibrary, more: String? = nil, channelOnly: String? = nil, polling: Bool = false) async {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId), target.isCurrent,
+      target.runtime === runtimeOwner, scope == cacheKey.boundary,
       let runtime = target.typed else { return }
     let channels = Set((data.rows["routines", default: []] + data.rows["routine_versions", default: []]).compactMap { $0["container_id"]?.text })
     historyError = ""
@@ -305,14 +395,69 @@ struct MacRoutines: View {
         let page = try await runtime.routineHistory(channel: channel, cursor: previous?["next_cursor"]?.text)
         guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         guard historyRequests[channel] == request else { return }
+        var items = (previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])
+        var cursor = page["next_cursor"] ?? .null
+        if polling, let old = ledgerPages[channel], let earlier = old["items"]?.values, earlier.count > 10 {
+          let ids = Set(items.compactMap { $0["admission"]?["occurrence_id"]?.text })
+          items += earlier.dropFirst(10).filter { !ids.contains($0["admission"]?.label("occurrence_id") ?? "") }
+          cursor = old["next_cursor"] ?? .null
+        }
         ledgerPages[channel] = .object([
-          "items": .array((previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])),
-          "next_cursor": page["next_cursor"] ?? .null
+          "items": .array(items),
+          "next_cursor": cursor
         ])
       } catch {
-        if !Task.isCancelled { historyError = "Some execution history is unavailable." }
+        guard !Task.isCancelled, historyRequests[channel] == request else { return }
+        ledgerPages[channel] = nil
+        for proposal in data.proposals.values where proposal.channel == channel { attempts[proposal.version] = nil }
+        historyError = "Some execution history is unavailable."
       }
     }
+  }
+
+  private func activityLabel(_ activity: RoutineActivity) -> String {
+    switch activity {
+    case .preparing: "Preparing local session"
+    case .promptSent: "Prompt sent to local worker"
+    case .turnStarted: "Prompt sent · Codex turn started"
+    case .modelRequest: "Prompt sent · Model request received by gateway"
+    case .toolEvent: "Prompt sent · Tool activity reported"
+    }
+  }
+
+  private func activeRun(_ run: RoutineLedgerRun, name: String, attempt: RoutineAttempt?,
+                         proposal: RoutineProposal?) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Label(run.displayState, systemImage: "clock").foregroundStyle(Color.accentColor)
+        Text(verbatim: name).bold()
+        Spacer()
+        if let date = ChatTime.date(run.recordedAt), date <= Date() {
+          Text("Elapsed")
+          Text(date, style: .timer).monospacedDigit().fixedSize()
+        }
+      }.font(.headline)
+      if let sessions = attempt?.sessions, attempt?.state == "running", !sessions.isEmpty {
+        ForEach(sessions, id: \.job) { session in
+          Text(verbatim: session.step + " · " + agentName(session.agent)).bold()
+          Text(activityLabel(session.activity))
+          if let id = session.providerSession {
+            Text("Session " + id.uuidString.lowercased()).font(.caption.monospaced())
+          }
+          Text("Local job " + session.job).font(.caption.monospaced())
+        }
+      } else {
+        if let steps = proposal?.payload["steps"]?.values, let first = steps.first {
+          let config = try? CoreJSON.parse(Data(first.label("config_json").utf8))
+          let agent = config?["agent"]?.text.map { " · " + agentName($0) } ?? ""
+          Text(verbatim: "Plan · " + first.stepKey + agent + (steps.count > 1 ? " and " + String(steps.count - 1) + " more" : ""))
+        }
+        Text("No live step or prompt confirmation available.").foregroundStyle(.secondary)
+      }
+      Text("Occurrence " + run.occurrenceId).font(.caption.monospaced()).foregroundStyle(.secondary)
+    }
+    .textSelection(.enabled).padding(12).background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    .accessibilityIdentifier("routine.active." + run.occurrenceId)
   }
 
   @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary) -> some View {
@@ -457,16 +602,8 @@ struct MacRoutines: View {
       ForEach(outstanding(proposal), id: \.source) { attempt in
         let historical = attempt.error?.contains("assignment_unavailable") == true
         let blocked = attempt.preflightCode != nil || historical || attempt.error?.hasPrefix("Run did not start.") == true
-        GroupBox {
-          VStack(alignment: .leading, spacing: 8) {
-            HStack {
-              Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
-              Text(blocked ? "Did not start" : attempt.state.capitalized)
-                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
-              Spacer()
-              Text(attempt.startedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
-            }
+        DisclosureGroup {
+          VStack(alignment: .leading, spacing: 6) {
             if let error = attempt.error {
               Label(historical ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : error,
                     systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
@@ -476,36 +613,74 @@ struct MacRoutines: View {
               if let id = attempt.occurrenceID { Text("Run " + id) }
               if let code = attempt.preflightCode { Text(code) } else if historical { Text("assignment_unavailable") }
             }.font(.caption.monospaced()).textSelection(.enabled)
-          }.padding(6)
-        }
+          }
+        } label: {
+            HStack {
+              Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
+              Text(blocked ? "Did not start" : attempt.state.capitalized)
+                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+              Spacer()
+              Text(attempt.startedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+            }
+        }.font(.callout)
       }
     }
   }
 
+  private struct HistoryRow: Identifiable {
+    let channel, name: String
+    let run: RoutineLedgerRun
+    let proposal: RoutineProposal?
+    let attempt: RoutineAttempt?
+    var id: String { channel + run.occurrenceId + run.state }
+    var active: Bool { !run.isFailed && ["claimed", "admitted"].contains(run.state) }
+  }
+
+  private func historyRows(_ data: RoutineLibrary, filter: String?) -> [HistoryRow] {
+    var rows = [HistoryRow]()
+    for channel in ledgerPages.keys.sorted() {
+      for item in ledgerPages[channel]?["items"]?.values ?? [] {
+        guard let admission = item["admission"], filter == nil || admission["subject_id"]?.text == filter else { continue }
+        let version = admission.label("version_id")
+        let proposal = data.proposals[version]
+        let scoped = proposal?.channel == channel && proposal?.payload["routine_id"] == admission["subject_id"]
+        let local = scoped ? attempts[version] ?? [] : []
+        let order = data.definitions[version]?.steps.map(\.stepKey)
+          ?? proposal?.payload["steps"]?.values?.map(\.stepKey) ?? []
+        guard let run = MacRunHistory.parse(item, attempts: local, order: order) else { continue }
+        let name = proposal?.payload.label("name") ?? data.definitions[version]?.name
+          ?? data.rows["routines"]?.first(where: { $0.key == run.subjectId })?.label("name") ?? run.subjectId
+        rows.append(HistoryRow(channel: channel, name: name, run: run, proposal: scoped ? proposal : nil,
+          attempt: local.first { MacRunHistory.matches(item, attempt: $0) }))
+      }
+    }
+    return rows
+  }
+
   @ViewBuilder private func ledgerList(_ data: RoutineLibrary, routineFilter: String? = nil) -> some View {
+    let rows = historyRows(data, filter: routineFilter)
+    let active = rows.filter(\.active)
     if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
+    ForEach(active + rows.filter { !$0.active }) { row in
+      if row.active {
+        let poll = active.first { $0.channel == row.channel }?.id == row.id
+        activeRun(row.run, name: row.name, attempt: row.attempt, proposal: row.proposal)
+          .task(id: poll) {
+            guard poll else { return }
+            while !Task.isCancelled {
+              do { try await Task.sleep(for: .seconds(5)) } catch { return }
+              await ledgerHistory(data, channelOnly: row.channel, polling: true)
+            }
+          }
+      } else {
+        ledgerRunCard(row.run, name: row.name, data: data)
+      }
+    }
     ForEach(attempts.keys.sorted(), id: \.self) { version in
       attemptList(data, version: version, filter: routineFilter)
     }
     ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
-      let items = (ledgerPages[channel]?["items"]?.values ?? []).filter { item in
-        routineFilter == nil || item["admission"]?["subject_id"]?.text == routineFilter
-      }
-      ForEach(items.indices, id: \.self) { index in
-        let item = items[index]
-        let versionId = item["admission"]?["version_id"]?.text ?? ""
-        let stepOrder = data.definitions[versionId]?.steps.map(\.stepKey)
-          ?? data.proposals[versionId]?.payload["steps"]?.values?.map(\.stepKey) ?? []
-        let proposal = data.proposals[versionId]
-        let scoped = proposal?.channel == channel && proposal?.payload["routine_id"] == item["admission"]?["subject_id"]
-        if let parsed = MacRunHistory.parse(item, attempts: scoped ? attempts[versionId] ?? [] : [], order: stepOrder) {
-          let name = data.proposals[parsed.versionId]?.payload.label("name")
-            ?? data.definitions[parsed.versionId]?.name
-            ?? data.rows["routines"]?.first(where: { $0.key == parsed.subjectId })?.label("name")
-            ?? parsed.subjectId
-          ledgerRunCard(parsed, name: name, data: data)
-        }
-      }
       if ledgerPages[channel]?["next_cursor"]?.text != nil {
         Button("Earlier runs") { Task { await ledgerHistory(data, more: channel) } }
       }
@@ -778,7 +953,7 @@ struct MacRoutines: View {
   @ViewBuilder private func executionHistory(_ item: CoreJSON, _ data: RoutineLibrary) -> some View
   {
     Text("Execution history").font(.headline)
-    ledgerList(data, routineFilter: item.key)
+    VStack(alignment: .leading, spacing: 10) { ledgerList(data, routineFilter: item.key) }
     let recordedRuns = data.runs.filter { $0.belongs(to: item, by: "routine_id") }
     let hasLedger = ledgerPages[item.label("container_id")]?["items"]?.values?.contains {
       $0["admission"]?["subject_id"]?.text == item.key
