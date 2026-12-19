@@ -314,12 +314,18 @@ public struct FileCache: Sendable {
             .appendingPathComponent(Self.safeName(file.displayName))
     }
 
+    // Sparse listings carry no digest. Keep the verified digest beside the payload
+    // under a name bound to the original object and revision. Old unverified hits miss.
+    private func checksumURL(_ file: FileRecord) -> URL {
+        let key = WorkspaceBoundary.digest([file.storageObjectId ?? "", String(file.rowVersion), file.displayName])
+        return url(for: file).deletingLastPathComponent().appendingPathComponent(".sha256-" + key)
+    }
+
     public func cached(_ file: FileRecord) -> URL? {
         let url = url(for: file)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        if let sha = file.sha256 {
-            guard (try? SHA256Hex.ofFile(url)) == sha else { return nil }
-        }
+        guard let sha = file.sha256 ?? (try? String(contentsOf: checksumURL(file), encoding: .utf8)),
+              (try? SHA256Hex.ofFile(url)) == sha else { return nil }
         return url
     }
 
@@ -327,15 +333,22 @@ public struct FileCache: Sendable {
         let url = url(for: file)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try bytes.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        if file.sha256 == nil {
+            try Data(SHA256Hex.of(bytes).utf8).write(to: checksumURL(file), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
         return url
     }
 
     /// Moves a verified downloaded file into the cache.
-    func store(fileAt source: URL, for file: FileRecord) throws -> URL {
+    func store(fileAt source: URL, for file: FileRecord, verifiedHash: String? = nil) throws -> URL {
         let url = url(for: file)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? FileManager.default.removeItem(at: url)
         try FileManager.default.copyItem(at: source, to: url)
+        if file.sha256 == nil {
+            guard let verifiedHash else { throw FileTransferError.integrity }
+            try Data(verifiedHash.utf8).write(to: checksumURL(file), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
         try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
         return url
     }
@@ -372,10 +385,10 @@ extension WorkspaceSync {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
             let encrypted = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil
-            if !encrypted, let temp = try await sync.largeDownload(file, api: api) {
+            if !encrypted, let (temp, hash) = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
-                _ = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
+                _ = try await sync.store.writer.cacheFile(at: temp, for: file, verifiedHash: hash, cache: cache, lease: cacheLease)
                 await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
                 return
             }
@@ -411,10 +424,10 @@ extension WorkspaceSync {
             if let cached = cache.cached(file) { return cached }
             let api = sync.api(origin: try TowerOrigin(connection.origin))
             let encrypted = try await api.client.encryptedScope(workspaceId: workspace.id, appNpub: workspace.appNpub) != nil
-            if !encrypted, let temp = try await sync.largeDownload(file, api: api) {
+            if !encrypted, let (temp, hash) = try await sync.largeDownload(file, api: api) {
                 defer { try? FileManager.default.removeItem(at: temp) }
                 try Task.checkCancellation()
-                let url = try await sync.store.writer.cacheFile(at: temp, for: file, cache: cache, lease: cacheLease)
+                let url = try await sync.store.writer.cacheFile(at: temp, for: file, verifiedHash: hash, cache: cache, lease: cacheLease)
                 await sync.store.writer.touch([ChangeKey(.files, workspace.id)])
                 return url
             }

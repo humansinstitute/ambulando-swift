@@ -125,7 +125,7 @@ extension TowerAPI {
     public static let maxDownloadBytes = 100 * 1024 * 1024
 
     /// File content through the typed object route (base64 with sha256). The bytes must match Tower's hash.
-    public func fileObject(workspaceId: String, appNpub: String, fileId: String, expectedObject: String? = nil) async throws -> (bytes: Data, contentType: String?, fileName: String?, sha256: String) {
+    public func fileObject(workspaceId: String, appNpub: String, fileId: String, expectedObject: String? = nil, expectedFile: FileRecord? = nil) async throws -> (bytes: Data, contentType: String?, fileName: String?, sha256: String) {
         let o = try object(try await client.request(path: try Self.base(workspaceId) + "/files/" + Self.uuid(fileId) + "/object", appNpub: appNpub), "file")
         guard let row = o["file"] as? [String: Any], let object = o["object"] as? [String: Any], object["encoding"] as? String == "base64",
               let encoded = object["base64_data"] as? String else { throw TowerError.malformed("file") }
@@ -133,6 +133,17 @@ extension TowerAPI {
         guard let bytes = Data(base64Encoded: encoded) else { throw TowerError.malformed("file") }
         let file = try FileRecord(raw: rawJSON(row))
         guard file.workspaceId == workspaceId, file.id == fileId.lowercased() else { throw TowerError.malformed("file") }
+        if let expectedObject {
+            guard file.storageObjectId == expectedObject,
+                  (object["object_id"] as? String)?.lowercased() == expectedObject else { throw FileTransferError.integrity }
+        }
+        if let expectedFile {
+            let expected = try self.object(expectedFile.raw, "file")
+            guard file.channelId == expectedFile.channelId, file.rowVersion == expectedFile.rowVersion, !file.archived,
+                  row["current_version_id"] as? String == expected["current_version_id"] as? String else {
+                throw FileTransferError.integrity
+            }
+        }
         let computed = SHA256Hex.of(bytes)
         if let reported = (object["sha256_hex"] as? String)?.lowercased(), reported != computed { throw FileTransferError.integrity }
         if let scope = await client.syncScope(path: try Self.base(workspaceId) + "/files") {

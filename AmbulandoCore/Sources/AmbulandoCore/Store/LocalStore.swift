@@ -202,9 +202,9 @@ public actor StoreWriter {
         guard lease == cacheAccessGeneration else { throw CancellationError() }
         return try cache.store(bytes, for: file)
     }
-    public func cacheFile(at url: URL, for file: FileRecord, cache: FileCache, lease: UInt64) throws -> URL {
+    public func cacheFile(at url: URL, for file: FileRecord, verifiedHash: String? = nil, cache: FileCache, lease: UInt64) throws -> URL {
         guard lease == cacheAccessGeneration else { throw CancellationError() }
-        return try cache.store(fileAt: url, for: file)
+        return try cache.store(fileAt: url, for: file, verifiedHash: verifiedHash)
     }
     func cacheAttachment(from source: URL, at url: URL, lease: UInt64) throws {
         guard lease == cacheAccessGeneration else { throw CancellationError() }

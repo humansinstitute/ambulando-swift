@@ -89,7 +89,7 @@ extension TransferQueue {
 }
 
 extension WorkspaceSync {
-    func largeDownload(_ listed: FileRecord, api: TowerAPI) async throws -> URL? {
+    func largeDownload(_ listed: FileRecord, api: TowerAPI) async throws -> (url: URL, hash: String)? {
         // PG lists can omit storage metadata. Resolve only the selected version before
         // deciding whether the object is a binary channel transfer or legacy JSON.
         var file = listed
@@ -108,21 +108,32 @@ extension WorkspaceSync {
             file = try FileRecord(raw: JSONSerialization.data(withJSONObject: detail))
             guard file.workspaceId == listed.workspaceId, file.channelId == listed.channelId,
                   file.id == listed.id, file.storageObjectId == objectID, file.rowVersion == listed.rowVersion,
-                  !file.archived, let hash = file.sha256, let size = file.sizeBytes,
+                  !file.archived, let hash = file.sha256, let size = file.sizeBytes, size > 0,
                   listed.sha256 == nil || listed.sha256 == hash,
                   listed.sizeBytes == nil || listed.sizeBytes == size else { throw FileTransferError.integrity }
         }
         guard let size = file.sizeBytes, size > 0 else { return nil }
         if let app = api.client.coreServices?.app {
             guard size > Multipart.part else { return nil }
-            return try await TransferResource(endpoint: .application(app), file: file).download()
+            let resource = try TransferResource(endpoint: .application(app), file: file)
+            return (try await resource.download(), resource.hash)
         }
         guard let boundary, file.sha256 != nil, file.storageObjectId != nil else { return nil }
         do {
-            return try await TransferResource(endpoint: .channel(api.client, boundary), file: file).download()
+            let resource = try TransferResource(endpoint: .channel(api.client, boundary), file: file)
+            return (try await resource.download(), resource.hash)
         } catch let error as FreshCoreError where error.status == 404 && size <= TowerAPI.maxDownloadBytes {
-            // Older typed storage objects have no multipart channel link. Their existing read still enforces ACLs.
-            return nil
+            // A legacy file read targets the current head. Keep the resolved metadata
+            // through fallback so a replacement cannot populate the selected revision.
+            let endpoint = TransferEndpoint.channel(api.client, boundary)
+            try await endpoint.requireBoundary()
+            let object = try await api.fileObject(workspaceId: boundary.workspaceId, appNpub: boundary.appNpub,
+                                                  fileId: file.id, expectedObject: file.storageObjectId, expectedFile: file)
+            try await endpoint.requireBoundary()
+            guard object.bytes.count == size, object.sha256 == file.sha256 else { throw FileTransferError.integrity }
+            let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try object.bytes.write(to: temp, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return (temp, object.sha256)
         }
     }
 }

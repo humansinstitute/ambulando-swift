@@ -11,10 +11,13 @@ When Download needs those fields, the sync engine reads just that file's details
 workspace, channel, file, object, version and revision against the listing. The signed channel
 object route returns binary ranges. Each response must match the requested interval, total
 size and expected digest. The assembled file must pass SHA-256 verification before cache admission.
-A changed version requires a refresh. The original listing still identifies the cache entry.
+A changed version requires a refresh. The original listing still identifies the cache entry. When the listing lacks a digest,
+the cache saves the verified SHA-256 beside the file, keyed to the object and revision.
+Missing checksums and corrupt payloads trigger a fresh download.
 
 The older typed object route uses a JSON envelope and has a 100 MiB limit. A missing channel
-object route (HTTP 404) permits the existing fallback within that limit. Encrypted workspaces
+object route (HTTP 404) permits a fallback within that limit. The returned file must
+match the selected object, channel, revision, version, size and digest. Encrypted workspaces
 keep their protected file path. On iOS, large files and files of unknown size use the disk export
 picker and a two-hour transfer deadline. Known small files use the two-minute deadline.
 
