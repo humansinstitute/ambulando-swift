@@ -138,16 +138,27 @@ A server without move support can reject this save.
 **Post scheduled results to this channel** defaults on. For parallel branches
 choose a terminal step under **Final result**. The assigned host uses only
 the selected agent's final reply or function result. Failed and empty runs
-have short fallback messages. The maximum post is 8,000 UTF-8 bytes including
-any truncation notice. Open **Run** or **See Run** for the exact execution.
+have short fallback messages. When the reply exceeds the single 8,000-byte
+chat post, the post directs readers to the run. Open **Run** or **See Run** for the exact execution.
 **Routine** opens its current details. **Edit Routine** opens its editor.
 These references do not grant permission.
 
 The host records local attempts and retries pending delivery by occurrence
 without running the steps again. A completed execution does not confirm chat
 delivery. Delivery requires a compatible server and access to the original
-destination. Signed inline history has a 65,536-byte limit. Oversize inputs
-may be omitted and a result too large to record may fail.
+destination. Signed inline history accepts 65,536 bytes. If the full record
+does not fit, the signed receipt includes step status and a notice identifying
+the execution Mac as the place to read the answers.
+
+On that Mac, expand the run in **Recent Runs** and choose **Show saved answers
+on this Mac**. The host saves public step text and structured data separately
+from launch diagnostics, under the private host directory, scoped to server,
+service, workspace, app, owner, channel, Routine, version and occurrence.
+These local files are retained until removed with the host data. They do not
+sync to another device. Partial answers stay local, are labelled separately,
+and never feed later steps or post to chat. A provider may stop before sending
+any public text. Earlier runs with no saved output cannot be reconstructed
+from a failure message or from Pi's temporary session database after cleanup.
 
 ## Supported bounds
 
@@ -159,23 +170,20 @@ may be omitted and a result too large to record may fail.
   limited to that agent's existing explicit folder, internet and unattended-tool
   grants. An agent without folder grants stays tool-free. Mapped inputs are
   passed as data. The final reply becomes `<step>.result`; a JSON object with
-  only a nonempty `result` string and a `data` value is also accepted. The
-  structured reply limit is 65,536 bytes, with at most 32,768 UTF-16 units
-  of result text and 32,768 bytes of JSON data. An empty or incomplete final
-  reply fails the step. Oversized plain replies also fail instead of passing
-  truncated text to later steps. Explicit
+  only a nonempty `result` string and a `data` value is also accepted.
+  Later steps receive the complete mapped value. Explicit
   `provider: "apple_on_device"` selects Foundation Models on macOS 26.
-- Mac 361 requires a committed Pi assistant reply with a normal provider
-  finish (`stop` or `end`) and no pending tool calls. Pi continues ordinary
-  tool rounds in the same session. A failed completion does not restart the
-  step. Check side effects before manually starting another run.
-- OpenRouter Routine turns can request up to 8,192 output tokens where the
-  bundled model catalogue and remaining context allow. Longer replies may
-  cost more. Unknown models and managed relay turns retain the 4,096 ceiling.
-  Failed Pi completions record provider type, stop and error categories,
-  final text byte count when available and configured ceiling when reported.
-  A length stop can occur below that ceiling. No reply or provider error
-  text is copied into these diagnostics.
+- Chat and Routine use the same agent instructions and prompt sections.
+  The Routine source identifies the step and occurrence. There is no thread
+  history or channel default for an unattended step. The host omits output
+  token limits for OpenRouter and managed inference. Provider constraints,
+  context windows, spending grants and configured call counts still apply.
+- Pi continues tool rounds in the same session. Only a completed assistant
+  answer with a normal finish and no pending tools can succeed. If a provider
+  stops or disconnects, available public text is marked partial. Reasoning
+  deltas, tool calls and provider diagnostics are excluded from saved answers.
+  A failed completion does not restart the step. Check side effects before
+  manually starting another run.
 - Unattended session sandbox, verified by `RoutineSandboxTests` under the real
   `sandbox-exec` profile in a synthetic workspace:
   - A Routine session is never wider than the same agent's chat job. Pi drops

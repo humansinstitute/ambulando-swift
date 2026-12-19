@@ -4,6 +4,7 @@ public struct CLISDKRunOutput: Sendable, Equatable {
     public let status: String
     public let text: String
     public let exitCode: Int32
+    var partial: String? = nil
 }
 
 /// Account-free BYO adapter for installed local agent CLIs using their own structured streams.
@@ -306,6 +307,7 @@ public actor CLISDKAdapter {
         }
         var providerSession: UUID?
         var finalText = ""
+        var claudeText = ""
         var failed = acp?.failed == true
         var failure: String?
         var finishing = false
@@ -365,6 +367,10 @@ public actor CLISDKAdapter {
                 let tag = error?["type"] as? String ?? obj["error"] as? String
                 if type == "error" || obj["is_error"] as? Bool == true || (type == "assistant" && tag != nil) {
                     failed = true
+                }
+                if type == "assistant", !failed, let message = obj["message"] as? [String: Any],
+                   let blocks = message["content"] as? [[String: Any]] {
+                    claudeText = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined()
                 }
                 if type == "result" {
                     failed = failed || (obj["subtype"] as? String ?? "success") != "success"
@@ -460,7 +466,8 @@ public actor CLISDKAdapter {
             let status = code == 0 ? "completed" : "failed"
             let issue = Self.failureCategory(proc.stderrDiagnostic) ?? "failed"
             let text = code == 0 ? (finalText.isEmpty && routineActivity == nil ? "Completed." : finalText) : "Codex \(issue) (exit \(code))."
-            return CLISDKRunOutput(status: status, text: text, exitCode: code)
+            return CLISDKRunOutput(status: status, text: text, exitCode: code,
+                                   partial: code != 0 && !finalText.isEmpty ? finalText : nil)
         }
         let complete = switch kind {
         case .openCode: openCodeFinished
@@ -473,12 +480,14 @@ public actor CLISDKAdapter {
                 let advice = subscription == nil ? " Check claude auth status with this installation."
                     : " Check the saved Claude subscription token in Model access or the managed launch token."
                 let hint = claudeReason == .authentication ? advice : ""
-                return .init(status: "failed", text: "Claude Code \(issue).\(hint)", exitCode: timedOut ? 124 : code)
+                return .init(status: "failed", text: "Claude Code \(issue).\(hint)", exitCode: timedOut ? 124 : code,
+                             partial: claudeText.isEmpty ? nil : ClaudeSubscription.redact(claudeText, token: subscription))
             }
+            let partial = acp?.answer ?? finalText
             let login = kind == .openCode ? "opencode auth login" : kind.binary
             return CLISDKRunOutput(status: "failed",
                 text: "\(kind.title) \(issue). Check sign-in with \(login) on this Mac, model access and connectivity.",
-                exitCode: timedOut ? 124 : code == 0 ? 1 : code)
+                exitCode: timedOut ? 124 : code == 0 ? 1 : code, partial: partial.isEmpty ? nil : partial)
         }
         return CLISDKRunOutput(status: "completed", text: ClaudeSubscription.redact(finalText, token: subscription), exitCode: 0)
     }

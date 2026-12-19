@@ -9,8 +9,6 @@ struct RoutineResult: Sendable, Equatable {
 
     func fields() throws -> RoutineObject {
         guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RoutineError.emptyReply }
-        guard result.utf16.count <= 32768 else { throw RoutineError.oversizedReply }
-        guard data.count <= 32768 else { throw RoutineError.oversizedData }
         guard files.allSatisfy(isLowercaseUUID), dir.map(isLowercaseUUID) ?? true,
             let value = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
         else { throw RoutineError.invalidResult }
@@ -52,6 +50,7 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
     let code: String
     let message: String
     let fatalAuthority: Bool
+    var partial: String? = nil
 
     var errorDescription: String? { "\(step): \(message)" }
 
@@ -60,13 +59,14 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
             return .init(step: step, code: "cancelled", message: "Cancelled before step completed.", fatalAuthority: true)
         }
         if let existing = error as? RoutineStepFailure {
-            return existing
+            return Self(step: step, code: existing.code, message: existing.message,
+                        fatalAuthority: existing.fatalAuthority, partial: existing.partial)
         }
         if let routine = error as? RoutineError {
             let fatal: Bool = switch routine {
             case .unsupportedAuthority, .writeUnconfirmed, .staleVersion: true
             case .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult,
-                 .emptyReply, .incompleteReply, .malformedReply, .oversizedReply, .oversizedData: false
+                 .emptyReply, .incompleteReply, .malformedReply: false
             }
             return .init(step: step, code: routine.rawValue,
                          message: SecretRedactor.redact(routine.localizedDescription), fatalAuthority: fatal)
@@ -162,7 +162,6 @@ struct ManualRoutine: Sendable {
                 return value
             }
             let data = try JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)
-            guard data.count <= 65536 else { throw RoutineError.invalidMapping }
             return data
         }
         @Sendable func verify() async throws {
@@ -251,10 +250,18 @@ struct ManualRoutine: Sendable {
                                 }
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 _ = try result.fields()
+                                try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, result: result)
                                 let refreshed = try await checkLease(active, occurrence: occurrence)
                                 return (step.key, result, refreshed)
                             } catch {
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
+                                if let partial = (error as? RoutineStepFailure)?.partial {
+                                    do {
+                                        try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, partial: partial)
+                                    } catch {
+                                        throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
+                                    }
+                                }
                                 throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
                             }
                         }

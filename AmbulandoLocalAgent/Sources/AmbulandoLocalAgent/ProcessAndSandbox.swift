@@ -155,20 +155,16 @@ public final class FamilyTracker: @unchecked Sendable {
 
 struct LineBuffer {
     var data = Data()
-    let limit: Int
-    init(limit: Int = 16_777_216) { self.limit = limit }
-
     mutating func append(_ chunk: Data) -> [String] {
-        data.append(chunk)
         var lines: [String] = []
-        while let idx = data.firstIndex(of: 10) {
-            let line = data.prefix(upTo: idx)
-            data.removeSubrange(...idx)
-            if line.count <= limit, let text = String(data: line, encoding: .utf8) {
-                lines.append(text)
-            }
+        var start = chunk.startIndex
+        for idx in chunk.indices where chunk[idx] == 10 {
+            data.append(chunk[start..<idx])
+            if let text = String(data: data, encoding: .utf8) { lines.append(text) }
+            data.removeAll()
+            start = chunk.index(after: idx)
         }
-        if data.count > limit { data.removeAll() }
+        data.append(chunk[start...])
         return lines
     }
 }

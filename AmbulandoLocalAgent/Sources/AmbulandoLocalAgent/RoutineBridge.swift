@@ -119,7 +119,7 @@ struct RoutinePipe: InstallationProver, Sendable {
 
     func write(_ frame: RoutineFrame) throws {
         let data = try JSONEncoder().encode(frame)
-        guard data.count <= 524288 else { throw RoutineError.invalidMapping }
+        guard data.count <= UInt32.max, frame.output != nil || data.count <= 524288 else { throw RoutineError.invalidMapping }
         var size = UInt32(data.count).bigEndian
         let bytes = withUnsafeBytes(of: &size) { Data($0) } + data
         try bytes.withUnsafeBytes { buffer in
@@ -132,7 +132,7 @@ struct RoutinePipe: InstallationProver, Sendable {
         }
     }
 
-    func read() throws -> RoutineFrame {
+    func read(reply: Bool = false) throws -> RoutineFrame {
         func receive(_ count: Int) throws -> Data {
             var bytes = Data(count: count)
             guard bytes.withUnsafeMutableBytes({ recv(fd, $0.baseAddress, count, MSG_WAITALL) }) == count
@@ -140,7 +140,7 @@ struct RoutinePipe: InstallationProver, Sendable {
             return bytes
         }
         let count = Int(try receive(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
-        guard (1...524288).contains(count) else { throw RoutineError.invalidDefinition }
+        guard count > 0, reply || count <= 524288 else { throw RoutineError.invalidDefinition }
         return try JSONDecoder().decode(RoutineFrame.self, from: receive(count))
     }
 
@@ -359,7 +359,8 @@ extension LocalAgentRegistry {
                                                         routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence,
                                                         journal: journal, source: request.source)
         })
-        await driver.configure(delivery: delivery, store: secretStore, journal: journal)
+        try await driver.configure(delivery: delivery, store: secretStore, journal: journal,
+                                   answers: RoutineAnswers(root: hostRoot, scope: scope))
         let runner = ManualRoutine(pool: capacity, driver: driver, scope: scope, localDevice: scope.binding)
         return (runner, ledger)
     }
@@ -445,7 +446,7 @@ public enum AgentRoutineSetup {
             let pipe = RoutinePipe(fd: fd)
             if frame.scheduleKey == nil, frame.request?.trigger == "manual" { try pipe.awaitManualRun() }
             try pipe.write(frame)
-            let reply = try pipe.read()
+            let reply = try pipe.read(reply: true)
             if let failure = reply.failure { throw RoutineLaunchFailure(message: failure) }
             guard let output = reply.output else { throw RoutineError.writeUnconfirmed }
             return output

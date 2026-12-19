@@ -51,7 +51,6 @@ struct FxWorker: Sendable {
     func invoke(_ request: FxRequest) async throws -> FxReply {
         try Task.checkCancellation()
         let bytes = try JSONEncoder().encode(request)
-        guard bytes.count <= 196608 else { throw FxError.limit }
         var code: SecStaticCode?
         var info: CFDictionary?
         let flags = SecCSFlags()
@@ -103,7 +102,6 @@ struct FxWorker: Sendable {
             }
             let n = read(out, &buffer, buffer.count)
             if n > 0 {
-                guard response.count + n <= 196608 else { throw FxError.limit }
                 response.append(contentsOf: buffer.prefix(n))
                 continue
             }

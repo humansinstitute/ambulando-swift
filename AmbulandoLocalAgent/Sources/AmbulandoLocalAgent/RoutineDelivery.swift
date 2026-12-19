@@ -1,6 +1,7 @@
 import Foundation
 
 struct RoutineDelivery: Sendable {
+    static let postBytes = 8000
     var scopeID: String?
     let enabled: Bool
     let output: String?
@@ -34,13 +35,10 @@ struct RoutineDelivery: Sendable {
     func message(result: String?, failed: Bool) throws -> [String: String] {
         guard enabled, let scopeID, isLowercaseUUID(scopeID) else { throw RoutineError.unsupportedAuthority }
         var body = failed ? "Routine failed. Open See Run for details." :
-            (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if body.isEmpty { body = "Routine completed without text output." }
-        if body.utf8.count > 8000 {
-            let suffix = "… (See Run for the full result.)"
-            var prefix = body.utf8.prefix(8000 - suffix.utf8.count)
-            while String(validating: prefix, as: UTF8.self) == nil { prefix = prefix.dropLast() }
-            body = String(decoding: prefix, as: UTF8.self) + suffix
+            (result ?? "")
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body = "Routine completed without text output." }
+        if body.utf8.count > Self.postBytes {
+            body = "The full reply exceeds the chat post size. Open See Run for the result."
         }
         return ["scope_id": scopeID, "body": body]
     }

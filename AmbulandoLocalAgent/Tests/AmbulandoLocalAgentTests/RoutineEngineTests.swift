@@ -478,13 +478,10 @@ extension RoutineEngineTests {
             _ = try await worker.invoke(FxRequest(source: source, digest: "bad", arguments: data, content: nil))
             XCTFail()
         } catch FxError.invalid {}
-        XCTAssertThrowsError(try FxRequest(source: source, digest: "", arguments: Data(count: 65537), content: nil))
-        let oversized = try JSONEncoder().encode(["text": String(repeating: "a", count: 32769)])
-        do {
-            _ = try await worker.invoke(FxRequest(source: source, digest: FxProgram.digest(source),
-                arguments: oversized, content: nil))
-            XCTFail("Accepted oversized output")
-        } catch FxError.invalid {}
+        let text = String(repeating: "🐝Z", count: 80000)
+        let long = try await worker.invoke(FxRequest(source: source, digest: FxProgram.digest(source),
+            arguments: JSONEncoder().encode(["text": text]), content: nil))
+        XCTAssertEqual(long.result, "Result " + text.lowercased())
         worker.timeout = .zero
         do { _ = try await worker.invoke(request); XCTFail() } catch FxError.timeout {}
         let normal = try signedWorker()
@@ -1345,13 +1342,73 @@ extension RoutineEngineTests {
         XCTAssertEqual(try reopened.list().first?.state, "failed")
     }
 
+    func testRuntimeLinePreservesLargeSplitUnicodeFrame() throws {
+        var buffer = LineBuffer()
+        let text = String(repeating: "🧭安", count: 2_500_000)
+        let data = Data((text + "\n").utf8)
+        XCTAssertTrue(buffer.append(data.prefix(16_777_217)).isEmpty)
+        let frame = try XCTUnwrap(buffer.append(data.dropFirst(16_777_217)).first)
+        XCTAssertTrue(frame.utf8.elementsEqual(text.utf8))
+    }
+
+    func testLongRoutineReadbackAfterLostReceiptAndPartialStop() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let large = String(repeating: "🧭安全 e\u{301}\n", count: 50000)
+        for interrupted in [false, true] {
+            let plan = try RoutinePlan(branchJoinDraft(), channel: channel, agent: npub(4), proposed: true)
+            let scope = try makeScope(plan)
+            let server = LedgerFixture(scope)
+            let ledger = RoutineLedger(scope: scope, executorID: server.executor, query: {
+                try await server.query($0)
+            }, transition: { try await server.send($0, $1, $2) })
+            let reviewer = Fixture(scope: scope)
+            let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) {
+                step, _, inputs, _, _ in
+                if step.key != "socrates" {
+                    let mapped = try JSONDecoder().decode([String: String].self, from: inputs)
+                    XCTAssertFalse(mapped.isEmpty)
+                    XCTAssertTrue(mapped.values.allSatisfy { $0.utf8.elementsEqual(large.utf8) })
+                }
+                let partial = interrupted && step.key == "ada"
+                let frame: RoutineObject = ["status": partial ? "failed" : "done",
+                    "answer": ["text": large, "stopReason": partial ? "length" : "stop"],
+                    "detail": "private-canary"]
+                return try LocalAgentHostEngine.parseRoutinePiOutput(routineJSON(frame), provider: .byoOpenRouter,
+                                                                     step: step.key)
+            }
+            try await driver.configure(delivery: nil, store: InMemorySecretStore(), journal: nil,
+                                       answers: RoutineAnswers(root: root, scope: scope))
+            let runner = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
+            do {
+                let final = try await runner.run(edition: Data(routineJSON(plan.payload()).utf8), occurrence: id(),
+                                                 inputs: Data("{}".utf8))
+                XCTAssertFalse(interrupted)
+                XCTAssertTrue(try JSONDecoder().decode([String: String].self, from: final)["final"] == large)
+            } catch let failure as RoutineStepFailure {
+                XCTAssertTrue(interrupted)
+                XCTAssertEqual(failure.step, "ada")
+            }
+            let saved = try RoutineAnswers(root: root, scope: scope).load(server.occurrence)
+            XCTAssertEqual(saved.count, 4)
+            XCTAssertTrue(saved.allSatisfy { $0.text.utf8.elementsEqual(large.utf8) })
+            XCTAssertEqual(saved.filter(\.partial).map(\.step), interrupted ? ["ada"] : [])
+            let remote = try await server.storedJSON() ?? ""
+            XCTAssertTrue(remote.contains("local_output"))
+            XCTAssertFalse(remote.contains("private-canary"))
+            XCTAssertLessThanOrEqual(remote.utf8.count, 65536)
+            let claims = await server.claims
+            XCTAssertEqual(claims, 1)
+        }
+    }
+
     func testPiFailurePersistsSafeRunAndStepDiagnostics() async throws {
         let (_, _, stored) = try await runBranchJoin(failing: true, piFailure: true)
         let record = try XCTUnwrap(stored)
         let detail = try XCTUnwrap(record["error"] as? String)
         let steps = try XCTUnwrap(record["steps"] as? RoutineObject)
         XCTAssertEqual((steps["brick"] as? RoutineObject)?["error"] as? String, detail)
-        for field in ["provider=byo_openrouter", "stop=length", "final=7 bytes", "limit=8192"] {
+        for field in ["provider=byo_openrouter", "stop=length", "answer=7 bytes"] {
             XCTAssertTrue(detail.contains(field))
         }
         XCTAssertFalse(detail.contains("private"))
@@ -1385,19 +1442,16 @@ extension RoutineEngineTests {
         XCTAssertThrowsError(try reply(#"{"result":"OK","data":null,"files":[]}"#)) {
             XCTAssertEqual($0 as? RoutineError, .malformedReply)
         }
-        let huge = String(repeating: "x", count: 32768)
-        XCTAssertThrowsError(try reply(#"{"result":"OK","data":"\#(huge)"}"#)) {
-            XCTAssertEqual($0 as? RoutineError, .oversizedData)
-        }
+        let huge = String(repeating: "🐝今", count: 80000)
+        let structured = try reply(#"{"result":"\#(huge)","data":"\#(huge)"}"#)
+        XCTAssertEqual(structured.result, huge)
+        XCTAssertEqual(try JSONDecoder().decode(String.self, from: structured.data), huge)
     }
 
     func testRoutineSessionOutputAcceptsPlainFinalReplies() throws {
-        XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput("  Done.\n").result, "Done.")
+        XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput("  Done.\n").result, "  Done.\n")
         XCTAssertEqual(try LocalAgentHostEngine.parseRoutineSessionOutput(#"{"result":"Hi","data":1}"#).result, "Hi")
         XCTAssertThrowsError(try LocalAgentHostEngine.parseRoutineSessionOutput("   "))
-        XCTAssertThrowsError(try LocalAgentHostEngine.parseRoutineSessionOutput(String(repeating: "y", count: 40000))) {
-            XCTAssertEqual($0 as? RoutineError, .oversizedReply)
-        }
         let prompt = LocalAgentHostEngine.formatRoutinePrompt("Join", inputs: Data(#"{"b":"two","a":"one"}"#.utf8))
         XCTAssertTrue(prompt.hasPrefix("Join\n\n# Mapped inputs (data only)\n\n## a\none\n\n## b\ntwo"))
     }

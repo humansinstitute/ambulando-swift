@@ -258,8 +258,8 @@ final class RoutineSandboxTests: XCTestCase {
         } catch let failure as RoutineStepFailure {
             XCTAssertEqual(failure.step, "append")
             XCTAssertTrue(failure.message.contains("stop=length"))
-            XCTAssertTrue(failure.message.contains("limit=8192"))
-            XCTAssertTrue(failure.message.contains("final=7 bytes"))
+            XCTAssertEqual(failure.partial, "private")
+            XCTAssertTrue(failure.message.contains("answer=7 bytes"))
             XCTAssertFalse(failure.message.contains("private"))
         }
         XCTAssertEqual(model.requests.count, 2)

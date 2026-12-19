@@ -16,16 +16,10 @@ func run() throws {
         return
     }
     #endif
-    var bytes = Data()
-    while bytes.count <= 196608,
-          let part = try FileHandle.standardInput.read(upToCount: 196609 - bytes.count), !part.isEmpty {
-        bytes.append(part)
-    }
-    guard bytes.count <= 196608 else { throw FxError.limit }
+    let bytes = try FileHandle.standardInput.readToEnd() ?? Data()
     let request = try JSONDecoder().decode(FxRequest.self, from: bytes)
     let program = try FxProgram.parse(request.source, digest: request.digest)
     let response = try JSONEncoder().encode(program.transform(request))
-    guard response.count <= 196608 else { throw FxError.limit }
     try FileHandle.standardOutput.write(contentsOf: response)
 }
 do { try run() } catch { exit(1) }

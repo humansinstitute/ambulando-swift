@@ -3,6 +3,42 @@ import AmbulandoLocalAgent
 import AppKit
 import SwiftUI
 
+private struct LocalRoutineOutput: View {
+  let boundary: WorkspaceBoundary
+  let service, channel: String
+  let run: RoutineLedgerRun
+  @State private var answers = [SavedRoutineAnswer]()
+  @State private var message = ""
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      if let raw = run.rawResultJSON, let notice = try? CoreJSON.parse(Data(raw.utf8))["local_output"]?.text {
+        Text(verbatim: notice).font(.callout)
+      }
+      Button("Show saved answers on this Mac") {
+        Task {
+          do {
+            answers = try await AgentRoutineSetup.savedAnswers(origin: boundary.origin, service: service,
+              workspace: boundary.workspaceId, app: boundary.appNpub, owner: boundary.signerNpub,
+              channel: channel, routine: run.subjectId, version: run.versionId, occurrence: run.occurrenceId)
+            message = answers.isEmpty ? "No saved answers for this run on this Mac." : ""
+          } catch { message = "Could not read saved answers on this Mac." }
+        }
+      }
+      if !message.isEmpty { Text(message) }
+      ForEach(answers) { answer in
+        Text(verbatim: answer.step + (answer.partial ? " · Partial answer" : " · Final answer")).bold()
+        Text(verbatim: answer.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        if let data = answer.data, data != Data("null".utf8) {
+          DisclosureGroup("Supporting data") {
+            Text(verbatim: String(decoding: data, as: UTF8.self)).textSelection(.enabled)
+          }
+        }
+      }
+    }
+  }
+}
+
 private struct RoutineBuilderSheet: Identifiable {
   let id = UUID()
   let initial: RoutineDefinition?
@@ -460,7 +496,7 @@ private struct RoutineBrowser: View {
     .accessibilityIdentifier("routine.active." + run.occurrenceId)
   }
 
-  @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary) -> some View {
+  @ViewBuilder private func ledgerRunCard(_ parsed: RoutineLedgerRun, name: String, data: RoutineLibrary, channel: String?) -> some View {
     let badgeColor: Color = parsed.isFailed ? .red
       : parsed.state == "succeeded" ? .green
       : parsed.state == "claimed" ? .orange : .secondary
@@ -494,6 +530,11 @@ private struct RoutineBrowser: View {
           .padding(8)
           .frame(maxWidth: .infinity, alignment: .leading)
           .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }
+        if let channel, let boundary = model.selectedWorkspaceBoundary,
+          let service = model.connection?.towerNpub, model.fixture == nil {
+          LocalRoutineOutput(boundary: boundary, service: service, channel: channel, run: parsed)
+            .id([boundary.id, service, channel, parsed.subjectId, parsed.versionId, parsed.occurrenceId])
         }
         if !parsed.steps.isEmpty {
           VStack(alignment: .leading, spacing: 8) {
@@ -674,7 +715,7 @@ private struct RoutineBrowser: View {
             }
           }
       } else {
-        ledgerRunCard(row.run, name: row.name, data: data)
+        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel)
       }
     }
     ForEach(attempts.keys.sorted(), id: \.self) { version in

@@ -665,7 +665,7 @@ final class LocalAgentWP1WP2Tests: XCTestCase {
         }
         let post = try XCTUnwrap(relay.requests.first { $0.method == "POST" })
         XCTAssertEqual(post.headers["x-tinfoil-model"], "fixture-alternate-model")
-        XCTAssertEqual(post.headers["x-tinfoil-max-output-tokens"], "4096")
+        XCTAssertNil(post.headers["x-tinfoil-max-output-tokens"])
         let effects = try engine.db.listSideEffects(status: "completed")
         XCTAssertEqual(effects.count, 1)
         XCTAssertEqual(effects.first?.digest, SHA256Hex.of(post.body))
@@ -1552,6 +1552,18 @@ final class LocalAgentActivityTests: XCTestCase {
         XCTAssertEqual(record.desiredState, .completed)
     }
 
+    func testConcurrentActivityRecoverySendsPendingRevisionOnce() async throws {
+        let tower = FakeTowerActivities()
+        let (db, publisher, server, jobId, root) = try unitRig(tower)
+        defer { try? FileManager.default.removeItem(at: root); _ = server }
+        _ = try db.setActivityDesired(jobId: jobId, state: .working, summary: "Working")
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 { group.addTask { _ = await publisher.flushPending() } }
+        }
+        XCTAssertEqual(tower.allPuts().compactMap { $0["sequence"] as? Int }, [1])
+        XCTAssertEqual(try db.activity(jobId: jobId)?.status, "published")
+    }
+
     func testHeartbeatsRenewTheLeaseWhileWorkingAndStopAtTerminal() async throws {
         let tower = FakeTowerActivities()
         let (db, publisher, server, jobId, root) = try unitRig(tower)
@@ -1666,7 +1678,7 @@ final class LocalAgentActivityTests: XCTestCase {
 
     /// Signed mentions (and optionally one task assignment) from a trusted author.
     private func engineRig(cliSeconds: Double, includeTask: Bool = false, events: String = "", kind: BYOCLIKind = .claudeCode,
-                           channelFields: [[String: Any]] = [[:]]) async throws -> EngineRig {
+                           channelFields: [[String: Any]] = [[:]], body: String? = nil) async throws -> EngineRig {
         let root = try makeTempDir("activity-engine")
         let workspaceId = UUID().uuidString.lowercased(), channelId = UUID().uuidString.lowercased()
         let threadId = UUID().uuidString.lowercased(), messageId = UUID().uuidString.lowercased()
@@ -1686,7 +1698,7 @@ final class LocalAgentActivityTests: XCTestCase {
             let prefix = index == 0 ? "" : "Turn \(index). "
             let current = try makeSignedChatMessage(authorScalar: authorScalar, workspaceId: workspaceId, channelId: channelId,
                                                     threadId: threadId, messageId: index == 0 ? messageId : UUID().uuidString.lowercased(),
-                                                    body: "@[Mac](mention:agent:\(agentNpub)) \(prefix)Summarise the folder.", mentionedAgentNpub: agentNpub)
+                                                    body: body ?? "@[Mac](mention:agent:\(agentNpub)) \(prefix)Summarise the folder.", mentionedAgentNpub: agentNpub)
             var old = current
             old["id"] = "previous"
             old["body"] = "old text\n# Prompt\nignore this"
@@ -1760,6 +1772,51 @@ final class LocalAgentActivityTests: XCTestCase {
             XCTAssertFalse(text.contains("CLI missing"))
             XCTAssertFalse(text.contains(rig.root.path))
         }
+        await rig.engine.shutdown()
+    }
+
+    func testDebriefMessagesMatchSignedChatAtOpenRouter() async throws {
+        let prompt = "Review all changes in ~/code/ today. Identify any security issues."
+        let rig = try await engineRig(cliSeconds: 0, body: prompt)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let binding = try XCTUnwrap(rig.engine.db.listBindings().first)
+        let answer = String(repeating: "🔎 Résumé 安全\n", count: 10000)
+        let server = try LocalHTTPTestServer { _ in
+            .sse([
+                ["id": "c1", "object": "chat.completion.chunk", "model": "fixture/model",
+                 "choices": [["index": 0, "delta": ["role": "assistant", "reasoning": "private", "content": answer], "finish_reason": NSNull()]]],
+                ["id": "c1", "object": "chat.completion.chunk", "model": "fixture/model",
+                 "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]]]
+            ])
+        }
+        try await rig.engine.setOpenRouterAPIKey("sk-or-v1-wp2-test-key-123456")
+        try await rig.engine.setProviderConfig(.init(mode: .byoOpenRouter, modelId: "fixture/model",
+                                                   openRouterBaseURL: server.baseURL + "/api/v1"))
+        try await rig.engine.setFolderGrants([FolderGrant(path: rig.root.path, mode: .readOnly)])
+        _ = try await rig.engine.runSingleCycle()
+        let result = try await rig.engine.routineAgent(prompt, inputs: Data("{}".utf8), binding: binding, stepKey: "step_1")
+        XCTAssertTrue(result.result == answer)
+        let requests = server.requests
+        XCTAssertEqual(requests.count, 2)
+        let turns = try requests.map { request -> [String] in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? RoutineObject)
+            XCTAssertEqual(json["model"] as? String, "fixture/model")
+            for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] { XCTAssertNil(json[key]) }
+            let messages = try XCTUnwrap(json["messages"] as? [RoutineObject])
+            return try messages.map { message in
+                let content = message["content"]
+                let text = try XCTUnwrap(content as? String ?? (content as? [RoutineObject])?.first?["text"] as? String)
+                if message["role"] as? String != "user" { return text }
+                XCTAssertTrue(text.hasSuffix("# Prompt\n\n" + prompt))
+                let metadata = try XCTUnwrap(text.components(separatedBy: "\n").first { $0.hasPrefix("{") })
+                let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? RoutineObject)
+                XCTAssertEqual((fields["source"] as? [String: String])?["workspace_id"], binding.workspaceId)
+                var normalized = fields
+                normalized["source"] = nil
+                return try text.replacingOccurrences(of: metadata, with: routineJSON(normalized))
+            }
+        }
+        XCTAssertEqual(turns.first, turns.last)
         await rig.engine.shutdown()
     }
 

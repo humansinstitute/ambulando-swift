@@ -56,7 +56,7 @@ for (const variant of ['success', 'corrupt', 'corrupt 429', 'terminal 429', 'mis
 }
 
 for (const requested of [512, 8192]) {
-  test('managed output ceiling matches encrypted request for ' + requested, async t => {
+  test('managed request omits synthesized output ceiling ' + requested, async t => {
     useLocalVerifier(t.mock);
     let id = 0, verified = false, observed;
     const bridge = managedBridge(async frame => {
@@ -77,9 +77,8 @@ for (const requested of [512, 8192]) {
     }, () => ++id);
     await bridge.complete(JSON.stringify({ ...JSON.parse(prompt), max_completion_tokens: requested }), model, {
       once() {}, writeHead() { return this; }, write() {}, end() {}, destroy() {},
-    }, 4096);
+    });
     assert.ok(verified);
-    const cap = Math.min(requested, 4096);
-    assert.deepEqual(observed, [cap, String(cap)]);
+    assert.deepEqual(observed, [undefined, undefined]);
   });
 }

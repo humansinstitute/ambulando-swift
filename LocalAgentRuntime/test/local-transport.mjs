@@ -19,7 +19,7 @@ if (!process.argv[2]) {
     + event({}, capped ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n';
   const { request, nonce, chunks } = await exchange(process.argv[2], readFileSync(0), answer);
   assert.equal(request.model, 'fixture-alternate-model');
-  assert.equal(request.max_completion_tokens ?? request.max_tokens, 4096);
+  assert.equal(request.max_completion_tokens ?? request.max_tokens, undefined);
   assert(JSON.stringify(request.messages).includes('transport-canary'));
   assert(JSON.stringify(request.messages).includes("instructions-canary"));
   assert(JSON.stringify(request.messages).includes("skill-canary"));

@@ -150,11 +150,22 @@ public actor AgentActivityPublisher {
         return delivered
     }
 
+    private struct Delivery: Hashable {
+        let job: String
+        let sequence: Int
+    }
+    private var inFlight = Set<Delivery>()
+
     /// One PUT of the desired state. A stale sequence is raised past Tower's current one and retried once.
     @discardableResult
     func deliver(jobId: String, retryingStale: Bool = true) async -> Bool {
         guard let record = try? db.activity(jobId: jobId), record.status == "pending", let state = record.desiredState,
               let binding = try? binding(record.bindingId) else { return false }
+        // flushPending can re-enter while a live transition awaits its PUT.
+        // Coalesce only this revision, leaving subsequent states deliverable.
+        let delivery = Delivery(job: jobId, sequence: record.desiredSequence)
+        guard inFlight.insert(delivery).inserted else { return false }
+        defer { inFlight.remove(delivery) }
         var body: [String: Any] = [
             "channel_id": record.channelId,
             "thread_id": record.threadId,

@@ -56,11 +56,11 @@ inputs. The signed Agent Host pins this identifier and verifies it and the
 sandbox-only entitlement before launching the helper. Certificate-signed builds
 retain the original identifier. No Agent identity or schedule lives in Fx.
 
-Limits are 8 KiB source, 64 KiB mapped arguments, 32 KiB file input,
-32 KiB JSON result, 32,768 UTF-16 result units and 192 KiB per pipe message.
+The source limit is 8 KiB and file input is limited to 32 KiB.
+Mapped answers and transformed results pass through the helper in full.
 The child sets a two-second CPU limit and four-second alarm. The host kills
-and reaps the child on cancellation or a three-second wall timeout. Allocation
-is bounded by the closed operations and message sizes, without an OS RSS quota.
+and reaps the child on cancellation or a three-second wall timeout. Memory use
+scales with the input and transformed output. There is no OS RSS quota.
 
 Build the signed AmbulandoMac target. Unsigned Xcode checks skip staging.
 Set `FX_TEST_HELPER` to the absolute executable path inside the build's

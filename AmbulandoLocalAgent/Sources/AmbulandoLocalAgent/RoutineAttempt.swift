@@ -53,6 +53,57 @@ struct RoutineLaunchFailure: LocalizedError {
     }
 }
 
+/// Public assistant output only, kept apart from the launch journal and
+/// channel diagnostics. Read on demand from the executing Mac.
+public struct SavedRoutineAnswer: Codable, Sendable, Identifiable {
+    public var id: String { step }
+    public let step: String
+    public let partial: Bool
+    public let text: String
+    public let data: Data?
+}
+
+struct RoutineAnswers: Sendable {
+    let directory: URL
+
+    init(root: URL, scope: RoutineAuthority) throws {
+        directory = try AttemptJournal(root: root, scope: scope).directory
+    }
+
+    init(directory: URL) { self.directory = directory }
+
+    private func folder(_ occurrence: String) throws -> URL {
+        guard isLowercaseUUID(occurrence) else { throw RoutineError.invalidMapping }
+        return directory.appendingPathComponent("answers").appendingPathComponent(occurrence)
+    }
+
+    func save(_ answer: SavedRoutineAnswer, occurrence: String) throws {
+        let dir = try folder(occurrence)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let url = dir.appendingPathComponent(SHA256Hex.of(Data(answer.step.utf8)))
+        try JSONEncoder().encode(answer).write(to: url, options: .atomic)
+    }
+
+    func load(_ occurrence: String) throws -> [SavedRoutineAnswer] {
+        let dir = try folder(occurrence)
+        guard FileManager.default.fileExists(atPath: dir.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .map { try JSONDecoder().decode(SavedRoutineAnswer.self, from: Data(contentsOf: $0)) }
+            .sorted { $0.step < $1.step }
+    }
+}
+
+extension AgentRoutineSetup {
+    public static func savedAnswers(origin: String, service: String, workspace: String, app: String,
+                                    owner: String, channel: String, routine: String, version: String,
+                                    occurrence: String) async throws -> [SavedRoutineAnswer] {
+        let boundary = [origin, service, workspace, app, owner, channel, routine, version]
+        let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary)
+        return try RoutineAnswers(directory: journal.directory).load(occurrence)
+    }
+}
+
 // Cross-process journal. Never persist inputs, outputs or signing material here.
 struct AttemptJournal: Sendable {
     let directory: URL

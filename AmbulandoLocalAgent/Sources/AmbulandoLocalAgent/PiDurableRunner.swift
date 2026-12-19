@@ -354,7 +354,6 @@ public actor PiDurableRunner {
             "model": [
                 "id": provider.modelId,
                 "contextWindow": provider.mode == .byoOpenRouter ? (provider.routerContext ?? 128_000) : 128_000,
-                "maxTokens": 4096,
             ],
             "workDir": canonicalFilesystemPath(workDir),
             "sessionDb": sessionDb,
@@ -479,7 +478,7 @@ public actor PiDurableRunner {
                 let answerObj = res["answer"] as? [String: Any]
                 let answerText = answerObj?["text"] as? String ?? (res["detail"] as? String ?? "")
                 if metrics?.stop == .call_limit, let text = answerObj?["text"] as? String, !text.isEmpty {
-                    partialReport = SecretRedactor.redact(String(text.prefix(4000)))
+                    partialReport = SecretRedactor.redact(text)
                 }
                 let stats = res["toolStats"] as? [String: Any]
                 terminalOutput = PiDurableRunOutput(
@@ -536,7 +535,7 @@ public actor PiDurableRunner {
                 status: "failed", answerText: partial + stop.message + " " + report.summary,
                 piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
                 gatewayRequests: report.calls, toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
-                errorCode: stop.rawValue, rawResultJSON: "{}")
+                errorCode: stop.rawValue, rawResultJSON: terminalOutput?.rawResultJSON ?? "{}")
         }
         if let managedFailure, terminalOutput?.status != "cancelled" {
             db.recordRuntime(managedFailure)
@@ -545,7 +544,7 @@ public actor PiDurableRunner {
                 piDurableVersion: terminalOutput?.piDurableVersion, nodeVersion: terminalOutput?.nodeVersion,
                 gatewayRequests: terminalOutput?.gatewayRequests ?? 0,
                 toolBlockedCount: terminalOutput?.toolBlockedCount ?? 0,
-                errorCode: lastGatewayErrorCode ?? managedFailure.reason.rawValue, rawResultJSON: "{}")
+                errorCode: lastGatewayErrorCode ?? managedFailure.reason.rawValue, rawResultJSON: terminalOutput?.rawResultJSON ?? "{}")
         }
         if let terminalOutput {
             if provider.mode == .managedTinfoil, !["done", "cancelled"].contains(terminalOutput.status) {
@@ -679,9 +678,6 @@ public actor PiDurableRunner {
                 request.setValue(callId, forHTTPHeaderField: "X-Ambulando-Call-Id")
                 request.setValue(grantId, forHTTPHeaderField: "X-Ambulando-Grant-Id")
                 request.setValue(provider.modelId, forHTTPHeaderField: "X-Tinfoil-Model")
-                if let value = frame["maxOutputTokens"], let limit = Int(value), (1...4096).contains(limit) {
-                    request.setValue(String(limit), forHTTPHeaderField: "X-Tinfoil-Max-Output-Tokens")
-                }
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
             case .byoCLISDK:

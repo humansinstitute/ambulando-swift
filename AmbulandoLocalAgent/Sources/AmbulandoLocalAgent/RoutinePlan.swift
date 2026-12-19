@@ -6,7 +6,7 @@ typealias RoutineObject = [String: Any]
 enum RoutineError: String, LocalizedError {
     case invalidDefinition, invalidDependency, invalidMapping, staleVersion, unsupportedAuthority
     case profileUnavailable, writeUnconfirmed, invalidResult
-    case emptyReply, malformedReply, oversizedReply, oversizedData, incompleteReply
+    case emptyReply, malformedReply, incompleteReply
     var errorDescription: String? {
         switch self {
         case .unsupportedAuthority, .staleVersion: "Check the assigned device, enabled agent, channel access and latest Routine version."
@@ -15,9 +15,7 @@ enum RoutineError: String, LocalizedError {
         case .emptyReply: "The agent returned no final text. Ask for an explicit final answer."
         case .incompleteReply: "The provider stopped before a complete final answer. Check partial work before retrying."
         case .malformedReply: "Expected a JSON object with only a result string and a data value."
-        case .oversizedReply: "Reduce the structured reply to 65,536 bytes and result text to 32,768 UTF-16 units."
-        case .oversizedData: "Reduce the JSON data value to 32,768 bytes."
-        case .invalidResult: "Check the step output format and reduce large results."
+        case .invalidResult: "Check the step output format."
         case .profileUnavailable: "Check that the assigned agent profile is available."
         case .writeUnconfirmed: "Run unconfirmed. Check Recent Runs and connectivity before retrying."
         }

@@ -24,8 +24,9 @@ function spawnWorker(extraEnv = {}, entry = WORKER) {
   const frames = [];
   let buf = '';
   const listeners = new Set();
+  child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
-    buf += chunk.toString('utf8');
+    buf += chunk;
     let idx;
     while ((idx = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, idx).trim();
@@ -105,7 +106,7 @@ async function folderTask(routineStep, finish) {
       turn += 1;
       const body = JSON.parse(f.body);
       assert.equal(body.model, model);
-      if (routineStep) assert.equal(body.max_tokens ?? body.max_completion_tokens, 8192);
+      assert.ok(!('max_tokens' in body || 'max_completion_tokens' in body || 'max_output_tokens' in body));
       let chunks;
       if (turn === 1) {
         // Ask Pi Durable to read notes.txt and also attempt an illegal write to the read-only symlink!
@@ -425,6 +426,7 @@ async function timedWorker(t, routineStep = false) {
     advance: minutes => w.send({ t: 'advance', ms: minutes * 60_000 }),
     chunk: text => w.send({ t: 'gw_chunk', id, b64: Buffer.from(text).toString('base64') }),
     end: () => w.send({ t: 'gw_end', id }),
+    interrupt: () => w.send({ t: 'gw_error', id, code: 'gateway_transport_error', message: 'private diagnostic' }),
     refreshed: minutes => w.waitFor(f => f.t === 'refreshed' && f.now === minutes * 60_000),
     async result() {
       const frame = await w.waitFor(f => ['result', 'cancelled', 'fatal'].includes(f.t));
@@ -434,6 +436,34 @@ async function timedWorker(t, routineStep = false) {
     },
   };
 }
+
+test('Routine keeps public deltas on transport loss without replay', { timeout: 15000 }, async t => {
+  const worker = await timedWorker(t, true);
+  const content = 'Résumé 🧭安全\n'.repeat(10000);
+  worker.chunk('data: ' + JSON.stringify({
+    id: 'lost', object: 'chat.completion.chunk', model: 'test/local-model',
+    choices: [{ index: 0, delta: { role: 'assistant', reasoning: 'private', content: '<think>hidden</think>' + content }, finish_reason: null }],
+  }) + '\n\n');
+  worker.interrupt();
+  const result = await worker.result();
+  assert.equal(result.status, 'failed');
+  assert.equal(result.gatewayRequests, 1);
+  assert.ok(result.answer?.text === content);
+  assert.deepEqual(result.entries, []);
+});
+
+test('interruption inside a reasoning block leaves no public answer', async t => {
+  const worker = await timedWorker(t, true);
+  worker.chunk('data: ' + JSON.stringify({
+    id: 'private', object: 'chat.completion.chunk', model: 'test/local-model',
+    choices: [{ index: 0, delta: { role: 'assistant', content: '<think>private-canary' }, finish_reason: 'length' }],
+  }) + '\n\n');
+  worker.end();
+  const result = await worker.result();
+  assert.equal(result.status, 'failed');
+  assert.ok(!result.answer?.text);
+  assert.ok(!JSON.stringify(result).includes('private-canary'));
+});
 
 test('Pi aborts a stalled turn and exits despite SSE heartbeats', { timeout: 15000 }, async t => {
   const worker = await timedWorker(t);
@@ -474,7 +504,7 @@ for (const [finish, error] of [
       id: 'c1', object: 'chat.completion.chunk', model: 'test/local-model',
       choices: [{ index: 0, delta, finish_reason }],
     });
-    const delta = { role: 'assistant', content: 'fixture' };
+    const delta = { role: 'assistant', content: 'fixture', reasoning: 'hidden' };
     if (finish === 'mixed') {
       delta.tool_calls = [{ index: 0, id: 'pending', type: 'function', function: { name: 'read', arguments: '{}' } }];
     }
@@ -483,6 +513,7 @@ for (const [finish, error] of [
     const result = await worker.result();
     assert.equal(result.gatewayRequests, 1);
     assert.equal(result.completionError, error);
+    if (finish === null || finish === 'length') assert.equal(result.answer?.text, 'fixture');
     if (error) assert.notEqual(result.status, 'done');
     else {
       assert.equal(result.status, 'done');

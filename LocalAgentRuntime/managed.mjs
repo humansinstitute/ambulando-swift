@@ -11,8 +11,7 @@ export function managedBridge(send, nextId) {
     const id = nextId();
     const frame = { t: 'gw_req', id, method: request.method, path: request.url.slice(relay.length) };
     if (request.method === 'POST') {
-      const cap = onPost(id);
-      if (cap !== undefined) frame.maxOutputTokens = String(cap);
+      onPost(id);
       frame.key = request.headers.get('ehbp-encapsulated-key');
       frame.enclave = request.headers.get('x-tinfoil-enclave-url');
       if (!frame.key || !frame.enclave) throw new Error('Missing EHBP headers');
@@ -59,12 +58,11 @@ export function managedBridge(send, nextId) {
     });
   }
 
-  async function complete(body, model, res, limit, reserveRetry) {
+  async function complete(body, model, res, reserveRetry) {
     // Retry only an explicit rejection before exposing any bytes to Pi. Each
     // attempt gets fresh attestation, ciphertext, host signature and call ID.
     let rejected = false, retryAfter;
     function throttled(delay) { rejected = true; retryAfter = delay; }
-    let cap;
     let router, postId, stage = 'setup';
     const controller = new AbortController();
     res.once('close', () => controller.abort());
@@ -72,20 +70,14 @@ export function managedBridge(send, nextId) {
     const sealedFetch = (input, init) => hostFetch(input, init, id => {
       if (postId !== undefined) throw new Error('Refusing inference replay');
       postId = id;
-      return cap;
     }, throttled);
     try {
       const payload = JSON.parse(body);
       if (payload.model !== model) throw new Error('Model mismatch');
-      if (Number.isSafeInteger(limit) && limit > 0) {
-        // Match the relay's enforceable output limit to the encrypted request.
-        // Pi can request a smaller completion, including for compaction.
-        const field = 'max_completion_tokens' in payload ? 'max_completion_tokens' : 'max_tokens';
-        const requested = payload[field];
-        cap = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, limit) : limit;
-        payload[field] = cap;
-        body = JSON.stringify(payload);
-      }
+      delete payload.max_tokens;
+      delete payload.max_completion_tokens;
+      delete payload.max_output_tokens;
+      body = JSON.stringify(payload);
       const { RouterHTTPClient, attestationRelay, routerAttestationRelay } = await import('tinfoil');
       stage = 'attestation';
       router = await RouterHTTPClient.create({
@@ -125,7 +117,7 @@ export function managedBridge(send, nextId) {
         if (seconds <= 5) {
           await sleep(Math.max(1, seconds) * 1000, undefined, { signal }).catch(() => {});
           if (signal.aborted) return;
-          if (reserveRetry()) return complete(body, model, res, limit);
+          if (reserveRetry()) return complete(body, model, res);
         }
         send({ t: 'managed_error', id: postId, stage: 'response', reason: 'rate_limited', status: 429 });
         return res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"Rate limited"}}');

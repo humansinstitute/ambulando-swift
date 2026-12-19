@@ -66,7 +66,6 @@ package struct FxProgram: Codable, Sendable {
         }
         let data = try JSONSerialization.data(withJSONObject: transformed, options: .fragmentsAllowed)
         let result = "\(label) \(transformed)"
-        guard data.count <= 32768, result.utf16.count <= 32768 else { throw FxError.limit }
         return FxReply(result: result, data: data)
     }
 }
@@ -77,7 +76,7 @@ package struct FxRequest: Codable, Sendable {
     let content: Data?
 
     package init(source: String, digest: String, arguments: Data, content: Data?) throws {
-        guard arguments.count <= 65536, (content?.count ?? 0) <= 32768 else { throw FxError.limit }
+        guard (content?.count ?? 0) <= 32768 else { throw FxError.limit }
         self.source = source
         self.digest = digest
         self.arguments = arguments

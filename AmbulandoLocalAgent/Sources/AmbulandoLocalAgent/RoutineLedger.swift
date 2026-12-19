@@ -181,7 +181,11 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
     private var sourceID: String?
     private var timings = [String: (inputs: Data, start: Date, finish: Date?)]()
 
-    func configure(delivery: RoutineDelivery, store: LocalAgentSecretStore, journal: AttemptJournal?) {
+    private var answers: RoutineAnswers?
+
+    func configure(delivery: RoutineDelivery?, store: LocalAgentSecretStore, journal: AttemptJournal?,
+                   answers: RoutineAnswers? = nil) {
+        self.answers = answers ?? journal.map { RoutineAnswers(directory: $0.directory) }
         self.delivery = delivery
         self.store = store
         self.journal = journal
@@ -191,16 +195,23 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         timings[step] = (inputs, Date(), nil)
     }
 
+    func preserve(_ step: String, occurrence: String, result: RoutineResult? = nil,
+                  partial: String? = nil) throws {
+        guard let answers, let text = result?.result ?? partial else { return }
+        guard occurrence == self.occurrence else { throw RoutineError.unsupportedAuthority }
+        try answers.save(.init(step: step, partial: result == nil, text: text, data: result?.data),
+                         occurrence: occurrence)
+    }
+
     func finished(_ step: String) { timings[step]?.finish = Date() }
 
-    private func trace(_ key: String, compact: Bool) throws -> RoutineObject {
+    private func trace(_ key: String) throws -> RoutineObject {
         guard let timing = timings[key] else { return [:] }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var entry: RoutineObject = ["started_at": formatter.string(from: timing.start),
                                     "finished_at": formatter.string(from: timing.finish ?? Date())]
-        if compact { entry["inputs_omitted"] = true }
-        else { entry["inputs"] = try JSONSerialization.jsonObject(with: timing.inputs) }
+        entry["inputs"] = try JSONSerialization.jsonObject(with: timing.inputs)
         return entry
     }
 
@@ -435,37 +446,43 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                                                           failed: fields["state"] as? String == "failed")
             }
         }
-        if try routineJSON(fields).utf8.count > 65536, var steps = fields["steps"] as? [String: RoutineObject] {
+        var inline = Data(try routineJSON(fields).utf8)
+        // Drop duplicated mappings before moving any answer out of the
+        // signed envelope. These are transport decisions, never step limits.
+        if inline.count > 65536 {
+            var steps = fields["steps"] as? RoutineObject ?? [:]
             for key in steps.keys {
-                steps[key]?["inputs"] = nil
-                steps[key]?["inputs_omitted"] = true
+                guard var entry = steps[key] as? RoutineObject else { continue }
+                if entry.removeValue(forKey: "inputs") != nil { entry["inputs_omitted"] = true }
+                steps[key] = entry
             }
             fields["steps"] = steps
-        }
-        // Preserve the designated result when a large mapped output duplicates it.
-        // Omitted values are explicitly marked, never silently substituted.
-        if try routineJSON(fields).utf8.count > 65536 {
             fields["outputs"] = RoutineObject()
             fields["outputs_omitted"] = true
-        }
-        if try routineJSON(fields).utf8.count > 65536, var steps = fields["steps"] as? [String: RoutineObject] {
-            for key in steps.keys {
-                steps[key]?["data"] = NSNull()
-                steps[key]?["files"] = [String]()
-                steps[key]?["details_omitted"] = true
-                if key != delivery?.output { steps[key]?["result"] = nil }
-            }
-            fields["steps"] = steps
-        }
-        var inline = Data(try routineJSON(fields).utf8)
-        let oversized = inline.count > 65536
-        if oversized {
-            fields["state"] = "failed"
-            fields["error"] = "Result exceeds the signed run record limit. Reduce the step output."
-            fields["error_code"] = "result_too_large"
-            fields["steps"] = RoutineObject()
-            if let delivery, delivery.enabled { fields["delivery"] = try delivery.message(result: nil, failed: true) }
             inline = Data(try routineJSON(fields).utf8)
+        }
+        if inline.count > 65536 {
+            guard answers != nil else { throw RoutineError.writeUnconfirmed }
+            let notice = "Full step output saved on the execution Mac. Open Recent Runs there."
+            if fields["local_output"] == nil { fields["local_output"] = notice }
+            var steps = fields["steps"] as? RoutineObject ?? [:]
+            // Keep smaller results and the actual chat post whenever possible.
+            let sizes = outputs.mapValues { $0.result.utf8.count + $0.data.count }
+            for key in sizes.keys.sorted(by: { sizes[$0]! > sizes[$1]! }) {
+                guard var entry = steps[key] as? RoutineObject else { continue }
+                entry["result"] = nil
+                entry["data"] = nil
+                entry["details_omitted"] = true
+                steps[key] = entry
+                fields["steps"] = steps
+                if key == delivery?.output, let delivery, delivery.enabled,
+                   fields["state"] as? String == "succeeded", let result = outputs[key]?.result,
+                   result.utf8.count > RoutineDelivery.postBytes {
+                    fields["delivery"] = try delivery.message(result: notice, failed: false)
+                }
+                inline = Data(try routineJSON(fields).utf8)
+                if inline.count <= 65536 { break }
+            }
         }
         guard inline.count <= 65536, try await ledger.head() == liveLease else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
@@ -489,20 +506,13 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             // A delivery error leaves the encrypted outbox intact. Never replay the run.
             try? await DeliveryOutbox.shared.flush(item, ledger: ledger, store: store)
         }
-        if oversized { throw RoutineError.invalidResult }
     }
 
-    private func stepRecord(for key: String, result: RoutineResult, compact: Bool = false) throws -> RoutineObject {
+    private func stepRecord(for key: String, result: RoutineResult) throws -> RoutineObject {
         var entry = try result.fields()
-        entry.merge(try trace(key, compact: compact)) { _, value in value }
+        entry.merge(try trace(key)) { _, value in value }
         entry["state"] = "succeeded"
         if let agent = stepAgents[key] { entry["agent"] = agent }
-        if compact {
-            if let text = entry["result"] as? String, text.count > 1024 {
-                entry["result"] = String(text.prefix(1020)) + "…"
-            }
-            entry["data"] = NSNull()
-        }
         return entry
     }
 
@@ -530,17 +540,17 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         guard !ended, scope == ledger.scope, let occurrence, sameOccurrence(lease)
         else { throw RoutineError.unsupportedAuthority }
         ended = true
-        func buildFailurePayload(compact: Bool) throws -> RoutineObject {
+        func buildFailurePayload() throws -> RoutineObject {
             var stepMap = RoutineObject()
             for (key, value) in outputs {
-                stepMap[key] = try stepRecord(for: key, result: value, compact: compact)
+                stepMap[key] = try stepRecord(for: key, result: value)
             }
             var failedEntry: RoutineObject = [
                 "state": "failed",
                 "error": failure.message,
                 "error_code": failure.code,
             ]
-            failedEntry.merge(try trace(step, compact: compact)) { _, value in value }
+            failedEntry.merge(try trace(step)) { _, value in value }
             if let agent = stepAgents[step] { failedEntry["agent"] = agent }
             stepMap[step] = failedEntry
             return [
@@ -552,20 +562,9 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 "steps": stepMap,
             ]
         }
-        var payload = try buildFailurePayload(compact: false)
-        if Data(try routineJSON(payload).utf8).count > 65536 {
-            payload = try buildFailurePayload(compact: true)
-        }
-        if Data(try routineJSON(payload).utf8).count > 65536 {
-            // Preserve the failed step error even if dozens of prior steps existed.
-            payload = [
-                "state": "failed",
-                "error": String(failure.message.prefix(1000)),
-                "error_code": failure.code,
-                "failed_step": step,
-                "outputs": RoutineObject(),
-                "steps": [step: ["state": "failed", "error": String(failure.message.prefix(1000)), "error_code": failure.code] as RoutineObject] as RoutineObject,
-            ]
+        var payload = try buildFailurePayload()
+        if failure.partial != nil, answers != nil {
+            payload["local_output"] = "Partial answer saved on the execution Mac. Open Recent Runs there."
         }
         try await commitTerminalResult(payload, scope: scope, occurrence: occurrence)
     }
