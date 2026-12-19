@@ -155,7 +155,7 @@ struct MacLocalAgentsSection: View {
             if let detailText = helperDetail { Text(detailText).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground).fixedSize(horizontal: false, vertical: true) }
             if let error = agent.lastError { Text(error).font(.amb(.footnote)).foregroundStyle(Amb.destructive).fixedSize(horizontal: false, vertical: true) }
             if agent.needsAgentImport {
-                Button("Import previous local agent key…") { Task { await agent.exchangeAgentKey(userImport: true) } }
+                Button("Retry previous agent key") { Task { await agent.exchangeAgentKey(userImport: true) } }
                     .disabled(!model.isUnlocked || agent.exchangingKey || agent.busy)
                     .accessibilityIdentifier("agents.local.importKey")
             } else if agent.bundleProblem == nil {
@@ -180,7 +180,7 @@ struct MacLocalAgentsSection: View {
     private var helperDetail: String? {
         if let problem = agent.bundleProblem { return problem }
         if agent.needsAgentImport {
-            return "Your previous key needs separate Keychain approval. Import it once to keep your agents and credentials."
+            return "Unlock the login Keychain and retry with the original signed helper. Your previous agent key is preserved."
         }
         if agent.registrationStatus == .requiresApproval { return "Allow Ambulando Agent in System Settings > General > Login Items & Extensions to start agents at login." }
         return agent.optedIn ? nil : "Turn on agents to run them on this Mac."

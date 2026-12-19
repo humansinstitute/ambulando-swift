@@ -97,7 +97,7 @@ public enum AgentKeyChannel {
     }
 
     static func exchange(_ fd: Int32, existing: Bool, silent: () throws -> Data?,
-                         interactive: () throws -> Data?, verify: (Data) throws -> Void) throws -> Data {
+                         retrySilent: () throws -> Data?, verify: (Data) throws -> Void) throws -> Data {
         let key: Data
         let op = Op(rawValue: try receive(fd)[0])
         switch op {
@@ -106,7 +106,7 @@ public enum AgentKeyChannel {
             try verify(key)
         case .automatic, .userImport:
             do {
-                if let old = try (op == .userImport ? interactive() : silent()) {
+                if let old = try (op == .userImport ? retrySilent() : silent()) {
                     key = old
                 } else if !existing && op == .automatic {
                     key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
@@ -154,7 +154,7 @@ public enum AgentKeyChannel {
                     try authenticate(fd, expected: app)
                     let key = try exchange(fd, existing: existing != nil,
                         silent: { try keys.loadKey(for: .loginKeychain) },
-                        interactive: { try keys.importIndependentKey() },
+                        retrySilent: { try keys.importIndependentKey() },
                         verify: store.verifyAgentKey)
                     try keys.acceptAgentKey(key)
                     try sendOp(fd, .ready)

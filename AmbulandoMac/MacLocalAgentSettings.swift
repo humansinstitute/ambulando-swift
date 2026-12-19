@@ -82,8 +82,8 @@ struct MacLocalAgentSettingsSection: View {
                 if let error = state.health.lastError { errorRow(error) }
             }
             if agent.needsAgentImport {
-                Text("The previous agent key needs separate Keychain approval. Import it once to keep your existing agents and credentials.")
-                Button("Import previous local agent key…") { Task { await agent.exchangeAgentKey(userImport: true) } }
+                Text("Unlock the login Keychain and retry with the original signed helper. Your previous agent key is preserved.")
+                Button("Retry previous agent key") { Task { await agent.exchangeAgentKey(userImport: true) } }
                     .disabled(!model.isUnlocked || agent.exchangingKey || agent.busy)
             }
             if let error = agent.lastError { errorRow(error) }

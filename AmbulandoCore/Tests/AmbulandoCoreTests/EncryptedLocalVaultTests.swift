@@ -938,3 +938,67 @@ final class EncryptedLocalVaultTests: XCTestCase {
         }
     }
 }
+
+#if os(macOS)
+extension EncryptedLocalVaultTests {
+    func testWorkspaceVaultMigrationDenialAndRelaunch() async throws {
+        let dir = temporaryDirectory("workspace-vault")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let wrapping = SyntheticWrappingKeyStore(key: Data(repeating: 17, count: 32))
+        let legacy = SyntheticLegacyKeychainReader()
+        let keys = WorkspaceVaultStorage.keys, flags = WorkspaceVaultStorage.flags
+        func launch() -> SyncEncryption {
+            let vault = MacIdentityVaultStore(vaultURL: dir.appendingPathComponent("vault.json"),
+                bundleIdentifier: "fixture", vaultSecretService: "personal", sessionService: "session",
+                backgroundReadService: "reader", wrappingKeys: wrapping).vault
+            return SyncEncryption(keyring: WorkspaceKeyring(storage: WorkspaceVaultStorage(
+                service: keys, vault: vault, reader: legacy)),
+                flagStorage: WorkspaceVaultStorage(service: flags, vault: vault, reader: legacy))
+        }
+        let a = WorkspaceKeyScope(origin: "https://example.test", signerNpub: "owner", workspaceId: UUID().uuidString)
+        let b = WorkspaceKeyScope(origin: a.origin, signerNpub: a.signerNpub, workspaceId: UUID().uuidString)
+        let flag = a.prefix + "|sync-encrypted"
+        let old = Data(repeating: 42, count: 32)
+        legacy.set(flags, flag, data: Data("1".utf8))
+        legacy.set(keys, a.prefix + "|epoch|1", data: old)
+        legacy.set(keys, a.prefix + "|current", data: Data("1".utf8))
+        legacy.setOverride(flags, flag, result: .interactionDenied(errSecInteractionNotAllowed))
+        let first = launch()
+        let protected = await first.isEncrypted(a)
+        XCTAssertTrue(protected)
+        do {
+            try await first.record(.init(enabled: false, epoch: nil, rotationRequired: false, membersMissingKey: []), scope: a)
+            XCTFail("Denied legacy flag authorized plaintext")
+        } catch LocalVaultError.keychainLocked {}
+        legacy.setOverride(flags, flag, result: nil)
+        let migrated = await first.isEncrypted(a)
+        XCTAssertTrue(migrated)
+        let clear = Data("synthetic message".utf8)
+        async let sealed = first.keyring.seal(clear, type: "message", context: "test", scope: a)
+        async let install: Void = first.keyring.install(key: Data(repeating: 7, count: 32), epoch: 1, scope: b)
+        let envelope = try await sealed
+        try await install
+        try await first.keyring.install(key: Data(repeating: 8, count: 32), epoch: 2, scope: a)
+        try await first.keyring.noteCurrent(epoch: 2, scope: a)
+        legacy.clearReadLog()
+        let next = launch()
+        let enabled = await next.isEncrypted(a)
+        XCTAssertTrue(enabled)
+        let opened = try await next.keyring.open(envelope, type: "message", context: "test", scope: a)
+        XCTAssertEqual(opened, clear)
+        let current = try await next.keyring.currentEpoch(scope: a)
+        XCTAssertEqual(current, 2)
+        do {
+            _ = try await next.keyring.open(envelope, type: "message", context: "test", scope: b)
+            XCTFail("Cross-workspace decryption")
+        } catch {}
+        wrapping.failWithError = LocalVaultError.keychainLocked
+        do {
+            _ = try await next.keyring.key(epoch: 1, scope: a)
+            XCTFail("Read while locked")
+        } catch LocalVaultError.keychainLocked {}
+        XCTAssertTrue(legacy.readLog.isEmpty)
+        XCTAssertEqual(legacy.readLegacySecret(service: keys, account: a.prefix + "|epoch|1"), .found(old))
+    }
+}
+#endif

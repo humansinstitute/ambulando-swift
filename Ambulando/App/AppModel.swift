@@ -503,6 +503,7 @@ final class AppModel {
                 )
                 : nil
             self.macIdentityVault = macVault
+            try WorkspaceVaultStorage.bind(macVault?.vault)
             let secrets: VaultSecretStore = fixture?.secrets ?? macVault!.vaultSecrets
             let background: BackgroundCredentialStore = fixture?.backgroundCredentials ?? macVault!.backgroundCredentials
             let session: SessionKeyStore = fixture?.sessionKeys ?? macVault!.sessionKeys
@@ -852,7 +853,7 @@ final class AppModel {
                     || (macVault.vault.storedBackend() == .loginKeychain && macVault.vault.signingStatus().isDataProtectionReady)) {
                     let identityDir = ProductionStorage.vaultURL(fixture?.directory ?? Self.dataDirectory).deletingLastPathComponent()
                     await Task.detached(priority: .userInitiated) {
-                        _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir, reader: MacLegacyLoginKeychainReader(interactive: true))
+                        _ = macVault.migrateLegacyIfNeeded(identityDirectory: identityDir)
                     }.value
                 }
             }

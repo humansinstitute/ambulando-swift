@@ -545,9 +545,9 @@ final class EncryptedAgentVaultTests: XCTestCase {
 
     // MARK: - Ad-Hoc Helper Mode, Anti-Downgrade & Verified Upgrade to DPK
 
-    func testAgentBootstrapPromptCountsAndCommitBarrier() throws {
+    func testAgentBootstrapSilentRetriesAndCommitBarrier() throws {
         let old = Data(repeating: 13, count: 32)
-        var prompts = 0
+        var retries = 0
         var reads = 0
         func exchange(_ bytes: Data, existing: Bool = true, denied: Bool = false) throws -> Data {
             var pair: [Int32] = [-1, -1]
@@ -559,8 +559,8 @@ final class EncryptedAgentVaultTests: XCTestCase {
                 reads += 1
                 if denied { throw AgentVaultError.keychainLocked }
                 return existing ? old : nil
-            }, interactive: {
-                prompts += 1
+            }, retrySilent: {
+                retries += 1
                 if denied { throw AgentVaultError.keychainLocked }
                 return old
             }, verify: { key in
@@ -573,17 +573,17 @@ final class EncryptedAgentVaultTests: XCTestCase {
         XCTAssertThrowsError(try exchange(Data([2]))) // disconnected before commit
         XCTAssertEqual(try exchange(Data([2, 5])), old)
         XCTAssertEqual(try exchange(Data([2, 5]), existing: false).count, 32)
-        XCTAssertEqual(prompts, 0)
+        XCTAssertEqual(retries, 0)
         XCTAssertThrowsError(try exchange(Data([3]), denied: true))
-        XCTAssertEqual(prompts, 1)
+        XCTAssertEqual(retries, 1)
         XCTAssertEqual(try exchange(Data([3, 5])), old)
-        XCTAssertEqual(prompts, 2)
+        XCTAssertEqual(retries, 2)
         let before = reads
         XCTAssertEqual(try exchange(Data([1]) + old), old)
         XCTAssertThrowsError(try exchange(Data([1]) + Data(repeating: 14, count: 32)))
         XCTAssertThrowsError(try exchange(Data([1, 2])))
         XCTAssertEqual(reads, before)
-        XCTAssertEqual(prompts, 2)
+        XCTAssertEqual(retries, 2)
     }
 
     func testAdHocHelperVaultRefusesDPKDowngradeAndSupportsVerifiedUpgrade() throws {

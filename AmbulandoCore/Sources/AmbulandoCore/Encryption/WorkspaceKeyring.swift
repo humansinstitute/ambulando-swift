@@ -9,6 +9,7 @@ public protocol WorkspaceKeyStorage: Sendable {
     func delete(account: String) throws
 }
 
+#if !os(macOS)
 /// Device-only Keychain items, never synchronized, never readable while the device is locked.
 public struct KeychainWorkspaceKeyStorage: WorkspaceKeyStorage {
     let service: String
@@ -46,6 +47,82 @@ public struct KeychainWorkspaceKeyStorage: WorkspaceKeyStorage {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw IdentityError.keychainUnavailable }
     }
 }
+
+#endif
+
+/// Uses the app's existing vault. Legacy service/account pairs remain unchanged.
+public struct WorkspaceVaultStorage: WorkspaceKeyStorage {
+    static let keys = "studio.otherstuff.ambulando.workspace-keys"
+    static let flags = "studio.otherstuff.ambulando.workspace-sync-flags"
+    let service: String
+    let vault: EncryptedLocalVault
+    let reader: LegacyKeychainSecretReader
+
+    static func validate(_ data: Data, service: String, account: String) throws {
+        if service == flags {
+            guard data == Data("1".utf8) else { throw SyncEncryptionError.invalidKey }
+        } else if account.hasSuffix("|current") {
+            guard let epoch = Int(String(decoding: data, as: UTF8.self)), epoch > 0 else {
+                throw SyncEncryptionError.invalidKey
+            }
+        } else if data.count != 32 { throw SyncEncryptionError.invalidKey }
+    }
+
+    public func read(account: String) throws -> Data? {
+        try vault.read(service: service, account: account, importing: reader)
+    }
+
+    public func write(_ data: Data, account: String) throws {
+        try Self.validate(data, service: service, account: account)
+        try vault.write(service: service, account: account, plaintext: data,
+                        allowOverwrite: service == Self.flags || account.hasSuffix("|current"))
+    }
+
+    public func delete(account: String) throws {
+        try vault.delete(service: service, account: account)
+    }
+
+    #if os(macOS)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var bound: EncryptedLocalVault?
+    nonisolated(unsafe) private static var usingFixtures = false
+
+    public static func bind(_ vault: EncryptedLocalVault?) throws {
+        try lock.withLock {
+            if let bound, bound.url != vault?.url { throw LocalVaultError.authenticationFailed }
+            usingFixtures = vault == nil
+            bound = vault
+        }
+    }
+
+    struct Default: WorkspaceKeyStorage {
+        let service: String
+        private let fixture = MemoryWorkspaceKeyStorage()
+        private func storage() throws -> WorkspaceKeyStorage {
+            let (vault, isFixture) = lock.withLock { (bound, usingFixtures) }
+            if isFixture { return fixture }
+            if let vault {
+                return WorkspaceVaultStorage(service: service, vault: vault, reader: MacLegacyLoginKeychainReader())
+            }
+            #if DEBUG
+            if NSClassFromString("XCTestCase") != nil {
+                return fixture
+            }
+            #endif
+            throw LocalVaultError.keychainLocked
+        }
+        func read(account: String) throws -> Data? { try storage().read(account: account) }
+        func write(_ data: Data, account: String) throws { try storage().write(data, account: account) }
+        func delete(account: String) throws { try storage().delete(account: account) }
+    }
+    #endif
+}
+
+#if os(macOS)
+typealias DefaultWorkspaceStorage = WorkspaceVaultStorage.Default
+#else
+typealias DefaultWorkspaceStorage = KeychainWorkspaceKeyStorage
+#endif
 
 /// In-memory storage for isolated tests.
 public final class MemoryWorkspaceKeyStorage: WorkspaceKeyStorage, @unchecked Sendable {

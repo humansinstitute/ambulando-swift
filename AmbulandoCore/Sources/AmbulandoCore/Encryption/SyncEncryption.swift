@@ -5,8 +5,8 @@ import Foundation
 /// anything reaches the local database.
 /// `refresh` probes it and remembers a positive answer durably, so an encrypted workspace stays gated after relaunch.
 public actor SyncEncryption {
-    /// The process-wide instance (Keychain-backed). Tests replace it with `useForTesting`.
-    nonisolated(unsafe) public private(set) static var shared = SyncEncryption(keyring: WorkspaceKeyring(storage: KeychainWorkspaceKeyStorage()))
+    /// The process-wide instance (vault-backed on Mac). Tests replace it with `useForTesting`.
+    nonisolated(unsafe) public private(set) static var shared = SyncEncryption(keyring: WorkspaceKeyring(storage: DefaultWorkspaceStorage(service: WorkspaceVaultStorage.keys)))
     public static func useForTesting(_ instance: SyncEncryption) { shared = instance }
 
     public struct State: Sendable, Equatable {
@@ -23,7 +23,7 @@ public actor SyncEncryption {
 
     public init(keyring: WorkspaceKeyring, flagStorage: WorkspaceKeyStorage? = nil) {
         self.keyring = keyring
-        self.flagStorage = flagStorage ?? KeychainWorkspaceKeyStorage(service: "studio.otherstuff.ambulando.workspace-sync-flags")
+        self.flagStorage = flagStorage ?? DefaultWorkspaceStorage(service: WorkspaceVaultStorage.flags)
     }
 
     // MARK: State
@@ -32,7 +32,14 @@ public actor SyncEncryption {
 
     public func isEncrypted(_ scope: WorkspaceKeyScope) -> Bool {
         if let state = states[scope] { return state.enabled }
-        return ((try? flagStorage.read(account: flagAccount(scope))) ?? nil) != nil
+        do { return try flagStorage.read(account: flagAccount(scope)) != nil }
+        catch {
+            #if os(macOS)
+            return true // Unknown protection must never select plaintext.
+            #else
+            return false
+            #endif
+        }
     }
 
     public func state(_ scope: WorkspaceKeyScope) -> State? { states[scope] }

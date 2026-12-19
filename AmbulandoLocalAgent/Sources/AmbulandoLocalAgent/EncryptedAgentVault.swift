@@ -306,19 +306,17 @@ public final class AgentDataProtectionWrappingKeyStore: AgentVaultWrappingKeySto
         }
     }
 
-    // Only the authenticated, explicit import command can enter this path, before boot.
+    // Explicit retries may recover an already authorized item, never request UI.
     func importIndependentKey() throws -> Data? {
         try lock.withLock {
             if let key = cachedKeys[.loginKeychain] { return key }
-            guard SecKeychainSetUserInteractionAllowed(true) == errSecSuccess else { throw AgentVaultError.keychainLocked }
-            defer { if SecKeychainSetUserInteractionAllowed(false) != errSecSuccess { exit(1) } }
-            return try loadKeyLocked(for: .loginKeychain, interactive: true)
+            return try loadKeyLocked(for: .loginKeychain)
         }
     }
 
-    private func loadKeyLocked(for backend: AgentVaultWrappingKeyBackend, interactive: Bool = false) throws -> Data? {
+    private func loadKeyLocked(for backend: AgentVaultWrappingKeyBackend) throws -> Data? {
         var query = try baseQuery(for: backend)
-        if !interactive { query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?

@@ -19,6 +19,7 @@ extension SyncEncryption {
             probed.insert(scope)
             return answer
         } catch is CancellationError { throw CancellationError() }
+        catch let error as LocalVaultError { throw error }
         catch { throw SyncEncryptionError.checking }
     }
 

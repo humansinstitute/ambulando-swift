@@ -283,11 +283,13 @@ each wrapped by a single device-only random 256-bit key:
   both `Ambulando.app` and `AmbulandoAgentHost.app` with **no Apple developer provisioning required**.
   The personal vault uses a device-only login Keychain key with the default executable ACL. It stores the independent
   agent key in an authenticated, insert-only slot. The app supplies only that key to its verified companion.
-  - **After an ad-hoc upgrade**, only the personal key can request automatic approval, once per app process.
-    Cancelling, polling or retrying the helper cannot cause a second automatic request. A deliberate PIN unlock can retry.
-  - If macOS requires permission to read the original agent key, choose **Agents → On this Mac → Import previous
-    local agent key…**. This separate action may request Keychain approval. Cancelling leaves the agent vault and
-    original Keychain items intact. Keep them for recovery. See [agent startup and migration](mac-local-agent.md#helper-vault-recovery).
+  - Only the first personal wrapping-key lookup per app launch may request approval. Cancellation consumes
+    that opportunity. PIN retries, helper retries and legacy imports run without interaction.
+  - Workspace flags, current epochs and historical keys use this same vault. On first access the app checks
+    the original service and account silently and verifies imported bytes by decrypting the saved entry.
+    If access fails, unlock the login Keychain and relaunch with the original authorized signing setup.
+    Preserve both the original items and the vault. See [agent recovery](mac-local-agent.md#helper-vault-recovery).
+  - Run `python3 scripts/check-mac-keychain.py` when adding or changing credential storage.
 - **Provisioned Data Protection Keychain install (automatic with matching app and Agent Host profiles):**
   embeds separate `Contents/embedded.provisionprofile` files and isolates each bundle to its own Data Protection Keychain
   access group (`<TeamID>.studio.otherstuff.ambulando.mac` vs `<TeamID>.studio.otherstuff.ambulando.mac.agent-host`),

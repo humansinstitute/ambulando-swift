@@ -3,6 +3,7 @@
 # and synthetic bytes. No Keychain access or installed host state.
 set -euo pipefail
 cd "${0:A:h:h}"
+python3 scripts/check-mac-keychain.py
 root=$(mktemp -d "$HOME/.amb-key.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 app="$root/Client.app"
@@ -42,7 +43,7 @@ var ack: UInt8 = 1
 guard send(desktop, &ack, 1, 0) == 1 else { exit(13) }
 close(desktop)
 let original = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-var prompts = 0
+var retries = 0
 for step in 0..<3 {
     let fd = accept(listener, nil, nil)
     defer { close(fd) }
@@ -51,13 +52,13 @@ for step in 0..<3 {
     do {
         let received = try AgentKeyChannel.exchange(fd, existing: true,
             silent: { throw AgentKeyChannel.Failure.needsImport },
-            interactive: { prompts += 1; return original },
+            retrySilent: { retries += 1; return original },
             verify: { guard $0 == original else { exit(3) } })
-        guard step > 0, received == original, prompts == 1 else { exit(4) }
+        guard step > 0, received == original, retries == 1 else { exit(4) }
         var ok: UInt8 = 7
         guard send(fd, &ok, 1, 0) == 1 else { exit(5) }
     } catch AgentKeyChannel.Failure.needsImport {
-        guard step == 0, prompts == 0 else { exit(6) }
+        guard step == 0, retries == 0 else { exit(6) }
     }
 }
 #else
@@ -105,4 +106,4 @@ for _ in {1..100}; do [[ -S "$root/key.sock" ]] && break; sleep .05; done
 "$app/Contents/MacOS/Client" "$root"
 wait "$pid"
 trap 'rm -rf "$root"' EXIT
-echo "PASS stale host rejected, Routine socket authenticated, sandboxed client, signed host, peer mismatch, silent denial, explicit import and subsequent unlock"
+echo "PASS stale host rejected, Routine socket authenticated, sandboxed client, signed host, peer mismatch, silent denial, silent retry and subsequent unlock"

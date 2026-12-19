@@ -76,7 +76,7 @@ public struct KeychainBackgroundCredentialStore: BackgroundCredentialStore {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        let status = AppKeychain.perform { SecItemCopyMatching(q as CFDictionary, &result) }
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw IdentityError.keychainUnavailable }
         return try? JSONDecoder().decode(BackgroundReadCredential.self, from: data)
@@ -87,11 +87,11 @@ public struct KeychainBackgroundCredentialStore: BackgroundCredentialStore {
         var q = query
         q[kSecValueData as String] = try JSONEncoder().encode(credential)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw IdentityError.keychainUnavailable }
+        guard AppKeychain.perform({ SecItemAdd(q as CFDictionary, nil) }) == errSecSuccess else { throw IdentityError.keychainUnavailable }
     }
 
     public func delete() throws {
-        let status = SecItemDelete(query as CFDictionary)
+        let status = AppKeychain.perform { SecItemDelete(query as CFDictionary) }
         guard status == errSecSuccess || status == errSecItemNotFound else { throw IdentityError.keychainUnavailable }
     }
 }
@@ -153,7 +153,7 @@ public struct KeychainSessionKeyStore: SessionKeyStore {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        let status = AppKeychain.perform { SecItemCopyMatching(q as CFDictionary, &result) }
         if status == errSecItemNotFound || status == errSecInteractionNotAllowed { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw IdentityError.keychainUnavailable }
         return try? JSONDecoder().decode(SessionKey.self, from: data)
@@ -164,11 +164,11 @@ public struct KeychainSessionKeyStore: SessionKeyStore {
         var q = query
         q[kSecValueData as String] = try JSONEncoder().encode(key)
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw IdentityError.keychainUnavailable }
+        guard AppKeychain.perform({ SecItemAdd(q as CFDictionary, nil) }) == errSecSuccess else { throw IdentityError.keychainUnavailable }
     }
 
     public func delete() throws {
-        let status = SecItemDelete(query as CFDictionary)
+        let status = AppKeychain.perform { SecItemDelete(query as CFDictionary) }
         guard status == errSecSuccess || status == errSecItemNotFound else { throw IdentityError.keychainUnavailable }
     }
 }

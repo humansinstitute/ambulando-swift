@@ -47,7 +47,7 @@ public struct KeychainVaultSecretStore: VaultSecretStore {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        let status = AppKeychain.perform { SecItemCopyMatching(q as CFDictionary, &result) }
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data, data.count == 32 else { throw IdentityError.keychainUnavailable }
         return data
@@ -57,7 +57,7 @@ public struct KeychainVaultSecretStore: VaultSecretStore {
         var q = query
         q[kSecValueData as String] = data
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw IdentityError.keychainUnavailable }
+        guard AppKeychain.perform({ SecItemAdd(q as CFDictionary, nil) }) == errSecSuccess else { throw IdentityError.keychainUnavailable }
     }
 }
 
