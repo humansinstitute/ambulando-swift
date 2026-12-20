@@ -1,9 +1,35 @@
 import AmbulandoCore
 import AmbulandoLocalAgent
 import AppKit
+import CryptoKit
 import SwiftUI
 
+private struct OutputActions: View {
+  let text: String
+  @State private var failed = false
+  var body: some View {
+    HStack {
+      Button("Copy") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+      }
+      Button("Export output…") {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Routine-output.txt"
+        if panel.runModal() == .OK, let url = panel.url {
+          do { try text.write(to: url, atomically: true, encoding: .utf8) }
+          catch { failed = true }
+        }
+      }
+      if failed { Text("Could not save output.") }
+    }
+  }
+}
+
 private struct LocalRoutineOutput: View {
+  @Environment(AppModel.self) private var model
+  @State private var postedMessage: String?
+  @State private var confirmDeletion = false
   let boundary: WorkspaceBoundary
   let service, channel: String
   let routine, version, occurrence: String
@@ -17,6 +43,7 @@ private struct LocalRoutineOutput: View {
   }
 
   private func refresh() async {
+    postedMessage = try? await AgentRoutineSetup.postedMessage(boundary: partition, occurrence: occurrence)
     do { sync = try await AgentRoutineSetup.syncStatus(boundary: partition, occurrence: occurrence) }
     catch { message = "Local sync status unavailable." }
   }
@@ -40,9 +67,18 @@ private struct LocalRoutineOutput: View {
       case .privateResult:
         Text("Answer saved and synced · No chat post requested")
       case nil:
+        Text("No sync or delivery receipt on this Mac. Check the executing device.")
         if let rawResult, let result = try? CoreJSON.parse(Data(rawResult.utf8)), result["post_to_chat"] == .bool(true) {
           Text("Channel delivery unconfirmed on this Mac")
         }
+      }
+      if sync == .posted {
+        if let postedMessage {
+          Button("Open chat post") {
+            guard model.selectedWorkspaceBoundary == boundary else { return }
+            model.openRecord(kind: "chat", id: channel + "#" + postedMessage)
+          }
+        } else { Text("The post ID was not retained on this Mac.") }
       }
       if sync == .pendingSync || sync == .pendingDelivery {
         Button(sync == .pendingSync ? "Retry saved result sync" : "Retry delivery only") {
@@ -69,6 +105,29 @@ private struct LocalRoutineOutput: View {
         }
       }
       if !message.isEmpty { Text(message) }
+      if !answers.isEmpty {
+        OutputActions(text: answers.map {
+          $0.step + "\n" + $0.text + "\n" + String(decoding: $0.data ?? Data(), as: UTF8.self)
+        }.joined(separator: "\n\n"))
+        if sync == .posted || sync == .privateResult {
+          Button("Delete local output…", role: .destructive) { confirmDeletion = true }
+            .confirmationDialog("Permanently delete saved answers on this Mac?", isPresented: $confirmDeletion) {
+              Button("Delete local answers", role: .destructive) {
+                Task {
+                  guard model.selectedWorkspaceBoundary == boundary else { return }
+                  do {
+                    try await AgentRoutineSetup.deleteCompletedAnswers(boundary: partition, occurrence: occurrence)
+                    answers = []
+                    message = "Local answers deleted. Shared history and chat are unchanged."
+                  } catch { message = "Deletion unconfirmed. Refresh and check the Agent Host and run status." }
+                  await refresh()
+                }
+              }
+            } message: {
+              Text("These may be the only copies. Cancel and export first to keep them. History and chat will remain.")
+            }
+        }
+      }
       ForEach(answers) { answer in
         Text(verbatim: answer.step + (answer.partial ? " · Partial answer" : " · Final answer")).bold()
         Text(verbatim: answer.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -116,8 +175,9 @@ extension CoreJSON {
 enum MacRunHistory {
   static func matches(_ item: CoreJSON, attempt: RoutineAttempt) -> Bool {
     guard let admission = item["admission"] else { return false }
-    if admission["source_id"]?.text == attempt.source { return true }
-    guard let occurrence = attempt.occurrenceID else { return false }
+    guard let occurrence = attempt.occurrenceID else {
+      return !attempt.source.isEmpty && admission["source_id"]?.text == attempt.source
+    }
     return admission["occurrence_id"]?.text == occurrence
   }
 
@@ -179,8 +239,17 @@ private struct RoutineBrowser: View {
   @State private var library: RoutineLibrary?
   private enum Page: String, CaseIterable {
     case overview = "Overview", all = "All Routines", schedule = "Schedule"
-    case recent = "Recent Runs", functions = "Functions", devices = "Devices"
+    case recent = "Runs", functions = "Functions", devices = "Devices"
   }
+  @State private var rerun: String?
+  @State private var showingRuns = false
+  @State private var statusFilter = ""
+  @State private var editionFilter = ""
+  @State private var deviceFilter = ""
+  @State private var showDismissed = false
+  @State private var selection = Set<String>()
+  @State private var undoDismissal = Set<String>()
+  @AppStorage("MacRoutineDismissals.v1") private var hiddenData = Data()
   @State private var page = Page.overview
   private var recent: Bool { page == .recent }
   @State private var routine: CoreJSON?
@@ -221,7 +290,7 @@ private struct RoutineBrowser: View {
         Text(
           run != nil
             ? "Run details"
-            : routine != nil ? "Routine details" : recent ? "Recent Runs" : "Routines"
+            : routine != nil ? "Routine details" : recent ? "Runs" : "Routines"
         )
         .font(.title2.bold())
         Spacer()
@@ -312,8 +381,25 @@ private struct RoutineBrowser: View {
         .environment(model)
       }
     }
+    .sheet(isPresented: Binding(get: { rerun != nil }, set: { if !$0 { rerun = nil } })) {
+      if let library, let version = rerun, let proposal = library.proposals[version], proposal.isCurrent {
+        VStack(alignment: .leading) {
+          Text("Run again · Review the current edition").font(.headline)
+          Text("Running this edition creates a new occurrence. Previous runs remain unchanged.")
+          ScrollView { review(proposal, library) }
+          Button("Done") { rerun = nil }
+        }.padding().frame(minWidth: 600, minHeight: 480)
+      } else { Button("Edition unavailable · Close") { rerun = nil }.padding() }
+    }
     .task(id: recent) {
       if recent, let library { await ledgerHistory(library) }
+    }
+    .onChange(of: routine?.key) {
+      showingRuns = false
+      statusFilter = ""
+      editionFilter = ""
+      deviceFilter = ""
+      selection.removeAll()
     }
     .task(id: routine?.key) {
       if let routine, let library, let channel = routine["container_id"]?.text,
@@ -472,7 +558,7 @@ private struct RoutineBrowser: View {
           guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
           guard historyRequests[channel] == request else { return }
           if rows == nil { historyError = "Local launch status is unavailable. Check Recent Runs before retrying." }
-          attempts[proposal.version] = rows
+          if let rows { attempts[proposal.version] = rows }
         }
       }
       let previous = more == nil ? nil : ledgerPages[channel]
@@ -480,7 +566,11 @@ private struct RoutineBrowser: View {
         let page = try await runtime.routineHistory(channel: channel, cursor: previous?["next_cursor"]?.text)
         guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         guard historyRequests[channel] == request else { return }
-        var items = (previous?["items"]?.values ?? []) + (page["items"]?.values ?? [])
+        let incoming = page["items"]?.values ?? []
+        let newIDs = Set(incoming.compactMap { $0["admission"]?["occurrence_id"]?.text })
+        var items = (previous?["items"]?.values ?? []).filter {
+          !newIDs.contains($0["admission"]?.label("occurrence_id") ?? "")
+        } + incoming
         var cursor = page["next_cursor"] ?? .null
         if polling, let old = ledgerPages[channel], let earlier = old["items"]?.values, earlier.count > 10 {
           let ids = Set(items.compactMap { $0["admission"]?["occurrence_id"]?.text })
@@ -493,9 +583,7 @@ private struct RoutineBrowser: View {
         ])
       } catch {
         guard !Task.isCancelled, historyRequests[channel] == request else { return }
-        ledgerPages[channel] = nil
-        for proposal in data.proposals.values where proposal.channel == channel { attempts[proposal.version] = nil }
-        historyError = "Some execution history is unavailable."
+        historyError = "Unable to refresh. Showing available history on this Mac."
       }
     }
   }
@@ -560,14 +648,24 @@ private struct RoutineBrowser: View {
     let badgeColor: Color = parsed.isFailed ? .red
       : parsed.state == "succeeded" ? .green
       : parsed.state == "claimed" ? .orange : .secondary
-    let stateLabel = savedLocally && ["claimed", "admitted"].contains(parsed.state) ? "Saved locally" : parsed.displayState
-    let edition = data.proposals[parsed.versionId]
+    let stateLabel = ["claimed", "admitted"].contains(parsed.state)
+      ? (savedLocally ? "Saved locally" : "Outcome unconfirmed") : parsed.displayState
+    let edition = data.proposals[parsed.versionId].flatMap {
+      $0.channel == channel && $0.payload.label("routine_id") == parsed.subjectId ? $0 : nil
+    }
     let stepNames = edition?.payload["steps"]?.values ?? []
     let stamp = ChatTime.date(parsed.recordedAt)?.formatted(date: .abbreviated, time: .shortened) ?? parsed.recordedAt
 
     DisclosureGroup {
       VStack(alignment: .leading, spacing: 8) {
+        let starts = parsed.steps.compactMap { $0.startedAt.flatMap { ChatTime.date($0) } }
+        let ends = parsed.steps.compactMap { $0.finishedAt.flatMap { ChatTime.date($0) } }
+        if let start = starts.min(), let end = ends.max(), starts.count == parsed.steps.count,
+           ends.count == starts.count, end >= start {
+          Text("Step duration · " + Duration.seconds(end.timeIntervalSince(start)).formatted(.units(allowed: [.hours, .minutes, .seconds])))
+        } else { Text("Full timing was not recorded.") }
         DisclosureGroup("Run identifiers") {
+          Text("Routine " + parsed.subjectId + " · Edition " + parsed.versionId)
           Text("\(parsed.kind.capitalized) trigger · Occurrence \(parsed.occurrenceId)")
         }
           .font(.caption.monospaced())
@@ -613,6 +711,12 @@ private struct RoutineBrowser: View {
                       .foregroundStyle(step.state == "failed" ? .red : .green)
                     Spacer()
                   }
+                  if let definition = stepNames.first(where: { $0.stepKey == step.stepKey }),
+                     let config = try? CoreJSON.parse(Data(definition.label("config_json").utf8)),
+                     let agent = config["agent"]?.text {
+                    Text("Agent · " + agentName(agent) + " · " + agent)
+                  } else { Text("No agent recorded for this step.").foregroundStyle(.secondary) }
+                  if step.inputsJSON == nil { Text("Inputs were not retained.").foregroundStyle(.secondary) }
                   if let start = step.startedAt {
                     let date = ChatTime.date(start)
                     let when = date?.formatted(date: .abbreviated, time: .shortened) ?? start
@@ -635,6 +739,7 @@ private struct RoutineBrowser: View {
                   if let reply = step.result, !reply.isEmpty {
                     Divider()
                     Label("Output", systemImage: "text.alignleft").font(.caption.bold()).foregroundStyle(.secondary)
+                    OutputActions(text: reply)
                     Text(verbatim: reply).font(.body).accessibilityIdentifier("routine.step." + step.stepKey)
                   }
                   if let err = step.error, !err.isEmpty {
@@ -658,8 +763,24 @@ private struct RoutineBrowser: View {
             }
           }
         }
+        if let edition {
+          DisclosureGroup("Exact edition · " + parsed.versionId) {
+            Text(verbatim: edition.payload.json).font(.caption.monospaced())
+          }
+        } else { Text("Edition " + parsed.versionId + " is unavailable.") }
         if let raw = parsed.rawResultJSON {
+          let outputMapping = edition.flatMap { data.definitions[$0.version]?.effectiveOutputs()["result"] }
+          let mappedStep = outputMapping.flatMap { $0.hasSuffix(".result") ? String($0.dropLast(7)) : nil }
+          if let result = try? CoreJSON.parse(Data(raw.utf8)),
+             let key = result["output_step_id"]?.text ?? mappedStep,
+             let output = parsed.steps.first(where: { $0.stepKey == key })?.result {
+            DisclosureGroup("Final output") {
+              Text(verbatim: output)
+              OutputActions(text: output)
+            }
+          } else { Text("No final output retained in shared history. Check local answers on the executing device.") }
           DisclosureGroup("Raw result JSON") {
+            OutputActions(text: raw)
             Text(verbatim: raw).font(.caption.monospaced())
           }
           .font(.caption)
@@ -671,6 +792,7 @@ private struct RoutineBrowser: View {
       HStack(spacing: 8) {
         Text(verbatim: name).font(.headline)
         if let edition { Text("v" + edition.payload.label("version_no")).foregroundStyle(.secondary) }
+        Text(parsed.kind.capitalized)
         Text(stateLabel)
           .font(.caption2.bold())
           .padding(.horizontal, 6)
@@ -683,7 +805,7 @@ private struct RoutineBrowser: View {
             .foregroundStyle(.secondary)
         }
         Spacer()
-        Text(stamp).font(.caption).foregroundStyle(.secondary)
+        if !stamp.isEmpty { Text(stamp).font(.caption).foregroundStyle(.secondary) }
       }
     }.accessibilityIdentifier("routine.ledger." + parsed.occurrenceId)
   }
@@ -698,50 +820,47 @@ private struct RoutineBrowser: View {
     }
   }
 
-  @ViewBuilder private func attemptList(_ data: RoutineLibrary, version: String, filter: String?) -> some View {
-    if let proposal = data.proposals[version],
-      filter == nil || proposal.payload.label("routine_id") == filter {
-      ForEach(outstanding(proposal), id: \.source) { attempt in
-        let historical = attempt.error?.contains("assignment_unavailable") == true
-        let blocked = attempt.preflightCode != nil || historical || attempt.error?.hasPrefix("Run did not start.") == true
-        DisclosureGroup {
-          VStack(alignment: .leading, spacing: 6) {
-            if let error = attempt.error {
-              Label(historical ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : error,
-                    systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
-            }
-            if let occurrence = attempt.occurrenceID, let boundary = model.selectedWorkspaceBoundary,
-               let service = model.connection?.towerNpub, model.fixture == nil {
-              LocalRoutineOutput(boundary: boundary, service: service, channel: proposal.channel,
-                routine: proposal.payload.label("routine_id"), version: version, occurrence: occurrence)
-            }
-            DisclosureGroup("Technical details") {
-              Text("Source " + attempt.source)
-              if let id = attempt.occurrenceID { Text("Run " + id) }
-              if let code = attempt.preflightCode { Text(code) } else if historical { Text("assignment_unavailable") }
-            }.font(.caption.monospaced()).textSelection(.enabled)
-          }
-        } label: {
-            HStack {
-              Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
-              Text(blocked ? "Did not start" : attempt.state == "pendingSync" ? "Sync pending" : attempt.state == "savedLocally" ? "Saved locally" : attempt.state.capitalized)
-                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Color.secondary.opacity(0.12), in: Capsule())
-              Spacer()
-              Text(attempt.startedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
-            }
-        }.font(.callout)
+  @ViewBuilder private func attemptCard(_ proposal: RoutineProposal, _ attempt: RoutineAttempt) -> some View {
+    let version = proposal.version
+    let historical = attempt.error?.contains("assignment_unavailable") == true
+    let blocked = attempt.preflightCode != nil || historical || attempt.error?.hasPrefix("Run did not start.") == true
+    DisclosureGroup {
+      VStack(alignment: .leading, spacing: 6) {
+        if let error = attempt.error {
+          Label(historical ? MacRoutineExecution.message(FreshCoreError("assignment_unavailable")) : error,
+                systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
+        }
+        if let occurrence = attempt.occurrenceID, let boundary = model.selectedWorkspaceBoundary,
+           let service = model.connection?.towerNpub, model.fixture == nil {
+          LocalRoutineOutput(boundary: boundary, service: service, channel: proposal.channel,
+            routine: proposal.payload.label("routine_id"), version: version, occurrence: occurrence)
+        }
+        DisclosureGroup("Technical details") {
+          Text("Edition " + version)
+          Text("Source " + attempt.source)
+          if let id = attempt.occurrenceID { Text("Run " + id) }
+          if let code = attempt.preflightCode { Text(code) } else if historical { Text("assignment_unavailable") }
+        }.font(.caption.monospaced()).textSelection(.enabled)
       }
-    }
+    } label: {
+        HStack {
+          Text(proposal.payload.label("name") + " · v" + proposal.payload.label("version_no")).bold()
+          Text(blocked ? "Did not start" : attempt.state == "pendingSync" ? "Sync pending" : attempt.state == "savedLocally" ? "Saved locally" : attempt.state.capitalized)
+            .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.12), in: Capsule())
+          Spacer()
+          Text(attempt.startedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+        }
+    }.font(.callout)
   }
 
-  private struct HistoryRow: Identifiable {
+  private struct HistoryRow {
+    let digest: String
     let channel, name: String
     let run: RoutineLedgerRun
     let proposal: RoutineProposal?
     let attempt: RoutineAttempt?
-    var id: String { channel + run.occurrenceId + run.state }
-    var active: Bool { attempt?.state != "completed" && attempt?.state != "savedLocally" && !run.isFailed && ["claimed", "admitted"].contains(run.state) }
+    var active: Bool { attempt?.executing == true && !run.isFailed && ["claimed", "admitted"].contains(run.state) }
   }
 
   private func historyRows(_ data: RoutineLibrary, filter: String?) -> [HistoryRow] {
@@ -758,34 +877,203 @@ private struct RoutineBrowser: View {
         guard let run = MacRunHistory.parse(item, attempts: local, order: order) else { continue }
         let name = proposal?.payload.label("name") ?? data.definitions[version]?.name
           ?? data.rows["routines"]?.first(where: { $0.key == run.subjectId })?.label("name") ?? run.subjectId
-        rows.append(HistoryRow(channel: channel, name: name, run: run, proposal: scoped ? proposal : nil,
+        rows.append(HistoryRow(digest: item["intent"]?.label("result_sha256") ?? "", channel: channel, name: name, run: run, proposal: scoped ? proposal : nil,
           attempt: local.first { MacRunHistory.matches(item, attempt: $0) }))
       }
     }
     return rows
   }
 
-  @ViewBuilder private func ledgerList(_ data: RoutineLibrary, routineFilter: String? = nil) -> some View {
-    let rows = historyRows(data, filter: routineFilter)
-    let active = rows.filter(\.active)
-    if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary) }
-    ForEach(active + rows.filter { !$0.active }) { row in
-      if row.active {
-        let poll = active.first { $0.channel == row.channel }?.id == row.id
-        activeRun(row.run, name: row.name, attempt: row.attempt, proposal: row.proposal)
-          .task(id: poll) {
-            guard poll else { return }
-            while !Task.isCancelled {
-              do { try await Task.sleep(for: .seconds(5)) } catch { return }
-              await ledgerHistory(data, channelOnly: row.channel, polling: true)
-            }
-          }
-      } else {
-        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel, savedLocally: row.attempt?.state == "savedLocally")
+  private struct Entry: Identifiable {
+    let id, version, device, status, channel, subject: String
+    let date: Date?
+    var occurrence: String { ledger?.run.occurrenceId ?? local?.occurrenceID ?? legacy?.key ?? local?.source ?? id }
+    let ledger: HistoryRow?
+    let local: RoutineAttempt?
+    let legacy: CoreJSON?
+    let active, dismissible: Bool
+    let fingerprint: String
+
+    var day: Date { date.map { Calendar.current.startOfDay(for: $0) } ?? .distantPast }
+  }
+
+  private func timeline(_ data: RoutineLibrary, filter: String?) -> [Entry] {
+    var result = [Entry]()
+    var seen = Set<String>()
+    func append(_ channel: String, _ subject: String, _ version: String, _ occurrence: String,
+                _ date: Date?, ledger: HistoryRow? = nil, local: RoutineAttempt? = nil, legacy: CoreJSON? = nil) {
+      guard filter == nil || subject == filter, chat == nil || channel == chat?.channelId,
+            !occurrence.isEmpty else { return }
+      let key = [cacheKey.boundary.id, model.connection?.towerNpub ?? "", channel, subject, version, occurrence]
+      let id = key.joined(separator: "/")
+      guard seen.insert(id).inserted else { return }
+      let proposal = data.proposals[version].flatMap {
+        $0.channel == channel && $0.payload.label("routine_id") == subject ? $0 : nil
+      }
+      let device = legacy?["device_id"]?.text ?? proposal?.payload["assigned_device_id"]?.text ?? "Unknown device"
+      let active = ledger?.active ?? (local?.executing == true)
+      let state = ledger?.run.state ?? legacy?["state"]?.text ?? local?.state ?? ""
+      let status: String
+      if active { status = "Running" }
+      else if ledger?.run.isFailed == true || state == "failed" { status = "Failed" }
+      else if ["succeeded", "complete", "completed"].contains(state) { status = "Completed" }
+      else if local?.state == "pendingSync" { status = "Sync pending" }
+      else if local?.state == "savedLocally" { status = "Saved locally" }
+      else { status = "Outcome unconfirmed" }
+      let settled = ["posted", "privateResult"].contains(local?.localStatus ?? "")
+      let safe = !active && local?.executing != true && ["Failed", "Completed"].contains(status) &&
+        (local == nil || settled || (local?.state == "failed" && local?.localStatus == nil))
+      let signature: [String] = [
+        id, device, state, status, local?.localStatus ?? "", ledger?.run.errorCode ?? "",
+        ledger?.digest ?? "", local?.error ?? "", legacy?.label("row_version") ?? ""
+      ]
+      let hash = Data(SHA256.hash(data: Data(signature.joined(separator: "\u{0}").utf8))).base64EncodedString()
+      result.append(Entry(id: id, version: version, device: device, status: status, channel: channel, subject: subject,
+                          date: date, ledger: ledger, local: local, legacy: legacy,
+                          active: active, dismissible: safe, fingerprint: hash))
+    }
+    for row in historyRows(data, filter: filter) {
+      append(row.channel, row.run.subjectId, row.run.versionId, row.run.occurrenceId,
+             row.attempt?.startedAt ?? ChatTime.date(row.run.recordedAt) ??
+               row.run.steps.compactMap { $0.startedAt.flatMap { ChatTime.date($0) } }.min(),
+             ledger: row, local: row.attempt)
+    }
+    for proposal in data.proposals.values {
+      for attempt in outstanding(proposal) {
+        append(proposal.channel, proposal.payload.label("routine_id"), proposal.version,
+               attempt.occurrenceID ?? "source-" + attempt.source, attempt.startedAt, local: attempt)
       }
     }
-    ForEach(attempts.keys.sorted(), id: \.self) { version in
-      attemptList(data, version: version, filter: routineFilter)
+    for item in data.runs {
+      append(item.label("container_id"), item.label("routine_id"), item.label("version_id"),
+             item["occurrence_id"]?.text ?? item.key, ChatTime.date(item.label("started_at")) ?? ChatTime.date(item.label("queued_at")), legacy: item)
+    }
+    return result.sorted {
+      if $0.active != $1.active { return $0.active }
+      if $0.date == $1.date { return $0.id < $1.id }
+      return ($0.date ?? .distantPast) > ($1.date ?? .distantPast)
+    }
+  }
+
+  private func receiptLabel(_ value: String) -> String {
+    switch RoutineSyncStatus(rawValue: value) {
+    case .posted: "Synced · Posted"
+    case .privateResult: "Synced · Private"
+    case .pendingDelivery: "Synced · Delivery pending"
+    case .deliveryStopped: "Synced · Delivery stopped"
+    case .savedLocally: "Sync stopped · Delivery unknown"
+    case .pendingSync: "Sync pending · Delivery unknown"
+    case nil: "Receipt unavailable"
+    }
+  }
+
+  private func saveHidden(_ values: Set<String>) {
+    if let encoded = try? JSONEncoder().encode(values) { hiddenData = encoded }
+  }
+
+  private func filterMenu(_ title: String, _ values: [String], _ binding: Binding<String>,
+                          label: @escaping (String) -> String = { $0 }) -> some View {
+    let choices = Set(values + [binding.wrappedValue]).subtracting([""]).sorted()
+    return Picker(title, selection: binding) {
+      Text(title).tag("")
+      ForEach(choices, id: \.self) { value in Text(verbatim: label(value)).tag(value) }
+    }.labelsHidden()
+  }
+
+  @ViewBuilder private func entryCard(_ entry: Entry, _ data: RoutineLibrary) -> some View {
+    if let row = entry.ledger {
+      if row.active {
+        activeRun(row.run, name: row.name, attempt: row.attempt, proposal: row.proposal)
+      } else {
+        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel,
+                      savedLocally: row.attempt?.state == "savedLocally")
+      }
+    } else if let attempt = entry.local, let proposal = data.proposals[entry.version] {
+      attemptCard(proposal, attempt)
+    } else if let item = entry.legacy {
+      runList([item], data)
+    }
+  }
+
+  @ViewBuilder private func ledgerList(_ data: RoutineLibrary, routineFilter: String? = nil) -> some View {
+    let rows = timeline(data, filter: routineFilter)
+    let hidden = (try? JSONDecoder().decode(Set<String>.self, from: hiddenData)) ?? []
+    let visible = rows.filter {
+      (statusFilter.isEmpty || $0.status == statusFilter) &&
+      (deviceFilter.isEmpty || $0.device == deviceFilter) &&
+      (editionFilter.isEmpty || $0.version == editionFilter) &&
+      (showDismissed || !$0.dismissible || !hidden.contains($0.fingerprint))
+    }
+    let selected = Set(visible.filter { $0.dismissible }.map(\.fingerprint)).intersection(selection).subtracting(hidden)
+    HStack {
+      filterMenu("All statuses", rows.map(\.status), $statusFilter)
+      filterMenu("All editions", rows.map(\.version), $editionFilter) { id in
+        let number = data.proposals[id]?.payload.label("version_no") ?? "?"
+        return "v" + number + " · " + String(id.prefix(8))
+      }
+      filterMenu("All devices", rows.map(\.device), $deviceFilter) { id in
+        devices.first { $0.id == id }.map { $0.name + " · " + id.prefix(8) } ?? id
+      }
+    }
+    HStack {
+      Button("Refresh status") {
+        Task { await ledgerHistory(data, channelOnly: routineFilter == nil ? nil : routine?.label("container_id")) }
+      }.accessibilityIdentifier("routine.refreshStatus")
+      Toggle("Show dismissed", isOn: $showDismissed).accessibilityIdentifier("routine.showDismissed")
+      Button("Dismiss on this Mac (\(selected.count))") {
+        undoDismissal = selected
+        saveHidden(hidden.union(selected))
+        selection.removeAll()
+      }.disabled(selected.isEmpty).accessibilityIdentifier("routine.dismiss")
+      if !undoDismissal.isEmpty {
+        Button("Undo") { saveHidden(hidden.subtracting(undoDismissal)); undoDismissal.removeAll() }
+          .accessibilityIdentifier("routine.undo")
+      }
+    }
+    if !historyError.isEmpty { Text(historyError).foregroundStyle(.secondary).accessibilityIdentifier("routine.historyError") }
+    if visible.contains(where: { !$0.dismissible }) {
+      Text("Active, pending and unconfirmed runs stay visible until their outcome is known.")
+        .font(.caption).foregroundStyle(.secondary)
+    }
+    if visible.isEmpty { Text(rows.isEmpty ? "No available runs." : "No runs match these filters.") }
+    ForEach(Array(visible.enumerated()), id: \.element.id) { index, entry in
+      if index == 0 || visible[index - 1].active != entry.active || (!entry.active && visible[index - 1].day != entry.day) {
+        Text(entry.active ? "Active" : entry.date == nil ? "Time unavailable" :
+          entry.day.formatted(date: .complete, time: .omitted)).font(.headline)
+      }
+      VStack(alignment: .leading) {
+        HStack {
+          if entry.dismissible && hidden.contains(entry.fingerprint) {
+            Button("Restore") { saveHidden(hidden.subtracting([entry.fingerprint])) }
+              .accessibilityIdentifier("routine.restore." + entry.occurrence)
+          } else if entry.dismissible {
+            Toggle("Select", isOn: Binding(get: { selection.contains(entry.fingerprint) }, set: { checked in
+              if checked { selection.insert(entry.fingerprint) } else { selection.remove(entry.fingerprint) }
+            })).toggleStyle(.checkbox).labelsHidden().accessibilityIdentifier("routine.select." + entry.occurrence)
+          }
+          if entry.ledger == nil && entry.local == nil { Text(entry.status) }
+          if let status = entry.local?.localStatus {
+            Text(receiptLabel(status)).foregroundStyle(.secondary)
+          }
+          machine(entry.device, data)
+          Spacer()
+          if let proposal = data.proposals.values.first(where: {
+            $0.isCurrent && $0.channel == entry.channel && $0.payload.label("routine_id") == entry.subject
+          }), !entry.active {
+            Button("Run again…") { rerun = proposal.version }
+          }
+        }.font(.caption)
+        entryCard(entry, data)
+      }
+      Divider()
+    }
+    ForEach(Set(rows.filter(\.active).map(\.channel)).sorted(), id: \.self) { channel in
+      Color.clear.frame(height: 0).task {
+        while !Task.isCancelled {
+          do { try await Task.sleep(for: .seconds(5)) } catch { return }
+          await ledgerHistory(data, channelOnly: channel, polling: true)
+        }
+      }
     }
     ForEach(ledgerPages.keys.sorted(), id: \.self) { channel in
       if ledgerPages[channel]?["next_cursor"]?.text != nil {
@@ -811,6 +1099,7 @@ private struct RoutineBrowser: View {
       }
       return false
     }
+
     let runs = data.runs.filter { chat == nil || $0.label("container_id") == chat?.channelId }
     if page == .overview || page == .all {
       let routineCount = items.count == 1 ? "1 routine" : "\(items.count) routines"
@@ -828,9 +1117,6 @@ private struct RoutineBrowser: View {
     }
     if recent {
       ledgerList(data)
-      if !runs.isEmpty || attempts.values.allSatisfy(\.isEmpty) && ledgerPages.values.allSatisfy({ $0["items"]?.values?.isEmpty != false }) {
-        runList(runs, data)
-      }
     } else if items.isEmpty {
       Text(page == .schedule ? "No schedules in the latest versions."
         : page == .functions ? "No Fx functions in the latest versions."
@@ -946,14 +1232,6 @@ private struct RoutineBrowser: View {
           .background((isPaused ? Color.orange : Color.green).opacity(0.14), in: Capsule())
           .foregroundStyle(isPaused ? .orange : .green)
         Spacer()
-        if let latestDef {
-          Button {
-            builderSheet = RoutineBuilderSheet(initial: latestDef, defaultChannelId: item.label("container_id"))
-          } label: {
-            Label("Edit", systemImage: "pencil")
-          }
-          .accessibilityIdentifier("routine.edit." + item.key)
-        }
         Button {
           toggleRoutineState(item, enable: isPaused)
         } label: {
@@ -980,45 +1258,58 @@ private struct RoutineBrowser: View {
       }
     }
 
-    Divider()
-    ForEach(list, id: \.key) { version in
-      if let proposal = data.proposals[version.key] {
-        if version.key == list.first?.key {
-          review(proposal, data)
-        } else {
-          DisclosureGroup("Version \(version.label("version_no"))") { review(proposal, data) }
+    HStack {
+      Button("Overview") { showingRuns = false }
+        .disabled(!showingRuns).accessibilityIdentifier("routine.overview")
+      if let latestDef {
+        Button {
+          builderSheet = RoutineBuilderSheet(initial: latestDef, defaultChannelId: item.label("container_id"))
+        } label: {
+          Label("Edit", systemImage: "pencil")
         }
-      } else if let draftDef = data.definitions[version.key] {
-        GroupBox {
-          VStack(alignment: .leading, spacing: 8) {
-            HStack {
-              Text("Version \(version.label("version_no")) · \(version.label("state").capitalized)").font(.headline)
-              Spacer()
-              Button("Edit draft") {
-                builderSheet = RoutineBuilderSheet(initial: draftDef, defaultChannelId: draftDef.channelId)
-              }
-              .buttonStyle(.borderedProminent)
-              .controlSize(.small)
-            }
-            Text(draftDef.scheduleEnabled ? draftDef.schedule.displaySummary : "Manual only").font(.callout)
-            Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Save a version to test it.")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(6)
-        }
-      } else {
-        Text(
-          "Version \(version.label("version_no")) · \(version.label("state")) · No verified edition available."
-        )
+        .accessibilityIdentifier("routine.edit." + item.key)
       }
-    }
-    if list.isEmpty { Text("No visible versions.") }
-    if chat != nil { executionHistory(item, data) }
-    if chat == nil {
-      Divider()
+      Button("Runs") { showingRuns = true }
+        .disabled(showingRuns).accessibilityIdentifier("routine.runs")
+    }.buttonStyle(.bordered)
+    if showingRuns {
       executionHistory(item, data)
+    } else {
+    Divider()
+      ForEach(list, id: \.key) { version in
+        if let proposal = data.proposals[version.key] {
+          if version.key == list.first?.key {
+            review(proposal, data)
+          } else {
+            DisclosureGroup("Version \(version.label("version_no"))") { review(proposal, data) }
+          }
+        } else if let draftDef = data.definitions[version.key] {
+          GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+              HStack {
+                Text("Version \(version.label("version_no")) · \(version.label("state").capitalized)").font(.headline)
+                Spacer()
+                Button("Edit draft") {
+                  builderSheet = RoutineBuilderSheet(initial: draftDef, defaultChannelId: draftDef.channelId)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+              }
+              Text(draftDef.scheduleEnabled ? draftDef.schedule.displaySummary : "Manual only").font(.callout)
+              Text("\(draftDef.steps.count) \(draftDef.steps.count == 1 ? "step" : "steps") · Save a version to test it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+          }
+        } else {
+          Text(
+            "Version \(version.label("version_no")) · \(version.label("state")) · No verified edition available."
+          )
+        }
+      }
+      if list.isEmpty { Text("No visible versions.") }
     }
   }
 
@@ -1061,16 +1352,6 @@ private struct RoutineBrowser: View {
   {
     Text("Execution history").font(.headline)
     VStack(alignment: .leading, spacing: 10) { ledgerList(data, routineFilter: item.key) }
-    let recordedRuns = data.runs.filter { $0.belongs(to: item, by: "routine_id") }
-    let hasLedger = ledgerPages[item.label("container_id")]?["items"]?.values?.contains {
-      $0["admission"]?["subject_id"]?.text == item.key
-    } == true
-    let hasAttempts = data.proposals.values.contains {
-      $0.payload.label("routine_id") == item.key && attempts[$0.version]?.isEmpty == false
-    }
-    if !recordedRuns.isEmpty || (!hasLedger && !hasAttempts) {
-      runList(recordedRuns, data)
-    }
   }
 
   @ViewBuilder private func review(_ proposal: RoutineProposal, _ data: RoutineLibrary) -> some View
@@ -1184,14 +1465,13 @@ private struct RoutineBrowser: View {
                 row.belongs(to: $0, by: "routine_id")
               })?.label("name") ?? "Routine"
             ).bold()
-            summary(row)
-            machine(row.label("device_id"), data)
+            Text(row.stamp("queued_at") + " · " + row.label("trigger_kind")).foregroundStyle(.secondary)
+            Text(verbatim: row.label("summary"))
           }
           Spacer()
           Image(systemName: "chevron.right")
         }.padding(8).contentShape(Rectangle())
       }.buttonStyle(.plain).accessibilityIdentifier("routine.run." + row.key)
-      Divider()
     }
   }
 
@@ -1241,6 +1521,12 @@ private struct RoutineBrowser: View {
         machine(row.label("device_id"), data)
       }
       Text(verbatim: row.label("summary")).font(.title3)
+      Text("Older run records do not include sync or delivery receipts.")
+      if let edition {
+        DisclosureGroup("Exact edition · " + edition.version) {
+          Text(verbatim: edition.payload.json).font(.caption.monospaced()).textSelection(.enabled)
+        }
+      }
     }.padding(16).background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
     if row["started_at"]?.text != nil {
       Text(
@@ -1271,6 +1557,7 @@ private struct RoutineBrowser: View {
         Text(verbatim: step.label("result"))
           .foregroundStyle(stepState == "failed" ? .red : .primary)
           .accessibilityIdentifier("routine.result")
+        if let output = step["result"]?.text { OutputActions(text: output) }
         if let raw = step["data_json"]?.text {
           DisclosureGroup("Supporting data") {
             Text(verbatim: raw).font(.body.monospaced()).accessibilityIdentifier(

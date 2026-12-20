@@ -20,6 +20,13 @@ public struct RoutineAttempt: Codable, Sendable {
     public let startedAt: Date
     public var updatedAt: Date
     public var sessions: [RoutineSession]?
+    public private(set) var localStatus: String?
+    public private(set) var executing: Bool?
+
+    fileprivate mutating func project(_ answers: RoutineAnswers, executionBusy: Bool) throws {
+        executing = executionBusy && state == "running"
+        if let occurrenceID, isLowercaseUUID(occurrenceID) { localStatus = try answers.status(occurrenceID)?.rawValue }
+    }
 }
 
 public enum RoutineReplyLost: LocalizedError {
@@ -68,6 +75,15 @@ public enum RoutineSyncStatus: String, Sendable {
 }
 
 struct RoutineAnswers: Sendable {
+    func recordMessage(_ id: String, occurrence: String) throws {
+        try Data(id.utf8).write(to: folder(occurrence).appendingPathExtension("message"), options: .atomic)
+    }
+
+    func postedMessage(_ occurrence: String) throws -> String? {
+        let id = try String(contentsOf: folder(occurrence).appendingPathExtension("message"), encoding: .utf8)
+        return isLowercaseUUID(id) ? id : nil
+    }
+
     func mark(_ occurrence: String, _ status: RoutineSyncStatus) throws {
         let url = try folder(occurrence).appendingPathExtension("status")
         try Data(status.rawValue.utf8).write(to: url, options: .atomic)
@@ -90,6 +106,22 @@ struct RoutineAnswers: Sendable {
     private func folder(_ occurrence: String) throws -> URL {
         guard isLowercaseUUID(occurrence) else { throw RoutineError.invalidMapping }
         return directory.appendingPathComponent("answers").appendingPathComponent(occurrence)
+    }
+
+    // Validate the whole answer set before unlinking any file. The sibling
+    // status marker and the journal are durable evidence, even after cleanup.
+    func removeAnswers(_ occurrence: String) throws {
+        let dir = try folder(occurrence)
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        guard !files.isEmpty, try dir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+        else { throw RoutineError.invalidMapping }
+        for file in files {
+            guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                  try SHA256Hex.of(Data(JSONDecoder().decode(SavedRoutineAnswer.self,
+                      from: Data(contentsOf: file)).step.utf8)) == file.lastPathComponent
+            else { throw RoutineError.invalidMapping }
+        }
+        for file in files { try FileManager.default.removeItem(at: file) }
     }
 
     func hasSavedStep(_ occurrence: String) throws -> Bool {
@@ -116,6 +148,11 @@ struct RoutineAnswers: Sendable {
 }
 
 extension AgentRoutineSetup {
+    public static func postedMessage(boundary: [String], occurrence: String) async throws -> String? {
+        let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary)
+        return try RoutineAnswers(directory: journal.directory).postedMessage(occurrence)
+    }
+
     public static func syncStatus(boundary: [String], occurrence: String) async throws -> RoutineSyncStatus? {
         let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary)
         return try RoutineAnswers(directory: journal.directory).status(occurrence)
@@ -148,6 +185,19 @@ struct AttemptJournal: Sendable {
     }
 
     init(directory: URL) { self.directory = directory }
+
+    func deleteCompletedAnswers(_ occurrence: String, isQueued: () throws -> Bool) throws {
+        guard let launch = try acquire() else { throw RoutineReplyLost.alreadyActive }
+        defer { close(launch) }
+        guard let execution = try acquire(".execution") else { throw RoutineReplyLost.alreadyActive }
+        defer { close(execution) }
+        let answers = RoutineAnswers(directory: directory)
+        let matches = try rows(recover: false, readOnly: false).filter { $0.occurrenceID == occurrence }
+        guard try !isQueued(), matches.count == 1, matches.first?.state == "completed",
+              let status = try answers.status(occurrence), [.posted, .privateResult].contains(status)
+        else { throw RoutineError.writeUnconfirmed }
+        try answers.removeAnswers(occurrence)
+    }
 
     func reconcile(_ occurrence: String, status: RoutineSyncStatus) throws {
         guard let execution = try acquire(".execution") else { throw RoutineError.writeUnconfirmed }
@@ -184,7 +234,16 @@ struct AttemptJournal: Sendable {
         defer { if let lock { close(lock) } }
         let execution = try lock == nil ? nil : acquire(".execution", readOnly: readOnly)
         defer { if let execution { close(execution) } }
-        return try rows(recover: execution != nil, readOnly: readOnly)
+        var result = try rows(recover: execution != nil, readOnly: readOnly)
+        if readOnly {
+            let fd = open(directory.appendingPathComponent(".execution").path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            defer { if fd >= 0 { close(fd) } }
+            let busy = fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
+            for index in result.indices {
+                try result[index].project(RoutineAnswers(directory: directory), executionBusy: busy && index == 0)
+            }
+        }
+        return result
     }
 
     private func rows(recover: Bool, readOnly: Bool) throws -> [RoutineAttempt] {

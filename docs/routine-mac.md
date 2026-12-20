@@ -100,6 +100,28 @@ There is no automatic takeover. Disabling a local schedule leaves the binding in
    If unconfirmed, check history before retrying. A second manual launch
    is a new request. Check prior effects before requesting a new run.
 
+## Runs on Mac
+
+Open a Routine and choose **Runs**. **Overview** returns to the edition
+review and **Edit** opens the builder. The workspace **Runs** page covers
+all accessible channels. Filter by status, edition or device. Each day lists
+newer attempts first. A claim alone cannot establish that an agent is still
+working. The active section requires a running local journal entry and a busy
+execution lock. **Refresh status** checks for newer evidence.
+
+The Mac matches a launch by source only until its occurrence is known.
+A later success for the same Routine cannot settle a different attempt.
+Expand a run to inspect recorded step details, timing and available output.
+**Run again** opens the current edition for review and normal authorization.
+Confirming starts a separate occurrence. To recover an existing post, use
+the delivery controls instead.
+
+Select finished rows and choose **Dismiss on this Mac**. Use **Undo** for the
+last batch or **Show dismissed** and **Restore** for a single row. Dismissal
+is local to this Mac and scoped to the signed-in workspace, Routine and
+edition. A changed outcome appears again. Active, pending and uncertain
+attempts stay visible.
+
 ## Reading a run in progress
 
 A claim shows that an executor took the run. Elapsed time starts at admission.
@@ -176,12 +198,17 @@ Signed inline history accepts 65,536 bytes. If the full record
 does not fit, the signed receipt includes step status and a notice identifying
 the execution Mac as the place to read the answers.
 
-On that Mac, expand the run in **Recent Runs** and choose **Show saved answers
+On that Mac, expand the run in **Runs** and choose **Show saved answers
 on this Mac**. The host saves public step text and structured data separately
 from launch diagnostics, under the private host directory, scoped to server,
 service, workspace, app, owner, channel, Routine, version and occurrence.
-These local files are retained until removed with the host data. They do not
-sync to another device. Partial answers stay local, are labelled separately,
+Use **Export output** before **Delete local output** if you need to keep
+a copy. The host checks for a single completed journal entry, a posted or
+private receipt, no queued delivery and exclusive launch and execution locks.
+Deletion removes only saved answers. It preserves the journal, delivery
+receipt, shared history, Routine and chat. New confirmed posts retain a local
+message reference for **Open chat post**. Older posts may lack this reference.
+Local answers do not sync to another device. Partial answers stay local, are labelled separately,
 and never feed later steps or post to chat. A provider may stop before sending
 any public text. Earlier runs with no saved output cannot be reconstructed
 from a failure message or from Pi's temporary session database after cleanup.

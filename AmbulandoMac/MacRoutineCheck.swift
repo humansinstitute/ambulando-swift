@@ -66,6 +66,7 @@
       ]
       if path.hasSuffix("/execution/admission") {
         print("Fixture history", mode ?? "", execution.load() != nil)
+        if mode == "offlineHistory" { throw URLError(.notConnectedToInternet) }
         if mode == "active" {
           let admission: Row = ["workspace_id": workspace, "channel_id": FixtureTower.generalChannel,
             "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
@@ -77,7 +78,7 @@
         let admission: Row = ["workspace_id": workspace, "channel_id": FixtureTower.generalChannel,
           "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
           "decision_id": id(6), "occurrence_id": id(8), "source_id": source, "kind": "manual"]
-        let result: Row = ["state": "succeeded", "steps": ["choose": ["inputs": ["a": "fixture"],
+        let result: Row = ["state": mode == "lateFailure" ? "failed" : "succeeded", "output_step_id": "choose", "steps": ["choose": ["inputs": ["a": "fixture"],
           "started_at": "2026-12-01T08:00:00Z", "finished_at": "2026-12-01T08:00:01Z", "result": "Fixture output"]]]
         var intent = admission
         intent["action"] = "complete"
@@ -285,7 +286,12 @@
       }
       let failed = try JSONDecoder().decode(RoutineAttempt.self, from: Data(
         #"{"source":"source","occurrenceID":"occurrence","startedAt":0,"updatedAt":1,"state":"failed","error":"Claim denied"}"#.utf8))
-      for admission: CoreJSON in [.object(["source_id": .string("source"), "occurrence_id": .string("id")]),
+      let other = CoreJSON.object(["admission": .object(["source_id": .string("source"), "occurrence_id": .string("id")])])
+      try require(!MacRunHistory.matches(other, attempt: failed), "source never overrides another occurrence")
+      var provisional = failed
+      provisional.occurrenceID = nil
+      try require(MacRunHistory.matches(other, attempt: provisional), "provisional source resolves on admission")
+      for admission: CoreJSON in [.object(["source_id": .string("source"), "occurrence_id": .string("occurrence")]),
                                   .object(["occurrence_id": .string("occurrence")])] {
         let pending = CoreJSON.object(["admission": admission, "claim_id": .string("start")])
         let reopened = MacRunHistory.parse(pending, attempts: [failed], order: [])
@@ -369,10 +375,14 @@
       try snapshot(window, model: model, name: "routines")
       F.scenario.save("active")
       try press(window, "routine.item." + F.id(3))
-      try await waitFor(window, "routine.active." + F.id(8), "claimed history")
-      try require(containsText(window, "No live step or prompt confirmation available."), "claim alone proves no prompt delivery")
+      try await waitFor(window, "routine.runs", "Runs navigation")
+      try press(window, "routine.runs")
+      try await waitFor(window, "routine.ledger." + F.id(8), "claimed history")
+      try require(containsText(window, "Outcome unconfirmed"), "claim alone proves no prompt delivery")
+      try require(find(window, "routine.select." + F.id(8)) == nil, "cannot hide uncertain work")
       F.scenario.save("ready")
       try await waitFor(window, "routine.run." + F.id(7), "individual history")
+      try press(window, "routine.overview")
       try await waitFor(window, "routine.testRun." + F.id(4), "test launch")
       await settle()
       try require(containsText(window, "No inputs required"), "zero input test requires no JSON")
@@ -382,12 +392,14 @@
       try snapshot(window, model: model, name: "confirmation")
       try press(window, "routine.confirmRun")
       try await waitFor(window, "routine.test.status", "visible launch status")
+      try press(window, "routine.runs")
       try await waitFor(window, "routine.ledger." + F.id(8), "completed test history")
       try press(window, "routine.ledger." + F.id(8))
       try await waitFor(window, "routine.step.choose", "step detail")
       try require(containsText(window, "Fixture output") && containsText(window, "Started ") &&
         containsText(window, "a · fixture"), "inputs, timing and output")
       let firstSource = F.execution.load()
+      try press(window, "routine.overview")
       F.scenario.save("rejected")
       try press(window, "routine.testRun." + F.id(4))
       try await waitFor(window, "routine.confirmRun", "second confirmation")
@@ -408,6 +420,36 @@
       try await waitFor(window, "routine.step.choose", "expanded history")
       await settle()
       try snapshot(window, model: model, name: "run-steps")
+      F.scenario.save("offlineHistory")
+      try press(window, "routine.refreshStatus")
+      try await waitFor(window, "routine.historyError", "offline status")
+      try require(find(window, "routine.ledger." + F.id(8)) != nil, "offline refresh preserves loaded history")
+      F.scenario.save("ready")
+      for id in [7, 8] { try press(window, "routine.select." + F.id(id)); await settle() }
+      try press(window, "routine.dismiss")
+      try await waitFor(window, "routine.undo", "bulk dismissal")
+      await settle()
+      try require(find(window, "routine.ledger." + F.id(8)) == nil &&
+        find(window, "routine.run." + F.id(7)) == nil, "both dismissed rows hidden")
+      F.scenario.save("lateFailure")
+      try press(window, "routine.refreshStatus")
+      try await waitFor(window, "routine.ledger." + F.id(8), "changed outcome resurfaces")
+      try require(find(window, "routine.run." + F.id(7)) == nil, "unrelated dismissal preserved")
+      F.scenario.save("ready")
+      try press(window, "routine.undo")
+      try press(window, "routine.refreshStatus")
+      await settle()
+      try await waitFor(window, "routine.select." + F.id(8), "restored batch")
+      try press(window, "routine.select." + F.id(8))
+      await settle()
+      try press(window, "routine.dismiss")
+      await settle()
+      try press(window, "routine.showDismissed")
+      try await waitFor(window, "routine.restore." + F.id(8), "show dismissed")
+      try press(window, "routine.restore." + F.id(8))
+      await settle()
+      try press(window, "routine.showDismissed")
+      try await waitFor(window, "routine.ledger." + F.id(8), "restored occurrence")
       try press(window, "routine.run." + F.id(7))
       try await waitFor(window, "routine.result", "step result")
       await settle()

@@ -122,6 +122,43 @@ private final class RoutineTransport: URLProtocol, @unchecked Sendable {
 private let prior = id()
 
 final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
+    func testLocalCleanupPreservesEvidenceAcrossRestart() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let boundary = [device, id()], source = id(), occurrence = id()
+        let journal = try AttemptJournal(root: root, boundary: boundary)
+        let answers = RoutineAnswers(directory: journal.directory)
+        try journal.begin(source)
+        try journal.update(source, "running", occurrence: occurrence)
+        try answers.save(.init(step: "one", partial: false, text: "only copy", data: nil), occurrence: occurrence)
+        try answers.mark(occurrence, .posted)
+        XCTAssertThrowsError(try journal.deleteCompletedAnswers(occurrence, isQueued: { false }))
+        try journal.update(source, "completed")
+        for state in [RoutineSyncStatus.pendingDelivery, .pendingSync, .deliveryStopped, .savedLocally] {
+            try answers.mark(occurrence, state)
+            XCTAssertThrowsError(try journal.deleteCompletedAnswers(occurrence, isQueued: { false }))
+        }
+        try answers.mark(occurrence, .privateResult)
+        for other in [[id(), boundary[1]], [device, id()]] {
+            XCTAssertThrowsError(try AttemptJournal(root: root, boundary: other).deleteCompletedAnswers(occurrence, isQueued: { false }))
+        }
+        XCTAssertEqual(try answers.load(occurrence).first?.text, "only copy")
+        XCTAssertThrowsError(try journal.deleteCompletedAnswers(occurrence, isQueued: { true }))
+        let message = id()
+        try answers.recordMessage(message, occurrence: occurrence)
+        let fd = open(journal.directory.appendingPathComponent(".execution").path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        XCTAssertThrowsError(try journal.deleteCompletedAnswers(occurrence, isQueued: { false }))
+        close(fd)
+        let before = try Data(contentsOf: journal.file(source))
+        try AttemptJournal(root: root, boundary: boundary).deleteCompletedAnswers(occurrence, isQueued: { false })
+        XCTAssertTrue(try answers.load(occurrence).isEmpty)
+        XCTAssertEqual(try answers.postedMessage(occurrence), message)
+        XCTAssertEqual(try answers.status(occurrence), .privateResult)
+        XCTAssertEqual(try Data(contentsOf: journal.file(source)), before)
+    }
+
     func testSignedDraftAndProposal() async throws {
         let identity = try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore())
         let cfg = URLSessionConfiguration.ephemeral
@@ -1546,6 +1583,9 @@ extension RoutineEngineTests {
             XCTAssertEqual(claims, 1)
             XCTAssertEqual(renewals, 0)
             XCTAssertEqual(messages.count, ["post", "expired"].contains(mode) ? 1 : 0)
+            if !messages.isEmpty {
+                XCTAssertEqual(try answers.postedMessage(occurrence), occurrence)
+            }
         }
     }
 

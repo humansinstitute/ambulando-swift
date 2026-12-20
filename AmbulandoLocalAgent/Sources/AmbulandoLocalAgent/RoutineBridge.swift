@@ -92,6 +92,8 @@ public struct RoutineLaunch: Codable, Sendable {
 }
 
 struct RoutineFrame: Codable {
+    var deleteAnswerBoundary: [String]?
+    var deleteAnswerOccurrence: String?
     var retryBoundary: [String]?
     var retryOccurrence: String?
     var scheduleKey: String?
@@ -200,6 +202,13 @@ extension LocalAgentRegistry {
 
     private func handleRoutine(_ frame: RoutineFrame, desktop: Bool, pipe: RoutinePipe) async throws -> Data {
         if desktop {
+            if let boundary = frame.deleteAnswerBoundary {
+                guard boundary.count == 8, let occurrence = frame.deleteAnswerOccurrence, isLowercaseUUID(occurrence)
+                else { throw RoutineError.writeUnconfirmed }
+                let journal = try AttemptJournal(root: AttemptJournal.root(), boundary: boundary)
+                try await DeliveryOutbox.shared.deleteAnswers(occurrence, journal: journal, store: secretStore)
+                return Data([1])
+            }
             if let boundary = frame.retryBoundary, let occurrence = frame.retryOccurrence {
                 let items = try await DeliveryOutbox.shared.pending(secretStore).filter {
                     let s = $0.scope
@@ -497,6 +506,11 @@ public enum AgentRoutineSetup {
         return try await withTaskCancellationHandler {
             try await worker.value
         } onCancel: { connection.cancel() }
+    }
+
+    public static func deleteCompletedAnswers(boundary: [String], occurrence: String) async throws {
+        guard try await exchange(.init(deleteAnswerBoundary: boundary, deleteAnswerOccurrence: occurrence)) == Data([1])
+        else { throw RoutineError.writeUnconfirmed }
     }
 
     public static func retryDelivery(boundary: [String], occurrence: String) async throws {

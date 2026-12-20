@@ -123,10 +123,11 @@ struct PendingDelivery: Codable, Sendable, Equatable {
         return .verified
     }
 
-    func deliver(_ ledger: RoutineLedger) async throws {
+    @discardableResult func deliver(_ ledger: RoutineLedger) async throws -> String {
         guard ledger.scope == scope, post != false else { throw RoutineError.unsupportedAuthority }
         guard let id = try await ledger.read(.deliver(occurrence))["message_id"] as? String, isLowercaseUUID(id)
         else { throw RoutineError.writeUnconfirmed }
+        return id
     }
 }
 
@@ -135,6 +136,15 @@ actor DeliveryOutbox {
     private let account = "routine-deliveries-v1"
     private let service = LocalAgentHostEngine.receiptService
     private var sending = [PendingDelivery]()
+
+    // Stay on the outbox actor from the final queue check through unlinking.
+    // No send or enqueue can interleave while the journal holds both locks.
+    func deleteAnswers(_ occurrence: String, journal: AttemptJournal, store: LocalAgentSecretStore) throws {
+        try journal.deleteCompletedAnswers(occurrence) {
+            try pending(store).contains { $0.occurrence == occurrence } ||
+                sending.contains { $0.occurrence == occurrence }
+        }
+    }
 
     func pending(_ store: LocalAgentSecretStore) throws -> [PendingDelivery] {
         guard let data = try store.read(service: service, account: account) else { return [] }
@@ -183,7 +193,11 @@ actor DeliveryOutbox {
                 let items = try pending(store).map { $0 == item ? locator : $0 }
                 try store.upsert(service: service, account: account, data: JSONEncoder().encode(items))
             }
-            do { try await item.deliver(ledger) }
+            do {
+                let message = try await item.deliver(ledger)
+                // Losing a local shortcut must never replay an accepted delivery.
+                try? answers?.recordMessage(message, occurrence: item.occurrence)
+            }
             catch {
                 if initial { return }
                 throw error
