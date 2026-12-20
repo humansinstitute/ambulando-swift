@@ -1182,6 +1182,17 @@ final class AppModel {
                 // Discovery is metadata-only; it never schedules content for a paused workspace.
                 if let discovery = connectionDiscovery(connection) {
                     await discovery.engine.resume()
+                    if isUnlocked, fixture == nil {
+                        Task.detached(priority:.background) {
+                            do {
+                                try await discovery.identity.requireSigner(npub:connection.signerNpub)
+                                let apps = try PersonalAppStore(connection:connection,sync:discovery)
+                                _ = try await apps.refresh()
+                            } catch {
+                                // The durable snapshot and pending operation remain available for the next refresh.
+                            }
+                        }
+                    }
                     await discovery.discover(connection, priority: force ? .visible : .background, force: force)
                 }
             }

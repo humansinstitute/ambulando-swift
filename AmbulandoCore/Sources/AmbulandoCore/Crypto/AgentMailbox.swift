@@ -101,7 +101,7 @@ public struct AccountAgent: Codable, Identifiable, Sendable {
     }
 }
 
-private struct AccountSigner: EventSigner {
+struct AccountSigner: EventSigner {
     let identity: IdentityService
     let owner: String
     func publicKeyHex() async throws -> String { owner }

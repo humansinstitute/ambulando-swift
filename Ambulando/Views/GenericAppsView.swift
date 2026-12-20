@@ -10,6 +10,7 @@ struct GenericAppsSection: View {
     var active = true
     var management = false
     var cards = false
+    var verified: (([Entry]) -> Void)?
     private var showsManagement: Bool { management }
     @Environment(\.scenePhase) private var scenePhase
     @State private var verifiedEntries: [String: Entry] = [:]
@@ -71,6 +72,7 @@ struct GenericAppsSection: View {
                 Text("Install an existing NStack HTML File. Apps use personal File pins; removing an app keeps its Files and history.").font(.amb(.caption)).foregroundStyle(.secondary)
             }
         }
+        .onChange(of:apps.map { $0.id + $0.binding.title },initial:true) { _,_ in verified?(apps) }
         .sheet(isPresented:$adding, onDismiss:{ refreshing += 1 }) { AddGenericNappletView(workspace:workspace,store:store) }
         .task(id: context.prefix(4).map { $0 } + [String(active), String(scenePhase == .active)]) {
             pins.stop()
@@ -149,7 +151,9 @@ struct AddGenericNappletView: View {
     @Environment(\.dismiss) private var dismiss
     let workspace: WorkspaceRecord
     let store: LocalStore
+    var onInstall: ((String,String) -> Void)?
     @State private var files = LiveQuery<[FileRecord]>(initial:[])
+    @FocusState private var linkFocused: Bool
     @State private var link = ""
     @State private var selected: String?
     @State private var candidate: FileRecord?
@@ -168,14 +172,18 @@ struct AddGenericNappletView: View {
                         ForEach(files.value) { file in Text(file.displayName).tag(file.id as String?) }
                     }
                     Text("This picker shows locally loaded Files and may be incomplete. You can also paste a File link.").font(.amb(.caption))
-                    TextField("File link or UUID",text:$link).textFieldStyle(.roundedBorder).accessibilityIdentifier("generic.file-link")
-                    Button("Verify File") { Task { await verify() } }.disabled(loading || requestedPin).accessibilityIdentifier("generic.verify")
+                    TextField("File link or UUID",text:$link).focused($linkFocused).textFieldStyle(.roundedBorder).accessibilityIdentifier("generic.file-link")
+                    Button("Verify File") { linkFocused = false; Task { await verify() } }.disabled(loading || requestedPin).accessibilityIdentifier("generic.verify")
                 }
                 if let candidate, let code {
                     Section("Review app") {
                         Text("\(code.binding.icon) \(code.binding.title)")
                         Text(code.binding.capability == "private-json-file" ? "Uses an existing personal JSON File. No data is created or rebound." : "Reads authorized workspace aggregates.").font(.amb(.caption))
                         Button("Install in Apps") {
+                            if let onInstall {
+                                onInstall(candidate.id,code.binding.title)
+                                return
+                            }
                             requestedPin = true
                             model.setPinned(true,type:.file,id:candidate.id,in:workspace)
                         }.disabled(requestedPin || !model.isUnlocked).accessibilityIdentifier("generic.install")
@@ -191,8 +199,8 @@ struct AddGenericNappletView: View {
                 if let failure { Text(failure).foregroundStyle(.red) }
                 if requestedPin, let notice = model.notice { Text(notice).font(.amb(.caption)) }
             }
-            .navigationTitle("Add napplet")
-            .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Close") { dismiss() } } }
+            .navigationTitle(onInstall == nil ? "Add napplet" : "Verify File")
+            .toolbar { ToolbarItem(placement:.cancellationAction) { if onInstall == nil { Button("Close") { dismiss() } } } }
             .task {
                 let c = model.connection?.id ?? ""
                 files.start(store:store,matches:{ $0.workspaceId == workspace.id && $0.table == .files }) {

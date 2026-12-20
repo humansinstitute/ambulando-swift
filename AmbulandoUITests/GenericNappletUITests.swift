@@ -39,7 +39,8 @@ import XCTest
             for _ in 0..<6 where !manage.isHittable { hub.swipeDown() }
             XCTAssertTrue(manage.isHittable)
             manage.tap()
-            XCTAssertTrue(app.buttons["generic.add"].waitForExistence(timeout:15)); app.buttons["generic.add"].tap()
+            XCTAssertTrue(app.buttons["library.add"].waitForExistence(timeout:15)); app.buttons["library.add"].tap()
+            app.buttons["From file"].tap()
             let input = app.textFields["generic.file-link"]; XCTAssertTrue(input.waitForExistence(timeout:10)); input.tap(); input.typeText(id)
             app.buttons["generic.verify"].tap(); XCTAssertTrue(app.buttons["generic.install"].waitForExistence(timeout:15)); app.buttons["generic.install"].tap()
             app.navigationBars["Manage apps"].buttons["Done"].tap()

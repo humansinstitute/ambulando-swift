@@ -39,7 +39,19 @@ extension MacThreadRegression {
         model.publicSites.revision += 1
         let manual = MacSiteListing(scope: scope)
         try model.updateSiteRow(manual, .edit(.init(name: "Manual agent", destination: "https://apps.example.invalid/agent")))
-        model.setDailyMetricsVisible(true, in: workspace)
+        guard let sync = model.sync else { throw Failure(description:"Missing sync") }
+        let library = try PersonalAppStore(connection:connection,sync:sync,root:fixture.directory)
+        let saved = try await library.cached()
+        try require(saved.entries.isEmpty,"fresh account has no imposed apps")
+        let wapp = try PersonalApp.make(kind:"wapp",ref:workspace.id.lowercased() + "/" + app.id,name:app.title,order:2)
+        let link = try PersonalApp.make(kind:"web",ref:"https://apps.example.invalid/agent",name:"Manual agent",order:3)
+        let site = try PersonalApp.make(kind:"nsite",ref:"https://inventory.ambulando/",name:"Stock",order:4)
+        let selected = try [
+            PersonalApp.make(kind:"builtin",ref:"goals",name:"Goals"),
+            PersonalApp.make(kind:"builtin",ref:"workspace-report",name:"Workspace Report",order:1),
+            wapp,link,site,PersonalApp.make(kind:"builtin",ref:"daily-metrics",name:"Daily Metrics",order:5)
+        ]
+        _ = try await library.edit(selected,replacing:saved)
         model.sidebarOpen = true
         await settle()
         try require(find(main, "section.toolbox") == nil, "no duplicate Toolbox strip control")
@@ -57,39 +69,28 @@ extension MacThreadRegression {
         for width: CGFloat in [390, 1100] {
             let start = ProcessInfo.processInfo.systemUptime
             await mount(width)
-            let id = "wapp.\(app.title)"
+            let id = "library." + wapp.id
             try require(find(window, id) != nil, "cached WApp visible offline")
             try require(!containsText(window, "Other account app"), "account-scoped WApp projection")
-            guard let report = find(window, "apps.workspace-report"), let goals = find(window, "apps.goals") else { throw Failure(description: "built-in cards") }
+            guard let report = find(window, "library.builtin:workspace-report"), let goals = find(window, "library.builtin:goals") else { throw Failure(description: "built-in cards") }
             let reportFrame = frame(of: report), goalsFrame = frame(of: goals)
             try require(reportFrame.width > 200 && reportFrame.width < width, "bounded adaptive card width")
             try require(width < 500 ? abs(reportFrame.minX - goalsFrame.minX) < 2 : abs(reportFrame.minY - goalsFrame.minY) < 2, "one narrow column, multiple wide columns")
             try press(window, id)
             try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/cached", "existing browser launch")
             try require(find(window, "apps.agent.\(connection.signerNpub)") == nil, "no automatic agent launcher")
-            try press(window, "apps.site." + manual.id)
+            try press(window, "library." + link.id)
             try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/agent", "explicit agent browser launch")
-            try press(window, "apps.workspace-report")
+            try press(window, "library.builtin:workspace-report")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .workspaceReport), "direct native report host")
             model.toolboxPath = []
             await settle()
-            // The built-in Screening Room is a pilot fallback: hidden unless its device test flag is on.
-            let legacy = UserDefaults.standard.bool(forKey: AppModel.legacyScreeningPreference)
-            UserDefaults.standard.set(false, forKey: AppModel.legacyScreeningPreference)
-            await settle()
-            try require(find(window, "apps.screening-room") == nil, "built-in Screening Room hidden by default")
-            UserDefaults.standard.set(true, forKey: AppModel.legacyScreeningPreference)
-            await settle()
-            try press(window, "apps.screening-room")
-            try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .screeningRoom), "direct Screening Room route")
-            model.toolboxPath = []
-            UserDefaults.standard.set(legacy, forKey: AppModel.legacyScreeningPreference)
-            await settle()
-            try press(window, "apps.daily-tracker")
+            try require(find(window,"apps.screening-room") == nil,"no automatic fallback")
+            try press(window, "library.builtin:daily-metrics")
             try require(model.toolboxPath.last == .webContent(workspaceId: workspace.id, source: .dailyMetrics), "direct native metrics host")
             model.toolboxPath = []
             await settle()
-            try press(window, "apps.goals")
+            try press(window, "library.builtin:goals")
             try require(model.deckPath.last == .workspaceGoals(workspaceId: workspace.id), "existing Goals route")
             model.mode = .toolbox
             await settle()
@@ -105,38 +106,34 @@ extension MacThreadRegression {
         guard let installed = model.siteRows.first(where: { $0.id == pin.id }) else { throw Failure(description: "Inventory listing") }
         try model.updateSiteRow(installed, .edit(.init(name: "Stock", destination: "https://inventory.ambulando", detail: "Inventory")))
         await settle()
-        try press(window, "apps.site." + pin.id)
+        try press(window, "library." + site.id)
         for _ in 0..<60 where model.browser.selected?.viewer == nil { try await Task.sleep(for: .milliseconds(100)) }
         try require(model.browser.selected?.viewer?.site.id == pin.id, "edited Inventory opens verified viewer")
-        guard let link = model.siteRows.first(where: { $0.id == manual.id }) else { throw Failure(description: "manual listing") }
-        try model.updateSiteRow(link, .edit(.init(name: "Updated", destination: "https://apps.example.invalid/changed")))
-        await settle()
-        try press(window, "apps.site." + manual.id)
+        var edited = link
+        edited.overrides["destination"] = "https://apps.example.invalid/changed"
+        let previous = try await library.cached()
+        _ = try await library.edit(previous.entries.map { $0.id == link.id ? edited : $0 },replacing:previous)
+        await mount(1100)
+        try press(window, "library." + link.id)
         try require(model.browser.selected?.launchURL?.absoluteString == "https://apps.example.invalid/changed", "updated destination")
-        guard let staleCard = find(window, "wapp.\(app.title)") else { throw Failure(description: "cached card before lock") }
+        guard let staleCard = find(window, "library." + wapp.id) else { throw Failure(description: "cached card before lock") }
         try press(window, "apps.manage"); await settle()
         guard let management = window.attachedSheet else { throw Failure(description: "Manage apps opens a sheet") }
-        try require(find(management, "generic.add") != nil, "Manage apps exposes existing File installation")
-        try require(find(management, "apps.agent.\(connection.signerNpub)") == nil, "no automatic agent in management")
-        try require(find(management, "listing.edit." + manual.id) != nil, "manual agent editable")
-        try press(management, "listing.edit." + pin.id); await settle()
-        guard let siteEditor = management.attachedSheet else { throw Failure(description: "Inventory editor") }
-        try require(find(siteEditor, "listing.save") != nil, "Inventory uses listing editor")
-        try press(siteEditor, "listing.cancel"); await settle()
-        try press(management, "listing.archive." + pin.id); await settle()
-        try press(management, "listing.restore." + pin.id); await settle()
-        for action in ["edit", "archive", "delete"] {
-            try require(find(management, "listing.\(action).\(app.id)") != nil, "Web listing exposes \(action)")
+        try require(find(management,"library.add") != nil,"management exposes Add app")
+        try require(find(management,"apps.agent." + connection.signerNpub) == nil,"no automatic agent in management")
+        for item in [link,site,wapp] {
+            try press(management,"library.edit." + item.id)
+            await settle()
+            guard let editor = management.attachedSheet else { throw Failure(description:"Shared editor") }
+            try require(find(editor,"library.save") != nil,"editable listing")
+            try press(editor,"library.cancel")
+            await settle()
         }
-        try press(management, "listing.edit.\(app.id)"); await settle()
-        guard let editor = management.attachedSheet else { throw Failure(description: "Listing editor opens") }
-        try require(find(editor, "listing.save") != nil, "Listing editor offers save")
-        try press(editor, "listing.cancel"); await settle()
         let unchanged = try await store.reader.personalWapp(connectionId: connection.id, workspaceId: workspace.id, id: app.id)
         try require(unchanged == app && management.attachedSheet == nil, "Cancel leaves the listing intact")
         await model.lock(); await settle()
         try require(window.attachedSheet == nil, "lock closes management sheet")
-        try require(find(window, "wapp.\(app.title)") == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")
+        try require(find(window, "library." + wapp.id) == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")
         let browserCount = model.browser.tabs.count
         let selector = NSSelectorFromString("accessibilityPerformPress")
         typealias PressAction = @convention(c) (AnyObject, Selector) -> Bool

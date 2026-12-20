@@ -6,16 +6,47 @@ no longer has a second Toolbox button. Deck welcome retains its greeting/context
 the former launcher stacks are gone. Solo and
 other agent navigation remain available.
 
-The Apps surface uses adaptive named cards for the existing personal WApps,
-NSites, manual links, Goals, Workspace Report, Daily Metrics,
-workspace-installed Napplets, generic File pins and v3 runtime installations.
-WApps retain their stored logo candidates and HTTPS browser launch policy. File/v3 apps retain verified manifest icons
-and their native host paths. Equal names or URLs do not establish duplicate identity.
-Daily Metrics keeps its existing visibility/order preference and direct links.
+## Personal Apps on Mac and iPhone
 
-Manage apps opens the existing management controls, including File installation,
-runtime reconnect and built-in placement. WApp creation and installed bundle
-publication retain their existing web/agent ownership.
+The grid shows active entries from the signed-in user's personal library.
+Manage apps lets the owner search, edit, reorder, archive, restore and remove
+entries. Removal keeps a tombstone. It leaves the original installation,
+underlying Files, pins and workspace data alone. Only Add can bring a removed
+entry back. Published thumbnail images are public, even if the library is private.
+
+Use Add app to choose a built-in, review existing workspace sources, add a
+link or verify an existing File. An offer grants no local authority. The source
+workspace and its existing host still control access. A private site with no
+verified portable identity stays in the original installation manager.
+Keep ambiguous customizations available for review.
+
+The local SQLite snapshot and pending operation share a single transaction,
+scoped to HTTPS origin and owner. The Apps surface reads that snapshot first.
+SyncEngine runs the account-private read and write operations. Sign the exact
+URL and body with the owner key and seal the library with NIP-44 v2 to self.
+Keep the operation UUID on uncertain delivery. On divergence, retain both
+versions for explicit review. Never send a partial document or truncate entries
+to fit the 65,535-byte limit.
+
+Workspace curation uses the existing org-data catalogue and effective server
+capabilities. Only publish shareable information. Membership and read access
+are required to discover offers. E1 curation stays disabled. A withdrawal leaves
+personal entries intact.
+
+Marketplace approval is per release. The bundled catalogue starts empty.
+A reviewed client update must supply both catalogue bytes and their trusted
+digest. Never take a pin from a workspace offer. The native reader verifies
+the exact version, commit, path and SHA-256 and rejects permissions. It renders
+the approved static HTML subset as inert text. Updates require a new choice.
+
+The synthetic vectors in AmbulandoCoreTests/Fixtures/unified-app*.json come
+from NStack examples/unified-apps. Run the focused checks from AmbulandoCore
+with `swift test --filter PersonalApps`.
+
+## Earlier installation and listing behavior
+
+The following notes describe the original source-specific controls. Their
+listing operations are separate from personal library management.
 
 ## Manage sites on Mac
 
