@@ -158,10 +158,10 @@ final class RemoteAgentProvisioningTests: XCTestCase {
     }
 
     func testUsableModelsComeOnlyFromInstalledRunnersAndTheManagedCatalogue() {
-        XCTAssertEqual(MachineModels.usable(installed: [.codex, .claudeCode], piAvailable: true, catalogue: ["gpt-oss-120b", "bad id", "x:default", "gpt-oss-120b"]),
-                       ["claude_code:default", "codex:default", "gpt-oss-120b"])
+        XCTAssertEqual(MachineModels.usable(installed: [.codex, .claudeCode], piAvailable: true, catalogue: ["gpt-oss-120b", "bad id", "gpt-oss-120b"]),
+                       ["claude_code", "codex", "pi/gpt-oss-120b"])
         XCTAssertEqual(MachineModels.usable(installed: [], piAvailable: false, catalogue: ["gpt-oss-120b"]), [], "no Pi runtime, no managed models")
-        XCTAssertEqual(MachineModels.usable(installed: [.claudeCode], piAvailable: true, catalogue: (0..<200).map { "m\($0)" }).count, 64)
+        XCTAssertEqual(MachineModels.usable(installed: [.claudeCode], piAvailable: true, catalogue: (0..<300).map { "m\($0)" }).count, 256)
     }
 
     func testModelReportIsMachineSignedOverTheExactIntent() throws {
@@ -171,14 +171,14 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         let report = WorkspaceModelReport(origin: "https://nstack.example.invalid", service: service,
                                           workspace: "2e5caefd-dd65-45d2-b747-ee874e8e5fc9", app: appNpub,
                                           binding: "44444444-4444-4444-8444-444444444444", manifest: RoutineTool.digest, catalogue: [])
-        let request = try machine.modelRequest(report, modelIds: ["claude_code:default"])
+        let request = try machine.modelRequest(report, modelIds: ["claude_code"])
         XCTAssertEqual(request.url?.absoluteString,
                        "https://nstack.example.invalid/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/\(appNpub)/execution/device")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
         let intent = try XCTUnwrap(body["intent"] as? [String: Any])
         XCTAssertEqual(intent["path"] as? String, "models")
-        XCTAssertEqual((intent["body"] as? [String: Any])?["model_ids"] as? [String], ["claude_code:default"])
+        XCTAssertEqual((intent["body"] as? [String: Any])?["model_ids"] as? [String], ["claude_code"])
         XCTAssertEqual(intent["manifest_sha256"] as? String, RoutineTool.digest)
         XCTAssertEqual((intent["nonce"] as? String)?.count, 64)
         let proof = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: body["proof"]!))

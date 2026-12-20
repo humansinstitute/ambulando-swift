@@ -71,7 +71,7 @@ final class DeviceManifestTests: XCTestCase {
         let key = DeviceManifest.key(origin: report.origin, workspace: report.workspace, app: report.app)
         func send() async throws -> Data {
             try await client.deviceSend(key, preferring: report.manifest, current: { true }) {
-                try machine.modelRequest(report, modelIds: ["claude_code:default"], manifest: $0)
+                try machine.modelRequest(report, modelIds: ["claude_code"], manifest: $0)
             }
         }
 

@@ -7,7 +7,7 @@ enum RoutineTool: String, CaseIterable {
 
     static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
     /// Ambulando App Data v7 (agent definitions over v6). Every v6 Routine table is unchanged; the Routine read profile stays 6.
-    static let agentsDigest = "387af586c9e9b8edbb3ff2208618cc7291920cefdec8f71a2f030c92713bff92"
+    static let agentsDigest = "2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9"
     /// Reviewed Ambulando manifests this host may name in device-signed requests. A successor is added only with its
     /// reviewed canonical digest; v6 stays accepted.
     static let acceptedDigests: Set<String> = [digest, agentsDigest]

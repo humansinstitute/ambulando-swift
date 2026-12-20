@@ -19,17 +19,19 @@ public struct WorkspaceModelReport: Codable, Sendable, Equatable {
 }
 
 enum MachineModels {
-    static let limit = 64
+    /// NStack's machine record: up to 256 identifiers of at most 128 characters.
+    static let limit = 256
 
     static func valid(_ id: String) -> Bool {
         id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._:\/@+\-]{0,127}/) != nil
     }
 
-    /// Installed CLI harnesses contribute only their own default (they accept no model selection here). Managed relay models
-    /// need the bundled Pi runtime. Nothing is installed or assumed; an empty list means nothing is usable.
+    /// Harness-qualified identifiers (storage 7 contract): a bare `<harness>` when that harness CLI only supports its own
+    /// default (the CLI adapters pass no model), and `pi/<model>` for each managed relay model the bundled Pi runtime can
+    /// use now. Nothing is installed or assumed and there is no built-in catalogue; an empty list means nothing is usable.
     static func usable(installed: [BYOCLIKind], piAvailable: Bool, catalogue: [String]) -> [String] {
-        let defaults = Set(installed.map { $0.rawValue + ":default" }).sorted()
-        let managed = piAvailable ? Set(catalogue.filter { valid($0) && !$0.hasSuffix(":default") }).sorted() : []
+        let defaults = Set(installed.map(\.rawValue)).sorted()
+        let managed = piAvailable ? Set(catalogue.map { "pi/" + $0 }.filter(valid)).sorted() : []
         return Array((defaults + managed).prefix(limit))
     }
 }
