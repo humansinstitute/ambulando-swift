@@ -1,5 +1,5 @@
 {
-  "contract": "ambulando-agents-r3 draft 5 (frozen schema) with C1 rules",
+  "contract": "ambulando-agents-r3 draft 5 (frozen schema), C1 rules, selection draft 3",
   "expands_access": [
     {
       "name": "same settings",
@@ -363,6 +363,2814 @@
       "name": "no machines",
       "devices": [],
       "ready": true
+    }
+  ],
+  "selection": [
+    {
+      "name": "empty",
+      "note": "no rows: nothing requested, the first edition is revision 1 with no base",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [],
+      "expected": {
+        "edition": "",
+        "path": [],
+        "rejected": [],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "",
+        "next": {
+          "base_edition_id": "",
+          "revision_no": 1
+        }
+      }
+    },
+    {
+      "name": "max-int untrusted",
+      "note": "unauthorised rows at the maximum integer and at the valid next number reserve nothing",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a5555555-5555-4555-8555-555555555555",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a5555555-5555-4555-8555-555555555555",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b4444444-4444-4444-8444-444444444444",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:05Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b4444444-4444-4444-8444-444444444444",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b4444444-4444-4444-8444-444444444444"
+        ],
+        "rejected": [
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "conflicts": [],
+        "ignored": [
+          "b1111111-1111-4111-8111-111111111111",
+          "b3333333-3333-4333-8333-333333333333"
+        ],
+        "baseline": "b4444444-4444-4444-8444-444444444444",
+        "next": {
+          "base_edition_id": "b4444444-4444-4444-8444-444444444444",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "max-int base chain",
+      "note": "a chain grown from an ignored maximum-integer row stays ignored",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b0000000-0000-4000-8000-000000000000",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000"
+        ],
+        "rejected": [],
+        "conflicts": [],
+        "ignored": [
+          "b1111111-1111-4111-8111-111111111111",
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "baseline": "b0000000-0000-4000-8000-000000000000",
+        "next": {
+          "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+          "revision_no": 2
+        }
+      }
+    },
+    {
+      "name": "revoke after applied",
+      "note": "revocation keeps the applied delegate edition and rejects its pending child; nothing rolls back",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [],
+      "applied_edition_id": "b1111111-1111-4111-8111-111111111111",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b1111111-1111-4111-8111-111111111111",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b1111111-1111-4111-8111-111111111111"
+        ],
+        "rejected": [
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "b1111111-1111-4111-8111-111111111111",
+        "next": {
+          "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "revoked grantee max-int",
+      "note": "a grantee squats the maximum revision while authorised, then is revoked: the applied edit stays, the squat reserves nothing and the owner continues from the chain head",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [],
+      "applied_edition_id": "b1111111-1111-4111-8111-111111111111",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b4444444-4444-4444-8444-444444444444",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:05Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b5555555-5555-4555-8555-555555555555",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:06Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b4444444-4444-4444-8444-444444444444",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b1111111-1111-4111-8111-111111111111",
+          "b4444444-4444-4444-8444-444444444444"
+        ],
+        "rejected": [
+          "b3333333-3333-4333-8333-333333333333"
+        ],
+        "conflicts": [],
+        "ignored": [
+          "b2222222-2222-4222-8222-222222222222",
+          "b5555555-5555-4555-8555-555555555555"
+        ],
+        "baseline": "b4444444-4444-4444-8444-444444444444",
+        "next": {
+          "base_edition_id": "b4444444-4444-4444-8444-444444444444",
+          "revision_no": 4
+        }
+      }
+    },
+    {
+      "name": "revoke before applied",
+      "note": "a revoked delegate edition that was never applied is rejected; the owner chain stands",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b0000000-0000-4000-8000-000000000000",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000"
+        ],
+        "rejected": [
+          "b1111111-1111-4111-8111-111111111111"
+        ],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "b0000000-0000-4000-8000-000000000000",
+        "next": {
+          "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+          "revision_no": 2
+        }
+      }
+    },
+    {
+      "name": "stale sibling",
+      "note": "two authorised edits on the same base: owner over delegate; the loser is a surfaced conflict and its child is stale",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b2222222-2222-4222-8222-222222222222",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "rejected": [],
+        "conflicts": [
+          {
+            "id": "b1111111-1111-4111-8111-111111111111",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "winner_id": "b2222222-2222-4222-8222-222222222222"
+          }
+        ],
+        "ignored": [
+          "b3333333-3333-4333-8333-333333333333"
+        ],
+        "baseline": "b2222222-2222-4222-8222-222222222222",
+        "next": {
+          "base_edition_id": "b2222222-2222-4222-8222-222222222222",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "stale base",
+      "note": "an edit whose base is an older chain edition conflicts with the existing child; a wrong number is ignored",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b4444444-4444-4444-8444-444444444444",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:05Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 4,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b2222222-2222-4222-8222-222222222222",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b1111111-1111-4111-8111-111111111111",
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "rejected": [],
+        "conflicts": [
+          {
+            "id": "b3333333-3333-4333-8333-333333333333",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "winner_id": "b1111111-1111-4111-8111-111111111111"
+          }
+        ],
+        "ignored": [
+          "b4444444-4444-4444-8444-444444444444"
+        ],
+        "baseline": "b2222222-2222-4222-8222-222222222222",
+        "next": {
+          "base_edition_id": "b2222222-2222-4222-8222-222222222222",
+          "revision_no": 4
+        }
+      }
+    },
+    {
+      "name": "applied sibling wins",
+      "note": "the applied path outranks an earlier owner sibling",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "b2222222-2222-4222-8222-222222222222",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b2222222-2222-4222-8222-222222222222",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "rejected": [],
+        "conflicts": [
+          {
+            "id": "b1111111-1111-4111-8111-111111111111",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "winner_id": "b2222222-2222-4222-8222-222222222222"
+          }
+        ],
+        "ignored": [],
+        "baseline": "b2222222-2222-4222-8222-222222222222",
+        "next": {
+          "base_edition_id": "b2222222-2222-4222-8222-222222222222",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "equal authority siblings",
+      "note": "same authority: the earliest server time wins",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b1111111-1111-4111-8111-111111111111",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b1111111-1111-4111-8111-111111111111"
+        ],
+        "rejected": [],
+        "conflicts": [
+          {
+            "id": "b2222222-2222-4222-8222-222222222222",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "winner_id": "b1111111-1111-4111-8111-111111111111"
+          }
+        ],
+        "ignored": [],
+        "baseline": "b0000000-0000-4000-8000-000000000000",
+        "next": {
+          "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "foreign and invalid rows",
+      "note": "rows of another owner and rows failing the consumer checks are dropped before selection",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a4444444-4444-4444-8444-444444444444",
+          "created_by_actor_id": "a4444444-4444-4444-8444-444444444444",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "NPUB10XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQPKGE6D"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/a/../b",
+                "mode": "read_only"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b0000000-0000-4000-8000-000000000000",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000"
+        ],
+        "rejected": [],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "b0000000-0000-4000-8000-000000000000",
+        "next": {
+          "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+          "revision_no": 2
+        }
+      }
+    },
+    {
+      "name": "edit must keep binding",
+      "note": "an edit naming another binding does not follow the root",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "b3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b0000000-0000-4000-8000-000000000000",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000"
+        ],
+        "rejected": [],
+        "conflicts": [],
+        "ignored": [
+          "b1111111-1111-4111-8111-111111111111"
+        ],
+        "baseline": "b0000000-0000-4000-8000-000000000000",
+        "next": {
+          "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+          "revision_no": 2
+        }
+      }
+    },
+    {
+      "name": "delegate promote",
+      "note": "promote is owner-only: a delegate promote is rejected, the owner promote follows the backup",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "backup",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "promote",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "promote",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b2222222-2222-4222-8222-222222222222",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b2222222-2222-4222-8222-222222222222"
+        ],
+        "rejected": [
+          "b1111111-1111-4111-8111-111111111111"
+        ],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "b2222222-2222-4222-8222-222222222222",
+        "next": {
+          "base_edition_id": "b2222222-2222-4222-8222-222222222222",
+          "revision_no": 3
+        }
+      }
+    },
+    {
+      "name": "backup only",
+      "note": "a passive backup is never requested, but the next writer extends it",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "applied_edition_id": "",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "backup",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000"
+        ],
+        "rejected": [],
+        "conflicts": [],
+        "ignored": [],
+        "baseline": "",
+        "next": {
+          "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+          "revision_no": 2
+        }
+      }
+    }
+  ],
+  "status_selection": [
+    {
+      "name": "forged status",
+      "note": "only the newest owner-written row in the owner scope counts; delegate, stranger, foreign-owner and mismatched rows never do",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "rows": [
+        {
+          "id": "c0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:01:01Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "",
+            "applied_revision_no": 0,
+            "state": "awaiting_local_approval",
+            "reason": "",
+            "agent_npub": ""
+          }
+        },
+        {
+          "id": "c1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:01:02Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        },
+        {
+          "id": "c2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a5555555-5555-4555-8555-555555555555",
+          "created_at": "2026-12-20T00:01:03Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        },
+        {
+          "id": "c3333333-3333-4333-8333-333333333333",
+          "owner_id": "a4444444-4444-4444-8444-444444444444",
+          "created_by_actor_id": "a4444444-4444-4444-8444-444444444444",
+          "created_at": "2026-12-20T00:01:04Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        },
+        {
+          "id": "c4444444-4444-4444-8444-444444444444",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:01:05Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "b9999999-9999-4999-8999-999999999999",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        }
+      ],
+      "expected": "c0000000-0000-4000-8000-000000000000"
+    },
+    {
+      "name": "no owner status",
+      "note": "forged rows alone show no status",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "rows": [
+        {
+          "id": "c1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:01:06Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        },
+        {
+          "id": "c2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a5555555-5555-4555-8555-555555555555",
+          "created_at": "2026-12-20T00:01:07Z",
+          "agent_id": "a1111111-1111-4111-8111-111111111111",
+          "payload": {
+            "schema": "ambulando.agent-status.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "requested_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "requested_revision_no": 1,
+            "applied_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "applied_revision_no": 1,
+            "state": "applied",
+            "reason": "",
+            "agent_npub": ""
+          }
+        }
+      ],
+      "expected": ""
+    }
+  ],
+  "access_rules": [
+    {
+      "name": "trailing and repeated slashes are the same folder",
+      "applied": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "//a/",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": false
+    },
+    {
+      "name": "sub-folder of an applied folder is a new folder",
+      "applied": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a/b",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": true
+    },
+    {
+      "name": "parent of an applied folder is a new folder",
+      "applied": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a/b",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": true
+    },
+    {
+      "name": "read_only to read_write after normalisation",
+      "applied": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a/b/",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a//b",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": true
+    },
+    {
+      "name": "folders are case-sensitive",
+      "applied": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/A",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": true
+    },
+    {
+      "name": "reordered instructors are not new",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d",
+          "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd",
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": false
+    },
+    {
+      "name": "removing an instructor is not an expansion",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d",
+          "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd"
+        ]
+      },
+      "expected": false
+    },
+    {
+      "name": "replacing an instructor is an expansion",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub1ccz8l9zpa47k6vz9gphftsrumpw80rjt3nhnefat4symjhrsnmjs38mnyd"
+        ]
+      },
+      "expected": true
+    },
+    {
+      "name": "dot-dot component is invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a/../b",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "relative path is invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "a",
+            "mode": "read_only"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "duplicate folders after normalisation are invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [
+          {
+            "path": "/a",
+            "mode": "read_only"
+          },
+          {
+            "path": "/a/",
+            "mode": "read_write"
+          }
+        ],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "uppercase instructor npub is invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "NPUB10XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQPKGE6D"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "instructor with a non-bech32 character is invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6b"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "truncated instructor npub is invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6"
+        ]
+      },
+      "expected": "invalid"
+    },
+    {
+      "name": "duplicate instructors are invalid",
+      "applied": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "next": {
+        "internet": "off",
+        "folders": [],
+        "instructors": [
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d",
+          "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+        ]
+      },
+      "expected": "invalid"
+    }
+  ],
+  "delegates": [
+    {
+      "name": "current member with a live owner grant",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777",
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        }
+      ],
+      "expected": [
+        "a6666666-6666-4666-8666-666666666666"
+      ]
+    },
+    {
+      "name": "removed member keeps no active grant",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "member set missing",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": null,
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        }
+      ],
+      "expected": "error"
+    },
+    {
+      "name": "grant from anyone but the owner",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777",
+        "a6666666-6666-4666-8666-666666666666",
+        "a5555555-5555-4555-8555-555555555555"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a5555555-5555-4555-8555-555555555555",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "read-only grant",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777",
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": false,
+          "deleted_at": null
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "tombstoned grant",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777",
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": "2026-12-20T00:00:00Z"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "only current members of several grantees",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "members": [
+        "a7777777-7777-4777-8777-777777777777",
+        "a6666666-6666-4666-8666-666666666666"
+      ],
+      "grants": [
+        {
+          "id": "d0000000-0000-4000-8000-000000000000",
+          "grantee_id": "a6666666-6666-4666-8666-666666666666",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        },
+        {
+          "id": "d1111111-1111-4111-8111-111111111111",
+          "grantee_id": "a5555555-5555-4555-8555-555555555555",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "can_read": true,
+          "can_write": true,
+          "deleted_at": null
+        }
+      ],
+      "expected": [
+        "a6666666-6666-4666-8666-666666666666"
+      ]
+    }
+  ],
+  "consent_dedup": [
+    {
+      "name": "equal consents keep the earliest",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:03Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f2222222-2222-4222-8222-222222222222",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "equal time keeps the lower id",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f2222222-2222-4222-8222-222222222222",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:01Z"
+        }
+      ],
+      "expected": [
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different channel_id is a different assignment",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e9999999-9999-4999-8999-999999999999",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different routine_id is a different assignment",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e9999999-9999-4999-8999-999999999999",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different version_id is a different assignment",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e9999999-9999-4999-8999-999999999999",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different decision_id is a different assignment",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e9999999-9999-4999-8999-999999999999",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different binding_id is a different assignment",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "e9999999-9999-4999-8999-999999999999",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different payload_sha256 is a different edition",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different author is kept",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
+    },
+    {
+      "name": "different owner is kept",
+      "consents": [
+        {
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f0000000-0000-4000-8000-000000000000",
+          "created_at": "2026-12-20T00:02:01Z"
+        },
+        {
+          "owner_id": "a4444444-4444-4444-8444-444444444444",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "channel_id": "e0000000-0000-4000-8000-000000000000",
+          "routine_id": "e1111111-1111-4111-8111-111111111111",
+          "version_id": "e2222222-2222-4222-8222-222222222222",
+          "decision_id": "e3333333-3333-4333-8333-333333333333",
+          "binding_id": "a3333333-3333-4333-8333-333333333333",
+          "payload_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "id": "f1111111-1111-4111-8111-111111111111",
+          "created_at": "2026-12-20T00:02:02Z"
+        }
+      ],
+      "expected": [
+        "f0000000-0000-4000-8000-000000000000",
+        "f1111111-1111-4111-8111-111111111111"
+      ]
     }
   ]
 }

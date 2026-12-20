@@ -387,6 +387,10 @@ extension NStackSchemaTests {
                 XCTFail("the stub refuses staging")
             } catch let failure as RoutinesSchema.Failure {
                 XCTAssertEqual(failure.code == "machines_not_ready", !ready)
+                if !ready {
+                    XCTAssertEqual(failure.waiting, ["Mini"], "names the machine that has not reported")
+                    XCTAssertTrue(failure.errorDescription?.contains("Still waiting for: Mini") == true)
+                }
             }
             XCTAssertEqual(manifestWrites.lock.withLock { manifestWrites.n } > 0, ready, ready ? "staging proceeds" : "nothing is staged")
         }

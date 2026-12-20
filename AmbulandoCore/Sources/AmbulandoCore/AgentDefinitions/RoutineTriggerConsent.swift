@@ -89,10 +89,18 @@ public struct RoutineTriggerConsent: Sendable, Equatable {
 
     /// `dedupeConsents`: one consent per owner, author and exact pins, the earliest by server time then id.
     public static func dedupe(_ consents: [RoutineTriggerConsent]) -> [RoutineTriggerConsent] {
-        var seen = Set<String>(), result: [RoutineTriggerConsent] = []
-        for c in consents.sorted(by: { $0.meta.createdAt != $1.meta.createdAt ? $0.meta.createdAt < $1.meta.createdAt : $0.id < $1.id }) {
-            let p = c.pins
-            let key = [c.meta.ownerId, c.meta.creatorActorId, p.channelId, p.routineId, p.versionId, p.decisionId, p.bindingId,
+        dedupe(consents, meta: \.meta, pins: \.pins)
+    }
+
+    /// The same rule over any consent-shaped value (the shared `consent_dedup` vectors carry no signed proof).
+    static func dedupe<T>(_ consents: [T], meta: (T) -> AgentRowMeta, pins: (T) -> Pins) -> [T] {
+        var seen = Set<String>(), result: [T] = []
+        for c in consents.sorted(by: { a, b in
+            let (x, y) = (meta(a), meta(b))
+            return x.createdAt != y.createdAt ? x.createdAt < y.createdAt : x.id < y.id
+        }) {
+            let (m, p) = (meta(c), pins(c))
+            let key = [m.ownerId, m.creatorActorId, p.channelId, p.routineId, p.versionId, p.decisionId, p.bindingId,
                        p.payloadSha256].joined(separator: "|")
             if seen.insert(key).inserted { result.append(c) }
         }

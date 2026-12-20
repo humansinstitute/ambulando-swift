@@ -70,8 +70,9 @@ final class AgentDefinitionsTests: XCTestCase {
         }
         let (o, r, v, x, w) = (Self.id(1), Self.id(2), Self.id(3), Self.id(4), Self.id(5))
         let grants = [grant(r, by: o), grant(v, by: o, write: false), grant(x, by: w)]
-        let delegates = AgentDefinitions.ownerDelegates(grants, ownerActorId: o)
+        let delegates = AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: [o, r, v, x, w])
         XCTAssertEqual(delegates, [r])
+        XCTAssertTrue(AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: nil).isEmpty, "no member set: nobody (fail closed)")
         XCTAssertTrue(AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: [o]).isEmpty, "a grantee who left is no delegate")
         XCTAssertEqual(AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: [o, r]), [r])
         XCTAssertEqual(AgentDefinitions.authorAuthority(o, ownerActorId: o, delegates: delegates), .owner)
@@ -104,7 +105,11 @@ final class AgentDefinitionsTests: XCTestCase {
         let ownerEdit = try row(9, edit(2, base: 1) { $0.name = "Owner" })
         let result = walk([root] + squat + [ownerEdit])
         XCTAssertEqual(result.edition, ownerEdit, "the delegate's earlier revision 2 loses to the owner's later sibling")
-        XCTAssertEqual(Set(result.ignored), [Self.id(5), Self.id(6), Self.id(7)])
+        XCTAssertEqual(Set(result.ignored), [Self.id(6), Self.id(7)], "wrong numbers, including max-int, reserve nothing")
+        XCTAssertEqual(result.conflicts, [.init(id: Self.id(5), baseEditionId: Self.id(1), winnerId: Self.id(9))],
+                       "the authorised stale sibling is surfaced as superseded")
+        XCTAssertEqual(result.next.baseEditionId, Self.id(9))
+        XCTAssertEqual(result.next.revisionNo, 3)
         let next = try row(8, edit(3, base: 9))
         XCTAssertEqual(walk([root] + squat + [ownerEdit, next], "", revoked).edition, next)
     }
@@ -265,5 +270,111 @@ final class AgentDefinitionsTests: XCTestCase {
         other = fields
         other["deleted_at"] = .string("2026-12-20T00:00:00Z")
         XCTAssertThrowsError(try AgentEdition(row: .object(other)), "tombstoned")
+    }
+
+    // MARK: - Shared vectors (sol 5abfb86 `vectors.json`, SHA-256 5a1c7a5d…): every key is mandatory
+
+    func testFixtureIsTheFrozenSharedVectorFile() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/AgentDefinitions/agents-r3-vectors.json")
+        XCTAssertEqual(SHA256Hex.of(try Data(contentsOf: url)), "5a1c7a5d64e2b13187270d8fbe6a5d7934df3dc8dfe95df210bdb78db413b74a")
+        for key in ["expands_access", "access_rules", "selection", "status_selection", "delegates", "consent_dedup", "model_usable",
+                    "consent_event", "activation_ready"] {
+            XCTAssertNotNil(Self.vectors[key], key)
+        }
+    }
+
+    /// A vector edition row as NStack returns it: the `agent_id` column always equals the payload's.
+    static func editionRow(_ v: CoreJSON) -> CoreJSON {
+        var f = v.fields!
+        if f["agent_id"] == nil { f["agent_id"] = v["payload"]?["agent_id"] }
+        return .object(f)
+    }
+
+    func testSelectsTheValidChainPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["selection"]?.values)
+        XCTAssertEqual(cases.count, 14)
+        for v in cases {
+            let name = v["name"]?.text ?? ""
+            let owner = v["owner_id"]!.text!, delegates = Set(v["delegates"]!.values!.map { $0.text! })
+            // Rows failing the closed schema or settings checks are dropped before selection (settingsProblem).
+            let editions = v["editions"]!.values!.compactMap { try? AgentEdition(row: Self.editionRow($0)) }
+            let r = AgentDefinitions.requestedEdition(editions, ownerActorId: owner, agentId: v["agent_id"]!.text!,
+                                                      authority: { AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates) },
+                                                      appliedEditionId: v["applied_edition_id"]!.text!)
+            let e = v["expected"]!
+            XCTAssertEqual(r.edition?.id ?? "", e["edition"]!.text!, name)
+            XCTAssertEqual(r.path, e["path"]!.values!.map { $0.text! }, name)
+            XCTAssertEqual(r.rejected, e["rejected"]!.values!.map { $0.text! }, name)
+            XCTAssertEqual(r.ignored, e["ignored"]!.values!.map { $0.text! }, name)
+            XCTAssertEqual(r.conflicts, e["conflicts"]!.values!.map {
+                AgentRequested.Conflict(id: $0["id"]!.text!, baseEditionId: $0["base_edition_id"]!.text!, winnerId: $0["winner_id"]!.text!)
+            }, name)
+            XCTAssertEqual(r.baseline?.id ?? "", e["baseline"]!.text!, name)
+            XCTAssertEqual(r.next.baseEditionId, e["next"]!["base_edition_id"]!.text!, name)
+            XCTAssertEqual(r.next.revisionNo, e["next"]!["revision_no"]!.number.map { Int64($0) }, name)
+        }
+    }
+
+    func testShowsOnlyTheNewestOwnerStatusPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["status_selection"]?.values)
+        XCTAssertEqual(cases.count, 2)
+        for v in cases {
+            let rows = v["rows"]!.values!.compactMap { try? AgentStatus(row: $0) }
+            let found = AgentDefinitions.currentStatus(rows, ownerActorId: v["owner_id"]!.text!, agentId: v["agent_id"]!.text!)
+            XCTAssertEqual(found?.meta?.id ?? "", v["expected"]?.text ?? "", v["name"]?.text ?? "")
+        }
+    }
+
+    func testAccessRulesPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["access_rules"]?.values)
+        XCTAssertEqual(cases.count, 15)
+        for v in cases {
+            let name = v["name"]?.text ?? ""
+            if v["expected"]?.text == "invalid" {
+                // settingsProblem: such an edition is never built, so it can never be measured or applied.
+                XCTAssertThrowsError(try portable(v["next"]!), name)
+            } else {
+                XCTAssertEqual(try portable(v["next"]!).expandsAccess(from: portable(v["applied"]!)), v["expected"]?.flag, name)
+            }
+        }
+    }
+
+    func testDelegatesAreLiveOwnerGrantsToCurrentMembersPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["delegates"]?.values)
+        XCTAssertEqual(cases.count, 7)
+        for v in cases {
+            let grants = v["grants"]!.values!.compactMap { g -> AgentGrant? in
+                var f = g.fields!
+                if f["created_at"] == nil { f["created_at"] = .string("2026-12-20T00:00:00Z") }
+                return try? AgentGrant(row: .object(f))
+            }
+            let members = v["members"].flatMap { $0 == .null ? nil : Set($0.values!.map { $0.text! }) }
+            let found = AgentDefinitions.ownerDelegates(grants, ownerActorId: v["owner_id"]!.text!, members: members)
+            if v["expected"]?.text == "error" {
+                // sol throws; Swift fails closed the same way: without a member set nobody is a delegate.
+                XCTAssertNil(members)
+                XCTAssertEqual(found, [], v["name"]?.text ?? "")
+            } else {
+                XCTAssertEqual(found, Set(v["expected"]!.values!.map { $0.text! }), v["name"]?.text ?? "")
+            }
+        }
+    }
+
+    func testDeduplicatesConsentsByAuthorAndExactPinsPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["consent_dedup"]?.values)
+        XCTAssertEqual(cases.count, 10)
+        typealias Item = (meta: AgentRowMeta, pins: RoutineTriggerConsent.Pins)
+        for v in cases {
+            let items: [Item] = try v["consents"]!.values!.map { c in
+                (AgentRowMeta(id: c["id"]!.text!, ownerId: c["owner_id"]!.text!, creatorActorId: c["created_by_actor_id"]!.text!,
+                              createdAt: c["created_at"]!.text!),
+                 try RoutineTriggerConsent.Pins(channelId: c["channel_id"]!.text!, routineId: c["routine_id"]!.text!,
+                                                versionId: c["version_id"]!.text!, decisionId: c["decision_id"]!.text!,
+                                                bindingId: c["binding_id"]!.text!, payloadSha256: c["payload_sha256"]!.text!))
+            }
+            let kept = RoutineTriggerConsent.dedupe(items, meta: \.meta, pins: \.pins).map(\.meta.id)
+            XCTAssertEqual(Set(kept), Set(v["expected"]!.values!.map { $0.text! }), v["name"]?.text ?? "")
+            XCTAssertEqual(kept.count, v["expected"]!.values!.count, v["name"]?.text ?? "")
+        }
     }
 }

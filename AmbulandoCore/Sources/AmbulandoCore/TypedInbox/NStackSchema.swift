@@ -202,7 +202,8 @@ extension TypedInboxRuntime {
             // the workspace's device directory has reported model IDs, which only the storage 6+7 host release does.
             let devices = try await routineDevices(.list)
             guard AgentDefinitions.activationReady(devices.map { (revoked: $0.revoked, modelsReportedAt: $0.modelsReportedAt) }) else {
-                throw RoutinesSchema.Failure(code: "machines_not_ready")
+                throw RoutinesSchema.Failure(code: "machines_not_ready", waiting: devices.filter { !$0.revoked && ($0.modelsReportedAt ?? "").isEmpty }
+                    .map { $0.name.isEmpty ? $0.id : $0.name }.sorted())
             }
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)

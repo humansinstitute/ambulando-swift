@@ -146,6 +146,12 @@ public struct AgentMachineReconciler: Sendable {
             if let status, status.sameOutcome(next) { return }
             try await store.insertStatus(next)
         }
+        // A local Decline is recorded in the owner-written status and holds for this exact edition, also after a restart or on
+        // a Mac that lost its local decision: the owner is never asked again for the same request.
+        let declined = status.map { $0.machineBindingId == machineBindingId && $0.requestedEditionId == edition.id
+            && $0.state == .rejected && $0.reason == Self.rejectedLocally } ?? false
+        if declined { return .rejected }
+        func ask(_ current: AgentPortableSettings?) async -> Bool? { await approval.decision(for: edition, current: current) }
         func block(_ reason: String) async throws -> Step {
             try await report(.blocked, reason)
             return .blocked(reason)
@@ -169,12 +175,12 @@ public struct AgentMachineReconciler: Sendable {
 
         switch edition.kind {
         case .create where bound == nil:
-            switch await approval.decision(for: edition, current: nil) {
+            switch await ask(nil) {
             case nil:
                 try await report(.awaitingLocalApproval)
                 return .waiting
             case false?:
-                try await report(.rejected, "rejected_locally")
+                try await report(.rejected, Self.rejectedLocally)
                 return .rejected
             case true?:
                 do {
@@ -199,12 +205,12 @@ public struct AgentMachineReconciler: Sendable {
             guard let bound else { return try await block("agent_not_on_machine") }
             let current: AgentPortableSettings
             do { current = try await host.currentSettings(localId: bound.localId) } catch { return try await block(Self.reason(error)) }
-            switch await approval.decision(for: edition, current: current) {
+            switch await ask(current) {
             case nil:
                 try await report(.awaitingLocalApproval)
                 return .waiting
             case false?:
-                try await report(.rejected, "rejected_locally")
+                try await report(.rejected, Self.rejectedLocally)
                 return .rejected
             case true?:
                 do {
@@ -218,6 +224,8 @@ public struct AgentMachineReconciler: Sendable {
             return .skipped
         }
     }
+
+    static let rejectedLocally = "rejected_locally"
 
     static func reason(_ error: Error) -> String { (error as? AgentApplyFailure)?.reason ?? "apply_failed" }
 
@@ -253,12 +261,26 @@ public struct AgentMachineReconciler: Sendable {
         return edition
     }
 
+    /// The newest offer the owner wrote for this binding, if any.
+    public func currentOffer() async throws -> AgentMachineOffer? {
+        try await store.rows().machines.filter { $0.bindingId == machineBindingId && $0.meta?.ownerId == ownerActorId
+            && $0.meta?.creatorActorId == ownerActorId }.sorted { AgentDefinitions.newest($0.meta!, $1.meta!) }.first
+    }
+
+    /// Owner choice on this machine: offer (or withdraw) this binding for delegated drafting (D1). Keeps the reported model
+    /// list; needs the machine's own offer row first (written by `syncOffer` after its signed model report).
+    public func setOffered(_ offered: Bool) async throws {
+        guard let current = try await currentOffer() else { throw AgentApplyFailure("machine_not_reported") }
+        if current.offered == offered { return }
+        try await store.saveMachine(try AgentMachineOffer(bindingId: current.bindingId, label: current.label, offered: offered,
+                                                          modelIds: current.modelIds, modelsReportedAt: current.modelsReportedAt),
+                                    existingId: current.meta?.id)
+    }
+
     /// Machine rule 6: keeps this binding's owner offer in step with the machine's signed `model_ids`, writing only on change.
     /// `offered` nil keeps the owner's earlier choice (default: not offered).
     public func syncOffer(label: String, offered: Bool?, modelIds: [String], modelsReportedAt: String) async throws {
-        let rows = try await store.rows()
-        let current = rows.machines.filter { $0.bindingId == machineBindingId && $0.meta?.ownerId == ownerActorId
-            && $0.meta?.creatorActorId == ownerActorId }.sorted { AgentDefinitions.newest($0.meta!, $1.meta!) }.first
+        let current = try await currentOffer()
         let next = try AgentMachineOffer(bindingId: machineBindingId, label: label, offered: offered ?? current?.offered ?? false,
                                          modelIds: modelIds, modelsReportedAt: modelsReportedAt)
         if let current, current.samePayload(next) { return }

@@ -372,12 +372,24 @@ agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machin
   spending is never created remotely. The agent's own home folder is local, not portable. It is never listed or
   removed. On failure the working revision is restored and status is `blocked` with the reason.
 - **Local approval.** Creation and promotion always wait for **Approve** in the Agents list on this Mac, which shows
-  the name, harness, model, instructors, internet and folders. **Decline** records `rejected`.
+  the name, harness, model, instructors, internet and folders. **Decline** records `rejected` (`rejected_locally`).
+  Answers are kept per workspace and edition across restarts, and an owner-written `rejected_locally` status for the
+  same request is never asked again, so a declined request stays declined on any owner session.
+- **Offering this Mac to delegates.** The owner turns on **Let delegates draft agents on this Mac** (Agents, On this
+  Mac) to set `offered` on this machine's `agent_machines` row; the model report keeps that choice. Only then can a
+  Chief of Staff with an explicit owner grant create an agent here (`binding_not_offered` otherwise), and each new
+  agent still waits for Approve. Turning it off stops further delegated creates and changes no existing agent.
+- **Delegation and membership.** Delegates are live owner-created grants with read and write whose grantee is a
+  current member, read from NStack on every pass (never the local replica). If the member list can't be read, no
+  delegated edition or consent is acted on.
 - **Existing agents.** **Allow editing from other devices** (agent settings, Workspace section) records the agent's current
   portable settings as revision 1 `adopt`. It keeps the same identity and files and does no file sync.
 - **Trigger consent (phase 3).** A verified consent by the owner, or by a live delegate who did not write the edition,
   enables the approved schedule of the **current** assignment on this Mac once per assignment. It replaces only the
-  local **Enable schedule** step. Assignment and edition review are unchanged.
+  local **Enable schedule** step. Assignment and edition review are unchanged. Consents are checked independently of
+  edition reconciliation and the model report, so a failure there never holds them back; a failed enable stays pending
+  and is retried, and a schedule stopped locally afterwards is not re-enabled by the same consent. Consents need the
+  Personal Inbox in that workspace (the same launch path as the local enable).
 - **Activation.** Readers accept storage 6 and 7. The owner can install storage 7 only when every non-revoked Routine
-  device has reported models (`machines_not_ready` otherwise). Device requests name the latest approved manifest and
+  device has reported models (`machines_not_ready` otherwise, naming the machines still waiting; revoke retired ones). Device requests name the latest approved manifest and
   retry the other accepted digest only after a neutral 404.

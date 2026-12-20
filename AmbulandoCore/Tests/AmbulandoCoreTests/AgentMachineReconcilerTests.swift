@@ -35,6 +35,7 @@ private actor FakeStore: AgentDefinitionStore {
     func add(_ e: AgentEdition) { data.editions.append(e) }
     func add(_ s: AgentStatus) { data.statuses.append(s) }
     func add(_ g: AgentGrant) { data.grants.append(g) }
+    func set(members: Set<String>) { data.members = members }
 }
 
 private actor FakeHost: AgentMachineHost {
@@ -286,5 +287,80 @@ final class AgentMachineReconcilerTests: XCTestCase {
         XCTAssertEqual(writes.count, 3)
         XCTAssertNotNil(writes[1].1, "updates the existing row")
         XCTAssertEqual(writes[2].0.offered, true, "keeps the owner's choice")
+    }
+
+    func testALocalDeclineHoldsAfterARestartWithoutAskingAgain() async throws {
+        let (store, host, approval, r) = make()
+        await store.add(try t.row(1))
+        await approval.set(false)
+        _ = try await r.reconcile()
+        // A restarted session (or another Mac session) that has no local answer: the owner-written status still holds.
+        let fresh = FakeApproval()
+        let restarted = AgentMachineReconciler(workspaceId: workspace, ownerActorId: owner, machineBindingId: binding,
+                                               store: store, host: host, approval: fresh)
+        for _ in 0..<2 {
+            let steps = try await restarted.reconcile()
+            XCTAssertEqual(steps[agent], .rejected)
+        }
+        let (asked, writes, provisions) = (await fresh.asked, await store.statusWrites, await host.provisions)
+        XCTAssertEqual(asked, 0, "never asked again for the same request")
+        XCTAssertEqual(writes.map(\.state), [.rejected], "no status churn")
+        XCTAssertEqual(provisions, 0)
+        // Models changing later never turns the decline into another state.
+        await host.set(models: [])
+        let steps = try await restarted.reconcile()
+        XCTAssertEqual(steps[agent], .rejected)
+        // A new request (an owner save on a new create for another agent) is asked normally.
+        await store.add(try t.row(5, agent: AgentDefinitionsTests.id(9)))
+        await host.set(models: ["claude_code/claude-opus-5-5"])
+        let next = try await restarted.reconcile()
+        XCTAssertEqual(next[AgentDefinitionsTests.id(9)], .waiting)
+    }
+
+    func testTheOwnerOffersThisMachineSoAnExplicitDelegateCanCreateOnIt() async throws {
+        let (store, _, approval, r) = make()
+        do { try await r.setOffered(true); XCTFail("no offer row before the machine reported its models") }
+        catch let failure as AgentApplyFailure { XCTAssertEqual(failure.reason, "machine_not_reported") }
+        try await r.syncOffer(label: "Mini", offered: nil, modelIds: ["claude_code/claude-opus-5-5"], modelsReportedAt: "2026-12-20T00:00:00Z")
+        await store.add(grant())
+        await store.add(try t.row(1, by: delegate))
+        var steps = try await r.reconcile()
+        XCTAssertEqual(steps[agent], .blocked("binding_not_offered"))
+        try await r.setOffered(true)
+        try await r.setOffered(true)
+        var writes = await store.machineWrites
+        XCTAssertEqual(writes.count, 2, "written once on change")
+        XCTAssertEqual(writes.last?.0.modelIds, ["claude_code/claude-opus-5-5"], "keeps the signed model list")
+        // The model report keeps the owner's choice.
+        try await r.syncOffer(label: "Mini", offered: nil, modelIds: ["claude_code/claude-opus-5-5", "pi"], modelsReportedAt: "2026-12-20T00:00:09Z")
+        let offered = try await r.currentOffer()?.offered
+        XCTAssertEqual(offered, true)
+        steps = try await r.reconcile()
+        XCTAssertEqual(steps[agent], .waiting, "reachable, still with local approval")
+        await approval.set(true)
+        steps = try await r.reconcile()
+        XCTAssertEqual(steps[agent], .provisioned)
+        // Withdrawing the offer stops further delegate creates on this machine.
+        try await r.setOffered(false)
+        writes = await store.machineWrites
+        XCTAssertEqual(writes.last?.0.offered, false)
+        await store.add(try t.row(2, by: delegate, agent: AgentDefinitionsTests.id(9)))
+        steps = try await r.reconcile()
+        XCTAssertEqual(steps[AgentDefinitionsTests.id(9)], .blocked("binding_not_offered"))
+    }
+
+    func testADelegateWhoLeftTheWorkspaceIsNoLongerTrusted() async throws {
+        let (store, host, approval, r) = make()
+        await store.add(grant())
+        await store.add(try t.row(1))
+        await approval.set(true)
+        _ = try await r.reconcile()
+        await store.set(members: [owner])
+        await store.add(try t.row(2, t.edit(2, base: 1) { $0.name = "Renamed" }, by: delegate))
+        let applies = await host.applies
+        let steps = try await r.reconcile()
+        XCTAssertEqual(steps[agent], .current, "the removed member's edit is rejected, the owner's revision stays")
+        let after = await host.applies
+        XCTAssertEqual(after, applies)
     }
 }

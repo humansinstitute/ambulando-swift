@@ -9,6 +9,9 @@ final class AgentWorkspaceTablesTests: XCTestCase {
         var mode = "standard"
         var writes: [(String, String, CoreJSON)] = []
         var rows: [String: [CoreJSON]] = [:]
+        /// Live workspace members (actor id, npub); nil answers 503.
+        var members: [(String, String)]? = [(AgentDefinitionsTests.id(7), TestKeys.npub)]
+        var memberReads = 0
         let workspace = Fixtures.workspaceId
 
         func respond(_ request: URLRequest) throws -> (Int, Any) {
@@ -16,6 +19,13 @@ final class AgentWorkspaceTablesTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             if url.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
             if url.path.hasSuffix("/encryption/state") { return (200, ["workspace_id": workspace, "mode": mode]) }
+            if url.lastPathComponent == "members" {
+                return lock.withLock {
+                    memberReads += 1
+                    guard let members else { return (503, ["code": "unavailable"]) }
+                    return (200, ["members": members.map { ["actor": ["actor_id": $0.0, "npub": $0.1, "kind": "human"]] }])
+                }
+            }
             XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "7")
             if url.lastPathComponent == "capabilities" {
                 let p = try XCTUnwrap(AgentsSchema.profile)
@@ -45,7 +55,7 @@ final class AgentWorkspaceTablesTests: XCTestCase {
         let runtime = try await TypedInboxRuntime.make(boundary: WorkspaceBoundary(connection: connection, workspace: record),
             store: LocalStore(directory: directory), signer: makeIdentity(), transport: StubTransport { try server.respond($0) },
             engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
-        return try runtime.agentWorkspaceTables(ownerActorId: AgentDefinitionsTests.id(7), members: { [AgentDefinitionsTests.id(7)] })
+        return try runtime.agentWorkspaceTables(ownerActorId: AgentDefinitionsTests.id(7))
     }
 
     func testReadsVerifiedRowsSkipsMalformedAndWritesUnderTheOwner() async throws {
@@ -81,6 +91,34 @@ final class AgentWorkspaceTablesTests: XCTestCase {
 
         server.mode = "e1"
         do { _ = try await store.rows(); XCTFail() } catch {}
+    }
+
+    /// Delegation is decided on the members NStack reports now, never a cached directory; an unreadable member list fails closed.
+    func testDelegationUsesLiveMembersAndFailsClosed() async throws {
+        let server = Server()
+        let (owner, cos, gone) = (AgentDefinitionsTests.id(7), AgentDefinitionsTests.id(6), AgentDefinitionsTests.id(5))
+        func grant(_ n: Int, _ grantee: String) -> CoreJSON {
+            .object(["id": .string(AgentDefinitionsTests.id(n)), "grantee_id": .string(grantee), "can_read": .bool(true), "can_write": .bool(true),
+                     "created_by_actor_id": .string(owner), "created_at": .string("2026-12-20T00:00:0\(n)Z")])
+        }
+        server.rows["agent_grants"] = [grant(1, cos), grant(2, gone)]
+        let cosNpub = NostrKeys.npub(publicKeyHex: String(repeating: "6", count: 64))!
+        server.members = [(owner, TestKeys.npub), (cos, cosNpub)]
+        let store = try await store(server)
+        let delegation = try await store.delegation()
+        XCTAssertEqual(delegation.members, [owner, cos])
+        XCTAssertEqual(AgentDefinitions.ownerDelegates(delegation.grants, ownerActorId: owner, members: delegation.members), [cos],
+                       "a grantee who left the workspace is no delegate")
+        let npubs = try await store.memberNpubs()
+        XCTAssertEqual(npubs, [TestKeys.npub, cosNpub])
+        // Removal is seen on the next read, without any local sync.
+        server.lock.withLock { server.members = [(owner, TestKeys.npub)] }
+        let after = try await store.rows()
+        XCTAssertEqual(AgentDefinitions.ownerDelegates(after.grants, ownerActorId: owner, members: after.members), [])
+        server.lock.withLock { server.members = nil }
+        do { _ = try await store.delegation(); XCTFail("no member list: no authority decision") } catch {}
+        do { _ = try await store.rows(); XCTFail() } catch {}
+        XCTAssertGreaterThanOrEqual(server.lock.withLock { server.memberReads }, 4)
     }
 }
 #endif

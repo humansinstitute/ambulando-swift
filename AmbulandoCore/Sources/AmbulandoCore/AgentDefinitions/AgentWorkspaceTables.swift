@@ -8,16 +8,38 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
     let tables: TypedInboxTables
     let workspaceId: String
     let appNpub: String
-    let members: @Sendable () async throws -> Set<String>
+    /// Current workspace members, read live from NStack (never the local replica): authority fails closed on error.
+    let members: @Sendable () async throws -> [MemberRecord]
 
     static let read = ["agent_grants", "agent_machines", "agent_editions", "agent_status"]
 
-    init(client: TowerClient, workspaceId: String, appNpub: String, members: @escaping @Sendable () async throws -> Set<String>) {
+    init(client: TowerClient, workspaceId: String, appNpub: String, members: (@Sendable () async throws -> [MemberRecord])? = nil) {
         self.client = client
         self.workspaceId = workspaceId.lowercased()
         self.appNpub = appNpub
         tables = TypedInboxTables(client: client, workspaceId: workspaceId, appNpub: appNpub, profileVersion: 7, allowed: AgentsSchema.tables)
-        self.members = members
+        let (workspace, app) = (self.workspaceId, appNpub)
+        self.members = members ?? {
+            let live = try await TowerAPI(client: client).members(workspaceId: workspace, appNpub: app)
+            guard live.allSatisfy({ $0.workspaceId == workspace }) else { throw FreshCoreError("members_unavailable") }
+            return live
+        }
+    }
+
+    /// Live member actor ids (lowercased), for `ownerDelegates`.
+    public func memberActorIds() async throws -> Set<String> { Set(try await members().map { $0.actorId.lowercased() }) }
+
+    /// Live member npubs, for instructors at apply time.
+    public func memberNpubs() async throws -> Set<String> { Set(try await members().map(\.npub)) }
+
+    /// Only what consent authority needs (owner grants and live members), so a failing edition, status or offer read never
+    /// holds back trigger consents.
+    public func delegation() async throws -> (grants: [AgentGrant], members: Set<String>) {
+        try await client.withTypedScope {
+            try await verify()
+            let grants = try await tables.rows("agent_grants").compactMap { try? AgentGrant(row: $0) }
+            return (grants, try await memberActorIds())
+        }
     }
 
     /// Standard (non-E1, non-sync-encrypted) workspace with exactly the reviewed storage 7 installed and verified.
@@ -36,12 +58,12 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
     public func rows() async throws -> AgentWorkspaceRows {
         try await client.withTypedScope {
             try await verify()
-            let members = try await members()
+            let members = try await memberActorIds()
             return AgentWorkspaceRows(editions: try await tables.rows("agent_editions").compactMap { try? AgentEdition(row: $0) },
                                       grants: try await tables.rows("agent_grants").compactMap { try? AgentGrant(row: $0) },
                                       machines: try await tables.rows("agent_machines").compactMap { try? AgentMachineOffer(row: $0) },
                                       statuses: try await tables.rows("agent_status").compactMap { try? AgentStatus(row: $0) },
-                                      members: Set(members.map { $0.lowercased() }))
+                                      members: members)
         }
     }
 
@@ -114,8 +136,8 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
 
 extension TypedInboxRuntime {
     /// The storage 7 store of this workspace for the owner session. `ownerActorId` is the workspace owner, which is also
-    /// this session's signer; `members` returns the current member actor ids from the local directory.
-    public func agentWorkspaceTables(ownerActorId: String, members: @escaping @Sendable () async throws -> Set<String>) throws -> AgentWorkspaceTables {
+    /// this session's signer. Members are read live from NStack unless a test injects them.
+    public func agentWorkspaceTables(ownerActorId: String, members: (@Sendable () async throws -> [MemberRecord])? = nil) throws -> AgentWorkspaceTables {
         var store = AgentWorkspaceTables(client: TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer),
                                          workspaceId: boundary.workspaceId, appNpub: boundary.appNpub, members: members)
         store.ownerHint = ownerActorId.lowercased()

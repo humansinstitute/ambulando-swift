@@ -389,22 +389,41 @@ public struct AgentMachineOffer: Sendable, Equatable {
 public enum AgentAuthority: Sendable, Equatable { case owner, delegate }
 
 public struct AgentRequested: Sendable, Equatable {
+    /// An authorised child that lost to `winnerId` on the same base (a stale sibling): surfaced as superseded, never
+    /// applied or retried blindly.
+    public struct Conflict: Sendable, Equatable, Hashable {
+        public let id: String
+        public let baseEditionId: String
+        public let winnerId: String
+    }
+
     public let edition: AgentEdition?
     public let root: AgentEdition?
+    /// The last edition of the valid chain (may be a backup with no root), the base of the next save.
+    public let head: AgentEdition?
     /// The last edition on the path that was applied or written by the owner: the reference for "no widening".
     public let baseline: AgentEdition?
     public let path: [String]
     public let rejected: [String]
+    public let conflicts: [Conflict]
     public let ignored: [String]
+
+    /// `nextEdition`: the valid chain head + 1, or no base and 1. Ignored, rejected and conflicting rows never count.
+    public var next: (baseEditionId: String, revisionNo: Int64) {
+        head.map { ($0.id, $0.revisionNo + 1) } ?? ("", 1)
+    }
 }
 
 extension AgentDefinitions {
     /// Actor ids explicitly delegated by the workspace owner: live grants created by the owner with read and write.
-    /// Pass the current workspace member ids to drop former members.
-    public static func ownerDelegates(_ grants: [AgentGrant], ownerActorId: String, members: Set<String>? = nil) -> Set<String> {
+    /// `members` (the current workspace member actor ids) is required: a grantee who is not a current member is never a
+    /// delegate, and without a member set nobody is (fail closed).
+    public static func ownerDelegates(_ grants: [AgentGrant], ownerActorId: String, members: Set<String>?) -> Set<String> {
+        guard let members else { return [] }
         let owner = ownerActorId.lowercased()
+        let current = Set(members.map { $0.lowercased() })
         return Set(grants.filter { g in g.meta.creatorActorId == owner && g.canRead && g.canWrite
-            && (members?.contains(g.granteeId) ?? true) }.map(\.granteeId))
+            && current.contains(g.granteeId) }.map(\.granteeId))
     }
 
     /// Instructors, roles and channel grants never qualify.
@@ -453,12 +472,14 @@ extension AgentDefinitions {
             if x != y { return x.lexicographicallyPrecedes(y) }
             return a.meta.createdAt != b.meta.createdAt ? a.meta.createdAt < b.meta.createdAt : a.id < b.id
         }
-        var rejected: [String] = [], path: [AgentEdition] = []
+        var rejected: [String] = [], path: [AgentEdition] = [], conflicts: [AgentRequested.Conflict] = []
         var head: AgentEdition?, root: AgentEdition?
         while true {
             let children = scoped.filter { e in e.baseEditionId == (head?.id ?? "") && !path.contains(where: { $0.id == e.id }) && follows(head, root, e) }
             for e in children where !allowed(e) && !rejected.contains(e.id) { rejected.append(e.id) }
-            guard let next = children.filter(allowed).sorted(by: better).first else { break }
+            let eligible = children.filter(allowed).sorted(by: better)
+            guard let next = eligible.first else { break }
+            conflicts += eligible.dropFirst().map { .init(id: $0.id, baseEditionId: $0.baseEditionId, winnerId: next.id) }
             path.append(next)
             head = next
             if roots.contains(next.kind) { root = next }
@@ -468,9 +489,10 @@ extension AgentDefinitions {
         let baseline = rootIndex.flatMap { start in
             path[start...].last { trusted.contains($0.id) || authority($0) == .owner }
         }
-        let onPath = Set(path.map(\.id))
-        return AgentRequested(edition: edition, root: root, baseline: baseline, path: path.map(\.id), rejected: rejected,
-                              ignored: scoped.filter { !onPath.contains($0.id) && !rejected.contains($0.id) }.map(\.id))
+        let onPath = Set(path.map(\.id)), lost = Set(conflicts.map(\.id))
+        return AgentRequested(edition: edition, root: root, head: path.last, baseline: baseline, path: path.map(\.id),
+                              rejected: rejected, conflicts: conflicts,
+                              ignored: scoped.filter { !onPath.contains($0.id) && !rejected.contains($0.id) && !lost.contains($0.id) }.map(\.id))
     }
 
     /// `admission`: nil when the owner session may act (beyond every existing host check), else a status reason.

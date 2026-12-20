@@ -68,6 +68,7 @@ struct MacLocalAgentsSection: View {
                     .font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
             }
             MacAgentDefinitionApprovals()
+            MacAgentDefinitionOffer()
             if agent.reachability != .connected { helperCard }
             else if ui.accountAgents.verification == .checking && visible.isEmpty {
                 Text("Checking local agents…").font(.caption)
