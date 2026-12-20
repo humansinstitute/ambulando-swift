@@ -726,7 +726,15 @@ extension MacThreadRegression {
                         "approval includes full content and final tag")
             try press(approval, allow ? "nostr.allow" : "nostr.deny")
             await settle()
-            let result = try await web.evaluateJavaScript("window.result") as? String ?? ""
+            var result = ""
+            for _ in 0..<80 {
+                if let response = try await web.evaluateJavaScript("window.result") as? String {
+                    result = response
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try require(!result.isEmpty, "private site approval response")
             if allow {
                 let event = try JSONDecoder().decode(NostrEvent.self, from: Data(result.utf8))
                 try require(SignatureVerifier.verify(event) && event.content.count == 4012 &&
@@ -871,7 +879,21 @@ extension MacThreadRegression {
         try press(manage, "listing.archive." + site.id); await settle()
         try require(model.siteRows.contains { $0.id == site.id && $0.status == "archived" } &&
                     model.installedPrivateSites.contains { $0.id == site.id }, "archive preserves installation")
+        func archivedSegment(_ node: Any) -> NSObject? {
+            if (value(node, "AXDescription") as? String)?.hasPrefix("Archived (") == true {
+                return node as? NSObject
+            }
+            for child in children(node) {
+                if let segment = archivedSegment(child) { return segment }
+            }
+            return nil
+        }
+        guard let segment = archivedSegment(manage) else { throw Failure(description: "Archived selector") }
+        let bounds = frame(of: segment)
+        try sendClick(manage, point: manage.convertPoint(fromScreen: NSPoint(x: bounds.midX, y: bounds.midY)))
+        await settle()
         try press(manage, "listing.restore." + site.id); await settle()
+        try require(model.siteRows.contains { $0.id == site.id && $0.status == "active" }, "restored private listing")
         if PrivateSiteFixture.localInstall {
             try require(PrivateSiteFixture.created.withLock { $0 } == [site.fileID], "create after explicit install")
             print("PRIVATE_CREATE_PASS signed metadata after install")

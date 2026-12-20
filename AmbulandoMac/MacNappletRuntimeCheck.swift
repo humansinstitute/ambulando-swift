@@ -49,9 +49,13 @@ extension MacThreadRegression {
         let selected = try [
             PersonalApp.make(kind:"builtin",ref:"goals",name:"Goals"),
             PersonalApp.make(kind:"builtin",ref:"workspace-report",name:"Workspace Report",order:1),
-            wapp,link,site,PersonalApp.make(kind:"builtin",ref:"daily-metrics",name:"Daily Metrics",order:5)
+            wapp,link,PersonalApp.make(kind:"builtin",ref:"daily-metrics",name:"Daily Metrics",order:5)
         ]
+        // Simulate an older library that omitted both installations and has an offline edit.
         _ = try await library.edit(selected,replacing:saved)
+        let napplet = try PersonalApp.make(kind:"napplet",ref:workspace.id.lowercased() + "/stock",name:"Stock count")
+        let cached = #"[{"key":"stock","version":1,"revision":1,"bridge_version":1,"title":"Stock count","capabilities":[],"sha256":"fixture"}]"#
+        try await store.writer.setState(WorkspaceSync.nappletsKey(connection.id,workspace.id),cached)
         model.sidebarOpen = true
         await settle()
         try require(find(main, "section.toolbox") == nil, "no duplicate Toolbox strip control")
@@ -71,6 +75,11 @@ extension MacThreadRegression {
             await mount(width)
             let id = "library." + wapp.id
             try require(find(window, id) != nil, "cached WApp visible offline")
+            try require(find(window,"library." + site.id) != nil, "signed pin recovered offline")
+            try press(window,"library." + napplet.id)
+            try require(model.toolboxPath.last == .webContent(workspaceId:workspace.id,source:.installedNapplet(key:"stock",title:"Stock count")), "installed Napplet route")
+            model.toolboxPath = []
+            await settle()
             try require(!containsText(window, "Other account app"), "account-scoped WApp projection")
             guard let report = find(window, "library.builtin:workspace-report"), let goals = find(window, "library.builtin:goals") else { throw Failure(description: "built-in cards") }
             let reportFrame = frame(of: report), goalsFrame = frame(of: goals)
@@ -121,7 +130,7 @@ extension MacThreadRegression {
         guard let management = window.attachedSheet else { throw Failure(description: "Manage apps opens a sheet") }
         try require(find(management,"library.add") != nil,"management exposes Add app")
         try require(find(management,"apps.agent." + connection.signerNpub) == nil,"no automatic agent in management")
-        for item in [link,site,wapp] {
+        for item in [link,site,wapp,napplet] {
             try press(management,"library.edit." + item.id)
             await settle()
             guard let editor = management.attachedSheet else { throw Failure(description:"Shared editor") }
@@ -131,6 +140,9 @@ extension MacThreadRegression {
         }
         let unchanged = try await store.reader.personalWapp(connectionId: connection.id, workspaceId: workspace.id, id: app.id)
         try require(unchanged == app && management.attachedSheet == nil, "Cancel leaves the listing intact")
+        try press(management,"library.add"); await settle()
+        guard let discovery = management.attachedSheet else { throw Failure(description:"Add app sheet") }
+        try require(find(discovery,"library.add.nsite") != nil && find(discovery,"library.add.napplet") != nil, "NSite and Napplet add paths")
         await model.lock(); await settle()
         try require(window.attachedSheet == nil, "lock closes management sheet")
         try require(find(window, "library." + wapp.id) == nil && find(window, "apps.agent.\(connection.signerNpub)") == nil, "lock hides personal launchers")

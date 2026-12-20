@@ -67,13 +67,38 @@ public actor PersonalAppStore {
         return try commit(next,replacing:old)
     }
 
+    /// Only verified installations and personal pins belong here. Offers stay in discovery.
+    /// Project the same missing entries while offline as after a successful account read.
+    public nonisolated static func missingInstallations(_ installed: [PersonalApp], in entries: [PersonalApp]) -> [PersonalApp] {
+        var seen = Set(entries.map(\.id))
+        var links = Set<String>()
+        for entry in entries where ["web","nsite"].contains(entry.definition.kind) {
+            links.insert(entry.definition.ref)
+            if let destination = entry.overrides["destination"] ?? nil { links.insert(destination) }
+        }
+        var result = [PersonalApp]()
+        var order = entries.map(\.order).max() ?? -1
+        for var item in installed where ["nsite","napplet","file"].contains(item.definition.kind) {
+            guard item.state != .removed, seen.insert(item.id).inserted else { continue }
+            if item.definition.kind == "nsite", !links.insert(item.definition.ref).inserted { continue }
+            order = min(order + 1, 9007199254740991)
+            item.order = order
+            result.append(item)
+        }
+        return result
+    }
+
     public func migrate(_ candidates: [PersonalApp], replacing old: Snapshot) throws -> Snapshot {
         guard old.conflict == nil, old.operation == nil else { return old }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         var next = old
         var fresh = [PersonalApp]()
-        for entry in candidates {
+        // Earlier clients could record a fingerprint without retaining the installation.
+        // Existing IDs (including tombstones) always win, even if source metadata changed.
+        let installs = Self.missingInstallations(candidates, in: old.entries + old.suggestions)
+        fresh.append(contentsOf: installs)
+        for entry in candidates where !["nsite","napplet","file"].contains(entry.definition.kind) {
             let key = SHA256Hex.of(try encoder.encode(entry))
             if next.migrated.insert(key).inserted { fresh.append(entry) }
         }

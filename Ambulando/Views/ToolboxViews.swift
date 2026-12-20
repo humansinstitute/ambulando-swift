@@ -399,7 +399,7 @@ struct AppsView: View {
                 if permitted {
                     personalGrid
                         .background {
-                            GenericAppsSection(workspace:workspace,store:store,active:active,cards:true,verified:{ verified in
+                            GenericAppsSection(workspace:workspace,store:store,active:active || managing,cards:true,verified:{ verified in
                                 files = verified.enumerated().compactMap { i,item in
                                     try? PersonalApp.make(kind:"file",ref:workspace.id.lowercased() + "/" + item.id.lowercased(),
                                         name:item.binding.title,order:i)
@@ -484,7 +484,7 @@ struct AppsView: View {
               workspace.id == model.selectedWorkspace?.id, workspace.appNpub == model.selectedWorkspace?.appNpub else {
             launchers.stop(); ownerBoundary = nil; return
         }
-        guard active else { launchers.pause(); return }
+        guard active || managing else { launchers.pause(); return }
         if ownerBoundary != currentBoundary { launchers.stop() }
         ownerBoundary = currentBoundary
         let w = workspace.id, c = model.connection?.id ?? ""
@@ -636,14 +636,14 @@ private extension PersonalApp {
             let next = try await store.migrate(entries,replacing:snapshot)
             if next != snapshot {
                 self.snapshot = next
-                if next.pending { await refresh() }
+                if next.pending { Task { await refresh() } }
             }
         } catch { if !Task.isCancelled { self.error = "Review existing apps in Add app." } }
     }
 
-    func save(_ app: PersonalApp, readd: Bool = false, move: Int = 0) {
+    func save(_ app: PersonalApp, readd: Bool = false, move: Int = 0, displayed: [PersonalApp]? = nil) {
         guard let store, let snapshot else { return }
-        var list = snapshot.entries
+        var list = displayed ?? snapshot.entries
         if let index = list.firstIndex(where: { $0.id == app.id }) {
             list[index] = app
             if move != 0 {
@@ -664,32 +664,53 @@ private extension PersonalApp {
 
 private extension AppsView {
     var legacy: [PersonalApp] {
-        var result = files.filter { $0.definition.ref.hasPrefix(workspace.id.lowercased() + "/") }
+        let sources = available
+        var result = sources.filter { ["file","napplet"].contains($0.definition.kind) }
         #if os(macOS)
-        result += available.filter { ["web","nsite"].contains($0.definition.kind) }
+        result += sources.filter { ["web","nsite"].contains($0.definition.kind) }
         #endif
         let owned = Set(snapshot.apps.filter { $0.ownerNpub == model.connection?.signerNpub && $0.ownerNpub != nil }.map { "wapp:" + workspace.id.lowercased() + "/" + $0.id })
-        result += available.filter { owned.contains($0.id) }
+        result += sources.filter { owned.contains($0.id) }
         return result
     }
+    var displayedEntries: [PersonalApp] {
+        guard let saved = library.snapshot, library.scope == currentBoundary else { return [] }
+        return saved.entries + PersonalAppStore.missingInstallations(legacy, in:saved.entries + saved.suggestions)
+    }
+
+    #if os(macOS)
+    // Installation identity, edits and archive state stay in the scoped Mac catalog.
+    var privateCards: [AppModel.SiteCard] {
+        guard permitted else { return [] }
+        let installed = Set((model.installedPrivateSites + model.linkedPrivateSites).map(\.id))
+        return model.siteCards.filter { installed.contains($0.row.id) }
+    }
+    #endif
+
     var migrationKey: [String] {
-        [currentBoundary ?? "",String(library.ready),String(library.snapshot?.pending ?? false)] +
+        [currentBoundary ?? "",String(library.ready),String(library.snapshot?.pending ?? false), String(library.snapshot?.review != nil)] +
         legacy.map { $0.id + $0.title + $0.state.rawValue }
     }
     var personalGrid: some View {
-        let entries = library.entries.filter { $0.state == .active }
+        let entries = displayedEntries.filter { $0.state == .active }
+        #if os(macOS)
+        let local = privateCards.filter { $0.row.status == "active" }
+        let empty = entries.isEmpty && local.isEmpty
+        #else
+        let empty = entries.isEmpty
+        #endif
         return VStack(alignment:.leading,spacing:14) {
             if library.scope == currentBoundary {
                 if let error = library.error { Text(error).foregroundStyle(.secondary) }
                 if let error = library.error, !error.isEmpty, !library.ready {
                     existingChoices
                 }
-                if entries.isEmpty && library.snapshot != nil {
+                if empty && library.snapshot != nil {
                     Button("Discover apps") { managing = true }
                 }
                 if library.snapshot?.review != nil { Text("Changes on another device need review in Manage apps.") }
                 if library.snapshot?.suggestions.isEmpty == false { Text("Some older customizations need review in Manage apps.") }
-                if entries.isEmpty && library.snapshot != nil {
+                if empty && library.snapshot != nil {
                     ContentUnavailableView("Choose your apps",systemImage:"square.grid.2x2",description:Text("Discover apps or add a link in Manage apps."))
                 }
                 AppCardGrid {
@@ -700,13 +721,22 @@ private extension AppsView {
                         }.accessibilityIdentifier(app.definition.kind == "file" ? "generic.app." + String(app.definition.ref.split(separator:"/").last ?? "") : "library." + app.id)
                         .contextMenu { Button("Manage apps") { managing = true } }
                     }
+                    #if os(macOS)
+                    ForEach(local) { card in
+                        Button { if canLaunch { model.openListing(card.row) } } label: {
+                            AppCard(title:card.row.draft.name,subtitle:card.subtitle,
+                                    sources:LauncherLogoSource(card.row.draft.thumbnail).map { [$0] } ?? [],workspace:workspace)
+                        }.accessibilityIdentifier(card.identifier)
+                        .contextMenu { Button("Manage apps") { managing = true } }
+                    }
+                    #endif
                 }.disabled(!canLaunch)
             }
         }
     }
 
     var existingChoices: some View {
-        let existingIDs = Set(library.entries.map(\.id))
+        let existingIDs = Set(displayedEntries.map(\.id))
         let rows = available.filter { $0.state == .active && !existingIDs.contains($0.id) }
         return DisclosureGroup("Existing workspace apps") {
             Text("Open an existing item without importing it. Your saved choices are unchanged.")
@@ -714,11 +744,6 @@ private extension AppsView {
             ForEach(rows.indices,id:\.self) { index in
                 Button(rows[index].title) { launch(rows[index],existing:true) }
             }
-            #if os(macOS)
-            ForEach(model.siteRows.filter { $0.target != nil && $0.status == "active" && !model.publicSites.pins.map(\.id).contains($0.target ?? "") }) { site in
-                Button(site.draft.name) { if canLaunch { model.openListing(site) } }
-            }
-            #endif
         }
     }
 
@@ -726,7 +751,7 @@ private extension AppsView {
         guard canLaunch, library.scope == currentBoundary else { return }
         if existing {
             guard !library.ready,library.error != nil,available.contains(app),!library.entries.contains(where:{ $0.id == app.id }) else { return }
-        } else if !library.entries.contains(app) { return }
+        } else if !displayedEntries.contains(app) { return }
         switch app.id {
         case "builtin:goals": model.openGoals()
         case "builtin:workspace-report": model.openWorkspaceReport(in:workspace)
@@ -812,7 +837,7 @@ private extension AppsView {
         } message: { _ in Text("The app and its data will be kept.") }
         .sheet(isPresented:$adding) {
             NavigationStack {
-                PersonalDiscovery(workspace:workspace,store:store,library:library,candidates:available)
+                PersonalDiscovery(workspace:workspace,store:store,library:library,candidates:available,displayed:displayedEntries)
                     .toolbar { Button("Done") { adding = false } }
                     .navigationDestination(for:WorkRoute.self) { WorkDestination(route:$0) }
             }
@@ -823,6 +848,14 @@ private extension AppsView {
     }
 
     @ViewBuilder var managementRows: some View {
+        let rows = displayedEntries
+        #if os(macOS)
+        let local = privateCards
+        let localActive = local.filter { $0.row.status == "active" }.count
+        let localArchived = local.count - localActive
+        #else
+        let localActive = 0, localArchived = 0
+        #endif
         Group {
             TextField("Search apps",text:$search).textFieldStyle(.roundedBorder)
             if let message = library.error { Text(message).foregroundStyle(.secondary) }
@@ -858,10 +891,23 @@ private extension AppsView {
             Section {
                 Button("Add app",systemImage:"plus") { adding = true }.accessibilityIdentifier("library.add")
                 Picker("Show",selection:$archived) {
-                    Text("Active (\(library.entries.filter { $0.state == .active }.count))").tag(false)
-                    Text("Archived (\(library.entries.filter { $0.state == .archived }.count))").tag(true)
+                    Text("Active (\(rows.filter { $0.state == .active }.count + localActive))").tag(false)
+                    Text("Archived (\(rows.filter { $0.state == .archived }.count + localArchived))").tag(true)
                 }.pickerStyle(.segmented)
-                ForEach(library.entries.filter {
+                #if os(macOS)
+                ForEach(local.filter {
+                    $0.row.status == (archived ? "archived" : "active") &&
+                    (search.isEmpty || $0.row.draft.name.localizedCaseInsensitiveContains(search))
+                }) { card in
+                    MacListingRow(row:.local(card.row),workspace:workspace,store:store) {
+                        VStack(alignment:.leading) {
+                            Text(card.row.draft.name).font(.headline)
+                            Text(card.subtitle).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                #endif
+                ForEach(rows.filter {
                     $0.state == (archived ? .archived : .active) && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search))
                 }) { app in
                     HStack {
@@ -876,8 +922,8 @@ private extension AppsView {
                             .accessibilityIdentifier("library.edit." + app.id)
                         Menu {
                             Button("Details") { details = app }
-                            Button("Move up") { library.save(app,move:-1) }
-                            Button("Move down") { library.save(app,move:1) }
+                            Button("Move up") { library.save(app,move:-1,displayed:rows) }
+                            Button("Move down") { library.save(app,move:1,displayed:rows) }
                             Button(archived ? "Restore" : "Archive") {
                                 var changed = app
                                 changed.state = archived ? .active : .archived
@@ -892,7 +938,7 @@ private extension AppsView {
     }
 
     var available: [PersonalApp] {
-        var result = files
+        var result = files.filter { $0.definition.ref.hasPrefix(workspace.id.lowercased() + "/") }
         let prefix = workspace.id.lowercased() + "/"
         for app in snapshot.apps where app.safeLaunchURL != nil {
             if var entry = try? PersonalApp.make(kind:"wapp",ref:prefix + app.id,name:app.title,description:app.description ?? "",order:max(app.sortOrder,0)) {
@@ -905,7 +951,9 @@ private extension AppsView {
                 result.append(entry)
             }
         }
-        for runtime in snapshot.runtime {
+        // Match the host precedence in launch(_:existing:) when both catalogs use the same key.
+        let installedKeys = Set(snapshot.napplets.map(\.key))
+        for runtime in snapshot.runtime where !runtime.removed && !installedKeys.contains(runtime.id) {
             if let entry = try? PersonalApp.make(kind:"napplet",ref:prefix + runtime.id,name:runtime.manifest.title) {
                 result.append(entry)
             }
@@ -914,7 +962,8 @@ private extension AppsView {
             if let entry = try? PersonalApp.make(kind:"napplet",ref:prefix + app.key,name:app.title) { result.append(entry) }
         }
         #if os(macOS)
-        for row in model.siteRows where row.status != "removed" {
+        let privateIDs = Set((model.installedPrivateSites + model.linkedPrivateSites).map(\.id))
+        for row in model.siteRows where !privateIDs.contains(row.id) {
             let draft = row.draft
             guard let url = URL(string:draft.normalizedDestination), row.target == nil || model.publicSites.pins.contains(where: { $0.id == row.target }),
                   var entry = try? PersonalApp.make(kind:NSiteAddress.reserved(url) ? "nsite" : "web",
@@ -934,6 +983,7 @@ private struct PersonalDiscovery: View {
     let store: LocalStore
     let library: PersonalLibraryModel
     let candidates: [PersonalApp]
+    let displayed: [PersonalApp]
     @Environment(AppModel.self) private var model
     #if os(macOS)
     @State private var siteRequest: SiteRequest?
@@ -956,7 +1006,7 @@ private struct PersonalDiscovery: View {
         if tab == "Workspace" { result += offers?.rows.map(\.app) ?? [] }
         result += library.entries.filter { $0.state == .removed }
         result = result.filter { $0.definition.kind != "github" && $0.definition.permissions.isEmpty }
-        var seen = Set(library.entries.filter { $0.state != .removed }.map(\.id))
+        var seen = Set(displayed.filter { $0.state != .removed }.map(\.id))
         return result.filter { seen.insert($0.id).inserted && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)) }
     }
 
@@ -971,9 +1021,15 @@ private struct PersonalDiscovery: View {
                 })
             } else {
                 List {
+                    if tab == "Explore" {
+                        Button("Add NSite") { tab = "From link" }.accessibilityIdentifier("library.add.nsite")
+                        Button("Add Napplet from File") { tab = "From file" }.accessibilityIdentifier("library.add.napplet")
+                        Button("Browse workspace installations and offers") { tab = "Workspace" }
+                    }
                     if tab != "From link" { TextField("Search available apps",text:$search).textFieldStyle(.roundedBorder) }
                     if tab == "From link" {
                         #if os(macOS)
+                        Text("For a private NSite, open its ZIP in Files and choose Review NSite.").font(.caption)
                         Button("Verify signed NSite manifest") {
                             if let scope = model.siteScope { siteRequest = SiteRequest(scope:scope,alias:"",candidates:[]) }
                         }.sheet(item:$siteRequest) { SiteManager(request:$0) }
@@ -981,12 +1037,24 @@ private struct PersonalDiscovery: View {
                         TextField("Name",text:$name)
                         TextField("HTTPS address",text:$link)
                         Button("Add app") {
-                            let kind = URL(string:link)?.host?.lowercased().hasSuffix(".ambulando") == true ? "nsite" : "web"
-                            guard let app = try? PersonalApp.make(kind:kind,ref:link,name:name),
-                                  !library.entries.contains(where: { $0.id == app.id && $0.state != .removed }) else { error = true; return }
+                            var address = link.trimmingCharacters(in:.whitespacesAndNewlines)
+                            if !address.contains("://"), address.lowercased().hasSuffix(".ambulando") {
+                                address = "https://" + address
+                            }
+                            let kind = URL(string:address)?.host?.lowercased().hasSuffix(".ambulando") == true ? "nsite" : "web"
+                            #if os(macOS)
+                            if let url = URL(string:address), NSiteAddress.reserved(url) {
+                                guard let alias = NSiteAddress.alias(url), let scope = model.siteScope,
+                                      !model.privateAliasClaimed(alias,scope:scope),
+                                      !model.linkedPrivateSites.contains(where: { $0.link?.alias == alias + ".ambulando" })
+                                else { error = true; return }
+                            }
+                            #endif
+                            guard let app = try? PersonalApp.make(kind:kind,ref:address,name:name),
+                                  !displayed.contains(where: { $0.id == app.id && $0.state != .removed }) else { error = true; return }
                             add(app)
                         }
-                        if error { Text("Use a new HTTPS address without credentials or private tokens and enter a name.") }
+                        if error { Text("Enter a name and a new HTTPS address without credentials or private tokens. Manage private NSites through Files.") }
                     } else {
                         if tab == "Explore" {
                             Section("Marketplace") {
@@ -1082,6 +1150,11 @@ private struct PersonalDiscovery: View {
         } catch { offers = nil; unavailable = true }
     }
     func add(_ app: PersonalApp) {
+        guard !displayed.contains(where: { $0.id == app.id && $0.state != .removed }) else {
+            library.error = "This app is already in your library. Check Active and Archived."
+            dismiss()
+            return
+        }
         let prior = library.entries.first { $0.id == app.id }
         var entry = prior ?? app
         entry.definition = app.definition

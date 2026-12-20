@@ -16,9 +16,23 @@ entry back. Published thumbnail images are public, even if the library is privat
 
 Use Add app to choose a built-in, review existing workspace sources, add a
 link or verify an existing File. An offer grants no local authority. The source
-workspace and its existing host still control access. A private site with no
-verified portable identity stays in the original installation manager.
-Keep ambiguous customizations available for review.
+workspace and its existing host still control access. Choose **Add Napplet from File** to verify an HTML File before
+installing it. Choose **Add NSite** for an address or, on Mac, to verify a
+signed public manifest. iPhone can save an NSite address but cannot run
+the Mac site viewer.
+
+Mac 388 and iPhone 133 check for missing installed Napplets and verified
+personal File pins even after a previous import. Mac also checks signed public
+NSite pins. The grid and Manage apps show the same recovered entries while
+offline. A successful account refresh allows the client to save missing
+entries through the normal library outbox. Existing library choices, including
+edits, archives and removals, take precedence. Workspace offers stay in discovery.
+
+On Mac, private installations and the owner's saved download links appear in
+the same grid, search and Active or Archived counts. Their listing edits stay in
+the local account and workspace catalog. Open a saved link to review it before
+trusting the package. For a new private NSite, open its ZIP in Files and choose
+**Review NSite**. No private package or permissions move into the Apps library.
 
 The local SQLite snapshot and pending operation share a single transaction,
 scoped to HTTPS origin and owner. The Apps surface reads that snapshot first.

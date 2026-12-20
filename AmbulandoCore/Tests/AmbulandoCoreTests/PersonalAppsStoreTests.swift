@@ -2,6 +2,46 @@ import XCTest
 @testable import AmbulandoCore
 
 final class PersonalAppsStoreTests: XCTestCase {
+    func testBackfillAfterMigrationAndRestart() async throws {
+        let root = temporaryDirectory()
+        let sync = WorkspaceSync(store:try LocalStore(directory:temporaryDirectory()),engine:SyncEngine(),
+            identity:try await makeIdentity(),transport:StubTransport { _ in throw URLError(.notConnectedToInternet) })
+        let connection = ConnectionRecord(origin:try TowerOrigin("https://tower.example"),signerNpub:TestKeys.npub,towerNpub:nil)
+        let store = try PersonalAppStore(connection:connection,sync:sync,root:root)
+        let prefix = UUID().uuidString.lowercased() + "/"
+        let site = try PersonalApp.make(kind:"nsite",ref:"https://inventory.ambulando",name:"Inventory")
+        let napplet = try PersonalApp.make(kind:"napplet",ref:prefix + "stock",name:"Stock")
+        let file = try PersonalApp.make(kind:"file",ref:prefix + UUID().uuidString.lowercased(),name:"Report")
+        let archived = try PersonalApp.make(kind:"napplet",ref:prefix + "older",name:"Older")
+        var edited = archived
+        edited.overrides["name"] = "Keep this"
+        edited.state = .archived
+        var removed = file
+        removed.state = .removed
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let initial = try await store.cached()
+        var prior = try await store.edit([edited,removed],replacing:initial)
+        prior.operation = nil
+        prior.base = PersonalLibrary(schema:1,service:prior.base.service,owner:prior.base.owner,
+            namespace:prior.base.namespace,key:"library",revision:"1",op_id:UUID().uuidString,entries:prior.entries)
+        prior.migrated.insert(SHA256Hex.of(try encoder.encode(site)))
+        let dbURL = try XCTUnwrap(FileManager.default.contentsOfDirectory(at:root.appendingPathComponent("PersonalApps"),
+            includingPropertiesForKeys:nil).first { $0.pathExtension == "sqlite" })
+        let db = try SQLiteConnection(path:dbURL.path,readOnly:false)
+        try db.prepare("UPDATE library SET snapshot=? WHERE slot=1").run([.blob(try encoder.encode(prior))])
+        let sources = [archived,file,napplet,napplet,site,site]
+        let next = try await store.migrate(sources,replacing:prior)
+        XCTAssertEqual(next.entries.count,4)
+        XCTAssertTrue(next.entries.contains(edited) && next.entries.contains(removed))
+        XCTAssertEqual(Set(next.entries.map(\.id)),Set(sources.map(\.id)))
+        XCTAssertTrue(next.pending && next.suggestions.isEmpty)
+        let reopened = try PersonalAppStore(connection:connection,sync:sync,root:root)
+        let restarted = try await reopened.cached()
+        XCTAssertEqual(restarted,next)
+        XCTAssertTrue(PersonalAppStore.missingInstallations(sources,in:restarted.entries).isEmpty)
+    }
+
     func testOfflineRestartTombstones() async throws {
         let root = temporaryDirectory()
         let identity = try await makeIdentity()
