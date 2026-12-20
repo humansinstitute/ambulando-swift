@@ -193,9 +193,12 @@ struct SidebarDrawer: View {
                     .background(Amb.card.ignoresSafeArea())
                     .overlay(alignment: .trailing) { Rectangle().fill(Amb.border).frame(width: 0.5).ignoresSafeArea() }
                     .offset(x: min(0, dragOffset))
-                    .gesture(DragGesture(minimumDistance: 12).onChanged { dragOffset = $0.translation.width }.onEnded { value in
-                        if value.translation.width < -width / 4 { close() } else { withAnimation(.snappy) { dragOffset = 0 } }
-                    })
+                    .gesture(DragGesture(minimumDistance: 12)
+                        .onChanged { dragOffset = drawerOffset($0.translation) }
+                        .onEnded { value in
+                            if drawerOffset(value.translation) < -width / 4 { close() }
+                            else { withAnimation(.snappy) { dragOffset = 0 } }
+                        })
                     .accessibilityAddTraits(.isModal)
                     .accessibilityFocused($focused)
             }
@@ -203,6 +206,16 @@ struct SidebarDrawer: View {
         .transition(.move(edge: .leading).combined(with: .opacity))
         .onAppear { focused = true }
         .onKeyPress(.escape) { close(); return .handled }
+    }
+
+    private func drawerOffset(_ translation: CGSize) -> CGFloat {
+        #if os(iOS)
+        // A diagonal scroll through a compact iPad sidebar can drift past the dismissal threshold.
+        if UIDevice.current.userInterfaceIdiom == .pad, abs(translation.width) <= abs(translation.height) {
+            return 0
+        }
+        #endif
+        return translation.width
     }
 
     private func close() {
@@ -299,6 +312,37 @@ struct SidebarContent: View {
         return model.context.channelId
     }
 
+    private var scrollsSolo: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder private func soloLinks(groups: [SidebarGroup]) -> some View {
+        let nav = model.navigation.value
+        SidebarHeading(text: "Solo")
+        let cos = model.activeChiefOfStaffModel
+        let chiefChannel = try? ChiefOfStaffOntologyLogic.existingDeckChannel(
+            workspaceId: model.selectedWorkspace?.id ?? "", scopes: groups.map(\.scope),
+            channels: groups.flatMap(\.channels), viewerNpub: model.connection?.signerNpub ?? "",
+            agentNpub: cos?.assignedAgentNpub ?? "")
+        SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false,
+                        identifier: "sidebar.chiefOfStaff.dm", unread: chiefChannel.map { nav.unread.contains($0.id) } ?? false) {
+            Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
+        } action: {
+            model.openChiefOfStaffDeck()
+        }
+        SidebarShortcut(title: "Note to self", selected: false, identifier: "sidebar.self") {
+            Image(systemName: "square.and.pencil").frame(width: 24)
+        } action: { model.openNoteToSelf() }
+        SidebarShortcut(title: "Topics", selected: false, identifier: "sidebar.chiefOfStaff.topics") {
+            Image(systemName: "books.vertical").frame(width: 24)
+        } action: { model.openChiefOfStaffTopics() }
+        Divider().padding(.top, 4)
+    }
+
     var body: some View {
         let nav = model.navigation.value
         let context = model.context
@@ -329,35 +373,18 @@ struct SidebarContent: View {
                 } action: { model.openGoals() }
                 WorkspacePeerLinks()
                 Divider().padding(.vertical, 4)
-                SidebarHeading(text: "Solo")
-                let cos = model.activeChiefOfStaffModel
-                let chiefChannel = try? ChiefOfStaffOntologyLogic.existingDeckChannel(
-                    workspaceId: model.selectedWorkspace?.id ?? "", scopes: groups.map(\.scope),
-                    channels: groups.flatMap(\.channels), viewerNpub: model.connection?.signerNpub ?? "",
-                    agentNpub: cos?.assignedAgentNpub ?? "")
-                SidebarShortcut(title: cos?.assignedDisplayName ?? "Chief of Staff", selected: false,
-                                identifier: "sidebar.chiefOfStaff.dm", unread: chiefChannel.map { nav.unread.contains($0.id) } ?? false) {
-                    Image(systemName: "person.badge.shield.checkmark").frame(width: 24)
-                } action: {
-                    model.openChiefOfStaffDeck()
-                }
-                SidebarShortcut(title: "Note to self", selected: false, identifier: "sidebar.self") {
-                    Image(systemName: "square.and.pencil").frame(width: 24)
-                } action: { model.openNoteToSelf() }
-                SidebarShortcut(title: "Topics", selected: false, identifier: "sidebar.chiefOfStaff.topics") {
-                    Image(systemName: "books.vertical").frame(width: 24)
-                } action: { model.openChiefOfStaffTopics() }
-                Divider().padding(.top, 4)
+                if !scrollsSolo { soloLinks(groups: groups) }
             }
             .padding(.horizontal, 12).padding(.top, 8)
             .fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
+                    if scrollsSolo { soloLinks(groups: groups) }
                     NavigationStatus(state: model.navigationState, compact: true)
                     #if os(macOS)
                     let unread = SidebarNavigation.unreadChannels(groups, unreadChannelIds: nav.unread)
                     #else
-                    SidebarHeading(text: "Scopes")
+                    if !scrollsSolo { SidebarHeading(text: "Scopes") }
                     let unread = SidebarNavigation.unreadChannels(scopes, unreadChannelIds: nav.unread)
                     #endif
                     if !unread.isEmpty {
@@ -369,6 +396,8 @@ struct SidebarContent: View {
                     }
                     #if os(macOS)
                     SidebarHeading(text: "Scopes")
+                    #else
+                    if scrollsSolo { SidebarHeading(text: "Scopes") }
                     #endif
                     ForEach(scopes) { group in
                         let collapsed = expandedScope != group.id

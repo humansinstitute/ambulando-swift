@@ -828,6 +828,9 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
     private func scopeRows(_ w: String) -> [[String: Any]] {
         var base = w == Self.studio ? [scope(Self.scopeAmbulando, w, "Ambulando"), scope(Self.scopeOps, w, "Operations")]
                                     : [scope(Self.scopeResearch, w, "Research")]
+        if w == Self.studio, ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureLongSidebar") {
+            base += (1...24).map { scope(Self.uuid($0, "f1c7b001"), w, "Project \($0)") }
+        }
         if w == Self.studio, let goals { base.append(goals.scopeRow) }
         // Direct messages live in their own scope (kind dm) on a Tower that provisions one; opt-in so other checks keep their layout.
         if w == Self.studio, ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureDMs") || NappletTrustFixture.enabled {

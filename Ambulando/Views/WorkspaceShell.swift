@@ -19,7 +19,10 @@ struct WorkspaceShell: View {
     var body: some View {
         HStack(spacing: 0) {
             if tablet.visible {
-                TabletSidebar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext).filter { $0 != .toolbox })
+                SidebarContent()
+                    .background(Amb.card)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("tablet.sidebar")
                     .frame(width: 280)
                 Divider()
             }
@@ -42,7 +45,7 @@ struct WorkspaceShell: View {
             // (the shell ignores the keyboard; each section's host moves its own content, such as the composer, above
             // it), so typing never re-lays-out the shell or the other sections.
             // A canvas (or its full-screen board) takes the whole screen; its own controls sit at the bottom instead.
-            if !tablet.visible && !canvasOnTop {
+            if !canvasOnTop {
                 SectionBar(sections: AppMode.visible(chat: showChat, agents: showAgents, context: showContext).filter { $0 != .toolbox })
             }
             }

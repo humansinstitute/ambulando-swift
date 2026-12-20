@@ -14,47 +14,6 @@ extension EnvironmentValues {
     @Entry var tabletNavigation: TabletNavigation? = nil
 }
 
-/// The tablet uses the same context navigation as the compact drawer and the Mac column.
-struct TabletSidebar: View {
-    @Environment(AppModel.self) private var model
-    let sections: [AppMode]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(sections, id: \.self) { section in
-                    let selected = section == .deck ? model.deckDashboardSelected : model.mode == section
-                    Button {
-                        if section == .deck { model.showDeckDashboard() }
-                        else if selected { model.popToRoot(section) }
-                        else { model.show(section) }
-                    } label: {
-                        Label(section.title, systemImage: section.systemImage)
-                            .font(.amb(.body).weight(selected ? .semibold : .regular))
-                            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .foregroundStyle(selected ? Amb.selectedForeground : Amb.foreground)
-                            .background(selected ? Amb.selectedFill : .clear,
-                                        in: RoundedRectangle(cornerRadius: Amb.radiusControl))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("section.\(section.rawValue)")
-                }
-            }
-            .padding(12)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Sections")
-            .accessibilityIdentifier("section.bar")
-            Divider()
-            SidebarContent()
-        }
-        .background(Amb.card)
-        .accessibilityIdentifier("tablet.sidebar")
-    }
-}
-
 /// A simulator-only compact-window harness for repeatable multitasking layout checks. It requires explicit sample
 /// data mode, is visibly labelled, and cannot affect a Release/device installation.
 struct TabletFixtureWindow: ViewModifier {
