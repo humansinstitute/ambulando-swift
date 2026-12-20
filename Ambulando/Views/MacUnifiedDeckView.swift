@@ -390,7 +390,7 @@ struct MacUnifiedDeckView: View {
         }()
         MacChannelToolbar(prompt: placeholder, search: deckSearch, identifier: "deck.inbox.search") {
             filterDropdownButton
-            if model.context.channelId != nil { readMenu }
+            if model.context.channelId != nil { readMenu.frame(height: 32) }
             scopeSegmentControl
         } action: {
             Button { startNewThread() } label: { ChannelActionLabel(title: "New thread") }
