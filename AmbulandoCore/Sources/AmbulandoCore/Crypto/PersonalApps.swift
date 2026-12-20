@@ -54,14 +54,38 @@ public struct PersonalApp: Codable, Equatable, Sendable, Identifiable {
         return entry
     }
 
+    public var title: String { (overrides["name"] ?? nil) ?? definition.name }
+    public var summary: String { (overrides["description"] ?? nil) ?? definition.description }
+    public var destination: String { (overrides["destination"] ?? nil) ?? definition.ref }
+
+    public enum EditError: String, Error {
+        case name = "Enter an app name without control characters."
+        case thumbnail = "Enter a valid HTTPS thumbnail URL without credentials or secrets, or clear it."
+        case destination = "Enter a valid HTTPS destination with a path and no credentials or secrets."
+    }
+
+    public func edited(name: String, description: String, destination: String, thumbnail: String) throws -> Self {
+        var draft = self
+        if name != title { draft.overrides["name"] = name }
+        if description != summary { draft.overrides["description"] = description }
+        if destination != self.destination { draft.overrides["destination"] = destination }
+        if thumbnail != (self.thumbnail ?? "") {
+            draft.overrides.updateValue(thumbnail.isEmpty ? nil : thumbnail, forKey: "thumbnail_url")
+        }
+        try draft.validate()
+        return draft
+    }
+
     public func validate() throws {
         func text(_ s: String) -> Bool {
             !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !s.utf8.contains { $0 < 32 }
         }
-        func https(_ s: String) -> Bool {
+        func https(_ s: String, thumbnail: Bool = false) -> Bool {
             guard let u = URL(string: s, encodingInvalidCharacters: false), let host = u.host,
                   !host.isEmpty, host == host.lowercased(), u.scheme == "https", u.port != 443,
-                  u.user == nil, u.password == nil, !u.path.isEmpty, u.standardized.absoluteString == s else { return false }
+                  u.user == nil, u.password == nil,
+                  !u.path.isEmpty || (thumbnail && s == "https://" + host),
+                  u.standardized.absoluteString == s else { return false }
             // Foundation preserves spellings that WHATWG collapses to another app identity.
             guard let parts = URLComponents(string:s), !parts.percentEncodedPath.split(separator:"/").contains(where: {
                 let segment = String($0).removingPercentEncoding
@@ -92,7 +116,7 @@ public struct PersonalApp: Codable, Equatable, Sendable, Identifiable {
         try requireLibrary((0...9007199254740991).contains(order) && d.permissions.allSatisfy(text)
             && Set(d.permissions).count == d.permissions.count)
         try requireLibrary([d.version,d.publisher].compactMap { $0 }.allSatisfy(text))
-        if let url = d.thumbnail_url { try requireLibrary(https(url)) }
+        if let url = d.thumbnail_url, !https(url, thumbnail: true) { throw EditError.thumbnail }
         if d.kind == "builtin" {
             try requireLibrary(["goals","workspace-report","daily-metrics"].contains(d.ref))
         }
@@ -109,10 +133,10 @@ public struct PersonalApp: Codable, Equatable, Sendable, Identifiable {
         }
         for (key,value) in overrides {
             switch key {
-            case "name": try requireLibrary(text(value ?? ""))
+            case "name": guard text(value ?? "") else { throw EditError.name }
             case "description": try requireLibrary(value != nil)
-            case "destination": try requireLibrary(link && https(value ?? ""))
-            case "thumbnail_url": if let value { try requireLibrary(https(value)) }
+            case "destination": guard link && https(value ?? "") else { throw EditError.destination }
+            case "thumbnail_url": if let value, !https(value, thumbnail: true) { throw EditError.thumbnail }
             default: throw LibraryFailure.invalid
             }
         }

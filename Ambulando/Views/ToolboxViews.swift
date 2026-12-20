@@ -584,12 +584,6 @@ private extension AppModel {
     }
 }
 
-private extension PersonalApp {
-    var title: String { (overrides["name"] ?? nil) ?? definition.name }
-    var summary: String { (overrides["description"] ?? nil) ?? definition.description }
-    var destination: String { (overrides["destination"] ?? nil) ?? definition.ref }
-}
-
 @MainActor @Observable private final class PersonalLibraryModel {
     var scope = ""
     var ready = false
@@ -1179,7 +1173,7 @@ private struct PersonalEditor: View {
     @State private var summary: String
     @State private var thumbnail: String
     @State private var destination: String
-    @State private var error = false
+    @State private var error: String?
 
     private func upload() {
         guard let url = uploadFile, let sync = model.sync, let connection = model.connection else { return }
@@ -1224,19 +1218,18 @@ private struct PersonalEditor: View {
                 }
             if uploadError { Text("Upload failed. Choose a JPEG, PNG or HEIC under 10 MB.") }
             if uploading { ProgressView() }
-            if error { Text("Check the name and HTTPS addresses.") }
+            if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Button("Cancel") { dismiss() }.accessibilityIdentifier("library.cancel")
                 Button("Save") {
-                    var draft = app
-                    if name != app.title { draft.overrides["name"] = name }
-                    if summary != app.summary { draft.overrides["description"] = summary }
-                    if destination != app.destination { draft.overrides["destination"] = destination }
-                    if thumbnail != (app.thumbnail ?? "") {
-                        draft.overrides.updateValue(thumbnail.isEmpty ? nil : thumbnail,forKey:"thumbnail_url")
+                    do {
+                        save(try app.edited(name: name, description: summary, destination: destination, thumbnail: thumbnail))
+                        dismiss()
+                    } catch let issue as PersonalApp.EditError {
+                        self.error = issue.rawValue
+                    } catch {
+                        self.error = "This app’s saved details are invalid."
                     }
-                    do { try draft.validate(); save(draft); dismiss() }
-                    catch { self.error = true }
                 }.accessibilityIdentifier("library.save")
             }
         }.padding().disabled(uploading)

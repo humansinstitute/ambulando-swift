@@ -14,6 +14,10 @@ entries. Removal keeps a tombstone. It leaves the original installation,
 underlying Files, pins and workspace data alone. Only Add can bring a removed
 entry back. Published thumbnail images are public, even if the library is private.
 
+**Thumbnail URL** accepts a bare HTTPS host such as `https://example.fixture.cloud`.
+Saving checks the address locally. It requires no image extension, DNS lookup,
+download or site verification. A thumbnail never changes the launch destination.
+
 Use Add app to choose a built-in, review existing workspace sources, add a
 link or verify an existing File. An offer grants no local authority. The source
 workspace and its existing host still control access. Choose **Add Napplet from File** to verify an HTML File before

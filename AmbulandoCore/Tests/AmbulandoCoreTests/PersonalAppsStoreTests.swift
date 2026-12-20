@@ -2,6 +2,33 @@ import XCTest
 @testable import AmbulandoCore
 
 final class PersonalAppsStoreTests: XCTestCase {
+    func testRestoredNappletThumbnailEditSurvivesRestart() async throws {
+        let root = temporaryDirectory()
+        let sync = WorkspaceSync(store: try LocalStore(directory: temporaryDirectory()), engine: SyncEngine(),
+            identity: try await makeIdentity(), transport: StubTransport { _ in
+                XCTFail("Local edits must stay offline")
+                throw URLError(.notConnectedToInternet)
+            })
+        let connection = ConnectionRecord(origin: try TowerOrigin("https://tower.example"),
+            signerNpub: TestKeys.npub, towerNpub: nil)
+        let store = try PersonalAppStore(connection: connection, sync: sync, root: root)
+        let source = try PersonalApp.make(kind: "napplet", ref: UUID().uuidString.lowercased() + "/library",
+            name: "Army Library", description: "Fixture")
+        let empty = try await store.cached()
+        let restored = try await store.migrate([source], replacing: empty)
+        let row = try XCTUnwrap(restored.entries.first)
+        let url = "https://example.fixture.cloud"
+        let edited = try row.edited(name: row.title, description: row.summary, destination: row.destination, thumbnail: url)
+        XCTAssertEqual(edited.definition, source.definition)
+        XCTAssertEqual(edited.overrides, ["thumbnail_url": url])
+        let saved = try await store.edit([edited], replacing: restored)
+        let reopened = try PersonalAppStore(connection: connection, sync: sync, root: root)
+        let snapshot = try await reopened.cached()
+        XCTAssertEqual(snapshot, saved)
+        XCTAssertEqual(snapshot.entries, [edited])
+        XCTAssertTrue(snapshot.pending)
+    }
+
     func testBackfillAfterMigrationAndRestart() async throws {
         let root = temporaryDirectory()
         let sync = WorkspaceSync(store:try LocalStore(directory:temporaryDirectory()),engine:SyncEngine(),
