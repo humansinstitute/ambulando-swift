@@ -524,8 +524,9 @@ public struct RemoteAgentEditorService: Sendable {
 extension TypedInboxRuntime {
     /// The storage 7 tables as the editor reads and writes them under this session's own signature. The only place the
     /// editor builds them, so a change in how members are read (local directory or live from NStack) stays here.
-    public func remoteAgentEditorTables(ownerActorId: String, members: @escaping @Sendable () async throws -> Set<String>) throws -> AgentWorkspaceTables {
-        try agentWorkspaceTables(ownerActorId: ownerActorId, members: members)
+    public func remoteAgentEditorTables(ownerActorId: String) throws -> AgentWorkspaceTables {
+        // Members are read live from NStack (fail closed), the same as the owner session on the host.
+        try agentWorkspaceTables(ownerActorId: ownerActorId)
     }
 }
 

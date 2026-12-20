@@ -32,9 +32,7 @@ final class MacRemoteAgentEditorModel {
         let members = try await reader.members(workspaceId: workspaceId)
         guard let owner = members.first(where: { $0.npub == ownerNpub })?.actorId,
               let me = members.first(where: { $0.npub == entry.boundary.signerNpub })?.actorId else { return nil }
-        let tables = try typed.remoteAgentEditorTables(ownerActorId: owner) {
-            Set(try await reader.members(workspaceId: workspaceId).map(\.actorId))
-        }
+        let tables = try typed.remoteAgentEditorTables(ownerActorId: owner)
         return RemoteAgentEditorService(workspaceId: workspaceId, ownerActorId: owner, selfActorId: me, store: tables, devices: {
             try await typed.routineDevices(.list).map { (id: $0.id, name: $0.name, revoked: $0.revoked, modelIds: $0.modelIds) }
         })
