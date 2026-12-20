@@ -6,16 +6,20 @@ enum RoutineTool: String, CaseIterable {
     case propose = "routine_propose"
 
     static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+    /// Ambulando App Data v7 (agent definitions over v6). Every v6 Routine table is unchanged; the Routine read profile stays 6.
+    static let agentsDigest = "387af586c9e9b8edbb3ff2208618cc7291920cefdec8f71a2f030c92713bff92"
     /// Reviewed Ambulando manifests this host may name in device-signed requests. A successor is added only with its
     /// reviewed canonical digest; v6 stays accepted.
-    static let acceptedDigests: Set<String> = [digest]
+    static let acceptedDigests: Set<String> = [digest, agentsDigest]
+    /// Installed storage this host reads Routines behind: v6 itself, or v7 which keeps the v6 read profile.
+    static let storages: [String: String] = ["6": digest, "7": agentsDigest]
 
     static func verifyProfile(_ profile: RoutineObject) throws {
         guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",
             profile["ready"] as? Bool == true, profile["manifest_version"] as? String == "6",
-            profile["storage_manifest_version"] as? String == "6",
+            let storage = profile["storage_manifest_version"] as? String, let storageSha = storages[storage],
             profile["manifest_sha256"] as? String == digest,
-            profile["storage_manifest_sha256"] as? String == digest,
+            profile["storage_manifest_sha256"] as? String == storageSha,
             let read = profile["read_profile"] as? RoutineObject, read["verified"] as? Bool == true,
             read["version"] as? String == "6",
             read["selection"] as? String == "x-nstack-app-data-manifest-version",

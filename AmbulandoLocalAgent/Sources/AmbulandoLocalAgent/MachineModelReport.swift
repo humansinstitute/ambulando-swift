@@ -35,14 +35,15 @@ enum MachineModels {
 }
 
 extension RoutineMachine {
-    func modelRequest(_ report: WorkspaceModelReport, modelIds: [String]) throws -> URLRequest {
-        guard RoutineTool.acceptedDigests.contains(report.manifest), modelIds.count <= MachineModels.limit,
+    func modelRequest(_ report: WorkspaceModelReport, modelIds: [String], manifest: String? = nil) throws -> URLRequest {
+        let manifest = manifest ?? report.manifest
+        guard RoutineTool.acceptedDigests.contains(manifest), modelIds.count <= MachineModels.limit,
               Set(modelIds).count == modelIds.count, modelIds.allSatisfy(MachineModels.valid) else {
             throw RoutineError.unsupportedAuthority
         }
         return try workspaceRequest(origin: report.origin, service: report.service, workspace: report.workspace,
                                     app: report.app, binding: report.binding, path: "models",
-                                    body: ["model_ids": modelIds], manifest: report.manifest)
+                                    body: ["model_ids": modelIds], manifest: manifest)
     }
 }
 
@@ -56,11 +57,14 @@ extension LocalAgentRegistry {
     func reportModels(_ report: WorkspaceModelReport) async throws -> Data {
         let machine = try RoutineMachine(store: secretStore)
         let ids = usableModelIds(catalogue: report.catalogue)
-        let request = try machine.modelRequest(report, modelIds: ids)
+        _ = try machine.modelRequest(report, modelIds: ids)
         let client = try engine(id: nil).nstackClient
         let discovery = try await client.discover(origin: report.origin)
         guard discovery.originMatchesRequested, discovery.towerNpub == report.service else { throw RoutineError.unsupportedAuthority }
-        let data = try await client.deviceExchange(request, current: { true })
+        let key = DeviceManifest.key(origin: report.origin, workspace: report.workspace, app: report.app)
+        let data = try await client.deviceSend(key, preferring: report.manifest, current: { true }) {
+            try machine.modelRequest(report, modelIds: ids, manifest: $0)
+        }
         guard let object = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
               object["binding_id"] as? String == report.binding, object["model_ids"] as? [String] == ids
         else { throw RoutineError.writeUnconfirmed }

@@ -883,30 +883,64 @@ extension NStackAgentClient {
 extension NStackAgentClient {
     func discoverDevice(_ device: RoutineMachine, scope: RoutineAuthority,
                         current: @Sendable () throws -> Bool) async throws {
-        let request = try device.request(.discover, scope: scope)
+        _ = try device.request(.discover, scope: scope)
         guard try current() else { throw RoutineError.unsupportedAuthority }
         let discovery = try await discover(origin: scope.origin)
         guard discovery.originMatchesRequested, discovery.towerNpub == scope.service, try current()
         else { throw RoutineError.unsupportedAuthority }
-        let data = try await deviceExchange(request, current: current)
+        let data = try await deviceSend(device, .discover, scope: scope, current: current)
         guard let object = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
               let channels = object["channel_ids"] as? [String], channels.contains(scope.channel)
         else { throw RoutineError.unsupportedAuthority }
     }
 
     func deviceExchange(_ request: URLRequest, current: @Sendable () throws -> Bool) async throws -> Data {
+        try await deviceResponse(request, current: current).get()
+    }
+
+    private struct DeviceDenied: Error {}
+
+    private func deviceResponse(_ request: URLRequest, limit: Int = 1048576, failure: RoutineError = .writeUnconfirmed,
+                                current: @Sendable () throws -> Bool) async throws -> Result<Data, Error> {
         try Task.checkCancellation()
         guard try current() else { throw RoutineError.unsupportedAuthority }
         let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())
-        guard response.url == request.url, (response as? HTTPURLResponse)?.statusCode == 200,
-              response.expectedContentLength <= 1048576 else { throw RoutineError.writeUnconfirmed }
+        let status = (response as? HTTPURLResponse)?.statusCode
+        guard response.url == request.url, status == 200, response.expectedContentLength <= limit else {
+            return .failure(status == 404 && response.url == request.url ? DeviceDenied() : failure)
+        }
         var data = Data()
         for try await byte in stream {
-            guard data.count < 1048576 else { throw RoutineError.invalidResult }
+            guard data.count < limit else { throw RoutineError.invalidResult }
             data.append(byte)
         }
         guard try current() else { throw RoutineError.unsupportedAuthority }
-        return data
+        return .success(data)
+    }
+
+    /// Sends one device request naming the reviewed manifest that last worked for this workspace, and only after Tower's
+    /// neutral 404 the other reviewed manifest (see `DeviceManifest`). Every other failure is final.
+    func deviceSend(_ key: String, preferring hint: String? = nil, limit: Int = 1048576, failure: RoutineError = .writeUnconfirmed,
+                    current: @Sendable () throws -> Bool, build: (String) throws -> URLRequest) async throws -> Data {
+        for manifest in DeviceManifest.order(key, preferring: hint) {
+            switch try await deviceResponse(try build(manifest), limit: limit, failure: failure, current: current) {
+            case .success(let data):
+                DeviceManifest.remember(key, manifest)
+                return data
+            case .failure(let error) where error is DeviceDenied: continue
+            case .failure(let error): throw error
+            }
+        }
+        throw failure
+    }
+
+    func deviceSend(_ device: RoutineMachine, _ operation: RoutineMachine.Operation, scope: RoutineAuthority,
+                    limit: Int = 1048576, failure: RoutineError = .writeUnconfirmed,
+                    current: @Sendable () throws -> Bool) async throws -> Data {
+        try await deviceSend(DeviceManifest.key(origin: scope.origin, workspace: scope.workspace, app: scope.app),
+                             limit: limit, failure: failure, current: current) {
+            try device.request(operation, scope: scope, manifest: $0)
+        }
     }
 
     func ledger(_ scope: RoutineAuthority, executorID: String, binding: WorkspaceEnrollmentBinding,
@@ -917,7 +951,7 @@ extension NStackAgentClient {
         RoutineLedger(scope: scope, executorID: executorID, query: { action in
             if scope.workspaceDevice == true {
                 guard let device else { throw RoutineError.unsupportedAuthority }
-                return try await self.deviceExchange(device.request(.query(action), scope: scope), current: current)
+                return try await self.deviceSend(device, .query(action), scope: scope, current: current)
             }
             return try await self.ledgerExchange(scope, binding: binding, current: current, action: action)
         }, transition: { consent, head, inline in
@@ -925,7 +959,7 @@ extension NStackAgentClient {
             let auth = try authorize(consent, head, inline)
             if scope.workspaceDevice == true {
                 guard let device else { throw RoutineError.unsupportedAuthority }
-                return try await self.deviceExchange(device.request(.transition(auth), scope: scope), current: current)
+                return try await self.deviceSend(device, .transition(auth), scope: scope, current: current)
             }
             return try await self.ledgerExchange(scope, binding: binding, current: current, authorization: auth)
         })
@@ -990,7 +1024,7 @@ extension NStackAgentClient {
         let request: URLRequest
         if scope.workspaceDevice == true {
             guard let device else { throw RoutineError.unsupportedAuthority }
-            request = try device.request(.input(action), scope: scope)
+            return try await deviceSend(device, .input(action), scope: scope, limit: 131072, failure: .invalidResult, current: current)
         } else {
             request = try identity.assetRequest(action, scope: scope, binding: binding)
         }
@@ -1015,7 +1049,7 @@ extension NStackAgentClient {
         let object: RoutineObject
         if scope.workspaceDevice == true {
             guard let device else { throw RoutineError.unsupportedAuthority }
-            let data = try await deviceExchange(device.request(.tableRow(table: "routines", id: scope.routine), scope: scope), current: current)
+            let data = try await deviceSend(device, .tableRow(table: "routines", id: scope.routine), scope: scope, current: current)
             guard let parsed = try JSONSerialization.jsonObject(with: data) as? RoutineObject else {
                 throw RoutineError.writeUnconfirmed
             }

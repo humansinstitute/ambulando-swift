@@ -814,7 +814,7 @@ extension RoutineMachine {
         return request
     }
 
-    func request(_ operation: Operation, scope: RoutineAuthority) throws -> URLRequest {
+    func request(_ operation: Operation, scope: RoutineAuthority, manifest: String = RoutineTool.digest) throws -> URLRequest {
         try checkDevice(scope)
         let (base, _) = try LedgerQuery.inspect.request(scope)
         let path: String
@@ -850,6 +850,26 @@ extension RoutineMachine {
             body = [:]
         }
         return try workspaceRequest(origin: scope.origin, service: scope.service, workspace: scope.workspace,
-                                    app: scope.app, binding: scope.binding, path: path, body: body)
+                                    app: scope.app, binding: scope.binding, path: path, body: body, manifest: manifest)
     }
+}
+
+/// Tower accepts a device request only when it names the workspace's latest approved manifest, and a device key cannot read
+/// capabilities to learn it. The host names the digest that last worked for that workspace and, on the neutral 404, tries the
+/// other reviewed digest once. A denied attempt has no effect (the profile check runs before anything else), and every attempt
+/// is signed afresh with its own nonce.
+enum DeviceManifest {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var last: [String: String] = [:]
+
+    static func key(origin: String, workspace: String, app: String) -> String { origin + "|" + workspace + "|" + app }
+
+    static func order(_ key: String, preferring hint: String? = nil) -> [String] {
+        let known = lock.withLock { last[key] }
+        let first = [known, hint, RoutineTool.digest].compactMap { $0 }.first { RoutineTool.acceptedDigests.contains($0) }!
+        return [first] + RoutineTool.acceptedDigests.subtracting([first]).sorted()
+    }
+
+    static func remember(_ key: String, _ manifest: String) { lock.withLock { last[key] = manifest } }
+    static func reset() { lock.withLock { last = [:] } }
 }
