@@ -21,8 +21,8 @@ extension TypedInboxRuntime {
             }
             let response = try await client.exchange(method: "GET", path: tables.base + "/capabilities",
                                                      appNpub: nil, jsonBody: nil, appDataManifestVersion: "6")
-            guard response.status == 200, try CoreJSON.parse(response.body).verifiesTypedProfile(
-                profile, storage: RoutinesSchema.storage, required: ["devices"]) else {
+            guard response.status == 200, try CoreJSON.parse(response.body).verifiesRoutineProfile(
+                profile, required: ["devices"]) else {
                 throw FreshCoreError("device_profile_unverified")
             }
             if let changes {

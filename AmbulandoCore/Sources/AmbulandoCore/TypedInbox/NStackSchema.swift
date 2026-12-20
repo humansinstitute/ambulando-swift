@@ -3,7 +3,7 @@ import Foundation
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
     #if os(macOS)
-    case routines
+    case routines, agents
     #endif
 }
 
@@ -83,6 +83,7 @@ public enum NStackSchemaCatalog {
         let prior = chiefOfStaff?.profiles.first { $0.version == 5 && $0.sha256 == RoutinesSchema.base.sha256 }
         if prior != nil, let candidate = RoutinesSchema.profile {
             remaining.append(Node(kind: .routines, profile: candidate))
+            if let agents = AgentsSchema.profile { remaining.append(Node(kind: .agents, profile: agents)) }
         }
         #endif
         let produced = Set(remaining.map { TypedInboxInstallBase(version: $0.profile.version, sha256: $0.profile.sha256) })
@@ -124,6 +125,7 @@ public enum NStackSchemaCatalog {
             var summary = node.kind == .inbox ? inbox.summary(for: node.profile) : chiefOfStaff?.summary(for: node.profile)
             #if os(macOS)
             if node.kind == .routines, let prior { summary = RoutinesSchema.summary(node.profile, over: prior) }
+            if node.kind == .agents, let routines = RoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: routines) }
             #endif
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
@@ -136,6 +138,7 @@ public enum NStackSchemaCatalog {
         switch kind {
         #if os(macOS)
         case .routines: return "Routines tables (version 6)"
+        case .agents: return "Agents tables (version 7)"
         #endif
         case .inbox: return "Personal Inbox tables (version \(version))"
         case .chiefOfStaff: return "Chief of Staff topic index tables (version \(version))"
@@ -193,6 +196,11 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
+        case .agents:
+            guard profile == AgentsSchema.profile, let prior = RoutinesSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
+            let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
+            let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
+            try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)
         #endif
         case .inbox: try await approve(profile)
         case .chiefOfStaff: try await approveChiefOfStaff(profile)

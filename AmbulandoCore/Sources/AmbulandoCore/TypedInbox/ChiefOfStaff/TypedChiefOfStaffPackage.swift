@@ -37,7 +37,7 @@ public struct TypedChiefOfStaffPackage: Sendable {
 
     public func resolve(installedVersion: Int64, installedSha256: String) -> Resolution {
         #if os(macOS)
-        if TypedInboxInstallBase(version: installedVersion, sha256: installedSha256) == RoutinesSchema.storage,
+        if RoutinesSchema.storages.contains(TypedInboxInstallBase(version: installedVersion, sha256: installedSha256)),
            let v5 = profiles.first(where: { $0.version == 5 && $0.sha256 == RoutinesSchema.base.sha256 }) { return .current(v5) }
         #endif
         if let current = profiles.first(where: { $0.version == installedVersion && $0.sha256 == installedSha256 }) { return .current(current) }
@@ -56,7 +56,7 @@ public struct TypedChiefOfStaffPackage: Sendable {
             return (TypedInboxInstallBase(version: profile.version, sha256: profile.sha256), root)
         })
         #if os(macOS)
-        result[RoutinesSchema.storage] = result[RoutinesSchema.base]
+        for storage in RoutinesSchema.storages { result[storage] = result[RoutinesSchema.base] }
         #endif
         return result
     }

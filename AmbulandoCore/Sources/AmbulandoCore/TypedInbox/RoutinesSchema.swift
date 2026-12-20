@@ -6,6 +6,8 @@ enum RoutinesSchema {
     static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
     static let storage = TypedInboxInstallBase(version: 6, sha256: digest)
     static let base = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
+    /// Installed storage that keeps every v6 Routine table unchanged behind the v6 read profile: v6 itself and its v7 successor.
+    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage] }
     static let profile: TypedInboxPackage.Profile? = {
         guard let url = Bundle.module.url(forResource: "ambulando-routines-v6", withExtension: "json"),
               let manifest = try? CoreJSON.parse(Data(contentsOf: url)),
@@ -18,7 +20,7 @@ enum RoutinesSchema {
         let old = Set(prior.manifest["tables"]!.fields!.keys)
         let added = Set(candidate.manifest["tables"]!.fields!.keys).subtracting(old)
         let verbs = candidate.manifest["verbs"]!.fields!.filter { prior.manifest["verbs"]?[$0.key] == nil }
-        return .init(version: 6, sha256: digest, baseVersion: 5, baseSha256: prior.sha256,
+        return .init(version: candidate.version, sha256: candidate.sha256, baseVersion: prior.version, baseSha256: prior.sha256,
                      addedTables: added.sorted(), preservedTables: old.sorted(), verbs: verbs.compactMapValues(\.text),
                      ownerPermissions: [], chiefOfStaffPermissions: [])
     }
@@ -28,8 +30,12 @@ enum RoutinesSchema {
         var errorDescription: String? { "Routines approval was not confirmed (\(code)). Check the installed version before retrying." }
     }
 
-    static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile) async throws {
-        guard let profile, prior.version == base.version, prior.sha256 == base.sha256 else { throw Failure(code: "unreviewed_base") }
+    /// Stages exactly `candidate` over exactly its reviewed base (`prior`), approves that checksum and reads it back.
+    static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile,
+                        candidate: TypedInboxPackage.Profile? = profile) async throws {
+        guard let profile = candidate, prior.version == profile.base.version, prior.sha256 == profile.base.sha256,
+              profile == RoutinesSchema.profile || profile == AgentsSchema.profile else { throw Failure(code: "unreviewed_base") }
+        let digest = profile.sha256
         try await client.withTypedScope {
             func exchange(_ method: String, _ suffix: String, _ body: CoreJSON? = nil, read: String? = nil) async throws -> CoreJSON {
                 let r = try await client.exchange(method: method, path: path + suffix, appNpub: nil,

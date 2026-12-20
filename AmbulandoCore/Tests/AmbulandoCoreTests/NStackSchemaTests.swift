@@ -17,8 +17,8 @@ final class NStackSchemaTests: XCTestCase {
     }
 
     #if os(macOS)
-    private let extraVersions: [Int64] = [6]
-    private let extraKinds: [NStackSchemaKind] = [.routines]
+    private let extraVersions: [Int64] = [6, 7]
+    private let extraKinds: [NStackSchemaKind] = [.routines, .agents]
     #else
     private let extraVersions: [Int64] = []
     private let extraKinds: [NStackSchemaKind] = []
@@ -70,7 +70,7 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(item.summary?.preservedTables.count, 14)
         XCTAssertEqual(item.summary?.verbs, ["ambulando.routine_read": "channel.read", "ambulando.routine_write": "channel.write"])
         XCTAssertEqual(item.baseSha256, v5.sha256)
-        XCTAssertTrue(snapshot(.installed(RoutinesSchema.storage)).awaiting.isEmpty)
+        XCTAssertEqual(snapshot(.installed(RoutinesSchema.storage)).pending.map(\.version), [7])
         XCTAssertTrue(snapshot(.installed(.init(version: 5, sha256: "other"))).pending.isEmpty)
         let m = try XCTUnwrap(RoutinesSchema.profile?.manifest)
         let old = try XCTUnwrap(cos.profiles.last?.manifest)
@@ -82,6 +82,46 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "6", storageSha: "other"))
         XCTAssertEqual(cos.inboxSuccessors[RoutinesSchema.storage], v3)
         XCTAssertEqual(cos.resolve(installedVersion: 6, installedSha256: RoutinesSchema.digest), .current(cos.profiles.last!))
+    }
+
+    func testOnV6OnlyExactAgentsSuccessorIsPendingAndKeepsEveryV6TableAndVerb() throws {
+        let s = snapshot(.installed(RoutinesSchema.storage))
+        let item = try XCTUnwrap(s.pending.first)
+        XCTAssertEqual(item.kind, .agents)
+        XCTAssertEqual(item.title, "Agents tables (version 7)")
+        XCTAssertEqual(item.sha256, AgentsSchema.digest)
+        XCTAssertEqual(item.baseVersion, 6)
+        XCTAssertEqual(item.baseSha256, RoutinesSchema.digest)
+        XCTAssertEqual(item.summary?.addedTables, AgentsSchema.tables.sorted())
+        XCTAssertEqual(item.summary?.verbs, [:], "storage 7 adds no verb")
+        XCTAssertTrue(snapshot(.installed(AgentsSchema.storage)).awaiting.isEmpty)
+        XCTAssertTrue(snapshot(.installed(.init(version: 7, sha256: RoutinesSchema.digest))).pending.isEmpty)
+
+        let v7 = try XCTUnwrap(AgentsSchema.profile?.manifest), v6 = try XCTUnwrap(RoutinesSchema.profile?.manifest)
+        for key in ["tables", "verbs"] {
+            for (name, value) in try XCTUnwrap(v6[key]?.fields) { XCTAssertEqual(v7[key]?[name], value, name) }
+        }
+        XCTAssertEqual(v7["legacy_read_version"], v6["legacy_read_version"])
+
+        // Every v6 reader keeps working once v7 is installed; unreviewed storage stays closed.
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "7", storageSha: AgentsSchema.digest))
+        XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "7", storageSha: RoutinesSchema.digest))
+        XCTAssertEqual(cos.inboxSuccessors[AgentsSchema.storage], v3)
+        XCTAssertEqual(cos.resolve(installedVersion: 7, installedSha256: AgentsSchema.digest), .current(cos.profiles.last!))
+        let routines = try XCTUnwrap(RoutinesSchema.profile)
+        func caps(_ storage: TypedInboxInstallBase) -> CoreJSON {
+            .object(["contract": .string("app-data-v5"), "app_slug": .string("ambulando"), "ready": .bool(true),
+                     "manifest_version": .integer(6), "manifest_sha256": .string(routines.sha256),
+                     "storage_manifest_version": .integer(storage.version), "storage_manifest_sha256": .string(storage.sha256 ?? ""),
+                     "read_profile": .object(["version": .integer(6), "verified": .bool(true),
+                                              "selection": .string(AppDataTransport.profileHeader.lowercased())]),
+                     "tables": .array([.object(["name": .string("devices"),
+                                                "binding": .object(["state": .string("active"), "verified": .bool(true)])])])])
+        }
+        XCTAssertTrue(caps(RoutinesSchema.storage).verifiesRoutineProfile(routines, required: ["devices"]))
+        XCTAssertTrue(caps(AgentsSchema.storage).verifiesRoutineProfile(routines, required: ["devices"]))
+        XCTAssertFalse(caps(.init(version: 7, sha256: RoutinesSchema.digest)).verifiesRoutineProfile(routines, required: ["devices"]))
+        XCTAssertFalse(caps(.init(version: 8, sha256: AgentsSchema.digest)).verifiesRoutineProfile(routines, required: ["devices"]))
     }
 
     #else
@@ -137,10 +177,25 @@ final class NStackSchemaTests: XCTestCase {
 #if os(macOS)
 extension NStackSchemaTests {
     func testRoutinesSignedApprovalAndCollisionHandling() async throws {
+        try await signedApproval(prior: try XCTUnwrap(cos.profiles.last), candidate: try XCTUnwrap(RoutinesSchema.profile))
+    }
+
+    func testAgentsSignedApprovalOverExactlyV6() async throws {
+        let v6 = try XCTUnwrap(RoutinesSchema.profile), v7 = try XCTUnwrap(AgentsSchema.profile)
+        try await signedApproval(prior: v6, candidate: v7)
+        // Never staged over anything but exactly v6, and only the bundled v7.
+        let client = TowerClient(origin: try TowerOrigin("https://nstack.example"), transport: StubTransport { _ in XCTFail(); return (500, [:]) },
+                                 signer: try await makeIdentity(), typedManifestBase: "/x")
+        for (prior, candidate) in [(try XCTUnwrap(cos.profiles.last), v7), (v7, v7)] {
+            do { try await RoutinesSchema.approve(client: client, path: "/x", prior: prior, candidate: candidate); XCTFail() }
+            catch let failure as RoutinesSchema.Failure { XCTAssertEqual(failure.code, "unreviewed_base") }
+        }
+    }
+
+    private func signedApproval(prior: TypedInboxPackage.Profile, candidate: TypedInboxPackage.Profile) async throws {
         let path = "/api/v5/workspaces/\(TypedChiefOfStaffLiveShapeTests.ws)/apps/\(TypedChiefOfStaffLiveShapeTests.app)"
         let identity = try await makeIdentity()
-        let prior = try XCTUnwrap(cos.profiles.last)
-        let candidate = try XCTUnwrap(RoutinesSchema.profile)
+        let next = String(candidate.version), last = String(prior.version)
         for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] {
             let transport = StubTransport { request in
                 let signature = try decodeAuthorization(request)
@@ -152,28 +207,28 @@ extension NStackSchemaTests {
                         XCTAssertEqual(request.url?.path, path + "/manifest")
                         XCTAssertEqual(body, TypedInboxApproval.stageBody(candidate))
                         if mode == "collision" { return (409, ["code": "manifest_version_reused"]) }
-                        return (200, ["manifest_version": 6, "checksum": mode == "wrongDigest" ? "other" : candidate.sha256, "approved": false])
+                        return (200, ["manifest_version": candidate.version, "checksum": mode == "wrongDigest" ? "other" : candidate.sha256, "approved": false])
                     }
                     XCTAssertEqual(request.url?.path, path + "/manifest/approve")
-                    XCTAssertEqual(body, .object(["manifest_version": .integer(6), "manifest_sha256": .string(candidate.sha256)]))
-                    return (200, ["manifest_version": 6, "checksum": mode == "wrongApproval" ? "other" : candidate.sha256, "approved": true])
+                    XCTAssertEqual(body, .object(["manifest_version": .integer(candidate.version), "manifest_sha256": .string(candidate.sha256)]))
+                    return (200, ["manifest_version": candidate.version, "checksum": mode == "wrongApproval" ? "other" : candidate.sha256, "approved": true])
                 }
                 XCTAssertEqual(request.url?.path, path + "/capabilities")
                 let read = try XCTUnwrap(request.value(forHTTPHeaderField: AppDataTransport.profileHeader))
-                let p = read == "5" ? prior : candidate
+                let p = read == last ? prior : candidate
                 let tables: [[String: Any]] = p.manifest["tables"]!.fields!.keys.map {
                     ["name": $0, "binding": ["state": "active", "verified": true]]
                 }
                 return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "manifest_version": read,
                               "manifest_sha256": p.sha256, "storage_manifest_version": read,
                               "storage_manifest_sha256": mode == "changedBase" ? "other" : p.sha256,
-                              "ready": !(mode == "badReadback" && read == "6"), "tables": tables,
+                              "ready": !(mode == "badReadback" && read == next), "tables": tables,
                               "read_profile": ["version": read, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()]])
             }
             let client = TowerClient(origin: try TowerOrigin("https://nstack.example"), transport: transport,
                                      signer: identity, typedManifestBase: path)
             do {
-                try await RoutinesSchema.approve(client: client, path: path, prior: prior)
+                try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: candidate)
                 XCTAssertEqual(mode, "success")
             } catch is RoutinesSchema.Failure { XCTAssertNotEqual(mode, "success") }
             let count = ["changedBase": 1, "collision": 2, "wrongDigest": 2, "wrongApproval": 4][mode] ?? 5

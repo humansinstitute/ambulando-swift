@@ -299,8 +299,7 @@
         appDataManifestVersion: "6")
       guard response.status == 200, let caps = try? CoreJSON.parse(response.body),
         caps["features"]?.values?.contains(.string("channel_approval_v1")) == true,
-        caps.verifiesTypedProfile(
-          profile, storage: RoutinesSchema.storage, required: RoutineLibrary.names)
+        caps.verifiesRoutineProfile(profile, required: RoutineLibrary.names)
       else { throw FreshCoreError("routine_profile_unavailable") }
     }
 
