@@ -350,3 +350,34 @@ Use an IANA zone or UTC, sorted unique weekdays from Monday (1) to Sunday (7), a
 The helper registry owns the clock independently of Mac windows. With a trusted source attached, it checks on startup and every 15 seconds, including after sleep and reconnect. From schedule activation or last accepted occurrence, `catch_up_once` selects the latest due slot, `catch_up_all` takes the oldest outstanding slot per pass, and `skip` accepts only the current scheduled minute. A stable occurrence ID includes the service, workspace, app, channel, Routine, edition, trigger and UTC instant. The helper never substitutes another installation.
 
 The server enforces the run limit, occurrence deduplication, assignment, binding and lease. The host enforces local step permissions. Interrupted work requires reconciliation before replay.
+
+## Remote creation and configuration (storage 7, owner session)
+
+Workspaces with Ambulando App Data storage 7 (`2ab2003e…a163f9`, purely additive over storage 6) can hold portable
+agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machines`, `agent_grants` and
+`routine_trigger_consents`. The rules are ported verbatim from sol `src/app-data/agents-contract.js` into
+`AmbulandoCore/AgentDefinitions` and checked against the shared vectors (`Fixtures/AgentDefinitions/agents-r3-vectors.json`).
+
+- **Who applies them.** The workspace owner's unlocked session on the Mac that hosts the agents
+  (`MacAgentDefinitions`). It runs for each enabled owned standard workspace on the current account in which this Mac
+  is an enrolled Routine device. Delegates never sign or apply anything on another Mac.
+- **Model IDs.** The Agent Host signs its usable IDs onto its own device record (`models`): a bare harness (`claude_code`,
+  `codex`, `opencode`, `antigravity`) for each installed CLI, which runs its own default, and `pi/<model>` for the
+  managed relay's public tariff list when Pi Durable is available. Nothing is installed, no catalogue is hardcoded, and
+  an explicit model that is not usable blocks with `model_unavailable`. It never falls back silently. The owner's
+  `agent_machines` offer is rewritten only when the label, offer or list changes.
+- **Applying.** Editions go through the existing operations: profile name, provider replacement, internet, folder
+  grants and owner-signed trusted-author changes (instructors are the trusted authors after the owner). A `pi/<model>`
+  edition needs an existing managed spending approval; otherwise it is blocked with `spending_approval_required`, and
+  spending is never created remotely. The agent's own home folder is local, not portable. It is never listed or
+  removed. On failure the working revision is restored and status is `blocked` with the reason.
+- **Local approval.** Creation and promotion always wait for **Approve** in the Agents list on this Mac, which shows
+  the name, harness, model, instructors, internet and folders. **Decline** records `rejected`.
+- **Existing agents.** **Allow editing from other devices** (agent settings, Workspace section) records the agent's current
+  portable settings as revision 1 `adopt`. It keeps the same identity and files and does no file sync.
+- **Trigger consent (phase 3).** A verified consent by the owner, or by a live delegate who did not write the edition,
+  enables the approved schedule of the **current** assignment on this Mac once per assignment. It replaces only the
+  local **Enable schedule** step. Assignment and edition review are unchanged.
+- **Activation.** Readers accept storage 6 and 7. The owner can install storage 7 only when every non-revoked Routine
+  device has reported models (`machines_not_ready` otherwise). Device requests name the latest approved manifest and
+  retry the other accepted digest only after a neutral 404.
