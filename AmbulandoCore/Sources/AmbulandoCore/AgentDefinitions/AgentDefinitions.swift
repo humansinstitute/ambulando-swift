@@ -164,15 +164,15 @@ public struct AgentEdition: Sendable, Equatable, Identifiable {
                                            "machine_binding_id", "name", "harness", "model_id", "instructors", "internet",
                                            "folders", "template"]
 
-    /// Parses one `agent_editions` row. Tombstoned or malformed rows are rejected rather than repaired.
+    /// Parses one `agent_editions` row (columns `id`, `payload`; identity and revision live in the payload).
+    /// Tombstoned or malformed rows are rejected rather than repaired.
     public init(row: CoreJSON) throws {
         guard row["deleted_at"] == nil || row["deleted_at"] == .null,
-              let id = AgentDefinitions.lowerUUID(row["id"]), let agent = AgentDefinitions.lowerUUID(row["agent_id"]),
-              let revision = row["revision_no"]?.number ?? row["revision_no"]?.text.flatMap(Int64.init),
+              let id = AgentDefinitions.lowerUUID(row["id"]),
               let creator = AgentDefinitions.lowerUUID(row["created_by_actor_id"]),
               let p = AgentDefinitions.closed(row["payload"], Self.payloadKeys),
               p["schema"]?.text == AgentDefinitions.editionSchema,
-              p["agent_id"]?.text == agent, p["revision_no"]?.number == revision,
+              let agent = AgentDefinitions.lowerUUID(p["agent_id"]), let revision = p["revision_no"]?.number,
               let kind = p["kind"]?.text.flatMap(Kind.init(rawValue:)),
               let home = AgentDefinitions.lowerUUID(p["home_workspace_id"]),
               let machine = AgentDefinitions.lowerUUID(p["machine_binding_id"]),
@@ -184,10 +184,11 @@ public struct AgentEdition: Sendable, Equatable, Identifiable {
               let ref = template["ref"]?.text, let version = template["version"]?.text else {
             throw FreshCoreError("agent_edition_invalid")
         }
+        // The wire has no nulls: an empty string means no base edition.
         let base: String?
-        switch p["base_edition_id"] {
-        case .null?: base = nil
-        case let value?: guard let parsed = AgentDefinitions.lowerUUID(value) else { throw FreshCoreError("agent_edition_invalid") }; base = parsed
+        switch p["base_edition_id"]?.text {
+        case ""?: base = nil
+        case let text?: guard let parsed = AgentDefinitions.lowerUUID(.string(text)) else { throw FreshCoreError("agent_edition_invalid") }; base = parsed
         case nil: throw FreshCoreError("agent_edition_invalid")
         }
         let instructors = try instructorValues.map { value -> String in
@@ -211,7 +212,7 @@ public struct AgentEdition: Sendable, Equatable, Identifiable {
     public var payload: CoreJSON {
         .object([
             "schema": .string(AgentDefinitions.editionSchema), "agent_id": .string(agentId), "revision_no": .integer(revisionNo),
-            "kind": .string(kind.rawValue), "base_edition_id": baseEditionId.map(CoreJSON.string) ?? .null,
+            "kind": .string(kind.rawValue), "base_edition_id": .string(baseEditionId ?? ""),
             "home_workspace_id": .string(homeWorkspaceId), "machine_binding_id": .string(machineBindingId),
             "name": .string(settings.name), "harness": .string(settings.harness.rawValue), "model_id": .string(settings.modelId),
             "instructors": .array(settings.instructors.map(CoreJSON.string)), "internet": .string(settings.internet.rawValue),
@@ -221,9 +222,7 @@ public struct AgentEdition: Sendable, Equatable, Identifiable {
     }
 
     /// Insert fields for `agent_editions`.
-    public var rowFields: CoreJSON {
-        .object(["id": .string(id), "agent_id": .string(agentId), "revision_no": .integer(revisionNo), "payload": payload])
-    }
+    public var rowFields: CoreJSON { .object(["id": .string(id), "payload": payload]) }
 }
 
 public struct AgentStatus: Sendable, Equatable {
@@ -273,16 +272,17 @@ public struct AgentStatus: Sendable, Equatable {
               let state = p["state"]?.text.flatMap(State.init(rawValue:)), let reason = p["reason"]?.text else {
             throw FreshCoreError("agent_status_invalid")
         }
-        func optional<T>(_ key: String, _ parse: (CoreJSON) -> T?) throws -> T? {
+        // The wire has no nulls: "" and 0 mean not applied yet, "" means no agent identity yet.
+        func optional<T>(_ key: String, empty: CoreJSON, _ parse: (CoreJSON) -> T?) throws -> T? {
             guard let value = p[key] else { throw FreshCoreError("agent_status_invalid") }
-            if value == .null { return nil }
+            if value == empty { return nil }
             guard let parsed = parse(value) else { throw FreshCoreError("agent_status_invalid") }
             return parsed
         }
         try self.init(agentId: agent, machineBindingId: machine, requestedEditionId: requested, requestedRevisionNo: requestedNo,
-                      appliedEditionId: optional("applied_edition_id") { AgentDefinitions.lowerUUID($0) },
-                      appliedRevisionNo: optional("applied_revision_no") { $0.number },
-                      state: state, reason: reason, agentNpub: optional("agent_npub") { $0.text })
+                      appliedEditionId: optional("applied_edition_id", empty: .string("")) { AgentDefinitions.lowerUUID($0) },
+                      appliedRevisionNo: optional("applied_revision_no", empty: .integer(0)) { $0.number },
+                      state: state, reason: reason, agentNpub: optional("agent_npub", empty: .string("")) { $0.text })
         creatorActorId = creator
         createdAt = row["created_at"]?.text
     }
@@ -291,9 +291,8 @@ public struct AgentStatus: Sendable, Equatable {
         .object([
             "schema": .string(AgentDefinitions.statusSchema), "agent_id": .string(agentId), "machine_binding_id": .string(machineBindingId),
             "requested_edition_id": .string(requestedEditionId), "requested_revision_no": .integer(requestedRevisionNo),
-            "applied_edition_id": appliedEditionId.map(CoreJSON.string) ?? .null,
-            "applied_revision_no": appliedRevisionNo.map(CoreJSON.integer) ?? .null,
-            "state": .string(state.rawValue), "reason": .string(reason), "agent_npub": agentNpub.map(CoreJSON.string) ?? .null,
+            "applied_edition_id": .string(appliedEditionId ?? ""), "applied_revision_no": .integer(appliedRevisionNo ?? 0),
+            "state": .string(state.rawValue), "reason": .string(reason), "agent_npub": .string(agentNpub ?? ""),
         ])
     }
 
@@ -363,14 +362,19 @@ extension AgentDefinitions {
         }
         let ownStatus = statuses.filter { $0.creatorActorId == ownerActorId }
         return Dictionary(grouping: editions, by: \.agentId).keys.sorted().map { agent in
-            let rows = editions.filter { $0.agentId == agent }.sorted { $0.revisionNo < $1.revisionNo }
+            // Revision numbers are not unique on the server. Order by number, then creation, then ID; the first authorised
+            // edition at a number wins and later duplicates are ignored, so a racing or squatting row cannot replace it.
+            let rows = editions.filter { $0.agentId == agent }.sorted {
+                ($0.revisionNo, $0.createdAt ?? "", $0.id) < ($1.revisionNo, $1.createdAt ?? "", $1.id)
+            }
             var ignored: [AgentEdition] = []
+            var taken = Set<Int64>()
             var anchor: AgentEdition?
             var requested: AgentEdition?
             var requestedAuthority: AgentDefinitionView.Authority?
             var backup: AgentEdition?
             for edition in rows {
-                guard let who = authority(edition) else { ignored.append(edition); continue }
+                guard let who = authority(edition), taken.insert(edition.revisionNo).inserted else { ignored.append(edition); continue }
                 switch edition.kind {
                 case .create where edition.homeWorkspaceId == workspaceId && anchor == nil,
                      .promote where edition.homeWorkspaceId == workspaceId:

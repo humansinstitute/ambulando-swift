@@ -1,0 +1,29 @@
+{
+  "contract": "ambulando-agents-r3 draft 2",
+  "expands_access": [
+    { "name": "same settings", "applied": { "internet": "24h", "folders": [{ "path": "/a", "mode": "read_write" }] }, "next": { "internet": "24h", "folders": [{ "path": "/a", "mode": "read_write" }] }, "expands": false },
+    { "name": "narrow internet and remove folder", "applied": { "internet": "always", "folders": [{ "path": "/a", "mode": "read_write" }] }, "next": { "internet": "off", "folders": [] }, "expands": false },
+    { "name": "read_write to read_only", "applied": { "internet": "off", "folders": [{ "path": "/a", "mode": "read_write" }] }, "next": { "internet": "off", "folders": [{ "path": "/a", "mode": "read_only" }] }, "expands": false },
+    { "name": "new path", "applied": { "internet": "off", "folders": [] }, "next": { "internet": "off", "folders": [{ "path": "/b", "mode": "read_only" }] }, "expands": true },
+    { "name": "read_only to read_write", "applied": { "internet": "off", "folders": [{ "path": "/a", "mode": "read_only" }] }, "next": { "internet": "off", "folders": [{ "path": "/a", "mode": "read_write" }] }, "expands": true },
+    { "name": "24h to 7d", "applied": { "internet": "24h", "folders": [] }, "next": { "internet": "7d", "folders": [] }, "expands": true },
+    { "name": "off to always", "applied": { "internet": "off", "folders": [] }, "next": { "internet": "always", "folders": [] }, "expands": true }
+  ],
+  "consent_event": {
+    "input": {
+      "workspaceId": "2E5CAEFD-DD65-45D2-B747-EE874E8E5FC9", "appNpub": "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5",
+      "recordId": "11111111-1111-4111-8111-111111111111", "channelId": "0617d526-88dc-4dc2-9876-08349ab60eca",
+      "routineId": "22222222-2222-4222-8222-222222222222", "versionId": "33333333-3333-4333-8333-333333333333",
+      "decisionId": "44444444-4444-4444-8444-444444444444", "bindingId": "55555555-5555-4555-8555-555555555555",
+      "payloadSha256": "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+    },
+    "event": {
+      "kind": 33358, "content": "ambulando.routine-trigger-consent.v1",
+      "tags": [["workspace", "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"], ["app", "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"],
+        ["record", "11111111-1111-4111-8111-111111111111"], ["channel", "0617d526-88dc-4dc2-9876-08349ab60eca"],
+        ["routine", "22222222-2222-4222-8222-222222222222"], ["version", "33333333-3333-4333-8333-333333333333"],
+        ["decision", "44444444-4444-4444-8444-444444444444"], ["binding", "55555555-5555-4555-8555-555555555555"],
+        ["sha", "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"]]
+    }
+  }
+}

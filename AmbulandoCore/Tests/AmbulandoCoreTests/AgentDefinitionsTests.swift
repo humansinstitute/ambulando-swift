@@ -45,6 +45,8 @@ final class AgentDefinitionsTests: XCTestCase {
         var row = original.rowFields.fields!
         row["created_by_actor_id"] = .string(owner)
         row["container_id"] = .string(other)
+        XCTAssertEqual(Set(original.rowFields.fields!.keys), ["id", "payload"])
+        XCTAssertEqual(original.payload["base_edition_id"], .string(""))
         let parsed = try AgentEdition(row: .object(row))
         XCTAssertEqual(parsed.payload, original.payload)
         XCTAssertEqual(parsed.settings, original.settings)
@@ -54,6 +56,7 @@ final class AgentDefinitionsTests: XCTestCase {
             { (p: inout [String: CoreJSON]) in p["purpose"] = .string("never on the wire") },
             { (p: inout [String: CoreJSON]) in p.removeValue(forKey: "template") },
             { (p: inout [String: CoreJSON]) in p["revision_no"] = .integer(2) },
+            { (p: inout [String: CoreJSON]) in p["base_edition_id"] = .null },
             { (p: inout [String: CoreJSON]) in p["harness"] = .string("claude_code@2.1") },
             { (p: inout [String: CoreJSON]) in p["model_id"] = .string(" spaced") },
             { (p: inout [String: CoreJSON]) in p["folders"] = .array([.object(["path": .string("/a/../b"), "mode": .string("read_only")])]) },
@@ -76,8 +79,11 @@ final class AgentDefinitionsTests: XCTestCase {
                                      appliedEditionId: nil, appliedRevisionNo: nil, state: .blocked, reason: "model_unavailable", agentNpub: rickNpub)
         var row = status.rowFields(id: UUID().uuidString.lowercased()).fields!
         row["created_by_actor_id"] = .string(owner)
+        XCTAssertEqual(row["payload"]?["applied_edition_id"], .string(""), "the wire has no nulls")
+        XCTAssertEqual(row["payload"]?["applied_revision_no"], .integer(0))
         let parsed = try AgentStatus(row: .object(row))
         XCTAssertTrue(parsed.sameOutcome(status))
+        XCTAssertNil(parsed.appliedEditionId)
         XCTAssertEqual(parsed.creatorActorId, owner)
         XCTAssertThrowsError(try AgentStatus(agentId: agent, machineBindingId: machine, requestedEditionId: agent, requestedRevisionNo: 1,
                                              appliedEditionId: agent, appliedRevisionNo: nil, state: .applied, reason: "", agentNpub: nil))
@@ -233,5 +239,39 @@ final class AgentDefinitionsTests: XCTestCase {
         XCTAssertFalse(report.contains("bad id"))
         XCTAssertFalse(report.contains("x:default"), "only installed harness defaults are reported")
         XCTAssertEqual(AgentDefinitions.modelReport(installed: [], catalogue: []), [])
+    }
+
+    func testDuplicateRevisionNumbersKeepTheFirstAuthorisedEdition() throws {
+        let create = try edition(1, kind: .create)
+        func at(_ time: String, by creator: String, model: String) throws -> AgentEdition {
+            try AgentEdition(id: UUID().uuidString.lowercased(), agentId: agent, revisionNo: 2, kind: .edit, baseEditionId: create.id,
+                             homeWorkspaceId: workspace, machineBindingId: machine, settings: settings(model: model, harness: .pi),
+                             creatorActorId: creator, createdAt: time)
+        }
+        let squat = try at("2026-12-20T00:00:00Z", by: stranger, model: "squatted")
+        let first = try at("2026-12-20T00:00:01Z", by: owner, model: "gpt-oss-120b")
+        let second = try at("2026-12-20T00:00:02Z", by: owner, model: "other")
+        let v = view([second, create, squat, first])
+        XCTAssertEqual(v.requested?.id, first.id, "a squatting row cannot take the number")
+        XCTAssertEqual(Set(v.ignored.map(\.id)), [squat.id, second.id])
+        XCTAssertEqual(v.nextRevisionNo, 3)
+    }
+
+    func testSharedExpansionVectors() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/AgentDefinitions/agents-r3-vectors.json")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(root["expands_access"] as? [[String: Any]])
+        XCTAssertFalse(cases.isEmpty)
+        func parse(_ any: Any?) throws -> AgentPortableSettings {
+            let o = try XCTUnwrap(any as? [String: Any])
+            let folders = try (o["folders"] as? [[String: String]] ?? []).map {
+                try AgentFolder(path: $0["path"]!, mode: AgentFolder.Mode(rawValue: $0["mode"]!)!)
+            }
+            return try settings(internet: AgentInternetMode(rawValue: o["internet"] as! String)!, folders: folders)
+        }
+        for c in cases {
+            let applied = try parse(c["applied"]), next = try parse(c["next"])
+            XCTAssertEqual(!next.widens(from: applied).isEmpty, c["expands"] as? Bool, c["name"] as? String ?? "")
+        }
     }
 }
