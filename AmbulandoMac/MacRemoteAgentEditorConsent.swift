@@ -24,9 +24,7 @@ enum MacRemoteAgentEditorConsent {
                   let me = members.first(where: { $0.npub == scope.signerNpub })?.actorId else { return }
             let pins = try RoutineTriggerConsent.Pins(channelId: proposal.channel, routineId: routine, versionId: proposal.version,
                                                       decisionId: decision, bindingId: binding, payloadSha256: proposal.digest)
-            let tables = try typed.remoteAgentEditorTables(ownerActorId: owner) {
-                Set(try await reader.members(workspaceId: scope.workspaceId).map(\.actorId))
-            }
+            let tables = try typed.remoteAgentEditorTables(ownerActorId: owner)
             let signer = scope.signerNpub
             guard target.isCurrent else { return }
             try await tables.writeConsent(pins, ownerActorId: owner, selfActorId: me) { template in
