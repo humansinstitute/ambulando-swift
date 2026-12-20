@@ -60,6 +60,7 @@ struct AmbulandoMacApp: App {
                 delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
             }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
+            .task(id: delegate.model.agentAccount) { await delegate.ui.agentDefinitions.run(delegate.model) }
             .task(id: delegate.model.isUnlocked) { await MacRoutineExecution.receiveRequests(delegate.model) }
             .task { await delegate.model.start() }
     }
@@ -215,6 +216,7 @@ final class MacUI {
     /// The Local agent helper bridge (Settings > Local agent); reconnects to a running helper at launch.
     let localAgent = MacLocalAgentBridge()
     let accountAgents = MacAccountAgents()
+    let agentDefinitions = MacAgentDefinitions()
 }
 
 /// The browser window: the shared `BrowserView`. Its **Ambulando** button and closing the window both end the browsing

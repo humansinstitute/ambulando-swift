@@ -46,7 +46,7 @@ public struct PortableSettingsRefusal: Error, Equatable, Sendable {
 
 extension LocalAgentStateSnapshot {
     /// The home-workspace binding: the one whose first trusted author is the workspace owner.
-    func homeBinding(workspaceId: String, owner: String) -> WorkspaceEnrollmentBinding? {
+    public func homeBinding(workspaceId: String, owner: String) -> WorkspaceEnrollmentBinding? {
         bindings.first { $0.workspaceId == workspaceId && $0.enabled && $0.trustedAuthors.first == owner }
     }
 
