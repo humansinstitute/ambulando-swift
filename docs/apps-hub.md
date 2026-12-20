@@ -337,15 +337,23 @@ Back up important data before clearing that store.
 
 ### Private apps on iPhone (134) and Mac (392)
 
-With the same account and workspace enabled, refresh Apps on Mac and then
-on iPhone. Existing Mac installations supply the original discovery links
-automatically. On iPhone, open **Apps → Private apps**, select Tracker,
+With the same account and workspace enabled, existing Mac installations
+supply the original discovery links automatically. On iPhone, open **Apps → Private apps**, select Tracker,
 review its File ID, revision, server and data namespace, then choose
 **Trust and open**. Approve key operations once or for up to an hour in
 this launch. Tracker's **Lock** closes the tab. On iPhone **Revoke all key
 approvals** also closes the tab and cancels outstanding transfers. It cannot
 undo a write already received by the server.
 The verified package supplies the displayed title and optional PNG after launch.
+
+To reload a private app on iPhone, go to **Apps → Private apps** and tap
+**… → Update to latest** beside the app, including Tracker. The row shows
+the last opened revision. Update downloads the current authorized package
+again even if that revision is unchanged. Review the verified revision and
+permissions, then choose **Trust and open**. The new viewer uses the same
+local storage and replaces the old tab only after WebKit commits the page.
+Cancel or a failed download leaves the existing viewer alone. Access loss
+can still close it independently. If offline, reconnect and try again.
 
 The phone follows the same standard-workspace discovery rules as Mac.
 It never publishes a copy of the Mac browser profile, locally saved data,
@@ -373,6 +381,8 @@ and default namespace. Set `scratch` to an empty ignored directory and
 `zip` to that archive. The first check uses Mac WebKit with mocked signing
 and fetch. The second links an existing Mac Release build of AmbulandoCore
 and uses separate disposable stores, a synthetic signer and a mock directory.
+It checks repeated signed downloads at the same revision and verifies an
+offline update fails without removing the ordinary cached copy.
 Both checks run locally. An iPhone build and on-device test remain separate.
 
 ```sh
@@ -385,7 +395,8 @@ p="$b/Products/Release"
 swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos15.0 \
   -I "$p" -Xcc -fmodule-map-file="$b/Intermediates.noindex/GeneratedModuleMaps/libsecp256k1.modulemap" \
   "$p"/{AmbulandoCore,AmbulandoSyncCrypto,CryptoSwift,FxProtocol,P256K,libsecp256k1}.o \
-  -lsqlite3 -lz scripts/check-private-sync.swift -o "$scratch/check-sync"
+  -lsqlite3 -lz -D PRIVATE_UPDATE_CHECK Ambulando/Browser/PhonePrivateApps.swift \
+  scripts/check-private-sync.swift -o "$scratch/check-sync"
 "$scratch/check-sync" "$zip"
 ```
 

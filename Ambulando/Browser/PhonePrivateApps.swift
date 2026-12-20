@@ -1,5 +1,29 @@
-#if os(iOS)
+#if os(iOS) || PRIVATE_UPDATE_CHECK
 import AmbulandoCore
+import Foundation
+
+// A unique cache forces the signed export route even for an unchanged digest.
+// Keep the regular transfer queue, cached copies and website profile untouched.
+func freshPhonePackage(_ sync: WorkspaceSync, _ connection: ConnectionRecord,
+                       _ workspace: WorkspaceRecord, file: FileRecord) async throws -> Data {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let url = try await sync.fileForExport(connection, workspace, file: file, cache: FileCache(root: root))
+    try Task.checkCancellation()
+    guard url.path.hasPrefix(root.path + "/") else { throw CocoaError(.fileReadCorruptFile) }
+    return try readPhonePackage(url, file: file)
+}
+
+private func readPhonePackage(_ url: URL, file: FileRecord) throws -> Data {
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    let bytes = try handle.read(upToCount: 8_388_609) ?? Data()
+    guard bytes.count == file.sizeBytes else { throw CocoaError(.fileReadCorruptFile) }
+    return bytes
+}
+#endif
+
+#if os(iOS)
 import SwiftUI
 import WebKit
 
@@ -37,7 +61,7 @@ extension AppModel {
         return true
     }
 
-    fileprivate func reviewPhoneSite(_ site: PrivateSite) async throws -> PhoneReview {
+    fileprivate func reviewPhoneSite(_ site: PrivateSite, updating: Bool) async throws -> PhoneReview {
         guard canUse(site), let sync, let connection, let workspace = selectedWorkspace,
               let boundary = selectedWorkspaceBoundary, let link = site.link else { throw NSiteFailure.invalid }
         let epoch = wikiContextEpoch
@@ -46,14 +70,14 @@ extension AppModel {
               file.rowVersion >= link.revision else { throw NSiteFailure.invalid }
         // Schema 1 discovery rows are create-only. Only the authorized File can supply a newer release.
         try site.checkSource(file, latest: file.rowVersion > link.revision)
-        let url = try await fileForExport(file, in: workspace)
-        let package = try await Task.detached {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let bytes = try handle.read(upToCount: 8_388_609) ?? Data()
-            guard bytes.count == file.sizeBytes else { throw NSiteFailure.invalid }
-            return try PrivatePackage(bytes)
-        }.value
+        let package: PrivatePackage
+        if updating {
+            let bytes = try await freshPhonePackage(sync, connection, workspace, file: file)
+            package = try await Task.detached { try PrivatePackage(bytes) }.value
+        } else {
+            let url = try await fileForExport(file, in: workspace)
+            package = try await Task.detached { try PrivatePackage(readPhonePackage(url, file: file)) }.value
+        }
         var verified = try site.verified(file, package: package)
         verified.link = link
         verified.installationNonce = UUID()
@@ -61,7 +85,7 @@ extension AppModel {
               package.manifest.alias == link.alias, file.rowVersion > link.revision || package.manifest.name == link.title,
               package.manifest.origins.isEmpty || PrivateRowsPolicy.supports(package.manifest, origin: boundary.origin,
                   workspaceID: boundary.workspaceId, app: boundary.appNpub) else { throw NSiteFailure.invalid }
-        return PhoneReview(site: verified, package: package, epoch: epoch)
+        return PhoneReview(site: verified, package: package, epoch: epoch, updating: updating)
     }
 
     private func observePrivateTab(_ tab: BrowserTab) {
@@ -87,10 +111,18 @@ extension AppModel {
               file.workspaceId == workspace.id, file.channelId == site.channel, file.scopeId == site.sourceScope,
               file.storageObjectId == site.objectID, file.rowVersion == site.revision, file.sha256 == site.digest,
               PrivateSite.version(file) == site.versionID else { throw NSiteFailure.stale }
-        for tab in browser.tabs where tab.installationID == site.id { browser.close(tab) }
         let card = PrivateCard(title: review.package.manifest.name, icon: review.package.iconPNG,
                                revision: file.rowVersion, alias: review.package.manifest.alias)
-        UserDefaults.standard.set(try JSONEncoder().encode(card), forKey: "PhonePrivateCard." + site.id)
+        let encoded = try JSONEncoder().encode(card)
+        if review.updating {
+            try await host.startAndWaitForCommit()
+            guard !Task.isCancelled, canUse(site), review.epoch == wikiContextEpoch else {
+                host.web.stopLoading()
+                throw NSiteFailure.invalid
+            }
+        }
+        for tab in browser.tabs where tab.installationID == site.id { browser.close(tab) }
+        UserDefaults.standard.set(encoded, forKey: "PhonePrivateCard." + site.id)
         let tab = browser.register(host.web)
         tab.privateViewer = host
         tab.installationID = site.id
@@ -132,7 +164,8 @@ extension AppModel {
         }
         browser.select(tab)
         browser.presented = true
-        host.start()
+        if review.updating { browser.documentCommitted(tab) }
+        else { host.start() }
     }
 }
 
@@ -140,6 +173,7 @@ private struct PhoneReview: Identifiable {
     let site: PrivateSite
     let package: PrivatePackage
     let epoch: Int
+    let updating: Bool
     var id: String { site.id }
 }
 
@@ -164,6 +198,16 @@ struct PhonePrivateApps: View {
         }
     }
 
+    private func prepare(_ site: PrivateSite, updating: Bool) {
+        guard active, !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do { review = try await model.reviewPhoneSite(site, updating: updating) }
+            catch { failed = true }
+        }
+    }
+
     var body: some View {
         if !sites.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -172,15 +216,15 @@ struct PhonePrivateApps: View {
                     if let link = site.link, !hidden.contains(site.id) {
                         HStack {
                             Button {
-                                busy = true
-                                Task {
-                                    defer { busy = false }
-                                    do { review = try await model.reviewPhoneSite(site) }
-                                    catch { failed = true }
-                                }
+                                prepare(site, updating: false)
                             } label: {
                                 Label {
-                                    Text(cards[site.id]?.title ?? link.title)
+                                    VStack(alignment: .leading) {
+                                        Text(cards[site.id]?.title ?? link.title)
+                                        if let card = cards[site.id] {
+                                            Text("Last opened · Revision \(card.revision)").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
                                 } icon: {
                                     if let png = cards[site.id]?.icon, let icon = UIImage(data: png) {
                                         Image(uiImage: icon).resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 8))
@@ -189,12 +233,16 @@ struct PhonePrivateApps: View {
                             }
                             Spacer()
                             Menu {
+                                Button("Update to latest", systemImage: "arrow.clockwise") {
+                                    prepare(site, updating: true)
+                                }
                                 Button("Hide on this phone") {
                                     for tab in model.browser.tabs where tab.installationID == site.id { model.browser.close(tab) }
                                     UserDefaults.standard.set(true, forKey: site.hiddenKey)
                                     hidden.insert(site.id)
                                 }
-                            } label: { Image(systemName: "ellipsis.circle") }
+                            } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }
+                            .accessibilityLabel("Options for \(cards[site.id]?.title ?? link.title)")
                         }
                     }
                 }
@@ -219,7 +267,7 @@ struct PhonePrivateApps: View {
             .alert("Private app unavailable", isPresented: $failed) {
                 Button("OK") {}
             } message: { Text("Check your connection and File access. Only verified, compatible packages can open.") }
-            .alert("Review private app", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } }), presenting: review) { item in
+            .alert(review?.updating == true ? "Latest package verified" : "Review private app", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } }), presenting: review) { item in
                 Button("Trust and open") {
                     guard active else { return }
                     busy = true

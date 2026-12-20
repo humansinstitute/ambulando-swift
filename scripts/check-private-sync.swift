@@ -15,6 +15,10 @@ private actor Directory: HTTPTransport {
     var row: [String:Any]?
     init(_ workspace: String, _ app: String) { self.workspace = workspace; self.app = app }
 
+    private var payload = Data()
+    private(set) var downloads = 0
+    func serve(_ bytes: Data) { payload = bytes }
+
     func remove() { row = nil }
     func replace(_ link: PrivateSiteLink) throws {
         row?["data"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link))
@@ -23,6 +27,16 @@ private actor Directory: HTTPTransport {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
         precondition(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Nostr ") == true)
+        if url.path.contains("/objects/") {
+            downloads += 1
+            guard !payload.isEmpty else { throw URLError(.notConnectedToInternet) }
+            let range = request.value(forHTTPHeaderField: "Range")!
+            let bounds = range.dropFirst(6).split(separator: "-").compactMap { Int($0) }
+            let headers = ["Content-Range": "bytes " + range.dropFirst(6) + "/\(payload.count)",
+                           "X-Wingman-Sha256": SHA256Hex.of(payload)]
+            return (payload.subdata(in: bounds[0]..<(bounds[1]+1)),
+                    HTTPURLResponse(url:url,statusCode:206,httpVersion:nil,headerFields:headers)!)
+        }
         let body: [String:Any]
         if url.path.hasSuffix("/encryption/state") {
             body = ["workspace_id":workspace,"mode":"standard"]
@@ -87,6 +101,28 @@ private actor Directory: HTTPTransport {
         let bytes = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let link = PrivateSiteLink(workspace:w,file:UUID().uuidString,channel:UUID().uuidString,
                                    title:"Tracker",alias:"tracker.ambulando",sha256:SHA256Hex.of(bytes),revision:6,version:nil)
+        let file = try FileRecord(raw: JSONSerialization.data(withJSONObject: [
+            "workspace_id": w, "channel_id": link.channel_id, "id": link.file_id,
+            "storage_object_id": UUID().uuidString.lowercased(), "row_version": 6,
+            "size_bytes": bytes.count, "current_version": ["sha256_hex": link.sha256]
+        ]))
+        await directory.serve(bytes)
+        let cache = FileCache(root: root.appendingPathComponent("cache"))
+        let cached = try await phone.fileForExport(connection, workspace, file: file, cache: cache)
+        for _ in 0..<2 {
+            let before = await directory.downloads
+            let retrieved = try await freshPhonePackage(phone, connection, workspace, file: file)
+            let after = await directory.downloads
+            precondition(retrieved == bytes && after > before)
+        }
+        await directory.serve(Data())
+        do {
+            _ = try await freshPhonePackage(phone, connection, workspace, file: file)
+            fatalError("Offline update reused cached bytes")
+        } catch {}
+        let retained = try Data(contentsOf: cached)
+        precondition(retained == bytes)
+        print("PASS repeated signed downloads at revision 6, offline rejection and regular cache preservation")
         await mac.refreshPrivateSiteLinks(replacePending:true, installed:{ [link] }, receive:{ _ in })
         await mac.engine.waitUntilIdle()
         var links = [PrivateSiteLink]()

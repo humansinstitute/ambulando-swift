@@ -129,10 +129,44 @@ enum MusterRelease {
         if configure == nil { start() }
     }
 
+    #if os(iOS)
+    private var pendingCommit: CheckedContinuation<Void, Error>?
+
+    func startAndWaitForCommit() async throws {
+        let timeout = Task { [weak self] in
+            try await Task.sleep(for: .seconds(15))
+            self?.failCommit()
+        }
+        defer { timeout.cancel() }
+        try await withCheckedThrowingContinuation { continuation in
+            pendingCommit = continuation
+            start()
+        }
+    }
+
+    private func failCommit() {
+        guard let pendingCommit else { return }
+        self.pendingCommit = nil
+        web.stopLoading()
+        pendingCommit.resume(throwing: CocoaError(.fileReadUnknown))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failCommit()
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failCommit() }
+    #endif
+
     func start() { web.loadHTMLString(html, baseURL: origin) }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if webView.url == origin { committed?() }
+        guard webView.url == origin else { return }
+        #if os(iOS)
+        pendingCommit?.resume()
+        pendingCommit = nil
+        #endif
+        committed?()
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
