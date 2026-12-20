@@ -50,8 +50,7 @@ public struct PersonalApp: Codable, Equatable, Sendable, Identifiable {
         let definition = AppDefinitionV1(id:kind + ":" + source, kind:kind, ref:source, name:name,
             description:description, thumbnail_url:thumbnail, version:nil, publisher:nil, permissions:[])
         let entry = Self(definition:definition,overrides:[:],state:.active,order:order)
-        try entry.validate()
-        return entry
+        return try entry.forLibraryWrite()
     }
 
     public var title: String { (overrides["name"] ?? nil) ?? definition.name }
@@ -72,8 +71,27 @@ public struct PersonalApp: Codable, Equatable, Sendable, Identifiable {
         if thumbnail != (self.thumbnail ?? "") {
             draft.overrides.updateValue(thumbnail.isEmpty ? nil : thumbnail, forKey: "thumbnail_url")
         }
-        try draft.validate()
-        return draft
+        return try draft.forLibraryWrite()
+    }
+
+    // Keep decoded snapshots exact for revision comparisons. Older readers require a root path.
+    func forLibraryWrite() throws -> Self {
+        try validate()
+        func bare(_ value: String) -> Bool {
+            guard let host = URL(string: value)?.host else { return false }
+            return value == "https://" + host
+        }
+        var result = self
+        let d = definition
+        if let url = d.thumbnail_url, bare(url) {
+            result.definition = AppDefinitionV1(id: d.id, kind: d.kind, ref: d.ref, name: d.name,
+                description: d.description, thumbnail_url: url + "/", version: d.version,
+                publisher: d.publisher, permissions: d.permissions)
+        }
+        if let url = overrides["thumbnail_url"] ?? nil, bare(url) {
+            result.overrides["thumbnail_url"] = url + "/"
+        }
+        return result
     }
 
     public func validate() throws {
@@ -236,7 +254,7 @@ actor PersonalAppSync {
         guard base == document(base.revision, base.op_id, base.entries),
               let n = UInt64(base.revision), String(n) == base.revision, n < 999999999999999999 else { throw LibraryFailure.invalid }
         let next = document(String(n + 1), operation.uuidString.lowercased(),
-                            entries.sorted { ($0.order,$0.id) < ($1.order,$1.id) })
+                            try entries.map { try $0.forLibraryWrite() }.sorted { ($0.order,$0.id) < ($1.order,$1.id) })
         try next.validate()
         let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id,$0) })
         for previous in base.entries {

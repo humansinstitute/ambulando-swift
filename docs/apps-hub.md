@@ -15,7 +15,8 @@ underlying Files, pins and workspace data alone. Only Add can bring a removed
 entry back. Published thumbnail images are public, even if the library is private.
 
 **Thumbnail URL** accepts a bare HTTPS host such as `https://example.fixture.cloud`.
-Saving checks the address locally. It requires no image extension, DNS lookup,
+Swift reads both forms and saves the host with a trailing slash for compatibility
+with older clients. Saving checks the address locally. It requires no image extension, DNS lookup,
 download or site verification. A thumbnail never changes the launch destination.
 
 Use Add app to choose a built-in, review existing workspace sources, add a

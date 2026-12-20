@@ -2,6 +2,26 @@ import XCTest
 @testable import AmbulandoCore
 
 final class PersonalAppsURLTests: XCTestCase {
+    func testThumbnailWireCompatibility() throws {
+        let bare = "https://example.fixture.cloud"
+        let canonical = bare + "/"
+        let row = try PersonalApp.make(kind: "builtin", ref: "goals", name: "Fixture", thumbnail: bare)
+        XCTAssertEqual(row.definition.thumbnail_url, canonical)
+        for input in [bare, canonical] {
+            var source = row
+            source.overrides["thumbnail_url"] = canonical
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            let json = String(decoding: try encoder.encode(source), as: UTF8.self)
+                .replacingOccurrences(of: canonical, with: input)
+            let decoded = try JSONDecoder().decode(PersonalApp.self, from: Data(json.utf8))
+            try decoded.validate()
+            XCTAssertEqual(decoded.definition.thumbnail_url, input)
+            XCTAssertEqual(decoded.thumbnail, input)
+            XCTAssertEqual(try decoded.forLibraryWrite(), source)
+        }
+    }
+
     func testBareHostExceptionIsLimitedToThumbnails() throws {
         let url = "https://example.fixture.cloud"
         let row = try PersonalApp.make(kind: "builtin", ref: "goals", name: "Army Library", thumbnail: url)

@@ -20,7 +20,7 @@ final class PersonalAppsStoreTests: XCTestCase {
         let url = "https://example.fixture.cloud"
         let edited = try row.edited(name: row.title, description: row.summary, destination: row.destination, thumbnail: url)
         XCTAssertEqual(edited.definition, source.definition)
-        XCTAssertEqual(edited.overrides, ["thumbnail_url": url])
+        XCTAssertEqual(edited.overrides, ["thumbnail_url": url + "/"])
         let saved = try await store.edit([edited], replacing: restored)
         let reopened = try PersonalAppStore(connection: connection, sync: sync, root: root)
         let snapshot = try await reopened.cached()
