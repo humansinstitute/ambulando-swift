@@ -1628,7 +1628,8 @@ enum MacRoutineExecution {
     guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
     if testRun, !legacy, record["workspace_device"] == .bool(true),
       local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
-      try await runtime.requestManualRun(proposal, inputs: inputs, post: postToChat)
+      guard let decision = record["decision"]?.text else { throw FreshCoreError("assignment_unavailable") }
+      try await runtime.requestManualRun(proposal, decision: decision, inputs: inputs, post: postToChat)
       throw QueuedRun()
     }
     guard let digest = local else {

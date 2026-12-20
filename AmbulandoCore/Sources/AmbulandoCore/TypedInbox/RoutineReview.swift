@@ -517,14 +517,17 @@
       return (rows, try CoreJSON.parse(response.body)["next_cursor"]?.text)
     }
 
-    public func requestManualRun(_ proposal: RoutineProposal, inputs: Data, post: Bool) async throws {
+    public func requestManualRun(_ proposal: RoutineProposal, decision: String, inputs: Data, post: Bool) async throws {
       guard proposal.scope == boundary.id, proposal.isCurrent, inputs.count <= 16384,
         let routine = proposal.payload["routine_id"]
       else { throw FreshCoreError("edition_changed") }
       var fields: [String: CoreJSON] = ["action": .string("admit"), "channel_id": .string(proposal.channel),
         "subject_id": routine, "version_id": .string(proposal.version), "trigger_key": .string("manual"),
         "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)]
-      let key = try CoreJSON.array([.string(boundary.id), .string(proposal.digest), .object(fields)]).canonicalData()
+      // A lost acknowledgement belongs only to the assignment that admitted the run.
+      let key = try CoreJSON.array([
+        .string(boundary.id), .string(proposal.digest), .string(decision), .object(fields)
+      ]).canonicalData()
       let file = URL(fileURLWithPath: installation.store.path).deletingLastPathComponent()
         .appendingPathComponent("manual-run-" + SHA256Hex.of(key))
       let source = try await ManualRunSources.shared.reserve(file)

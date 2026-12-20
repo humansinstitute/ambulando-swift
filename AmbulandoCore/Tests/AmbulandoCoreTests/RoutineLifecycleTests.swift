@@ -213,23 +213,28 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
         }
         let proposal = try XCTUnwrap(library.proposals.values.first)
+        let original = UUID().uuidString.lowercased()
+        let reassigned = UUID().uuidString.lowercased()
         do {
-            try await runtime.requestManualRun(proposal, inputs: Data("{}".utf8), post: false)
+            try await runtime.requestManualRun(proposal, decision: original, inputs: Data("{}".utf8), post: false)
             XCTFail("Missing acknowledgement")
         } catch { XCTAssertEqual((error as? FreshCoreError)?.code, "manual_request_unconfirmed") }
         let reopened = try await self.runtime(server, directory: directory)
+        // A new assignment must neither reuse nor clear the unconfirmed original source.
+        try await reopened.requestManualRun(proposal, decision: reassigned, inputs: Data("{}".utf8), post: false)
         for _ in 0..<2 {
-            try await reopened.requestManualRun(proposal, inputs: Data("{}".utf8), post: false)
+            try await reopened.requestManualRun(proposal, decision: original, inputs: Data("{}".utf8), post: false)
         }
         let key = String(repeating: "a", count: 64)
         let first = try await runtime.pendingManualRuns(fingerprint: key, cursor: nil)
         _ = try await runtime.pendingManualRuns(fingerprint: key, cursor: first.cursor)
-        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "admit", "pending", "pending"])
-        XCTAssertEqual(server.requests[0], server.requests[1])
-        XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[2]["source_id"])
+        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "admit", "admit", "pending", "pending"])
+        XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[1]["source_id"])
+        XCTAssertEqual(server.requests[0], server.requests[2])
+        XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[3]["source_id"])
         XCTAssertEqual(server.requests[0]["post_to_chat"], .bool(false))
         XCTAssertEqual(server.requests[0]["subject_id"]?.text, server.routine)
-        XCTAssertEqual(server.requests[4]["cursor"]?.text, String(repeating: "c", count: 64))
+        XCTAssertEqual(server.requests[5]["cursor"]?.text, String(repeating: "c", count: 64))
         XCTAssertTrue(server.actions.isEmpty)
     }
 
