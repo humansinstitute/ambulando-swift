@@ -85,8 +85,11 @@ final class TabletLayoutUITests: XCTestCase {
                 capture(app, "strip-files")
             }
             app.section(section)
+            let selected = app.buttons["section.\(section.lowercased())"].firstMatch
+            let strip = app.descendants(matching: .any)["section.bar"].firstMatch
+            XCTAssertTrue(strip.frame.insetBy(dx: -1, dy: -1).contains(selected.frame))
             capture(app, "channel-" + section)
-            XCTAssertTrue(app.buttons["section.\(section.lowercased())"].firstMatch.isSelected)
+            XCTAssertTrue(selected.isSelected)
             XCTAssertTrue(channel.isSelected)
         }
     }

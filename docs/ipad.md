@@ -10,7 +10,7 @@ Routines and Apps above a single scroll view. Start a swipe on Solo to scroll pa
 
 The content pane uses the existing horizontal section bar even with the sidebar open. Choose a
 channel, then use the bar for Deck, Chat, Tasks, Artefacts or Files. Swipe the bar horizontally
-to reach later items. Settings → Sections controls Chat, Agents and Context. A full-screen canvas
+to reach later items. The iPad keeps the selected section in view after a tap. Settings → Sections controls Chat, Agents and Context. A full-screen canvas
 keeps its own controls. Each section's UIKit host stays mounted across width and section changes,
 preserving its open screen, scroll position and composer.
 

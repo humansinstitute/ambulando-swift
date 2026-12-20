@@ -254,10 +254,17 @@ struct SectionBar: View {
                         }
                     }
                 }
+                .scrollTargetLayout()
             }
             .scrollPosition($position)
-            .onChange(of: model.sectionStripRoute) { _, _ in position.scrollTo(edge: .leading) }
-            .onAppear { position.scrollTo(edge: .leading) }
+            .onChange(of: model.sectionStripRoute, initial: true) { _, _ in
+                if UIDevice.current.userInterfaceIdiom == .pad,
+                   !model.workspaceHomeSelected, sections.contains(model.mode) {
+                    position.scrollTo(id: model.mode.rawValue)
+                } else {
+                    position.scrollTo(edge: .leading)
+                }
+            }
         }
         .frame(height: 56)
         .background(Amb.card.ignoresSafeArea(edges: .bottom))
@@ -288,6 +295,7 @@ struct SectionBar: View {
         .accessibilityAddTraits(active ? [.isSelected, .isButton] : .isButton)
         .accessibilityHint(id == "home" ? "Opens Deck across all accessible scopes and channels in this workspace" : "")
         .accessibilityIdentifier("section.\(id)")
+        .id(id)
     }
 }
 
