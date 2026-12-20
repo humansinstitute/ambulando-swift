@@ -39,6 +39,12 @@ the local account and workspace catalog. Open a saved link to review it before
 trusting the package. For a new private NSite, open its ZIP in Files and choose
 **Review NSite**. No private package or permissions move into the Apps library.
 
+On Mac, a personal File card for the exact source File of an active private
+app uses the same launch checks as the private card. A saved download link
+still requires review. Matching uses the current workspace boundary and File
+ID, never the title or ZIP filename. Other File cards and ordinary File
+references keep their native File destination.
+
 The local SQLite snapshot and pending operation share a single transaction,
 scoped to HTTPS origin and owner. The Apps surface reads that snapshot first.
 SyncEngine runs the account-private read and write operations. Sign the exact

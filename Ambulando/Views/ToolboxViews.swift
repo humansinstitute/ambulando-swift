@@ -771,7 +771,12 @@ private extension AppsView {
             guard app.definition.ref.hasPrefix(prefix) else { model.notice = "Open the original workspace to use this app."; return }
             let key = String(app.definition.ref.dropFirst(prefix.count))
             switch app.definition.kind {
-            case "file": model.push(.file(workspaceId:workspace.id,fileId:key),in:.toolbox)
+            case "file":
+                #if os(macOS)
+                model.openFileApp(workspaceID: workspace.id, fileID: key)
+                #else
+                model.push(.file(workspaceId: workspace.id, fileId: key), in: .toolbox)
+                #endif
             case "wapp":
                 if let url = snapshot.apps.first(where: { $0.id == key && $0.status == "active" })?.safeLaunchURL { model.launchAppListing(url) }
                 else { model.notice = "App unavailable in this workspace." }

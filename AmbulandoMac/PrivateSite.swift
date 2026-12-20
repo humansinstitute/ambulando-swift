@@ -149,6 +149,17 @@ extension AppModel {
         return (verified, package, data)
     }
 
+    // A saved File card may refer to the source of an installed private app.
+    func openFileApp(workspaceID: String, fileID: String) {
+        guard workspaceID == selectedWorkspace?.id, siteScope != nil else { return }
+        if let site = PrivateSite(self, fileID: fileID),
+           let row = siteRows.first(where: { $0.id == site.id && $0.target == site.id && $0.status == "active" }) {
+            openListing(row)
+            return
+        }
+        push(.file(workspaceId: workspaceID, fileId: fileID), in: .toolbox)
+    }
+
     func requestPrivateSite(_ site: PrivateSite) {
         guard let installed = installedPrivateSites.first(where: { $0.id == site.id }) else {
             publicSites.privateRequest = linkedPrivateSites.first(where: { $0.id == site.id }) ?? site
@@ -438,9 +449,13 @@ enum PrivateSiteFixture {
 extension MacThreadRegression {
     static func privateSiteCheck(_ window: NSWindow, model: AppModel) async throws {
         let row = try PrivateSiteFixture.record()
-        guard let id = row["id"] as? String, model.fixture != nil, let connection = model.connection,
-              let site = PrivateSite(model, fileID: id) else { throw Failure(description: "isolated private site context") }
-        if let fixture = model.fixture { print("PRIVATE_FIXTURE_DIRECTORY \(fixture.directory.path)") }
+        guard let id = row["id"] as? String, let fixture = model.fixture, let connection = model.connection,
+              let sync = model.sync, let site = PrivateSite(model, fileID: id) else { throw Failure(description: "isolated private site context") }
+        print("PRIVATE_FIXTURE_DIRECTORY \(fixture.directory.path)")
+        let library = try PersonalAppStore(connection: connection, sync: sync, root: fixture.directory)
+        let saved = try await library.cached()
+        let card = try PersonalApp.make(kind: "file", ref: FixtureTower.studio + "/" + id, name: "Saved File app")
+        _ = try await library.edit([card], replacing: saved)
         let package = try PrivatePackage(PrivateSiteFixture.data("AMBULANDO_SITE_ZIP"))
         var installation = site
         installation.digest = package.digest
@@ -590,7 +605,16 @@ extension MacThreadRegression {
         variant = trusted
         variant.digest = "variant"
         try require(variant.permissionOrigin != trusted.permissionOrigin, "package isolation")
-        model.requestPrivateSite(site)
+        let path = model.toolboxPath
+        let ordinaryID = UUID().uuidString.lowercased()
+        model.openFileApp(workspaceID: FixtureTower.studio, fileID: ordinaryID)
+        try require(model.toolboxPath == path + [.file(workspaceId: FixtureTower.studio, fileId: ordinaryID)],
+                    "unrelated File card keeps native route")
+        model.toolboxPath = path
+        model.openFileApp(workspaceID: UUID().uuidString, fileID: id)
+        try require(model.publicSites.openingPrivateSite == nil && model.toolboxPath == path, "foreign File card rejected")
+        model.openFileApp(workspaceID: FixtureTower.studio, fileID: id)
+        try require(model.toolboxPath == path, "installed File card skips ZIP details")
         let pending = model.publicSites.openingPrivateSite
         model.requestPrivateSite(site)
         try require(pending != nil && pending == model.publicSites.openingPrivateSite, "coalesced reopen")
@@ -762,6 +786,13 @@ extension MacThreadRegression {
             for _ in 0..<100 where PrivateSiteFixture.created.withLock({ $0.isEmpty }) { try await Task.sleep(for: .milliseconds(100)) }
             try require(PrivateSiteFixture.created.withLock { $0 } == [id], "retry after registration recovery")
         }
+        try await waitFor(window, "generic.app." + id, "saved File app card")
+        try press(window, "generic.app." + id)
+        for _ in 0..<80 where !browser.presented { try await Task.sleep(for: .milliseconds(100)) }
+        try require(model.toolboxPath.isEmpty && browser.presented && browser.selected === tab,
+                    "saved File app opens verified installation directly")
+        browser.presented = false
+        await settle()
         try press(window, "apps.private." + manifest.label)
         for _ in 0..<80 where !browser.presented { try await Task.sleep(for: .milliseconds(100)) }
         try require(browser.presented && browser.selected === tab, "Apps reused tab")
