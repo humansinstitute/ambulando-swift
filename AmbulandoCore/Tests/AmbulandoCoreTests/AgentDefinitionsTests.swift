@@ -1,277 +1,269 @@
+import Foundation
 import XCTest
 @testable import AmbulandoCore
 
+/// Port of sol `tests/agents-channel.test.js` ("Agents contract rules") plus the shared vectors
+/// (`tests/fixtures/agents-channel/vectors.json`, copied to Fixtures/AgentDefinitions/agents-r3-vectors.json).
 final class AgentDefinitionsTests: XCTestCase {
-    let workspace = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
-    let other = "0617d526-88dc-4dc2-9876-08349ab60eca"
-    let owner = "11111111-1111-4111-8111-111111111111"
-    let rick = "22222222-2222-4222-8222-222222222222"
-    let stranger = "33333333-3333-4333-8333-333333333333"
-    let machine = "44444444-4444-4444-8444-444444444444"
-    let otherMachine = "55555555-5555-4555-8555-555555555555"
-    let agent = "66666666-6666-4666-8666-666666666666"
-    let pete = "npub1jss47s4fvv6usl7tn6yp5zamv2u60923ncgfea0e6thkza5p7c3q0afmzy"
-    let rickNpub = "npub1llwrq3rtah3rg3r2dyfyht55ek7aa0ey7z47ujju407pzfp38shqa7zcvr"
+    static func id(_ n: Int) -> String {
+        let d = String(n)
+        return "\(String(repeating: d, count: 8))-\(String(repeating: d, count: 4))-4\(String(repeating: d, count: 3))-8\(String(repeating: d, count: 3))-\(String(repeating: d, count: 12))"
+    }
+    let owner = id(7), delegate = id(6)
+    static let npubA = "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+    static let npubB = NostrKeys.npub(publicKeyHex: String(repeating: "2", count: 64))!
 
-    func settings(model: String = "claude_code:default", harness: AgentHarness = .claudeCode, internet: AgentInternetMode = .off,
-                  folders: [AgentFolder] = [], instructors: [String] = []) throws -> AgentPortableSettings {
-        try AgentPortableSettings(name: "Analyst", harness: harness, modelId: model, instructors: instructors, internet: internet, folders: folders)
+    struct Over {
+        var kind: AgentEdition.Kind = .create, revision: Int64 = 1, base = "", binding = id(3), home = id(2), model = "claude-opus-5-5"
+        var name = "Researcher", internet: AgentInternetMode = .off, instructors = [npubA]
+        var folders: [(String, AgentFolder.Mode)] = [("/agents/researcher", .readWrite)], harness: AgentHarness = .claudeCode
     }
 
-    func edition(_ revision: Int64, kind: AgentEdition.Kind = .edit, by creator: String? = nil, home: String? = nil,
-                 binding: String? = nil, settings s: AgentPortableSettings? = nil, base: String? = nil,
-                 template: String = AgentDefinitions.templateVersion) throws -> AgentEdition {
-        try AgentEdition(id: String(format: "%08x-0000-4000-8000-%012x", revision, revision + (kind == .create ? 0 : 1000)),
-                         agentId: agent, revisionNo: revision, kind: kind,
-                         baseEditionId: kind == .create ? nil : (base ?? (kind == .edit ? "00000001-0000-4000-8000-000000000001" : nil)),
-                         homeWorkspaceId: home ?? workspace, machineBindingId: binding ?? machine,
-                         settings: s ?? settings(), templateVersion: template, creatorActorId: creator ?? owner)
+    func settings(_ o: Over) throws -> AgentPortableSettings {
+        try AgentPortableSettings(name: o.name, harness: o.harness, modelId: o.model, instructors: o.instructors, internet: o.internet,
+                                  folders: o.folders.map { try AgentFolder(path: $0.0, mode: $0.1) })
     }
 
-    func delegation(_ grantee: String, by creator: String) throws -> AgentDelegation {
-        try AgentDelegation(row: .object(["id": .string(UUID().uuidString.lowercased()), "grantee_id": .string(grantee),
-                                          "created_by_actor_id": .string(creator)]))
+    func row(_ n: Int, _ o: Over = Over(), by: String? = nil, ownerId: String? = nil, agent: String = id(1)) throws -> AgentEdition {
+        try AgentEdition(meta: AgentRowMeta(id: Self.id(n), ownerId: ownerId ?? owner, creatorActorId: by ?? owner,
+                                            createdAt: "2026-12-20T00:00:0\(n)Z"),
+                         agentId: agent, revisionNo: o.revision, kind: o.kind, baseEditionId: o.base, homeWorkspaceId: o.home,
+                         machineBindingId: o.binding, settings: settings(o))
     }
 
-    func view(_ editions: [AgentEdition], delegations: [AgentDelegation] = [], statuses: [AgentStatus] = [], in ws: String? = nil) -> AgentDefinitionView {
-        AgentDefinitions.resolve(editions: editions, delegations: delegations, statuses: statuses, ownerActorId: owner, workspaceId: ws ?? workspace)[0]
+    func edit(_ revision: Int64, base: Int, _ change: (inout Over) -> Void = { _ in }) -> Over {
+        var o = Over(kind: .edit, revision: revision, base: Self.id(base))
+        change(&o)
+        return o
     }
 
-    // MARK: Wire
-
-    func testEditionRowRoundTripsAndRejectsUnknownOrMissingKeys() throws {
-        let original = try edition(1, kind: .create, settings: settings(
-            internet: .hours24, folders: [AgentFolder(path: "/Users/pete/Research", mode: .readOnly)], instructors: [rickNpub]))
-        var row = original.rowFields.fields!
-        row["created_by_actor_id"] = .string(owner)
-        row["container_id"] = .string(other)
-        XCTAssertEqual(Set(original.rowFields.fields!.keys), ["id", "payload"])
-        XCTAssertEqual(original.payload["base_edition_id"], .string(""))
-        let parsed = try AgentEdition(row: .object(row))
-        XCTAssertEqual(parsed.payload, original.payload)
-        XCTAssertEqual(parsed.settings, original.settings)
-        XCTAssertEqual(parsed.channelId, other)
-
-        for mutate in [
-            { (p: inout [String: CoreJSON]) in p["purpose"] = .string("never on the wire") },
-            { (p: inout [String: CoreJSON]) in p.removeValue(forKey: "template") },
-            { (p: inout [String: CoreJSON]) in p["revision_no"] = .integer(2) },
-            { (p: inout [String: CoreJSON]) in p["base_edition_id"] = .null },
-            { (p: inout [String: CoreJSON]) in p["harness"] = .string("claude_code@2.1") },
-            { (p: inout [String: CoreJSON]) in p["model_id"] = .string(" spaced") },
-            { (p: inout [String: CoreJSON]) in p["folders"] = .array([.object(["path": .string("/a/../b"), "mode": .string("read_only")])]) },
-            { (p: inout [String: CoreJSON]) in p["instructors"] = .array([.string(self.pete), .string(self.pete)]) },
-        ] {
-            var payload = original.payload.fields!
-            mutate(&payload)
-            var bad = row
-            bad["payload"] = .object(payload)
-            XCTAssertThrowsError(try AgentEdition(row: .object(bad)))
-        }
-        var tomb = row
-        tomb["deleted_at"] = .string("2026-12-20T00:00:00Z")
-        XCTAssertThrowsError(try AgentEdition(row: .object(tomb)))
-        XCTAssertThrowsError(try edition(2, kind: .create), "create is revision 1 only")
+    func authority(_ e: AgentEdition) -> AgentAuthority? { AgentDefinitions.authorAuthority(e.meta.creatorActorId, ownerActorId: owner, delegates: [delegate]) }
+    func revoked(_ e: AgentEdition) -> AgentAuthority? { e.meta.creatorActorId == owner ? .owner : nil }
+    func walk(_ editions: [AgentEdition], _ applied: String = "", _ who: ((AgentEdition) -> AgentAuthority?)? = nil) -> AgentRequested {
+        AgentDefinitions.requestedEdition(editions, ownerActorId: owner, agentId: Self.id(1), authority: who ?? { self.authority($0) },
+                                          appliedEditionId: applied)
     }
 
-    func testStatusRowRoundTripsAndValidates() throws {
-        let status = try AgentStatus(agentId: agent, machineBindingId: machine, requestedEditionId: agent, requestedRevisionNo: 3,
-                                     appliedEditionId: nil, appliedRevisionNo: nil, state: .blocked, reason: "model_unavailable", agentNpub: rickNpub)
-        var row = status.rowFields(id: UUID().uuidString.lowercased()).fields!
-        row["created_by_actor_id"] = .string(owner)
-        XCTAssertEqual(row["payload"]?["applied_edition_id"], .string(""), "the wire has no nulls")
-        XCTAssertEqual(row["payload"]?["applied_revision_no"], .integer(0))
-        let parsed = try AgentStatus(row: .object(row))
-        XCTAssertTrue(parsed.sameOutcome(status))
-        XCTAssertNil(parsed.appliedEditionId)
-        XCTAssertEqual(parsed.creatorActorId, owner)
-        XCTAssertThrowsError(try AgentStatus(agentId: agent, machineBindingId: machine, requestedEditionId: agent, requestedRevisionNo: 1,
-                                             appliedEditionId: agent, appliedRevisionNo: nil, state: .applied, reason: "", agentNpub: nil))
-    }
-
-    // MARK: Authority
-
-    func testOnlyOwnerOrOwnerGrantedDelegateEditionsBecomeRequested() throws {
-        let create = try edition(1, kind: .create)
-        let byRick = try edition(2, by: rick)
-        let byStranger = try edition(3, by: stranger)
-        // Without a delegation Rick's and the stranger's editions are ignored, so they can occupy numbers but not take effect.
-        var v = view([create, byRick, byStranger])
-        XCTAssertEqual(v.requested?.id, create.id)
-        XCTAssertEqual(v.ignored.count, 2)
-        XCTAssertEqual(v.nextRevisionNo, 4, "the next save skips squatted numbers")
-
-        // A delegation counts only when the owner created it; a self-granted or third-party grant is ignored.
-        v = view([create, byRick, byStranger], delegations: [try delegation(rick, by: stranger), try delegation(stranger, by: stranger)])
-        XCTAssertEqual(v.requested?.id, create.id)
-        v = view([create, byRick, byStranger], delegations: [try delegation(rick, by: owner)])
-        XCTAssertEqual(v.requested?.id, byRick.id)
-        XCTAssertEqual(v.requestedAuthority, .delegate)
-
-        // An unauthorised create means the definition does not exist, whatever authorised edits follow.
-        v = view([try edition(1, kind: .create, by: stranger), try edition(2)])
-        XCTAssertNil(v.anchor)
-        XCTAssertNil(v.requested)
-    }
-
-    func testStatusFromAnyoneButOwnerIsDiscardedAndNewestWins() throws {
-        func status(_ state: AgentStatus.State, by creator: String, at time: String) throws -> AgentStatus {
-            var s = try AgentStatus(agentId: agent, machineBindingId: machine, requestedEditionId: agent, requestedRevisionNo: 1,
-                                    appliedEditionId: state == .applied ? agent : nil, appliedRevisionNo: state == .applied ? 1 : nil,
-                                    state: state, reason: "", agentNpub: nil)
-            s.creatorActorId = creator
-            s.createdAt = time
-            return s
-        }
-        let v = view([try edition(1, kind: .create)], statuses: [
-            try status(.blocked, by: owner, at: "2026-12-20T01:00:00Z"),
-            try status(.applied, by: owner, at: "2026-12-20T02:00:00Z"),
-            try status(.rejected, by: stranger, at: "2026-12-20T03:00:00Z"),
-        ])
-        XCTAssertEqual(v.status?.state, .applied)
-    }
-
-    // MARK: Machine steps
-
-    func local(_ current: AgentPortableSettings? = nil, home: String? = nil, applied: AgentEdition? = nil) throws -> AgentLocalState {
-        AgentLocalState(homeWorkspaceId: home ?? workspace, current: try current ?? settings(), appliedEditionId: applied?.id,
-                        appliedRevisionNo: applied?.revisionNo, agentNpub: rickNpub)
-    }
-
-    func step(_ v: AgentDefinitionView, local l: AgentLocalState?, models: Set<String> = ["claude_code:default", "gpt-oss-120b"],
-              harnesses: Set<AgentHarness> = [.claudeCode, .pi], machine m: String? = nil, ws: String? = nil) -> AgentMachineStep {
-        AgentDefinitions.nextStep(v, machineBindingId: m ?? machine, workspaceId: ws ?? workspace, local: l,
-                                  usableModels: models, availableHarnesses: harnesses)
-    }
-
-    func testCreateNeedsLocalApprovalOnlyOnTheTargetMachine() throws {
-        let create = try edition(1, kind: .create)
-        XCTAssertEqual(step(view([create]), local: nil), .awaitLocalApproval(create))
-        XCTAssertEqual(step(view([create]), local: nil, machine: otherMachine), .none)
-        XCTAssertEqual(step(view([create]), local: try local(applied: create)), .none, "provisioned and applied")
-        let future = try edition(1, kind: .create, template: "2")
-        XCTAssertEqual(step(view([future]), local: nil), .block(future, reason: "template_unsupported"))
-    }
-
-    func testExplicitModelOrHarnessIsNeverSubstituted() throws {
-        let create = try edition(1, kind: .create)
-        let explicitCLI = try edition(2, settings: settings(model: "claude-opus-5-5"))
-        XCTAssertEqual(step(view([create, explicitCLI]), local: try local(applied: create)), .block(explicitCLI, reason: "model_unavailable"))
-        let pi = try edition(2, settings: settings(model: "gpt-oss-120b", harness: .pi))
-        XCTAssertEqual(step(view([create, pi]), local: try local(applied: create)), .apply(pi))
-        XCTAssertEqual(step(view([create, pi]), local: try local(applied: create), models: ["claude_code:default"]),
-                       .block(pi, reason: "model_unavailable"))
-        let codex = try edition(2, settings: settings(model: "codex:default", harness: .codex))
-        XCTAssertEqual(step(view([create, codex]), local: try local(applied: create), models: ["codex:default"]),
-                       .block(codex, reason: "harness_unavailable"), "no runner is installed to satisfy it")
-        // Unchanged harness and model stay valid even if the machine's list later shrinks.
-        let rename = try edition(2, settings: AgentPortableSettings(name: "Renamed", harness: .claudeCode, modelId: "claude_code:default",
-                                                                     instructors: [], internet: .off, folders: []))
-        XCTAssertEqual(step(view([create, rename]), local: try local(applied: create), models: []), .apply(rename))
-    }
-
-    func testDelegateCannotWidenFilesystemInternetOrInstructors() throws {
-        let create = try edition(1, kind: .create)
-        let delegations = [try delegation(rick, by: owner)]
-        let current = try settings(internet: .hours24, folders: [AgentFolder(path: "/Users/pete/Docs", mode: .readWrite)], instructors: [pete])
-        for (wider, why) in [
-            (try settings(internet: .always, folders: current.folders, instructors: [pete]), "internet"),
-            (try settings(internet: .hours24, folders: [AgentFolder(path: "/Users/pete", mode: .readOnly)], instructors: [pete]), "parent folder"),
-            (try settings(internet: .hours24, folders: [AgentFolder(path: "/Users/pete/Docs2", mode: .readOnly)], instructors: [pete]), "prefix sibling"),
-            (try settings(internet: .hours24, folders: current.folders, instructors: [pete, rickNpub]), "instructor"),
-        ] {
-            let e = try edition(2, by: rick, settings: wider)
-            XCTAssertEqual(step(view([create, e], delegations: delegations), local: try local(current, applied: create)),
-                           .block(e, reason: "owner_approval_required"), why)
-            let byOwner = try edition(2, settings: wider)
-            XCTAssertEqual(step(view([create, byOwner]), local: try local(current, applied: create)), .apply(byOwner), why)
-        }
-        let narrower = try edition(2, by: rick, settings: settings(internet: .off,
-            folders: [AgentFolder(path: "/Users/pete/Docs/Sub", mode: .readOnly)], instructors: []))
-        XCTAssertEqual(step(view([create, narrower], delegations: delegations), local: try local(current, applied: create)), .apply(narrower))
-        // A delegated create may draft only the template baseline: any extra access needs the owner.
-        let delegatedCreate = try edition(1, kind: .create, by: rick, settings: settings(internet: .hours24))
-        XCTAssertEqual(step(view([delegatedCreate], delegations: delegations), local: nil),
-                       .block(delegatedCreate, reason: "owner_approval_required"))
-        let plainDelegatedCreate = try edition(1, kind: .create, by: rick)
-        XCTAssertEqual(step(view([plainDelegatedCreate], delegations: delegations), local: nil), .awaitLocalApproval(plainDelegatedCreate))
-    }
-
-    func testBindingIsPermanentAndOtherHomesCannotPush() throws {
-        let create = try edition(1, kind: .create)
-        let moved = try edition(2, binding: otherMachine)
-        XCTAssertEqual(step(view([create, moved]), local: try local(applied: create)), .block(moved, reason: "binding_changed"))
-        let edit = try edition(2)
-        XCTAssertEqual(step(view([create, edit]), local: try local(home: other, applied: create)), .none,
-                       "after promotion elsewhere this workspace no longer changes the agent")
-    }
-
-    // MARK: Phase 4
-
-    func testBackupIsPassiveAndPromotionIsOwnerOnly() throws {
-        // In the second workspace: a backup of the home definition, then the owner's promotion.
-        let backup = try edition(1, kind: .backup, home: workspace, binding: otherMachine)
-        var v = view([backup], in: other)
-        XCTAssertEqual(v.backup?.id, backup.id)
-        XCTAssertNil(v.requested)
-        XCTAssertEqual(step(v, local: try local(), machine: otherMachine, ws: other), .none, "a backup never pushes")
-
-        let rickPromote = try edition(2, kind: .promote, by: rick, home: other, binding: otherMachine)
-        v = view([backup, rickPromote], delegations: [try delegation(rick, by: owner)], in: other)
-        XCTAssertNil(v.requested, "delegates cannot promote")
-
-        let promote = try edition(2, kind: .promote, home: other, binding: otherMachine)
-        v = view([backup, promote], in: other)
-        XCTAssertEqual(v.anchor?.id, promote.id)
-        XCTAssertEqual(step(v, local: try local(), machine: otherMachine, ws: other), .promote(promote))
-        XCTAssertEqual(step(v, local: nil, machine: otherMachine, ws: other), .block(promote, reason: "agent_not_on_machine"))
-        // After promotion the new home can edit.
-        let edit = try edition(3, home: other, binding: otherMachine, settings: settings(model: "gpt-oss-120b", harness: .pi))
-        v = view([backup, promote, edit], in: other)
-        XCTAssertEqual(step(v, local: try local(home: other, applied: promote), machine: otherMachine, ws: other), .apply(edit))
-    }
-
-    func testModelReportIsBoundedDeduplicatedAndHasNoInventedIds() {
-        let catalogue = (0..<100).map { "model-\($0)" } + ["bad id", "gpt-oss-120b", "gpt-oss-120b", "x:default"]
-        let report = AgentDefinitions.modelReport(installed: [.codex, .pi, .claudeCode], catalogue: catalogue)
-        XCTAssertEqual(report.count, AgentDefinitions.maxModelIds)
-        XCTAssertEqual(Array(report.prefix(2)), ["claude_code:default", "codex:default"])
-        XCTAssertFalse(report.contains("bad id"))
-        XCTAssertFalse(report.contains("x:default"), "only installed harness defaults are reported")
-        XCTAssertEqual(AgentDefinitions.modelReport(installed: [], catalogue: []), [])
-    }
-
-    func testDuplicateRevisionNumbersKeepTheFirstAuthorisedEdition() throws {
-        let create = try edition(1, kind: .create)
-        func at(_ time: String, by creator: String, model: String) throws -> AgentEdition {
-            try AgentEdition(id: UUID().uuidString.lowercased(), agentId: agent, revisionNo: 2, kind: .edit, baseEditionId: create.id,
-                             homeWorkspaceId: workspace, machineBindingId: machine, settings: settings(model: model, harness: .pi),
-                             creatorActorId: creator, createdAt: time)
-        }
-        let squat = try at("2026-12-20T00:00:00Z", by: stranger, model: "squatted")
-        let first = try at("2026-12-20T00:00:01Z", by: owner, model: "gpt-oss-120b")
-        let second = try at("2026-12-20T00:00:02Z", by: owner, model: "other")
-        let v = view([second, create, squat, first])
-        XCTAssertEqual(v.requested?.id, first.id, "a squatting row cannot take the number")
-        XCTAssertEqual(Set(v.ignored.map(\.id)), [squat.id, second.id])
-        XCTAssertEqual(v.nextRevisionNo, 3)
-    }
-
-    func testSharedExpansionVectors() throws {
+    static var vectors: CoreJSON {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/AgentDefinitions/agents-r3-vectors.json")
-        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        let cases = try XCTUnwrap(root["expands_access"] as? [[String: Any]])
-        XCTAssertFalse(cases.isEmpty)
-        func parse(_ any: Any?) throws -> AgentPortableSettings {
-            let o = try XCTUnwrap(any as? [String: Any])
-            let folders = try (o["folders"] as? [[String: String]] ?? []).map {
-                try AgentFolder(path: $0["path"]!, mode: AgentFolder.Mode(rawValue: $0["mode"]!)!)
-            }
-            return try settings(internet: AgentInternetMode(rawValue: o["internet"] as! String)!, folders: folders)
+        return try! CoreJSON.parse(Data(contentsOf: url))
+    }
+
+    func portable(_ v: CoreJSON) throws -> AgentPortableSettings {
+        try AgentPortableSettings(name: "x", harness: .pi, modelId: "", instructors: v["instructors"]!.values!.map { $0.text! },
+                                  internet: AgentInternetMode(rawValue: v["internet"]!.text!)!,
+                                  folders: v["folders"]!.values!.map { try AgentFolder(path: $0["path"]!.text!, mode: .init(rawValue: $0["mode"]!.text!)!) })
+    }
+
+    func testAccessExpansionPerTheSharedVectors() throws {
+        let cases = try XCTUnwrap(Self.vectors["expands_access"]?.values)
+        XCTAssertEqual(cases.count, 9)
+        for v in cases {
+            XCTAssertEqual(try portable(v["next"]!).expandsAccess(from: portable(v["applied"]!)), v["expands"]?.flag, v["name"]?.text ?? "")
         }
-        for c in cases {
-            let applied = try parse(c["applied"]), next = try parse(c["next"])
-            XCTAssertEqual(!next.widens(from: applied).isEmpty, c["expands"] as? Bool, c["name"] as? String ?? "")
+    }
+
+    func testRecognisesOnlyTheOwnerAndGrantsTheOwnerIssued() {
+        func grant(_ g: String, by: String, write: Bool = true) -> AgentGrant {
+            AgentGrant(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: by, creatorActorId: by, createdAt: "t"),
+                       granteeId: g, canRead: true, canWrite: write)
         }
+        let (o, r, v, x, w) = (Self.id(1), Self.id(2), Self.id(3), Self.id(4), Self.id(5))
+        let grants = [grant(r, by: o), grant(v, by: o, write: false), grant(x, by: w)]
+        let delegates = AgentDefinitions.ownerDelegates(grants, ownerActorId: o)
+        XCTAssertEqual(delegates, [r])
+        XCTAssertTrue(AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: [o]).isEmpty, "a grantee who left is no delegate")
+        XCTAssertEqual(AgentDefinitions.ownerDelegates(grants, ownerActorId: o, members: [o, r]), [r])
+        XCTAssertEqual(AgentDefinitions.authorAuthority(o, ownerActorId: o, delegates: delegates), .owner)
+        XCTAssertEqual(AgentDefinitions.authorAuthority(r.uppercased(), ownerActorId: o, delegates: delegates), .delegate)
+        for other in [v, x, Self.id(9)] { XCTAssertNil(AgentDefinitions.authorAuthority(other, ownerActorId: o, delegates: delegates)) }
+        let row = CoreJSON.object(["id": .string(Self.id(8)), "grantee_id": .string(r), "can_read": .bool(true), "can_write": .bool(true),
+                                   "created_by_actor_id": .string(o), "created_at": .string("t"), "deleted_at": .string("2026-12-20T00:00:00Z")])
+        XCTAssertThrowsError(try AgentGrant(row: row), "a tombstoned grant never counts")
+    }
+
+    func testFollowsAuthoritativeBasesInTheOwnerScopeOnly() throws {
+        let root = try row(1)
+        let a = try row(2, edit(2, base: 1) { $0.model = "a" })
+        let moved = try row(3, edit(3, base: 2) { $0.binding = Self.id(9) })
+        let foreign = try row(4, edit(3, base: 2), ownerId: Self.id(8))
+        let result = walk([moved, a, root, foreign])
+        XCTAssertEqual(result.edition, a)
+        XCTAssertEqual(result.root, root)
+        XCTAssertEqual(result.ignored, [Self.id(3)])
+        XCTAssertNil(walk([a]).edition)
+        XCTAssertEqual(walk([root, a, try row(3, edit(3, base: 1))]).edition, a, "a stale number is ignored")
+        XCTAssertEqual(walk([root, try row(4, Over(kind: .edit))]).edition, root, "an orphan edit is no root")
+    }
+
+    func testLetsNothingReserveARevisionIncludingTheMaximumInteger() throws {
+        let root = try row(1)
+        let squat = try [Int64(2), 3, 2147483647].enumerated().map { i, n in
+            try row(5 + i, edit(n, base: 1) { $0.internet = .always }, by: delegate)
+        }
+        let ownerEdit = try row(9, edit(2, base: 1) { $0.name = "Owner" })
+        let result = walk([root] + squat + [ownerEdit])
+        XCTAssertEqual(result.edition, ownerEdit, "the delegate's earlier revision 2 loses to the owner's later sibling")
+        XCTAssertEqual(Set(result.ignored), [Self.id(5), Self.id(6), Self.id(7)])
+        let next = try row(8, edit(3, base: 9))
+        XCTAssertEqual(walk([root] + squat + [ownerEdit, next], "", revoked).edition, next)
+    }
+
+    func testKeepsTheAppliedRevisionAfterRevocationAndRejectsPendingEdits() throws {
+        let root = try row(1)
+        let appliedEdit = try row(2, edit(2, base: 1) { $0.model = "m" }, by: delegate)
+        let pending = try row(3, edit(3, base: 2) { $0.model = "p" }, by: delegate)
+        var result = walk([root, appliedEdit, pending], Self.id(2), revoked)
+        XCTAssertEqual(result.edition, appliedEdit)
+        XCTAssertEqual(result.baseline, appliedEdit)
+        XCTAssertEqual(result.rejected, [Self.id(3)])
+        result = walk([root, appliedEdit, pending], "", revoked)
+        XCTAssertEqual(result.edition, root)
+        XCTAssertEqual(result.rejected, [Self.id(2)])
+        let ownerEdit = try row(4, edit(3, base: 2) { $0.model = "o" })
+        XCTAssertEqual(walk([root, appliedEdit, pending, ownerEdit], Self.id(2), revoked).edition, ownerEdit)
+        let sibling = try row(5, edit(2, base: 1))
+        XCTAssertEqual(walk([root, appliedEdit, sibling], Self.id(2), revoked).path, [Self.id(1), Self.id(2)], "nothing rolls back")
+    }
+
+    func testMeasuresDelegatedWideningFromTheLastOwnerAuthorisedSettings() throws {
+        let root = try row(1)
+        let widen = try row(2, edit(2, base: 1) { $0.internet = .always }, by: delegate)
+        var result = walk([root, widen], Self.id(1))
+        XCTAssertEqual(result.baseline, root)
+        XCTAssertEqual(AgentDefinitions.admission(result.edition!, authority: .delegate, offeredBindings: [], knownLocalAgent: false,
+                                                  baseline: result.baseline), "owner_approval_required")
+        let narrow = try row(3, edit(3, base: 2) { $0.model = "x" }, by: delegate)
+        result = walk([root, widen, narrow], Self.id(1))
+        XCTAssertNil(AgentDefinitions.admission(result.edition!, authority: .delegate, offeredBindings: [], knownLocalAgent: false,
+                                                baseline: result.baseline))
+        let ownerOk = try row(4, edit(3, base: 2) { $0.internet = .always })
+        let keep = try row(5, edit(4, base: 4) { $0.internet = .always; $0.model = "y" }, by: delegate)
+        result = walk([root, widen, ownerOk, keep], Self.id(1))
+        XCTAssertEqual(result.edition, keep)
+        XCTAssertEqual(result.baseline, ownerOk)
+        XCTAssertNil(AgentDefinitions.admission(keep, authority: .delegate, offeredBindings: [], knownLocalAgent: false, baseline: ownerOk))
+    }
+
+    func testAdoptsExistingAgentsAndPromotesBackupsWithoutASecondCreate() throws {
+        let adopt = try row(1, Over(kind: .adopt))
+        let editAfter = try row(2, edit(2, base: 1))
+        let late = try row(3, Over(kind: .create, revision: 3, base: Self.id(2)))
+        var result = walk([adopt, editAfter, late])
+        XCTAssertEqual(result.edition, editAfter)
+        XCTAssertEqual(result.root, adopt)
+        XCTAssertEqual(result.ignored, [Self.id(3)])
+        XCTAssertEqual(walk([try row(4, Over(kind: .adopt), by: delegate)]).rejected, [Self.id(4)])
+        let backup = try row(1, Over(kind: .backup))
+        let refresh = try row(2, Over(kind: .backup, revision: 2, base: Self.id(1)))
+        XCTAssertNil(walk([backup, refresh]).edition)
+        let promote = try row(3, Over(kind: .promote, revision: 3, base: Self.id(2)))
+        let after = try row(4, edit(4, base: 3))
+        let backupAfter = try row(5, Over(kind: .backup, revision: 5, base: Self.id(4)))
+        result = walk([backup, refresh, promote, after, backupAfter])
+        XCTAssertEqual(result.edition, after)
+        XCTAssertEqual(result.root, promote)
+        XCTAssertEqual(result.ignored, [Self.id(5)])
+        let fresh = try row(6, Over(kind: .promote))
+        XCTAssertEqual(walk([backup, refresh, fresh]).edition, fresh)
+    }
+
+    func testAdmitsEachKindOnlyWithTheAuthorityItNeeds() throws {
+        let offered: Set<String> = [Self.id(3)]
+        let baseline = try row(1)
+        func check(_ o: Over, _ who: AgentAuthority?, known: Bool = false, noBaseline: Bool = false) throws -> String? {
+            AgentDefinitions.admission(try row(2, o), authority: who, offeredBindings: offered, knownLocalAgent: known,
+                                       baseline: noBaseline ? nil : baseline)
+        }
+        XCTAssertEqual(try check(Over(), nil), "unauthorised")
+        XCTAssertNil(try check(Over(), .delegate))
+        XCTAssertEqual(try check(Over(binding: Self.id(9)), .delegate), "binding_not_offered")
+        XCTAssertNil(try check(Over(binding: Self.id(9)), .owner))
+        XCTAssertEqual(try check(Over(kind: .adopt), .delegate, known: true), "owner_required")
+        XCTAssertEqual(try check(Over(kind: .adopt), .owner), "unknown_local_agent")
+        XCTAssertNil(try check(Over(kind: .adopt), .owner, known: true))
+        XCTAssertEqual(try check(Over(kind: .promote), .delegate), "owner_required")
+        XCTAssertEqual(try check(Over(kind: .backup), .owner), "not_applicable")
+        XCTAssertEqual(try check(Over(kind: .edit, internet: .always), .delegate), "owner_approval_required")
+        XCTAssertEqual(try check(Over(kind: .edit, folders: [("/agents/researcher", .readWrite), ("/new", .readOnly)]), .delegate),
+                       "owner_approval_required")
+        XCTAssertNil(try check(Over(kind: .edit, folders: [("/agents/researcher", .readOnly)]), .delegate))
+        XCTAssertEqual(try check(Over(kind: .edit, instructors: [Self.npubA, Self.npubB]), .delegate), "owner_approval_required")
+        XCTAssertEqual(try check(Over(kind: .edit), .delegate, noBaseline: true), "owner_approval_required")
+        XCTAssertNil(try check(Over(kind: .edit, internet: .always), .owner))
+        XCTAssertNil(try check(Over(kind: .edit, model: "other", folders: []), .delegate))
+    }
+
+    func testUsesOnlyReportedModelsAndNeverFallsBack() throws {
+        let v = try XCTUnwrap(Self.vectors["model_usable"])
+        let ids = try XCTUnwrap(v["model_ids"]?.values?.compactMap(\.text))
+        for c in try XCTUnwrap(v["cases"]?.values) {
+            let harness = try XCTUnwrap(AgentHarness(rawValue: c["harness"]!.text!))
+            XCTAssertEqual(AgentDefinitions.modelUsable(ids, harness: harness, modelId: c["model_id"]!.text!), c["usable"]?.flag, "\(c)")
+        }
+        let choices = try XCTUnwrap(v["choices"]?.fields)
+        XCTAssertEqual(choices.count, 4)
+        for (name, expected) in choices {
+            let got = AgentDefinitions.modelChoices(ids, harness: AgentHarness(rawValue: name)!)
+            XCTAssertEqual(got.map(\.modelId), expected.values!.map { $0["model_id"]!.text! }, name)
+            XCTAssertEqual(got.map(\.label), expected.values!.map { $0["label"]!.text! }, name)
+        }
+    }
+
+    func offerRow(_ n: Int, ownerId: String? = nil, offered: Bool = true, payloadBinding: String = id(3)) -> CoreJSON {
+        let who = ownerId ?? owner
+        return .object([
+            "id": .string(Self.id(n)), "owner_id": .string(who), "binding_id": .string(Self.id(3)), "created_by_actor_id": .string(who),
+            "created_at": .string("2026-12-20T00:00:0\(n)Z"), "deleted_at": .null,
+            "payload": .object(["schema": .string(AgentDefinitions.machineSchema), "binding_id": .string(payloadBinding), "label": .string("Mini"),
+                                "offered": .bool(offered), "model_ids": .array([.string("claude_code")]), "models_reported_at": .string("")])])
+    }
+
+    func status(_ n: Int, ownerId: String? = nil) throws -> AgentStatus {
+        let who = ownerId ?? owner
+        let payload = AgentStatus(agentId: Self.id(1), machineBindingId: Self.id(3), requested: try row(1), applied: nil,
+                                  state: .awaitingLocalApproval).payload
+        return try AgentStatus(row: .object([
+            "id": .string(Self.id(n)), "owner_id": .string(who), "agent_id": .string(Self.id(1)), "created_by_actor_id": .string(who),
+            "created_at": .string("2026-12-20T00:00:0\(n)Z"), "payload": payload]))
+    }
+
+    func testShowsOnlyOwnerOffersAndOwnerStatus() throws {
+        let offer = { (r: CoreJSON) in try AgentMachineOffer(row: r) }
+        XCTAssertEqual(AgentDefinitions.offeredBindings([try offer(offerRow(1))], ownerActorId: owner), [Self.id(3)])
+        XCTAssertEqual(AgentDefinitions.offeredBindings([try offer(offerRow(1)), try offer(offerRow(2, offered: false))], ownerActorId: owner), [])
+        XCTAssertEqual(AgentDefinitions.offeredBindings([try offer(offerRow(1, ownerId: Self.id(8)))], ownerActorId: owner), [])
+        XCTAssertThrowsError(try offer(offerRow(1, payloadBinding: Self.id(4))), "payload binding must equal the column")
+        let real = try status(1)
+        XCTAssertEqual(AgentDefinitions.currentStatus([real, try status(2, ownerId: Self.id(8))], ownerActorId: owner, agentId: Self.id(1)), real)
+        XCTAssertEqual(AgentDefinitions.currentStatus([real, try status(3)], ownerActorId: owner, agentId: Self.id(1))?.meta?.id, Self.id(3))
+    }
+
+    func testAllowsStorage7OnlyOnceEveryLiveMachineRunsAHostThatAcceptsIt() throws {
+        let cases = try XCTUnwrap(Self.vectors["activation_ready"]?.values)
+        XCTAssertEqual(cases.count, 3)
+        for v in cases {
+            let devices = v["devices"]!.values!.map { (revoked: $0["revoked"]!.flag!, modelsReportedAt: $0["models_reported_at"]?.text) }
+            XCTAssertEqual(AgentDefinitions.activationReady(devices), v["ready"]?.flag, v["name"]?.text ?? "")
+        }
+    }
+
+    func testEditionRowRoundTripIsClosedAndBindsTheAgentColumn() throws {
+        let e = try row(1)
+        var fields = e.rowFields.fields!
+        fields["created_by_actor_id"] = .string(owner)
+        fields["created_at"] = .string("2026-12-20T00:00:01Z")
+        XCTAssertEqual(try AgentEdition(row: .object(fields)), e)
+        var other = fields
+        other["agent_id"] = .string(Self.id(9))
+        XCTAssertThrowsError(try AgentEdition(row: .object(other)), "payload agent_id must equal the column")
+        var extra = fields["payload"]!.fields!
+        extra["purpose"] = .string("secret")
+        other = fields
+        other["payload"] = .object(extra)
+        XCTAssertThrowsError(try AgentEdition(row: .object(other)), "closed payload")
+        other = fields
+        other["deleted_at"] = .string("2026-12-20T00:00:00Z")
+        XCTAssertThrowsError(try AgentEdition(row: .object(other)), "tombstoned")
     }
 }

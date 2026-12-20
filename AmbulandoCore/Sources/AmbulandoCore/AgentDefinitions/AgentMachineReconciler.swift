@@ -1,22 +1,30 @@
 import Foundation
 
-/// Rows of one channel of the home (or backup) workspace, read by the target machine's owner session.
-public struct AgentChannelRows: Sendable {
+/// Storage 7 rows of one workspace as the owner reads them, plus current member actor ids (for `ownerDelegates`).
+public struct AgentWorkspaceRows: Sendable {
     public var editions: [AgentEdition]
-    public var delegations: [AgentDelegation]
+    public var grants: [AgentGrant]
+    public var machines: [AgentMachineOffer]
     public var statuses: [AgentStatus]
+    public var members: Set<String>
 
-    public init(editions: [AgentEdition], delegations: [AgentDelegation], statuses: [AgentStatus]) {
+    public init(editions: [AgentEdition] = [], grants: [AgentGrant] = [], machines: [AgentMachineOffer] = [],
+                statuses: [AgentStatus] = [], members: Set<String> = []) {
         self.editions = editions
-        self.delegations = delegations
+        self.grants = grants
+        self.machines = machines
         self.statuses = statuses
+        self.members = members
     }
 }
 
-/// App Data access for one workspace channel, under the owner's own authority.
+/// App Data access for one workspace under the owner's own signature. The owner session never signs for anyone else.
 public protocol AgentDefinitionStore: Sendable {
-    func rows(channelId: String) async throws -> AgentChannelRows
-    func insertStatus(_ status: AgentStatus, channelId: String) async throws
+    func rows() async throws -> AgentWorkspaceRows
+    func insertEdition(_ edition: AgentEdition) async throws
+    func insertStatus(_ status: AgentStatus) async throws
+    /// Inserts the owner's offer, or updates the existing row `existingId`.
+    func saveMachine(_ offer: AgentMachineOffer, existingId: String?) async throws
 }
 
 /// A local agent bound to a definition (`agent_id`), as reported by the Agents host.
@@ -25,36 +33,41 @@ public struct AgentHostBinding: Sendable, Equatable {
     public let definitionId: String
     public let homeWorkspaceId: String
     public let agentNpub: String
+    public let templateVersion: String
 
-    public init(localId: String, definitionId: String, homeWorkspaceId: String, agentNpub: String) {
+    public init(localId: String, definitionId: String, homeWorkspaceId: String, agentNpub: String,
+                templateVersion: String = AgentDefinitions.templateVersion) {
         self.localId = localId
         self.definitionId = definitionId
         self.homeWorkspaceId = homeWorkspaceId
         self.agentNpub = agentNpub
+        self.templateVersion = templateVersion
     }
 }
 
 /// The Agents host on this machine, reached through the existing authenticated app↔helper control channel.
 public protocol AgentMachineHost: Sendable {
     func bindings() async throws -> [AgentHostBinding]
-    func usableModels() async throws -> Set<String>
-    func availableHarnesses() async throws -> Set<AgentHarness>
+    /// Harness-qualified identifiers this machine can use now (the same list it reports to NStack).
+    func usableModels() async throws -> [String]
     /// Portable view of the settings currently in effect for a local agent.
     func currentSettings(localId: String) async throws -> AgentPortableSettings
-    /// Idempotent by definition: the existing local creation from the template, identity generated locally.
+    /// Idempotent by definition: the existing local creation from the template; identity generated locally.
     func provision(_ edition: AgentEdition) async throws -> AgentHostBinding
-    /// Existing owner enrolment in the home workspace (initial membership, subscription, owner first in trusted authors).
+    /// Existing owner enrolment in the home workspace (membership, subscription, owner first in trusted authors).
     func enrol(_ binding: AgentHostBinding, workspaceId: String) async throws
     /// Applies settings through the existing provider, folder, internet and trusted-author operations. On failure the
     /// implementation restores `previous` before throwing, so the working revision stays in effect.
     func apply(_ settings: AgentPortableSettings, previous: AgentPortableSettings?, to binding: AgentHostBinding, workspaceId: String) async throws
-    /// Explicit owner promotion: the machine's home pointer moves to `workspaceId` (already enrolled).
+    /// Explicit owner promotion: the local home moves to `workspaceId` (already enrolled there).
     func promote(_ binding: AgentHostBinding, workspaceId: String) async throws -> AgentHostBinding
+    /// Binds an agent the machine already hosts to `definitionId`, persisted before anything is written remotely.
+    func adopt(localId: String, definitionId: String, workspaceId: String) async throws -> AgentHostBinding
 }
 
-/// Local owner decisions for new agents on this machine. `nil` means not decided yet; nothing is created meanwhile.
+/// Local owner decisions on this machine for creation and promotion. `nil` means not decided yet; nothing changes meanwhile.
 public protocol AgentLocalApproval: Sendable {
-    func decision(for edition: AgentEdition) async -> Bool?
+    func decision(for edition: AgentEdition, current: AgentPortableSettings?) async -> Bool?
 }
 
 /// Errors a host reports as a status reason. Anything else becomes `apply_failed`.
@@ -63,8 +76,13 @@ public struct AgentApplyFailure: Error, Equatable, Sendable {
     public init(_ reason: String) { self.reason = reason }
 }
 
-/// Runs on the target machine's Mac app while unlocked as the workspace owner. One pass per channel; safe to repeat.
+/// The owner session on the target Mac (unlocked as the workspace owner). Applies machine rules 1–4 and 6 of the
+/// storage 7 contract for this machine's binding in one workspace. Safe to repeat; writes only changed outcomes.
 public struct AgentMachineReconciler: Sendable {
+    public enum Step: Equatable, Sendable {
+        case skipped, current, waiting, rejected, blocked(String), provisioned, applied, adopted
+    }
+
     public let workspaceId: String
     public let ownerActorId: String
     public let machineBindingId: String
@@ -74,113 +92,176 @@ public struct AgentMachineReconciler: Sendable {
 
     public init(workspaceId: String, ownerActorId: String, machineBindingId: String, store: any AgentDefinitionStore,
                 host: any AgentMachineHost, approval: any AgentLocalApproval) {
-        self.workspaceId = workspaceId
-        self.ownerActorId = ownerActorId
-        self.machineBindingId = machineBindingId
+        self.workspaceId = workspaceId.lowercased()
+        self.ownerActorId = ownerActorId.lowercased()
+        self.machineBindingId = machineBindingId.lowercased()
         self.store = store
         self.host = host
         self.approval = approval
     }
 
-    /// Returns the steps taken, for diagnostics and tests.
+    struct Pass {
+        let rows: AgentWorkspaceRows
+        let authority: (AgentEdition) -> AgentAuthority?
+        let offered: Set<String>
+        let bindings: [AgentHostBinding]
+        let models: [String]
+    }
+
+    func pass() async throws -> Pass {
+        let rows = try await store.rows()
+        let delegates = AgentDefinitions.ownerDelegates(rows.grants, ownerActorId: ownerActorId, members: rows.members)
+        let owner = ownerActorId
+        return Pass(rows: rows,
+                    authority: { AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates) },
+                    offered: AgentDefinitions.offeredBindings(rows.machines, ownerActorId: owner),
+                    bindings: try await host.bindings(), models: try await host.usableModels())
+    }
+
+    /// One pass over every agent with owner-scoped editions. Returns the step per agent id.
     @discardableResult
-    public func reconcile(channelId: String) async throws -> [AgentMachineStep] {
-        let rows = try await store.rows(channelId: channelId)
-        let views = AgentDefinitions.resolve(editions: rows.editions, delegations: rows.delegations, statuses: rows.statuses,
-                                             ownerActorId: ownerActorId, workspaceId: workspaceId)
-        let bindings = try await host.bindings()
-        let models = try await host.usableModels()
-        let harnesses = try await host.availableHarnesses()
-        var taken: [AgentMachineStep] = []
-        for view in views {
-            let bound = bindings.first { $0.definitionId == view.agentId }
-            var local: AgentLocalState?
-            if let bound {
-                let mine = view.status.flatMap { $0.machineBindingId == machineBindingId && [.applied, .provisioned].contains($0.state) ? $0 : nil }
-                local = AgentLocalState(homeWorkspaceId: bound.homeWorkspaceId, current: try await host.currentSettings(localId: bound.localId),
-                                        appliedEditionId: mine?.appliedEditionId, appliedRevisionNo: mine?.appliedRevisionNo,
-                                        agentNpub: bound.agentNpub)
-            }
-            let step = AgentDefinitions.nextStep(view, machineBindingId: machineBindingId, workspaceId: workspaceId, local: local,
-                                                 usableModels: models, availableHarnesses: harnesses)
-            taken.append(step)
-            try await perform(step, view: view, bound: bound, local: local, channelId: channelId)
-        }
-        return taken
+    public func reconcile() async throws -> [String: Step] {
+        let pass = try await pass()
+        var steps: [String: Step] = [:]
+        let agents = Set(pass.rows.editions.filter { AgentDefinitions.inOwnerScope($0.meta, ownerActorId: ownerActorId) }.map(\.agentId))
+        for agentId in agents.sorted() { steps[agentId] = try await reconcile(agentId, pass) }
+        return steps
     }
 
-    private func perform(_ step: AgentMachineStep, view: AgentDefinitionView, bound: AgentHostBinding?,
-                         local: AgentLocalState?, channelId: String) async throws {
-        switch step {
-        case .none:
-            return
-        case let .block(edition, reason):
-            try await report(view, edition, state: .blocked, reason: reason, local: local, npub: bound?.agentNpub, channelId: channelId)
-        case let .awaitLocalApproval(edition):
-            switch await approval.decision(for: edition) {
+    func reconcile(_ agentId: String, _ pass: Pass) async throws -> Step {
+        let status = AgentDefinitions.currentStatus(pass.rows.statuses, ownerActorId: ownerActorId, agentId: agentId)
+        let appliedId = status.flatMap { $0.machineBindingId == machineBindingId ? $0.appliedEditionId : nil } ?? ""
+        let requested = AgentDefinitions.requestedEdition(pass.rows.editions, ownerActorId: ownerActorId, agentId: agentId,
+                                                          authority: pass.authority, appliedEditionId: appliedId)
+        guard let edition = requested.edition, edition.machineBindingId == machineBindingId else { return .skipped }
+        let applied = pass.rows.editions.first { $0.id == appliedId }
+        let bound = pass.bindings.first { $0.definitionId == agentId }
+        // Once an agent's home moved elsewhere, this workspace's editions are passive here (only a promote acts).
+        if let bound, bound.homeWorkspaceId != workspaceId, edition.kind != .promote { return .skipped }
+        if edition.id == appliedId { return .current }
+
+        func report(_ state: AgentStatus.State, _ reason: String = "", applied now: AgentEdition? = nil, npub: String? = nil) async throws {
+            let next = AgentStatus(agentId: agentId, machineBindingId: machineBindingId, requested: edition, applied: now ?? applied,
+                                   state: state, reason: reason, agentNpub: npub ?? bound?.agentNpub ?? status?.agentNpub ?? "")
+            if let status, status.sameOutcome(next) { return }
+            try await store.insertStatus(next)
+        }
+        func block(_ reason: String) async throws -> Step {
+            try await report(.blocked, reason)
+            return .blocked(reason)
+        }
+
+        if let reason = AgentDefinitions.admission(edition, authority: pass.authority(edition), offeredBindings: pass.offered,
+                                                   knownLocalAgent: bound != nil, baseline: requested.baseline) {
+            return reason == "not_applicable" ? .skipped : try await block(reason)
+        }
+        if edition.kind == .create, requested.root?.homeWorkspaceId != workspaceId { return try await block("home_mismatch") }
+        if edition.kind == .adopt {
+            guard let bound else { return try await block("unknown_local_agent") }
+            try await report(.applied, applied: edition, npub: bound.agentNpub)
+            return .adopted
+        }
+        let harness = edition.settings.harness.rawValue
+        guard pass.models.contains(where: { $0 == harness || $0.hasPrefix(harness + "/") }) else { return try await block("harness_unavailable") }
+        guard AgentDefinitions.modelUsable(pass.models, harness: edition.settings.harness, modelId: edition.settings.modelId) else {
+            return try await block("model_unavailable")
+        }
+
+        switch edition.kind {
+        case .create where bound == nil:
+            switch await approval.decision(for: edition, current: nil) {
             case nil:
-                try await report(view, edition, state: .awaitingLocalApproval, reason: "", local: nil, npub: nil, channelId: channelId)
+                try await report(.awaitingLocalApproval)
+                return .waiting
             case false?:
-                try await report(view, edition, state: .rejected, reason: "rejected_locally", local: nil, npub: nil, channelId: channelId)
+                try await report(.rejected, "rejected_locally")
+                return .rejected
             case true?:
-                let binding: AgentHostBinding
                 do {
-                    binding = try await host.provision(edition)
-                    try await host.enrol(binding, workspaceId: workspaceId)
-                    try await host.apply(edition.settings, previous: nil, to: binding, workspaceId: workspaceId)
-                } catch {
-                    try await report(view, edition, state: .blocked, reason: Self.reason(error), local: nil,
-                                     npub: nil, channelId: channelId)
-                    return
-                }
-                try await report(view, edition, state: .provisioned, reason: "", applied: edition, npub: binding.agentNpub, channelId: channelId)
+                    let made = try await host.provision(edition)
+                    try await host.enrol(made, workspaceId: workspaceId)
+                    try await host.apply(edition.settings, previous: nil, to: made, workspaceId: workspaceId)
+                    try await report(.provisioned, applied: edition, npub: made.agentNpub)
+                    return .provisioned
+                } catch { return try await block(Self.reason(error)) }
             }
-        case let .apply(edition):
-            guard let bound else { return }
+        case .create, .edit:
+            guard let bound else { return try await block("agent_not_on_machine") }
             do {
-                // Nothing applied yet from this machine: an interrupted provision or an adopted existing agent. Enrolment is
-                // idempotent, so finish it before applying.
-                if local?.appliedEditionId == nil { try await host.enrol(bound, workspaceId: workspaceId) }
-                try await host.apply(edition.settings, previous: local?.current, to: bound, workspaceId: workspaceId)
-            } catch {
-                try await report(view, edition, state: .blocked, reason: Self.reason(error), local: local, npub: bound.agentNpub, channelId: channelId)
-                return
+                let current = try await host.currentSettings(localId: bound.localId)
+                // A create applied by no earlier pass (interrupted provision): finish the idempotent enrolment first.
+                if applied == nil { try await host.enrol(bound, workspaceId: workspaceId) }
+                try await host.apply(edition.settings, previous: current, to: bound, workspaceId: workspaceId)
+            } catch { return try await block(Self.reason(error)) }
+            try await report(edition.kind == .create ? .provisioned : .applied, applied: edition)
+            return edition.kind == .create ? .provisioned : .applied
+        case .promote:
+            guard let bound else { return try await block("agent_not_on_machine") }
+            let current: AgentPortableSettings
+            do { current = try await host.currentSettings(localId: bound.localId) } catch { return try await block(Self.reason(error)) }
+            switch await approval.decision(for: edition, current: current) {
+            case nil:
+                try await report(.awaitingLocalApproval)
+                return .waiting
+            case false?:
+                try await report(.rejected, "rejected_locally")
+                return .rejected
+            case true?:
+                do {
+                    let moved = try await host.promote(bound, workspaceId: workspaceId)
+                    try await host.apply(edition.settings, previous: current, to: moved, workspaceId: workspaceId)
+                    try await report(.applied, applied: edition, npub: moved.agentNpub)
+                    return .applied
+                } catch { return try await block(Self.reason(error)) }
             }
-            try await report(view, edition, state: .applied, reason: "", applied: edition, npub: bound.agentNpub, channelId: channelId)
-        case let .promote(edition):
-            guard let bound else { return }
-            do {
-                let promoted = try await host.promote(bound, workspaceId: workspaceId)
-                try await host.apply(edition.settings, previous: local?.current, to: promoted, workspaceId: workspaceId)
-            } catch {
-                try await report(view, edition, state: .blocked, reason: Self.reason(error), local: local, npub: bound.agentNpub, channelId: channelId)
-                return
-            }
-            try await report(view, edition, state: .applied, reason: "", applied: edition, npub: bound.agentNpub, channelId: channelId)
+        case .adopt, .backup:
+            return .skipped
         }
     }
 
-    static func reason(_ error: Error) -> String {
-        (error as? AgentApplyFailure)?.reason ?? "apply_failed"
+    static func reason(_ error: Error) -> String { (error as? AgentApplyFailure)?.reason ?? "apply_failed" }
+
+    /// Migration: an agent this machine already hosts joins remote configuration with no new identity, enrolment,
+    /// `AGENTS.md` or file sync. The local binding is persisted first, so a retry reuses the same `agent_id` and its
+    /// earlier adopt edition. Owner session only.
+    @discardableResult
+    public func adopt(localId: String) async throws -> AgentEdition {
+        let existing = try await host.bindings().first { $0.localId == localId }
+        if let existing, existing.homeWorkspaceId != workspaceId { throw AgentApplyFailure("home_elsewhere") }
+        let bound: AgentHostBinding
+        if let existing { bound = existing }
+        else { bound = try await host.adopt(localId: localId, definitionId: UUID().uuidString.lowercased(), workspaceId: workspaceId) }
+        let rows = try await store.rows()
+        let mine = rows.editions.filter {
+            $0.agentId == bound.definitionId && $0.kind == .adopt && $0.revisionNo == 1 && $0.baseEditionId.isEmpty
+                && $0.meta.ownerId == ownerActorId && $0.meta.creatorActorId == ownerActorId
+        }.sorted { $0.meta.createdAt != $1.meta.createdAt ? $0.meta.createdAt < $1.meta.createdAt : $0.id < $1.id }
+        let edition: AgentEdition
+        if let earlier = mine.first {
+            edition = earlier
+        } else {
+            edition = try AgentEdition(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: ownerActorId, creatorActorId: ownerActorId, createdAt: ""),
+                                       agentId: bound.definitionId, revisionNo: 1, kind: .adopt, baseEditionId: "",
+                                       homeWorkspaceId: workspaceId, machineBindingId: machineBindingId,
+                                       settings: try await host.currentSettings(localId: localId), templateVersion: bound.templateVersion)
+            try await store.insertEdition(edition)
+        }
+        let status = AgentStatus(agentId: bound.definitionId, machineBindingId: machineBindingId, requested: edition, applied: edition,
+                                 state: .applied, agentNpub: bound.agentNpub)
+        let previous = AgentDefinitions.currentStatus(rows.statuses, ownerActorId: ownerActorId, agentId: bound.definitionId)
+        if !(previous?.sameOutcome(status) ?? false) { try await store.insertStatus(status) }
+        return edition
     }
 
-    private func report(_ view: AgentDefinitionView, _ edition: AgentEdition, state: AgentStatus.State, reason: String,
-                        local: AgentLocalState?, npub: String?, channelId: String) async throws {
-        let applied = local.flatMap { l in l.appliedEditionId.map { ($0, l.appliedRevisionNo ?? 0) } }
-        try await write(view, edition, state: state, reason: reason, appliedId: applied?.0, appliedNo: applied?.1, npub: npub, channelId: channelId)
-    }
-
-    private func report(_ view: AgentDefinitionView, _ edition: AgentEdition, state: AgentStatus.State, reason: String,
-                        applied: AgentEdition, npub: String, channelId: String) async throws {
-        try await write(view, edition, state: state, reason: reason, appliedId: applied.id, appliedNo: applied.revisionNo, npub: npub, channelId: channelId)
-    }
-
-    private func write(_ view: AgentDefinitionView, _ edition: AgentEdition, state: AgentStatus.State, reason: String,
-                       appliedId: String?, appliedNo: Int64?, npub: String?, channelId: String) async throws {
-        let status = try AgentStatus(agentId: view.agentId, machineBindingId: machineBindingId, requestedEditionId: edition.id,
-                                     requestedRevisionNo: edition.revisionNo, appliedEditionId: appliedId, appliedRevisionNo: appliedNo,
-                                     state: state, reason: String(reason.prefix(500)), agentNpub: npub)
-        if let previous = view.status, previous.sameOutcome(status) { return }
-        try await store.insertStatus(status, channelId: channelId)
+    /// Machine rule 6: keeps this binding's owner offer in step with the machine's signed `model_ids`, writing only on change.
+    /// `offered` nil keeps the owner's earlier choice (default: not offered).
+    public func syncOffer(label: String, offered: Bool?, modelIds: [String], modelsReportedAt: String) async throws {
+        let rows = try await store.rows()
+        let current = rows.machines.filter { $0.bindingId == machineBindingId && $0.meta?.ownerId == ownerActorId
+            && $0.meta?.creatorActorId == ownerActorId }.sorted { AgentDefinitions.newest($0.meta!, $1.meta!) }.first
+        let next = try AgentMachineOffer(bindingId: machineBindingId, label: label, offered: offered ?? current?.offered ?? false,
+                                         modelIds: modelIds, modelsReportedAt: modelsReportedAt)
+        if let current, current.samePayload(next) { return }
+        try await store.saveMachine(next, existingId: current?.meta?.id)
     }
 }

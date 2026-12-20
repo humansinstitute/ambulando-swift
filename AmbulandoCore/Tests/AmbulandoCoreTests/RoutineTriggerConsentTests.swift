@@ -3,14 +3,9 @@ import P256K
 @testable import AmbulandoCore
 
 final class RoutineTriggerConsentTests: XCTestCase {
-    let owner = "11111111-1111-4111-8111-111111111111"
-    let rick = "22222222-2222-4222-8222-222222222222"
+    let owner = AgentDefinitionsTests.id(7), delegate = AgentDefinitionsTests.id(6)
     let app = "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5"
-
-    func vectors() throws -> [String: Any] {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/AgentDefinitions/agents-r3-vectors.json")
-        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-    }
+    let workspace = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
 
     func sign(_ template: NostrEventTemplate, secret: [UInt8]) throws -> NostrEvent {
         let key = try P256K.Schnorr.PrivateKey(dataRepresentation: secret)
@@ -24,52 +19,90 @@ final class RoutineTriggerConsentTests: XCTestCase {
     }
 
     func testTemplateMatchesTheSharedVector() throws {
-        let v = try XCTUnwrap(try vectors()["consent_event"] as? [String: Any])
-        let input = try XCTUnwrap(v["input"] as? [String: String])
-        let event = try XCTUnwrap(v["event"] as? [String: Any])
-        let pins = try RoutineTriggerConsent.Pins(channelId: input["channelId"]!, routineId: input["routineId"]!, versionId: input["versionId"]!,
-                                                  decisionId: input["decisionId"]!, bindingId: input["bindingId"]!, payloadSha256: input["payloadSha256"]!)
-        let template = RoutineTriggerConsent.template(workspaceId: input["workspaceId"]!, appNpub: input["appNpub"]!, recordId: input["recordId"]!, pins: pins)
-        XCTAssertEqual(template.kind, event["kind"] as? Int)
-        XCTAssertEqual(template.content, event["content"] as? String)
-        XCTAssertEqual(template.tags, event["tags"] as? [[String]])
+        let v = try XCTUnwrap(AgentDefinitionsTests.vectors["consent_event"])
+        let i = try XCTUnwrap(v["input"])
+        let pins = try RoutineTriggerConsent.Pins(channelId: i["channelId"]!.text!, routineId: i["routineId"]!.text!, versionId: i["versionId"]!.text!,
+                                                  decisionId: i["decisionId"]!.text!, bindingId: i["bindingId"]!.text!, payloadSha256: i["payloadSha256"]!.text!)
+        let template = RoutineTriggerConsent.template(workspaceId: i["workspaceId"]!.text!, appNpub: i["appNpub"]!.text!,
+                                                      recordId: i["recordId"]!.text!, ownerId: i["ownerId"]!.text!, pins: pins)
+        XCTAssertEqual(Int64(template.kind), v["event"]?["kind"]?.number)
+        XCTAssertEqual(template.content, v["event"]?["content"]?.text)
+        XCTAssertEqual(template.tags, v["event"]?["tags"]?.values?.map { $0.values!.map { $0.text! } })
     }
 
-    func testOnlyOwnerOrDelegateConsentForTheExactAssignmentAuthorises() throws {
-        let workspace = "2e5caefd-dd65-45d2-b747-ee874e8e5fc9"
-        let pins = try RoutineTriggerConsent.Pins(channelId: "0617d526-88dc-4dc2-9876-08349ab60eca", routineId: "33333333-3333-4333-8333-333333333333",
-                                                  versionId: "44444444-4444-4444-8444-444444444444", decisionId: "55555555-5555-4555-8555-555555555555",
-                                                  bindingId: "66666666-6666-4666-8666-666666666666", payloadSha256: String(repeating: "a", count: 64))
-        let ownerKey = [UInt8](repeating: 1, count: 32), rickKey = [UInt8](repeating: 2, count: 32)
-        func row(_ secret: [UInt8], by creator: String, pins p: RoutineTriggerConsent.Pins = pins, tamper: Bool = false) throws -> CoreJSON {
-            let id = UUID().uuidString.lowercased()
-            var proof = try sign(RoutineTriggerConsent.template(workspaceId: workspace, appNpub: app, recordId: id, pins: p), secret: secret)
-            if tamper { proof = NostrEvent(id: proof.id, pubkey: proof.pubkey, created_at: proof.created_at, kind: proof.kind,
-                                           tags: proof.tags, content: proof.content + "x", sig: proof.sig) }
-            var fields = try RoutineTriggerConsent.rowFields(recordId: id, pins: p, proof: proof).fields!
-            fields["container_id"] = .string(p.channelId)
-            fields["created_by_actor_id"] = .string(creator)
-            return .object(fields)
+    let pins = try! RoutineTriggerConsent.Pins(channelId: AgentDefinitionsTests.id(6), routineId: AgentDefinitionsTests.id(1),
+                                               versionId: AgentDefinitionsTests.id(2), decisionId: AgentDefinitionsTests.id(3),
+                                               bindingId: AgentDefinitionsTests.id(4), payloadSha256: String(repeating: "f", count: 64))
+
+    func consent(by author: String, n: Int = 1, pins p: RoutineTriggerConsent.Pins? = nil, ownerId: String? = nil,
+                 secret: [UInt8] = [UInt8](repeating: 1, count: 32), tamper: Bool = false) throws -> RoutineTriggerConsent {
+        let p = p ?? pins
+        let id = UUID().uuidString.lowercased()
+        let o = ownerId ?? owner
+        var proof = try sign(RoutineTriggerConsent.template(workspaceId: workspace, appNpub: app, recordId: id, ownerId: o, pins: p), secret: secret)
+        if tamper { proof = NostrEvent(id: proof.id, pubkey: proof.pubkey, created_at: proof.created_at, kind: proof.kind,
+                                       tags: proof.tags, content: proof.content + "x", sig: proof.sig) }
+        var fields = try RoutineTriggerConsent.rowFields(recordId: id, ownerId: o, pins: p, proof: proof).fields!
+        fields["created_by_actor_id"] = .string(author)
+        fields["created_at"] = .string("2026-12-20T00:00:0\(n)Z")
+        return try RoutineTriggerConsent(row: .object(fields), workspaceId: workspace, appNpub: app)
+    }
+
+    func testParsingReverifiesTheRequesterSignedEnvelope() throws {
+        XCTAssertNoThrow(try consent(by: delegate))
+        XCTAssertThrowsError(try consent(by: delegate, tamper: true), "tampered proof")
+        // Bound to the owner column: the same proof under another owner fails.
+        let id = UUID().uuidString.lowercased()
+        let proof = try sign(RoutineTriggerConsent.template(workspaceId: workspace, appNpub: app, recordId: id, ownerId: owner, pins: pins),
+                             secret: [UInt8](repeating: 1, count: 32))
+        var fields = try RoutineTriggerConsent.rowFields(recordId: id, ownerId: AgentDefinitionsTests.id(8), pins: pins, proof: proof).fields!
+        fields["created_by_actor_id"] = .string(delegate)
+        fields["created_at"] = .string("t")
+        XCTAssertThrowsError(try RoutineTriggerConsent(row: .object(fields), workspaceId: workspace, appNpub: app))
+    }
+
+    func testEnablesOnlyACurrentAssignmentOfAReviewedEdition() throws {
+        let c = try consent(by: delegate)
+        let assignment = RoutineTriggerConsent.Assignment(current: true, pins: pins, editionAuthorActorId: owner)
+        XCTAssertTrue(c.enables(assignment, authority: .delegate, ownerActorId: owner))
+        XCTAssertFalse(c.enables(assignment, authority: nil, ownerActorId: owner))
+        XCTAssertFalse(c.enables(.init(current: false, pins: pins, editionAuthorActorId: owner), authority: .delegate, ownerActorId: owner),
+                       "a consent never creates or revives an assignment")
+        XCTAssertFalse(try consent(by: delegate, ownerId: AgentDefinitionsTests.id(8)).enables(assignment, authority: .delegate, ownerActorId: owner))
+        let other = AgentDefinitionsTests.id(9)
+        for changed in [
+            try RoutineTriggerConsent.Pins(channelId: other, routineId: pins.routineId, versionId: pins.versionId, decisionId: pins.decisionId, bindingId: pins.bindingId, payloadSha256: pins.payloadSha256),
+            try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: other, versionId: pins.versionId, decisionId: pins.decisionId, bindingId: pins.bindingId, payloadSha256: pins.payloadSha256),
+            try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: pins.routineId, versionId: other, decisionId: pins.decisionId, bindingId: pins.bindingId, payloadSha256: pins.payloadSha256),
+            try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: pins.routineId, versionId: pins.versionId, decisionId: other, bindingId: pins.bindingId, payloadSha256: pins.payloadSha256),
+            try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: pins.routineId, versionId: pins.versionId, decisionId: pins.decisionId, bindingId: other, payloadSha256: pins.payloadSha256),
+            try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: pins.routineId, versionId: pins.versionId, decisionId: pins.decisionId, bindingId: pins.bindingId, payloadSha256: String(repeating: "e", count: 64)),
+        ] {
+            XCTAssertFalse(c.enables(.init(current: true, pins: changed, editionAuthorActorId: owner), authority: .delegate, ownerActorId: owner))
         }
-        let npubs = [owner: NostrKeys.npub(publicKeyHex: Data(try P256K.Schnorr.PrivateKey(dataRepresentation: ownerKey).xonly.bytes).hex)!,
-                     rick: NostrKeys.npub(publicKeyHex: Data(try P256K.Schnorr.PrivateKey(dataRepresentation: rickKey).xonly.bytes).hex)!]
-        let parse = { (r: CoreJSON) in try RoutineTriggerConsent(row: r, workspaceId: workspace, appNpub: self.app) }
-        XCTAssertThrowsError(try parse(try row(ownerKey, by: owner, tamper: true)), "tampered proof")
-        let ownerConsent = try parse(try row(ownerKey, by: owner))
-        let rickConsent = try parse(try row(rickKey, by: rick))
-        let delegation = try AgentDelegation(row: .object(["id": .string(UUID().uuidString.lowercased()), "grantee_id": .string(rick),
-                                                           "created_by_actor_id": .string(owner)]))
-        func authorising(_ c: [RoutineTriggerConsent], _ d: [AgentDelegation] = [], pins p: RoutineTriggerConsent.Pins = pins) -> String? {
-            RoutineTriggerConsent.authorising(c, pins: p, ownerActorId: owner, delegations: d, npub: { npubs[$0] })?.creatorActorId
+        XCTAssertFalse(c.enables(.init(current: true, pins: pins, editionAuthorActorId: delegate), authority: .delegate, ownerActorId: owner),
+                       "no self-approval")
+        XCTAssertTrue(try consent(by: owner).enables(assignment, authority: .owner, ownerActorId: owner))
+
+        // `enabling` derives authority from owner grants and current members only.
+        func grant(_ g: String, by: String) -> AgentGrant {
+            AgentGrant(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: by, creatorActorId: by, createdAt: "t"),
+                       granteeId: g, canRead: true, canWrite: true)
         }
-        XCTAssertEqual(authorising([ownerConsent]), owner)
-        XCTAssertNil(authorising([rickConsent]), "no delegation")
-        XCTAssertEqual(authorising([rickConsent], [delegation]), rick)
+        XCTAssertNil(RoutineTriggerConsent.enabling([c], assignment: assignment, ownerActorId: owner, grants: [], members: [owner, delegate]))
+        XCTAssertNil(RoutineTriggerConsent.enabling([c], assignment: assignment, ownerActorId: owner, grants: [grant(delegate, by: other)],
+                                                    members: [owner, delegate]), "only the owner delegates")
+        XCTAssertNil(RoutineTriggerConsent.enabling([c], assignment: assignment, ownerActorId: owner, grants: [grant(delegate, by: owner)],
+                                                    members: [owner]), "a former member is no delegate")
+        XCTAssertEqual(RoutineTriggerConsent.enabling([c], assignment: assignment, ownerActorId: owner, grants: [grant(delegate, by: owner)],
+                                                      members: [owner, delegate])?.id, c.id)
+    }
+
+    func testDeduplicatesEqualConsentsByAuthorAndExactPins() throws {
         let otherDecision = try RoutineTriggerConsent.Pins(channelId: pins.channelId, routineId: pins.routineId, versionId: pins.versionId,
-                                                           decisionId: "77777777-7777-4777-8777-777777777777", bindingId: pins.bindingId, payloadSha256: pins.payloadSha256)
-        XCTAssertNil(authorising([ownerConsent], pins: otherDecision), "a consent covers only its exact assignment")
-        // A row attributed to Rick but signed with another key is refused.
-        let mislabelled = try parse(try row(ownerKey, by: rick))
-        XCTAssertNil(authorising([mislabelled], [delegation]))
+                                                           decisionId: AgentDefinitionsTests.id(9), bindingId: pins.bindingId, payloadSha256: pins.payloadSha256)
+        let (a, b, c, d) = (try consent(by: delegate, n: 3), try consent(by: delegate, n: 1), try consent(by: delegate, n: 2, pins: otherDecision),
+                            try consent(by: owner, n: 4))
+        XCTAssertEqual(RoutineTriggerConsent.dedupe([a, b, c, d]).map(\.id), [b.id, c.id, d.id])
     }
 }
