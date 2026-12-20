@@ -19,6 +19,8 @@ public struct LocalAgentRecord: Codable, Sendable, Equatable, Identifiable {
     var separateState: Bool? = nil
     public let deviceId: String
     public let createdAt: Date
+    /// Present only for agents provisioned from a workspace definition. Older registries decode without it.
+    public var remote: RemoteAgentBinding? = nil
 }
 
 /// Live summary of one agent for the Agents list.
@@ -292,12 +294,22 @@ public actor LocalAgentRegistry {
     /// Creates an agent with a new signing identity and base folder. `baseFolder` defaults to `<baseParent>/<slug>`. An existing
     /// folder is reused (its files are never touched); a folder already belonging to another agent is refused.
     public func create(name: String, baseFolder: String? = nil, claudeToken: String? = nil) async throws -> LocalAgentSummary {
+        try await create(name: name, baseFolder: baseFolder, claudeToken: claudeToken, remote: nil)
+    }
+
+    /// Everything from the duplicate checks to `persist()` stays synchronous, so concurrent requests for the same definition
+    /// or slug cannot both pass the checks inside this actor.
+    func create(name: String, baseFolder: String? = nil, claudeToken: String? = nil,
+                remote: RemoteAgentBinding?) async throws -> LocalAgentSummary {
         let token = try claudeToken.map(ClaudeSubscription.validated)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
         let slug = Self.slug(from: trimmed)
         guard !slug.isEmpty else { throw LocalAgentError.message("Agent name needs at least one letter or number.") }
         guard !records.contains(where: { $0.slug == slug }) else { throw LocalAgentError.message("An agent named \(slug) already exists on this device.") }
+        if let remote, records.contains(where: { $0.remote?.definitionId == remote.definitionId }) {
+            throw LocalAgentError.message("This agent definition is already provisioned on this device.")
+        }
         let home: AgentHome
         if let baseFolder {
             home = try AgentHome((baseFolder as NSString).expandingTildeInPath)
@@ -306,7 +318,7 @@ public actor LocalAgentRegistry {
             home = try allocateHome(slug)
         }
         try home.prepare(new: true)
-        let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date())
+        let record = LocalAgentRecord(id: UUID().uuidString.lowercased(), name: trimmed, slug: slug, baseFolder: home.path, separateState: true, deviceId: device.deviceId, createdAt: Date(), remote: remote)
         let engine = try makeEngine(record)
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.
@@ -348,6 +360,22 @@ public actor LocalAgentRegistry {
         engines[id] = nil
         records.removeAll { $0.id == id }
         try persist()
+    }
+
+    func remoteRecord(definitionId: String) -> LocalAgentRecord? {
+        records.first { $0.remote?.definitionId == definitionId }
+    }
+
+    func record(id: String) -> LocalAgentRecord? { records.first { $0.id == id } }
+
+    func updateRemote(agentId: String, _ binding: RemoteAgentBinding) throws {
+        guard let index = records.firstIndex(where: { $0.id == agentId }),
+              records[index].remote?.definitionId == binding.definitionId else {
+            throw LocalAgentError.message("Agent definition changed.")
+        }
+        let previous = records[index]
+        records[index].remote = binding
+        do { try persist() } catch { records[index] = previous; throw error }
     }
 
     private func persist() throws {
