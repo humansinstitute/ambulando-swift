@@ -301,10 +301,19 @@ struct SectionBar: View {
 
 #endif
 
+#if os(macOS)
+private struct MacAvatarAnchor: NSViewRepresentable {
+    let view: NSView
+    func makeNSView(context: Context) -> NSView { view }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+#endif
+
 private struct ShellToolbar: ViewModifier {
     @Environment(AppModel.self) private var model
     #if os(macOS)
     @Environment(MacUI.self) private var ui
+    @State private var avatarAnchor = NSView()
     #endif
     @Binding var showSettings: Bool
     @State private var searching = false
@@ -354,12 +363,13 @@ private struct ShellToolbar: ViewModifier {
                         BrowserButton()
                         Group {
                             #if os(macOS)
-                            Menu {
-                                MacAvatarActions(openPreferences: { showSettings = true }) { ui.management = $0 }
+                            // A native Menu label can expose the uncropped bitmap. Keep the original toolbar button.
+                            Button {
+                                let actions = MacAvatarActions(openPreferences: { showSettings = true }) { ui.management = $0 }
+                                let menu = NSHostingMenu(rootView: actions.environment(model))
+                                menu.popUp(positioning: nil, at: .zero, in: avatarAnchor)
                             } label: { avatar }
-                            .menuIndicator(.hidden)
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            .background(MacAvatarAnchor(view: avatarAnchor))
                             .accessibilityLabel("Account menu")
                             #else
                             Button { showSettings = true } label: { avatar }

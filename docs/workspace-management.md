@@ -162,3 +162,13 @@ Removal success followed by a failed directory refresh says access was removed a
 details still needing refresh. A failed or refused removal never changes local eligibility. If local persistence
 fails after Tower accepts removal, the error explicitly says not to repeat removal and to refresh before selecting
 recipients. These checks use synthetic identities; no real membership is removed for validation.
+
+### Mac account menu regression check
+
+Run the Mac Test executable with `-AmbulandoFixtureAdmin -AmbulandoFixtureReset -AmbulandoMacThreadRegression -AmbulandoMacAvatarCheck`.
+Set `AVATAR_FIXTURE` to a local landscape photo wider than 96 points if the system Beach thumbnail is unavailable.
+The check seeds the in-memory avatar cache and exercises the main window toolbar with a photo and with initials.
+Inspect both `SNAPSHOT_BASE64` crops for a 28-point circle centered beside the browser control with no spill below the bar.
+The original button measures 38 × 28 points including its toolbar padding. The check clicks it in each state,
+checks the actions and running build footer, then selects both actions and verifies the preferences window and management sheet.
+Keep the image outside the native menu label because AppKit can display the original bitmap without SwiftUI clipping.

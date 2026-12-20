@@ -28,6 +28,48 @@ private struct SharingFixture: View {
 }
 
 extension MacThreadRegression {
+    static func avatarCheck(_ window: NSWindow, model: AppModel) async throws {
+        guard let store = model.store, let center = model.avatars, model.fixture != nil,
+              let url = URL(string: "https://fixture.ambulando.invalid/photo"),
+              let photo = NSImage(contentsOfFile: ProcessInfo.processInfo.environment["AVATAR_FIXTURE"] ?? "/System/Library/Desktop Pictures/.thumbnails/The Beach.heic"),
+              photo.size.width > 96 else { throw Failure(description: "Large fixture photo required") }
+        print("Avatar photo=\(photo.size)")
+        center.seedFixture(photo, for: url)
+        for loaded in [true, false] {
+            let person = PersonDisplay(npub: "fixture", name: "Alex Lee", avatarURL: loaded ? url : nil, nameSource: .workspace)
+            model.me.start(store: store, matches: { _ in false }) {
+                AccountProfile(person: person, savedProfiles: 0)
+            }
+            await settle(); await settle()
+            guard let button = find(window, "settings"), let bar = window.contentView?.superview else {
+                throw Failure(description: "Missing account toolbar")
+            }
+            let rect = frame(of: button)
+            print("Account frame \(rect)")
+            let crop = NSRect(x: bar.bounds.maxX - 320, y: bar.isFlipped ? 0 : bar.bounds.maxY - 80, width: 320, height: 80)
+            guard let bitmap = bar.bitmapImageRepForCachingDisplay(in: crop) else { throw Failure(description: "Toolbar bitmap") }
+            bar.cacheDisplay(in: crop, to: bitmap)
+            guard let png = bitmap.representation(using: .png, properties: [:]) else { throw Failure(description: "Toolbar PNG") }
+            print("SNAPSHOT_BASE64 avatar-\(loaded ? "photo" : "initials") \(png.base64EncodedString())")
+            try require(model.me.value?.person == person && rect.width == 38 && rect.height == 28, "original 38 × 28 account control")
+            let titles = try await menuTitles(window, button: "settings")
+            print("Account menu \(titles)")
+            try require(titles.contains("App Settings") && titles.contains("Manage Workspace") &&
+                        titles.contains("Build: \(AppBuild.version)-\(AppBuild.number)-Mac"), "account actions and footer")
+        }
+        try await menuAction(window, title: "App Settings", button: "settings")
+        await settle()
+        guard let preferences = NSApp.windows.first(where: { $0.isVisible && find($0, "settings.page.about") != nil }) else {
+            throw Failure(description: "App Settings must open preferences")
+        }
+        preferences.close()
+        window.makeKeyAndOrderFront(nil)
+        await settle()
+        try await menuAction(window, title: "Manage Workspace", button: "settings")
+        await settle()
+        try require(window.attachedSheet != nil && !preferences.isVisible, "management opens independently")
+    }
+
     static func sharingCheck(model: AppModel) async throws {
         guard model.fixture != nil else { throw Failure(description: "Fixture required") }
         let window = NSWindow(contentRect: NSRect(x: 80, y: 100, width: 400, height: 460),

@@ -17,6 +17,12 @@ final class AvatarCenter: @unchecked Sendable {
 
     init(store: AvatarStore) { self.store = store }
 
+    #if DEBUG && os(macOS)
+    func seedFixture(_ image: NSImage, for url: URL) {
+        memory.setObject(image, forKey: url.absoluteString as NSString)
+    }
+    #endif
+
     func cached(_ url: URL) -> PlatformImage? { memory.object(forKey: url.absoluteString as NSString) }
 
     /// The avatar for `url`: memory, then the disk cache, then (when allowed) a download. nil keeps the initials.

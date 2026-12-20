@@ -353,6 +353,10 @@ enum MacThreadRegression {
                 try await startupThreadCheck(window, model: model)
                 print("PASS: restored/empty thread, composer focus and draft preservation"); fflush(stdout); exit(0)
             }
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAvatarCheck") {
+                try await avatarCheck(window, model: model)
+                print("PASS: Mac account toolbar photo, initials and menu"); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacWorkspaceAdministrationCheck") {
                 try await workspaceAdministrationCheck(window, model: model)
                 print("PASS: native workspace administration sections and narrow Mac layout"); fflush(stdout); exit(0)
