@@ -26,7 +26,7 @@ private struct Device: InstallationProver {
 struct RoutineAuthenticationTests {
     typealias Head = RoutineAuthority.Head
     private let ready = Head.ready(previous: id(9))
-    private let lease = Head.leased(previous: id(9), occurrence: id(8), expires: 1120)
+    private let startEvent = Head.started(previous: id(9), occurrence: id(8))
 
     private func scope(channel: String = id(2), executor: UInt8 = 4, suite: String = InstallationChallenge.suite,
                        point: Data? = nil, fingerprint: String? = nil) throws -> RoutineAuthority {
@@ -124,8 +124,8 @@ struct RoutineAuthenticationTests {
         let doc = try inspect(.input(.init(kind: .document, target: id(9), revision: 7)), path: "doc")
         #expect(doc["revision"] as? String == "7" && doc["channel_id"] as? String == s.channel)
         let result = Data(#"{"outputs":{"answer":"HELLO"},"steps":{}}"#.utf8)
-        let operations: [(RoutineOperation, Head, Data?)] = [(.claim, ready, nil), (.renew, lease, nil),
-            (.complete(resultSHA256: SHA256Hex.of(result)), lease, result)]
+        let operations: [(RoutineOperation, Head, Data?)] = [(.claim, ready, nil),
+            (.complete(resultSHA256: SHA256Hex.of(result)), startEvent, result)]
         for (operation, head, inline) in operations {
             let auth = try RoutineAuthentication.offline(scope: s, head: head).authorize(operation,
                 occurrence: id(8), requested: s, inline: inline, installation: machine,
@@ -162,8 +162,8 @@ struct RoutineAuthenticationTests {
             #expect((intent["device_suite"] != nil) == (intent["action"] == "enroll"))
         }
         try verify(restarted.enroll(enrollment), signer: s.owner)
-        let operations: [(RoutineOperation, Head)] = [(.claim, ready), (.renew, lease),
-            (.complete(resultSHA256: String(repeating: "a", count: 64)), lease)]
+        let operations: [(RoutineOperation, Head)] = [(.claim, ready),
+            (.complete(resultSHA256: String(repeating: "a", count: 64)), startEvent)]
         for (operation, head) in operations {
             func authorize(_ device: RoutineMachine) throws -> Data {
                 try RoutineAuthentication.offline(scope: s, head: head).authorize(operation,
@@ -195,11 +195,11 @@ struct RoutineAuthenticationTests {
         let inline = Data(#"{"outputs":{"answer":"HELLO"},"steps":{}}"#.utf8)
         let operation = RoutineOperation.complete(resultSHA256: SHA256Hex.of(inline))
         func submit(_ data: Data) throws -> RoutineAuthorization {
-            try RoutineAuthentication.offline(scope: s, head: lease).authorize(
+            try RoutineAuthentication.offline(scope: s, head: startEvent).authorize(
                 operation, occurrence: id(8), requested: s, inline: data, installation: Device(),
                 executor: { try sign($0, 4) },
                 consent: { .init(scope: s, operation: operation, occurrence: id(8)) },
-                currentHead: { lease }, now: { 1000 })
+                currentHead: { startEvent }, now: { 1000 })
         }
         let completion = try submit(inline)
         let payload = try #require(JSONSerialization.jsonObject(with: completion.body) as? RoutineObject)
@@ -233,26 +233,25 @@ struct RoutineAuthenticationTests {
         #expect(throws: Error.self) { try attempt(fresh(), s, actor: 3) { ready } }
         let owner = try scope(executor: 3)
         #expect(throws: Error.self) { try attempt(.offline(scope: owner, head: ready), owner, actor: 3) { ready } }
-        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .renew) { ready } }
+        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot)) { ready } }
         let url = try #require(URL(string: "\(s.origin)/api/v5/workspaces/\(s.workspace)/apps/\(s.app)/execution"))
         let policy = AgentSigningPolicy(allowedNStackOrigins: [s.origin], allowedWorkspaces: [s.workspace])
         #expect(throws: Error.self) { try policy.verifyNStackRequest(url: url, method: "POST") }
     }
 
-    @Test func leaseAndAuthorityChanges() throws {
+    @Test func startAndAuthorityChanges() throws {
         let s = try scope()
-        func fresh() -> RoutineAuthentication { .offline(scope: s, head: lease) }
-        _ = try attempt(fresh(), s, operation: .renew) { lease }
-        _ = try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot)) { lease }
-        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .renew, time: 1120) { lease } }
-        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .renew, occurrence: id(7)) { lease } }
-        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .complete(resultSHA256: "")) { lease } }
+        func fresh() -> RoutineAuthentication { .offline(scope: s, head: startEvent) }
+        _ = try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot)) { startEvent }
+        _ = try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot), time: 1120) { startEvent }
+        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot), occurrence: id(7)) { startEvent } }
+        #expect(throws: Error.self) { try attempt(fresh(), s, operation: .complete(resultSHA256: "")) { startEvent } }
         for end in [Head.cancelled, .revoked, ready] {
             var reads = 0
             #expect(throws: RoutineAuthentication.Failure.self) {
-                try attempt(fresh(), s, operation: .renew) {
+                try attempt(fresh(), s, operation: .complete(resultSHA256: s.snapshot)) {
                     reads += 1
-                    return reads == 4 ? end : lease
+                    return reads == 4 ? end : startEvent
                 }
             }
             #expect(reads == 4)
@@ -291,7 +290,7 @@ struct RoutineAuthenticationTests {
             #expect(throws: Error.self) { try attempt(.offline(scope: invalid, head: ready), invalid) { ready } }
         }
         let allowed = RoutineConsent(scope: s, operation: .claim, occurrence: id(8))
-        for denied in [nil, RoutineConsent(scope: s, operation: .renew, occurrence: id(8)),
+        for denied in [nil, RoutineConsent(scope: s, operation: .complete(resultSHA256: s.snapshot), occurrence: id(8)),
                        RoutineConsent(scope: try scope(channel: id(7)), operation: .claim, occurrence: id(8))] {
             var reads = 0
             #expect(throws: RoutineAuthentication.Failure.self) {
@@ -303,8 +302,8 @@ struct RoutineAuthenticationTests {
         }
         for size: Int64 in [8388608, 9007199254740992] {
             #expect(throws: Error.self) {
-                try attempt(.offline(scope: s, head: lease), s,
-                            operation: .publish(resultSHA256: s.snapshot, object: id(0), size: size)) { lease }
+                try attempt(.offline(scope: s, head: startEvent), s,
+                            operation: .publish(resultSHA256: s.snapshot, object: id(0), size: size)) { startEvent }
             }
         }
     }
@@ -326,7 +325,7 @@ struct RoutineAuthenticationTests {
 
     @Test func preparedPublication() throws {
         let s = try scope()
-        let renewed = Head.leased(previous: id(6), occurrence: id(8), expires: 1200)
+        let renewed = Head.started(previous: id(6), occurrence: id(8))
         func publication(_ prepared: String, previous: String = id(9)) -> RoutineOperation {
             .publishPrepared(resultSHA256: s.snapshot, object: id(0), size: 8388609,
                              preparedID: prepared, previousID: previous)
@@ -334,7 +333,7 @@ struct RoutineAuthenticationTests {
         let operation = publication(id(1))
         for malformed in ["", "invalid", "AAAAAAAA-0000-0000-0000-000000000000"] {
             #expect(throws: Error.self) {
-                try attempt(.offline(scope: s, head: lease), s, operation: publication(malformed)) { lease }
+                try attempt(.offline(scope: s, head: startEvent), s, operation: publication(malformed)) { startEvent }
             }
         }
         #expect(throws: Error.self) {
@@ -345,16 +344,16 @@ struct RoutineAuthenticationTests {
                         .publishPrepared(resultSHA256: s.snapshot, object: id(2), size: 8388609,
                                          preparedID: id(1), previousID: id(9))] {
             #expect(throws: Error.self) {
-                try RoutineAuthentication.offline(scope: s, head: lease).authorize(
+                try RoutineAuthentication.offline(scope: s, head: startEvent).authorize(
                     changed, occurrence: id(8), requested: s, installation: Device(),
-                    executor: { try sign($0, 4) }, consent: { approved }, currentHead: { lease }, now: { 1000 })
+                    executor: { try sign($0, 4) }, consent: { approved }, currentHead: { startEvent }, now: { 1000 })
             }
         }
         var reads = 0
         #expect(throws: Error.self) {
-            try attempt(.offline(scope: s, head: lease), s, operation: operation) {
+            try attempt(.offline(scope: s, head: startEvent), s, operation: operation) {
                 reads += 1
-                return reads < 3 ? lease : renewed
+                return reads < 3 ? startEvent : renewed
             }
         }
         let request = try attempt(.offline(scope: s, head: renewed), s,
@@ -404,11 +403,11 @@ struct RoutineAuthenticationTests {
         let s = try scope()
         let key = try Device().signer.publicKey
         let digest = String(repeating: "b", count: 64)
-        let operations: [RoutineOperation] = [.claim, .renew, .complete(resultSHA256: digest),
+        let operations: [RoutineOperation] = [.claim, .complete(resultSHA256: digest),
             .publish(resultSHA256: digest, object: id(0), size: 9007199254740991)]
-        for (v, operation) in zip(vectors, operations) {
+        for (v, operation) in zip(vectors.filter { $0.action != "renew" }, operations) {
             #expect(v.public_key == s.installation && v.fingerprint == s.fingerprint)
-            let head = v.action == "claim" ? ready : lease
+            let head = v.action == "claim" ? ready : startEvent
             let request = try attempt(.offline(scope: s, head: head), s, operation: operation) { head }
             let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
             let multipart = v.action == "publish"

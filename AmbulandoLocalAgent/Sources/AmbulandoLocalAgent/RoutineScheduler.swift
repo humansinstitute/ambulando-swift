@@ -121,7 +121,7 @@ struct ScheduledRoutine: Sendable {
         guard device == plan.draft.device, installation == scope.installation,
             let schedule = plan.draft.schedule else { throw RoutineError.unsupportedAuthority }
         guard let slot = try schedule.due(after: cursor, now: now) else { return }
-        // Independent of process, wake time, lease, grant and delivery attempts.
+        // Independent of process, wake time, startEvent, grant and delivery attempts.
         let identity = [scope.origin, scope.service, scope.workspace, scope.app, scope.channel,
                         scope.routine, scope.edition, "schedule", String(Int64(slot.timeIntervalSince1970))]
         let occurrence = try routineOccurrence(identity)
@@ -186,7 +186,7 @@ public enum RoutineWake {
 
 // A separate explicit opt-in, independent of the desktop's unlocked-session watches.
 // Only approved snapshots and the last completed slot are cached. The normal
-// ledger still verifies binding, grant, decision and lease on every execution.
+// ledger still verifies binding, grant, decision and startEvent on every execution.
 struct HostSchedule: Codable, Sendable {
     let request: RoutineLaunch
     var cursor: Date
@@ -294,6 +294,7 @@ extension LocalAgentRegistry {
                             var paused = false
                             do { _ = try await executeRoutine(launch, pipe: nil) }
                             catch ScheduleRecovery.completed { /* immutable receipt verified */ }
+                            catch ScheduleRecovery.alreadyStarted { /* never replay an interrupted slot */ }
                             catch ScheduleRecovery.paused { paused = true /* skip, never catch up later */ }
                             try Task.checkCancellation()
                             var latest = try HostSchedule.load(secretStore)

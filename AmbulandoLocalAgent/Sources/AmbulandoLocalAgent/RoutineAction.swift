@@ -69,9 +69,9 @@ func routineFields<T: Encodable>(_ value: T) throws -> Any {
 
 /// Implemented by trusted host adapters, never by the chat tool.
 protocol RoutineActionDriver: Sendable {
-    func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func read(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
               inputs: Data) async throws -> (target: String, revision: Int, result: RoutineResult)
-    func child(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func child(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
                step: String) async throws -> (engine: ManualRoutine, edition: Data)
 }
 
@@ -107,19 +107,19 @@ extension ManualRoutine {
                              invocation: invocation)
     }
 
-    func perform(_ action: RoutineAction, step: String, inputs: Data, lease: RoutineAuthority.Head,
+    func perform(_ action: RoutineAction, step: String, inputs: Data, startEvent: RoutineAuthority.Head,
                  ancestors: [String], occurrence: String) async throws -> RoutineResult {
         guard let adapter = driver as? any RoutineActionDriver else { throw RoutineError.unsupportedAuthority }
         try action.checkCondition(inputs)
         if action.kind != .trigger_routine {
-            let output = try await adapter.read(action, scope: scope, lease: lease, inputs: inputs)
+            let output = try await adapter.read(action, scope: scope, startEvent: startEvent, inputs: inputs)
             guard output.target == action.target, output.revision == action.revision
             else { throw RoutineError.staleVersion }
             return output.result
         }
         let path = ancestors + [scope.routine]
         guard !path.contains(action.target), path.count < 8 else { throw RoutineError.invalidDependency }
-        let child = try await adapter.child(action, scope: scope, lease: lease, step: step)
+        let child = try await adapter.child(action, scope: scope, startEvent: startEvent, step: step)
         let target = child.engine.scope
         guard target.routine == action.target, target.edition == action.edition, target.snapshot == action.digest,
               target.origin == scope.origin, target.service == scope.service, target.owner == scope.owner,
@@ -128,7 +128,7 @@ extension ManualRoutine {
               child.engine.pool === pool,
               try RoutinePlan(edition: child.edition, scope: target).number == action.revision
         else { throw RoutineError.unsupportedAuthority }
-        guard case let .leased(claim, _, _) = lease else { throw RoutineError.unsupportedAuthority }
+        guard case let .started(claim, _) = startEvent else { throw RoutineError.unsupportedAuthority }
         let request = RoutineInvocation(kind: .routine, source: scope.routine,
             event: claim, version: nil, scope: target, device: localDevice,
             inputs: inputs, ancestors: path)
@@ -152,17 +152,19 @@ struct ScopedRoutineActions: RoutineActionDriver {
     let current: @Sendable () throws -> Bool
     var device: RoutineMachine? = nil
 
-    func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func read(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
               inputs: Data) async throws -> (target: String, revision: Int, result: RoutineResult) {
-        guard scope == ledger.scope, try current(), try await ledger.head() == lease
+        guard scope == ledger.scope, try current(), case .started(_, let occurrence) = startEvent,
+              try await ledger.startForRun(occurrence) == startEvent
         else { throw RoutineError.unsupportedAuthority }
         let bytes = try await client.routineAsset(action, scope: scope, binding: binding, device: device, current: current)
         return (action.target, action.revision, try action.decode(bytes, scope: scope, inputs: inputs))
     }
 
-    func child(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func child(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
                step: String) async throws -> (engine: ManualRoutine, edition: Data) {
-        guard scope == ledger.scope, try current(), try await ledger.head() == lease,
+        guard scope == ledger.scope, try current(), case .started(_, let occurrence) = startEvent,
+              try await ledger.startForRun(occurrence) == startEvent,
               let child = children[action.target] else { throw RoutineError.unsupportedAuthority }
         return child
     }

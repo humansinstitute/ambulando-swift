@@ -5,9 +5,9 @@ import Security
 /// Broker resolves exactly one immutable object or directory member. Stage
 /// fresh, private JSON output for publication only by the fenced completion.
 protocol FxStorage: ManualRoutineDriver {
-    func read(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+    func read(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
               object: String, member: String?, maximum: Int) async throws -> Data
-    func stage(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+    func stage(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
                file: String, folder: String?, json: Data) async throws -> (file: String, folder: String?)
 }
 
@@ -19,7 +19,7 @@ struct FxWorker: Sendable {
     var timeout: Duration = .seconds(3)
 
     func execute(_ source: String, inputs: Data, driver: any ManualRoutineDriver,
-                 scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+                 scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
                  verify: () async throws -> Void) async throws -> RoutineResult {
         // RoutinePlan has already compared the rebuilt edition (including
         // this exact digest) with the reviewed snapshot.
@@ -29,7 +29,7 @@ struct FxWorker: Sendable {
         var content: Data?
         if let object = program.file ?? program.directory {
             guard let storage else { throw FxError.unavailable }
-            content = try await storage.read(scope: scope, lease: lease, step: step,
+            content = try await storage.read(scope: scope, startEvent: startEvent, step: step,
                 object: object, member: program.member, maximum: 32768)
         }
         try await verify()
@@ -39,7 +39,7 @@ struct FxWorker: Sendable {
         if let output = program.output {
             guard let storage else { throw FxError.unavailable }
             try await verify()
-            let refs = try await storage.stage(scope: scope, lease: lease, step: step,
+            let refs = try await storage.stage(scope: scope, startEvent: startEvent, step: step,
                 file: output, folder: program.folder, json: reply.data)
             guard (refs.folder == nil) == (program.folder == nil) else { throw FxError.invalid }
             result.files = [refs.file]

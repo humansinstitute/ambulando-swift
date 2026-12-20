@@ -95,9 +95,8 @@ struct PendingDelivery: Codable, Sendable, Equatable {
                     guard !initial else { throw RoutineError.unsupportedAuthority }
                     return .savedLocally
                 }
-                let head = try await ledger.head(includeExpired: true)
-                guard case .leased(let id, let active, let expiry) = head, id == previous,
-                      active == occurrence, expiry > Int64(Date().timeIntervalSince1970)
+                let head = try await ledger.startForRun(occurrence)
+                guard case .started(let id, let active) = head, id == previous, active == occurrence
                 else {
                     // The head can advance between reads after a lost acknowledgement.
                     guard !initial else { throw RoutineError.writeUnconfirmed }

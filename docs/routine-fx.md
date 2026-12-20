@@ -38,7 +38,7 @@ This example uses no mapped inputs and requires both permissions.
 ```
 
 Only a trusted storage adapter can resolve the approved object in the current
-scope and lease, stage fresh private output and supply file and directory UUIDs.
+scope and run ID, stage fresh private output and supply file and directory UUIDs.
 Publication belongs to fenced completion. The production driver supports mapped JSON and inline results. File staging remains unavailable. A missing capability fails closed.
 
 ## Isolation and focused checks

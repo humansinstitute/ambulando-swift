@@ -11,11 +11,10 @@ struct TransferPlan: Equatable, Sendable {
     let bucket: String // exact HTTPS origin plus path-style private bucket
 }
 
-struct TransferLease: Equatable, Sendable {
+struct TransferStart: Equatable, Sendable {
     let scope: RoutineAuthority
     let claim, occurrence, previous: String
-    let expires: Int64
-    var head: RoutineAuthority.Head { .leased(previous: previous, occurrence: occurrence, expires: expires) }
+    var head: RoutineAuthority.Head { .started(previous: previous, occurrence: occurrence) }
 }
 
 // Persist only the public installation proof and immutable pins before sending.
@@ -30,8 +29,8 @@ protocol TransferHost: Sendable {
     var device: Device { get }
     var now: Int64 { get }
     // Independently verified, contiguous live claim chain. Refresh on changes,
-    // including renew responses. Fail closed on stale state or lost authority.
-    func current() throws -> TransferLease
+    // Fail closed on stale state or lost authority.
+    func current() throws -> TransferStart
     func consent() throws -> RoutineConsent?
     func executor(_ event: NostrEventTemplate) throws -> NostrEvent
     // Authenticated response from exactly this service, URL and request.
@@ -71,7 +70,6 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
         let url, expires_at: String
         let headers: [String:String]
     }
-    private struct Renewal: Decodable { let id, expires_at: String }
 
     private func valid(_ id: String) -> Bool {
         id.utf8.count == 36 && UUID(uuidString: id)?.uuidString.lowercased() == id
@@ -81,38 +79,18 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
         try Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
     }
 
-    private func live() throws -> TransferLease {
+    private func live() throws -> TransferStart {
         try Task.checkCancellation()
-        let lease = try host.current()
-        guard lease.scope == plan.scope, lease.claim == plan.claim, lease.occurrence == plan.occurrence,
-              valid(lease.previous), host.now > 0, lease.expires > host.now,
-              lease.expires - host.now <= 121 else { throw Failure.denied }
-        return lease
+        let startEvent = try host.current()
+        guard startEvent.scope == plan.scope, startEvent.claim == plan.claim, startEvent.occurrence == plan.occurrence,
+              valid(startEvent.previous), host.now > 0 else { throw Failure.denied }
+        return startEvent
     }
 
-    private func authorize(_ op: RoutineOperation, _ lease: TransferLease) throws -> RoutineAuthorization {
-        try RoutineAuthentication.offline(scope: plan.scope, head: lease.head).authorize(
+    private func authorize(_ op: RoutineOperation, _ startEvent: TransferStart) throws -> RoutineAuthorization {
+        try RoutineAuthentication.offline(scope: plan.scope, head: startEvent.head).authorize(
             op, occurrence: plan.occurrence, requested: plan.scope, installation: host.device,
             executor: host.executor, consent: host.consent, currentHead: { try live().head }, now: { host.now })
-    }
-
-    private func heartbeat() async throws -> String {
-        while true {
-            let old = try live()
-            if old.expires - host.now > 45 {
-                try await Task.sleep(for: .seconds(1))
-                continue
-            }
-            let request = try authorize(.renew, old)
-            let data = try await host.post(request)
-            let response = try JSONDecoder().decode(Renewal.self, from: data)
-            let new = try live()
-            guard host.now < old.expires, new.previous == response.id, new.previous != old.previous,
-                  new.expires > old.expires, new.expires - host.now > 45,
-                  Int64(try date(response.expires_at).timeIntervalSince1970) == new.expires else {
-                throw Failure.denied
-            }
-        }
     }
 
     private func intent(_ previous: String, object: String?) -> [String:Any] {
@@ -142,14 +120,14 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
         return .init(url: url, body: body, authorization: "Nostr " + (try JSONEncoder().encode(event)).base64EncodedString())
     }
 
-    private func call(_ action: String, _ object: String?, _ lease: TransferLease,
+    private func call(_ action: String, _ object: String?, _ startEvent: TransferStart,
                       input: [String:Any]? = nil) async throws -> Data {
-        var json: [String:Any] = ["action":action, "intent":intent(lease.previous, object: object)]
+        var json: [String:Any] = ["action":action, "intent":intent(startEvent.previous, object: object)]
         json["input"] = input
         if ["status","sign","abort"].contains(action) { json["staged"] = true }
-        guard try live() == lease else { throw Failure.denied }
+        guard try live() == startEvent else { throw Failure.denied }
         let request = try envelope(JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]))
-        guard try live() == lease else { throw Failure.denied }
+        guard try live() == startEvent else { throw Failure.denied }
         let data = try await host.post(request)
         _ = try live()
         return data
@@ -176,8 +154,8 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
     }
 
     private func upload(_ part: Part, bytes: Data, stage: View, uploadID: String?) async throws -> String {
-        let lease = try live()
-        let data = try await call("sign", stage.object_id, lease, input: [
+        let startEvent = try live()
+        let data = try await call("sign", stage.object_id, startEvent, input: [
             "part_number":part.part_number, "size_bytes":part.size_bytes, "sha256_hex":part.sha256_hex
         ])
         let ticket = try JSONDecoder().decode(Ticket.self, from: data)
@@ -209,8 +187,8 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
               let ttl = Int(query["x-amz-expires"] ?? ""), (1...900).contains(ttl),
               start <= Double(host.now), start + Double(ttl) > Double(host.now),
               (0..<1).contains(expires - start - Double(ttl)),
-              expires <= Double(lease.expires) + 1, expires <= (try date(stage.expires_at)).timeIntervalSince1970,
-              try live() == lease else { throw Failure.denied }
+              expires <= (try date(stage.expires_at)).timeIntervalSince1970,
+              try live() == startEvent else { throw Failure.denied }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.allHTTPHeaderFields = ticket.headers
@@ -246,15 +224,15 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
             guard state.state == "verifying" else { throw Failure.denied }
             if state.prepared_id == nil { try await Task.sleep(for: .seconds(2)) }
         }
-        let lease = try live()
-        let confirmed = try view(await call("status", object, lease), matching: state)
-        guard confirmed.state == "verifying", let prepared = confirmed.prepared_id, try live() == lease else {
+        let startEvent = try live()
+        let confirmed = try view(await call("status", object, startEvent), matching: state)
+        guard confirmed.state == "verifying", let prepared = confirmed.prepared_id, try live() == startEvent else {
             throw Failure.denied
         }
         let op = RoutineOperation.publishPrepared(resultSHA256: plan.digest, object: object, size: plan.size,
-                                                  preparedID: prepared, previousID: lease.previous)
-        let request = try authorize(op, lease)
-        return .init(object: object, prepared: prepared, previous: lease.previous,
+                                                  preparedID: prepared, previousID: startEvent.previous)
+        let request = try authorize(op, startEvent)
+        return .init(object: object, prepared: prepared, previous: startEvent.previous,
                      expiry: stage.expires_at, body: request.body)
     }
 
@@ -350,13 +328,7 @@ struct RoutineTransfer<H: TransferHost>: Sendable {
             }
         }
         guard bytes.count == plan.size, bytes.startIndex == 0 else { throw Failure.denied }
-        return try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask { try await heartbeat() }
-            group.addTask { try await transfer(bytes) }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else { throw Failure.denied }
-            return result
-        }
+        return try await transfer(bytes)
     }
 }
 

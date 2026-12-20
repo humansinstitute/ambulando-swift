@@ -276,7 +276,7 @@
   extension MacThreadRegression {
     static func routineCheck(_ window: NSWindow, model: AppModel) async throws {
       typealias F = MacRoutineFixture
-      for code in ["other_mac", "local_key_missing", "lease_expired", "assignment_cancelled"] {
+      for code in ["other_mac", "local_key_missing", "assignment_cancelled"] {
         try require(MacRoutineExecution.preflightCode(FreshCoreError(code)) == code, "preflight history " + code)
       }
       for status in [404, 409] {
@@ -287,7 +287,7 @@
         #"{"source":"source","occurrenceID":"occurrence","startedAt":0,"updatedAt":1,"state":"failed","error":"Claim denied"}"#.utf8))
       for admission: CoreJSON in [.object(["source_id": .string("source"), "occurrence_id": .string("id")]),
                                   .object(["occurrence_id": .string("occurrence")])] {
-        let pending = CoreJSON.object(["admission": admission, "claim_id": .string("lease")])
+        let pending = CoreJSON.object(["admission": admission, "claim_id": .string("start")])
         let reopened = MacRunHistory.parse(pending, attempts: [failed], order: [])
         try require(reopened?.displayState == "Failed" && reopened?.error == "Claim denied", "claim denial survives reopen")
         let completed = CoreJSON.object(["admission": admission, "completion": .string("done"),

@@ -31,6 +31,9 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var head = UUID().uuidString.lowercased()
         var action = "assign"
         var cancellations = 0
+        var requests: [CoreJSON] = []
+        let occurrence = UUID().uuidString.lowercased()
+        var oldEdition: CoreJSON?
         var edition: CoreJSON?
         var assigned: CoreJSON?
         var expiry: String?
@@ -73,6 +76,14 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 if let bytes = request.httpBody {
                     XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(bytes)]))
                     let body = try CoreJSON.parse(bytes)
+                    if url.path.hasSuffix("/execution/admission") {
+                        requests.append(body)
+                        switch body["action"]?.text {
+                        case "admit": return (200, ["occurrence_id": occurrence])
+                        case "pending": return (200, ["pending": [], "next_cursor": String(repeating: "c", count: 64)] as [String: Any])
+                        default: throw URLError(.unsupportedURL)
+                        }
+                    }
                     if let edition, url.lastPathComponent == "query" {
                         let table = url.deletingLastPathComponent().lastPathComponent
                         let version = try XCTUnwrap(edition["version_id"]?.text)
@@ -90,7 +101,18 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                         case "routine_editions": row["payload"] = payload
                         default: return (200, ["rows": []])
                         }
-                        return (200, ["rows": [row]])
+                        var rows = [row]
+                        if let oldEdition, ["routine_versions", "routine_editions"].contains(table) {
+                            var prior = row
+                            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: oldEdition.canonicalData()) as? [String: Any])
+                            prior["id"] = oldEdition["version_id"]?.text
+                            if table == "routine_versions" {
+                                prior.merge(payload) { _, new in new }
+                                prior["definition_sha256"] = SHA256Hex.of(try oldEdition.canonicalData())
+                            } else { prior["payload"] = payload }
+                            rows.append(prior)
+                        }
+                        return (200, ["rows": rows])
                     }
                     if let edition, url.lastPathComponent == "execution" {
                         let intent = try XCTUnwrap(body["intent"])
@@ -176,6 +198,67 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
     }
 
+    func testRemotePreviewRetrySignsSameSourceAndNeverStartsOrPosts() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        var fields = try XCTUnwrap(CoreJSON.parse(Data(contentsOf: url))["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        server.edition = .object(fields)
+        let library = try await runtime.routineLibrary { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let proposal = try XCTUnwrap(library.proposals.values.first)
+        let source = UUID().uuidString.lowercased()
+        for _ in 0..<2 {
+            try await runtime.requestManualRun(proposal, source: source, inputs: Data("{}".utf8), post: false)
+        }
+        let key = String(repeating: "a", count: 64)
+        let first = try await runtime.pendingManualRuns(fingerprint: key, cursor: nil)
+        _ = try await runtime.pendingManualRuns(fingerprint: key, cursor: first.cursor)
+        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "pending", "pending"])
+        XCTAssertEqual(server.requests[0], server.requests[1])
+        XCTAssertEqual(server.requests[0]["source_id"]?.text, source)
+        XCTAssertEqual(server.requests[0]["post_to_chat"], .bool(false))
+        XCTAssertEqual(server.requests[0]["subject_id"]?.text, server.routine)
+        XCTAssertEqual(server.requests[3]["cursor"]?.text, String(repeating: "c", count: 64))
+        XCTAssertTrue(server.actions.isEmpty)
+    }
+
+    func testDebriefEditAdvancesExpiredStartWithoutReplayingSavedAnswer() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        var fields = try XCTUnwrap(CoreJSON.parse(Data(contentsOf: url))["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        fields["name"] = .string("Debrief")
+        server.edition = .object(fields)
+        let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let old = try await runtime.routineLibrary(validate: validate)
+        let first = try XCTUnwrap(old.proposals.values.first)
+        _ = try await runtime.routineExecution(first, assigning: true, validate: validate)
+        var event = try XCTUnwrap(server.assigned?.fields)
+        event["action"] = .string("renew")
+        event["occurrence_id"] = .string(UUID().uuidString.lowercased())
+        server.assigned = .object(event)
+        server.expiry = "2020-01-01T00:00:00Z"
+        server.oldEdition = server.edition
+        let version = UUID().uuidString.lowercased()
+        fields["version_id"] = .string(version)
+        fields["version_no"] = .integer(2)
+        server.edition = .object(fields)
+        let updated = try await runtime.routineLibrary(validate: validate)
+        let second = try XCTUnwrap(updated.proposals[version])
+        server.actions = []
+        _ = try await runtime.routineExecution(second, assigning: false, prepareLocal: { _ in }, validate: validate)
+        XCTAssertEqual(server.actions, ["binding", "inspect", "assign", "inspect"])
+        XCTAssertEqual(server.assigned?["binding_id"], event["binding_id"])
+        XCTAssertEqual(server.assigned?["version_id"], .string(version))
+        XCTAssertNotEqual(server.assigned?["decision_id"], event["decision_id"])
+    }
+
     func testSignedDirectAssignmentOfPendingSecurityReview() async throws {
         let server = Server()
         let runtime = try await runtime(server)
@@ -219,7 +302,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
                 XCTFail("granted authority on rejected assignment")
             } catch let error as FreshCoreError { XCTAssertEqual(error.status, status) }
-            XCTAssertEqual(server.actions, ["binding", "inspect", "assign"] + (status == 409 ? ["inspect"] : []))
+            XCTAssertEqual(server.actions, ["binding", "inspect", "assign"])
             XCTAssertNil(server.assigned)
         }
         server.rejection = nil
@@ -243,7 +326,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 XCTFail("overwrote existing head")
             } catch let error as FreshCoreError {
                 let expected = action == "cancel" ? "assignment_cancelled"
-                    : ["claim", "renew"].contains(action) ? "lease_present" : "assignment_unavailable"
+                    : "assignment_unavailable"
                 XCTAssertEqual(error.code, expected)
             }
             XCTAssertEqual(server.actions, ["binding", "inspect"])
@@ -251,13 +334,10 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var lease = try XCTUnwrap(saved?.fields)
         lease["action"] = .string("claim")
         server.assigned = .object(lease)
-        for (time, code) in [("2020-01-01T00:00:00.000Z", "lease_expired"), ("2099-01-01T00:00:00Z", "lease_present")] {
+        for time in ["2020-01-01T00:00:00.000Z", "2099-01-01T00:00:00Z"] {
             server.expiry = time
             server.actions = []
-            do {
-                _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
-                XCTFail("lease replaced silently")
-            } catch let error as FreshCoreError { XCTAssertEqual(error.code, code) }
+            _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
             XCTAssertEqual(server.actions, ["binding", "inspect"])
         }
         server.expiry = nil

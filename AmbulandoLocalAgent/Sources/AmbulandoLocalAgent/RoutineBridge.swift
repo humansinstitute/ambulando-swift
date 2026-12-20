@@ -15,6 +15,7 @@ public struct RoutineLaunch: Codable, Sendable {
     var slot: Date?
     public var scopeID: String?
     public var postToChat: Bool?
+    public var requestedOccurrence: String?
     public var outputStepID: String?
     public var children: [RoutineLaunch] = []
 
@@ -96,6 +97,7 @@ struct RoutineFrame: Codable {
     var scheduleKey: String?
     var enable: Bool?
     var fingerprintOnly: Bool?
+    var enrolledOnly: Bool?
     var missingKey: Bool?
     var revokedFingerprint: String?
     var workspaceEnrollment: WorkspaceDeviceEnrollment?
@@ -213,6 +215,9 @@ extension LocalAgentRegistry {
             if let key = frame.scheduleKey, frame.enable != true {
                 return try updateSchedule(key: key, enable: frame.enable, request: nil)
             }
+            if frame.enrolledOnly == true {
+                return Data(try (RoutineMachine.enrolledFingerprint(in: secretStore) ?? "").utf8)
+            }
             if frame.missingKey == true {
                 return Data(try (RoutineMachine.missingFingerprint(in: secretStore) ?? "").utf8)
             }
@@ -236,7 +241,7 @@ extension LocalAgentRegistry {
         // Claim every desktop source on the host, including watched events.
         // No desktop write to the host directory is needed or permitted.
         let journal = try AttemptJournal(root: hostRoot, scope: request.scope)
-        return try await journal.perform(request.source) {
+        return try await journal.perform(request.source, retryPending: request.requestedOccurrence != nil) {
             try await journal.runOnHost(request.source) {
                 try await self.executeRoutine(request, pipe: pipe)
             }
@@ -248,8 +253,14 @@ extension LocalAgentRegistry {
         let plan = try request.validate()
         let delivery = try RoutineDelivery(request, plan: plan)
         let (engine, binding, device, current, ledger) = try await connectLedger(scope, pipe: pipe)
+        var target = ledger
+        if let occurrence = request.requestedOccurrence {
+            guard scope.workspaceDevice == true, request.trigger == "manual", occurrence == request.source
+            else { throw RoutineError.unsupportedAuthority }
+            target.requestedOccurrence = occurrence
+        }
         return try await buildRunner(request, pipe: pipe, plan: plan, delivery: delivery, engine: engine,
-                                     binding: binding, device: device, current: current, ledger: ledger)
+                                     binding: binding, device: device, current: current, ledger: target)
     }
 
     private func connectLedger(_ scope: RoutineAuthority, pipe: RoutinePipe?, deliveryOnly: Bool = false) async throws ->
@@ -419,7 +430,7 @@ extension LocalAgentRegistry {
             if pipe == nil {
                 let head = try await ledger.read(.inspect)["head"] as? RoutineObject
                 let intent = head?["intent"] as? RoutineObject
-                if let action = intent?["action"] as? String, ["claim", "renew", "cancel"].contains(action) {
+                if let action = intent?["action"] as? String, action == "cancel" {
                     throw ScheduleRecovery.fenced
                 }
             }
@@ -511,7 +522,7 @@ public enum AgentRoutineSetup {
         case Data([1]): return (true, "Scheduled in Agent Host.")
         case Data([2]): return (true, "Waiting for verified access. Check Agents and Recent Runs.")
         case Data([4]): return (true, "Paused in workspace. Resume the Routine to run future schedules.")
-        case Data([3]): return (true, "Claim blocked. Check Recent Runs. If interrupted, stop this schedule and assign a new edition after the lease expires.")
+        case Data([3]): return (true, "Check the assignment and Recent Runs.")
         default: throw RoutineError.writeUnconfirmed
         }
     }
@@ -525,6 +536,11 @@ public enum AgentRoutineSetup {
 
     public static func fingerprint() async -> String? {
         guard let data = try? await exchange(.init(fingerprintOnly: true)), data.count == 64 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func enrolledFingerprint() async -> String? {
+        guard let data = try? await exchange(.init(enrolledOnly: true)), data.count == 64 else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 

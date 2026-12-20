@@ -16,7 +16,7 @@ private struct SyntheticInstallation: InstallationProver {
 
 private final class Fixture: TransferHost {
     enum Fault: CaseIterable {
-        case none, loss, receipt, revoked, replaced, expired, wrongObject, wrongPreparation
+        case none, loss, receipt, revoked, replaced, wrongObject, wrongPreparation
         case wrongDigest, wrongSize, redirect, staleURL, cleanup, cancel, slow, conflict
     }
     enum Stop: Error { case denied }
@@ -27,7 +27,7 @@ private final class Fixture: TransferHost {
         var puts = 0
         var previous = fresh()
         var time: Int64 = 1_800_000_000
-        var expiry: Int64 = 1_800_000_120
+
         var prepared = false
         var spent = Set<String>()
     }
@@ -60,12 +60,11 @@ private final class Fixture: TransferHost {
     }
     deinit { try? FileManager.default.removeItem(at: journal.directory) }
 
-    func current() throws -> TransferLease {
+    func current() throws -> TransferStart {
         try state.withLock { s in
             if s.puts > 0 && s.fault == .revoked { throw Stop.denied }
             return .init(scope: plan.scope, claim: s.puts > 0 && s.fault == .replaced ? fresh() : plan.claim,
-                         occurrence: plan.occurrence, previous: s.previous,
-                         expires: s.puts > 0 && s.fault == .expired ? s.time : s.expiry)
+                         occurrence: plan.occurrence, previous: s.previous)
         }
     }
     func spent(_ plan: TransferPlan, previous: String) throws -> Bool {
@@ -75,7 +74,7 @@ private final class Fixture: TransferHost {
         state.withLock { s in
             let op = RoutineOperation.publishPrepared(resultSHA256: plan.digest, object: object, size: plan.size,
                                                       preparedID: prepared, previousID: s.previous)
-            return .init(scope: plan.scope, operation: s.expiry - s.time <= 45 ? .renew : op,
+            return .init(scope: plan.scope, operation: op,
                          occurrence: plan.occurrence)
         }
     }
@@ -117,12 +116,7 @@ private final class Fixture: TransferHost {
         return try state.withLock { s in
             s.actions.append(action)
             if action != "complete" { #expect(intent["previous_id"] as? String == s.previous) }
-            if action == "renew" {
-                #expect(s.time < s.expiry)
-                s.previous = fresh()
-                s.expiry = s.time + 120
-                return try JSONSerialization.data(withJSONObject: ["id":s.previous,"expires_at":date(s.expiry)])
-            }
+            #expect(action != "renew")
             if action == "sign" {
                 let input = try #require(body["input"] as? [String:Any])
                 let part = try #require(input["part_number"] as? Int)
@@ -178,7 +172,7 @@ struct RoutineTransferTests {
         let f = try Fixture(.slow)
         let result = try await f.transfer.run(f.bytes)
         #expect(result == f.object)
-        #expect(f.state.withLock { $0.actions.filter { $0 == "renew" }.count } == 2)
+        #expect(f.state.withLock { $0.actions.filter { $0 == "renew" }.count } == 0)
         #expect(f.now > 1800000120)
     }
 
@@ -200,14 +194,14 @@ struct RoutineTransferTests {
     }
 
     @Test func failClosed() async throws {
-        for fault in [Fixture.Fault.revoked,.expired,.replaced,.wrongObject,.wrongPreparation,.wrongSize,
+        for fault in [Fixture.Fault.revoked,.replaced,.wrongObject,.wrongPreparation,.wrongSize,
                       .wrongDigest,.redirect,.staleURL,.cleanup] {
             let f = try Fixture(fault)
             do {
                 _ = try await f.transfer.run(f.bytes)
                 Issue.record("Unexpected success for \(fault)")
             } catch RoutineTransfer<Fixture>.Failure.cleanupPending {
-                #expect([Fixture.Fault.revoked,.expired,.replaced,.cleanup].contains(fault))
+                #expect([Fixture.Fault.revoked,.replaced,.cleanup].contains(fault))
             } catch { #expect(fault != .cleanup) }
             #expect(f.state.withLock { $0.bodies.isEmpty })
             if [.redirect,.staleURL].contains(fault) { #expect(f.state.withLock { $0.puts } == 0) }

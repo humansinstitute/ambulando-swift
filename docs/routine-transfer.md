@@ -19,12 +19,10 @@ A host must establish all of the following independently.
   installation point and suite, active grant, decision and payload pins.
   Require the executor's own channel read and write permissions. Never grant
   a reader write access to recover a transfer.
-- Bind the occurrence to the claim event ID. Supply a current verified head
-  from an unbroken chain of timely renewals under those pins. Refresh after
-  each renewal before returning control. Fail closed on stale observations,
-  sleep, disconnect, reassignment or withdrawal. An inspect response alone
-  cannot establish the whole chain.
-- Provide explicit consent for each renewal and exact prepared publication.
+- Bind the occurrence to the signed start event ID. Recheck the original
+  assignment and permissions before publication. Fail closed on disconnect,
+  reassignment or withdrawal.
+- Provide explicit consent for the exact prepared publication.
   A spent predecessor needs independent ledger evidence. A network failure,
   timeout or locally expired clock provides no such evidence.
 - Pin the private HTTPS path-style bucket independently of all replies. Use
@@ -34,10 +32,9 @@ A host must establish all of the following independently.
 ## Recovery
 
 Stage with a stable mutation ID and fixed file metadata. Status identifies
-uploaded parts. Compare each reported part with the local slice. Keep renewing
-during PUT and server verification. A verifying response without a preparation
+uploaded parts. Compare each reported part with the local slice. A verifying response without a preparation
 ID is pending. Confirm the ID again by status before calling `publishPrepared`.
-The object, digest, length, stage expiry and latest lease must still match.
+The object, digest, length, stage expiry and original start must still match.
 
 Use a private directory for the journal. The checkpoint contains the public
 signed completion body and pins. Losing it can prevent exact reconciliation.

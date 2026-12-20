@@ -28,7 +28,7 @@ private struct LocalRoutineOutput: View {
       }
       switch sync {
       case .savedLocally:
-        Text("Saved locally · Sync stopped. The original lease or signer is unavailable. No channel post confirmed.")
+        Text("Saved locally · Sync stopped. The assignment or signer is unavailable. No channel post confirmed.")
       case .pendingSync:
         Text("Execution finished · Answer saved on this Mac · Sync pending")
       case .pendingDelivery:
@@ -512,7 +512,7 @@ private struct RoutineBrowser: View {
                          proposal: RoutineProposal?) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Label(attempt?.state == "unconfirmed" ? "Outcome unconfirmed" : run.displayState, systemImage: "clock").foregroundStyle(Color.accentColor)
+        Label(attempt?.state == "unconfirmed" ? "Outcome unconfirmed" : run.state == "admitted" ? "Waiting for assigned Mac" : run.displayState, systemImage: "clock").foregroundStyle(Color.accentColor)
         Text(verbatim: name).bold()
         Spacer()
         if attempt?.state != "pendingSync", attempt?.state != "unconfirmed", let date = ChatTime.date(run.recordedAt), date <= Date() {
@@ -1513,16 +1513,18 @@ enum MacRoutineExecution {
     try RoutineEditionReview.validate($0, routine: $1, version: $2, channel: $3, agent: $4, digest: $5)
   }
 
-  static func localCheck(_ target: PersonalInboxTarget, _ model: AppModel) -> @Sendable (CoreJSON) async throws -> Void {
+  static func localCheck(_ target: PersonalInboxTarget, _ model: AppModel, allowRequest: Bool = false) -> @Sendable (CoreJSON) async throws -> Void {
     let scope = target.boundary
     return { @MainActor binding in
+      guard target.isCurrent, model.selectedWorkspaceBoundary == scope, model.isUnlocked,
+        let bytes = Data(hex: binding.label("public_key")),
+        AmbulandoCore.SHA256Hex.of(bytes) == binding["verified_fingerprint"]?.text
+      else { throw FreshCoreError("binding_mismatch") }
+      if allowRequest, binding.label("device_suite") == "nostr-v1", binding["executor_id"] == binding["binding_id"] { return }
       let key = binding.label("device_suite") == "p256-sha256-v2"
         ? await RoutineSetup.fingerprint() : await AgentRoutineSetup.fingerprint()
       guard target.isCurrent, model.selectedWorkspaceBoundary == scope, model.agentAccount != nil,
             let key else { throw FreshCoreError("local_key_missing") }
-      guard let bytes = Data(hex: binding.label("public_key")),
-            AmbulandoCore.SHA256Hex.of(bytes) == binding["verified_fingerprint"]?.text
-      else { throw FreshCoreError("binding_mismatch") }
       guard key == binding["verified_fingerprint"]?.text else { throw FreshCoreError("other_mac") }
     }
   }
@@ -1534,7 +1536,7 @@ enum MacRoutineExecution {
     guard let problem = error as? FreshCoreError else { return nil }
     switch problem.code {
     case "routine_ledger_unavailable": return "assign_http_" + String(problem.status ?? 0)
-    case "other_mac", "local_key_missing", "lease_expired", "lease_present", "assignment_cancelled",
+    case "other_mac", "local_key_missing", "assignment_cancelled",
          "assignment_unavailable", "binding_mismatch", "routine_paused", "edition_changed", "assignment_unconfirmed":
       return problem.code
     default: return nil
@@ -1552,16 +1554,15 @@ enum MacRoutineExecution {
       case 401: return "Sign in again to assign this version (HTTP 401)."
       case 403: return "Assignment denied (HTTP 403). Check channel grant management access and server support for direct assignment."
       case 404: return "Assignment unavailable (HTTP 404). Ask a channel manager to check grant access, the selected version and device, and server support for direct assignment."
-      case 409: return "The assignment changed or a run holds a lease (HTTP 409). Check Recent Runs before reviewing again."
+      case 409: return "The assignment changed (HTTP 409). Check Recent Runs before reviewing again."
       default: return "Assignment unconfirmed (HTTP \(problem.status ?? 0)). Refresh before retrying."
       }
+    case "manual_request_unconfirmed": return "Request unconfirmed. Check Recent Runs and channel management access before retrying."
     case "assignment_unconfirmed": return "Could not verify the saved assignment. Refresh and review it before retrying."
     case "assignment_changed", "invalid_head": return "The assignment changed or could not be verified. Refresh before reviewing it again."
     case "workspace_unavailable": return "Sign in and reopen this workspace."
     case "choose_final_step": return "Choose the final step in Edit Routine before posting."
     case "stop_unconfirmed", "schedule_unconfirmed": return "Check the schedule in Agents before changing it again."
-    case "lease_expired": return "The previous lease expired without completion. Check Recent Runs for effects, then review the assignment."
-    case "lease_present", "live_lease": return "A run holds or held a lease. Check Recent Runs and wait for completion before reviewing the assignment."
     case "assignment_cancelled": return "Assignment cancelled. Open Technical details to review it before restoring."
     case "assignment_unavailable": return "No matching assignment. Use Run to prepare an unassigned version. Open Technical details to review an existing assignment."
     case "legacy_assignment_unavailable": return "The original approval could not be verified. Ask a channel manager to review the assignment."
@@ -1576,20 +1577,58 @@ enum MacRoutineExecution {
     }
   }
 
+  struct QueuedRun: Error {}
+
+  static func receiveRequests(_ model: AppModel) async {
+    var cursors = [WorkspaceBoundary: String]()
+    while model.isUnlocked && !Task.isCancelled {
+      do { try await Task.sleep(for: .seconds(30)) } catch { return }
+      guard model.fixture == nil, model.agentAccount != nil,
+        let key = await AgentRoutineSetup.enrolledFingerprint() else { continue }
+      for entry in model.enabledWorkspaceEntries {
+        guard let runtime = entry.runtime, let sender = runtime.personalInbox, let typed = runtime.typedInbox,
+          let page = try? await typed.pendingManualRuns(fingerprint: key, cursor: cursors[entry.boundary]) else { continue }
+        cursors[entry.boundary] = page.cursor
+        guard !page.rows.isEmpty,
+          let library = try? await typed.routineLibrary(validate: validator) else { continue }
+        let target = PersonalInboxTarget(entry: entry, runtime: runtime, sender: sender)
+        for row in page.rows {
+          guard !Task.isCancelled, target.isCurrent, model.isUnlocked,
+            let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
+            proposal.channel == row.label("channel_id"), proposal.payload["routine_id"] == row["subject_id"],
+            let inputs = try? row["inputs"]?.canonicalData(), let occurrence = row["occurrence_id"]?.text,
+            UUID(uuidString: occurrence) != nil, let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
+          else { continue }
+          _ = try? await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
+            postToChat: post == .bool(true), queued: row)
+        }
+      }
+    }
+  }
+
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
                      inputs: Data, source: String, testRun: Bool = false, assigning: Bool = false, postToChat: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
-                     sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil) async throws -> Data {
+                     sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil, queued: CoreJSON? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
     let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous,
-      prepareLocal: testRun ? localCheck(target, model) : nil, validate: validator)
+      prepareLocal: testRun ? localCheck(target, model, allowRequest: true) : nil, validate: validator)
     if assigning { return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
     let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
-    let local = legacy ? await RoutineSetup.fingerprint() : await AgentRoutineSetup.fingerprint()
+    let local: String?
+    if legacy { local = await RoutineSetup.fingerprint() }
+    else if testRun && record["workspace_device"] == .bool(true) { local = await AgentRoutineSetup.enrolledFingerprint() }
+    else { local = await AgentRoutineSetup.fingerprint() }
+    guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
+    if testRun, !legacy, record["workspace_device"] == .bool(true),
+      local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
+      try await runtime.requestManualRun(proposal, source: source, inputs: inputs, post: postToChat)
+      throw QueuedRun()
+    }
     guard let digest = local else {
       throw FreshCoreError("Cannot verify this Mac’s Routine key. Unlock Ambulando, enable Agents and check Routine Devices. Reopen Ambulando after updates.")
     }
@@ -1608,12 +1647,17 @@ enum MacRoutineExecution {
       trigger: depth == 0 ? trigger : "manual", subject: subject, sourceVersion: sourceVersion, slot: depth == 0 ? slot : nil,
       workspaceDevice: record["workspace_device"] == .bool(true))
       let definition = try RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel)
-      guard let channel = model.navigation.value.groups.flatMap(\.channels).first(where: {
+      let scopeID = queued?["scope_id"]?.text ?? model.navigation.value.groups.flatMap(\.channels).first(where: {
         $0.workspaceId == scope.workspaceId && $0.id == proposal.channel
-      }), definition.manualTriggerConfig["scope_id"].map({ $0 == .string(channel.scopeId) }) ?? true,
-        definition.manualTriggerConfig["channel_id"].map({ $0 == .string(channel.id) }) ?? true
+      })?.scopeId
+      guard let scopeID, definition.manualTriggerConfig["scope_id"].map({ $0 == .string(scopeID) }) ?? true,
+        definition.manualTriggerConfig["channel_id"].map({ $0 == .string(proposal.channel) }) ?? true
       else { throw FreshCoreError("routine_scope_mismatch") }
-      request.scopeID = channel.scopeId
+      if depth == 0, let queued {
+        guard queued["decision_id"] == record["decision"] else { throw FreshCoreError("assignment_changed") }
+        request.requestedOccurrence = source
+      }
+      request.scopeID = scopeID
       request.postToChat = depth == 0 && (scheduleKey != nil ? definition.postScheduledResults : postToChat)
       request.outputStepID = definition.finalAnswerStep
       if request.postToChat == true && !definition.terminalKeys.contains(request.outputStepID ?? "") {
@@ -1768,7 +1812,7 @@ private struct RoutineRunPanel: View {
     }
     if running {
       Divider()
-      Text("Run v" + proposal.payload.label("version_no") + " once with real agent and folder access? If unassigned, this version will be assigned to this Mac. Schedules stay unchanged.")
+      Text("Run v" + proposal.payload.label("version_no") + " once with real agent and folder access? Only the assigned Mac will execute it. If offline, the request waits. Schedules stay unchanged.")
         .fixedSize(horizontal: false, vertical: true)
       Text("Channel readers can see inputs and results in run history.").font(.callout)
       if let destination {
@@ -1793,7 +1837,7 @@ private struct RoutineRunPanel: View {
       GroupBox {
         VStack(alignment: .leading, spacing: 12) {
           HStack {
-            Label(elsewhere ? "Different Mac" : "Test on this Mac", systemImage: "play.circle.fill").font(.headline).foregroundStyle(Color.accentColor)
+            Label(elsewhere ? "Request on assigned Mac" : "Test on this Mac", systemImage: "play.circle.fill").font(.headline).foregroundStyle(Color.accentColor)
             if let channel = model.navigation.value.channel(proposal.channel) {
               Text(model.navigation.value.label(channel)).foregroundStyle(.secondary)
             }
@@ -1811,10 +1855,14 @@ private struct RoutineRunPanel: View {
               }.buttonStyle(.borderedProminent).accessibilityIdentifier("routine.createHere")
             }
           } else if let schema {
+            if elsewhere {
+              Text("The request waits for the assigned Mac. You can follow it in Recent Runs.")
+                .font(.callout).foregroundStyle(.secondary)
+            }
             testControls(schema)
           } else { Text("Cannot read the inputs for this version. Refresh Routines.") }
           if !running && status.isEmpty, let progress = launches.messages[launchKey] {
-            let done = progress.hasPrefix("Completed")
+            let done = progress.hasPrefix("Execution completed")
             Label(progress, systemImage: done ? "checkmark.circle.fill" : "info.circle.fill")
               .foregroundStyle(done ? Color.green : Color.primary)
               .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
@@ -1840,7 +1888,11 @@ private struct RoutineRunPanel: View {
           let binding = try await target.runtime.engine.perform("routine-binding-" + edition.version) {
             try await runtime.assignmentDevice(edition)
           }
-          try await MacRoutineExecution.localCheck(target, model)(binding)
+          try await MacRoutineExecution.localCheck(target, model, allowRequest: true)(binding)
+          if binding["executor_id"] == binding["binding_id"], binding.label("device_suite") == "nostr-v1" {
+            let fingerprint = await AgentRoutineSetup.enrolledFingerprint()
+            elsewhere = fingerprint != binding["verified_fingerprint"]?.text || model.agentAccount == nil
+          }
           if !Task.isCancelled { deviceCheck = nil }
         } catch {
           guard !Task.isCancelled else { return }
@@ -1864,7 +1916,7 @@ private struct RoutineRunPanel: View {
             try await runtime.assignmentSummary(edition)
           }
           guard !Task.isCancelled, target.isCurrent, scope == model.selectedWorkspaceBoundary else { return }
-          assignment = result == "Unassigned · Test Run will request assignment" ? "Ready to set up on this Mac" : result
+          assignment = result == "Unassigned · Test Run will request assignment" ? "Run will request assignment" : result
         } catch {
           if !Task.isCancelled { assignment = MacRoutineExecution.message(error) }
         }
@@ -1877,7 +1929,7 @@ private struct RoutineRunPanel: View {
         } message: { Text(verbatim: assignmentDetail) }
       }.font(.callout).foregroundStyle(.secondary)
         .accessibilityIdentifier("routine.assign." + proposal.version)
-      if let key = scheduleKey {
+      if !elsewhere, let key = scheduleKey {
         Divider()
         Label("Schedule", systemImage: "clock").font(.headline)
         if !scheduleMessage.isEmpty { Text(scheduleMessage).font(.callout).foregroundStyle(.secondary) }
@@ -1903,7 +1955,7 @@ private struct RoutineRunPanel: View {
           } catch { scheduleMessage = "Cannot check this schedule. Unlock Ambulando and start Agents." }
         }
       }
-      if let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
+      if !elsewhere, let scope = model.selectedWorkspaceBoundary, proposal.payload["triggers"]?.values?.contains(where: {
         ["api", "nstack_event"].contains($0.label("kind"))
       }) == true {
         let key = scope.id + proposal.digest
@@ -1965,11 +2017,13 @@ private struct RoutineRunPanel: View {
       } catch {
         if assign {
           status = MacRoutineExecution.message(error)
+        } else if error is MacRoutineExecution.QueuedRun {
+          launches.messages[key] = "Requested · Waiting for the assigned Mac. Check Recent Runs."
         } else if error is RoutineReplyLost {
           launches.messages[key] = error.localizedDescription
         } else {
           if let code = (error as? FreshCoreError)?.code,
-             ["assignment_cancelled", "assignment_unavailable", "lease_expired"].contains(code) {
+             ["assignment_cancelled", "assignment_unavailable"].contains(code) {
             showTechnical = true
           }
           let failure = MacRoutineExecution.message(error, testing: true)

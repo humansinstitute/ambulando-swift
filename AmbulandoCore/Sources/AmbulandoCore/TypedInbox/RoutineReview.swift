@@ -24,7 +24,7 @@
   enum RoutineAssignment {
     static func identity(assigning: Bool, head: CoreJSON?, version: String) throws -> (decision: String, grant: String) {
       if assigning { return (UUID().uuidString.lowercased(), version) }
-      guard let intent = head?["intent"], ["assign", "complete"].contains(intent["action"]?.text ?? ""),
+      guard let intent = head?["intent"], ["assign", "complete", "claim", "renew"].contains(intent["action"]?.text ?? ""),
         intent["version_id"]?.text == version,
         let decision = intent["decision_id"]?.text, UUID(uuidString: decision)?.uuidString.lowercased() == decision,
         let grant = intent["grant_id"]?.text, UUID(uuidString: grant)?.uuidString.lowercased() == grant,
@@ -43,28 +43,12 @@
         "subject_id": .string(routine), "previous_id": .string(id)])])
     }
 
-    static func leaseExpiry(_ head: CoreJSON) -> Date? {
-      let format = ISO8601DateFormatter()
-      let raw = head["expires_at"]?.text ?? ""
-      if let date = format.date(from: raw) { return date }
-      format.formatOptions.insert(.withFractionalSeconds)
-      return format.date(from: raw)
-    }
-
-    static func leaseMessage(_ head: CoreJSON) -> String {
-      guard let expiry = leaseExpiry(head) else { return "Lease unverified · Check Recent Runs" }
-      return expiry > Date() ? "Run lease until " + expiry.formatted() : "Expired lease · Check Recent Runs, then review assignment"
-    }
-
-    static func predecessor(_ head: CoreJSON, expected: String?, decision: String, now: Date = Date()) throws -> CoreJSON {
+    static func predecessor(_ head: CoreJSON, expected: String?, decision: String) throws -> CoreJSON {
       if head == .null && expected == nil { return .null }
       guard let expected, UUID(uuidString: expected)?.uuidString.lowercased() == expected,
         head["id"]?.text == expected, let intent = head["intent"], let action = intent["action"]?.text,
         ["assign", "complete", "claim", "renew", "cancel"].contains(action),
         intent["decision_id"]?.text != decision else { throw FreshCoreError("assignment_changed") }
-      if action == "claim" || action == "renew" {
-        guard let expiry = leaseExpiry(head), expiry <= now else { throw FreshCoreError("live_lease") }
-      }
       return .string(expected)
     }
   }
@@ -305,15 +289,15 @@
       let base = "/api/v5/workspaces/\(boundary.workspaceId)/apps/\(boundary.appNpub)"
       let origin = try TowerOrigin(boundary.origin)
       guard TowerOrigin.typedManifestBaseIsValid(base), origin.url.scheme == "https",
-        body.count <= 8192, let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
+        body.count <= (history ? 20000 : 8192), let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
       let intent = history ? CoreJSON.object(fields) : fields["intent"]
       guard let action = intent?["action"]?.text else { throw TowerError.unsafePath }
       if devices {
         guard !history, ["challenge", "list", "enroll", "add_group", "remove_group", "revoke"].contains(action)
         else { throw TowerError.unsafePath }
       } else {
-        guard UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
-        history ? action == "history" : ["binding","inspect","enroll","assign","cancel"].contains(action)
+        guard (history && action == "pending") || UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+        history ? ["history", "pending", "admit"].contains(action) : ["binding","inspect","enroll","assign","cancel"].contains(action)
       else { throw TowerError.unsafePath }
       }
       let suffix = devices ? "/execution/devices" : history ? "/execution/admission" : "/execution"
@@ -430,20 +414,26 @@
         var head = try await exchange(inspect)["head"]
         guard let inspected = head else { throw FreshCoreError("invalid_head") }
         if previewAssignment, assigning { return inspected }
-        // Only an explicitly empty ledger may be prepared by Save or Test Run.
-        // Never repair a cancelled, leased, legacy or divergent head implicitly.
+        // Advance only the same Routine on the same device, using the inspected CAS head.
         if let prepareLocal {
           guard !assigning, !previewAssignment, previous == nil else { throw FreshCoreError("invalid_head") }
           try await prepareLocal(binding)
           switch inspected["intent"]?["action"]?.text {
-          case "claim", "renew":
-            if let expiry = RoutineAssignment.leaseExpiry(inspected), expiry <= Date() { throw FreshCoreError("lease_expired") }
-            throw FreshCoreError("lease_present")
           case "cancel": throw FreshCoreError("assignment_cancelled")
           default: break
           }
         }
-        let shouldAssign = assigning || (prepareLocal != nil && inspected == .null)
+        let prior = inspected["intent"]
+        let old = prior?["version_id"]?.text.flatMap { library.proposals[$0] }
+        let advance = prepareLocal != nil && proposal.isCurrent &&
+          ["assign", "claim", "renew", "complete"].contains(prior?["action"]?.text ?? "") &&
+          prior?["version_id"]?.text != proposal.version && prior?["binding_id"]?.text == device &&
+          prior?["subject_id"]?.text == routine && prior?["channel_id"]?.text == proposal.channel &&
+          prior?["family"]?.text == "routine_decisions" && prior?["grant_id"] == prior?["version_id"] &&
+          old?.channel == proposal.channel && old?.payload["routine_id"]?.text == routine &&
+          old?.payload["assigned_device_id"]?.text == device && old?.digest == prior?["payload_sha256"]?.text &&
+          (old?.payload["version_no"]?.number ?? .max) < (proposal.payload["version_no"]?.number ?? 0)
+        let shouldAssign = assigning || advance || (prepareLocal != nil && inspected == .null)
         let identity = try RoutineAssignment.identity(assigning: shouldAssign, head: head, version: proposal.version)
         let decisionID = identity.decision
         let grant = identity.grant
@@ -454,7 +444,7 @@
         ]
         if shouldAssign {
           guard let headValue = head else { throw FreshCoreError("assignment_unavailable") }
-          let predecessor = try RoutineAssignment.predecessor(headValue, expected: previous, decision: decisionID)
+          let predecessor = try RoutineAssignment.predecessor(headValue, expected: advance ? inspected["id"]?.text : previous, decision: decisionID)
           var assign = pins
           assign["action"] = .string("assign")
           assign["previous_id"] = predecessor
@@ -462,11 +452,6 @@
           let event: CoreJSON
           do { event = try await exchange(assign) }
           catch let error as FreshCoreError where error.status != nil {
-            if error.status == 409, let updated = try? await exchange(inspect)["head"],
-               ["claim", "renew"].contains(updated["intent"]?["action"]?.text ?? "") {
-              let expired = RoutineAssignment.leaseExpiry(updated).map { $0 <= Date() } ?? false
-              throw FreshCoreError(expired ? "lease_expired" : "lease_present", status: 409)
-            }
             throw error
           }
           catch { throw FreshCoreError("assignment_unconfirmed") }
@@ -474,7 +459,7 @@
           catch { throw FreshCoreError("assignment_unconfirmed") }
           guard let eventID = event["id"]?.text, UUID(uuidString: eventID) != nil, event["id"] == head?["id"] else { throw FreshCoreError("assignment_unconfirmed") }
         }
-        guard let intent = head?["intent"], ["assign","complete"].contains(intent["action"]?.text ?? ""),
+        guard let intent = head?["intent"], ["assign","complete","claim","renew"].contains(intent["action"]?.text ?? ""),
           pins.allSatisfy({ intent[$0.key] == $0.value }) else {
           throw FreshCoreError(shouldAssign ? "assignment_unconfirmed" : "assignment_unavailable")
         }
@@ -496,6 +481,31 @@
         }
         return .object(result)
       }
+    }
+
+    public func pendingManualRuns(fingerprint: String, cursor: String?) async throws -> (rows: [CoreJSON], cursor: String?) {
+      var fields: [String: CoreJSON] = ["action": .string("pending"), "fingerprint": .string(fingerprint)]
+      fields["cursor"] = cursor.map(CoreJSON.string)
+      let body = CoreJSON.object(fields)
+      let response = try await routinePost(body.canonicalData(), history: true)
+      guard response.status == 200, let rows = try CoreJSON.parse(response.body)["pending"]?.values,
+        rows.count <= 20, rows.allSatisfy({
+          $0["workspace_id"]?.text == boundary.workspaceId && $0["app_npub"]?.text == boundary.appNpub &&
+          $0["kind"]?.text == "manual" && $0["trigger_key"]?.text == "manual"
+        }) else { throw FreshCoreError("invalid_pending_runs") }
+      return (rows, try CoreJSON.parse(response.body)["next_cursor"]?.text)
+    }
+
+    public func requestManualRun(_ proposal: RoutineProposal, source: String, inputs: Data, post: Bool) async throws {
+      guard proposal.scope == boundary.id, proposal.isCurrent, inputs.count <= 16384,
+        let routine = proposal.payload["routine_id"], UUID(uuidString: source) != nil
+      else { throw FreshCoreError("edition_changed") }
+      let body = CoreJSON.object(["action": .string("admit"), "channel_id": .string(proposal.channel),
+        "subject_id": routine, "version_id": .string(proposal.version), "trigger_key": .string("manual"),
+        "source_id": .string(source), "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)])
+      let response = try await routinePost(body.canonicalData(), history: true)
+      guard response.status == 200, UUID(uuidString: try CoreJSON.parse(response.body)["occurrence_id"]?.text ?? "") != nil
+      else { throw FreshCoreError("manual_request_unconfirmed", status: response.status) }
     }
 
     public func routineHistory(channel: String, cursor: String? = nil) async throws -> CoreJSON {
@@ -721,8 +731,7 @@
       if head == .null { return "Unassigned · Test Run will request assignment" }
       switch head["intent"]?["action"]?.text {
       case "cancel": return "Cancelled · Review assignment to restore"
-      case "claim", "renew": return RoutineAssignment.leaseMessage(head)
-      case "assign", "complete":
+      case "assign", "complete", "claim", "renew":
         guard let intent = head["intent"], intent["subject_id"]?.text == routine,
           intent["channel_id"]?.text == proposal.channel, intent["version_id"]?.text == proposal.version,
           intent["binding_id"] == proposal.payload["assigned_device_id"],
@@ -758,7 +767,7 @@
       guard let intent = head["intent"], intent["subject_id"]?.text == routine,
           intent["channel_id"]?.text == channel,
           UUID(uuidString: intent["version_id"]?.text ?? "") != nil,
-          ["assign", "complete"].contains(intent["action"]?.text ?? ""),
+          ["assign", "complete", "claim", "renew"].contains(intent["action"]?.text ?? ""),
           try RoutineAssignment.cancellation(head, channel: channel, routine: routine) != nil
         else { throw FreshCoreError("move_assignment_unavailable") }
       return head

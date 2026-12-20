@@ -21,7 +21,7 @@ and `body`. The manifest digest comes from the Mac's reviewed v6 profile.
 An unsupported manifest fails closed. The device event has kind 27236,
 empty tags and the SHA-256 digest of recursively sorted compact UTF-8 JSON
 `["nstack.device.v1",serviceNpub,workspaceID,appNpub,installationNpub,intent]`.
-Enrolment and inner claim, renew and complete proofs retain the
+Enrolment and inner claim and complete proofs retain the
 `nstack.execution.v1` domain with the human npub for enrolment and the
 installation npub for workspace device transitions. Only enrolment includes
 the suite. The host constructs each operation and never exposes a general
@@ -39,7 +39,7 @@ and a current ledger head. The host retains the schedule cursor on failure.
 
 Older schedules lack the workspace-device marker. For these bindings the
 executor signs the HTTP request, with a second installation proof over the
-intent. Preserve the original pairing, decision, edition, lease and history.
+intent. Preserve the original pairing, decision, edition, start ID and history.
 Never move a failed device request onto this route. See [setup and migration](routine-mac.md).
 The live Mac adapter supports inline results only.
 
@@ -56,22 +56,22 @@ the exact JSON bytes containing that proof. Keep the body unchanged and forbid r
 automatically resend a signed request. Reconcile ambiguous results before
 a new attempt. The local one-shot guard covers one object only. Tower
 enforces proof and predecessor uniqueness, database time within 60 seconds,
-120-second leases, occurrence uniqueness and live permissions.
+occurrence uniqueness and live permissions.
 
 ## Staged publication
 
-NStack ceec486 adds staging across renewals. Use `publishPrepared` only
+Use `publishPrepared` only
 after an authenticated prepare or status response for the same reservation.
 The trusted helper must independently match the original scope, occurrence,
 object, byte count, digest and approval pins, check staging expiry and supply
 the exact server `prepared_id` in its consent. While that ID is missing,
 wait for preparation. Never fall back to legacy `publish`.
 
-Refresh the live claim or renewal and pin its ID as `previous_id`. Both
+Verify the occurrence start and pin its ID as `previous_id`. Both
 IDs enter the signed complete intent. A changed head requires fresh consent
 and proof. No top-level `staged` flag belongs on complete. The offline signer
 cannot establish server provenance from a UUID. Reservation lookup, transfer,
-renewal and reconciliation remain integration work. For ambiguous delivery
+and reconciliation remain integration work. For ambiguous delivery
 the server supports receipt recovery with the original proof. Resolve that
 outcome before authorizing a new completion.
 
@@ -90,7 +90,7 @@ hardware. The host disables interactive Keychain prompts. A presence prompt
 cannot be assumed to succeed unattended. Verify [accessibility](https://developer.apple.com/documentation/security/item-attribute-keys-and-values)
 and entitlements under the actual host signature before first unlock, while
 locked, after sleep, and after reboot. If either signer is unavailable, stop
-and reconcile on recovery. Never relax access controls to keep a lease.
+and reconcile on recovery. Never relax access controls to finish a run.
 
 Run the offline tests from AmbulandoLocalAgent with
 `swift test --filter RoutineAuthenticationTests`. They exercise synthetic
@@ -134,7 +134,7 @@ public fingerprint and redacted outcomes. Stop on any unexpected success.
    authority and reconciliation on wake or restart. Confirm no stale output,
    UI prompt, background key creation, retry or alternate signer. An interrupted
    setup may leave an unbound item. Inspect it before any further action.
-4. Withdraw consent, revoke the binding, cancel and expire the lease at
+4. Withdraw consent, revoke the binding, cancel and change the assignment at
    every boundary. Confirm no request escapes. Remove the test key and
    verify work stops. Require separate revocation, fresh setup, independent
    enrolment and new approval for replacement. Destroy test material under

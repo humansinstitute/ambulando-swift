@@ -60,6 +60,7 @@ struct AmbulandoMacApp: App {
                 delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
             }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
+            .task(id: delegate.model.isUnlocked) { await MacRoutineExecution.receiveRequests(delegate.model) }
             .task { await delegate.model.start() }
     }
 

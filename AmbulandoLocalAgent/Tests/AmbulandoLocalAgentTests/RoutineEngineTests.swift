@@ -192,6 +192,45 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
             snapshot: try plan.digest())
     }
 
+    func testManualRequestWaitsForOriginalHostAndRejectsReplayOrChangedPreview() async throws {
+        let scope = try makeScope(RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true), direct: true)
+        let server = LedgerFixture(scope)
+        let inputs = Data("{}".utf8)
+        let host = RoutineLedger(scope: scope, executorID: server.executor,
+            query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) },
+            requestedOccurrence: server.occurrence)
+        _ = try await server.query(.admit(trigger: "manual", source: id(), inputs: inputs, post: false))
+        let run = server.occurrence
+        let accepted = try await host.admit(trigger: "manual", source: run, inputs: inputs, post: false)
+        XCTAssertEqual(accepted.id, run)
+        do {
+            _ = try await host.admit(trigger: "manual", source: run, inputs: inputs, post: true)
+            XCTFail("preview upgraded")
+        } catch RoutineError.unsupportedAuthority {}
+        _ = try await server.send(.init(scope: scope, operation: .claim, occurrence: run), host.head(), nil)
+        do {
+            _ = try await host.admit(trigger: "manual", source: run, inputs: inputs, post: false)
+            XCTFail("consumed request replayed")
+        } catch RoutineError.unsupportedAuthority {}
+        let starts = await server.claims
+        XCTAssertEqual(starts, 1)
+    }
+
+    func testInterruptedScheduledSlotIsConsumedWithoutReplay() async throws {
+        let scope = try makeScope(RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true))
+        let server = LedgerFixture(scope)
+        let host = RoutineLedger(scope: scope, executorID: server.executor,
+            query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) })
+        let source = id(), inputs = Data("{}".utf8)
+        let slot = try await host.admit(trigger: "schedule", source: source, inputs: inputs)
+        _ = try await server.send(.init(scope: scope, operation: .claim, occurrence: slot.id), host.head(), nil)
+        await server.expireStart()
+        do {
+            _ = try await host.admit(trigger: "schedule", source: source, inputs: inputs)
+            XCTFail("interrupted slot repeated")
+        } catch ScheduleRecovery.alreadyStarted {}
+    }
+
     func testDirectAssignmentAndDormantSchedules() throws {
         let plan = try RoutinePlan(branchJoinDraft(), channel: channel, agent: npub(4), proposed: true)
         let parent = try XCTUnwrap(plan.operations().first?["data"] as? RoutineObject)
@@ -292,9 +331,9 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(slots, [monday])
         let history = await driver.history
         XCTAssertEqual(history.filter { $0 == "complete choose" }.count, 1)
-        for expired in [false, true] {
+        do {
             let revoked = Fixture(scope: authority)
-            if expired { await revoked.expireLease() } else { await revoked.revokeAfterClaim() }
+            await revoked.revokeAfterClaim()
             do {
                 try await record(revoked).evaluate(now: wake, device: device, installation: authority.installation, pool: pool)
                 XCTFail()
@@ -348,7 +387,7 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
 }
 
 private actor Fixture: FxStorage {
-    func read(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+    func read(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
               object: String, member: String?, maximum: Int) throws -> Data {
         guard scope == self.scope, object == fxDirectory, member == "sample.txt" else {
             throw RoutineError.unsupportedAuthority
@@ -356,7 +395,7 @@ private actor Fixture: FxStorage {
         return Data("hello".utf8)
     }
 
-    func stage(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+    func stage(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
                file: String, folder: String?, json: Data) throws -> (file: String, folder: String?) {
         XCTAssertEqual(scope, self.scope)
         XCTAssertEqual(file, "answer.json")
@@ -370,8 +409,6 @@ private actor Fixture: FxStorage {
     var history = [String]()
     var revoke = false, revoked = false
     init(scope: RoutineAuthority) { self.scope = scope }
-    var lifetime: Int64 = 30
-    func expireLease() { lifetime = -1 }
     func revokeAfterClaim() { revoke = true }
     func review() throws -> RoutineReview {
         .init(
@@ -392,13 +429,13 @@ private actor Fixture: FxStorage {
         XCTAssertEqual(consent.operation, .claim)
         history.append("claim " + step)
         revoked = revoke
-        return .leased(
-            previous: id(), occurrence: consent.occurrence, expires: Int64(Date().timeIntervalSince1970) + lifetime)
+        return .started(
+            previous: id(), occurrence: consent.occurrence)
     }
-    func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String,
+    func restrictedAgent(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, prompt: String,
                          inputs: Data, permissions: [String]) throws -> RoutineResult {
         XCTAssertEqual(scope, self.scope)
-        guard case .leased(_, let occurrence, _) = lease, occurrences.contains(occurrence), !revoked else {
+        guard case .started(_, let occurrence) = startEvent, occurrences.contains(occurrence), !revoked else {
             throw RoutineError.unsupportedAuthority
         }
         if prompt == "Read tasks" {
@@ -411,7 +448,7 @@ private actor Fixture: FxStorage {
         return .init(result: "Three priorities")
     }
     func complete(
-        _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String, result: RoutineResult,
+        _ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String, result: RoutineResult,
         finalOutputs: Data?
     ) {
         XCTAssertEqual(finalOutputs != nil, step == "choose")
@@ -458,7 +495,7 @@ extension RoutineEngineTests {
         let outside = source.replacingOccurrences(of: fxDirectory, with: id())
         do {
             _ = try await worker.execute(outside, inputs: Data("{}".utf8), driver: driver, scope: scope,
-                lease: .leased(previous: id(), occurrence: id(), expires: Int64.max), step: "choose", verify: {})
+                startEvent: .started(previous: id(), occurrence: id()), step: "choose", verify: {})
             XCTFail("Unapproved object was accessible")
         } catch RoutineError.unsupportedAuthority {}
         for unsafe in ["../outside", "/etc/hosts", "a/b", ".."] {
@@ -523,12 +560,12 @@ private actor LedgerFixture {
         expiry = Date().addingTimeInterval(40)
         rejectCompletion = true
     }
-    func expireLease() { expiry = Date().addingTimeInterval(-120) }
+    func expireStart() { expiry = Date().addingTimeInterval(-120) }
     func acceptWithoutAcknowledgement(_ inline: Data) throws {
         stored = try JSONSerialization.jsonObject(with: inline) as? RoutineObject
         completion = id()
     }
-    func replaceLease() { claim = id() }
+    func replaceStart() { claim = id() }
     let scope: RoutineAuthority
     let executor: String
     let occurrence = id()
@@ -597,6 +634,8 @@ private actor LedgerFixture {
         case .read(let requested):
             XCTAssertEqual(requested, occurrence)
             value = ["admission": try XCTUnwrap(admission)]
+            value["claim_id"] = claim
+            value["start_id"] = claim
             if let completion, let stored {
                 var intent = pins
                 intent["action"] = "complete"
@@ -606,7 +645,8 @@ private actor LedgerFixture {
                 value["intent"] = intent
                 value["result"] = stored
             }
-        case .pending: throw RoutineError.unsupportedAuthority
+        case .pending:
+            value = ["pending": claim == nil ? [admission].compactMap { $0 } : []]
         }
         return Data(try routineJSON(value).utf8)
     }
@@ -629,15 +669,8 @@ private actor LedgerFixture {
             let event = id()
             claim = event
             return Data(try routineJSON(["id":event]).utf8)
-        case .renew:
-            guard case .leased(let previous, _, _) = head, previous == claim else { throw RoutineError.staleVersion }
-            renewals += 1
-            priorClaim = claim
-            claim = id()
-            expiry = Date().addingTimeInterval(120)
-            throw URLError(.networkConnectionLost)
         case .complete(let digest):
-            guard case .leased(let previous, _, _) = head, previous == claim, completion == nil
+            guard case .started(let previous, _) = head, previous == claim, completion == nil
             else { throw RoutineError.staleVersion }
             if rejectCompletion {
                 rejectCompletion = false
@@ -824,11 +857,11 @@ private struct FixtureActions: RoutineActionDriver {
     let next: ManualRoutine
     let edition: Data
     let asset: Data
-    func read(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func read(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
               inputs: Data) throws -> (target: String, revision: Int, result: RoutineResult) {
         (action.target, action.revision, try action.decode(asset, scope: scope, inputs: inputs))
     }
-    func child(_ action: RoutineAction, scope: RoutineAuthority, lease: RoutineAuthority.Head,
+    func child(_ action: RoutineAction, scope: RoutineAuthority, startEvent: RoutineAuthority.Head,
                step: String) -> (engine: ManualRoutine, edition: Data) { (next, edition) }
 }
 
@@ -1451,10 +1484,6 @@ extension RoutineEngineTests {
                 query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) })
             let reviewer = Fixture(scope: scope)
             let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) { _, _, _, _, _ in
-                for _ in 0..<100 {
-                    if await server.renewals > 0 { break }
-                    try await Task.sleep(for: .milliseconds(10))
-                }
                 return RoutineResult(result: "Saved answer")
             }
             let store = InMemorySecretStore()
@@ -1476,10 +1505,10 @@ extension RoutineEngineTests {
             let queue = DeliveryOutbox()
             let pending = try await queue.pending(store)
             let item = try XCTUnwrap(pending.first)
-            if mode == "replaced" { await server.replaceLease() }
-            if mode == "expired" { await server.expireLease() }
+            if mode == "replaced" { await server.replaceStart() }
+            if mode == "expired" { await server.expireStart() }
             if mode == "lostAck" { try await server.acceptWithoutAcknowledgement(XCTUnwrap(item.inline)) }
-            let terminal = ["replaced", "expired", "unsigned"].contains(mode)
+            let terminal = ["replaced", "unsigned"].contains(mode)
             do {
                 try await queue.flush(item, ledger: ledger, store: store, answers: answers,
                                       canComplete: !["unsigned", "lostAck"].contains(mode))
@@ -1507,8 +1536,8 @@ extension RoutineEngineTests {
             if !delivery.enabled { XCTAssertEqual(try answers.status(occurrence), .privateResult) }
             let claims = await server.claims, renewals = await server.renewals, messages = await server.messages
             XCTAssertEqual(claims, 1)
-            XCTAssertEqual(renewals, 1)
-            XCTAssertEqual(messages.count, ["post", "lostAck"].contains(mode) ? 1 : 0)
+            XCTAssertEqual(renewals, 0)
+            XCTAssertEqual(messages.count, ["post", "expired", "lostAck"].contains(mode) ? 1 : 0)
         }
     }
 

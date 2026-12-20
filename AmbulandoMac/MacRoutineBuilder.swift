@@ -1046,16 +1046,18 @@ struct MacRoutineBuilder: View {
         var outcome = ""
         if propose && !isEditing && toSave.scheduleEnabled {
           outcome = "Paused. Enable this routine before testing. Enable its schedule separately."
-        } else if propose, !localDevice.isEmpty, toSave.assignedDeviceId == localDevice {
+        } else if propose, !toSave.assignedDeviceId.isEmpty,
+          toSave.assignedDeviceId == localDevice || (isEditing && initial?.assignedDeviceId == toSave.assignedDeviceId) {
           do {
             let library = try await runtime.routineLibrary(validate: MacRoutineExecution.validator)
             guard let proposal = library.proposals[receipt.versionId], proposal.digest == receipt.digest,
               proposal.payload["routine_id"]?.text == receipt.routineId,
-              proposal.payload["assigned_device_id"]?.text == localDevice,
+              proposal.payload["assigned_device_id"]?.text == toSave.assignedDeviceId,
               proposal.channel == toSave.channelId else { throw FreshCoreError("edition_changed") }
             _ = try await runtime.routineExecution(proposal, assigning: false,
-              prepareLocal: MacRoutineExecution.localCheck(target, model), validate: MacRoutineExecution.validator)
-            outcome = "Assigned to this Mac. Use Run when ready."
+              prepareLocal: MacRoutineExecution.localCheck(target, model, allowRequest: isEditing), validate: MacRoutineExecution.validator)
+            outcome = toSave.assignedDeviceId == localDevice
+              ? "Assigned to this Mac. Use Run when ready." : "Device assignment preserved. Use Run to request execution."
           } catch {
             outcome = "Setup incomplete. " + MacRoutineExecution.message(error)
           }

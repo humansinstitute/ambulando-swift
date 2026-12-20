@@ -359,7 +359,6 @@ private final class SetupEndpoint: NSObject, RoutineSetupIPC, @unchecked Sendabl
             try scope.checkPins(intent)
             switch intent["action"] {
             case "claim" where claims[subject] == nil && intent.count == 12: claims[subject] = id
-            case "renew" where claims[subject] == id && intent.count == 12: break
             case "complete" where claims[subject] == id && intent.count == 13:
                 guard intent["result_sha256"]?.wholeMatch(of: /[0-9a-f]{64}/) != nil
                 else { throw RoutineError.invalidResult }

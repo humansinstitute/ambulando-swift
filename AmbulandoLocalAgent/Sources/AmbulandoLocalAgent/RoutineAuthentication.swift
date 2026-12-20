@@ -13,13 +13,13 @@ struct RoutineAuthority: Codable, Equatable {
 
     enum Head: Equatable {
         case ready(previous: String)
-        case leased(previous: String, occurrence: String, expires: Int64)
+        case started(previous: String, occurrence: String)
         case cancelled, revoked
     }
 }
 
 enum RoutineOperation: Equatable {
-    case claim, renew, complete(resultSHA256: String)
+    case claim, complete(resultSHA256: String)
     case publishPrepared(resultSHA256: String, object: String, size: Int64, preparedID: String, previousID: String)
     case publish(resultSHA256: String, object: String, size: Int64)
 }
@@ -96,10 +96,9 @@ final class RoutineAuthentication {
         case (.claim, .ready(let previous)):
             intent["action"] = "claim"
             intent["previous_id"] = previous
-        case (.renew, .leased(let previous, let active, _)),
-             (.complete, .leased(let previous, let active, _)),
-             (.publishPrepared, .leased(let previous, let active, _)),
-             (.publish, .leased(let previous, let active, _)):
+        case (.complete, .started(let previous, let active)),
+             (.publishPrepared, .started(let previous, let active)),
+             (.publish, .started(let previous, let active)):
             guard active == occurrence else { throw Failure.denied }
             intent["previous_id"] = previous
             switch operation {
@@ -120,7 +119,6 @@ final class RoutineAuthentication {
                     guard previous == expectedHead else { throw Failure.denied }
                     intent["prepared_id"] = prepared
                 }
-            case .renew: intent["action"] = "renew"
             case .claim: throw Failure.denied
             }
         default: throw Failure.denied
@@ -141,7 +139,6 @@ final class RoutineAuthentication {
             guard stamp > 0, time >= stamp, time - stamp <= 60 else {
                 throw Failure.denied
             }
-            if case let .leased(_, _, expires) = head, time >= expires { throw Failure.denied }
         }
         try recheck()
         let proof: RoutineObject

@@ -46,12 +46,13 @@ migrating. Have the custodian retire the old binding. Enrol the workspace
 device, save a new edition and confirm reassignment against
 the current predecessor. Enable its schedule separately.
 
-If a schedule reports a blocked claim, check **Recent Runs** and the effects
-of the earlier attempt. A matching completion advances the local cursor
-without repeating steps. Never reclaim an expired lease. Stop the old schedule,
-wait for any live lease to expire and use the reassignment procedure with a
-newly assigned edition. Enable its schedule separately. Past occurrences
-remain in history. No local schedule change revokes a server binding.
+Build 380 requires the NStack bound execution update, including the App Data
+execution SQL. Only the assigned machine starts a run. A signed start consumes
+its occurrence permanently. Old claim and renewal timestamps have no effect.
+If interrupted after starting, inspect **Recent Runs** for any effects.
+The host skips that occurrence and continues with later schedule slots.
+An uncertain network response leaves the same slot pending for reconciliation.
+There is no automatic takeover. Disabling a local schedule leaves the binding intact.
 
 ## Roles and first run
 
@@ -78,11 +79,17 @@ remain in history. No local schedule change revokes a server binding.
    the exact assignment. If none exists, Ambulando requests the initial
    assignment with channel management permission and verifies the result.
    A cancelled or different assignment requires **Technical details → Review assignment**.
-   Check for earlier effects and leases before replacing it. A device change
+   Check for earlier effects before changing devices. A device change
    requires a new version. Neither saving nor testing installs a schedule.
    A 404 can indicate missing permission or an older server without direct
    assignment support. Have the administrator check both before retrying.
-4. Choose **Run** on the selected Mac and fill any required fields.
+   For an active edit on the same device, Save or Run can advance a direct
+   assignment to the latest proposed edition. Earlier answers stay with
+   their original version. Enable a new schedule separately.
+4. Choose **Run** and fill any required fields. A channel manager on another
+   Mac can queue a manual run for a workspace device. The unlocked assigned
+   Mac checks for requests every 30 seconds with Agents enabled. A pending
+   request waits for that Mac. Legacy desktop bindings require local launch.
    Confirm **Run privately** or **Run & post** according to the saved destination.
    **Preview** runs real steps with real agent and folder access. It never posts
    the result. Channel readers can still see inputs and results in run history.
@@ -91,7 +98,7 @@ remain in history. No local schedule change revokes a server binding.
    recorded with `failed_step`, `error` and `error_code`; later joins do not
    start. Confirm the results again after reopening.
    If unconfirmed, check history before retrying. A second manual launch
-   is a new request. A failed or expired claim needs custodian reconciliation.
+   is a new request. Check prior effects before requesting a new run.
 
 ## Reading a run in progress
 
@@ -155,13 +162,13 @@ without running the steps again. A completed execution does not confirm chat
 delivery. Delivery requires a compatible server and access to the original
 destination. **Retry saved result sync** checks for an existing signed
 completion first. A missing completion can be submitted only with the
-original live lease, matching binding and an available signer. A legacy
+original start ID, matching binding and an available signer. A legacy
 desktop-only key cannot sign in the background. **Retry delivery only**
 uses the verified completion and the original occurrence, which the server
 uses to deduplicate a lost acknowledgement. Neither retry runs the agent
 or its tools. A local answer by itself cannot authorize a new post.
-If the host confirms there is no completion and the original lease has
-expired or changed, or the legacy signer is unavailable, the run shows
+If the host confirms there is no completion and the original start has
+changed, or the legacy signer is unavailable, the run shows
 **Saved locally**. Automatic retries stop. Open **Show saved answers on
 this Mac** to read the output. A failed receipt lookup leaves sync pending.
 
@@ -256,8 +263,7 @@ from a failure message or from Pi's temporary session database after cleanup.
   client. Agent Host schedules stay installed and skip their slots while paused
   (status "Paused in workspace"); **Enable Routine** resumes them. Skipped
   slots are not caught up later.
-- The live adapter uses one lease per run, renewed while steps run, and a
-  64 KiB inline result ceiling. A missing
+- The host signs a single start per run and uses a 64 KiB inline result ceiling. A missing
   grant, revoked binding, changed edition or uncertain result fails closed.
   There is no automatic failover. Use a newly assigned edition for changes.
 
@@ -265,7 +271,7 @@ from a failure message or from Pi's temporary session database after cleanup.
   head. It preserves versions and run history. If cancellation is unconfirmed,
   check channel management access and retry. Archived Routines cannot resume.
   Pause and Delete require the server to enforce Routine state on admission
-  and lease operations.
+  and execution operations.
 
 
 ## Manual input rules

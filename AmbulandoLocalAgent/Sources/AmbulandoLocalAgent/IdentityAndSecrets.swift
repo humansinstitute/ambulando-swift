@@ -654,6 +654,14 @@ struct RoutineMachine: InstallationProver, Sendable {
 
     // Only a missing scalar is recoverable here. Never erase a mismatched
     // or unreadable key. The authenticated desktop verifies revocation first.
+    static func enrolledFingerprint(in store: LocalAgentSecretStore) throws -> String? {
+        let service = KeychainLocalAgentSecretStore.identityService
+        guard let saved = try store.read(service: service, account: pin),
+              let key = NostrKeys.publicKeyHex(npub: String(decoding: saved, as: UTF8.self)),
+              let bytes = Data(hexString: key) else { return nil }
+        return SHA256Hex.of(bytes)
+    }
+
     static func missingFingerprint(in store: LocalAgentSecretStore) throws -> String? {
         let service = KeychainLocalAgentSecretStore.identityService
         guard let saved = try store.read(service: service, account: pin),
@@ -692,7 +700,7 @@ struct RoutineMachine: InstallationProver, Sendable {
 
     func proof(service: String, workspace: String, app: String, signer: String,
                intent: [String: String], timestamp: Int64) throws -> RoutineObject {
-        guard ["enroll", "claim", "renew", "complete"].contains(intent["action"]),
+        guard ["enroll", "claim", "complete"].contains(intent["action"]),
               [service, app, signer].allSatisfy(NostrKeys.isValidNpub),
               signer != identity.npub, isLowercaseUUID(workspace) else { throw RoutineError.unsupportedAuthority }
         return try signedProof(service: service, workspace: workspace, app: app, signer: signer,
@@ -770,7 +778,7 @@ extension RoutineMachine {
     func transitionProof(scope: RoutineAuthority, intent: [String: String], timestamp: Int64) throws -> RoutineObject {
         try checkDevice(scope)
         try scope.checkPins(intent)
-        guard ["claim", "renew", "complete"].contains(intent["action"]) else { throw RoutineError.unsupportedAuthority }
+        guard ["claim", "complete"].contains(intent["action"]) else { throw RoutineError.unsupportedAuthority }
         return try signedProof(service: scope.service, workspace: scope.workspace, app: scope.app,
                                signer: identity.npub, intent: intent, timestamp: timestamp)
     }
@@ -824,7 +832,7 @@ extension RoutineMachine {
             guard auth.authorization.isEmpty, auth.url == base,
                   let fields = try JSONSerialization.jsonObject(with: auth.body) as? RoutineObject,
                   let intent = fields["intent"] as? RoutineObject,
-                  ["claim", "renew", "complete"].contains(intent["action"] as? String)
+                  ["claim", "complete"].contains(intent["action"] as? String)
             else { throw RoutineError.unsupportedAuthority }
             try scope.checkPins(intent)
             path = "execution"

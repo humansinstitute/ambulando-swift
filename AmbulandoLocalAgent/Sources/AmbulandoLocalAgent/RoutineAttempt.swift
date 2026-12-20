@@ -303,7 +303,7 @@ struct AttemptJournal: Sendable {
         return result
     }
 
-    func perform(_ source: String, operation: @Sendable () async throws -> Data) async throws -> Data {
+    func perform(_ source: String, retryPending: Bool = false, operation: @Sendable () async throws -> Data) async throws -> Data {
         guard let lock = try acquire() else {
             throw RoutineLaunchFailure(message: "A run is already starting or running. Open Recent Runs.")
         }
@@ -314,7 +314,17 @@ struct AttemptJournal: Sendable {
         do {
             defer { close(execution) }
             _ = try rows(recover: true, readOnly: false)
-            try begin(source)
+            if retryPending, let bytes = try? Data(contentsOf: file(source)),
+               var row = try? JSONDecoder().decode(RoutineAttempt.self, from: bytes),
+               row.source == source, row.state == "failed", row.occurrenceID == nil || row.occurrenceID == source {
+                // The host rechecks the unconsumed admission before signing a unique start.
+                row.state = "starting"
+                row.error = nil
+                row.occurrenceID = nil
+                try JSONEncoder().encode(row).write(to: file(source), options: .atomic)
+            } else {
+                try begin(source)
+            }
         }
         do {
             let value = try await operation()

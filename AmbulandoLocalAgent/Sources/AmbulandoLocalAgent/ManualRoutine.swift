@@ -88,32 +88,32 @@ protocol ManualRoutineDriver: Sendable {
     // uniqueness. For schedules advance the durable cursor in this same operation.
     func begin(_ scope: RoutineAuthority, occurrence: String, inputs: Data, scheduledAt: Date?) async throws
     func claim(_ consent: RoutineConsent, step: String) async throws -> RoutineAuthority.Head
-    func restrictedAgent(scope: RoutineAuthority, lease: RoutineAuthority.Head, prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
-    func runAgentStep(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: RoutineDraft.Step,
+    func restrictedAgent(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
+    func runAgentStep(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: RoutineDraft.Step,
                       agent: String, inputs: Data) async throws -> RoutineResult
-    func activeLease() async -> RoutineAuthority.Head?
-    // Commit only against the same current lease. No automatic replay.
+    func activeStart() async -> RoutineAuthority.Head?
+    // Commit only against the same current startEvent. No automatic replay.
     func complete(
-        _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+        _ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
         result: RoutineResult, finalOutputs: Data?) async throws
     func fail(
-        _ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+        _ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
         failure: RoutineStepFailure) async throws
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) async
 }
 
 extension ManualRoutineDriver {
-    func runAgentStep(scope: RoutineAuthority, lease: RoutineAuthority.Head, step: RoutineDraft.Step,
+    func runAgentStep(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: RoutineDraft.Step,
                       agent: String, inputs: Data) async throws -> RoutineResult {
-        try await restrictedAgent(scope: scope, lease: lease, prompt: step.prompt,
+        try await restrictedAgent(scope: scope, startEvent: startEvent, prompt: step.prompt,
                                   inputs: inputs, permissions: step.permissions)
     }
 
-    func activeLease() async -> RoutineAuthority.Head? { nil }
+    func activeStart() async -> RoutineAuthority.Head? { nil }
 
-    func fail(_ scope: RoutineAuthority, lease: RoutineAuthority.Head, step: String,
+    func fail(_ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
               failure: RoutineStepFailure) async throws {
-        if case let .leased(_, occurrence, _) = lease {
+        if case let .started(_, occurrence) = startEvent {
             await interrupted(scope, occurrence: occurrence, step: step)
         }
     }
@@ -121,7 +121,7 @@ extension ManualRoutineDriver {
 
 private struct RoutineStepWrappedError: Error {
     let step: String
-    let lease: RoutineAuthority.Head?
+    let startEvent: RoutineAuthority.Head?
     let underlying: Error
 }
 
@@ -168,11 +168,10 @@ struct ManualRoutine: Sendable {
             try Task.checkCancellation()
             try await driver.review().verify(plan, expected: scope, localDevice: localDevice)
         }
-        @Sendable func checkLease(_ fallback: RoutineAuthority.Head, occurrence: String) async throws -> RoutineAuthority.Head {
-            let live = await driver.activeLease() ?? fallback
-            guard case .leased(let previous, let active, let expires) = live,
-                isLowercaseUUID(previous), active == occurrence,
-                expires > Int64(Date().timeIntervalSince1970)
+        @Sendable func checkStart(_ fallback: RoutineAuthority.Head, occurrence: String) async throws -> RoutineAuthority.Head {
+            let live = await driver.activeStart() ?? fallback
+            guard case .started(let previous, let active) = live,
+                isLowercaseUUID(previous), active == occurrence
             else { throw RoutineError.unsupportedAuthority }
             return live
         }
@@ -194,7 +193,7 @@ struct ManualRoutine: Sendable {
 
         var remaining = plan.order
         var inFlight = Set<String>()
-        var latestLease: RoutineAuthority.Head?
+        var latestStart: RoutineAuthority.Head?
         let ancestors = invocation?.ancestors ?? []
 
         do {
@@ -209,11 +208,11 @@ struct ManualRoutine: Sendable {
                         do {
                             arguments = try mapped(step.inputs, using: results)
                         } catch {
-                            throw RoutineStepWrappedError(step: step.key, lease: latestLease, underlying: error)
+                            throw RoutineStepWrappedError(step: step.key, startEvent: latestStart, underlying: error)
                         }
                         let stepAgent = plan.effectiveAgent(for: step)
                         group.addTask {
-                            var claimedLease: RoutineAuthority.Head?
+                            var claimedStart: RoutineAuthority.Head?
                             do {
                                 let ticket = AgentCapacityPool.Ticket(
                                     lane: [
@@ -227,31 +226,31 @@ struct ManualRoutine: Sendable {
                                 var permits = ticket.signal.stream.makeAsyncIterator()
                                 if !waiting { guard await permits.next() != nil else { throw CancellationError() } }
                                 try await verify()
-                                let lease = try await driver.claim(
+                                let startEvent = try await driver.claim(
                                     .init(scope: scope, operation: .claim, occurrence: occurrence), step: step.key)
-                                claimedLease = lease
+                                claimedStart = startEvent
                                 try await verify()
-                                let active = try await checkLease(lease, occurrence: occurrence)
-                                claimedLease = active
+                                let active = try await checkStart(startEvent, occurrence: occurrence)
+                                claimedStart = active
                                 await (driver as? LedgerRoutineDriver)?.executing(step.key, inputs: arguments)
                                 let result: RoutineResult
                                 if let action = step.action {
-                                    result = try await perform(action, step: step.key, inputs: arguments, lease: active,
+                                    result = try await perform(action, step: step.key, inputs: arguments, startEvent: active,
                                                                ancestors: ancestors, occurrence: occurrence)
                                 } else if let source = step.functionSource {
                                     result = try await fx.execute(source, inputs: arguments, driver: driver,
-                                        scope: scope, lease: active, step: step.key) {
+                                        scope: scope, startEvent: active, step: step.key) {
                                         try await verify()
-                                        _ = try await checkLease(active, occurrence: occurrence)
+                                        _ = try await checkStart(active, occurrence: occurrence)
                                     }
                                 } else {
-                                    result = try await driver.runAgentStep(scope: scope, lease: active,
+                                    result = try await driver.runAgentStep(scope: scope, startEvent: active,
                                         step: step, agent: stepAgent, inputs: arguments)
                                 }
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 _ = try result.fields()
                                 try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, result: result)
-                                let refreshed = await driver.activeLease() ?? active
+                                let refreshed = await driver.activeStart() ?? active
                                 return (step.key, result, refreshed)
                             } catch {
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
@@ -259,10 +258,10 @@ struct ManualRoutine: Sendable {
                                     do {
                                         try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, partial: partial)
                                     } catch {
-                                        throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
+                                        throw RoutineStepWrappedError(step: step.key, startEvent: claimedStart, underlying: error)
                                     }
                                 }
-                                throw RoutineStepWrappedError(step: step.key, lease: claimedLease, underlying: error)
+                                throw RoutineStepWrappedError(step: step.key, startEvent: claimedStart, underlying: error)
                             }
                         }
                     }
@@ -271,27 +270,27 @@ struct ManualRoutine: Sendable {
                 try enqueueReady()
                 while !inFlight.isEmpty {
                     do {
-                        guard let (stepKey, result, stepLease) = try await group.next() else { break }
+                        guard let (stepKey, result, stepStart) = try await group.next() else { break }
                         inFlight.remove(stepKey)
                         remaining.removeAll { $0.key == stepKey }
                         results[stepKey] = result
-                        latestLease = stepLease
+                        latestStart = stepStart
                         do {
                             let final = try results.count == plan.order.count ? mapped(plan.draft.outputs, using: results) : nil
                             // Stage a finished answer before any fallible network checks.
-                            // The ledger rechecks authority and the live lease before signing.
+                            // The ledger rechecks authority and the live startEvent before signing.
                             if let final, let ledger = driver as? LedgerRoutineDriver, await ledger.stagesCompletion {
-                                try await ledger.complete(scope, lease: stepLease, step: stepKey, result: result, finalOutputs: final)
+                                try await ledger.complete(scope, startEvent: stepStart, step: stepKey, result: result, finalOutputs: final)
                                 return final
                             }
                             try await verify()
-                            let live = try await checkLease(stepLease, occurrence: occurrence)
-                            latestLease = live
-                            try await driver.complete(scope, lease: live, step: stepKey, result: result, finalOutputs: final)
+                            let live = try await checkStart(stepStart, occurrence: occurrence)
+                            latestStart = live
+                            try await driver.complete(scope, startEvent: live, step: stepKey, result: result, finalOutputs: final)
                             if let final { return final }
                             try enqueueReady()
                         } catch {
-                            throw RoutineStepWrappedError(step: stepKey, lease: latestLease, underlying: error)
+                            throw RoutineStepWrappedError(step: stepKey, startEvent: latestStart, underlying: error)
                         }
                     } catch {
                         group.cancelAll()
@@ -303,12 +302,12 @@ struct ManualRoutine: Sendable {
             }
         } catch let wrapped as RoutineStepWrappedError {
             let failure = RoutineStepFailure.classify(wrapped.underlying, step: wrapped.step)
-            let candidateLease = await driver.activeLease() ?? wrapped.lease ?? latestLease
-            if !failure.fatalAuthority, let candidateLease {
+            let candidateStart = await driver.activeStart() ?? wrapped.startEvent ?? latestStart
+            if !failure.fatalAuthority, let candidateStart {
                 do {
                     try await verify()
-                    let live = try await checkLease(candidateLease, occurrence: occurrence)
-                    try await driver.fail(scope, lease: live, step: wrapped.step, failure: failure)
+                    let live = try await checkStart(candidateStart, occurrence: occurrence)
+                    try await driver.fail(scope, startEvent: live, step: wrapped.step, failure: failure)
                 } catch {
                     await driver.interrupted(scope, occurrence: occurrence, step: wrapped.step)
                 }
