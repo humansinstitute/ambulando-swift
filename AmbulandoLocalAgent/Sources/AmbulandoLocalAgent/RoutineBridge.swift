@@ -576,6 +576,12 @@ public enum AgentRoutineSetup {
         try await exchange(.init(workspaceEnrollment: request))
     }
 
+    /// Reports the machine's usable harness-qualified model IDs for one enrolled workspace binding (signed by the
+    /// installation key) and returns NStack's `{binding_id, model_ids, models_reported_at}`.
+    public static func reportModels(_ report: WorkspaceModelReport) async throws -> Data {
+        try await exchange(.init(modelReport: report))
+    }
+
     public static func enrollment(_ request: RoutineEnrollment) async throws -> Data {
         try await exchange(.init(enrollment: request))
     }
