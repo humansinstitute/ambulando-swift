@@ -459,6 +459,7 @@ struct AppsView: View {
             #endif
         }
         .task(id: queryContext) { startLaunchers() }
+        .modifier(NSiteAppsLifecycle(scope: currentBoundary, active: canLaunch) { await library.reload() })
         .task(id: [currentBoundary ?? "",String(permitted),String(scenePhase == .active)]) {
             guard permitted, let sync = model.sync, let connection = model.connection, let scope = currentBoundary else {
                 library = PersonalLibraryModel()
@@ -527,6 +528,29 @@ struct AppsView: View {
         if let sync = model.sync, let c = model.connection { Task { await sync.scheduleRuntimeApps(c,workspace,force:force) } }
     }
 }
+/// Loads local installations and schedules one targeted, throttled metadata check per
+/// installation. Launch never waits for it. Consent from elsewhere reloads the library.
+private struct NSiteAppsLifecycle: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let scope: String?
+    let active: Bool
+    let reload: () async -> Void
+
+    func body(content: Content) -> some View {
+        #if GRANDPARENT_CHAT
+        content
+        #else
+        content
+            .task(id: [scope ?? "", String(active)]) {
+                guard active, let scope else { return }
+                await model.ensureNSitesLoaded()
+                for install in model.nsites.installs[scope] ?? [] { model.checkNSiteUpdate(install) }
+            }
+            .onChange(of: model.nsites.libraryRevision) { _, _ in Task { await reload() } }
+        #endif
+    }
+}
+
 private struct AppsSnapshot: Equatable, Sendable {
     var apps: [PersonalWappRecord] = []
     var runtime: [RuntimeInstallation] = []
@@ -611,6 +635,13 @@ private extension AppModel {
         } catch { if !Task.isCancelled { self.error = "Couldn’t read your saved apps." } }
     }
 
+    /// Another writer (installation consent) committed to the same local snapshot.
+    func reload() async {
+        guard let store, let local = try? await store.cached() else { return }
+        snapshot = local
+        await refresh()
+    }
+
     func refresh() async {
         guard let store else { return }
         do {
@@ -662,9 +693,33 @@ private extension AppModel {
 }
 
 private extension AppsView {
+    /// An installation whose user chose "Show in Apps" projects its File card until the library saves it.
+    /// Installations without that choice (including migrated ones) never write a card.
+    var installedNSiteCards: [PersonalApp] {
+        #if GRANDPARENT_CHAT
+        return []
+        #else
+        guard permitted, let scope = currentBoundary else { return [] }
+        return (model.nsites.installs[scope] ?? []).filter {
+            $0.workspaceID == workspace.id.lowercased() && model.nsites.pendingCards.contains($0.id)
+        }.compactMap {
+            try? NSiteAppCard.entry(workspaceID: $0.workspaceID, fileID: $0.fileID, name: $0.name)
+        }
+        #endif
+    }
+    func installation(_ app: PersonalApp) -> NSiteInstallation? {
+        #if GRANDPARENT_CHAT
+        return nil
+        #else
+        guard let file = NSiteAppCard.fileID(of: app, workspaceID: workspace.id) else { return nil }
+        return model.nsiteInstallation(fileID: file)
+        #endif
+    }
     var legacy: [PersonalApp] {
         let sources = available
         var result = sources.filter { ["file","napplet"].contains($0.definition.kind) }
+        let projected = Set(result.map(\.id))
+        result += installedNSiteCards.filter { !projected.contains($0.id) }
         #if os(macOS)
         result += sources.filter { ["web","nsite"].contains($0.definition.kind) }
         #endif
@@ -684,6 +739,12 @@ private extension AppsView {
         let installed = Set((model.installedPrivateSites + model.linkedPrivateSites).map(\.id))
         return model.siteCards.filter { installed.contains($0.row.id) }
     }
+    /// The source File card is canonical. Older local listings stay saved and manageable but are not shown twice.
+    var gridPrivateCards: [AppModel.SiteCard] {
+        let fileCards = Set(displayedEntries.filter { $0.state != .removed }.compactMap { NSiteAppCard.fileID(of: $0, workspaceID: workspace.id) })
+        let replaced = Set(model.installedPrivateSites.filter { fileCards.contains($0.fileID) }.map(\.id))
+        return privateCards.filter { !replaced.contains($0.row.id) }
+    }
     #endif
 
     var migrationKey: [String] {
@@ -693,7 +754,7 @@ private extension AppsView {
     var personalGrid: some View {
         let entries = displayedEntries.filter { $0.state == .active }
         #if os(macOS)
-        let local = privateCards.filter { $0.row.status == "active" }
+        let local = gridPrivateCards.filter { $0.row.status == "active" }
         let empty = entries.isEmpty && local.isEmpty
         #else
         let empty = entries.isEmpty
@@ -714,11 +775,17 @@ private extension AppsView {
                 }
                 AppCardGrid {
                     ForEach(entries) { app in
+                        let install = installation(app)
                         Button { launch(app) } label: {
-                            AppCard(title:app.title,subtitle:app.summary,
+                            AppCard(title:app.title,subtitle:install?.cardSubtitle ?? app.summary,
                                     sources:app.thumbnail.flatMap { LauncherLogoSource($0) }.map { [$0] } ?? [],workspace:workspace)
                         }.accessibilityIdentifier(app.definition.kind == "file" ? "generic.app." + String(app.definition.ref.split(separator:"/").last ?? "") : "library." + app.id)
-                        .contextMenu { Button("Manage apps") { managing = true } }
+                        .contextMenu {
+                            #if !GRANDPARENT_CHAT
+                            if let install { NSiteCardMenu(install: install) }
+                            #endif
+                            Button("Manage apps") { managing = true }
+                        }
                     }
                     #if os(macOS)
                     ForEach(local) { card in
@@ -757,9 +824,10 @@ private extension AppsView {
         case "builtin:daily-metrics": model.openDailyMetrics(in:workspace)
         default:
             if ["web","nsite"].contains(app.definition.kind), let url = WebContentPolicy.launchURL(app.destination) {
-                #if !os(macOS)
-                if app.definition.kind == "nsite" || url.host?.lowercased().hasSuffix(".ambulando") == true {
-                    model.notice = "This site needs a verified installation on Mac."
+                #if !os(macOS) && !GRANDPARENT_CHAT
+                if app.definition.kind == "nsite" || NSiteAddress.reserved(url) {
+                    // Private aliases open only a verified installation in this workspace.
+                    model.resolveInstalledAlias(url)
                     return
                 }
                 #endif
@@ -772,10 +840,10 @@ private extension AppsView {
             let key = String(app.definition.ref.dropFirst(prefix.count))
             switch app.definition.kind {
             case "file":
-                #if os(macOS)
-                model.openFileApp(workspaceID: workspace.id, fileID: key)
-                #else
+                #if GRANDPARENT_CHAT
                 model.push(.file(workspaceId: workspace.id, fileId: key), in: .toolbox)
+                #else
+                model.openFileApp(workspaceID: workspace.id, fileID: key)
                 #endif
             case "wapp":
                 if let url = snapshot.apps.first(where: { $0.id == key && $0.status == "active" })?.safeLaunchURL { model.launchAppListing(url) }
@@ -1033,7 +1101,7 @@ private struct PersonalDiscovery: View {
                     if tab != "From link" { TextField("Search available apps",text:$search).textFieldStyle(.roundedBorder) }
                     if tab == "From link" {
                         #if os(macOS)
-                        Text("For a private NSite, open its ZIP in Files and choose Review NSite.").font(.caption)
+                        Text("For a private NSite, open its .nsite File and choose Install NSite.").font(.caption)
                         Button("Verify signed NSite manifest") {
                             if let scope = model.siteScope { siteRequest = SiteRequest(scope:scope,alias:"",candidates:[]) }
                         }.sheet(item:$siteRequest) { SiteManager(request:$0) }

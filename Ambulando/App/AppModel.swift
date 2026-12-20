@@ -126,6 +126,9 @@ final class AppModel {
                 clearSites()
                 #else
                 phonePrivateLinks.removeAll()
+                nsites.request = nil
+                nsites.opening = nil
+                for tab in browser.tabs where tab.privateViewer != nil { browser.close(tab) }
                 #endif
                 cancelFreshCoreConnection()
                 cancelPendingTowerSelection()
@@ -152,6 +155,8 @@ final class AppModel {
     /// The in-app browser (full-screen tabs with `window.nostr`); see `BrowserModel`.
     var dailyMetricsPlacementRevision = 0
     @ObservationIgnored let browser = BrowserModel()
+    /// Device-local private NSite installations (see `NSiteInstaller`).
+    @ObservationIgnored let nsites = NSiteModel()
     #if os(macOS)
     @ObservationIgnored let publicSites = MacPublicSites()
     #endif
@@ -662,6 +667,8 @@ final class AppModel {
             await browser.configure(store: store, signer: { [weak self] in await MainActor.run { self?.sync?.identity } }, locked: !isUnlocked)
             #if os(macOS)
             browser.resolveLocal = { [weak self] url in self?.resolveSite(url) }
+            #elseif !GRANDPARENT_CHAT
+            browser.resolveLocal = { [weak self] url in self?.resolveInstalledAlias(url) }
             #endif
             browser.samplePage = fixture?.browserSample
             vaultProblem = await identity.vaultProblem

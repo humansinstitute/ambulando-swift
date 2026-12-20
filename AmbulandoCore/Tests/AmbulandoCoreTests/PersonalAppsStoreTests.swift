@@ -69,6 +69,33 @@ final class PersonalAppsStoreTests: XCTestCase {
         XCTAssertTrue(PersonalAppStore.missingInstallations(sources,in:restarted.entries).isEmpty)
     }
 
+    func testInstallConsentCreatesDedupesAndRestoresFileCard() async throws {
+        let sync = WorkspaceSync(store:try LocalStore(directory:temporaryDirectory()),engine:SyncEngine(),
+            identity:try await makeIdentity(),transport:StubTransport { _ in throw URLError(.notConnectedToInternet) })
+        let connection = ConnectionRecord(origin:try TowerOrigin("https://tower.example"),signerNpub:TestKeys.npub,towerNpub:nil)
+        let store = try PersonalAppStore(connection:connection,sync:sync,root:temporaryDirectory())
+        let workspace = UUID().uuidString.lowercased(), file = UUID().uuidString.lowercased()
+        let other = try PersonalApp.make(kind:"web",ref:"https://example.org/",name:"Site")
+        let start = try await store.edit([other],replacing:try await store.cached())
+        let card = try NSiteAppCard.entry(workspaceID:workspace,fileID:file,name:"Tracker")
+        let added = try await store.addInstalled(card,replacing:start)
+        XCTAssertEqual(added.entries.map(\.id),[other.id,card.id])
+        XCTAssertTrue(added.pending)
+        // A second consent (update or reinstall) never duplicates or overwrites user edits.
+        var renamed = try XCTUnwrap(added.entries.last)
+        renamed.overrides["name"] = "My tracker"
+        let edited = try await store.edit([other,renamed],replacing:added)
+        let again = try await store.addInstalled(card,replacing:edited)
+        XCTAssertEqual(again,edited)
+        // Removal keeps a tombstone; only an explicit consent restores it.
+        var removed = renamed
+        removed.state = .removed
+        let tombstone = try await store.edit([other,removed],replacing:again)
+        let restored = try await store.addInstalled(card,replacing:tombstone)
+        XCTAssertEqual(restored.entries.first { $0.id == card.id }?.state,.active)
+        XCTAssertEqual(restored.entries.first { $0.id == card.id }?.title,"My tracker")
+    }
+
     func testOfflineRestartTombstones() async throws {
         let root = temporaryDirectory()
         let identity = try await makeIdentity()

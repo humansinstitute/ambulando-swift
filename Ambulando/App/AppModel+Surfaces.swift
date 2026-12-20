@@ -272,6 +272,9 @@ extension AppModel {
     func handleAppLink(_ url: URL) -> OpenURLAction.Result {
         #if os(macOS)
         if NSiteAddress.reserved(url) { resolveSite(url); return .handled }
+        #elseif !GRANDPARENT_CHAT
+        // Private aliases resolve only to a verified local installation, never to the web.
+        if NSiteAddress.reserved(url) { resolveInstalledAlias(url); return .handled }
         #endif
         if url.path == "/flight-deck", let parts = URLComponents(url:url,resolvingAgainstBaseURL:false),
            parts.queryItems?.contains(where:{ $0.name == "nappletFile" }) == true {

@@ -22,6 +22,9 @@ final class BrowserTab: Identifiable {
     #endif
     var privateViewer: PrivateSiteViewer?
     var installationID: String?
+    /// The trusted release this private tab runs; a different installed release replaces the tab.
+    var installationRevision: Int?
+    var installationDigest: String?
     var installationValid: (() -> Bool)?
     // Independent of both the WebKit storage origin and the document lifetime.
     var localPermissionOrigin = ""
@@ -90,10 +93,11 @@ final class BrowserModel {
 
     private(set) var tabs: [BrowserTab] = []
     var selectedId: UUID?
+    /// Opens a reserved `*.ambulando` address from local installations only.
+    @ObservationIgnored var resolveLocal: ((URL) -> Void)?
     #if os(macOS)
     /// A URL request must raise the browser even when its window is already open behind chat.
     private(set) var presentationRequest = 0
-    @ObservationIgnored var resolveLocal: ((URL) -> Void)?
     private(set) var reservedFilterReady = false
     #endif
     var presented = false {
@@ -392,7 +396,6 @@ final class BrowserModel {
     /// Loads an address typed in the address field. Returns false if it is not one the browser opens.
     @discardableResult
     func go(_ text: String, in tab: BrowserTab) -> Bool {
-        #if os(macOS)
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: raw.contains("://") ? raw : "https://" + raw), NSiteAddress.reserved(url) {
             guard NSiteAddress.alias(url) != nil, let resolveLocal else {
@@ -402,6 +405,14 @@ final class BrowserModel {
             resolveLocal(url)
             return true
         }
+        #if os(iOS)
+        if tab.privateViewer != nil {
+            guard let url = BrowserURLPolicy.typedAddress(text) else { tab.refusal = NSiteAddress.recovery; return false }
+            open(url)
+            return true
+        }
+        #endif
+        #if os(macOS)
         if tab.viewer != nil || tab.privateViewer != nil {
             guard let url = BrowserURLPolicy.typedAddress(text) else { tab.refusal = NSiteAddress.recovery; return false }
             open(url)
@@ -434,9 +445,10 @@ final class BrowserModel {
     /// Links tapped in Ambulando (messages, documents, the Toolbox): HTTPS opens a tab; other apps' schemes and
     /// anything else go to iOS as before.
     func handleLink(_ url: URL) -> OpenURLAction.Result {
-        #if os(macOS)
-        if NSiteAddress.alias(url) != nil { resolveLocal?(url); return .handled }
-        #endif
+        if NSiteAddress.reserved(url) {
+            if NSiteAddress.alias(url) != nil { resolveLocal?(url) }
+            return .handled
+        }
         switch BrowserURLPolicy.decide(url, mainFrame: true) {
         case .load: open(url)
         case .external: return .systemAction
@@ -677,6 +689,15 @@ final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard let url = action.request.url else { return .cancel }
         #if os(macOS)
         if model?.reservedFilterReady != true { return .cancel }
+        if NSiteAddress.reserved(url) {
+            if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+               action.targetFrame?.isMainFrame != false, NSiteAddress.alias(url) != nil {
+                model?.resolveLocal?(url)
+            }
+            return .cancel
+        }
+        #else
+        // Private aliases never resolve on the web.
         if NSiteAddress.reserved(url) {
             if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
                action.targetFrame?.isMainFrame != false, NSiteAddress.alias(url) != nil {

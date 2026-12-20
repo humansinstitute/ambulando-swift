@@ -276,6 +276,9 @@ struct FileDetailView: View {
                             .disabled(!model.isUnlocked).accessibilityIdentifier("file.download")
                         if !model.isUnlocked { Text("Unlock to download.").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground) }
                     }
+                    #if os(iOS) && !GRANDPARENT_CHAT
+                    NSiteFileActions(file: file).appRowTextSize()
+                    #endif
                     if let savedDownload {
                         #if os(macOS)
                         Text("Saved \(savedDownload.lastPathComponent) to Downloads.").accessibilityIdentifier("file.saved")

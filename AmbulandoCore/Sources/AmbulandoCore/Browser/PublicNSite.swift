@@ -1,8 +1,12 @@
-#if os(macOS)
 import Foundation
 
+/// Reserved `*.ambulando` addresses never resolve on the web. They open only local installations.
 public enum NSiteAddress {
+    #if os(macOS)
     public static let recovery = "This address stays on this Mac. Open Apps → Manage apps → Add public site to verify its signed manifest."
+    #else
+    public static let recovery = "This address opens only a private app installed from its File in this workspace."
+    #endif
 
     public static func reserved(_ url: URL) -> Bool {
         guard let host = url.host(percentEncoded: false)?.lowercased() else { return false }
@@ -25,6 +29,8 @@ public enum NSiteAddress {
         label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
     }
 }
+
+#if os(macOS)
 
 public enum NSiteFailure: Error { case invalid, stale, unavailable }
 

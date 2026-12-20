@@ -149,6 +149,9 @@ enum MacThreadRegression {
             if PrivateSiteFixture.enabled {
                 try await privateSiteCheck(window, model: model); fflush(stdout); exit(0)
             }
+            if NSiteInstallFixture.enabled {
+                try await nsiteInstallCheck(window, model: model); fflush(stdout); exit(0)
+            }
             if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacAppsHubCheck") {
                 try await appsHubCheck(window, model: model); fflush(stdout); exit(0)
             }

@@ -129,7 +129,6 @@ enum MusterRelease {
         if configure == nil { start() }
     }
 
-    #if os(iOS)
     private var pendingCommit: CheckedContinuation<Void, Error>?
 
     func startAndWaitForCommit() async throws {
@@ -144,6 +143,9 @@ enum MusterRelease {
         }
     }
 
+    /// Abandon a staged start, for example when consent is cancelled.
+    func cancelCommit() { failCommit() }
+
     private func failCommit() {
         guard let pendingCommit else { return }
         self.pendingCommit = nil
@@ -156,16 +158,13 @@ enum MusterRelease {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failCommit() }
-    #endif
 
     func start() { web.loadHTMLString(html, baseURL: origin) }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView.url == origin else { return }
-        #if os(iOS)
         pendingCommit?.resume()
         pendingCommit = nil
-        #endif
         committed?()
     }
 

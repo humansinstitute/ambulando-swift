@@ -70,6 +70,9 @@ struct WorkspaceShell: View {
         .fullScreenCover(isPresented: Binding(get: { model.browser.presented && model.focusedThread == nil }, set: { model.browser.presented = $0 })) {
             BrowserView().environment(model)
         }
+        #if !GRANDPARENT_CHAT
+        .nsiteSheets(model)
+        #endif
         // Record mentions in messages and documents open the record in its section and follow its context.
         .environment(\.openMention, OpenMentionAction { kind, id in model.openRecord(kind: kind, id: id) })
         .onAppear {

@@ -692,6 +692,9 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
             }
             if let handled = try administration.handle(request) { return handled }
         }
+        #if DEBUG && !GRANDPARENT_CHAT
+        if let handled = try NSiteInstallFixture.handle(request) { return handled }
+        #endif
         if let handled = try runtimeNapplet.handle(request,actor:actorNpub) { return handled }
         if let handled = try genericNapplet.handle(request,actor:actorNpub) { return handled }
         if NappletTrustFixture.enabled, let handled = try trustNapplet.handle(request, actor: actorNpub) { return handled }

@@ -38,6 +38,11 @@ struct RootView: View {
             if model.fixture != nil, ProcessInfo.processInfo.arguments.contains("-AmbulandoRichMessageLayoutFixture") {
                 RichMessageLayoutFixture()
             }
+            #if os(iOS) && !GRANDPARENT_CHAT
+            if model.fixture != nil, PhoneNSiteInstallCheck.enabled {
+                Color.clear.allowsHitTesting(false).task { PhoneNSiteInstallCheck.start(model) }
+            }
+            #endif
             #endif
         }
         .imageLightboxHost()

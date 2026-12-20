@@ -36,8 +36,9 @@ edits, archives and removals, take precedence. Workspace offers stay in discover
 On Mac, private installations and the owner's saved download links appear in
 the same grid, search and Active or Archived counts. Their listing edits stay in
 the local account and workspace catalog. Open a saved link to review it before
-trusting the package. For a new private NSite, open its ZIP in Files and choose
-**Review NSite**. No private package or permissions move into the Apps library.
+trusting the package. For a new private NSite, open its `.nsite` File and choose
+**Install NSite** (see [Installed private NSites](#installed-private-nsites-mac-397-iphone-135)).
+No private package or permissions move into the Apps library.
 
 On Mac, a personal File card for the exact source File of an active private
 app uses the same launch checks as the private card. A saved download link
@@ -225,6 +226,60 @@ The check downloads public files and uses a disposable fixture workspace.
 InventoryJourneyTests models native approval decisions with test-only inputs.
 It does not implement production consent UI or a private backend contract.
 
+## Installed private NSites (Mac 397, iPhone 135)
+
+Name the package `app.nsite` (a ZIP with the format below; any MIME type,
+including `application/octet-stream`, or `application/vnd.ambulando.nsite+zip`).
+Open the File and choose **Install NSite**. Opening the preview never
+downloads. A `.zip` File that is a valid NSite package still offers
+**Review NSite**. Ordinary ZIP Files keep their normal actions and are refused
+as packages.
+
+The review downloads fresh bytes, verifies them against the File row
+(workspace, channel, revision, object, size and SHA-256) and shows the alias,
+revision and network profile. **Trust and install** rechecks the File, opens
+the new viewer and waits for its page to commit before saving the
+installation. With **Show in Apps** on, the first install adds one personal
+File card (`file:<workspace>/<file>`) showing the app name. Installing again
+never adds a duplicate and restores a removed card.
+
+Installed bytes and a JSON index live on the device under
+`Application Support/<bundle>/PrivateNSites/<boundary>/`, keyed by server,
+account and workspace. The File card, `tracker.ambulando` and, on Mac, the
+install mention open that verified copy without a prompt or network request. Launch
+refuses a copy whose local File row is archived, deleted or moved, and refuses
+a corrupt copy and offers **Repair**. Another File cannot take an installed
+alias. An alias with no installation in the current workspace shows a notice
+and never falls back to the web.
+
+Opening Apps or an app starts a throttled, targeted File check in the
+background. A newer revision shows **Update available vN** on the card and
+**Update to vN…** in its menu. The installed revision stays open. An update
+needs consent and is refused for an older revision, a different digest at the
+same revision, a changed alias or a different workspace, channel or File.
+The previous installation stays in place until the new viewer commits; stale
+tabs are then replaced. Storage profile and saved data carry over. Key
+approvals are tied to the revision and digest and must be granted again.
+A 403, 404 or 410 from the File, or an archived source, revokes the
+installation: open tabs close and local bytes are removed. The card stays.
+Offline errors change nothing.
+
+The card menu offers Open, Check for update or Update, **Open source File**,
+**App info and permissions** (with revoke) and **Uninstall**, which keeps
+the card and browser data. Mac installations saved by earlier builds move to
+the new store on first load, after their bytes verify. They keep the same id,
+WebKit profile and approvals. Entries that cannot be verified stay in place.
+Encrypted workspaces install from Files but skip discovery rows.
+
+Validation: `swift test` in `AmbulandoCore` (`NSiteInstallationTests`,
+`PersonalAppsStoreTests`), then the Test app with fixture archives in
+`AMBULANDO_NSITE_DIR`: Mac `-AmbulandoFixtureReset -AmbulandoUITestFixture
+-AmbulandoMacThreadRegression -AmbulandoMacNSiteInstallCheck` and iPhone
+simulator `-AmbulandoUITestFixture -AmbulandoFixtureReset
+-AmbulandoPhoneNSiteInstallCheck` (`SIMCTL_CHILD_AMBULANDO_NSITE_DIR`).
+Sign simulator builds ad hoc: unsigned builds lack keychain access and
+downloads fail closed with `checking`.
+
 ## Private NStack NSites on Mac
 
 Create a ZIP containing exactly two root files, a self-contained UTF-8
@@ -257,7 +312,7 @@ origins. This verifies bytes against the authorized File. It does not certify
 the publisher or the safety of JavaScript. Review the source before approving.
 
 Apps, the install mention and the bare or HTTPS alias reopen one resizable
-Browser tab after a fresh authorization check. Launch requires connectivity.
+Browser tab from the verified local copy, without a network wait (Mac 397).
 A changed release requires fresh consent. Keep the File ID and alias stable
 across updates to retain local data. Different Files cannot claim the same
 installed private alias. Accounts, workspaces and Files have separate
@@ -270,7 +325,7 @@ not redirect a private alias to a public app.
 
 ### Personal links across devices (Mac build 368)
 
-Open a ZIP File in a chat preview or Files and select **Review NSite**.
+Open a `.nsite` File and select **Install NSite**, or a ZIP File and select **Review NSite**.
 For a local installation use **Review NSite update**. Review checks the current
 File and package before showing **Trust and install** or **Trust and update**.
 A ZIP extension alone never establishes trust. Ordinary download and reference
@@ -352,7 +407,9 @@ approvals** also closes the tab and cancels outstanding transfers. It cannot
 undo a write already received by the server.
 The verified package supplies the displayed title and optional PNG after launch.
 
-To reload a private app on iPhone, go to **Apps → Private apps** and tap
+From iPhone 135, **Apps → Available private apps** lists discovered apps not
+yet installed; installed ones become File cards (see above). Earlier builds:
+to reload a private app on iPhone, go to **Apps → Private apps** and tap
 **… → Update to latest** beside the app, including Tracker. The row shows
 the last opened revision. Update downloads the current authorized package
 again even if that revision is unchanged. Review the verified revision and
