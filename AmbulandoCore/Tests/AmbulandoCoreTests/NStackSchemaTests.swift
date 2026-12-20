@@ -336,3 +336,60 @@ extension NStackSchemaTests {
     }
 }
 #endif
+
+#if os(macOS)
+extension NStackSchemaTests {
+    /// Storage 7 stops hosts still pinned to storage 6, so the owner can approve it only once every live machine reported models.
+    func testAgentsStorageIsApprovedOnlyWhenEveryLiveMachineReportedModels() async throws {
+        let workspace = Fixtures.workspaceId
+        let key = String(repeating: "5", count: 64)
+        let npub = NostrKeys.npub(publicKeyHex: key)!
+        func device(_ id: String, revoked: Bool, reported: String?) -> [String: Any] {
+            var row: [String: Any] = ["binding_id": id, "executor_id": id, "device_suite": "nostr-v1", "name": "Mini",
+                                      "public_key": key, "signer_npub": npub, "verified_fingerprint": SHA256Hex.of(Data(hex: key)!),
+                                      "revoked": revoked, "group_ids": [String]()]
+            if let reported { row["model_ids"] = ["pi"]; row["models_reported_at"] = reported }
+            return row
+        }
+        for (devices, ready) in [
+            ([device(UUID().uuidString.lowercased(), revoked: false, reported: nil)], false),
+            ([device(UUID().uuidString.lowercased(), revoked: false, reported: "2026-12-20T00:00:00.000Z"),
+              device(UUID().uuidString.lowercased(), revoked: true, reported: nil)], true),
+        ] {
+            final class Count: @unchecked Sendable { let lock = NSLock(); var n = 0 }
+            let manifestWrites = Count()
+            let list = try JSONSerialization.data(withJSONObject: ["devices": devices])
+            let transport = StubTransport { request in
+                _ = try decodeAuthorization(request)
+                let url = try XCTUnwrap(request.url)
+                if url.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
+                if url.path.hasSuffix("/encryption/state") { return (200, ["workspace_id": workspace, "mode": "standard"]) }
+                if url.path.hasSuffix("/execution/devices") { return (200, try JSONSerialization.jsonObject(with: list)) }
+                if url.path.contains("/manifest") { manifestWrites.lock.withLock { manifestWrites.n += 1 }; return (500, ["code": "stop"]) }
+                let p = try XCTUnwrap(RoutinesSchema.profile)
+                let tables: [[String: Any]] = p.manifest["tables"]!.fields!.keys.map { ["name": $0, "binding": ["state": "active", "verified": true] as [String: Any]] }
+                return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "ready": true, "manifest_version": 6, "manifest_sha256": p.sha256,
+                              "storage_manifest_version": 6, "storage_manifest_sha256": p.sha256, "tables": tables,
+                              "features": ["channel_approval_v1", "atomic_batch"],
+                              "read_profile": ["version": 6, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()] as [String: Any]])
+            }
+            let directory = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let connection = ConnectionRecord(origin: try TowerOrigin("https://fixture.example"), signerNpub: TestKeys.npub, towerNpub: nil)
+            let record = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(workspace, label: "Fixture")))
+            let runtime = try await TypedInboxRuntime.make(boundary: WorkspaceBoundary(connection: connection, workspace: record),
+                store: LocalStore(directory: directory), signer: makeIdentity(), transport: transport,
+                engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
+            let entry = try XCTUnwrap(snapshot(.installed(RoutinesSchema.storage)).pending.first)
+            XCTAssertEqual(entry.kind, .agents)
+            do {
+                try await runtime.approveSchema(entry)
+                XCTFail("the stub refuses staging")
+            } catch let failure as RoutinesSchema.Failure {
+                XCTAssertEqual(failure.code == "machines_not_ready", !ready)
+            }
+            XCTAssertEqual(manifestWrites.lock.withLock { manifestWrites.n } > 0, ready, ready ? "staging proceeds" : "nothing is staged")
+        }
+    }
+}
+#endif

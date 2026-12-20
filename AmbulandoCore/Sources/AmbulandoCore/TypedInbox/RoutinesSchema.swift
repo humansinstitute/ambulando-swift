@@ -27,7 +27,12 @@ enum RoutinesSchema {
 
     struct Failure: LocalizedError {
         let code: String
-        var errorDescription: String? { "Routines approval was not confirmed (\(code)). Check the installed version before retrying." }
+        var errorDescription: String? {
+            if code == "machines_not_ready" {
+                return "Update the Ambulando agent host on every enrolled machine first. Storage 7 can be installed once each one has reported its models."
+            }
+            return "Routines approval was not confirmed (\(code)). Check the installed version before retrying."
+        }
     }
 
     /// Stages exactly `candidate` over exactly its reviewed base (`prior`), approves that checksum and reads it back.

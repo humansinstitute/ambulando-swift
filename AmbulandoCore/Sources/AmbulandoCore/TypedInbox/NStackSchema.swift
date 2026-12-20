@@ -198,6 +198,12 @@ extension TypedInboxRuntime {
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
         case .agents:
             guard profile == AgentsSchema.profile, let prior = RoutinesSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
+            // Installing storage 7 stops every host still pinned to storage 6, so it is offered only once every live machine in
+            // the workspace's device directory has reported model IDs, which only the storage 6+7 host release does.
+            let devices = try await routineDevices(.list)
+            guard AgentDefinitions.activationReady(devices.map { (revoked: $0.revoked, modelsReportedAt: $0.modelsReportedAt) }) else {
+                throw RoutinesSchema.Failure(code: "machines_not_ready")
+            }
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)

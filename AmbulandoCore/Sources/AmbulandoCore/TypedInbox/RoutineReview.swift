@@ -201,6 +201,10 @@
     public let id, name, fingerprint, npub: String
     public let groups: Set<String>
     public let revoked: Bool
+    /// The installation's latest machine-signed usable model identifiers and their server time; nil until it reports
+    /// (only a host that accepts storage 6 and 7 does) and for revoked machines.
+    public let modelIds: [String]?
+    public let modelsReportedAt: String?
 
     init(_ row: CoreJSON) throws {
       guard let id = row["binding_id"]?.text, UUID(uuidString: id)?.uuidString.lowercased() == id,
@@ -219,6 +223,9 @@
       self.fingerprint = digest
       self.revoked = revoked
       groups = Set(values.compactMap(\.text))
+      let ids = row["model_ids"]?.values?.compactMap(\.text)
+      modelIds = ids?.count == row["model_ids"]?.values?.count ? ids : nil
+      modelsReportedAt = modelIds == nil ? nil : row["models_reported_at"]?.text.flatMap { $0.isEmpty ? nil : $0 }
     }
   }
 
