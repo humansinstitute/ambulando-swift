@@ -104,7 +104,8 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
             if rest.count == 4 { return ["devices", "routine_decisions", "routines", "routine_versions"].contains(rest[1]) }
             return rest.count == 6 && rest[1] == "artifact_refs" && rest[4] == "objects" && UUID(uuidString: rest[5]) != nil
         }
-        guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil || TypedInboxTables.names.contains(rest[1]) || ChiefOfStaffTables.names.contains(rest[1]) else { return false }
+        guard rest.count >= 3, rest[0] == "tables", AppDataFamily.forTable(rest[1]) != nil || TypedInboxTables.names.contains(rest[1]) || ChiefOfStaffTables.names.contains(rest[1])
+                || AgentsSchema.tables.contains(rest[1]) else { return false }
         if rest.count == 3 { return rest[2] == "query" }
         return rest.count == 4 && rest[2] == "rows" && AppDataTransport.isSafeToken(rest[3])
     }
