@@ -76,7 +76,7 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         do { _ = try await registry.provision(request(definition, home: other)); XCTFail("rebinding must fail") } catch {}
 
         let unknown = RemoteProvisionRequest(definitionId: "22222222-2222-4333-8444-555555555555", name: "Other",
-                                             home: try home(), template: AgentTemplateReference(name: "ambulando-agent-home", version: 99))
+                                             home: try home(), template: AgentTemplateReference(name: "ambulando-agent", version: "99"))
         do { _ = try await registry.provision(unknown); XCTFail("unsupported template must fail") } catch {}
         do { _ = try await registry.provision(request("NOT-A-UUID", home: try home())); XCTFail("invalid id must fail") } catch {}
         // A local agent with the same name blocks a remote one rather than merging with it.
@@ -131,24 +131,67 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         XCTAssertThrowsError(try AgentHomeWorkspace(origin: "https://x.example.invalid", workspaceId: "2e5caefd-dd65-45d2-b747-ee874e8e5fc9", appNpub: "npub1bad"))
     }
 
-    func testPermissionExpansionNeedsOwnerAuthority() {
-        let base = FolderGrant(path: "/Users/test/agent", mode: .readWrite)
-        let docs = FolderGrant(path: "/Users/test/docs", mode: .readOnly)
-        let current = PortableAgentPermissions(internet: .hours24, folders: [base, docs])
-        func widens(_ internet: InternetPermissionMode, _ folders: [FolderGrant]) -> Bool {
-            PermissionExpansion.widens(from: current, to: PortableAgentPermissions(internet: internet, folders: folders))
-        }
-        XCTAssertFalse(widens(.hours24, [base, docs]), "unchanged")
-        XCTAssertFalse(widens(.off, [base]), "narrowing")
-        XCTAssertFalse(widens(.hours24, [FolderGrant(path: "/Users/test/agent/sub", mode: .readOnly)]), "child of a read-write grant")
-        XCTAssertFalse(widens(.hours24, [FolderGrant(path: "/Users/test/docs/a", mode: .readOnly)]), "child of a read-only grant, same mode")
-        XCTAssertTrue(widens(.days7, [base]), "longer internet")
-        XCTAssertTrue(widens(.always, []), "permanent internet")
-        XCTAssertTrue(widens(.hours24, [FolderGrant(path: "/Users/test/docs", mode: .readWrite)]), "read-only to read-write")
-        XCTAssertTrue(widens(.hours24, [FolderGrant(path: "/Users/test", mode: .readOnly)]), "parent folder")
-        XCTAssertTrue(widens(.hours24, [FolderGrant(path: "/Users/test/agent-other", mode: .readOnly)]), "sibling sharing a prefix")
-        // Renewing an expired grant compares against the effective state (off), so it is a widening.
-        let expired = PortableAgentPermissions(internet: .off, folders: [base])
-        XCTAssertTrue(PermissionExpansion.widens(from: expired, to: PortableAgentPermissions(internet: .hours24, folders: [base])))
+    func testAdoptingAnExistingAgentKeepsItsIdentityAndMakesProvisioningResolveToIt() async throws {
+        let root = try tempDir("adopt")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("agents"),
+                                              secretStore: InMemorySecretStore(), deviceName: "Mac mini")
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let existing = try await registry.create(name: "Socrates")
+        let homeWorkspace = try home()
+        let definition = "77777777-2222-4333-8444-555555555555"
+        do { _ = try await registry.adopt(agentId: existing.id, definitionId: definition, home: homeWorkspace); XCTFail("not enrolled") } catch {}
+        let engine = try await registry.engine(id: existing.id)
+        try engine.db.saveBinding(WorkspaceEnrollmentBinding(origin: "https://nstack.example.invalid", workspaceId: homeWorkspace.workspaceId,
+                                                             appNpub: appNpub, agentNpub: existing.agentNpub, trustedAuthors: [appNpub]))
+        _ = try await registry.adopt(agentId: existing.id, definitionId: definition, home: homeWorkspace)
+        let provisioned = try await registry.provision(request(definition, name: "Different", home: homeWorkspace))
+        XCTAssertEqual(provisioned.id, existing.id)
+        XCTAssertEqual(provisioned.agentNpub, existing.agentNpub)
+        let count = try await registry.list().count
+        XCTAssertEqual(count, 2, "no duplicate agent")
+        do { _ = try await registry.adopt(agentId: existing.id, definitionId: "88888888-2222-4333-8444-555555555555", home: homeWorkspace)
+             XCTFail("one definition per agent") } catch {}
+        let other = try await registry.create(name: "Plato")
+        do { _ = try await registry.adopt(agentId: other.id, definitionId: definition, home: homeWorkspace); XCTFail("definition reused") } catch {}
+        await registry.shutdownAll()
+    }
+
+    func testUsableModelsComeOnlyFromInstalledRunnersAndTheManagedCatalogue() {
+        XCTAssertEqual(MachineModels.usable(installed: [.codex, .claudeCode], piAvailable: true, catalogue: ["gpt-oss-120b", "bad id", "x:default", "gpt-oss-120b"]),
+                       ["claude_code:default", "codex:default", "gpt-oss-120b"])
+        XCTAssertEqual(MachineModels.usable(installed: [], piAvailable: false, catalogue: ["gpt-oss-120b"]), [], "no Pi runtime, no managed models")
+        XCTAssertEqual(MachineModels.usable(installed: [.claudeCode], piAvailable: true, catalogue: (0..<200).map { "m\($0)" }).count, 64)
+    }
+
+    func testModelReportIsMachineSignedOverTheExactIntent() throws {
+        let store = InMemorySecretStore()
+        let machine = try RoutineMachine(store: store)
+        let service = "npub1vf3h0rmlrr0x6pjc68jcrk5p2zsfzl3f9zwcppcdn8386npdlxgqmam99v"
+        let report = WorkspaceModelReport(origin: "https://nstack.example.invalid", service: service,
+                                          workspace: "2e5caefd-dd65-45d2-b747-ee874e8e5fc9", app: appNpub,
+                                          binding: "44444444-4444-4444-8444-444444444444", manifest: RoutineTool.digest, catalogue: [])
+        let request = try machine.modelRequest(report, modelIds: ["claude_code:default"])
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://nstack.example.invalid/api/v5/workspaces/2e5caefd-dd65-45d2-b747-ee874e8e5fc9/apps/\(appNpub)/execution/device")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any])
+        let intent = try XCTUnwrap(body["intent"] as? [String: Any])
+        XCTAssertEqual(intent["path"] as? String, "models")
+        XCTAssertEqual((intent["body"] as? [String: Any])?["model_ids"] as? [String], ["claude_code:default"])
+        XCTAssertEqual(intent["manifest_sha256"] as? String, RoutineTool.digest)
+        XCTAssertEqual((intent["nonce"] as? String)?.count, 64)
+        let proof = try JSONDecoder().decode(NostrEvent.self, from: JSONSerialization.data(withJSONObject: body["proof"]!))
+        XCTAssertEqual(proof.kind, 27236)
+        XCTAssertEqual(proof.pubkey, machine.publicKey)
+        XCTAssertTrue(NostrSerialization.verify(proof))
+        let canonical: [Any] = ["nstack.device.v1", service, report.workspace, appNpub, NostrKeys.npub(publicKeyHex: machine.publicKey)!, intent]
+        XCTAssertEqual(proof.content, SHA256Hex.of(Data(try routineJSON(canonical).utf8)))
+
+        let unknown = WorkspaceModelReport(origin: report.origin, service: service, workspace: report.workspace, app: appNpub,
+                                           binding: report.binding, manifest: String(repeating: "0", count: 64), catalogue: [])
+        XCTAssertThrowsError(try machine.modelRequest(unknown, modelIds: []), "unreviewed manifest")
+        XCTAssertThrowsError(try machine.modelRequest(report, modelIds: ["a", "a"]))
+        XCTAssertThrowsError(try machine.modelRequest(report, modelIds: ["has space"]))
     }
 }

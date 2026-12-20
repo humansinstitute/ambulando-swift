@@ -378,6 +378,15 @@ public actor LocalAgentRegistry {
         do { try persist() } catch { records[index] = previous; throw error }
     }
 
+    func bindRemote(agentId: String, _ binding: RemoteAgentBinding) throws {
+        guard let index = records.firstIndex(where: { $0.id == agentId }), records[index].remote == nil,
+              !records.contains(where: { $0.remote?.definitionId == binding.definitionId }) else {
+            throw LocalAgentError.message("Agent definition changed.")
+        }
+        records[index].remote = binding
+        do { try persist() } catch { records[index].remote = nil; throw error }
+    }
+
     private func persist() throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(records).write(to: registryURL, options: .atomic)

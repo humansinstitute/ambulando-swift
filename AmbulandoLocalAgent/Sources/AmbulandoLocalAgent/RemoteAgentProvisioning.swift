@@ -4,14 +4,15 @@ import Foundation
 /// and version; file contents stay on the machine and configuration updates never rewrite them.
 public struct AgentTemplateReference: Codable, Sendable, Equatable, Hashable {
     public let name: String
-    public let version: Int
+    public let version: String
 
-    public init(name: String, version: Int) {
+    public init(name: String, version: String) {
         self.name = name
         self.version = version
     }
 
-    public static let current = AgentTemplateReference(name: "ambulando-agent-home", version: 1)
+    /// Wire form `{"ref":"ambulando-agent","version":"1"}` in `ambulando.agent-edition.v1`.
+    public static let current = AgentTemplateReference(name: "ambulando-agent", version: "1")
     public static let supported: Set<AgentTemplateReference> = [current]
 }
 
@@ -91,6 +92,24 @@ extension LocalAgentRegistry {
                                                                                home: request.home, template: request.template))
     }
 
+    /// Migration of an agent that already exists on this machine: binds it to a new definition in a workspace it is already
+    /// enrolled in, so later provisioning for that definition resolves to it. No new identity, folder or file is created;
+    /// only portable settings are published by the caller. Each local agent can be bound to one definition.
+    public func adopt(agentId: String, definitionId: String, home: AgentHomeWorkspace) async throws -> RemoteAgentBinding {
+        guard isLowercaseUUID(definitionId), remoteRecord(definitionId: definitionId) == nil else {
+            throw LocalAgentError.message("This agent definition is already provisioned on this device.")
+        }
+        guard let record = record(id: agentId), record.remote == nil else {
+            throw LocalAgentError.message("This agent is already managed from a workspace.")
+        }
+        guard try engine(id: agentId).db.listBindings().contains(where: { home.matches($0) }) else {
+            throw LocalAgentError.message("Enrol the agent in that workspace before managing it there.")
+        }
+        let binding = RemoteAgentBinding(definitionId: definitionId, home: home, template: .current)
+        try bindRemote(agentId: agentId, binding)
+        return binding
+    }
+
     /// The local agent created for a remote definition, if any.
     public func remoteAgent(definitionId: String) -> (id: String, binding: RemoteAgentBinding)? {
         guard let record = remoteRecord(definitionId: definitionId), let binding = record.remote else { return nil }
@@ -110,44 +129,5 @@ extension LocalAgentRegistry {
         binding.home = home
         try updateRemote(agentId: agentId, binding)
         return binding
-    }
-}
-
-/// Portable settings carried by a definition revision. Purpose, personality, AGENTS.md, memory, keys and credentials never appear.
-public struct PortableAgentPermissions: Sendable, Equatable {
-    public var internet: InternetPermissionMode
-    public var folders: [FolderGrant]
-
-    public init(internet: InternetPermissionMode, folders: [FolderGrant]) {
-        self.internet = internet
-        self.folders = folders
-    }
-}
-
-/// Decides whether moving from the agent's effective permissions to a requested set widens filesystem or internet access.
-/// Widening needs explicit owner authority; generic editor rights (including a delegated Chief of Staff) may keep or narrow.
-public enum PermissionExpansion {
-    /// Requested folders are covered when an effective grant at the same or a parent path allows at least the requested mode.
-    public static func widens(from current: PortableAgentPermissions, to requested: PortableAgentPermissions) -> Bool {
-        internetRank(requested.internet) > internetRank(current.internet)
-            || requested.folders.contains { folder in
-                !current.folders.contains { covers($0, folder) }
-            }
-    }
-
-    /// `current` must be the effective mode now: an expired or revoked grant counts as `off`, so renewing it is a widening.
-    static func internetRank(_ mode: InternetPermissionMode) -> Int {
-        switch mode {
-        case .off: 0
-        case .hours24: 1
-        case .days7: 2
-        case .always: 3
-        }
-    }
-
-    static func covers(_ grant: FolderGrant, _ requested: FolderGrant) -> Bool {
-        let parent = grant.canonicalPath, child = requested.canonicalPath
-        guard child == parent || child.hasPrefix(parent.hasSuffix("/") ? parent : parent + "/") else { return false }
-        return grant.mode == .readWrite || requested.mode == .readOnly
     }
 }

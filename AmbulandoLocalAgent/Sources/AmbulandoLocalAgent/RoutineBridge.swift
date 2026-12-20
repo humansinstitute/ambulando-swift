@@ -103,6 +103,7 @@ struct RoutineFrame: Codable {
     var missingKey: Bool?
     var revokedFingerprint: String?
     var workspaceEnrollment: WorkspaceDeviceEnrollment?
+    var modelReport: WorkspaceModelReport?
     var enrollment: RoutineEnrollment?
     var request: RoutineLaunch?
     var intent: [String: String]?
@@ -233,6 +234,7 @@ extension LocalAgentRegistry {
             if let revoked = frame.revokedFingerprint {
                 return Data(try RoutineMachine.replaceMissing(in: secretStore, revoked: revoked).fingerprint.utf8)
             }
+            if let report = frame.modelReport { return try await reportModels(report) }
             let machine = try RoutineMachine(store: secretStore)
             if frame.fingerprintOnly == true { return Data(machine.fingerprint.utf8) }
             if let request = frame.workspaceEnrollment { return try machine.enrollWorkspace(request) }

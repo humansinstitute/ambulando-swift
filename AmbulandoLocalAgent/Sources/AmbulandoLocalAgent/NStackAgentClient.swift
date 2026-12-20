@@ -894,7 +894,7 @@ extension NStackAgentClient {
         else { throw RoutineError.unsupportedAuthority }
     }
 
-    private func deviceExchange(_ request: URLRequest, current: @Sendable () throws -> Bool) async throws -> Data {
+    func deviceExchange(_ request: URLRequest, current: @Sendable () throws -> Bool) async throws -> Data {
         try Task.checkCancellation()
         guard try current() else { throw RoutineError.unsupportedAuthority }
         let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())

@@ -6,6 +6,9 @@ enum RoutineTool: String, CaseIterable {
     case propose = "routine_propose"
 
     static let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
+    /// Reviewed Ambulando manifests this host may name in device-signed requests. A successor is added only with its
+    /// reviewed canonical digest; v6 stays accepted.
+    static let acceptedDigests: Set<String> = [digest]
 
     static func verifyProfile(_ profile: RoutineObject) throws {
         guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",

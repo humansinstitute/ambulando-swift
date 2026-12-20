@@ -794,16 +794,17 @@ extension RoutineMachine {
     }
 
     func workspaceRequest(origin: String, service: String, workspace: String, app: String,
-                          binding: String, path: String, body: RoutineObject) throws -> URLRequest {
+                          binding: String, path: String, body: RoutineObject,
+                          manifest: String = RoutineTool.digest) throws -> URLRequest {
         guard let originURL = URL(string: origin), originURL.scheme == "https",
               try AgentSigningPolicy.normalizedOrigin(originURL) == origin,
               [service, app].allSatisfy(NostrKeys.isValidNpub),
-              [workspace, binding].allSatisfy(isLowercaseUUID)
+              [workspace, binding].allSatisfy(isLowercaseUUID), RoutineTool.acceptedDigests.contains(manifest)
         else { throw RoutineError.unsupportedAuthority }
         let base = originURL.appendingPathComponent("api/v5/workspaces/\(workspace)/apps/\(app)/execution")
         let nonce = try LocalAgentIdentity.randomNonceHex() + LocalAgentIdentity.randomNonceHex()
         let intent: RoutineObject = ["binding_id": binding, "path": path, "body": body,
-                                     "manifest_sha256": RoutineTool.digest, "nonce": nonce]
+                                     "manifest_sha256": manifest, "nonce": nonce]
         let proof = try signedProof(service: service, workspace: workspace, app: app,
                                     signer: identity.npub, intent: intent, timestamp: Int64(Date().timeIntervalSince1970), wrapper: true)
         var request = URLRequest(url: base.appendingPathComponent("device"))
