@@ -1905,7 +1905,7 @@ enum MacRoutineExecution {
     else { throw FreshCoreError("workspace_unavailable") }
     let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous,
       prepareLocal: testRun ? localCheck(target, model, allowRequest: true) : nil, validate: validator)
-    if assigning { return Data() }
+    if assigning { await MacRemoteAgentEditorConsent.afterAssign(proposal, target: target); return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
     let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
     let local: String?

@@ -449,6 +449,7 @@ extension AgentsView {
                         if accountReady || sample {
                             MacLocalAgentsSection(query: query, selected: selection, select: select, showsRows: false)
                         }
+                        if !sample { MacRemoteAgentsSection() }
                         if ui.accountAgents.unavailable && accountReady {
                             Text("Sync unavailable. Saved changes stay on this Mac until reconnection.")
                                 .font(.amb(.caption)).foregroundStyle(.secondary)
