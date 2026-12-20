@@ -72,6 +72,23 @@ final class AppDataFileInboxTests: XCTestCase {
         XCTAssertEqual(states.map(\.resourceId), [recent], "the newest eligible file within the limit; a file outside the window has no card")
     }
 
+    func testMarkAllUsesTheCapturedFileVersionInThePersonalPartition() async throws {
+        let w = try await world()
+        let id = H.uuid(8090)
+        try await seedFile(w, id)
+        let states = try await w.winnsStore.reader.viewStates(workspaceId: w.winnsWorkspace.id)
+        let snapshot = DeckInboxSnapshot(viewStates: Dictionary(uniqueKeysWithValues: states.map { ($0.id, $0) }))
+        try await seedFile(w, id, activity: 15)
+        let result = try await w.winnsSender.markAllDeckRead(snapshot: snapshot, channelId: Fixtures.channel1,
+                                                           connection: w.winnsConnection, workspace: w.winnsWorkspace)
+        XCTAssertEqual(result.total, 1)
+        XCTAssertTrue(result.failures.isEmpty, "\(result.failures)")
+        XCTAssertEqual(w.winns.rowsOf(files).first?["viewed_activity_version"] as? String, "12")
+        XCTAssertTrue(w.winns.rowsOf(table).isEmpty)
+        let saved = try await w.winnsStore.reader.viewState(workspaceId: w.winnsWorkspace.id, type: .file, id: id)
+        XCTAssertEqual(saved?.unread, true)
+    }
+
     func testAFileCommandWritesTheFilePartitionAtTheRenderedActivityAndNeverTheLegacyTable() async throws {
         let w = try await world()
         let f = H.uuid(8005)

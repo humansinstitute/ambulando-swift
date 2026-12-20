@@ -16,6 +16,14 @@ Both share `MacUnifiedDeckView`, `DeckInboxLoader`, and `DeckActivity` (`SyncEng
 - **Workspace Deck (`context == .home`):** greeting and date, one prominent raised **Daily briefing** card (author identity, generation time, discreet `Only you` privacy indicator, Perth calendar history, refresh, collapse, and unchanged fail-closed ACL / offline cache / workspace isolation), chronological **Latest updates** (`All` / `Unread` / `Mine`, type & timeframe popover, search, flat hairline rows, hover/keyboard/VoiceOver `Done` / `Pin` / `Mark unread`, quiet empty state), and supporting column (**Goals** with focus ordering, progress dots, readable counts and overdue highlight; **Pinned**; **In progress**).
 - **Channel / Scope Deck (`context != .home`):** omits greeting, personal briefing, and workspace goals; shows inline channel search, type/timeframe filter popover, `All` / `Unread` / `Mine`, `+ New thread`, channel-scoped activity rows, **Pinned here**, and channel-scoped **In progress**.
 
+## Mark all as read
+
+On Mac, open the ellipsis menu beside the activity controls and choose **Mark all as read**. On Home this covers the current workspace. On a channel Deck it covers only that channel, including when **Unread** is selected. Search, type, time and page filters do not narrow the action.
+
+The menu captures the current viewer’s synced read positions for chats, tasks, documents and files, including records whose cards have never loaded. It excludes private Inbox channels. Each queued write uses the captured activity version so a newer update stays unread. A record without a synced read position must sync before the action can cover it. Read changes leave task status, dismissals and notification settings alone.
+
+Confirmed changes update SQLite and the observed Deck and sidebar. The menu reports unconfirmed writes and requests an Inbox refresh. After reconnecting, retry the action if unread items remain.
+
 ## Strictly `in_progress` work summary and scoped Kanban
 
 `DeckActivity.inProgressTasks(_:context:limit:)` counts **strictly `state == "in_progress"`** tasks only (excluding `ready`, `review`, `today`, `done`, `backlog`, and `archived`), independently of the 5-day activity filter. It orders by most recent meaningful activity (task update, comment, or live linked agent activity), caps visible rows at **5**, displays the total count in the heading, and distinguishes live agent work from plain status. **View all →** (`AppModel.openTasksBoard(in:)`) opens `TasksView` in Kanban board mode scoped to the matching workspace, scope, or channel.

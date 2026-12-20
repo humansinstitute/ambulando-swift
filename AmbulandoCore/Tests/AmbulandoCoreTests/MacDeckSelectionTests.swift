@@ -10,6 +10,52 @@ final class MacDeckSelectionTests: XCTestCase {
               workingUntil: nil, taskState: kind == .task ? "new" : nil, searchText: "")
     }
 
+    func testMarkAllUsesUnloadedCursorsAndPreservesNewActivityAcrossRefresh() async throws {
+        let h = try await WorkHarness.make()
+        let task = UUID().uuidString.lowercased(), file = UUID().uuidString.lowercased()
+        let thread = UUID().uuidString.lowercased(), doc = UUID().uuidString.lowercased()
+        for (type, id) in [("task", task), ("file", file), ("thread", thread), ("document", doc)] {
+            h.work.seedViewState(type: type, resource: id, scope: Fixtures.scopeA,
+                                 channel: id == doc ? Fixtures.channel2 : Fixtures.channel1,
+                                 activity: 3, viewed: 1, attention: 3, inbox: true)
+        }
+        func refresh() async throws -> DeckInboxSnapshot {
+            await h.sync.refreshInbox(h.connection, h.workspace, force: true)
+            await h.engine.waitUntilIdle()
+            return try await DeckInboxLoader.load(store: h.store, workspaceId: h.workspace.id,
+                                                  context: .home, viewer: h.connection.signerNpub, origin: nil)
+        }
+        var before = try await refresh()
+        let foreign = ViewStateRecord(workspaceId: Fixtures.workspaceId2, resourceType: .task,
+                                      resourceId: UUID().uuidString.lowercased(), scopeId: Fixtures.scopeA,
+                                      channelId: Fixtures.channel1, activityVersion: 2, viewedActivityVersion: 0,
+                                      attentionActivityVersion: 2, rowVersion: 1, updatedAt: "")
+        before.viewStates[foreign.id] = foreign
+        XCTAssertTrue(before.items.isEmpty)
+        h.work.bumpActivity(type: "thread", resource: thread, activity: 4, attention: 4)
+        h.work.inject(.status(403, "forbidden"), matching: "/resource-view-states/task/" + task)
+        let channel = try await h.writes.markAllDeckRead(snapshot: before, channelId: Fixtures.channel1,
+                                                       connection: h.connection, workspace: h.workspace)
+        XCTAssertEqual(channel.total, 3)
+        XCTAssertEqual(Set(channel.failures.keys), ["task:" + task])
+        let after = try await refresh()
+        XCTAssertEqual(after.viewStates["thread:" + thread]?.viewedActivityVersion, 3)
+        XCTAssertEqual(after.viewStates["thread:" + thread]?.unread, true)
+        XCTAssertEqual(after.viewStates["task:" + task]?.unread, true)
+        XCTAssertEqual(after.viewStates["file:" + file]?.unread, false)
+        XCTAssertEqual(after.viewStates["document:" + doc]?.unread, true)
+        let remaining = try await h.store.reader.unreadChannelIds(workspaceId: h.workspace.id)
+        XCTAssertEqual(remaining, [Fixtures.channel1, Fixtures.channel2])
+        let workspace = try await h.writes.markAllDeckRead(snapshot: after, channelId: nil,
+                                                         connection: h.connection, workspace: h.workspace)
+        XCTAssertEqual(workspace.total, 3)
+        XCTAssertTrue(workspace.failures.isEmpty, "\(workspace.failures)")
+        let final = try await refresh()
+        let badges = try await h.store.reader.unreadChannelIds(workspaceId: h.workspace.id)
+        XCTAssertTrue(badges.isEmpty)
+        XCTAssertFalse(final.viewStates.values.contains(where: { $0.unread || $0.needsAttention }))
+    }
+
     func testToggleFilterRefreshCancelAndDoubleSubmit() {
         let rows = DeckActivity.Kind.allCases.map { row($0, "same") }
         var selection: MacDeckSelection? = .init()

@@ -41,30 +41,77 @@ public struct MacDeckSelection {
     }
 }
 
+private struct DeckTarget {
+    let id: String
+    let recordId: String
+    let kind: DeckActivity.Kind
+    let isUnread: Bool
+
+    init(_ item: DeckActivity.Item) {
+        id = item.id
+        recordId = item.recordId
+        kind = item.kind
+        isUnread = item.isUnread
+    }
+
+    init(_ state: ViewStateRecord) {
+        kind = switch state.resourceType {
+        case .thread: .chat
+        case .document: .document
+        case .task: .task
+        case .file: .file
+        }
+        recordId = state.resourceId
+        id = kind.rawValue + ":" + recordId
+        isUnread = state.unread || state.inboxMarkedUnread
+    }
+}
+
 extension WriteSender {
+    /// Snapshot contains every synced cursor, even for resources outside the
+    /// activity window or hydration limit. Never use the unversioned bulk POST.
+    public func markAllDeckRead(snapshot: DeckInboxSnapshot, channelId: String?,
+                                connection: ConnectionRecord, workspace: WorkspaceRecord) async throws -> (total: Int, failures: [String: String]) {
+        let channels = try await store.reader.channels(workspaceId: workspace.id)
+        let excluded = SidebarNavigation.typedInboxChannelIds(channels)
+        var states = [String: ViewStateRecord]()
+        var targets = [DeckTarget]()
+        for state in snapshot.viewStates.values {
+            guard state.workspaceId == workspace.id, channelId == nil || channelId == state.channelId,
+                  !excluded.contains(state.channelId ?? ""),
+                  state.unread || state.needsAttention || state.inboxMarkedUnread else { continue }
+            let target = DeckTarget(state)
+            states[target.id] = state
+            targets.append(target)
+        }
+        let failures = await submitDeckChanges(.read, rows: targets, states: states, history: true,
+                                               connection: connection, workspace: workspace)
+        return (targets.count, failures)
+    }
+
     /// Submit through the same durable queue as individual edits. A retired write alone
     /// isn't evidence of success (rejected inbox preferences are also retired).
     public func applyDeckAction(_ action: MacDeckSelection.Action, rows: [DeckActivity.Item],
                                 states: [String: ViewStateRecord], history: Bool,
                                 connection: ConnectionRecord, workspace: WorkspaceRecord) async -> [String: String] {
-        var failures = await submitDeckChanges(action, rows: rows, states: states, history: history,
+        var failures = await submitDeckChanges(action, rows: rows.map(DeckTarget.init), states: states, history: history,
                                                connection: connection, workspace: workspace)
         if action == .done {
             // Completed but unread tasks stay in Deck. Only mark confirmed tasks
             // read, through the activity version the viewer actually selected.
             let completed = rows.filter { $0.kind == .task && failures[$0.id] == nil && states[$0.id] != nil }
-            let readFailures = await submitDeckChanges(.read, rows: completed, states: states, history: history,
+            let readFailures = await submitDeckChanges(.read, rows: completed.map(DeckTarget.init), states: states, history: history,
                                                        connection: connection, workspace: workspace)
             for (id, reason) in readFailures { failures[id] = "Task completed. Mark read failed. " + reason }
         }
         return failures
     }
 
-    private func submitDeckChanges(_ action: MacDeckSelection.Action, rows: [DeckActivity.Item],
+    private func submitDeckChanges(_ action: MacDeckSelection.Action, rows: [DeckTarget],
                                    states: [String: ViewStateRecord], history: Bool,
                                    connection: ConnectionRecord, workspace: WorkspaceRecord) async -> [String: String] {
         var failures = [String: String]()
-        var pending = [String: (DeckActivity.Item, WriteItem)]()
+        var pending = [String: (DeckTarget, WriteItem)]()
         var seen = Set<String>()
         for row in rows where seen.insert(row.id).inserted {
             do {

@@ -10,6 +10,9 @@ final class TypedViewTower: @unchecked Sendable {
     var putCount: Int { lock.withLock { puts.count } }
 
     func handle(_ request: URLRequest) -> (Int, Any) {
+        if request.httpMethod == "GET", request.url?.lastPathComponent == "sync-encryption" {
+            return (200, ["enabled": false])
+        }
         guard let path = request.url?.path, path.contains("/resource-view-states") else { return (404, ["code": "not_found"]) }
         if request.httpMethod == "GET" { return (200, ["states": lock.withLock { states }, "has_more": false]) }
         lock.withLock { puts.append(path) }
@@ -86,7 +89,7 @@ struct AppDataWorld {
     func hostsSeen() -> Set<String> { Set(transport.recorded.compactMap { $0.url?.host }) }
     func homePaths() -> [String] { transport.recorded.filter { $0.url?.host == "tower.example" }.compactMap { $0.url?.path } }
     func winnsPaths() -> [String] { transport.recorded.filter { $0.url?.host == "winns.example" }.compactMap { $0.url?.path } }
-    func winnsTypedPaths() -> [String] { winnsPaths().filter { $0.hasPrefix("/api/v4/") } }
+    func winnsTypedPaths() -> [String] { winnsPaths().filter { $0.hasPrefix("/api/v4/") && !$0.hasSuffix("/sync-encryption") } }
     func winnsWrites() -> Int { winns.requestCount("POST") + winns.requestCount("PATCH") + winns.requestCount("DELETE") - winns.recorded.filter { $0.method == "POST" && ($0.path.hasSuffix("/query") || $0.path.hasSuffix("/sync")) }.count }
 }
 
@@ -433,9 +436,10 @@ final class AppDataWriteTests: XCTestCase {
         w.winns.external(table, id: key, data: H.viewData(H.task, viewed: "5"))
         let tower = w.winns
         // Another device reads further between this device's read and its write.
+        let transport = w.transport
         let racing = StubTransport { request in
             if request.httpMethod == "PATCH", tower.rowsOf("resource_view_states").first?["row_version"] as? String == "1" { tower.external("resource_view_states", id: key, data: ["viewed_activity_version": "25"]) }
-            return try tower.handle(request) ?? (404, ["code": "unavailable"])
+            return try transport.handlerResult(request)
         }
         try await w.queueMark(w.winnsStore, w.winnsConnection, w.winnsWorkspace, version: 20, id: "lower")
         let lower = WriteSender(store: w.winnsStore, engine: SyncEngine(), identity: w.identity, transport: racing, staging: w.root.appendingPathComponent("Staging"), appData: w.capabilities)

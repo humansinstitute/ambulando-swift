@@ -70,6 +70,7 @@ struct MacUnifiedDeckView: View {
     @State private var showDismissed = false
     @State private var undo: DeckActivity.Item?
     @State private var notice: String?
+    @State private var markingAll = false
     @State private var selection: MacDeckSelection?
     @State private var filterPopover = false
     @State private var searchExpanded = false
@@ -353,6 +354,7 @@ struct MacUnifiedDeckView: View {
 
     private var workspaceActivityTrailingButtons: some View {
         HStack(spacing: 4) {
+            readMenu
             Button { searchExpanded.toggle() } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13))
@@ -388,12 +390,59 @@ struct MacUnifiedDeckView: View {
         }()
         MacChannelToolbar(prompt: placeholder, search: deckSearch, identifier: "deck.inbox.search") {
             filterDropdownButton
+            if model.context.channelId != nil { readMenu }
             scopeSegmentControl
         } action: {
             Button { startNewThread() } label: { ChannelActionLabel(title: "New thread") }
                 .buttonStyle(.plain)
                 .accessibilityLabel(model.directMessageCreationScope == nil ? "New thread" : "New direct message")
                 .accessibilityIdentifier("deck.inbox.new")
+        }
+    }
+
+    private var readMenu: some View {
+        Menu {
+            Button("Mark all as read") { markAllRead() }
+        } label: {
+            Image(systemName: "ellipsis.circle").frame(width: 24, height: 28)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Activity options")
+        .accessibilityIdentifier("deck.activity.readMenu")
+        .help(isWorkspaceDeck ? "Workspace activity options" : "Channel activity options")
+        .disabled(markingAll || !snapshot.loaded || selection != nil)
+    }
+
+    private func markAllRead() {
+        guard !markingAll, model.store === store, model.isUnlocked, let connection = model.connection, let writes = model.writes,
+              model.selectedWorkspace?.id == workspace.id, model.selectedWorkspace?.appNpub == workspace.appNpub,
+              let boundary = model.selectedWorkspaceBoundary else {
+            model.notice = "Unlock this workspace to mark activity as read."
+            return
+        }
+        let context = model.context
+        guard context.isHome || context.channelId != nil,
+              startedKey == UnifiedDeckContextKey(workspaceId: workspace.id, context: context) else { return }
+        let captured = snapshot.value
+        markingAll = true
+        notice = "Marking activity as read…"
+        Task {
+            defer { markingAll = false }
+            let message: String
+            do {
+                let result = try await writes.markAllDeckRead(snapshot: captured, channelId: context.channelId,
+                                                            connection: connection, workspace: workspace)
+                if let reason = result.failures.values.sorted().first {
+                    message = "\(result.failures.count) of \(result.total) read changes unconfirmed. \(reason)"
+                } else {
+                    message = result.total == 0 ? "No unread activity synced yet." : "Marked \(result.total) as read."
+                }
+            } catch { message = error.localizedDescription }
+            guard model.selectedWorkspaceBoundary == boundary else { return }
+            model.openInbox(workspace, force: true)
+            if model.context == context { notice = message }
         }
     }
 
