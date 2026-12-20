@@ -3,6 +3,19 @@ import AmbulandoCore
 import AppKit
 import SwiftUI
 
+// Host the production menu contents inline so AX can press each action without NSMenu tracking.
+private struct AvatarFixture: View {
+    @State private var management: MacManagementRequest?
+    var openPreferences: () -> Void = {}
+
+    var body: some View {
+        VStack {
+            MacAvatarActions(openPreferences: openPreferences) { management = $0 }
+        }
+        .sheet(item: $management) { $0.view }
+    }
+}
+
 private struct SharingFixture: View {
     let choices: [MacRecipient]
     let changed: ([InitialChannelGrant]) -> Void
@@ -170,13 +183,11 @@ extension MacThreadRegression {
             hostWindow.setContentSize(NSSize(width: 520, height: 660))
             window = hostWindow
         } else {
-            hostWindow.contentView = NSHostingView(rootView: SettingsView().environment(model))
+            hostWindow.contentView = NSHostingView(rootView: AvatarFixture().environment(model))
             hostWindow.makeKeyAndOrderFront(nil)
             await settle(); await settle()
-            let settings = hostWindow
-            try press(settings, "settings.page.workspace"); await settle()
-            try press(settings, "settings.manageWorkspace"); await settle(); await settle()
-            guard let management = settings.attachedSheet else { throw Failure(description: "Workspace management sheet") }
+            try press(hostWindow, "avatar.manage"); await settle(); await settle()
+            guard let management = hostWindow.attachedSheet else { throw Failure(description: "Workspace management sheet") }
             try click(management, "admin.section.scopes"); await settle()
             try press(management, "admin.scope.\(FixtureTower.scopeAmbulando)"); await settle()
             try press(management, "admin.newChannel.\(FixtureTower.scopeAmbulando)"); await settle(); await settle()
@@ -326,20 +337,33 @@ extension MacThreadRegression {
             try snapshot(window, model: model, name: "mac-workspace-\(section.rawValue)-narrow")
             window.setContentSize(NSSize(width: 1100, height: 780))
         }
-        window.contentView = NSHostingView(rootView: SettingsView().environment(model))
-        window.setContentSize(NSSize(width: 900, height: 700)); window.makeKeyAndOrderFront(nil)
+        let preferences = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 900, height: 700),
+                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        preferences.isReleasedWhenClosed = false
+        preferences.contentView = NSHostingView(rootView: SettingsView().environment(model))
+        window.contentView = NSHostingView(rootView: AvatarFixture {
+            preferences.makeKeyAndOrderFront(nil)
+        }.environment(model))
+        window.makeKeyAndOrderFront(nil)
         await settle(); await settle()
-        let settings = window
-        try press(settings, "settings.page.workspace"); await settle()
-        try press(settings, "settings.manageWorkspace")
+        try require(containsText(window, "Build: \(AppBuild.version)-\(AppBuild.number)-Mac"), "running build footer")
+        try press(window, "avatar.preferences"); await settle()
+        try require(preferences.isVisible && window.attachedSheet == nil, "preferences open independently")
+        try require(find(preferences, "settings.page.workspace") == nil, "no nested management route")
+        try press(preferences, "settings.page.about"); await settle()
+        try require(find(preferences, "settings.build") != nil, "About remains available")
+        preferences.close(); await settle()
+        try press(window, "avatar.manage")
         await settle(); await settle()
-        guard let management = settings.attachedSheet else { throw Failure(description: "Manage Workspace must present above Settings") }
+        guard let management = window.attachedSheet, !preferences.isVisible else {
+            throw Failure(description: "Manage Workspace must open directly")
+        }
         let available = management.screen?.visibleFrame.size ?? NSSize(width: 1200, height: 900)
         let size = management.contentView?.bounds.size ?? .zero
         try require(size.width >= min(1000, available.width - 48) && size.height >= min(700, available.height - 80), "management uses larger display-safe size: \(size)")
         try require(management.styleMask.contains(.resizable), "management sheet is resizable")
         try click(management, "admin.section.groups"); await settle(); await settle()
-        try snapshot(management, model: model, name: "mac-management-settings")
+        try snapshot(management, model: model, name: "mac-management-avatar")
         try require(find(management, "admin.editor.group") != nil, "actual sheet navigates to the group browser")
         if let other = model.workspaces.value.first(where: { $0.id != workspace.id }) {
             model.selectWorkspace(other.id); await settle()
@@ -348,7 +372,8 @@ extension MacThreadRegression {
             model.selectWorkspace(workspace.id); await settle()
         }
         print("MANAGEMENT_SHEET_SIZE \(size)")
-        settings.endSheet(management)
+        try press(management, "admin.done"); await settle(); await settle()
+        try require(window.attachedSheet == nil && !preferences.isVisible, "dismissal returns directly to workspace")
         try require(model.selectedWorkspace?.id == workspace.id, "inspection preserves workspace")
         _ = original
     }

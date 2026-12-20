@@ -2,6 +2,11 @@ import AmbulandoCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum AppBuild {
+    static let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
+    static let number = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
+}
+
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -16,9 +21,6 @@ struct SettingsView: View {
     @State private var confirmDisconnect = false
     @State private var unsent = 0
     @State private var live: LiveStatus?
-
-    /// A value from the installed app's Info.plist (the version and build actually running).
-    private func bundleValue(_ key: String) -> String { Bundle.main.infoDictionary?[key] as? String ?? "Unknown" }
 
     private enum Page: String, CaseIterable {
         case profile = "Profile", appearance = "Appearance", notifications = "Notifications"
@@ -61,7 +63,7 @@ struct SettingsView: View {
     private var matches: [Page] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return Page.allCases.filter {
-            query.isEmpty || "\($0.group) \($0.rawValue) \($0.index.terms)".localizedCaseInsensitiveContains(query)
+            $0 != .workspace && (query.isEmpty || "\($0.group) \($0.rawValue) \($0.index.terms)".localizedCaseInsensitiveContains(query))
         }
     }
 
@@ -378,8 +380,8 @@ struct SettingsView: View {
                 }
                 if shows(.about) {
                     Section {
-                        AboutRow(label: "Version", value: bundleValue("CFBundleShortVersionString"), id: "settings.version")
-                        AboutRow(label: "Build", value: bundleValue("CFBundleVersion"), id: "settings.build")
+                        AboutRow(label: "Version", value: AppBuild.version, id: "settings.version")
+                        AboutRow(label: "Build", value: AppBuild.number, id: "settings.build")
                         AboutRow(label: "Platform", value: Device.name, id: "settings.platform")
                         Text("FIPS transport is not part of this build. This app uses HTTPS only; notifications are read from Tower's inbox.")
                             .font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)

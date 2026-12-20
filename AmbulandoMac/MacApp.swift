@@ -207,6 +207,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 final class MacUI {
     var sidebarVisible = true
     var showSettings = false
+    var management: MacManagementRequest?
     var agentSelection: MacAgentSelection?
     var showSearch = false
     var showNotifications = false

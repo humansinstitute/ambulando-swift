@@ -62,6 +62,7 @@ struct MacWorkspaceShell: View {
                 openWindow(id: MacWindow.preferences)
             }
         }
+        .sheet(item: $ui.management) { $0.view }
         .sheet(isPresented: $ui.showSearch) {
             if let workspace = model.selectedWorkspace, let store = model.store {
                 SearchView(workspace: workspace, store: store).id(model.selectedWorkspaceBoundary?.id).frame(minWidth: 620, idealWidth: 720, minHeight: 520, idealHeight: 680)
@@ -595,5 +596,36 @@ struct MacBackMonitor: NSViewRepresentable {
             if let token { NSEvent.removeMonitor(token) }
             token = nil
         }
+    }
+}
+
+/// Keep the original selection so management's workspace-change guard can fence stale editors.
+struct MacManagementRequest: Identifiable {
+    let id = UUID()
+    let workspace: WorkspaceRecord
+    let connection: ConnectionRecord
+
+    @MainActor var view: some View {
+        WorkspaceManagementView(workspace: workspace, connection: connection)
+    }
+}
+
+struct MacAvatarActions: View {
+    @Environment(AppModel.self) private var model
+    let openPreferences: () -> Void
+    let manage: (MacManagementRequest) -> Void
+
+    var body: some View {
+        Button("App Settings", systemImage: "gearshape", action: openPreferences)
+            .accessibilityIdentifier("avatar.preferences")
+        Button("Manage Workspace", systemImage: "building.2") {
+            guard let workspace = model.selectedWorkspace, let connection = model.connection else { return }
+            manage(MacManagementRequest(workspace: workspace, connection: connection))
+        }
+        .disabled(model.selectedWorkspace == nil || model.connection == nil)
+        .accessibilityIdentifier("avatar.manage")
+        Divider()
+        Text(verbatim: "Build: \(AppBuild.version)-\(AppBuild.number)-\(Device.name)")
+            .accessibilityIdentifier("avatar.build")
     }
 }
