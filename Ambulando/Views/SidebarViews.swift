@@ -246,6 +246,7 @@ private struct SidebarShortcut<Icon: View>: View {
         }
         .buttonStyle(.plain)
         #if os(macOS)
+        .background(ThreadNavigationTarget(id: identifier, action: action))
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
@@ -381,7 +382,8 @@ struct SidebarContent: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("\(collapsed ? "Expand" : "Collapse") \(group.scope.name) channels")
                             .accessibilityIdentifier("sidebar.collapse.\(group.scope.name)")
-                            Button { model.chooseInSidebar(WorkContext(scopeId: group.id)) } label: {
+                            let openScope = { model.chooseInSidebar(WorkContext(scopeId: group.id)) }
+                            Button(action: openScope) {
                                 Text(group.scope.name)
                                     .font(.amb(.footnote).weight(.heavy)).foregroundStyle(context.scopeId == group.id && context.channelId == nil ? Amb.primaryText : Amb.mutedForeground)
                                     .lineLimit(1)
@@ -392,6 +394,9 @@ struct SidebarContent: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            #if os(macOS)
+                            .background(ThreadNavigationTarget(id: "sidebar.scope.\(group.scope.name)", action: openScope))
+                            #endif
                             .accessibilityLabel("Open \(group.scope.name) home")
                             .accessibilityAddTraits(context.scopeId == group.id && context.channelId == nil ? .isSelected : [])
                             .accessibilityIdentifier("sidebar.scope.\(group.scope.name)")
@@ -562,6 +567,7 @@ private struct ChannelRow: View {
         }
         .buttonStyle(.plain)
         #if os(macOS)
+        .background(ThreadNavigationTarget(id: "\(identifierPrefix).\(label)", action: openChannel))
         .focusable()
         .focused($focused)
         .onKeyPress(.space) { openChannel(); return .handled }

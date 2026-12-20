@@ -257,6 +257,9 @@ private struct ThreadFocusContainer: View {
         #endif
     }
 
+    #if os(macOS)
+    @State private var closing = false
+    #endif
     @State private var artefactOwner: MacThreadArtefacts?
     var body: some View {
         Group {
@@ -266,11 +269,17 @@ private struct ThreadFocusContainer: View {
                         ThreadFocusPanel(focus: focus, expanded: $expanded).id((model.selectedWorkspaceBoundary?.id ?? "unbound") + ":" + focus.id)
                     }
                     #if os(macOS)
-                    .background(ThreadFocusBackdrop {
+                    .background(MacThreadBackdrop { navigate in
+                        guard !closing else { return }
+                        if navigate == nil, !model.threadPath.isEmpty { model.navigateBack(); return }
+                        let revision = model.linkRevision
+                        closing = true
                         Task { @MainActor in
-                            if !model.threadPath.isEmpty { model.navigateBack(); return }
+                            defer { closing = false }
                             if let artefactOwner, !(await artefactOwner.checkpointAll()) { return }
+                            guard model.focusedThread == focus, model.linkRevision == revision else { return }
                             model.focusedThread = nil
+                            navigate?()
                         }
                     })
                     .onPreferenceChange(MacThreadArtefactOwnerKey.self) { artefactOwner = $0 }
@@ -347,6 +356,68 @@ private struct NewThreadContainer: View {
         .background(ThreadFocusBackdrop { model.composingThread = false })
         .onDisappear { model.threadCreationFromChat = false }
         .environment(\.openURL, OpenURLAction { model.browser.handleLink($0) })
+    }
+}
+#endif
+
+#if os(macOS)
+/// Mark only sidebar destinations. Never replay a click into the newly uncovered window.
+struct ThreadNavigationTarget: NSViewRepresentable {
+    let id: String
+    let action: () -> Void
+
+    final class Marker: NSView {
+        var navigate: (() -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {
+        view.identifier = NSUserInterfaceItemIdentifier(id)
+        view.navigate = context.environment.isEnabled ? action : nil
+    }
+}
+
+private struct MacThreadBackdrop: View {
+    let close: ((() -> Void)?) -> Void
+    @State private var coordinates = Coordinates()
+
+    // Resolve against live, clipped frames in this window, including scrolled AppKit tabs.
+    private final class Coordinates: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func destination(at point: CGPoint) -> (() -> Void)? {
+            func search(_ view: NSView) -> (() -> Void)? {
+                guard !view.isHidden, view.alphaValue > 0,
+                      view.bounds.intersection(view.visibleRect).contains(view.convert(point, from: self)) else { return nil }
+                if let marker = view as? ThreadNavigationTarget.Marker { return marker.navigate }
+                if let tab = view as? MacNavigationStrip.Button, tab.isEnabled { return tab.invoke }
+                for child in view.subviews.reversed() {
+                    if let action = search(child) { return action }
+                }
+                return nil
+            }
+            return window?.contentView.flatMap(search)
+        }
+    }
+
+    private struct Anchor: NSViewRepresentable {
+        let coordinates: Coordinates
+        func makeNSView(context: Context) -> Coordinates { coordinates }
+        func updateNSView(_ view: Coordinates, context: Context) {}
+    }
+
+    var body: some View {
+        Color.black.opacity(0.22)
+            .background(Anchor(coordinates: coordinates))
+            .contentShape(Rectangle())
+            .onTapGesture { point in close(coordinates.destination(at: point)) }
+            .ignoresSafeArea()
+            .accessibilityLabel("Close thread")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { close(nil) }
+            .accessibilityIdentifier("thread.focus.backdrop")
     }
 }
 #endif

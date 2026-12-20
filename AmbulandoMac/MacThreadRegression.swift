@@ -86,6 +86,11 @@ enum MacThreadRegression {
         }
         defer { heartbeat.cancel() }
         do {
+            if ProcessInfo.processInfo.arguments.contains("-AmbulandoMacThreadNavigationCheck") {
+                try await threadNavigationCheck(window, model: model)
+                print("PASS thread backdrop navigation, draft, inside, Escape and protected controls")
+                fflush(stdout); exit(0)
+            }
             if MacHTMLFixture.enabled { try await htmlStarterCheck(model); fflush(stdout); exit(0) }
             if MacRoutineFixture.enabled {
                 try await routineCheck(window, model: model); fflush(stdout); exit(0)
@@ -1255,6 +1260,82 @@ enum MacThreadRegression {
         view.insertText(text, replacementRange: view.selectedRange())
         print("TYPE native NSTextView")
     }
+    static func threadNavigationCheck(_ window: NSWindow, model: AppModel) async throws {
+        try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test" && model.fixture != nil,
+                    "Thread navigation requires the isolated Test fixture")
+        window.setContentSize(NSSize(width: 1440, height: 900))
+        model.sidebarOpen = true
+        model.showDeckDashboard()
+        await settle()
+        let focus = ThreadFocus(workspaceId: FixtureTower.studio, channelId: FixtureTower.generalChannel,
+                                threadId: "f1c7bbbb-0000-4000-8000-000000009999")
+        func open() async throws {
+            model.focusThread(focus)
+            try await waitFor(window, "thread.focus.close", "focused chat")
+            await settle()
+            // A headless fixture window can still be inactive after makeKeyAndOrderFront.
+            if !window.isKeyWindow { window.becomeKey() }
+        }
+        // Opening the overlay can shift the split view under the title bar.
+        // Use live window coordinates while the modal hides the shell from accessibility.
+        func point(_ id: String, tab: Bool = false, offset: CGFloat = 16) throws -> NSPoint {
+            func lookup(_ view: NSView) -> NSView? {
+                if view.identifier?.rawValue == id { return view }
+                for child in view.subviews {
+                    if let match = lookup(child) { return match }
+                }
+                return nil
+            }
+            guard let node = window.contentView.flatMap(lookup) else { throw Failure(description: "Missing destination " + id) }
+            let rect = node.convert(node.bounds, to: nil)
+            print("CLICK", id, rect, window.contentLayoutRect)
+            return NSPoint(x: tab ? rect.midX : rect.minX + offset,
+                           y: tab ? min(rect.maxY, window.contentLayoutRect.maxY) - 5 : rect.midY)
+        }
+        try await open()
+        try type(window, "Retain this reply")
+        await settle()
+        try sendClick(window, point: point("sidebar.apps"))
+        await settle()
+        try require(model.focusedThread == nil && model.mode == .toolbox, "First Apps click navigates")
+        model.showDeckDashboard()
+        await settle()
+        try await open()
+        try require(try textView(window).string.contains("Retain this reply"), "Reply draft survives navigation")
+        try click(window, "composer.field")
+        await settle()
+        try require(model.focusedThread == focus, "Inside click stays in thread")
+        try sendClick(window, point: point("section.tasks", tab: true))
+        await settle()
+        try require(model.focusedThread == nil && model.mode == .tasks, "First exposed tab click navigates")
+        model.showDeckDashboard()
+        await settle()
+        guard let group = model.navigation.value.groups.first(where: { !$0.isDirectMessages && !$0.channels.isEmpty }),
+              let channel = group.channels.first else { throw Failure(description: "Missing channel fixture") }
+        let toggle = "sidebar.collapse.\(group.scope.name)"
+        let row = "sidebar.channel.\(model.navigation.value.label(channel))"
+        if find(window, row) == nil { try press(window, toggle); await settle() }
+        try await open()
+        try sendClick(window, point: point("sidebar.scope.\(group.scope.name)", offset: -16))
+        await settle()
+        try require(model.focusedThread == nil && find(window, row) != nil, "Protected collapse only dismisses")
+        try await open()
+        let requests = model.deckInboxRequests
+        try sendClick(window, point: point(row))
+        await settle()
+        try require(model.focusedThread == nil && model.context.channelId == channel.id
+                    && model.deckInboxRequests == requests + 1, "Channel opens exactly once")
+        try await open()
+        try sendClick(window, point: NSPoint(x: 4, y: 240))
+        await settle()
+        try require(model.focusedThread == nil && model.context.channelId == channel.id
+                    && model.deckInboxRequests == requests + 1, "Blank backdrop dismisses only")
+        try await open()
+        try postKey(window, key: "\u{1b}", code: 53, modifiers: [])
+        await settle()
+        try require(model.focusedThread == nil, "Escape closes thread")
+    }
+
     static func click(_ window: NSWindow, _ id: String) throws {
         guard let node = find(window, id) else { throw Failure(description: "Missing click target: \(id)") }
         let selector = NSSelectorFromString("accessibilityFrame")

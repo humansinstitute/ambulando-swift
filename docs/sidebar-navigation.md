@@ -10,7 +10,13 @@ On Mac from build 264, Unread & Active appears above Scopes when the focused wor
 
 Chief of Staff assignment and ontology access continue through their existing verified workspace-bound model and ACL-protected views. Mac self notes serialize repeated presses, discover only missing DM navigation metadata through the scoped scheduler and invalidate delayed navigation when the account/workspace changes or locks. No personal wiki content moves. The earlier iPhone self-DM creation path remains pending parity. Missing DM scope, denied creation and unavailable Topics retain their existing unavailable/error behavior. The sidebar does not add platform tables, routes or agent mappings.
 
+## Mac thread navigation
+
+From Mac build 379, clicking the exposed part of a sidebar shortcut, scope name, channel row or section tab closes a focused thread and opens that destination once. If an editor cannot save its changes, the thread stays open. The backdrop consumes other clicks, including clicks on channel settings and scope disclosure controls. The new-thread composer keeps its existing dismissal behavior.
+
 ## Verification
+
+- Run the isolated Mac Test executable with `-AmbulandoUITestFixture -AmbulandoMacThreadRegression -AmbulandoMacThreadNavigationCheck` to exercise mouse routing, reply draft retention, protected controls and Escape.
 
 - `swift test --package-path AmbulandoCore --filter WorkContextTests` covers rolling boundaries, timestamp parsing, deduplication, workspace isolation and retained revoked activity.
 - Build `AmbulandoMacTest`, then run its isolated executable with `-AmbulandoUITestFixture -AmbulandoFixtureDMs -AmbulandoMacThreadRegression -AmbulandoMacSidebarCheck -AmbulandoMacAgentsLayoutSample`. It requires the Test bundle and sample data, and exercises the production sidebar’s unread DM navigation, read and renewed activity, collapse/accordion behavior, independent DM directory, long-list scrolling, fixed controls, existing routes, 240/360-point-wide rendered shortcut selection and full-row clicks, keyboard activation, and 240-point-wide/720-point-high layout at 200% text (Agents joined the fixed rows, so the check windows grew by 120 points).
