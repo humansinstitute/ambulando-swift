@@ -1,6 +1,9 @@
 # Native workspace administration
 
-Manage Workspace is shared SwiftUI, reachable from the actual sidebar workspace menu and Settings.
+Manage Workspace is shared SwiftUI, reachable from the sidebar workspace menu. On Mac, the
+avatar menu opens App Settings in the preferences window or Manage Workspace directly over the main window.
+The read-only build footer uses the same version, build and platform as About. On iPhone, Settings retains
+the management entry.
 Mac uses section/detail navigation; iPhone uses pushed native forms. The workspace identity remains visible.
 Connection/retry/diagnostics, appearance, optional sections and notifications remain in device Settings.
 
@@ -93,7 +96,7 @@ admin mode is opt-in with `-AmbulandoFixtureAdmin`; normal sample mode remains a
 ## Group browser and quick membership editing
 
 Manage Workspace sizes its Mac sheet around 1100 × 780 points, bounded by the display's visible area, and permits
-resizing even when opened above Settings. Groups has a separate browser with names, kind and direct-person/nested-group
+resizing. Groups has a separate browser with names, kind and direct-person/nested-group
 counts. A selected group has its own title, direct people and nested groups. iPhone pushes from the group list into
 membership details and from a person into their identity/membership page. Removing a person from a group preserves
 workspace membership; detaching a group does not delete it or invite its transitive members.

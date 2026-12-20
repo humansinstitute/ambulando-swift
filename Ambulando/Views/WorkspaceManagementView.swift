@@ -19,6 +19,9 @@ struct WorkspaceManagementView: View {
         Group {
             if model.selectedWorkspace?.id != workspace.id || model.selectedWorkspace?.appNpub != workspace.appNpub || model.connection?.id != connection.id {
                 ContentUnavailableView("Workspace changed", systemImage: "arrow.triangle.2.circlepath", description: Text("Close management and reopen it for the selected workspace."))
+                    #if os(macOS)
+                    .safeAreaInset(edge: .bottom) { doneButton.padding() }
+                    #endif
             } else {
                 #if os(macOS)
                 NavigationSplitView {
@@ -39,7 +42,7 @@ struct WorkspaceManagementView: View {
                     .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
                 } detail: {
                     NavigationStack { detail(selection ?? .workspace)
-                        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                        .toolbar { ToolbarItem(placement: .confirmationAction) { doneButton } }
                     }
                 }
                 #else
@@ -64,6 +67,12 @@ struct WorkspaceManagementView: View {
         .sheet(isPresented: $showScopes) { ScopeManagementSheet() }
         .accessibilityIdentifier("workspace.management")
     }
+
+    #if os(macOS)
+    private var doneButton: some View {
+        Button("Done") { dismiss() }.accessibilityIdentifier("admin.done")
+    }
+    #endif
 
     @ViewBuilder private func detail(_ section: WorkspaceManagementSection) -> some View {
         if section == .groups {

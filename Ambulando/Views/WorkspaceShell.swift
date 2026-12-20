@@ -352,15 +352,20 @@ private struct ShellToolbar: ViewModifier {
                             PinToggleButton(type: pin.type, id: pin.id, workspace: pin.workspace)
                         }
                         BrowserButton()
-                        // The profile menu (sol `.avatar-menu` button): the signed-in person's avatar or initials.
-                        Button { showSettings = true } label: {
-                            if let me = model.me.value?.person {
-                                PersonAvatar(person: me, size: 28).overlay(Circle().stroke(Amb.border, lineWidth: 1))
-                            } else {
-                                Image(systemName: "person.crop.circle")
-                            }
+                        Group {
+                            #if os(macOS)
+                            Menu {
+                                MacAvatarActions(openPreferences: { showSettings = true }) { ui.management = $0 }
+                            } label: { avatar }
+                            .menuIndicator(.hidden)
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .accessibilityLabel("Account menu")
+                            #else
+                            Button { showSettings = true } label: { avatar }
+                            .accessibilityLabel("Settings")
+                            #endif
                         }
-                        .accessibilityLabel("Settings")
                         .accessibilityValue(model.me.value?.person.name ?? "")
                         .accessibilityIdentifier("settings")
                     }
@@ -372,6 +377,14 @@ private struct ShellToolbar: ViewModifier {
             }
             .inlineTitle()
             .modifier(WorkspaceHeaderTint())
+    }
+
+    @ViewBuilder private var avatar: some View {
+        if let me = model.me.value?.person {
+            PersonAvatar(person: me, size: 28).overlay(Circle().stroke(Amb.border, lineWidth: 1))
+        } else {
+            Image(systemName: "person.crop.circle")
+        }
     }
 
     /// The Mac's notifications sheet belongs to the window, like Search.
