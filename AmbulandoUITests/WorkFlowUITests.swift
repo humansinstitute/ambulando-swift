@@ -11,7 +11,8 @@ final class WorkFlowUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AmbulandoUITestFixture"] + (reset ? ["-AmbulandoFixtureReset"] : []) + extra
         app.launch()
-        XCTAssertTrue(app.staticTexts["Sample data on this iPhone. Not connected to a Tower."].waitForExistence(timeout: 15), "sample data is labelled")
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        XCTAssertTrue(app.staticTexts["Sample data on this \(device). Not connected to a Tower."].waitForExistence(timeout: 15), "sample data is labelled")
         return app
     }
 
@@ -323,6 +324,27 @@ final class WorkFlowUITests: XCTestCase {
         back.buttons["editor.save"].tap()
         XCTAssertTrue(back.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Offline line'")).firstMatch.waitForExistence(timeout: 15))
         XCTAssertFalse(back.buttons["doc.draftBanner"].exists)
+    }
+
+    func testHTMLArtefactFromChatReference() {
+        let app = launch(["-AmbulandoFixtureArtefacts"])
+        tab(app, "Chat")
+        let thread = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'chat.conversation.' AND label CONTAINS 'Release page'")).firstMatch
+        XCTAssertTrue(thread.waitForExistence(timeout: 15))
+        thread.tap()
+        let link = app.links.matching(NSPredicate(format: "label CONTAINS 'Release page'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 15))
+        link.tap()
+        XCTAssertTrue(app.webViews.staticTexts["Release"].firstMatch.waitForExistence(timeout: 20))
+    }
+
+    func testHTMLArtefactFromDocs() {
+        let app = launch(["-AmbulandoFixtureArtefacts"])
+        tab(app, "Docs")
+        let page = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'artefact.' AND label CONTAINS 'Release page'")).firstMatch
+        XCTAssertTrue(page.waitForExistence(timeout: 15))
+        page.tap()
+        XCTAssertTrue(app.webViews.staticTexts["Release"].firstMatch.waitForExistence(timeout: 20))
     }
 
     func testFilesDownloadAndPreview() {

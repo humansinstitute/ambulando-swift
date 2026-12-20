@@ -701,6 +701,21 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
         if let handled = try MacHTMLFixture.handle(request) { return handled }
         if let handled = MacThreadArtefactFixture.handle(request) { return handled }
         #endif
+        // The sample File list and HTML projection share one immutable revision.
+        if request.httpMethod == "GET", path.hasSuffix("/html"),
+           ProcessInfo.processInfo.arguments.contains("-AmbulandoFixtureArtefacts"),
+           let file = work.files().first(where: { row in
+               guard let id = row["id"] as? String else { return false }
+               return path == "/api/v4/flightdeck-pg/workspaces/\(Self.studio)/files/\(id)/html"
+           }), let id = file["id"] as? String, let object = file["storage_object_id"] as? String,
+           let record = try? FileRecord(raw: JSONSerialization.data(withJSONObject: file)),
+           ArtefactType.file(record) == .html, let bytes = work.completedObjectBytes(object),
+           let html = String(data: bytes, encoding: .utf8) {
+            let version = Self.uuid(1, "f1c7feed")
+            let content: [String: Any] = ["html": html, "version_id": version, "version_number": 1,
+                                          "current_version_id": version, "current_version_number": 1]
+            return (200, ["workspace_id": Self.studio, "source": ["id": id, "type": "html"], "content": content])
+        }
         // Surface routes first: their ownership is exact (board versions live under `/files/:f/versions/:v/object`).
         if let handled = try notifications.handle(request) {
             if request.httpMethod == "PATCH" || request.httpMethod == "POST" { lock.withLock { emitLocked(workspace: Self.studio, channel: nil, type: "notification_item", id: nil, rowVersion: nil, operation: "state"); persist() } }
@@ -1239,7 +1254,15 @@ final class FixtureTower: HTTPTransport, @unchecked Sendable {
                 ["artefact": ["schema_version": 1, "format_version": 1, "type": kind, "editor_id": "builtin.\(kind)"]]
             }
             w.seedFile(channel: general, scope: a, name: "Launch sketch", bytes: Data("{}".utf8), contentType: "application/json", metadata: descriptor("excalidraw"))
-            w.seedFile(channel: design, scope: a, name: "Release page", bytes: Data("<h1>Release</h1>".utf8), contentType: "text/html", metadata: descriptor("html"))
+            let page = w.seedFile(channel: design, scope: a, name: "Release page", bytes: Data("<h1>Release</h1>".utf8), contentType: "text/html", metadata: descriptor("html"))
+            // Exercise a cross-channel reference using the same File identity as the Docs row.
+            lock.withLock {
+                let id = Self.uuid(40, "f1c7aaaa")
+                guard var message = allMessages().first(where: { $0["id"] as? String == id }) else { return }
+                message["body"] = "Open @[Release page](mention:file:\(page))"
+                revised[id] = message
+                persist()
+            }
         }
 
         seedNotificationsIfNeeded(task: review, doc: plan)
