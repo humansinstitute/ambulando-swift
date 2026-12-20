@@ -336,7 +336,13 @@ extension WorkspaceSync {
         try await store.writer.applyTombstones(workspaceId: workspace.id, plan.tombstones)
         try await applyActivityChanges(plan.activityChanges, workspaceId: workspace.id)
         let visible = await live.feed(workspace.id).visibleChannelId
-        let ordered = plan.refreshes.sorted { Self.rank($0, visible) < Self.rank($1, visible) }
+        // An Inbox replacement depends on the new file list, regardless of
+        // which concurrent network request would have completed first.
+        let deferInbox = plan.refreshes.contains(.inbox) && plan.refreshes.contains {
+            if case .channelFiles = $0 { return true }
+            return false
+        }
+        let ordered = plan.refreshes.filter { !deferInbox || $0 != .inbox }.sorted { Self.rank($0, visible) < Self.rank($1, visible) }
         let api = api(origin: try TowerOrigin(connection.origin))
         try await withThrowingTaskGroup(of: Void.self) { group in
             var running = 0
@@ -349,7 +355,9 @@ extension WorkspaceSync {
             try await group.waitForAll()
         }
 
-        if !plan.refreshes.contains(.inbox), !plan.viewStateTargets.isEmpty {
+        if deferInbox {
+            try await materialize(.inbox, version: nil, connection, workspace, api: api, visible: visible)
+        } else if !plan.refreshes.contains(.inbox), !plan.viewStateTargets.isEmpty {
             try await synchronizeViewStateEvents(connection, workspace, targets: plan.viewStateTargets)
         }
     }

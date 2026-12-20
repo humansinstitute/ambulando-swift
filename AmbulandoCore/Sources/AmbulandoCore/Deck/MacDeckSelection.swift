@@ -80,6 +80,10 @@ extension WriteSender {
             guard state.workspaceId == workspace.id, channelId == nil || channelId == state.channelId,
                   !excluded.contains(state.channelId ?? ""),
                   state.unread || state.needsAttention || state.inboxMarkedUnread else { continue }
+            if state.resourceType == .file, let file = try await store.reader.file(workspaceId: workspace.id, id: state.resourceId) {
+                // A file-list refresh may have moved the file since Deck rendered.
+                guard !file.archived, file.channelId == state.channelId else { continue }
+            }
             let target = DeckTarget(state)
             states[target.id] = state
             targets.append(target)

@@ -481,6 +481,7 @@ extension StoreWriter {
               inbox_local=CASE WHEN \(take) THEN 0 ELSE view_states.inbox_local END,
               inbox_version=CASE WHEN \(take) THEN excluded.inbox_version ELSE view_states.inbox_version END
             WHERE excluded.row_version <> view_states.row_version OR excluded.activity_version <> view_states.activity_version
+              OR (excluded.resource_type = 'file' AND (excluded.channel_id IS NOT view_states.channel_id OR excluded.scope_id IS NOT view_states.scope_id))
               OR excluded.viewed_activity_version > view_states.viewed_activity_version
               OR excluded.attention_activity_version IS NOT view_states.attention_activity_version
               OR excluded.mention_activity_version IS NOT view_states.mention_activity_version

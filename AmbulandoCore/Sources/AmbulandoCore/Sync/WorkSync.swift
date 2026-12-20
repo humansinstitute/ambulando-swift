@@ -119,7 +119,10 @@ extension WorkspaceSync {
                 let api = sync.api(origin: try TowerOrigin(connection.origin))
                 let files = try await api.channelFiles(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
-                try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files.files, completeChannel: files.complete ? channel : nil)
+                let changed = try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files.files, completeChannel: files.complete ? channel : nil)
+                if changed > 0 {
+                    await sync.refreshFilePositionsIfNeeded(api, connection, workspace)
+                }
                 let folders = try await api.channelFolders(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
                 try await sync.store.writer.upsertFolders(workspaceId: workspace.id, channelId: channel, folders.folders, complete: folders.complete)
@@ -146,9 +149,21 @@ extension WorkspaceSync {
                 guard files.allSatisfy({ $0.workspaceId == workspace.id && $0.channelId == channelId }) else { throw TowerError.malformed("mention files") }
                 try Task.checkCancellation()
                 try await sync.identity.requireReader(npub: connection.signerNpub)
-                try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files, completeChannel: channelId, expectedAccessEpoch: accessEpoch, cancelled: { cancellation.isCancelled })
+                let changed = try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files, completeChannel: channelId, expectedAccessEpoch: accessEpoch, cancelled: { cancellation.isCancelled })
+                if changed > 0 { await sync.refreshFilePositionsIfNeeded(api, connection, workspace) }
             }
         } onCancel: { cancellation.cancel() }
+    }
+
+    // File lists can finish after the first Inbox snapshot. Coalesce a follow-up
+    // on its existing key, even when navigation can reuse an earlier baseline.
+    private func refreshFilePositionsIfNeeded(_ api: TowerAPI, _ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async {
+        let access = await api.appDataAccess(.fileResourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
+        guard access.route == .generic else { return }
+        await engine.enqueue(Self.inboxKey(workspace.id), priority: .background, delay: .milliseconds(250),
+                             retries: SyncBackoff.readRetries) {
+            try await self.synchronizeInbox(connection, workspace)
+        }
     }
 
     // MARK: Inbox
@@ -223,13 +238,9 @@ extension WorkspaceSync {
         try await inboxSnapshots.refresh(key, reuseBaseline: reuseBaseline) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
-            var states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
-            // File cards of an activated workspace: the file's own row version is its activity token (comments do not move it).
-            let files = (try? await sync.store.reader.files(workspaceId: workspace.id)) ?? []
-            states += await api.fileInboxStates(files: files, workspaceId: workspace.id, appNpub: workspace.appNpub,
-                                                now: ServerClock.shared.now(origin: try? TowerOrigin(connection.origin).description))
-            try Task.checkCancellation()
-            try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true)
+            let states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            let files = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            try await sync.store.writer.replaceInbox(workspaceId: workspace.id, states: states, files: files)
             try await sync.hydrateInbox(states, key: key, workspace: workspace, api: api)
         }
     }

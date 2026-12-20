@@ -237,6 +237,26 @@ final class LiveSyncTests: XCTestCase {
         XCTAssertEqual(cursor.flatMap(FakeEventTower.row), 500)
     }
 
+    func testFileEventWaitsForTheChannelListBeforeReplacingPositions() async throws {
+        let h = try await LiveHarness.make()
+        let id = UUID().uuidString.lowercased()
+        let event = try XCTUnwrap(TowerEvent(json: [
+            "row_version": 7, "cursor": "c7", "workspace_id": h.workspace.id,
+            "event_type": "flightdeck_pg.file.updated", "entity_type": "file",
+            "entity_id": id, "operation": "updated", "channel_id": Fixtures.channel1, "entity_row_version": 4
+        ]))
+        let fallback = h.tower.handler()
+        h.transport.setHandler { request in
+            if request.url?.lastPathComponent == "file-folders" { return (200, ["folders": []]) }
+            return try fallback(request)
+        }
+        try await h.sync.applyEvents([event], h.connection, h.workspace)
+        let paths = h.transport.recorded.compactMap { $0.url?.lastPathComponent }
+        let folders = try XCTUnwrap(paths.firstIndex(of: "file-folders"))
+        let inbox = try XCTUnwrap(paths.firstIndex(of: "resource-view-states"))
+        XCTAssertLessThan(folders, inbox)
+    }
+
     func testIncrementalEventsMaterialiseAndTombstone() async throws {
         let h = try await LiveHarness.make()
         let kept = h.chat.tower.seed(channel: Fixtures.channel1, body: "hello")

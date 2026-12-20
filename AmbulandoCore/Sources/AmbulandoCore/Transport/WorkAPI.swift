@@ -105,6 +105,13 @@ extension TowerAPI {
     // MARK: Files
 
     public func channelFiles(workspaceId: String, appNpub: String, channelId: String) async throws -> (files: [FileRecord], complete: Bool) {
+        let access = await appDataAccess(.fileResourceViewState, workspaceId: workspaceId, appNpub: appNpub)
+        if access.route == .generic {
+            let path = try Self.base(workspaceId) + "/channels/" + Self.uuid(channelId) + "/files"
+            let files = try await client.list(path: path, appNpub: appNpub, key: "files").map(FileRecord.init(raw:))
+            guard files.allSatisfy({ $0.workspaceId == workspaceId && $0.channelId == channelId }) else { throw TowerError.malformed("files") }
+            return (files, true)
+        }
         let o = try object(try await client.request(path: try Self.base(workspaceId) + "/channels/" + Self.uuid(channelId) + "/files",
                                                     query: [URLQueryItem(name: "limit", value: "200")], appNpub: appNpub), "files")
         guard let rows = o["files"] as? [[String: Any]] else { throw TowerError.malformed("files") }

@@ -6,7 +6,6 @@ import XCTest
 final class AppDataFileInboxTests: XCTestCase {
     typealias H = AppDataHarness
     let table = "resource_view_states", files = "file_resource_view_states"
-    let now = ISO8601DateFormatter().date(from: "2026-11-03T10:00:00Z")!
 
     private func state(_ w: AppDataWorld, _ id: String) async throws -> WriteState? { try await w.winnsStore.reader.writeItem(id: id)?.state }
 
@@ -24,13 +23,24 @@ final class AppDataFileInboxTests: XCTestCase {
     }
 
     private func card(_ api: TowerAPI, _ f: FileRecord) async throws -> ViewStateRecord {
-        let states = await api.fileInboxStates(files: [f], workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now)
-        return try XCTUnwrap(states.first)
+        let positions = try await api.fileInboxPositions(workspaceId: f.workspaceId, appNpub: TestKeys.npub)
+        return try XCTUnwrap(positions).state(workspaceId: f.workspaceId, id: f.id, scope: f.scopeId,
+                                              channel: f.channelId, version: f.rowVersion, updated: f.updatedAt)
     }
 
-    private func file(_ id: String, updated: String = "2026-11-02T10:00:00.000Z", rowVersion: Int = 12, archived: Bool = false) -> FileRecord {
-        FileRecord(workspaceId: Fixtures.workspaceId2, id: id, scopeId: Fixtures.scopeA, channelId: Fixtures.channel1, folderId: nil, storageObjectId: nil, displayName: "plan.pdf",
-                   contentType: "application/pdf", sizeBytes: 10, sha256: nil, archived: archived, rowVersion: rowVersion, createdAt: updated, updatedAt: updated)
+    private func replace(_ w: AppDataWorld) async throws -> [ViewStateRecord] {
+        let workspace = w.winnsWorkspace
+        let api = try w.api(w.winnsConnection)
+        let states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+        let positions = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub)
+        try await w.winnsStore.writer.replaceInbox(workspaceId: workspace.id, states: states, files: positions)
+        return try await w.winnsStore.reader.viewStates(workspaceId: workspace.id)
+    }
+
+    private func file(_ id: String, updated: String = "2026-11-02T10:00:00.000Z", rowVersion: Int = 12, archived: Bool = false, channel: String = Fixtures.channel1) -> FileRecord {
+        FileRecord(workspaceId: Fixtures.workspaceId2, id: id, scopeId: Fixtures.scopeA, channelId: channel, folderId: nil, storageObjectId: nil, displayName: "plan.pdf",
+                   contentType: "application/pdf", sizeBytes: 10, sha256: nil, archived: archived, rowVersion: rowVersion, createdAt: updated, updatedAt: updated,
+                   raw: Fixtures.json(["id": id, "channel_id": channel, "row_version": rowVersion]))
     }
 
     func testAFileCardTokenIsItsCurrentRowVersionJoinedToTheStoredInboxStateWithNoSourceRequest() async throws {
@@ -38,8 +48,11 @@ final class AppDataFileInboxTests: XCTestCase {
         let ok = H.uuid(8001), archived = H.uuid(8002), unversioned = H.uuid(8003)
         var stored = H.viewData(ok, viewed: "3", type: "file"); stored["inbox_version"] = 2; stored["inbox_dismissed_activity_version"] = "12"; stored["inbox_unread_activity_version"] = NSNull()
         w.winns.external(files, id: H.uuid(8010), data: stored)
-        let states = await (try w.api(w.winnsConnection)).fileInboxStates(files: [file(ok, rowVersion: 12), file(archived, archived: true), file(unversioned, rowVersion: 0)],
-                                                                         workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now)
+        try await w.winnsStore.writer.upsertFiles(workspaceId: w.winnsWorkspace.id,
+            [file(ok), file(archived, archived: true), file(unversioned, rowVersion: 0)])
+        let positions = try await w.api(w.winnsConnection).fileInboxPositions(workspaceId: w.winnsWorkspace.id, appNpub: TestKeys.npub)
+        try await w.winnsStore.writer.replaceInbox(workspaceId: w.winnsWorkspace.id, states: [], files: positions)
+        let states = try await w.winnsStore.reader.viewStates(workspaceId: w.winnsWorkspace.id)
         XCTAssertEqual(states.map(\.resourceId), [ok], "an archived file or one without a row version has no card")
         let s = try XCTUnwrap(states.first)
         XCTAssertEqual(s.activityVersion, 12, "the file's row_version"); XCTAssertEqual(s.viewedActivityVersion, 3)
@@ -55,21 +68,92 @@ final class AppDataFileInboxTests: XCTestCase {
         var stored = H.viewData(f, viewed: "12", type: "file"); stored["inbox_version"] = 1; stored["inbox_dismissed_activity_version"] = "12"; stored["inbox_unread_activity_version"] = NSNull()
         w.winns.external(files, id: H.uuid(8011), data: stored)
         let api = try w.api(w.winnsConnection)
-        let same = await api.fileInboxStates(files: [file(f, updated: "2026-11-02T11:00:00.000Z", rowVersion: 12)], workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now)
-        XCTAssertTrue(try XCTUnwrap(same.first).isInboxDismissed, "a comment does not move the row version, so the dismissal still holds")
-        let edited = await api.fileInboxStates(files: [file(f, updated: "2026-11-02T12:00:00.000Z", rowVersion: 13)], workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now)
-        XCTAssertEqual(try XCTUnwrap(edited.first).activityVersion, 13)
-        XCTAssertFalse(try XCTUnwrap(edited.first).isInboxDismissed, "a new row version outruns the stored dismissal")
-        XCTAssertTrue(try XCTUnwrap(edited.first).unread, "and the card is unread again")
+        let same = try await card(api, file(f, updated: "2026-11-02T11:00:00.000Z", rowVersion: 12))
+        XCTAssertTrue(same.isInboxDismissed, "a comment does not move the row version, so the dismissal still holds")
+        let edited = try await card(api, file(f, updated: "2026-11-02T12:00:00.000Z", rowVersion: 13))
+        XCTAssertEqual(edited.activityVersion, 13)
+        XCTAssertFalse(edited.isInboxDismissed, "a new row version outruns the stored dismissal")
+        XCTAssertTrue(edited.unread, "and the card is unread again")
     }
 
-    func testOnlyFilesInsideTheFiveDayWindowGetCardsNewestFirstWithinTheLimit() async throws {
+    func testOldFileBeyondDisplayLimitsSurvivesReplacementAndMarkAll() async throws {
         let w = try await world()
-        let recent = H.uuid(8020), older = H.uuid(8021), stale = H.uuid(8022)
-        let states = await (try w.api(w.winnsConnection)).fileInboxStates(
-            files: [file(stale, updated: "2026-10-01T10:00:00.000Z"), file(older, updated: "2026-11-01T10:00:00.000Z"), file(recent, updated: "2026-11-02T10:00:00.000Z")],
-            workspaceId: Fixtures.workspaceId2, appNpub: TestKeys.npub, now: now, limit: 1)
-        XCTAssertEqual(states.map(\.resourceId), [recent], "the newest eligible file within the limit; a file outside the window has no card")
+        let workspace = w.winnsWorkspace
+        let old = H.uuid(9999)
+        let others = (0..<501).map { file(H.uuid(9000 + $0), channel: Fixtures.channel2) }
+        try await w.winnsStore.writer.upsertFiles(workspaceId: workspace.id,
+            others + [file(old, updated: "2024-01-01T00:00:00Z")])
+        let visible = try await w.winnsStore.reader.files(workspaceId: workspace.id)
+        XCTAssertFalse(visible.contains { $0.id == old })
+        let states = try await replace(w)
+        XCTAssertEqual(states.count, 502)
+        let snapshot = DeckInboxSnapshot(viewStates: Dictionary(uniqueKeysWithValues: states.map { ($0.id, $0) }))
+        let result = try await w.winnsSender.markAllDeckRead(snapshot: snapshot, channelId: Fixtures.channel1,
+                                                           connection: w.winnsConnection, workspace: workspace)
+        XCTAssertEqual(result.total, 1)
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertEqual(w.winns.rowsOf(files).first?["resource_id"] as? String, old)
+        let refreshed = try await replace(w)
+        XCTAssertEqual(refreshed.first { $0.resourceId == old }?.unread, false)
+        XCTAssertEqual(refreshed.filter { $0.unread }.count, 501)
+        w.winns.inject(.status(503, "unavailable"), matching: "file_resource_view_states")
+        do {
+            _ = try await replace(w)
+            XCTFail("An incomplete personal partition must abort replacement")
+        } catch {
+            let kept = try await w.winnsStore.reader.viewStates(workspaceId: workspace.id)
+            XCTAssertEqual(kept.count, 502)
+            XCTAssertEqual(kept.first { $0.resourceId == old }?.viewedActivityVersion, 12)
+        }
+    }
+
+    func testMovedFileCannotBeReadFromPreviousChannel() async throws {
+        let w = try await world()
+        let id = H.uuid(8037), workspace = w.winnsWorkspace
+        try await w.winnsStore.writer.upsertFiles(workspaceId: workspace.id, [file(id)])
+        let before = try await replace(w)
+        let snapshot = DeckInboxSnapshot(viewStates: Dictionary(uniqueKeysWithValues: before.map { ($0.id, $0) }))
+        try await w.winnsStore.writer.upsertFiles(workspaceId: workspace.id,
+            [file(id, rowVersion: 13, channel: Fixtures.channel2)])
+        let result = try await w.winnsSender.markAllDeckRead(snapshot: snapshot, channelId: Fixtures.channel1,
+                                                           connection: w.winnsConnection, workspace: workspace)
+        XCTAssertEqual(result.total, 0)
+        XCTAssertTrue(w.winns.rowsOf(files).isEmpty)
+        let moved = try await replace(w)
+        XCTAssertEqual(moved.first?.channelId, Fixtures.channel2)
+        XCTAssertEqual(moved.first?.unread, true)
+    }
+
+    func testGenericFileListFollowsCursorBeforeDeclaringComplete() async throws {
+        let w = try await world()
+        let tower = w.winns, typed = w.winnsTyped
+        w.transport.setHandler { request in
+            if let url = request.url, url.lastPathComponent == "files" {
+                let second = url.query?.contains("cursor=older") == true
+                let row = ["id": H.uuid(second ? 8102 : 8101), "workspace_id": Fixtures.workspaceId2,
+                           "channel_id": Fixtures.channel1, "row_version": "1"]
+                var page: [String: Any] = ["files": [row], "has_more": !second]
+                if !second { page["next_cursor"] = "older" }
+                return (200, page)
+            }
+            return try tower.handle(request) ?? typed.handle(request)
+        }
+        let result = try await w.api(w.winnsConnection).channelFiles(workspaceId: Fixtures.workspaceId2,
+                                                                   appNpub: TestKeys.npub, channelId: Fixtures.channel1)
+        XCTAssertTrue(result.complete)
+        XCTAssertEqual(result.files.map(\.id), [H.uuid(8101), H.uuid(8102)])
+        w.transport.setHandler { request in
+            if request.url?.lastPathComponent == "files" {
+                return (200, ["files": [], "has_more": true])
+            }
+            return try tower.handle(request) ?? typed.handle(request)
+        }
+        do {
+            _ = try await w.api(w.winnsConnection).channelFiles(workspaceId: Fixtures.workspaceId2,
+                                                               appNpub: TestKeys.npub, channelId: Fixtures.channel1)
+            XCTFail("A missing cursor must not authorize deleting older files")
+        } catch TowerError.listLimitReached("files") {}
+
     }
 
     func testMarkAllUsesTheCapturedFileVersionInThePersonalPartition() async throws {

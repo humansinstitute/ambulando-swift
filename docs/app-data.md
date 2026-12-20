@@ -78,8 +78,10 @@ SHA256 `f4046bd9…`; source-join verdicts in `Fixtures/inbox-joins.v1.json`, SH
 **File cards use the same generic state, with the file's current `row_version` as the token (Mac 182).** A file's private view/dismiss/unread state lives in the viewer's
 own row of the file partition (`file_resource_view_states`) and uses the identical planner, read and command rules as every other card; the only difference is the
 activity token, which is the file's CURRENT `row_version` from the ordinary file read. A file edit or new revision moves it and resurfaces the card (newer activity outruns a
-stored dismissal); comment-only activity does not move it and never resets the state. Candidates are the viewer's authorized, unarchived, cached files inside the five-day
-window at Tower's clock, newest first, within a per-round limit. There is no per-file request, no capture, no lease and no held-controls state: a file command is decided
+stored dismissal); comment-only activity does not move it and never resets the state. Mac build 385 follows channel file cursors and joins the complete personal partition to every authorized,
+unarchived file with a positive row version in SQLite. The five-day filter and display limits apply only to rendering. An incomplete partition read aborts
+the replacement and preserves the previous positions. Live file events finish the file list before replacing positions, and late file lists schedule a
+coalesced Inbox refresh. Channel read actions skip files that have since moved. There is no per-file request, no capture, no lease and no held-controls state: a file command is decided
 against the activity the card rendered (`observed_activity_version`), stored durably with its read profile, and resent as the same bytes and mutation id after an uncertain
 outcome; `mutation_id_reused` stops it as a conflict and only a plain CAS rejection rebases with a new id. The earlier source-revision snapshot provider (source-revision
 snapshots, provider selection, draft read profile 3 registry, token leases) was never activated and has been removed from this client; a stored command that carries a
