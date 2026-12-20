@@ -52,6 +52,8 @@ final class MacAgentDefinitions {
                     guard let context = try await context(model, entry, token: token) else { continue }
                     let steps = try await context.reconciler.reconcile()
                     guard context.current() else { continue }
+                    await applyConsents(context, model)
+                    guard context.current() else { continue }
                     let blocked = Set(steps.values.compactMap { if case let .blocked(r) = $0 { r } else { nil } })
                     notes[workspaceId] = blocked.isEmpty ? nil : "Blocked: " + blocked.sorted().joined(separator: ", ")
                 } catch {
@@ -81,6 +83,12 @@ final class MacAgentDefinitions {
     struct Context {
         let reconciler: AgentMachineReconciler
         let current: @MainActor () -> Bool
+        let store: AgentWorkspaceTables
+        let target: PersonalInboxTarget
+        let typed: TypedInboxRuntime
+        let ownerActor: String
+        let bindingId: String
+        let fingerprint: String
     }
 
     /// The owner-session reconciler for one workspace on the current account, after this machine's signed model report
@@ -144,7 +152,59 @@ final class MacAgentDefinitions {
         let reconciler = AgentMachineReconciler(workspaceId: workspaceId, ownerActorId: ownerActor, machineBindingId: device.id,
                                                 store: store, host: machine, approval: approval)
         try await reconciler.syncOffer(label: device.name, offered: nil, modelIds: ids, modelsReportedAt: reportedAt)
-        return Context(reconciler: reconciler, current: current)
+        guard let sender = runtime.personalInbox else { return nil }
+        return Context(reconciler: reconciler, current: current, store: store,
+                       target: PersonalInboxTarget(entry: entry, runtime: runtime, sender: sender), typed: typed,
+                       ownerActor: ownerActor, bindingId: device.id, fingerprint: fingerprint)
+    }
+
+    /// Phase 3 (machine rule 5): a verified consent, by the owner or a live delegate who did not write the edition, enables
+    /// the approved schedule of the **current** assignment on this Mac instead of the local enable. The assignment is read
+    /// through the existing execution checks; nothing is assigned, re-signed or relayed. Acts once per assignment.
+    private func applyConsents(_ context: Context, _ model: AppModel) async {
+        let target = context.target
+        let scope = target.boundary
+        guard let service = target.entry.connection.towerNpub,
+              let consents = try? await context.store.consents().filter({ $0.pins.bindingId == context.bindingId }),
+              !consents.isEmpty, let rows = try? await context.store.rows(),
+              let library = try? await context.typed.routineLibrary(validate: MacRoutineExecution.validator) else { return }
+        for version in Set(consents.map(\.pins.versionId)).sorted() {
+            guard context.current(), let proposal = library.proposals[version], proposal.isCurrent,
+                  proposal.payload["triggers"]?.values?.contains(where: { $0["kind"]?.text == "schedule" }) == true,
+                  (try? RoutineTestInputs(payload: proposal.payload))?.names.isEmpty == true,
+                  let key = try? AgentRoutineSetup.scheduleKey(origin: scope.origin, service: service, workspace: scope.workspaceId,
+                      app: scope.appNpub, owner: scope.signerNpub, channel: proposal.channel, edition: proposal.version, digest: proposal.digest)
+            else { continue }
+            do {
+                // Existing checks: current ledger head for exactly this edition, enrolled binding and authorised agents.
+                let record = try await context.typed.routineExecution(proposal, assigning: false, validate: MacRoutineExecution.validator)
+                guard let decision = record["decision"]?.text, let creator = record["creator"]?.text,
+                      let binding = record["binding"], binding["binding_id"]?.text == context.bindingId,
+                      binding["verified_fingerprint"]?.text == context.fingerprint else { continue }
+                let marker = scope.id + "|" + decision
+                guard !Self.acted.contains(marker) else { continue }
+                let assignment = RoutineTriggerConsent.Assignment(current: true, pins: try .init(
+                    channelId: proposal.channel, routineId: proposal.payload["routine_id"]?.text ?? "", versionId: proposal.version,
+                    decisionId: decision, bindingId: context.bindingId, payloadSha256: proposal.digest), editionAuthorActorId: creator)
+                guard RoutineTriggerConsent.enabling(consents, assignment: assignment, ownerActorId: context.ownerActor,
+                                                     grants: rows.grants, members: rows.members) != nil, context.current() else { continue }
+                if try await !AgentRoutineSetup.scheduleStatus(key).enabled {
+                    _ = try await MacRoutineExecution.launch(proposal, target: target, model: model, inputs: Data("{}".utf8),
+                                                             source: UUID().uuidString.lowercased(), scheduleKey: key)
+                }
+                Self.acted.insert(marker)
+            } catch {
+                // Kept pending: the local enable remains available and the next pass retries.
+                continue
+            }
+        }
+    }
+
+    /// Assignments this Mac already acted on for a consent (per workspace and decision). Stopping the schedule locally
+    /// afterwards is never undone by the same consent.
+    private static var acted: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "agents.consents.acted") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "agents.consents.acted") }
     }
 
     private func decision(_ edition: AgentEdition, _ current: AgentPortableSettings?, workspace: String) -> Bool? {

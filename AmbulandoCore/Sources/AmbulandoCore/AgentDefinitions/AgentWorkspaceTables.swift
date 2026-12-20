@@ -7,6 +7,7 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
     let client: TowerClient
     let tables: TypedInboxTables
     let workspaceId: String
+    let appNpub: String
     let members: @Sendable () async throws -> Set<String>
 
     static let read = ["agent_grants", "agent_machines", "agent_editions", "agent_status"]
@@ -14,6 +15,7 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
     init(client: TowerClient, workspaceId: String, appNpub: String, members: @escaping @Sendable () async throws -> Set<String>) {
         self.client = client
         self.workspaceId = workspaceId.lowercased()
+        self.appNpub = appNpub
         tables = TypedInboxTables(client: client, workspaceId: workspaceId, appNpub: appNpub, profileVersion: 7, allowed: AgentsSchema.tables)
         self.members = members
     }
@@ -40,6 +42,16 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
                                       machines: try await tables.rows("agent_machines").compactMap { try? AgentMachineOffer(row: $0) },
                                       statuses: try await tables.rows("agent_status").compactMap { try? AgentStatus(row: $0) },
                                       members: Set(members.map { $0.lowercased() }))
+        }
+    }
+
+    /// Phase 3: trigger consents whose signed envelope verifies again here. Malformed or forged rows are skipped.
+    public func consents() async throws -> [RoutineTriggerConsent] {
+        try await client.withTypedScope {
+            try await verify()
+            return try await tables.rows("routine_trigger_consents").compactMap {
+                try? RoutineTriggerConsent(row: $0, workspaceId: workspaceId, appNpub: appNpub)
+            }
         }
     }
 
