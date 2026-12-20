@@ -31,6 +31,8 @@ private struct LocalRoutineOutput: View {
         Text("Saved locally · Sync stopped. The assignment or signer is unavailable. No channel post confirmed.")
       case .pendingSync:
         Text("Execution finished · Answer saved on this Mac · Sync pending")
+      case .deliveryStopped:
+        Text("Answer saved and synced · Assignment changed · Channel post unconfirmed")
       case .pendingDelivery:
         Text("Answer saved and synced · Channel delivery unconfirmed")
       case .posted:
@@ -1626,7 +1628,7 @@ enum MacRoutineExecution {
     guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
     if testRun, !legacy, record["workspace_device"] == .bool(true),
       local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
-      try await runtime.requestManualRun(proposal, source: source, inputs: inputs, post: postToChat)
+      try await runtime.requestManualRun(proposal, inputs: inputs, post: postToChat)
       throw QueuedRun()
     }
     guard let digest = local else {

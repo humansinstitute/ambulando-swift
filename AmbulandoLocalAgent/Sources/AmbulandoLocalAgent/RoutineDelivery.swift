@@ -95,6 +95,12 @@ struct PendingDelivery: Codable, Sendable, Equatable {
                     guard !initial else { throw RoutineError.unsupportedAuthority }
                     return .savedLocally
                 }
+                if !initial {
+                    if try await ledger.superseded() {
+                        return try await confirm(ledger, initial: false, canComplete: false)
+                    }
+                    try await ledger.validateReplay?()
+                }
                 let head = try await ledger.startForRun(occurrence)
                 guard case .started(let id, let active) = head, id == previous, active == occurrence
                 else {
@@ -161,6 +167,12 @@ actor DeliveryOutbox {
             guard answers != nil else { throw RoutineError.writeUnconfirmed }
             try record(.savedLocally)
         } else if item.post != false {
+            if !initial, answers != nil, try await ledger.superseded() {
+                // Delivery requires the original assignment even when completion succeeded.
+                try record(.deliveryStopped)
+                try remove(item, store: store)
+                return
+            }
             try record(.pendingDelivery)
             // Once confirmed, discard the replayable envelope. Even if a later
             // read omits the receipt, this queue entry can only deliver it.
@@ -180,6 +192,10 @@ actor DeliveryOutbox {
         } else {
             try record(.privateResult)
         }
+        try remove(item, store: store)
+    }
+
+    private func remove(_ item: PendingDelivery, store: LocalAgentSecretStore) throws {
         let remaining = try pending(store).filter { !matches($0, item) }
         try store.upsert(service: service, account: account, data: JSONEncoder().encode(remaining))
     }

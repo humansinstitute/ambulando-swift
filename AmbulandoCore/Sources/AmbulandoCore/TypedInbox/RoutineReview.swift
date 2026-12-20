@@ -53,6 +53,27 @@
     }
   }
 
+  // Write before sending. Only the request digest and random ID survive a lost reply.
+  private actor ManualRunSources {
+    static let shared = ManualRunSources()
+
+    func reserve(_ file: URL) throws -> String {
+      if FileManager.default.fileExists(atPath: file.path) {
+        let source = try String(contentsOf: file, encoding: .utf8)
+        guard UUID(uuidString: source) != nil else { throw FreshCoreError("invalid_pending_source") }
+        return source
+      }
+      let source = UUID().uuidString.lowercased()
+      try Data(source.utf8).write(to: file, options: .atomic)
+      return source
+    }
+
+    func confirmed(_ file: URL, source: String) throws {
+      guard try String(contentsOf: file, encoding: .utf8) == source else { return }
+      try FileManager.default.removeItem(at: file)
+    }
+  }
+
   public struct RoutineProposal: Equatable, Sendable {
     public let payload: CoreJSON
     public let digest: String
@@ -496,16 +517,22 @@
       return (rows, try CoreJSON.parse(response.body)["next_cursor"]?.text)
     }
 
-    public func requestManualRun(_ proposal: RoutineProposal, source: String, inputs: Data, post: Bool) async throws {
+    public func requestManualRun(_ proposal: RoutineProposal, inputs: Data, post: Bool) async throws {
       guard proposal.scope == boundary.id, proposal.isCurrent, inputs.count <= 16384,
-        let routine = proposal.payload["routine_id"], UUID(uuidString: source) != nil
+        let routine = proposal.payload["routine_id"]
       else { throw FreshCoreError("edition_changed") }
-      let body = CoreJSON.object(["action": .string("admit"), "channel_id": .string(proposal.channel),
+      var fields: [String: CoreJSON] = ["action": .string("admit"), "channel_id": .string(proposal.channel),
         "subject_id": routine, "version_id": .string(proposal.version), "trigger_key": .string("manual"),
-        "source_id": .string(source), "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)])
-      let response = try await routinePost(body.canonicalData(), history: true)
+        "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)]
+      let key = try CoreJSON.array([.string(boundary.id), .string(proposal.digest), .object(fields)]).canonicalData()
+      let file = URL(fileURLWithPath: installation.store.path).deletingLastPathComponent()
+        .appendingPathComponent("manual-run-" + SHA256Hex.of(key))
+      let source = try await ManualRunSources.shared.reserve(file)
+      fields["source_id"] = .string(source)
+      let response = try await routinePost(CoreJSON.object(fields).canonicalData(), history: true)
       guard response.status == 200, UUID(uuidString: try CoreJSON.parse(response.body)["occurrence_id"]?.text ?? "") != nil
       else { throw FreshCoreError("manual_request_unconfirmed", status: response.status) }
+      try await ManualRunSources.shared.confirmed(file, source: source)
     }
 
     public func routineHistory(channel: String, cursor: String? = nil) async throws -> CoreJSON {

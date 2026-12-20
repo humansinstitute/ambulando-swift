@@ -565,6 +565,8 @@ private actor LedgerFixture {
         stored = try JSONSerialization.jsonObject(with: inline) as? RoutineObject
         completion = id()
     }
+    var reassigned = false
+    func reassign() { reassigned = true }
     func replaceStart() { claim = id() }
     let scope: RoutineAuthority
     let executor: String
@@ -600,6 +602,7 @@ private actor LedgerFixture {
                 "public_key": scope.installation, "verified_fingerprint": scope.fingerprint]
         case .inspect:
             var intent = pins
+            if reassigned { intent["decision_id"] = id(); intent["version_id"] = id() }
             intent["action"] = completion != nil ? "complete" : claim != nil ? "claim" : "assign"
             intent["occurrence_id"] = occurrence
             if let priorClaim, completion == nil {
@@ -1457,7 +1460,7 @@ extension RoutineEngineTests {
     func testSavedInstructionPreviewRenewalAndPendingSync() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }
-        for mode in ["private", "preview", "post", "replaced", "expired", "unsigned", "lostAck"] {
+        for mode in ["private", "preview", "post", "replaced", "expired", "unsigned", "lostAck", "reassigned"] {
             let scopeID = id()
             let enabled = mode != "private"
             let spec = RoutineDraft(base: nil, name: "Answer", summary: "Fixture", device: device, inputs: [],
@@ -1508,11 +1511,16 @@ extension RoutineEngineTests {
             if mode == "replaced" { await server.replaceStart() }
             if mode == "expired" { await server.expireStart() }
             if mode == "lostAck" { try await server.acceptWithoutAcknowledgement(XCTUnwrap(item.inline)) }
-            let terminal = ["replaced", "unsigned"].contains(mode)
+            if ["reassigned", "lostAck"].contains(mode) { await server.reassign() }
+            let terminal = ["replaced", "unsigned", "reassigned"].contains(mode)
             do {
                 try await queue.flush(item, ledger: ledger, store: store, answers: answers,
-                                      canComplete: !["unsigned", "lostAck"].contains(mode))
-                XCTAssertTrue(terminal || !delivery.enabled)
+                                      canComplete: mode != "unsigned")
+                XCTAssertTrue(terminal || !delivery.enabled || mode == "lostAck")
+                if mode == "lostAck" {
+                    XCTAssertEqual(try answers.status(occurrence), .deliveryStopped)
+                    XCTAssertEqual(try answers.load(occurrence).first?.text, "Saved answer")
+                }
             } catch {
                 guard !terminal && delivery.enabled else { throw error }
                 XCTAssertEqual(try answers.status(occurrence), .pendingDelivery)
@@ -1537,7 +1545,7 @@ extension RoutineEngineTests {
             let claims = await server.claims, renewals = await server.renewals, messages = await server.messages
             XCTAssertEqual(claims, 1)
             XCTAssertEqual(renewals, 0)
-            XCTAssertEqual(messages.count, ["post", "expired", "lostAck"].contains(mode) ? 1 : 0)
+            XCTAssertEqual(messages.count, ["post", "expired"].contains(mode) ? 1 : 0)
         }
     }
 

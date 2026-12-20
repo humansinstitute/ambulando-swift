@@ -64,7 +64,7 @@ public struct SavedRoutineAnswer: Codable, Sendable, Identifiable {
 }
 
 public enum RoutineSyncStatus: String, Sendable {
-    case pendingSync, pendingDelivery, posted, privateResult, savedLocally
+    case pendingSync, pendingDelivery, deliveryStopped, posted, privateResult, savedLocally
 }
 
 struct RoutineAnswers: Sendable {
@@ -209,7 +209,7 @@ struct AttemptJournal: Sendable {
                     case .savedLocally:
                         row.state = "savedLocally"
                         row.error = nil
-                    case .pendingDelivery, .posted, .privateResult:
+                    case .pendingDelivery, .deliveryStopped, .posted, .privateResult:
                         row.state = "completed"
                         row.error = nil
                     case nil:

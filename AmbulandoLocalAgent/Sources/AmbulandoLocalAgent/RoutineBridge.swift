@@ -323,14 +323,15 @@ extension LocalAgentRegistry {
         let canComplete = item.inline != nil && scope.suite == RoutineMachine.suite
         let (engine, binding, device, current, ledger) = try await connectLedger(
             scope, pipe: nil, deliveryOnly: !canComplete)
-        if canComplete {
+        var recovery = ledger
+        recovery.validateReplay = {
             let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
             try RoutineLaunch.requireActive(state)
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
         }
         let answers = try RoutineAnswers(root: hostRoot, scope: scope)
-        try await DeliveryOutbox.shared.flush(item, ledger: ledger, store: secretStore,
+        try await DeliveryOutbox.shared.flush(item, ledger: recovery, store: secretStore,
                                              answers: item.post == nil ? nil : answers, canComplete: canComplete)
     }
 

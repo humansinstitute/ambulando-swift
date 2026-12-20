@@ -27,6 +27,18 @@ installation npub for workspace device transitions. Only enrolment includes
 the suite. The host constructs each operation and never exposes a general
 request signer to the desktop, agent or Fx helper.
 
+A bound Routine claim includes `start_mode` set to `bound-v1` inside the
+signed intent. NStack rejects older claims before consuming an admission.
+Upgrade NStack and the assigned runner together. A confirmed start has no
+expiry and cannot be renewed. The historical proof vectors below predate
+this opt-in.
+
+Remote manual requests persist a random source UUID before admission.
+Retries reuse it for the same workspace, edition, inputs and posting choice
+until NStack returns an occurrence ID. Recovery checks the original receipt
+before considering a new signature. A changed assignment retires an unsent
+answer locally and stops unconfirmed posts without replaying the agent.
+
 Discovery, admissions, ledger queries, pinned input reads and inline results
 use the device wrapper. The desktop reads human-visible history and reviews
 proposals separately. The server checks current access on each device request.

@@ -97,6 +97,25 @@ struct RoutineLedger: Sendable {
     let transition: @Sendable (RoutineConsent, RoutineAuthority.Head, Data?) async throws -> Data
 
     var requestedOccurrence: String?
+    var validateReplay: (@Sendable () async throws -> Void)?
+
+    // Only a positive change of assignment retires a saved result. Transport
+    // failures and incomplete responses leave the encrypted envelope queued.
+    func superseded() async throws -> Bool {
+        guard let head = try await read(.inspect)["head"] as? RoutineObject,
+              let id = head["id"] as? String, isLowercaseUUID(id),
+              let intent = head["intent"] as? RoutineObject,
+              intent["subject_id"] as? String == scope.routine,
+              intent["channel_id"] as? String == scope.channel
+        else { throw RoutineError.writeUnconfirmed }
+        if intent["action"] as? String == "cancel" { return true }
+        guard let action = intent["action"] as? String, ["assign","claim","renew","complete"].contains(action),
+              let decision = intent["decision_id"] as? String, isLowercaseUUID(decision),
+              let version = intent["version_id"] as? String, isLowercaseUUID(version),
+              let binding = intent["binding_id"] as? String, isLowercaseUUID(binding)
+        else { throw RoutineError.writeUnconfirmed }
+        return decision != scope.decision || version != scope.edition || binding != scope.binding
+    }
 
     func read(_ action: LedgerQuery) async throws -> RoutineObject {
         guard let value = try JSONSerialization.jsonObject(with: await query(action)) as? RoutineObject

@@ -419,7 +419,11 @@ struct RoutineAuthenticationTests {
             func challenge(_ nonce: String) throws -> InstallationChallenge {
                 try .init(scope: s, timestamp: 1000, nonce: #require(Data(hexString: nonce)), intent: fields, size: size)
             }
-            let fixed = try challenge(v.proof.nonce)
+            // The historical vector predates the signed opt-in. Verify both wire formats.
+            var historical = fields
+            if v.action == "claim" { #expect(historical.removeValue(forKey: "start_mode") == "bound-v1") }
+            let fixed = try InstallationChallenge(scope: s, timestamp: 1000,
+                nonce: #require(Data(hexString: v.proof.nonce)), intent: historical, size: size)
             #expect(fixed.message == Data(v.message.utf8))
             #expect(fixed.proofID == v.proof_id && SHA256Hex.of(fixed.message) == v.digest)
             let der = try #require(Data(hexString: v.der))
@@ -427,7 +431,7 @@ struct RoutineAuthenticationTests {
             #expect(try JSONDecoder().decode(Proof.self, from: JSONSerialization.data(withJSONObject: proof)) == v.proof)
             #expect(throws: Error.self) { try fixed.proof(der: der + Data([0]), key: key) }
             // A second valid signature cannot produce a different replay key.
-            let repeated = try challenge(v.proof.nonce)
+            let repeated = fixed
             let second = try repeated.proof(der: Device().prove(repeated), key: key)
             #expect(second["sig"] as? String != v.proof.sig)
             #expect(repeated.proofID == v.proof_id)

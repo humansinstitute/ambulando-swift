@@ -79,7 +79,9 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                     if url.path.hasSuffix("/execution/admission") {
                         requests.append(body)
                         switch body["action"]?.text {
-                        case "admit": return (200, ["occurrence_id": occurrence])
+                        case "admit":
+                            if requests.count == 1 { return (200, [:] as [String: String]) }
+                            return (200, ["occurrence_id": occurrence])
                         case "pending": return (200, ["pending": [], "next_cursor": String(repeating: "c", count: 64)] as [String: Any])
                         default: throw URLError(.unsupportedURL)
                         }
@@ -189,18 +191,20 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    private func runtime(_ server: Server) async throws -> TypedInboxRuntime {
+    private func runtime(_ server: Server, directory: URL = temporaryDirectory()) async throws -> TypedInboxRuntime {
         let transport = StubTransport { try server.respond($0) }
         let connection = ConnectionRecord(origin: try TowerOrigin("https://fixture.example"), signerNpub: TestKeys.npub, towerNpub: nil)
         let workspace = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(server.workspace, label: "Fixture")))
         return try await TypedInboxRuntime.make(boundary: WorkspaceBoundary(connection: connection, workspace: workspace),
-            store: LocalStore(directory: temporaryDirectory()), signer: makeIdentity(), transport: transport,
+            store: LocalStore(directory: directory), signer: makeIdentity(), transport: transport,
             engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
     }
 
     func testRemotePreviewRetrySignsSameSourceAndNeverStartsOrPosts() async throws {
         let server = Server()
-        let runtime = try await runtime(server)
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = try await runtime(server, directory: directory)
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
         var fields = try XCTUnwrap(CoreJSON.parse(Data(contentsOf: url))["simple_daily_v1"]?["payload"]?.fields)
         fields["routine_id"] = .string(server.routine)
@@ -209,19 +213,23 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
         }
         let proposal = try XCTUnwrap(library.proposals.values.first)
-        let source = UUID().uuidString.lowercased()
+        do {
+            try await runtime.requestManualRun(proposal, inputs: Data("{}".utf8), post: false)
+            XCTFail("Missing acknowledgement")
+        } catch { XCTAssertEqual((error as? FreshCoreError)?.code, "manual_request_unconfirmed") }
+        let reopened = try await self.runtime(server, directory: directory)
         for _ in 0..<2 {
-            try await runtime.requestManualRun(proposal, source: source, inputs: Data("{}".utf8), post: false)
+            try await reopened.requestManualRun(proposal, inputs: Data("{}".utf8), post: false)
         }
         let key = String(repeating: "a", count: 64)
         let first = try await runtime.pendingManualRuns(fingerprint: key, cursor: nil)
         _ = try await runtime.pendingManualRuns(fingerprint: key, cursor: first.cursor)
-        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "pending", "pending"])
+        XCTAssertEqual(server.requests.map { $0["action"]?.text }, ["admit", "admit", "admit", "pending", "pending"])
         XCTAssertEqual(server.requests[0], server.requests[1])
-        XCTAssertEqual(server.requests[0]["source_id"]?.text, source)
+        XCTAssertNotEqual(server.requests[0]["source_id"], server.requests[2]["source_id"])
         XCTAssertEqual(server.requests[0]["post_to_chat"], .bool(false))
         XCTAssertEqual(server.requests[0]["subject_id"]?.text, server.routine)
-        XCTAssertEqual(server.requests[3]["cursor"]?.text, String(repeating: "c", count: 64))
+        XCTAssertEqual(server.requests[4]["cursor"]?.text, String(repeating: "c", count: 64))
         XCTAssertTrue(server.actions.isEmpty)
     }
 

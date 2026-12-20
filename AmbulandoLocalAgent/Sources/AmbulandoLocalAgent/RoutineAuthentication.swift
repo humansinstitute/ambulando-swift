@@ -95,6 +95,7 @@ final class RoutineAuthentication {
         switch (operation, head) {
         case (.claim, .ready(let previous)):
             intent["action"] = "claim"
+            intent["start_mode"] = "bound-v1"
             intent["previous_id"] = previous
         case (.complete, .started(let previous, let active)),
              (.publishPrepared, .started(let previous, let active)),
