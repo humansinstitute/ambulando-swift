@@ -384,7 +384,7 @@ struct AppsView: View {
                     Button("Manage apps", systemImage: "slider.horizontal.3") { if permitted { managing = true } }.disabled(!permitted)
                         .accessibilityIdentifier("apps.manage")
                 }
-                #if os(macOS)
+                #if !GRANDPARENT_CHAT
                 if permitted, let scope = currentBoundary {
                     let key = "private-site-links:" + scope
                     if let error = model.syncError(forKey: key) {
@@ -394,6 +394,11 @@ struct AppsView: View {
                     } else if model.syncStatus.connectionFailures.contains(key) {
                         privateSyncWarning("Couldn’t sync private apps. Check your connection.")
                     }
+                }
+                #endif
+                #if os(iOS) && !GRANDPARENT_CHAT
+                if permitted, let scope = currentBoundary {
+                    PhonePrivateApps(model: model, scope: scope, active: canLaunch).id(scope)
                 }
                 #endif
                 if permitted {
@@ -471,7 +476,7 @@ struct AppsView: View {
         .onChange(of: model.canRead) { _, readable in if !readable { managing = false } }
         .onChange(of: model.navigation.value.accessLost) { _, lost in if lost { managing = false } }
     }
-    #if os(macOS)
+    #if !GRANDPARENT_CHAT
     private func privateSyncWarning(_ message: String) -> some View {
         HStack {
             Label(message, systemImage: "exclamationmark.icloud")
@@ -513,7 +518,7 @@ struct AppsView: View {
     }
     private func refresh(force: Bool = false) {
         guard canLaunch else { return }
-        #if os(macOS)
+        #if !GRANDPARENT_CHAT
         if let entry = model.enabledWorkspaceEntries.first(where: { $0.id == currentBoundary }) {
             model.refreshPrivateSites(entry, replacePending: force)
         }

@@ -1,5 +1,21 @@
 import Foundation
+#if os(macOS)
 import PrivateHTTP
+#else
+import zlib
+
+private func site_inflate(_ dest: UnsafeMutableRawPointer?, _ size: UInt32,
+                          _ source: UnsafeRawPointer?, _ length: UInt32) -> Int {
+    var stream = z_stream()
+    stream.next_in = UnsafeMutablePointer(mutating: source?.assumingMemoryBound(to: UInt8.self))
+    stream.avail_in = length
+    stream.next_out = dest?.assumingMemoryBound(to: UInt8.self)
+    stream.avail_out = size
+    guard inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return 0 }
+    defer { inflateEnd(&stream) }
+    return inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == size && stream.total_in == length ? 1 : 0
+}
+#endif
 
 struct SiteManifest: Codable, Equatable, Sendable {
     let version: Int
@@ -36,6 +52,7 @@ struct SiteManifest: Codable, Equatable, Sendable {
 struct PrivatePackage: Sendable {
     let manifest: SiteManifest
     let html: String
+    private(set) var iconPNG: Data? = nil
     let digest: String
 
     init(_ data: Data) throws {
@@ -110,6 +127,14 @@ struct PrivatePackage: Sendable {
               let index = entries["index.html"], let page = String(data: index, encoding: .utf8) else { throw invalid }
         manifest = try JSONDecoder().decode(SiteManifest.self, from: json)
         guard manifest.valid else { throw invalid }
+        // Optional display metadata comes from the verified ZIP, never from a remote image URL.
+        if let row = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+           let icon = row["icon"] as? String, icon.hasPrefix("data:image/png;base64,"),
+           let png = Data(base64Encoded: String(icon.dropFirst("data:image/png;base64,".count))),
+           png.count >= 24, png.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]),
+           [16,20].allSatisfy({ start in
+               (1...1024).contains(png[start..<start+4].reduce(0) { $0 * 256 + Int($1) })
+           }) { iconPNG = png }
         html = page
     }
 }

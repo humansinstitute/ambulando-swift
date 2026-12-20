@@ -39,6 +39,7 @@ enum MusterRelease {
     var valid: () -> Bool = { false }
 
     var visible: () -> Bool = { false }
+    #if os(macOS)
     private weak var confirmation: NSWindow?
 
     func revoke() {
@@ -62,7 +63,40 @@ enum MusterRelease {
         return response == .alertFirstButtonReturn && valid() && visible() && web.url == origin
     }
 
+    #else
+    weak var browser: BrowserModel?
+    private var pending: UUID?
+
+    func revoke() {
+        network.revoke()
+        if let pending, browser?.dialog?.id == pending {
+            browser?.dialog?.reply(false)
+            browser?.dialog = nil
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        guard let browser, browser.dialog == nil, frame.isMainFrame, frame.securityOrigin.protocol == "https",
+              frame.securityOrigin.host == origin.host, webView === web, web.url == origin,
+              message.count <= 2000, valid(), visible() else { return false }
+        defer { pending = nil }
+        let result = await withCheckedContinuation { continuation in
+            var answered = false
+            let dialog = BrowserDialog(origin: manifest.alias, message: message, confirm: true) { answer in
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: answer)
+            }
+            pending = dialog.id
+            browser.dialog = dialog
+        }
+        return result && valid() && visible() && web.url == origin
+    }
+    #endif
+
     var committed: (() -> Void)?
+    var closeForReload: (() -> Void)?
     private let html: String
 
     convenience init(zip: Data, profile: UUID, configure: ((WKUserContentController) -> Void)? = nil) async throws {
@@ -106,12 +140,25 @@ enum MusterRelease {
         if starting, action.targetFrame?.isMainFrame == true, action.request.url == origin {
             starting = false
             decisionHandler(.allow)
+        } else if action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame == true,
+                  action.navigationType == .reload || action.request.url == origin {
+            // Tracker uses location.reload() to lock. Never resolve the synthetic
+            // HTTPS origin or leave the previous unlocked document on screen.
+            web.isHidden = true
+            revoke()
+            decisionHandler(.cancel)
+            closeForReload?()
         } else if action.sourceFrame.isMainFrame, action.shouldPerformDownload,
                   action.request.url?.absoluteString.hasPrefix("blob:" + origin.absoluteString) == true {
+            #if os(macOS)
             decisionHandler(.download)
+            #else
+            decisionHandler(valid() && visible() ? .download : .cancel)
+            #endif
         } else { decisionHandler(.cancel) }
     }
 
+    #if os(macOS)
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void) {
         guard frame.isMainFrame, let window = webView.window else { completionHandler(nil); return }
@@ -142,4 +189,12 @@ enum MusterRelease {
         return panel.url
         #endif
     }
+    #else
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        guard let browser, webView === web, valid(), visible() else { download.cancel { _ in }; return }
+        browser.startDownload(download, from: webView)
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? { nil }
+    #endif
 }

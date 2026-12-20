@@ -29,11 +29,9 @@ struct BrowserView: View {
                 notice("Ambulando is locked. Websites cannot use your Nostr key until you unlock.", systemImage: "lock")
                     .accessibilityIdentifier("browser.locked")
             }
-            #if os(macOS)
             if let tab = browser.selected, tab.privateViewer != nil {
                 privatePermissions(tab)
             }
-            #endif
             if browser.grantSaveFailed {
                 HStack {
                     Text("Key permissions could not be saved. Retry before quitting.")
@@ -50,12 +48,8 @@ struct BrowserView: View {
             // Swiped away: the same as rejecting.
             if value == nil, let prompt = browser.prompt { browser.answer(prompt, .deny(remember: false)) }
         })) { prompt in
-            #if os(macOS)
             let scope = browser.tabs.first { $0.id == prompt.context.tabId }?.installationLabel
             NostrApprovalSheet(prompt: prompt, installation: scope) { browser.answer(prompt, $0) }
-            #else
-            NostrApprovalSheet(prompt: prompt) { browser.answer(prompt, $0) }
-            #endif
         }
         .modifier(BrowserDownloadExporter(browser: browser))
         .sheet(isPresented: $browser.showingTabs) { BrowserTabsView() }
@@ -71,7 +65,6 @@ struct BrowserView: View {
         } message: { dialog in Text(dialog.message) }
     }
 
-    #if os(macOS)
     private func privatePermissions(_ tab: BrowserTab) -> some View {
         let origin = tab.localPermissionOrigin
         let permissions = browser.permissions(origin: origin)
@@ -102,7 +95,6 @@ struct BrowserView: View {
             }
         }
     }
-    #endif
 
     private var bottomBar: some View {
         HStack(spacing: 2) {
@@ -421,19 +413,12 @@ struct NostrApprovalSheet: View {
                     }
                     if !event.tags.isEmpty {
                         Section("Tags (\(event.tags.count))") {
-                            #if os(macOS)
                             ScrollView {
                                 Text(verbatim: String(reflecting: event.tags))
                                     .font(.amb(.caption, design: .monospaced)).lineLimit(nil)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                             }.frame(maxHeight: 150)
-                            #else
-                            ForEach(Array(event.tags.prefix(20).enumerated()), id: \.offset) { _, tag in
-                                Text(tag.map { String($0.prefix(120)) }.joined(separator: " · ")).font(.amb(.caption, design: .monospaced)).lineLimit(3)
-                            }
-                            if event.tags.count > 20 { Text("and \(event.tags.count - 20) more").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground) }
-                            #endif
                         }
                     }
                 }
@@ -468,6 +453,10 @@ struct NostrApprovalSheet: View {
                         }
                         .buttonStyle(.bordered)
                     }
+                    #else
+                    if prompt.context.origin.hasPrefix("local://") {
+                        Button("Allow key requests for this launch (up to 60 minutes)") { decide(.allowAll(.hour)) }
+                    }
                     #endif
                     Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
                         .accessibilityIdentifier("nostr.deny")
@@ -496,7 +485,7 @@ struct NostrApprovalSheet: View {
             return "Only this installation, version, workspace and key. HTTP signatures cover all methods and paths on declared origins. Timed access allows public key access, any signing kind, self-encryption and self-decryption. Use never extends it. Lock or quit ends it early. No extra file or network access. Revoke above the browser bar."
         }
         #else
-        if prompt.context.origin.hasPrefix("local://") { return "Approval is for this request only. This local app cannot encrypt or decrypt messages." }
+        if prompt.context.origin.hasPrefix("local://") { return "Timed access allows public key requests, workspace HTTP signatures and encryption or decryption with your own key. Revoke above the browser bar." }
         #endif
         return scope + " Always allow remembers this exact site and active account after restart. Revoke in the browser’s Site permissions menu."
     }

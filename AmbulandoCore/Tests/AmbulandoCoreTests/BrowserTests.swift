@@ -184,6 +184,16 @@ final class NIP07BrokerTests: XCTestCase {
 
     }
 
+    func testLocalAppRefusesOtherPeerBeforePrompting() async throws {
+        let broker = makeBroker()
+        let request = await start(broker, "nip44.encrypt", ["pubkey": String(repeating: "11", count: 32),
+                                  "plaintext": "synthetic"], origin: "local://tracker.ambulando/fixture")
+        XCTAssertNil(broker.current)
+        if let prompt = broker.current { broker.resolve(prompt.id, .deny(remember: false)) }
+        let result = await request.value
+        XCTAssertEqual(result, .failure(.denied))
+    }
+
     func testPrivateInstallationQueueExpiryRestartAndRevocation() async throws {
         try await checkPrivateApproval(.hour, seconds: 3600)
         try await checkPrivateApproval(.day, seconds: 86400)

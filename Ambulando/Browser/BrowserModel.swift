@@ -19,13 +19,13 @@ final class BrowserTab: Identifiable {
     var refusal: String?
     #if os(macOS)
     var viewer: SiteViewer?
+    #endif
     var privateViewer: PrivateSiteViewer?
     var installationID: String?
     var installationValid: (() -> Bool)?
     // Independent of both the WebKit storage origin and the document lifetime.
     var localPermissionOrigin = ""
     var installationLabel = ""
-    #endif
     /// Bumped on every main-frame commit; `window.nostr` requests are bound to the document that made them.
     @ObservationIgnored var documentId: UInt64 = 0
     /// The committed page's HTTPS origin (nil for `about:blank` and anything not HTTPS).
@@ -36,9 +36,7 @@ final class BrowserTab: Identifiable {
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
 
     var displayHost: String? {
-        #if os(macOS)
         if let privateViewer { return privateViewer.manifest.alias }
-        #endif
         return url?.host
     }
 
@@ -58,9 +56,7 @@ final class BrowserTab: Identifiable {
     }
 
     func invalidate() {
-        #if os(macOS)
         privateViewer?.revoke()
-        #endif
         closed = true
         observations.forEach { $0.invalidate() }
         observations = []
@@ -356,6 +352,9 @@ final class BrowserModel {
         broker?.tabClosed(tab.id)
         if downloadTransfer?.tab === tab { downloadTransfer?.cancel() }
         tab.invalidate()
+        #if os(iOS)
+        if tab.privateViewer != nil { broker?.forget(tab.localPermissionOrigin) }
+        #endif
         tab.webView.stopLoading()
         tab.webView.navigationDelegate = nil
         tab.webView.uiDelegate = nil
@@ -418,6 +417,7 @@ final class BrowserModel {
     }
 
     func load(_ url: URL, in tab: BrowserTab) {
+        if tab.privateViewer != nil { open(url); return }
         switch BrowserURLPolicy.decide(url, mainFrame: true) {
         case .load:
             tab.refusal = nil
@@ -450,9 +450,7 @@ final class BrowserModel {
     func answer(_ prompt: NIP07Prompt, _ decision: NIP07Decision) { broker?.resolve(prompt.id, decision) }
 
     func setLocked(_ value: Bool) {
-        #if os(macOS)
         if value { for tab in tabs where tab.privateViewer != nil { close(tab) } }
-        #endif
         locked = value
         broker?.setLocked(value)
         if value { dialog?.reply(false); dialog = nil }
@@ -474,7 +472,20 @@ final class BrowserModel {
 
     func accountChanged() { broker?.accountChanged() }
 
-    func revoke(grant: String) { broker?.revoke(grant) }
+    func revoke(grant: String) {
+        broker?.revoke(grant)
+        #if os(iOS)
+        if let origin = grant.split(separator: "|").first { endPrivateLaunch(String(origin)) }
+        #endif
+    }
+
+    #if os(iOS)
+    private func endPrivateLaunch(_ origin: String) {
+        // Closing invalidates the session, cancels outstanding transfers and
+        // discards signed events that have not yet been consumed by fetch.
+        for tab in tabs where tab.privateViewer != nil && tab.localPermissionOrigin == origin { close(tab) }
+    }
+    #endif
 
     func permissions(origin: String) -> [(key: String, label: String)] {
         operationGrants.sorted().compactMap { grant in
@@ -491,7 +502,15 @@ final class BrowserModel {
         }
     }
 
-    func forget(origin: String) { broker?.forget(origin) }
+    func forget(origin: String) {
+        #if os(iOS)
+        if tabs.contains(where: { $0.privateViewer != nil && $0.localPermissionOrigin == origin }) {
+            endPrivateLaunch(origin)
+            return
+        }
+        #endif
+        broker?.forget(origin)
+    }
 
     /// The identity was removed or the Tower disconnected: tabs close and no site keeps a permission.
     func reset() {
@@ -602,8 +621,19 @@ final class BrowserScriptHandler: NSObject, WKScriptMessageHandlerWithReply {
             return (nil, NIP07Error.invalid("malformed request").message)
         }
         var permissionOrigin = origin
-        #if os(macOS)
         if let host = tab.privateViewer {
+            #if os(iOS)
+            if method == "signEvent" {
+                guard let event = body["params"] as? [String:Any], event["kind"] as? Int == 27235,
+                      let tags = event["tags"] as? [[String]],
+                      event["content"] as? String == "", tags.count >= 2,
+                      tags[0].count == 2, tags[0][0] == "u", tags[1].count == 2, tags[1][0] == "method",
+                      host.network.allows(tags[0][1], method: tags[1][1]),
+                      tags[1][1] == "GET" ? tags.count == 2 :
+                        (tags.count == 3 && tags[2].count == 2 && tags[2][0] == "payload" &&
+                         tags[2][1].wholeMatch(of: /[0-9a-f]{64}/) != nil) else { return (nil, NIP07Error.denied.message) }
+            }
+            #endif
             guard origin + "/" == host.origin.absoluteString, host.valid(),
                   ["getPublicKey","signEvent","nip44.encrypt","nip44.decrypt"].contains(method) else {
                 return (nil, NIP07Error.denied.message)
@@ -617,20 +647,21 @@ final class BrowserScriptHandler: NSObject, WKScriptMessageHandlerWithReply {
             }
             permissionOrigin = tab.localPermissionOrigin
         }
-        #endif
         let document = tab.documentId
         let result = await broker.handle(method: method, params: body["params"],
                                          context: NIP07Context(tabId: tab.id, documentId: document, origin: permissionOrigin)) { [weak model, weak tab, weak webView] in
             guard let model, model.presented, let tab, let webView, !tab.closed, tab.webView === webView else { return false }
-            #if os(macOS)
-            if tab.privateViewer != nil {
-                guard model.selected === tab, tab.installationValid?() == true, webView.window?.isVisible == true else { return false }
+            if let host = tab.privateViewer {
+                guard model.selected === tab, tab.installationValid?() == true, host.visible() else { return false }
             }
-            #endif
             return tab.documentId == document && tab.origin == origin
         }
         switch result {
-        case .success(let reply): return (reply.javaScriptValue, nil)
+        case .success(let reply):
+            #if os(iOS)
+            if case .event(let event) = reply { tab.privateViewer?.network.approved(event) }
+            #endif
+            return (reply.javaScriptValue, nil)
         case .failure(let error): return (nil, error.message)
         }
     }

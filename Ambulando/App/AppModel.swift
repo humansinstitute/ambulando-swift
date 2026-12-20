@@ -62,6 +62,9 @@ enum WorkRoute: Hashable {
 @MainActor
 @Observable
 final class AppModel {
+    #if os(iOS)
+    var phonePrivateLinks: [String: [PrivateSiteLink]] = [:]
+    #endif
     #if os(macOS)
     struct RoutineLinkTarget: Equatable, Sendable {
         let workspaceId: String
@@ -121,6 +124,8 @@ final class AppModel {
             if !isUnlocked || identity.npub != oldValue.npub {
                 #if os(macOS)
                 clearSites()
+                #else
+                phonePrivateLinks.removeAll()
                 #endif
                 cancelFreshCoreConnection()
                 cancelPendingTowerSelection()
@@ -169,7 +174,12 @@ final class AppModel {
     }
     /// Invalidates delayed wiki navigation even when an account/workspace switches away and back during a wait.
     @ObservationIgnored private(set) var wikiContextEpoch = 0 {
-        didSet { linkRevision &+= 1 }
+        didSet {
+            linkRevision &+= 1
+            #if os(iOS)
+            for tab in browser.tabs where tab.privateViewer != nil { browser.close(tab) }
+            #endif
+        }
     }
     private(set) var syncStatus = SyncSnapshot() {
         didSet { if oldValue.errors != syncStatus.errors { syncErrors = syncStatus.errors } }
@@ -1201,7 +1211,7 @@ final class AppModel {
                 await resumeWorkspace(entry, force: force)
                 guard let runtime = entry.runtime else { return }
                 await runtime.sync.refreshWorkspace(entry.connection, entry.workspace, priority: .background, force: force)
-                #if os(macOS)
+                #if !GRANDPARENT_CHAT
                 refreshPrivateSites(entry)
                 #endif
                 await runtime.sync.refreshPins(entry.connection, entry.workspace, priority: .background, force: force)
@@ -2249,7 +2259,7 @@ extension AppModel {
                 await runtime.outbox.kick(entry.connection, force: true)
                 await runtime.writes.kick(entry.connection, force: true)
                 await runtime.personalInbox?.kickIfNeeded(force: true)
-                #if os(macOS)
+                #if !GRANDPARENT_CHAT
                 refreshPrivateSites(entry)
                 #endif
             }

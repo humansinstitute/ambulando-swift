@@ -38,6 +38,14 @@ final class BrowserDownloadTransfer: NSObject, WKDownloadDelegate {
               response.expectedContentLength <= Self.limit else {
             cancel("Download unavailable or exceeds the 100 MB limit."); return nil
         }
+        if let host = tab?.privateViewer {
+            guard host.valid(), host.visible(), response.mimeType == "application/json",
+                  response.url?.absoluteString.hasPrefix("blob:" + host.origin.absoluteString) == true,
+                  (1...10_000_000).contains(response.expectedContentLength) else {
+                cancel("Private apps can export only local JSON files up to 10 MB.")
+                return nil
+            }
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             cancel("Download failed (HTTP \(http.statusCode))."); return nil
         }
@@ -54,8 +62,8 @@ final class BrowserDownloadTransfer: NSObject, WKDownloadDelegate {
     }
 
     func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                  decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void) {
-        guard let url = request.url, url.scheme == "https", BrowserURLPolicy.decide(url, mainFrame: true) == .load else {
+                  decisionHandler: @escaping @MainActor @Sendable (WKDownload.RedirectPolicy) -> Void) {
+        guard tab?.privateViewer == nil, let url = request.url, url.scheme == "https", BrowserURLPolicy.decide(url, mainFrame: true) == .load else {
             decisionHandler(.cancel); cancel("Download redirected to an unsupported address."); return
         }
         decisionHandler(.allow)
@@ -71,6 +79,9 @@ final class BrowserDownloadTransfer: NSObject, WKDownloadDelegate {
                     return try Data(contentsOf: destination)
                 }.value
                 guard !stopped, model.presented, tab?.closed == false else { cleanup(); return }
+                if let host = tab?.privateViewer {
+                    guard host.valid(), host.visible(), bytes.count <= 10_000_000 else { cleanup(); return }
+                }
                 model.downloadFile = BrowserDownloadFile(bytes: bytes)
                 model.downloadFilename = destination.lastPathComponent
                 model.exportingDownload = true

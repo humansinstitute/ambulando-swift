@@ -335,6 +335,60 @@ Lock, workspace changes, channel loss and removal invalidate the tab.
 Archiving or deleting a listing keeps the installation and local WebKit data.
 Back up important data before clearing that store.
 
+### Private apps on iPhone (134) and Mac (392)
+
+With the same account and workspace enabled, refresh Apps on Mac and then
+on iPhone. Existing Mac installations supply the original discovery links
+automatically. On iPhone, open **Apps → Private apps**, select Tracker,
+review its File ID, revision, server and data namespace, then choose
+**Trust and open**. Approve key operations once or for up to an hour in
+this launch. Tracker's **Lock** closes the tab. On iPhone **Revoke all key
+approvals** also closes the tab and cancels outstanding transfers. It cannot
+undo a write already received by the server.
+The verified package supplies the displayed title and optional PNG after launch.
+
+The phone follows the same standard-workspace discovery rules as Mac.
+It never publishes a copy of the Mac browser profile, locally saved data,
+credentials or approvals. It rechecks File access before downloading and
+after approval. A newer revision of the same File and alias needs fresh
+approval. A changed digest at the same revision fails verification.
+Removing the directory row removes the link on refresh. An existing Mac
+installation can publish a missing link again. **Hide on this phone** and
+Mac removal are local choices. Use **Restore hidden private apps** on
+iPhone to undo hiding.
+
+The phone accepts offline v1 packages and supports the Tracker v1 network
+profile in `PrivateRowsPolicy.swift`. The latter binds the configured server,
+workspace, routing app and Tracker data namespace separately. Only the
+approved NIP-98 requests for identity, registration and private rows pass
+through the phone bridge. Tracker handles its own encrypted records.
+A different origin or network profile requires a compatible client.
+Ordinary links retain their normal browser behavior. Generated JSON exports
+use the system file picker and are limited to 10 MB.
+
+### Synthetic phone checks
+
+Use a disposable Tracker ZIP built from the source with its embedded PNG
+and default namespace. Set `scratch` to an empty ignored directory and
+`zip` to that archive. The first check uses Mac WebKit with mocked signing
+and fetch. The second links an existing Mac Release build of AmbulandoCore
+and uses separate disposable stores, a synthetic signer and a mock directory.
+Both checks run locally. An iPhone build and on-device test remain separate.
+
+```sh
+swiftc -swift-version 6 -I Config/PrivateHTTP \
+  Ambulando/Browser/Private{SiteViewer,Package,Fetch,RowsPolicy}.swift \
+  scripts/check-phone-private-site.swift -o "$scratch/check-phone"
+"$scratch/check-phone" "$zip"
+b=build/mac-release/Build
+p="$b/Products/Release"
+swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos15.0 \
+  -I "$p" -Xcc -fmodule-map-file="$b/Intermediates.noindex/GeneratedModuleMaps/libsecp256k1.modulemap" \
+  "$p"/{AmbulandoCore,AmbulandoSyncCrypto,CryptoSwift,FxProtocol,P256K,libsecp256k1}.o \
+  -lsqlite3 -lz scripts/check-private-sync.swift -o "$scratch/check-sync"
+"$scratch/check-sync" "$zip"
+```
+
 ### Regression checks
 
 For a synthetic cross-device check, run
@@ -365,7 +419,7 @@ For the standalone WebKit check compile and run from the repository root.
 
 ```sh
 swiftc -swift-version 6 -D PRIVATE_SITE_CHECK -I Config/PrivateHTTP \
-  AmbulandoMac/Private{SiteViewer,Package,Fetch}.swift \
+  Ambulando/Browser/Private{SiteViewer,Package,Fetch}.swift \
   scripts/check-private-site.swift -o "$scratch/check-private-site"
 "$scratch/check-private-site" "$AMBULANDO_SITE_ZIP"
 ```

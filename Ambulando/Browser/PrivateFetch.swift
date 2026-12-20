@@ -1,4 +1,5 @@
 import WebKit
+#if os(macOS)
 import PrivateHTTP
 
 // Only the atomic cancellation flag is shared between the UI and transfers.
@@ -43,15 +44,84 @@ struct APIRequest: Sendable {
     }
 }
 
+#else
+import AmbulandoCore
+
+private final class NoPrivateRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+#endif
+
 @MainActor final class PrivateFetch: NSObject, WKScriptMessageHandlerWithReply {
     weak var viewer: PrivateSiteViewer?
+    #if os(macOS)
     private let gate = TransferGate()
     #if DEBUG && AMBULANDO_TEST
     let deployment = DisposableDeployment()
     #endif
-    private var active = 0
+
     func revoke() { viewer = nil; gate.stop() }
 
+    #else
+    var boundary: WorkspaceBoundary?
+    private var approvals: [NostrEvent] = []
+
+    func approved(_ event: NostrEvent) {
+        guard viewer?.valid() == true else { return }
+        if approvals.count >= 12 { approvals.removeFirst() }
+        approvals.append(event)
+    }
+
+    private func consume(_ authorization: String?, url: String, method: String, data: Data) -> Bool {
+        guard let authorization, authorization.hasPrefix("Nostr "),
+              let bytes = Data(base64Encoded: String(authorization.dropFirst(6))),
+              let event = try? JSONDecoder().decode(NostrEvent.self, from: bytes),
+              event.kind == 27235, event.content.isEmpty,
+              NostrKeys.npub(publicKeyHex: event.pubkey) == boundary?.signerNpub,
+              let index = approvals.firstIndex(of: event) else { return false }
+        var tags = [["u", url], ["method", method]]
+        if method == "POST" { tags.append(["payload", SHA256Hex.of(data)]) }
+        guard event.tags == tags else { return false }
+        approvals.remove(at: index)
+        return true
+    }
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config, delegate: NoPrivateRedirects(), delegateQueue: nil)
+    }()
+
+    func revoke() { viewer = nil; approvals.removeAll(); session.invalidateAndCancel() }
+
+    private nonisolated static func send(_ request: URLRequest, using session: URLSession) async throws -> (Int, String) {
+        let (stream, response) = try await session.bytes(for: request)
+        defer { stream.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.url == request.url,
+              !(300...399).contains(http.statusCode), http.expectedContentLength <= 8388608 else { throw URLError(.badServerResponse) }
+        var bytes = Data()
+        for try await byte in stream {
+            guard bytes.count < 8388608 else { throw URLError(.dataLengthExceedsMaximum) }
+            bytes.append(byte)
+        }
+        return (http.statusCode, bytes.base64EncodedString())
+    }
+
+    func allows(_ target: String, method: String) -> Bool {
+        guard let boundary, let manifest = viewer?.manifest,
+              PrivateRowsPolicy.supports(manifest, origin: boundary.origin, workspaceID: boundary.workspaceId,
+                                         app: boundary.appNpub) else { return false }
+        return PrivateRowsPolicy.allows(target, method: method)
+    }
+    #endif
+
+    private var active = 0
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) async -> (Any?, String?) {
         let denied: (Any?, String?) = (nil, "Private site request refused or unavailable")
         let frame = message.frameInfo
@@ -69,17 +139,31 @@ struct APIRequest: Sendable {
               }), let base64 = body["data"] as? String, base64.count <= 11_184_812,
               let data = Data(base64Encoded: base64), data.count <= 8_388_608,
               data.isEmpty || !["GET","HEAD"].contains(method) else { return denied }
-        #if DEBUG && AMBULANDO_TEST
+        #if os(macOS) && DEBUG && AMBULANDO_TEST
         if PrivateSiteFixture.enabled {
             return deployment.reply(url, method, headers, data) ?? denied
         }
         #endif
         active += 1
         defer { active -= 1 }
+        #if os(iOS)
+        guard allows(url, method: method), let target = URL(string: url), let boundary,
+              ["GET", "POST"].contains(method), consume(headers["authorization"], url: url, method: method, data: data),
+              headers["x-flightdeck-pg-app-npub"] == boundary.appNpub,
+              Set(headers.keys).isSubset(of: ["authorization","x-flightdeck-pg-app-npub","content-type","accept"]) else { return denied }
+        var request = URLRequest(url: target)
+        request.httpMethod = method
+        request.allHTTPHeaderFields = headers
+        request.httpShouldHandleCookies = false
+        if method == "POST" { request.httpBody = data }
+        guard let result = try? await Self.send(request, using: session), viewer === host, host.valid() else { return denied }
+        return (["status": result.0, "data": result.1, "headers": ["content-type": "application/json"]], nil)
+        #else
         let request = APIRequest(url: url, method: method, headers: headers, data: data)
         guard let (status, bytes, fields) = await Task.detached(priority: .utility, operation: { [gate] in request.send(gate) }).value,
               viewer === host, host.valid() else { return denied }
         return (["status":status, "data":bytes.base64EncodedString(), "headers":fields], nil)
+        #endif
     }
 
     static let script = """
