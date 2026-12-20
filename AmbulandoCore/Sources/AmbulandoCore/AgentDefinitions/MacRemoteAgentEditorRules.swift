@@ -32,46 +32,16 @@ extension AgentDefinitions {
         head.map { AgentNextEdition(baseEditionId: $0.id, revisionNo: $0.revisionNo + 1) } ?? AgentNextEdition(baseEditionId: "", revisionNo: 1)
     }
 
-    /// The chain with conflicts: an eligible child of a step on the path that lost to the chosen child.
+    /// The chain with conflicts and the next save, from the shared `requestedEdition` (one implementation for the host and
+    /// the editor). `reportedEditionId`: see `requestedEdition`; only for a caller that can't read peer grants.
     public static func editorChain(_ editions: [AgentEdition], ownerActorId: String, agentId: String,
-                                   authority: (AgentEdition) -> AgentAuthority?, appliedEditionId: String = "") -> AgentEditorChain {
+                                   authority: (AgentEdition) -> AgentAuthority?, appliedEditionId: String = "",
+                                   reportedEditionId: String? = nil) -> AgentEditorChain {
         let requested = requestedEdition(editions, ownerActorId: ownerActorId, agentId: agentId, authority: authority,
-                                         appliedEditionId: appliedEditionId)
-        let scoped = editions.filter { inOwnerScope($0.meta, ownerActorId: ownerActorId) && $0.agentId == agentId }
-        let byId = Dictionary(scoped.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var trusted = Set<String>()
-        var cursor = byId[appliedEditionId]
-        while let a = cursor, !trusted.contains(a.id) { trusted.insert(a.id); cursor = byId[a.baseEditionId] }
-        func allowed(_ e: AgentEdition) -> Bool {
-            if trusted.contains(e.id) { return true }
-            switch authority(e) {
-            case .owner?: return true
-            case .delegate?: return !ownerOnly.contains(e.kind)
-            case nil: return false
-            }
-        }
-        func follows(_ head: AgentEdition?, _ root: AgentEdition?, _ e: AgentEdition) -> Bool {
-            guard e.revisionNo == (head.map { $0.revisionNo + 1 } ?? 1) else { return false }
-            guard let head else { return roots.contains(e.kind) || e.kind == .backup }
-            if head.kind == .backup { return e.kind == .backup || e.kind == .promote }
-            guard let root else { return false }
-            return e.kind == .edit && e.machineBindingId == root.machineBindingId && e.homeWorkspaceId == root.homeWorkspaceId
-        }
-        let path = requested.path.compactMap { byId[$0] }
-        var conflicts: [AgentEditionConflict] = []
-        var root: AgentEdition?
-        for (i, winner) in path.enumerated() {
-            let previous = i == 0 ? nil : path[i - 1]
-            let earlier = Set(path[..<i].map(\.id))
-            for e in scoped where e.id != winner.id && !earlier.contains(e.id) && e.baseEditionId == (previous?.id ?? "")
-                && follows(previous, root, e) && allowed(e) {
-                conflicts.append(AgentEditionConflict(id: e.id, baseEditionId: e.baseEditionId, winnerId: winner.id))
-            }
-            if roots.contains(winner.kind) { root = winner }
-        }
-        let lost = Set(conflicts.map(\.id))
-        return AgentEditorChain(requested: requested, head: path.last, conflicts: conflicts,
-                                ignored: requested.ignored.filter { !lost.contains($0) })
+                                         appliedEditionId: appliedEditionId, reportedEditionId: reportedEditionId)
+        return AgentEditorChain(requested: requested, head: requested.head,
+                                conflicts: requested.conflicts.map { AgentEditionConflict(id: $0.id, baseEditionId: $0.baseEditionId, winnerId: $0.winnerId) },
+                                ignored: requested.ignored)
     }
 }
 
@@ -173,8 +143,11 @@ public struct RemoteAgentEditorSnapshot: Sendable, Equatable {
         let byId = Dictionary(scopedEditions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let agents = Set(scopedEditions.map(\.agentId)).sorted().compactMap { agentId -> RemoteAgentView? in
             let status = AgentDefinitions.currentStatus(rows.statuses, ownerActorId: owner, agentId: agentId)
+            // A delegate can't read peer grants: it follows the requested edition the owner session reported (Android
+            // parity). The applied edition stays distinct, and only applied or owner-written editions set the baseline.
             let chain = AgentDefinitions.editorChain(rows.editions, ownerActorId: owner, agentId: agentId, authority: authority,
-                                                     appliedEditionId: status?.appliedEditionId ?? "")
+                                                     appliedEditionId: status?.appliedEditionId ?? "",
+                                                     reportedEditionId: isOwner ? nil : (status?.requestedEditionId ?? ""))
             guard chain.head != nil else { return nil }
             return RemoteAgentView(agentId: agentId, chain: chain, status: status, applied: status.flatMap { byId[$0.appliedEditionId] })
         }.sorted { ($0.name.lowercased(), $0.agentId) < ($1.name.lowercased(), $1.agentId) }

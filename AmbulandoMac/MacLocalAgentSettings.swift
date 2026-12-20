@@ -198,6 +198,7 @@ struct MacLocalAgentSettingsSection: View {
                         .id(boundary.id + summary.agentNpub)
                     if workspace.ownerNpub == boundary.signerNpub, binding.enabled {
                         MacAgentDefinitionAdopt(localId: summary.id).id(boundary.id + summary.id)
+                        MacAgentDefinitionPromote(localId: summary.id).id("promote" + boundary.id + summary.id)
                     }
                 }
                 if let progress = agent.enrolmentProgress, progress.boundary == boundary {

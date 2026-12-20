@@ -6,7 +6,7 @@ import XCTest
 final class MacRemoteAgentEditorTests: XCTestCase {
     static var vectors: CoreJSON {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/AgentDefinitions/MacRemoteAgentEditor-vectors.json")
+            .appendingPathComponent("Fixtures/AgentDefinitions/agents-r3-vectors.json")
         return try! CoreJSON.parse(Data(contentsOf: url))
     }
 

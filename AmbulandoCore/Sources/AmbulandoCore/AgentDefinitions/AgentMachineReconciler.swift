@@ -187,6 +187,7 @@ public struct AgentMachineReconciler: Sendable {
                     let made = try await host.provision(edition)
                     try await host.enrol(made, workspaceId: workspaceId)
                     try await host.apply(edition.settings, previous: nil, to: made, workspaceId: workspaceId)
+                    try await verify(edition, made)
                     try await report(.provisioned, applied: edition, npub: made.agentNpub)
                     return .provisioned
                 } catch { return try await block(Self.reason(error)) }
@@ -198,6 +199,7 @@ public struct AgentMachineReconciler: Sendable {
                 // A create applied by no earlier pass (interrupted provision): finish the idempotent enrolment first.
                 if applied == nil { try await host.enrol(bound, workspaceId: workspaceId) }
                 try await host.apply(edition.settings, previous: current, to: bound, workspaceId: workspaceId)
+                try await verify(edition, bound)
             } catch { return try await block(Self.reason(error)) }
             try await report(edition.kind == .create ? .provisioned : .applied, applied: edition)
             return edition.kind == .create ? .provisioned : .applied
@@ -216,6 +218,7 @@ public struct AgentMachineReconciler: Sendable {
                 do {
                     let moved = try await host.promote(bound, workspaceId: workspaceId)
                     try await host.apply(edition.settings, previous: current, to: moved, workspaceId: workspaceId)
+                    try await verify(edition, moved)
                     try await report(.applied, applied: edition, npub: moved.agentNpub)
                     return .applied
                 } catch { return try await block(Self.reason(error)) }
@@ -226,6 +229,54 @@ public struct AgentMachineReconciler: Sendable {
     }
 
     static let rejectedLocally = "rejected_locally"
+
+    /// What is reported as applied is what the machine now runs: the settings read back must have the same effect as the
+    /// edition the owner saw in the approval preview, or the edition is not marked applied (`applied_mismatch`).
+    func verify(_ edition: AgentEdition, _ binding: AgentHostBinding) async throws {
+        guard try await host.currentSettings(localId: binding.localId).sameEffect(edition.settings) else {
+            throw AgentApplyFailure("applied_mismatch")
+        }
+    }
+
+    /// Row 18 preview: the portable settings this machine runs for a local agent now (no files, keys or secrets), and its
+    /// current home. Recovery promotes exactly these.
+    public func machineSettings(localId: String) async throws -> (settings: AgentPortableSettings, binding: AgentHostBinding) {
+        guard let bound = try await host.bindings().first(where: { $0.localId == localId }) else {
+            throw AgentApplyFailure("unknown_local_agent")
+        }
+        return (try await host.currentSettings(localId: localId), bound)
+    }
+
+    /// Row 18 recovery, owner session on the machine that hosts the agent: make this workspace its home from the machine's
+    /// current portable settings, with or without a passive backup here. The promote continues this workspace's valid
+    /// chain (after a backup, or revision 1 with no base) on this machine's binding here. `preview` is what the owner
+    /// confirmed; if the machine's settings changed since, nothing is written (`settings_changed`). The local decision is
+    /// the caller's; the next pass applies it through the same promote and read-back as any other.
+    @discardableResult
+    public func promoteFromMachine(localId: String, preview: AgentPortableSettings) async throws -> AgentEdition {
+        let (settings, bound) = try await machineSettings(localId: localId)
+        guard bound.homeWorkspaceId != workspaceId else { throw AgentApplyFailure("already_home") }
+        guard settings.sameEffect(preview) else { throw AgentApplyFailure("settings_changed") }
+        let rows = try await store.rows()
+        let delegates = AgentDefinitions.ownerDelegates(rows.grants, ownerActorId: ownerActorId, members: rows.members)
+        let owner = ownerActorId
+        let requested = AgentDefinitions.requestedEdition(rows.editions, ownerActorId: owner, agentId: bound.definitionId, authority: {
+            AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates)
+        })
+        if let edition = requested.edition {
+            // A retry after a lost answer finds its own promote; any other root here is a different request.
+            if edition.kind == .promote, edition.meta.creatorActorId == owner, edition.machineBindingId == machineBindingId,
+               edition.settings.sameEffect(settings) { return edition }
+            throw AgentApplyFailure("home_conflict")
+        }
+        let next = requested.next
+        let edition = try AgentEdition(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: owner, creatorActorId: owner, createdAt: ""),
+                                       agentId: bound.definitionId, revisionNo: next.revisionNo, kind: .promote,
+                                       baseEditionId: next.baseEditionId, homeWorkspaceId: workspaceId, machineBindingId: machineBindingId,
+                                       settings: settings, templateVersion: bound.templateVersion)
+        try await store.insertEdition(edition)
+        return edition
+    }
 
     static func reason(_ error: Error) -> String { (error as? AgentApplyFailure)?.reason ?? "apply_failed" }
 

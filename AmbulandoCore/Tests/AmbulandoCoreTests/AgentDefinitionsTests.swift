@@ -377,4 +377,35 @@ final class AgentDefinitionsTests: XCTestCase {
             XCTAssertEqual(kept.count, v["expected"]!.values!.count, v["name"]?.text ?? "")
         }
     }
+
+    /// A delegate's device can't read peer grants: it follows the requested edition the owner session reported (Android
+    /// parity), never rejects authors it can't place, and keeps the applied edition and baseline distinct.
+    func testADeviceThatCantReadGrantsFollowsTheOwnerReportedRequestedEdition() throws {
+        let peer = Self.id(4)
+        let root = try row(1)
+        let peerEdit = try row(2, edit(2, base: 1) { $0.name = "Peer" }, by: peer)
+        let mine: (AgentEdition) -> AgentAuthority? = { AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: self.owner, delegates: [self.delegate]) }
+        let exact = AgentDefinitions.requestedEdition([root, peerEdit], ownerActorId: owner, agentId: Self.id(1), authority: mine,
+                                                      appliedEditionId: root.id)
+        XCTAssertEqual(exact.rejected, [peerEdit.id], "with exact rules an unknown author is rejected")
+        let reported = AgentDefinitions.requestedEdition([root, peerEdit], ownerActorId: owner, agentId: Self.id(1), authority: mine,
+                                                         appliedEditionId: root.id, reportedEditionId: peerEdit.id)
+        XCTAssertEqual(reported.edition?.id, peerEdit.id)
+        XCTAssertEqual(reported.rejected, [])
+        XCTAssertEqual(reported.baseline?.id, root.id, "an unapplied peer edit is never the reference for widening")
+        XCTAssertEqual(reported.next.baseEditionId, peerEdit.id)
+        XCTAssertEqual(reported.next.revisionNo, 3)
+        // Unreported peer edits are left unjudged: ignored, not rejected.
+        let later = try row(3, edit(3, base: 2) { $0.name = "Later" }, by: peer)
+        let blind = AgentDefinitions.requestedEdition([root, peerEdit, later], ownerActorId: owner, agentId: Self.id(1), authority: mine,
+                                                      appliedEditionId: root.id, reportedEditionId: peerEdit.id)
+        XCTAssertEqual(blind.edition?.id, peerEdit.id)
+        XCTAssertEqual(blind.rejected, [])
+        XCTAssertEqual(blind.ignored, [later.id])
+        // The owner-reported path never outranks the applied path.
+        let sibling = try row(4, edit(2, base: 1) { $0.name = "Applied sibling" })
+        let applied = AgentDefinitions.requestedEdition([root, peerEdit, sibling], ownerActorId: owner, agentId: Self.id(1), authority: mine,
+                                                        appliedEditionId: sibling.id, reportedEditionId: peerEdit.id)
+        XCTAssertEqual(applied.edition?.id, sibling.id)
+    }
 }

@@ -108,6 +108,12 @@ public struct AgentPortableSettings: Sendable, Equatable {
         self.folders = folders
     }
 
+    /// Same effect on the machine: order of folders and instructors doesn't change what the agent may do or who instructs it.
+    public func sameEffect(_ other: AgentPortableSettings) -> Bool {
+        name == other.name && harness == other.harness && modelId == other.modelId && internet == other.internet
+            && Set(instructors) == Set(other.instructors) && Set(folders) == Set(other.folders)
+    }
+
     /// `expandsAccess`: a new folder, `read_only → read_write`, a more permissive internet mode or a new instructor.
     /// Removal and narrowing are not expansions. Paths compare exactly.
     public func expandsAccess(from applied: AgentPortableSettings) -> Bool {
@@ -442,15 +448,28 @@ extension AgentDefinitions {
     /// reserved: a revision is its base's + 1 (1 without a base) and other numbers are ignored. At each step the best
     /// eligible child wins: the applied path, then a root over a backup, then owner over delegate, then earliest server
     /// time and id. Pending children by authors not authorised now are rejected.
+    ///
+    /// `reportedEditionId` is only for a caller that can't read peer grants (a delegate's device): non-nil, it also trusts
+    /// the path to the requested edition the owner session reported in its status (ranked after the applied path), and
+    /// leaves edits by authors it can't place unjudged (`ignored`, never `rejected`). The baseline still comes only from
+    /// the applied path and owner-written editions, so an unapplied peer widening never becomes the reference. The owner
+    /// session and the host pass nil and judge every author themselves.
     public static func requestedEdition(_ editions: [AgentEdition], ownerActorId: String, agentId: String,
-                                        authority: (AgentEdition) -> AgentAuthority?, appliedEditionId: String = "") -> AgentRequested {
+                                        authority: (AgentEdition) -> AgentAuthority?, appliedEditionId: String = "",
+                                        reportedEditionId: String? = nil) -> AgentRequested {
         let scoped = editions.filter { inOwnerScope($0.meta, ownerActorId: ownerActorId) && $0.agentId == agentId }
         let byId = Dictionary(scoped.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var trusted = Set<String>()
-        var cursor = byId[appliedEditionId]
-        while let a = cursor, !trusted.contains(a.id) { trusted.insert(a.id); cursor = byId[a.baseEditionId] }
+        func ancestors(_ id: String) -> Set<String> {
+            var out = Set<String>()
+            var cursor = byId[id]
+            while let a = cursor, !out.contains(a.id) { out.insert(a.id); cursor = byId[a.baseEditionId] }
+            return out
+        }
+        let trusted = ancestors(appliedEditionId)
+        let reported = reportedEditionId.map(ancestors) ?? []
+        let blind = reportedEditionId != nil
         func allowed(_ e: AgentEdition) -> Bool {
-            if trusted.contains(e.id) { return true }
+            if trusted.contains(e.id) || reported.contains(e.id) { return true }
             switch authority(e) {
             case .owner?: return true
             case .delegate?: return !ownerOnly.contains(e.kind)
@@ -465,7 +484,7 @@ extension AgentDefinitions {
             return e.kind == .edit && e.machineBindingId == root.machineBindingId && e.homeWorkspaceId == root.homeWorkspaceId
         }
         func rank(_ e: AgentEdition) -> [Int] {
-            [trusted.contains(e.id) ? 0 : 1, e.kind == .backup ? 1 : 0, authority(e) == .owner ? 0 : 1]
+            [trusted.contains(e.id) ? 0 : reported.contains(e.id) ? 1 : 2, e.kind == .backup ? 1 : 0, authority(e) == .owner ? 0 : 1]
         }
         func better(_ a: AgentEdition, _ b: AgentEdition) -> Bool {
             let (x, y) = (rank(a), rank(b))
@@ -476,7 +495,7 @@ extension AgentDefinitions {
         var head: AgentEdition?, root: AgentEdition?
         while true {
             let children = scoped.filter { e in e.baseEditionId == (head?.id ?? "") && !path.contains(where: { $0.id == e.id }) && follows(head, root, e) }
-            for e in children where !allowed(e) && !rejected.contains(e.id) { rejected.append(e.id) }
+            for e in children where !allowed(e) && !(blind && authority(e) == nil) && !rejected.contains(e.id) { rejected.append(e.id) }
             let eligible = children.filter(allowed).sorted(by: better)
             guard let next = eligible.first else { break }
             conflicts += eligible.dropFirst().map { .init(id: $0.id, baseEditionId: $0.baseEditionId, winnerId: next.id) }

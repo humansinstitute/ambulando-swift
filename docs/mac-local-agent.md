@@ -382,6 +382,19 @@ agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machin
 - **Delegation and membership.** Delegates are live owner-created grants with read and write whose grantee is a
   current member, read from NStack on every pass (never the local replica). If the member list can't be read, no
   delegated edition or consent is acted on.
+- **Approval preview = applied.** Approve shows exactly the edition's portable settings. After applying, the host
+  reads the agent's settings back; if they don't have the same effect (`applied_mismatch`), the edition is not marked
+  applied and the pass retries.
+- **Home recovery (row 18).** On the Mac that hosts the agent, with another enrolled workspace selected where the agent
+  is a member, **Make this workspace its home…** previews the settings this Mac runs now (no files, keys or secrets)
+  and, on **Switch home**, writes an owner `promote` with exactly those settings on this Mac's binding there. No backup
+  is needed; a passive backup there stays the base it continues from. If the settings changed after the preview,
+  nothing is written. The confirmation is the local approval, so the next pass switches the home, applies and reads
+  back. A backup-based promote from another device (the editor) remains the fallback when the machine's settings can't
+  be read.
+- **Delegate view of requested.** A delegate's device can't read peer grants, so the editor follows the requested
+  edition the owner session reports in its status (as Android does) and never marks authors it can't place as rejected.
+  The applied edition stays separate, and only applied or owner-written editions set the "no widening" reference.
 - **Existing agents.** **Allow editing from other devices** (agent settings, Workspace section) records the agent's current
   portable settings as revision 1 `adopt`. It keeps the same identity and files and does no file sync.
 - **Trigger consent (phase 3).** A verified consent by the owner, or by a live delegate who did not write the edition,

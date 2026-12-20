@@ -84,6 +84,37 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(cos.resolve(installedVersion: 6, installedSha256: RoutinesSchema.digest), .current(cos.profiles.last!))
     }
 
+    /// With storage 7 (`2ab2003e…`) installed, every legacy reader keeps working unchanged: the Personal Inbox (v5.3 read
+    /// profile and its typed successor), Chief of Staff (version 5 profile) and Routines (v6 read profile with its tables).
+    /// Any other storage 7 digest is not accepted.
+    func testLegacyInboxChiefOfStaffAndRoutinesReadersWorkUnderStorage7() throws {
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "7", storageSha: AgentsSchema.digest), "Inbox v5.3 read profile")
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "6", storageSha: RoutinesSchema.digest))
+        for void in ["30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06", RoutinesSchema.digest, "other"] {
+            XCTAssertFalse(AppDataCompatibility.allows(.v53, storage: "7", storageSha: void), void)
+        }
+        XCTAssertEqual(cos.inboxSuccessors[AgentsSchema.storage], v3, "the typed Inbox keeps its tables under storage 7")
+        XCTAssertEqual(cos.resolve(installedVersion: 7, installedSha256: AgentsSchema.digest), .current(cos.profiles.last!),
+                       "Chief of Staff reads with its version 5 profile")
+        XCTAssertEqual(cos.resolve(installedVersion: 7, installedSha256: "other"), .unsupported)
+
+        let routines = try XCTUnwrap(RoutinesSchema.profile)
+        func capabilities(storage: Int, sha: String) -> CoreJSON {
+            .object(["contract": .string("app-data-v5"), "app_slug": .string("ambulando"), "ready": .bool(true),
+                     "storage_manifest_version": .integer(Int64(storage)), "storage_manifest_sha256": .string(sha),
+                     "manifest_version": .integer(routines.version), "manifest_sha256": .string(routines.sha256),
+                     "read_profile": .object(["version": .integer(routines.version), "verified": .bool(true),
+                                              "selection": .string(AppDataTransport.profileHeader.lowercased())]),
+                     "tables": .array(RoutineLibrary.names.map { .object(["name": .string($0),
+                                                                          "binding": .object(["state": .string("active"), "verified": .bool(true)])]) })])
+        }
+        XCTAssertTrue(capabilities(storage: 7, sha: AgentsSchema.digest).verifiesRoutineProfile(routines, required: RoutineLibrary.names),
+                      "Routines read through the v6 profile behind storage 7")
+        XCTAssertTrue(capabilities(storage: 6, sha: RoutinesSchema.digest).verifiesRoutineProfile(routines, required: RoutineLibrary.names))
+        XCTAssertFalse(capabilities(storage: 7, sha: "30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06")
+            .verifiesRoutineProfile(routines, required: RoutineLibrary.names), "void digest")
+    }
+
     func testOnV6OnlyExactAgentsSuccessorIsPendingAndKeepsEveryV6TableAndVerb() throws {
         let s = snapshot(.installed(RoutinesSchema.storage))
         let item = try XCTUnwrap(s.pending.first)

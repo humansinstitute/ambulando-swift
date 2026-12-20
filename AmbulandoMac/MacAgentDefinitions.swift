@@ -119,6 +119,25 @@ final class MacAgentDefinitions {
         refreshRequested = true
     }
 
+    /// Row 18 preview for the selected workspace: what this Mac runs for the agent now, without files or secrets, and
+    /// whether it is already home here.
+    func homePreview(_ localId: String, model: AppModel) async throws -> (settings: AgentPortableSettings, homeHere: Bool) {
+        guard let reconciler = try await selectedContext(model).reconciler else { throw AgentApplyFailure("machine_not_reported") }
+        let (settings, binding) = try await reconciler.machineSettings(localId: localId)
+        return (settings, binding.homeWorkspaceId == model.selectedWorkspaceBoundary?.workspaceId)
+    }
+
+    /// Owner action (row 18): make the selected workspace this agent's home from the settings this Mac runs now, after the
+    /// owner confirmed exactly `preview` here. That confirmation is the local approval of the promote, so the next pass
+    /// switches the home and reports what it applied; a passive backup, if any, stays the base it continues from.
+    func promoteHere(_ localId: String, preview: AgentPortableSettings, model: AppModel) async throws {
+        let context = try await selectedContext(model)
+        guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
+        let edition = try await reconciler.promoteFromMachine(localId: localId, preview: preview)
+        ledger.setDecision(AgentLedgerApproval.key(scope: context.scope, editionId: edition.id), approve: true)
+        refreshRequested = true
+    }
+
     private func selectedContext(_ model: AppModel) async throws -> Context {
         guard let boundary = model.selectedWorkspaceBoundary,
               let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary }),
@@ -426,13 +445,8 @@ struct MacAgentDefinitionApprovals: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.edition.kind == .promote ? "Make \(item.workspace) the home of \(s.name)" : "Create \(s.name) in \(item.workspace)")
                             .font(.amb(.body).weight(.medium))
-                        Group {
-                            Text("Harness: \(s.harness.rawValue)" + (s.modelId.isEmpty ? " (default model)" : " · \(s.modelId)"))
-                            Text("Internet: \(s.internet.rawValue)")
-                            Text(s.folders.isEmpty ? "No extra folders" : "Folders: " + s.folders.map { "\($0.path) (\($0.mode == .readWrite ? "read and write" : "read only"))" }.joined(separator: ", "))
-                            Text(s.instructors.isEmpty ? "Only you can instruct it" : "Also instructed by \(s.instructors.count) workspace member(s)")
-                        }
-                        .font(.amb(.caption)).foregroundStyle(.secondary).textSelection(.enabled)
+                        // Exactly the settings applied on Approve (checked again after applying).
+                        MacAgentSettingsPreview(settings: s)
                         HStack {
                             Button("Approve") { definitions.decide(item, approve: true) }
                                 .accessibilityIdentifier("agentDefinitions.approve")
@@ -489,6 +503,93 @@ struct MacAgentDefinitionOffer: View {
             do { try await ui.agentDefinitions.setOffered(on, model: model) }
             catch { failure = "Couldn’t change the offer. Check the connection and try again." }
         }
+    }
+}
+
+/// Owner action (row 18) on an agent this Mac hosts and has enrolled in the selected workspace, homed in another
+/// workspace: preview the settings this Mac runs now (no files, keys or secrets), then make this workspace its home with
+/// exactly those. Works without a backup here; an earlier backup is continued, not used for the settings.
+struct MacAgentDefinitionPromote: View {
+    @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui
+    let localId: String
+    @State private var preview: AgentPortableSettings?
+    @State private var busy = false
+    @State private var result: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let preview {
+                Text("Make this workspace its home with the settings this Mac uses now:").font(.amb(.caption).weight(.semibold))
+                MacAgentSettingsPreview(settings: preview)
+                HStack {
+                    Button("Switch home") { confirm(preview) }
+                        .disabled(busy || !model.isUnlocked)
+                        .accessibilityIdentifier("agentDefinitions.promote.confirm")
+                    Button("Cancel") { self.preview = nil }
+                }
+            } else {
+                Button("Make this workspace its home…") { load() }
+                    .disabled(busy || !model.isUnlocked)
+                    .accessibilityIdentifier("agentDefinitions.promote")
+            }
+            if let result { Text(result).font(.amb(.caption)).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func load() {
+        busy = true
+        result = nil
+        Task {
+            defer { busy = false }
+            do {
+                let found = try await ui.agentDefinitions.homePreview(localId, model: model)
+                if found.homeHere { result = "This workspace is already its home." } else { preview = found.settings }
+            } catch let failure as AgentApplyFailure where failure.reason == "unknown_local_agent" {
+                result = "Use Allow editing from other devices to make this workspace its home."
+            } catch {
+                result = "Couldn’t read this agent’s settings. Check that this workspace has agent definitions installed and this Mac is enrolled in Routines."
+            }
+        }
+    }
+
+    private func confirm(_ settings: AgentPortableSettings) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await ui.agentDefinitions.promoteHere(localId, preview: settings, model: model)
+                preview = nil
+                result = "Switching home. Other workspaces keep their copies as passive backups."
+            } catch let failure as AgentApplyFailure {
+                preview = nil
+                switch failure.reason {
+                case "settings_changed": result = "This agent’s settings changed. Review them again."
+                case "home_conflict": result = "Another home request for this agent is waiting here. Review it in Agents."
+                case "already_home": result = "This workspace is already its home."
+                default: result = "Couldn’t switch home (\(failure.reason))."
+                }
+            } catch {
+                result = "Couldn’t switch home. Check the connection and try again."
+            }
+        }
+    }
+}
+
+/// Portable settings as the owner reviews them before approving: exactly what the machine applies.
+struct MacAgentSettingsPreview: View {
+    let settings: AgentPortableSettings
+
+    var body: some View {
+        let s = settings
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Name: \(s.name)")
+            Text("Harness: \(s.harness.rawValue)" + (s.modelId.isEmpty ? " (default model)" : " · \(s.modelId)"))
+            Text("Internet: \(s.internet.rawValue)")
+            Text(s.folders.isEmpty ? "No extra folders" : "Folders: " + s.folders.map { "\($0.path) (\($0.mode == .readWrite ? "read and write" : "read only"))" }.joined(separator: ", "))
+            Text(s.instructors.isEmpty ? "Only you can instruct it" : "Also instructed by: " + s.instructors.joined(separator: ", "))
+        }
+        .font(.amb(.caption)).foregroundStyle(.secondary).textSelection(.enabled)
     }
 }
 
