@@ -71,7 +71,48 @@ public struct RemoteProvisionRequest: Sendable, Equatable {
     }
 }
 
+public struct RemoteAgentEntry: Codable, Sendable, Equatable {
+    public let agentId: String
+    public let binding: RemoteAgentBinding
+}
+
+struct RemoteProvisionBody: Codable {
+    let definitionId, name, origin, workspaceId, appNpub, templateRef, templateVersion: String
+
+    init(_ r: RemoteProvisionRequest) {
+        definitionId = r.definitionId
+        name = r.name
+        origin = r.home.origin
+        workspaceId = r.home.workspaceId
+        appNpub = r.home.appNpub
+        templateRef = r.template.name
+        templateVersion = r.template.version
+    }
+
+    func request() throws -> RemoteProvisionRequest {
+        RemoteProvisionRequest(definitionId: definitionId, name: name,
+                               home: try AgentHomeWorkspace(origin: origin, workspaceId: workspaceId, appNpub: appNpub),
+                               template: AgentTemplateReference(name: templateRef, version: templateVersion))
+    }
+}
+
+struct RemoteHomeBody: Codable {
+    let origin, workspaceId, appNpub: String
+    let definitionId: String?
+
+    init(home: AgentHomeWorkspace, definitionId: String?) {
+        origin = home.origin
+        workspaceId = home.workspaceId
+        appNpub = home.appNpub
+        self.definitionId = definitionId
+    }
+}
+
 extension LocalAgentRegistry {
+    public func remoteBindings() -> [RemoteAgentEntry] {
+        records.compactMap { record in record.remote.map { RemoteAgentEntry(agentId: record.id, binding: $0) } }
+    }
+
     /// Provisions the agent for a remote definition exactly once. An existing agent for the same definition is returned unchanged,
     /// whatever name the retry carries; a definition already bound to another home is refused rather than rebound.
     public func provision(_ request: RemoteProvisionRequest) async throws -> LocalAgentSummary {

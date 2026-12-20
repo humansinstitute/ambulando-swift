@@ -194,4 +194,41 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         XCTAssertThrowsError(try machine.modelRequest(report, modelIds: ["a", "a"]))
         XCTAssertThrowsError(try machine.modelRequest(report, modelIds: ["has space"]))
     }
+
+    func testControlRoutesProvisionAdoptAndPromoteOverIPC() async throws {
+        let root = try tempDir("ipc")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"), baseParent: root.appendingPathComponent("agents"),
+                                              secretStore: InMemorySecretStore(), deviceName: "Mac mini")
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let descriptorURL = root.appendingPathComponent("control.json")
+        let server = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
+        _ = try await server.start()
+        defer { server.stop() }
+        let client = LocalAgentHostClient(descriptor: try LocalAgentHostClient.loadDescriptor(from: descriptorURL))
+        let homeWorkspace = try home()
+        let definition = "99999999-2222-4333-8444-555555555555"
+        let first = try await client.provisionAgent(request(definition, home: homeWorkspace))
+        let again = try await client.provisionAgent(request(definition, name: "Other", home: homeWorkspace))
+        XCTAssertEqual(first.id, again.id)
+        let remote = try await client.remoteAgents()
+        XCTAssertEqual(remote, [RemoteAgentEntry(agentId: first.id, binding: RemoteAgentBinding(definitionId: definition, home: homeWorkspace, template: .current))])
+
+        let second = try home("0617d526-88dc-4dc2-9876-08349ab60eca")
+        let scoped = client.scoped(to: first.id)
+        do { _ = try await scoped.promoteHome(second); XCTFail("not enrolled") } catch {}
+        try await registry.engine(id: first.id).db.saveBinding(WorkspaceEnrollmentBinding(
+            origin: "https://nstack.example.invalid", workspaceId: second.workspaceId, appNpub: appNpub, agentNpub: first.agentNpub, trustedAuthors: [appNpub]))
+        let promoted = try await scoped.promoteHome(second)
+        XCTAssertEqual(promoted.home, second)
+
+        let local = try await client.createAgent(name: "Existing", baseFolder: nil)
+        try await registry.engine(id: local.id).db.saveBinding(WorkspaceEnrollmentBinding(
+            origin: "https://nstack.example.invalid", workspaceId: homeWorkspace.workspaceId, appNpub: appNpub, agentNpub: local.agentNpub, trustedAuthors: [appNpub]))
+        let adopted = try await client.scoped(to: local.id).adopt(definitionId: "aaaaaaaa-2222-4333-8444-555555555555", home: homeWorkspace)
+        XCTAssertEqual(adopted.definitionId, "aaaaaaaa-2222-4333-8444-555555555555")
+        let count = try await client.agents().count
+        XCTAssertEqual(count, 3)
+        await registry.shutdownAll()
+    }
 }

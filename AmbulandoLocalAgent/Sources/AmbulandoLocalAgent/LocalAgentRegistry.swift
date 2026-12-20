@@ -51,7 +51,7 @@ public actor LocalAgentRegistry {
     nonisolated let capacity = AgentCapacityPool()
     private(set) var cachedCapacity: DeviceCapacity?
     private var device: LocalDeviceIdentity
-    private var records: [LocalAgentRecord]
+    private(set) var records: [LocalAgentRecord]
     private(set) var engines: [String: LocalAgentHostEngine] = [:]
     var activeRoutineCount = 0
     var scheduleDispatch = HostScheduleDispatch()

@@ -224,6 +224,11 @@ public final class HostControlServer: @unchecked Sendable {
                     struct Req: Decodable { let name: String; let baseFolder: String?; let claudeToken: String }
                     let req = try decoder.decode(Req.self, from: body)
                     return (200, encodeJSON(try await registry.create(name: req.name, baseFolder: req.baseFolder, claudeToken: req.claudeToken)))
+                case ("POST", "/v1/agents/provision"):
+                    let req = try decoder.decode(RemoteProvisionBody.self, from: body)
+                    return (200, encodeJSON(try await registry.provision(req.request())))
+                case ("GET", "/v1/agents/remote"):
+                    return (200, encodeJSON(await registry.remoteBindings()))
                 case ("POST", "/v1/agents"):
                     struct Req: Decodable { let name: String; let baseFolder: String? }
                     let req = try decoder.decode(Req.self, from: body)
@@ -232,6 +237,15 @@ public final class HostControlServer: @unchecked Sendable {
                 }
                 let parts = path.split(separator: "/").map(String.init)
                 if parts.count >= 4, parts[0] == "v1", parts[1] == "agents" {
+                    if method == "POST", parts.count == 4, parts[3] == "adopt" || parts[3] == "home" {
+                        let req = try decoder.decode(RemoteHomeBody.self, from: body)
+                        let home = try AgentHomeWorkspace(origin: req.origin, workspaceId: req.workspaceId, appNpub: req.appNpub)
+                        if parts[3] == "adopt" {
+                            guard let definition = req.definitionId else { throw LocalAgentError.message("Missing agent definition.") }
+                            return (200, encodeJSON(try await registry.adopt(agentId: parts[2], definitionId: definition, home: home)))
+                        }
+                        return (200, encodeJSON(try await registry.promoteHome(agentId: parts[2], to: home)))
+                    }
                     if method == "POST", parts.count == 4, parts[3] == "remove" {
                         try await registry.remove(id: parts[2])
                         return (200, Data("{\"ok\":true}".utf8))
@@ -485,6 +499,29 @@ public actor LocalAgentHostClient {
         let path = claudeToken == nil ? "/v1/agents" : "/v1/agents/claude"
         let body = try JSONEncoder().encode(Req(name: name, baseFolder: baseFolder, claudeToken: claudeToken))
         return try await send("POST", path: path, body: body, timeout: 60, as: LocalAgentSummary.self)
+    }
+
+    /// Provisions (or resumes) the agent for a verified remote definition. Use the host-level client (`agentId == nil`).
+    public func provisionAgent(_ request: RemoteProvisionRequest) async throws -> LocalAgentSummary {
+        let body = try JSONEncoder().encode(RemoteProvisionBody(request))
+        return try await send("POST", path: "/v1/agents/provision", body: body, timeout: 60, as: LocalAgentSummary.self)
+    }
+
+    /// Local agents bound to workspace definitions. Use the host-level client.
+    public func remoteAgents() async throws -> [RemoteAgentEntry] {
+        try await send("GET", path: "/v1/agents/remote", as: [RemoteAgentEntry].self)
+    }
+
+    /// Binds this client's existing agent to a new definition in `home` without a new identity.
+    public func adopt(definitionId: String, home: AgentHomeWorkspace) async throws -> RemoteAgentBinding {
+        let body = try JSONEncoder().encode(RemoteHomeBody(home: home, definitionId: definitionId))
+        return try await send("POST", path: "/v1/adopt", body: body, as: RemoteAgentBinding.self)
+    }
+
+    /// Makes `home` this client's agent's authoritative workspace (explicit owner promotion).
+    public func promoteHome(_ home: AgentHomeWorkspace) async throws -> RemoteAgentBinding {
+        let body = try JSONEncoder().encode(RemoteHomeBody(home: home, definitionId: nil))
+        return try await send("POST", path: "/v1/home", body: body, as: RemoteAgentBinding.self)
     }
 
     public func openHome() async throws {
