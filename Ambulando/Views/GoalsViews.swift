@@ -261,6 +261,10 @@ struct GoalFormSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var description = ""
+    #if os(macOS)
+    @State private var originalDocument: GoalDocument?
+    @State private var status: GoalStatus = .active
+    #endif
     @State private var hasStart = false
     @State private var hasTarget = false
     @State private var start = Date()
@@ -306,6 +310,17 @@ struct GoalFormSheet: View {
                             .onSubmit { descriptionFocused = true }
                             .accessibilityIdentifier("goal.form.name")
                     }
+                    #if os(macOS)
+                    if let originalDocument, originalDocument.goal.status != .archived {
+                        Picker("Status", selection: $status) {
+                            Text("Active").tag(GoalStatus.active)
+                            Text("Done").tag(GoalStatus.completed)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(busy)
+                        .accessibilityIdentifier("goal.form.status")
+                    }
+                    #endif
                     GoalFormField(label: "Description", count: trimmedDescription.utf16.count, limit: Goal.maxDescription) {
                         descriptionEditor
                     }
@@ -343,7 +358,7 @@ struct GoalFormSheet: View {
         .background(Amb.background)
         #if os(macOS)
         .frame(width: 540)
-        .frame(minHeight: 460)
+        .frame(minHeight: existing == nil ? 460 : 510)
         #endif
         .onAppear {
             load()
@@ -371,6 +386,11 @@ struct GoalFormSheet: View {
 
     private func load() {
         guard let goal = existing?.goal else { return }
+        #if os(macOS)
+        guard originalDocument == nil else { return }
+        originalDocument = existing
+        status = goal.status
+        #endif
         name = goal.name; description = goal.description
         if let d = GoalFormat.controlDate(goal.startDate) { start = d; hasStart = true }
         if let d = GoalFormat.controlDate(goal.targetDate) { target = d; hasTarget = true }
@@ -385,8 +405,19 @@ struct GoalFormSheet: View {
             do {
                 let saved: GoalDocument
                 if let existing {
-                    let was = existing.goal
                     var edits: [GoalEdit] = []
+                    #if os(macOS)
+                    // A refresh while the sheet is open must not replace the user's editing base.
+                    guard let originalDocument, originalDocument.id == existing.id,
+                          originalDocument.file.channelId == existing.file.channelId,
+                          originalDocument.goal.status != .archived else {
+                        throw GoalError.conflict("This goal changed. Close the editor and reopen it.")
+                    }
+                    let was = originalDocument.goal
+                    if status != was.status { edits.append(.setStatus(expected: was.status, value: status)) }
+                    #else
+                    let was = existing.goal
+                    #endif
                     if name.trimmingCharacters(in: .whitespacesAndNewlines) != was.name { edits.append(.setName(expected: was.name, value: name)) }
                     if description.trimmingCharacters(in: .whitespacesAndNewlines) != was.description { edits.append(.setDescription(expected: was.description, value: description)) }
                     if startValue != was.startDate { edits.append(.setStartDate(expected: was.startDate, value: startValue)) }

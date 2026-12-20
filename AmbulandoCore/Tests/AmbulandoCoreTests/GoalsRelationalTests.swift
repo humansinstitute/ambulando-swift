@@ -15,6 +15,29 @@ import Testing
         return value
     }
 
+    @Test func manualCompletionAndReopeningSurviveRelationalReload() throws {
+        func saveAndReload(_ goal: Goal, _ edit: GoalEdit, revision: Int) throws -> Goal {
+            let original = [Self.id: goal]
+            let next = try GoalEdit.applyAll([edit], to: goal)
+            let changes = try GoalGraph(original).guardedChanges([Self.id: next], original: original)
+            let rows = GoalsRelationalRepository.rows(goal: try #require(changes[Self.id]), id: Self.id,
+                workspace: Self.workspace, channel: Self.channel, owner: TestKeys.npub,
+                revision: revision, createdAt: .string("2026-11-27"), timestamp: "2026-11-27", actor: TestKeys.npub)
+            let docs = try GoalsRelationalRows(goals: rows["goals"]!, checkpoints: rows["goal_checkpoints"]!,
+                associations: rows["goal_associations"]!).documents(workspaceId: Self.workspace, channelId: Self.channel, owner: TestKeys.npub)
+            return try #require(docs.first).goal
+        }
+
+        var current = try Self.value()
+        current.description = "Updated by another editor"
+        current.links.append(GoalLink(type: .task, recordId: Fixtures.scopeB))
+        let done = try saveAndReload(current, .setStatus(expected: .active, value: .completed), revision: 8)
+        #expect(done.status == .completed)
+        #expect(try GoalTree(done).phase == .done)
+        let reopened = try saveAndReload(done, .setStatus(expected: .completed, value: .active), revision: 9)
+        #expect(reopened == current)
+    }
+
     @Test func normalizedFactsRoundtripAndRetainReferenceIdentity() throws {
         let value = try Self.value()
         let rows = GoalsRelationalRepository.rows(goal: value, id: Self.id, workspace: Self.workspace, channel: Self.channel, owner: TestKeys.npub,

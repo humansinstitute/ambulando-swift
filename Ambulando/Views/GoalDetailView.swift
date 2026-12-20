@@ -143,6 +143,13 @@ struct GoalDetailView: View {
                 }
             }
             Spacer()
+            #if os(macOS)
+            if goal.status != .archived {
+                Button("Edit", systemImage: "pencil") { editing = true }
+                    .labelStyle(.titleAndIcon)
+                    .accessibilityIdentifier("goal.detail.edit")
+            }
+            #endif
         }
     }
 
