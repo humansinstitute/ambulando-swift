@@ -144,7 +144,12 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private let deliver: Delivery
     private let prompt = DispatchSemaphore(value: 1)
 
-    init(approve: @escaping Approval, deliver: @escaping Delivery) {
+    typealias NoteSigning = @Sendable (LocalAgentIdentity, String) throws -> NostrEvent
+    private let signNote: NoteSigning
+
+    init(approve: @escaping Approval, deliver: @escaping Delivery,
+         signNote: @escaping NoteSigning = { try $0.signPublicNote(content: $1) }) {
+        self.signNote = signNote
         self.approve = approve
         self.deliver = deliver
     }
@@ -233,7 +238,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
         let response: [String: Any]
         if let peer = Self.peer(fd) {
             if let request = try? Self.readFrame(fd) {
-                response = respond(to: request, peerUID: peer.uid, peerPID: peer.pid)
+                response = respond(to: request, peerUID: peer.uid, peerPID: peer.pid, socket: fd)
             } else {
                 response = Self.failure("bad_request", "Unreadable request frame.")
             }
@@ -285,7 +290,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
 
     // MARK: Request handling
 
-    func respond(to request: [String: Any], peerUID: uid_t, peerPID: pid_t) -> [String: Any] {
+    func respond(to request: [String: Any], peerUID: uid_t, peerPID: pid_t, socket: Int32? = nil) -> [String: Any] {
         guard request["v"] as? Int == Self.version else { return Self.failure("bad_request", "Unsupported bridge version.") }
         guard peerUID == geteuid(), let token = request["session"] as? String, token.count == 43 else {
             return Self.failure("unauthenticated", "Bridge session not recognized.")
@@ -306,7 +311,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return Self.failure("bad_request", "Expected only a nonempty note of up to 4096 bytes.")
             }
-            guard let signer = session.noteSigner, let start = Self.processInfo(peerPID)?.start,
+            guard let socket, let signer = session.noteSigner, let start = Self.processInfo(peerPID)?.start,
                   prompt.wait(timeout: .now()) == .success else {
                 return Self.failure("operation_denied", "Publishing unavailable.")
             }
@@ -315,10 +320,10 @@ public final class HostLaunchBridge: @unchecked Sendable {
             let valid: @Sendable () -> Bool = { [self] in
                 lock.withLock { sessions[key] === session && session.root == root }
                     && Self.processInfo(peerPID)?.start == start && Self.descends(peerPID, from: root)
-                    && session.authorized()
+                    && session.authorized() && Self.awaitingReply(socket)
             }
             guard valid(), approve(session.agentNpub, content), valid(),
-                  let event = try? signer.identity.signPublicNote(content: content) else {
+                  let event = try? signNote(signer.identity, content) else {
                 return Self.failure("operation_denied", "No current approval to publish.")
             }
             let reply = StepReply()
@@ -572,6 +577,14 @@ public final class HostLaunchBridge: @unchecked Sendable {
     }
 
     // MARK: Peer verification
+
+    // One request per connection. Only an idle stream is valid while awaiting
+    // the reply. EOF, unexpected bytes and socket errors all cancel approval.
+    // serve owns the descriptor until all delivery tasks have finished.
+    private static func awaitingReply(_ fd: Int32) -> Bool {
+        var byte: UInt8 = 0
+        return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == -1 && errno == EAGAIN
+    }
 
     static func peer(_ fd: Int32) -> (uid: uid_t, pid: pid_t)? {
         var cred = xucred()

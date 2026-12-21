@@ -74,6 +74,32 @@ struct HostLaunchBridgeTests {
         "\(origin)/api/v4/flightdeck-pg/workspaces/\(workspace)/channels/\(channel)/messages"
     }
 
+    @Test func closingSocketDuringApprovalCancelsSigningWithLivePID() throws {
+        var pair = [Int32](repeating: -1, count: 2)
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let client = pair[0], server = pair[1]
+        defer { close(server) }
+        let closed = Mutex(false)
+        defer { if !closed.withLock({ $0 }) { close(client) } }
+        let bridge = HostLaunchBridge(approve: { _, _ in
+            closed.withLock { $0 = close(client) == 0 }
+            return true
+        }, deliver: { _, _, _ in
+            Issue.record("Disconnected request reached relay delivery")
+            return false
+        }, signNote: { identity, content in
+            Issue.record("Disconnected request reached signing")
+            return try identity.signPublicNote(content: content)
+        })
+        let fixture = try Fixture(bridge: bridge)
+        let lease = try fixture.lease()
+        lease.attach(pid: getpid())
+        let request = Self.request(lease, "nostr_publish", ["content": "cancel"])
+        let reply = bridge.respond(to: request, peerUID: geteuid(), peerPID: getpid(), socket: server)
+        #expect(closed.withLock { $0 })
+        #expect(reply["code"] as? String == "operation_denied")
+    }
+
     @Test func publicNoteConsentAndAcknowledgements() throws {
         let active = Mutex(true)
         let note = "  exact\n🛠  "

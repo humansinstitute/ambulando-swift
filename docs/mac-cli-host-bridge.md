@@ -81,7 +81,7 @@ whether they are permitted.
 Bound sessions add `nostr_publish` to the operations in `hello`, except during repair.
 Send only `v`, `session`, `op` and top-level `content` (nonblank string up to 4096 UTF-8 bytes).
 Agent Host asks the Mac user to approve the quoted text once for the displayed bot and relay list.
-Cancel is the default. The prompt expires after 20 seconds. The host checks the process and
+Cancel is the default. The prompt expires after 20 seconds. The host checks the requesting socket, process and
 job authority again before signing a kind 1 note with no tags and before each relay send.
 Only matching positive relay OK frames count. Success returns `result.event_id` and
 `result.relays` containing only acknowledging URLs. A lost response can mean the note
