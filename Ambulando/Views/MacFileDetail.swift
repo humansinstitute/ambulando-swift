@@ -22,13 +22,9 @@ struct MacFileDetail: View {
     let store: LocalStore
 
     @State private var snapshot = LiveQuery<MacFileSnapshot>(initial: MacFileSnapshot())
-    /// The checked copy on this Mac, once fetched here (the stored snapshot only knows what was cached when it loaded).
-    @State private var local: URL?
-    @State private var loading = false
-    @State private var previewError: String?
+    @State private var previewLoad = FilePreviewLoad()
     @State private var quickLook: URL?
     @State private var downloadTask: Task<Void, Never>?
-    @State private var fetchTask: Task<Void, Never>?
     @State private var downloading = false
     @State private var downloadError: String?
     @State private var savedDownload: URL?
@@ -41,7 +37,7 @@ struct MacFileDetail: View {
 
     private static let railWidth: CGFloat = 900
 
-    private var cached: URL? { local ?? snapshot.value.cached }
+    private var cached: URL? { previewLoad.url ?? snapshot.value.cached }
 
     var body: some View {
         GeometryReader { proxy in
@@ -64,16 +60,7 @@ struct MacFileDetail: View {
         .navigationTitle(snapshot.value.file?.displayName ?? "File")
         .quickLookPreview($quickLook)
         .task { openedBoundary = model.selectedWorkspaceBoundary; start() }
-        .onChange(of: snapshot.value.file) { old, new in
-            guard old?.id != new?.id || old?.rowVersion != new?.rowVersion ||
-                    old?.storageObjectId != new?.storageObjectId || old?.sha256 != new?.sha256 else { return }
-            fetchTask?.cancel()
-            loading = false
-            local = nil
-            previewError = nil
-            autoPreview()
-        }
-        .onChange(of: model.isUnlocked) { _, unlocked in if unlocked { autoPreview() } else { fetchTask?.cancel(); loading = false; local = nil } }
+        .onChange(of: model.isUnlocked) { _, unlocked in if unlocked { selectPreview() } else { previewLoad.reset() } }
         .task(id: blossomTarget) {
             blossomJob?.cancel()
             confirming = false
@@ -82,7 +69,9 @@ struct MacFileDetail: View {
         }
         .onDisappear {
             downloadTask?.cancel()
-            fetchTask?.cancel()
+            previewLoad.reset()
+            snapshot.onLoad = nil
+            snapshot.stop()
             blossomJob?.cancel()
             confirming = false
             blossom = FileBlossom.Panel()
@@ -250,17 +239,17 @@ struct MacFileDetail: View {
                 // copy that is not this record, never counts. (Mac has no historical-version viewer, so none can reach here.)
                 MacFilePreview(url: cached, file: file, onDecoded: { markReadIfStillCurrent(file) })
                     .accessibilityIdentifier("file.previewView")
-            } else if loading {
+            } else if previewLoad.loading {
                 VStack(spacing: 10) { ProgressView().controlSize(.small); Text("Loading preview…") }
                     .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-            } else if let previewError {
+            } else if let previewError = previewLoad.error {
                 VStack(spacing: 10) {
-                    Text(previewError).font(.amb(.footnote)).foregroundStyle(Amb.destructive).multilineTextAlignment(.center)
-                    Button("Try again") { fetch(file) }.buttonStyle(.ambCompactSecondary)
+                    Text("Couldn’t load the preview: \(previewError)").font(.amb(.footnote)).foregroundStyle(Amb.destructive).multilineTextAlignment(.center)
+                    Button("Try again") { fetch() }.buttonStyle(.ambCompactSecondary)
                 }
             } else {
                 VStack(spacing: 10) {
-                    Button("Show preview") { fetch(file) }.buttonStyle(.ambCompactSecondary).accessibilityIdentifier("file.showPreview")
+                    Button("Show preview") { fetch() }.buttonStyle(.ambCompactSecondary).accessibilityIdentifier("file.showPreview")
                     Text("Downloads \(byteLabel(file.sizeBytes)) to this Mac first.").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
                 }
             }
@@ -287,32 +276,20 @@ struct MacFileDetail: View {
         model.markViewed(.file, file.id, in: workspace)
     }
 
+    private func selectPreview() {
+        guard model.isUnlocked, previewLoad.select(snapshot.value.file) else { return }
+        autoPreview()
+    }
+
     /// Previewable files up to the cap are fetched when the screen opens.
     private func autoPreview() {
         guard let file = snapshot.value.file, cached == nil, model.isUnlocked, MacFilePreview.previewable(file) else { return }
-        fetch(file)
+        fetch()
     }
 
     /// The checked copy, from the cache or Tower (the same route and 120 s deadline as Download).
-    private func fetch(_ file: FileRecord) {
-        guard !loading else { return }
-        loading = true
-        previewError = nil
-        fetchTask = Task { @MainActor in
-            defer { if !Task.isCancelled { loading = false } }
-            let operation = Task { try await model.fileForExport(file, in: workspace) }
-            let deadline = Task { try? await Task.sleep(for: .seconds(120)); if !Task.isCancelled { operation.cancel() } }
-            defer { deadline.cancel() }
-            do {
-                let url = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
-                try Task.checkCancellation()
-                local = url
-            } catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled else { return }
-                previewError = "Couldn't load the preview: \(error.localizedDescription)"
-            }
-        }
+    private func fetch() {
+        previewLoad.fetch { file in try await model.fileForExport(file, in: workspace) }
     }
 
     // MARK: Properties
@@ -394,6 +371,7 @@ struct MacFileDetail: View {
 
     private func start() {
         let workspace = workspace, w = workspace.id, id = fileId, store = store, cache = model.fileCache
+        snapshot.onLoad = { _ in selectPreview() }
         snapshot.start(store: store, matches: { ($0.workspaceId == w && [.files, .channels, .folders, .members].contains($0.table)) || $0.table == .profiles }) {
             let file = try await store.reader.file(workspaceId: w, id: id)
             var value = MacFileSnapshot(file: file, cached: file.flatMap { cache?.cached($0) }, choice: try await scopeChoice(store, w))

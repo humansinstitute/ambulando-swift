@@ -34,6 +34,9 @@ view lives in `#if os(macOS)` blocks and the shared lists keep their previous br
   artefacts still route to their own native screens first, and the "original file" export sheet keeps the old list.
   Download (checked copy in Downloads, 120 s deadline, cancellable), Quick Look, Save As, Open in Default App, Share and
   Copy reference are kept.
+  Leaving Mac file details cancels the inline preview and clears its spinner. Returning reads the local
+  record again and retries an eligible uncached preview, even for the same revision. An old result cannot
+  replace the new preview or dismiss its spinner.
   On Mac, chat preview and Files both check Blossom status for the displayed file version in the background.
   Publish to Blossom asks before making those bytes anonymously downloadable. The signed request names
   the selected version and sends no file bytes. If identical bytes are already public, Copy Blossom link
