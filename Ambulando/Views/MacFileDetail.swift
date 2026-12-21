@@ -35,6 +35,10 @@ struct MacFileDetail: View {
     /// The account/workspace boundary this screen opened under; a decode that finishes under another one never counts as a read.
     @State private var openedBoundary: WorkspaceBoundary?
 
+    @State private var blossom = FileBlossom.Panel()
+    @State private var confirming = false
+    @State private var blossomJob: Task<Void, Never>?
+
     private static let railWidth: CGFloat = 900
 
     private var cached: URL? { local ?? snapshot.value.cached }
@@ -60,9 +64,29 @@ struct MacFileDetail: View {
         .navigationTitle(snapshot.value.file?.displayName ?? "File")
         .quickLookPreview($quickLook)
         .task { openedBoundary = model.selectedWorkspaceBoundary; start() }
-        .onChange(of: snapshot.value.file?.id) { _, _ in autoPreview() }
-        .onChange(of: model.isUnlocked) { _, unlocked in if unlocked { autoPreview() } else { fetchTask?.cancel(); local = nil } }
-        .onDisappear { downloadTask?.cancel(); fetchTask?.cancel() }
+        .onChange(of: snapshot.value.file) { old, new in
+            guard old?.id != new?.id || old?.rowVersion != new?.rowVersion ||
+                    old?.storageObjectId != new?.storageObjectId || old?.sha256 != new?.sha256 else { return }
+            fetchTask?.cancel()
+            loading = false
+            local = nil
+            previewError = nil
+            autoPreview()
+        }
+        .onChange(of: model.isUnlocked) { _, unlocked in if unlocked { autoPreview() } else { fetchTask?.cancel(); loading = false; local = nil } }
+        .task(id: blossomTarget) {
+            blossomJob?.cancel()
+            confirming = false
+            blossom = FileBlossom.Panel()
+            if let target = blossomTarget { loadBlossom(target) }
+        }
+        .onDisappear {
+            downloadTask?.cancel()
+            fetchTask?.cancel()
+            blossomJob?.cancel()
+            confirming = false
+            blossom = FileBlossom.Panel()
+        }
     }
 
     private var place: String? {
@@ -87,13 +111,70 @@ struct MacFileDetail: View {
                 if let description = file.description, !description.isEmpty {
                     Text(description).font(.amb(.subheadline)).foregroundStyle(Amb.secondaryForeground).textSelection(.enabled)
                 }
-                if !wide { grid(file) }
+                if !wide { grid(file); blossomProperty }
                 actions(file)
                 if model.isUnlocked, model.transferQueue != nil, TransferPlayer.supports(file) { TransferPlayer(file: file) }
                 else { preview(file) }
             }
         } else if snapshot.loaded {
             SyncNote(text: "This file is not on this \(Device.name).")
+        }
+    }
+
+    private var blossomTarget: FileBlossom? {
+        guard model.isUnlocked, let boundary = openedBoundary, boundary == model.selectedWorkspaceBoundary,
+              workspace.id == boundary.workspaceId, workspace.appNpub == boundary.appNpub,
+              snapshot.value.file?.id == fileId else { return nil }
+        return snapshot.value.blossom
+    }
+
+    private func loadBlossom(_ target: FileBlossom, publish: Bool = false) {
+        guard target == blossomTarget, let connection = model.connection, let sync = model.sync,
+              let token = blossom.begin(target, publish: publish) else { return }
+        blossomJob?.cancel()
+        blossomJob = Task {
+            let result = try? await sync.blossom(connection, workspace, target: target, publish: publish)
+            guard !Task.isCancelled, target == blossomTarget else { return }
+            blossom.finish(token, result)
+        }
+    }
+
+    @ViewBuilder private func blossomAction(_ file: FileRecord) -> some View {
+        if let target = blossomTarget, target == blossom.target {
+            switch blossom.status {
+            case .ready(let number):
+                Button("Publish to Blossom") { blossom.ask(); confirming = true }
+                    .accessibilityIdentifier("file.publishBlossom")
+                    .alert("Publish publicly to Blossom?", isPresented: $confirming) {
+                        Button("Cancel", role: .cancel) { blossom.cancel() }
+                        Button("Publish publicly", role: .destructive) { loadBlossom(target, publish: true) }
+                    } message: {
+                        Text("Anyone can download “\(file.displayName)” (version \(number)) without signing in. Copies may remain public. Workspace permissions stay unchanged.")
+                    }
+            case .shared(let link, _):
+                Button("Copy Blossom link") { Pasteboard.copy(link) }
+                    .accessibilityIdentifier("file.copyBlossom")
+            case .denied:
+                Text("No permission to publish").font(.amb(.footnote))
+            case nil:
+                if blossom.pending != nil {
+                    ProgressView().controlSize(.small).accessibilityLabel("Checking Blossom")
+                } else {
+                    Button("Retry Blossom status") { loadBlossom(target) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var blossomProperty: some View {
+        if let target = blossomTarget, target == blossom.target, case .shared(let link, let byYou) = blossom.status {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(byYou ? "Blossom · Published by you" : "Blossom · Identical bytes are public")
+                    .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
+                Text(link).font(.amb(.caption, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Copy Blossom link") { Pasteboard.copy(link) }.buttonStyle(.ambCompactSecondary)
+            }
         }
     }
 
@@ -134,6 +215,7 @@ struct MacFileDetail: View {
                 Button { Pasteboard.copy(FileKind.reference(file)) } label: { Label("Copy reference", systemImage: "link") }
                     .buttonStyle(.ambCompactSecondary)
                     .accessibilityIdentifier("file.copyReference")
+                blossomAction(file).buttonStyle(.ambCompactSecondary)
             }
         }
         if let savedDownload {
@@ -217,14 +299,17 @@ struct MacFileDetail: View {
         loading = true
         previewError = nil
         fetchTask = Task { @MainActor in
-            defer { loading = false }
+            defer { if !Task.isCancelled { loading = false } }
             let operation = Task { try await model.fileForExport(file, in: workspace) }
             let deadline = Task { try? await Task.sleep(for: .seconds(120)); if !Task.isCancelled { operation.cancel() } }
             defer { deadline.cancel() }
             do {
-                local = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
+                let url = try await withTaskCancellationHandler { try await operation.value } onCancel: { operation.cancel() }
+                try Task.checkCancellation()
+                local = url
             } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled else { return }
                 previewError = "Couldn't load the preview: \(error.localizedDescription)"
             }
         }
@@ -235,6 +320,7 @@ struct MacFileDetail: View {
     private func rail(_ file: FileRecord) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Properties").font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
+            blossomProperty
             ForEach(Array(properties(file).enumerated()), id: \.offset) { _, property in
                 if property.0.isEmpty {
                     Rectangle().fill(Amb.border).frame(height: 0.5)
@@ -307,13 +393,14 @@ struct MacFileDetail: View {
     }
 
     private func start() {
-        let w = workspace.id, id = fileId, store = store, cache = model.fileCache
+        let workspace = workspace, w = workspace.id, id = fileId, store = store, cache = model.fileCache
         snapshot.start(store: store, matches: { ($0.workspaceId == w && [.files, .channels, .folders, .members].contains($0.table)) || $0.table == .profiles }) {
             let file = try await store.reader.file(workspaceId: w, id: id)
             var value = MacFileSnapshot(file: file, cached: file.flatMap { cache?.cached($0) }, choice: try await scopeChoice(store, w))
             if let file, let folder = file.folderId {
                 value.folder = try await store.reader.folders(workspaceId: w, channelId: file.channelId).first { $0.id == folder }?.title
             }
+            value.blossom = workspace.hasPrivateSync ? nil : file.flatMap(FileBlossom.init)
             value.uploader = file.flatMap(MacFileSnapshot.uploader)
             value.people = try await store.reader.people(workspaceId: w)
             return value
@@ -324,6 +411,7 @@ struct MacFileDetail: View {
 struct MacFileSnapshot: Sendable, Equatable {
     var file: FileRecord?
     var cached: URL?
+    var blossom: FileBlossom?
     var choice = ScopeChoice()
     var folder: String?
     var uploader: String?

@@ -34,6 +34,12 @@ view lives in `#if os(macOS)` blocks and the shared lists keep their previous br
   artefacts still route to their own native screens first, and the "original file" export sheet keeps the old list.
   Download (checked copy in Downloads, 120 s deadline, cancellable), Quick Look, Save As, Open in Default App, Share and
   Copy reference are kept.
+  On Mac, chat preview and Files both check Blossom status for the displayed file version in the background.
+  Publish to Blossom asks before making those bytes anonymously downloadable. The signed request names
+  the selected version and sends no file bytes. If identical bytes are already public, Copy Blossom link
+  uses the server URL directly. Properties checks again on reopen, so revoked links disappear when the
+  bytes are private again. After an uncertain result, retry checks status before offering another confirmation.
+  This action requires a connection and is unavailable for encrypted workspaces.
 - **Docs table** (`MacDocList.swift`): the same mixed list of documents and whiteboard/HTML artefacts as before (type
   filter, New menu, "Unsaved edits" pill, Creating rows, pins), with search, Sort (Updated, Title), Group (None, Channel,
   Updated). No bulk or archive actions: there is no existing archive write for them. The document editor is untouched.
