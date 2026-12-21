@@ -563,8 +563,8 @@ extension AgentDefinitions {
             .sorted { newest($0.meta!, $1.meta!) }.first
     }
 
-    /// Storage 7 may be installed only when every non-revoked machine has reported `model_ids`, which only a host
-    /// accepting storage 6 and 7 does.
+    /// Whether every non-revoked machine has reported `model_ids` (shared interop vector `activation_ready`). Informational only: it is
+    /// never a precondition of approving storage 7, which must work with failed, offline or outdated devices.
     public static func activationReady(_ devices: [(revoked: Bool, modelsReportedAt: String?)]) -> Bool {
         devices.filter { !$0.revoked }.allSatisfy { ($0.modelsReportedAt ?? "").isEmpty == false }
     }

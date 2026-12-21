@@ -198,13 +198,8 @@ extension TypedInboxRuntime {
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
         case .agents:
             guard profile == AgentsSchema.profile, let prior = RoutinesSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
-            // Installing storage 7 stops every host still pinned to storage 6, so it is offered only once every live machine in
-            // the workspace's device directory has reported model IDs, which only the storage 6+7 host release does.
-            let devices = try await routineDevices(.list)
-            guard AgentDefinitions.activationReady(devices.map { (revoked: $0.revoked, modelsReportedAt: $0.modelsReportedAt) }) else {
-                throw RoutinesSchema.Failure(code: "machines_not_ready", waiting: devices.filter { !$0.revoked && ($0.modelsReportedAt ?? "").isEmpty }
-                    .map { $0.name.isEmpty ? $0.id : $0.name }.sorted())
-            }
+            // No machine, model or host-readiness prerequisite: owner authority, the reviewed profile and base, and Tower's checksum are the
+            // only approval gates. Whether a machine can serve an agent is checked at that targeted operation, not here.
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)
@@ -240,12 +235,11 @@ public enum NStackSchemaApprovalFailure {
     }
 
     #if os(macOS)
-    /// Storage 7. The readiness and review checks run before anything is staged, so those refusals can say nothing was approved and name
-    /// the machines still to report. Any later failure may follow staging and is reported as unconfirmed.
+    /// Storage 7. The review checks run before anything is staged, so those refusals can say nothing was approved. Any later failure
+    /// may follow staging and is reported as unconfirmed.
     static func agents(_ error: Error) -> String {
         if let failure = error as? RoutinesSchema.Failure {
             switch failure.code {
-            case "machines_not_ready": return (failure.errorDescription ?? "Every enrolled machine must report its models first.") + " Nothing was approved."
             case "unreviewed_profile", "unreviewed_base":
                 return "This build cannot approve Agents storage 7 over the installed schema (\(failure.code)). Nothing was approved."
             default: break

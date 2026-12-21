@@ -403,8 +403,9 @@ agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machin
   edition reconciliation and the model report, so a failure there never holds them back; a failed enable stays pending
   and is retried, and a schedule stopped locally afterwards is not re-enabled by the same consent. Consents need the
   Personal Inbox in that workspace (the same launch path as the local enable).
-- **Activation.** Readers accept storage 6 and 7. The owner can install storage 7 only when every non-revoked Routine
-  device has reported models (`machines_not_ready` otherwise, naming the machines still waiting; revoke retired ones). From Mac build 400, NStack Schema → Approve shows that
-  refusal and its machine names, ending "Nothing was approved.", instead of "(network)"; later storage 7 failures show their
-  reason code as unconfirmed. Device requests name the latest approved manifest and
+- **Activation.** Readers accept storage 6 and 7. The owner can approve storage 7 without any machine or model prerequisite:
+  failed, offline, outdated or never-reported devices neither block nor delay it (build 404 removed the former
+  `machines_not_ready` gate). Owner authority, the reviewed profile and base, and Tower's checksum remain the only gates; a
+  machine's eligibility (reported models, online, current host) is checked only when an operation targets that machine.
+  Later storage 7 failures show their reason code as unconfirmed. Device requests name the latest approved manifest and
   retry the other accepted digest only after a neutral 404.

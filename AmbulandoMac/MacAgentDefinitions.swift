@@ -268,7 +268,7 @@ final class MacAgentDefinitions {
 
     /// The owner-session context for one workspace on the current account. Nil where this session is not the owner, this
     /// Mac is not enrolled or revoked there, or the workspace's Routines check is backed off. Bootstrap model reporting
-    /// runs before storage-7 checks so storage-7 approval sees this Mac's models.
+    /// runs before storage-7 checks; storage-7 approval itself no longer depends on any machine's models.
     private func context(
         _ model: AppModel,
         _ entry: EnabledWorkspaceEntry,

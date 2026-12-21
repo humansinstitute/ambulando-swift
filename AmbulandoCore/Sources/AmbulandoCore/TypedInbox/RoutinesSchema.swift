@@ -27,14 +27,7 @@ enum RoutinesSchema {
 
     struct Failure: LocalizedError {
         let code: String
-        /// For `machines_not_ready`: the live enrolled machines that have not reported model IDs yet.
-        var waiting: [String] = []
         var errorDescription: String? {
-            if code == "machines_not_ready" {
-                let names = waiting.isEmpty ? "" : " Still waiting for: " + waiting.joined(separator: ", ")
-                    + ". Update and open Ambulando on each, unlocked as the workspace owner, or revoke machines that are retired."
-                return "Update the Ambulando agent host on every enrolled machine first. Storage 7 can be installed once each one has reported its models." + names
-            }
             return "Routines approval was not confirmed (\(code)). Check the installed version before retrying."
         }
     }

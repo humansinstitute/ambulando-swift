@@ -370,8 +370,8 @@ extension NStackSchemaTests {
 
 #if os(macOS)
 extension NStackSchemaTests {
-    /// Storage 7 stops hosts still pinned to storage 6, so the owner can approve it only once every live machine reported models.
-    func testAgentsStorageIsApprovedOnlyWhenEveryLiveMachineReportedModels() async throws {
+    /// Storage 7 approval has no machine prerequisite: failed, offline, outdated or never-reported devices never block or alter staging.
+    func testAgentsStorageApprovalProceedsRegardlessOfMachineReadiness() async throws {
         let workspace = Fixtures.workspaceId
         let key = String(repeating: "5", count: 64)
         let npub = NostrKeys.npub(publicKeyHex: key)!
@@ -382,11 +382,15 @@ extension NStackSchemaTests {
             if let reported { row["model_ids"] = ["pi"]; row["models_reported_at"] = reported }
             return row
         }
-        for (devices, ready) in [
-            ([device(UUID().uuidString.lowercased(), revoked: false, reported: nil)], false),
-            ([device(UUID().uuidString.lowercased(), revoked: false, reported: "2026-12-20T00:00:00.000Z"),
-              device(UUID().uuidString.lowercased(), revoked: true, reported: nil)], true),
+        final class Seen: @unchecked Sendable { let lock = NSLock(); var deviceReads = 0 }
+        for devices in [
+            [device(UUID().uuidString.lowercased(), revoked: false, reported: nil)],
+            [device(UUID().uuidString.lowercased(), revoked: false, reported: "2026-12-20T00:00:00.000Z"),
+             device(UUID().uuidString.lowercased(), revoked: true, reported: nil)],
+            [device(UUID().uuidString.lowercased(), revoked: false, reported: nil), device(UUID().uuidString.lowercased(), revoked: false, reported: nil)],
+            [],
         ] {
+            let seen = Seen()
             final class Count: @unchecked Sendable { let lock = NSLock(); var n = 0 }
             let manifestWrites = Count()
             let list = try JSONSerialization.data(withJSONObject: ["devices": devices])
@@ -395,7 +399,7 @@ extension NStackSchemaTests {
                 let url = try XCTUnwrap(request.url)
                 if url.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
                 if url.path.hasSuffix("/encryption/state") { return (200, ["workspace_id": workspace, "mode": "standard"]) }
-                if url.path.hasSuffix("/execution/devices") { return (200, try JSONSerialization.jsonObject(with: list)) }
+                if url.path.hasSuffix("/execution/devices") { seen.lock.withLock { seen.deviceReads += 1 }; return (200, try JSONSerialization.jsonObject(with: list)) }
                 if url.path.contains("/manifest") { manifestWrites.lock.withLock { manifestWrites.n += 1 }; return (500, ["code": "stop"]) }
                 let p = try XCTUnwrap(RoutinesSchema.profile)
                 let tables: [[String: Any]] = p.manifest["tables"]!.fields!.keys.map { ["name": $0, "binding": ["state": "active", "verified": true] as [String: Any]] }
@@ -417,16 +421,10 @@ extension NStackSchemaTests {
                 try await runtime.approveSchema(entry)
                 XCTFail("the stub refuses staging")
             } catch let failure as RoutinesSchema.Failure {
-                XCTAssertEqual(failure.code == "machines_not_ready", !ready)
-                if !ready {
-                    XCTAssertEqual(failure.waiting, ["Mini"], "names the machine that has not reported")
-                    XCTAssertTrue(failure.errorDescription?.contains("Still waiting for: Mini") == true)
-                    let shown = NStackSchemaApprovalFailure.message(failure, entry: entry)
-                    XCTAssertTrue(shown.contains("Still waiting for: Mini") && shown.hasSuffix("Nothing was approved."), shown)
-                    XCTAssertFalse(shown.contains("network"), "a readiness refusal is not a network failure")
-                }
-            }
-            XCTAssertEqual(manifestWrites.lock.withLock { manifestWrites.n } > 0, ready, ready ? "staging proceeds" : "nothing is staged")
+                XCTAssertNotEqual(failure.code, "machines_not_ready")
+            } catch {}
+            XCTAssertGreaterThan(manifestWrites.lock.withLock { manifestWrites.n }, 0, "staging proceeds whatever the devices report")
+            XCTAssertEqual(seen.lock.withLock { seen.deviceReads }, 0, "approval never consults the device directory")
         }
     }
 }
@@ -465,13 +463,8 @@ extension NStackSchemaTests {
         XCTAssertEqual(v7.kind, .agents)
         func shown(_ error: Error) -> String { NStackSchemaApprovalFailure.message(error, entry: v7) }
 
-        // Readiness is checked before anything is staged: the waiting machines are named and nothing was approved.
-        let waiting = shown(RoutinesSchema.Failure(code: "machines_not_ready", waiting: ["MiniMe"]))
-        XCTAssertTrue(waiting.hasPrefix("Update the Ambulando agent host on every enrolled machine first."), waiting)
-        XCTAssertTrue(waiting.contains("Still waiting for: MiniMe."), waiting)
-        XCTAssertTrue(waiting.hasSuffix("Nothing was approved."), waiting)
-        XCTAssertFalse(waiting.contains("network"))
-        XCTAssertTrue(shown(RoutinesSchema.Failure(code: "machines_not_ready")).hasSuffix("reported its models. Nothing was approved."))
+        // There is no machine-readiness refusal any more; a stray code is treated like any other unconfirmed storage 7 failure.
+        XCTAssertFalse(shown(RoutinesSchema.Failure(code: "approval_mismatch")).contains("every enrolled machine"))
 
         for code in ["unreviewed_profile", "unreviewed_base"] {
             XCTAssertEqual(shown(RoutinesSchema.Failure(code: code)),
