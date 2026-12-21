@@ -1,4 +1,4 @@
-# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–323 and 335)
+# Mac CLI host bridge (`ambulando.host-bridge.v1`, Mac builds 321–323, 335 and 411)
 
 When Agent Host runs a local agent job with an **Installed CLI** (Claude Code, Codex,
 OpenCode or Antigravity), the standalone `ambulando-cli` inside that job can act as
@@ -75,6 +75,21 @@ A `local` job has no binding, so `sign_*` returns `no_workspace_binding`. Channe
 thread and task are defaults for replies. They do not limit signing. Explicit
 destinations elsewhere in the session workspace are signed, and NStack decides
 whether they are permitted.
+
+### Public notes (Mac 411)
+
+Bound sessions add `nostr_publish` to the operations in `hello`, except during repair.
+Send only `v`, `session`, `op` and top-level `content` (nonblank string up to 4096 UTF-8 bytes).
+Agent Host asks the Mac user to approve the quoted text once for the displayed bot and relay list.
+Cancel is the default. The prompt expires after 20 seconds. The host checks the process and
+job authority again before signing a kind 1 note with no tags and before each relay send.
+Only matching positive relay OK frames count. Success returns `result.event_id` and
+`result.relays` containing only acknowledging URLs. A lost response can mean the note
+was published. Do not retry automatically.
+
+Sandbox launches set `AMBULANDO_HOME` to private per-run storage (0700), removed on
+normal completion. CLI caches do not carry over between jobs. This does not expand
+record-sync permissions or provide any credentials.
 
 ### Routine step data
 

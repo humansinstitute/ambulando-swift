@@ -1,4 +1,5 @@
 import Darwin
+import Synchronization
 import Foundation
 import Testing
 @testable import AmbulandoLocalAgent
@@ -15,10 +16,11 @@ struct HostLaunchBridgeTests {
 
     final class Fixture {
         let dir: URL
-        let bridge = HostLaunchBridge()
+        let bridge: HostLaunchBridge
         let store = InMemorySecretStore()
         let identity: LocalAgentIdentity
-        init() throws {
+        init(bridge: HostLaunchBridge = HostLaunchBridge()) throws {
+            self.bridge = bridge
             // Short path: sun_path is limited to 104 bytes.
             dir = URL(fileURLWithPath: "/private/tmp/hb-\(UUID().uuidString.prefix(8))", isDirectory: true)
             identity = try LocalAgentIdentity.loadOrCreate(secretStore: store, account: "agent-test")
@@ -72,6 +74,43 @@ struct HostLaunchBridgeTests {
         "\(origin)/api/v4/flightdeck-pg/workspaces/\(workspace)/channels/\(channel)/messages"
     }
 
+    @Test func publicNoteConsentAndAcknowledgements() throws {
+        let active = Mutex(true)
+        let note = "  exact\n🛠  "
+        let bridge = HostLaunchBridge(approve: { _, content in
+            if content == "revoked" { active.withLock { $0 = false } }
+            return content != "denied"
+        }, deliver: { event, url, valid in
+            #expect(valid())
+            #expect(event.kind == 1 && event.tags.isEmpty)
+            #expect(event.content == note || event.content == "unconfirmed")
+            #expect(NostrSerialization.verify(event))
+            let accepted = event.content == note && url == LocalAgentProfileRelays.urls.first
+            return LocalAgentProfileRelays.accepted(["OK", event.id, accepted, ""], id: event.id)
+        })
+        let fixture = try Fixture(bridge: bridge)
+        let lease = try fixture.lease(authorized: { active.withLock { $0 } })
+        lease.attach(pid: getpid())
+        let socket = try #require(bridge.socketPath)
+        func publish(_ input: [String: Any]) throws -> [String: Any] {
+            try Self.call(socket, Self.request(lease, "nostr_publish", input))
+        }
+        for field in ["kind", "relays", "npub", "tags", "event"] {
+            #expect(try publish(["content": note, field: "x"])["ok"] as? Bool == false)
+        }
+        for text in ["", "denied", "unconfirmed"] {
+            #expect(try publish(["content": text])["ok"] as? Bool == false)
+        }
+        let response = try publish(["content": note])
+        let result = try #require(response["result"] as? [String: Any])
+        #expect(Set(result.keys) == ["event_id", "relays"])
+        #expect((result["event_id"] as? String)?.count == 64)
+        #expect(result["relays"] as? [String] == [LocalAgentProfileRelays.urls[0].absoluteString])
+        #expect(try publish(["content": "revoked"])["ok"] as? Bool == false)
+        #expect(!LocalAgentProfileRelays.accepted(["OK", "other", true, ""], id: "id"))
+        #expect(!LocalAgentProfileRelays.accepted(["OK", "id", 1, ""], id: "id"))
+    }
+
     @Test func launchEnvironmentAndHelloCarryOnlyPublicSessionData() throws {
         let fixture = try Fixture()
         let lease = try fixture.lease()
@@ -93,7 +132,7 @@ struct HostLaunchBridgeTests {
         let context = try #require(hello["context"] as? [String: String])
         #expect(context["origin"] == Self.origin && context["workspace_id"] == Self.workspace)
         #expect(context["channel_id"] == Self.channel && context["thread_id"] == Self.thread)
-        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message"])
+        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish"])
         let text = String(decoding: try JSONSerialization.data(withJSONObject: hello), as: UTF8.self)
         #expect(!text.contains("nsec") && !text.contains(env["AMBULANDO_HOST_SESSION"]!))
     }
@@ -497,7 +536,11 @@ struct HostLaunchBridgeTests {
     @Test func cliAdapterInterop() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let module = env["AMBULANDO_TEST_CLI_HOST_MODULE"], let node = env["AMBULANDO_TEST_NODE"] else { return }
-        let fixture = try Fixture()
+        let fixture = try Fixture(bridge: HostLaunchBridge(approve: { _, content in
+            content == "fixture note"
+        }, deliver: { event, url, valid in
+            valid() && event.content == "fixture note" && url == LocalAgentProfileRelays.urls.first
+        }))
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let work = root.appendingPathComponent("home")
@@ -513,6 +556,11 @@ struct HostLaunchBridgeTests {
         import { writeFileSync } from 'node:fs';
         const host = await import(\(String(reflecting: moduleURL)));
         const session = await host.openHostSession(process.env);
+        const receipt = await session.publishNote('fixture note');
+        if (!receipt.event_id || receipt.relays.length !== 1) throw Error('Missing simulated receipt');
+        let rejected = false;
+        try { await session.publishNote('reject'); } catch (e) { rejected = e.code === 'operation_denied'; }
+        if (!rejected) throw Error('Expected denial');
         const { execFileSync } = await import('node:child_process');
         const { fileURLToPath } = await import('node:url');
         const cli = fileURLToPath(new URL('../bin/ambulando.mjs', \(String(reflecting: moduleURL))));
@@ -556,7 +604,7 @@ struct HostLaunchBridgeTests {
         #expect(object["nip98"] as? String == fixture.identity.publicKeyHex)
         #expect(object["message"] as? String == fixture.identity.publicKeyHex)
         #expect(object["denied"] as? String == "operation_denied")
-        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message"])
+        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish"])
         #expect((object["device"] as? [String: String])?["npub"] != nil)
         lease.close()
     }

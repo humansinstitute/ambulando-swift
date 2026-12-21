@@ -243,8 +243,18 @@ struct CLISDKAdapterTests {
     }
 
     @Test func stdinEOFAndActiveTurn() async throws {
+        let sibling = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: sibling) }
+        try Data("private".utf8).write(to: sibling.appendingPathComponent("state"))
         let (result, updates) = try await run(script: """
         [ "$*" = "exec --json --skip-git-repo-check --sandbox danger-full-access -- -test" ] || exit 42
+        [ -n "$AMBULANDO_HOME" ] && [ "$AMBULANDO_HOME" != "$HOME" ] || exit 44
+        [ "$(/usr/bin/stat -f %Lp "$AMBULANDO_HOME")" = 700 ] || exit 45
+        echo scoped > "$AMBULANDO_HOME/probe" || exit 46
+        if cat "\(sibling.path)/state" >/dev/null 2>&1; then exit 47; fi
+        if (echo overwrite > "\(sibling.path)/state") 2>/dev/null; then exit 48; fi
         if read line; then exit 43; fi
         echo '{"type":"turn.started"}'
         sleep 2

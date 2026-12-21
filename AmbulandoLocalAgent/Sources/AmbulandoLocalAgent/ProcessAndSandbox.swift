@@ -421,6 +421,7 @@ public enum MinimalKernelPolicy {
         readOnlyFolders: [String],
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
+        cliHome: String? = nil,
         trustedClaude: Bool = false,
         realHome: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String {
@@ -437,6 +438,13 @@ public enum MinimalKernelPolicy {
                 lines.append("(allow file-write* (subpath \(quote(path))))")
             }
             lines.append(##"(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/[0-9]+$"))"##)
+        }
+
+        // Jobs run as the same macOS user. Even jobs with broad temp access
+        // must not read or overwrite another job's CLI database.
+        lines.append(##"(deny file-read* file-write* (regex #"/ambulando-cli-[0-9A-Fa-f]+-[0-9A-Fa-f-]+(/|$)"))"##)
+        if let cliHome {
+            lines.append("(allow file-read* file-write* (subpath \(quote(cliHome))))")
         }
 
         // Protect macOS Keychains, Ambulando's human identity vault, and host private DB/secrets.

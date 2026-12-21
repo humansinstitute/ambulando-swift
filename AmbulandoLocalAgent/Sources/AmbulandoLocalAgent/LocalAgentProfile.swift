@@ -63,8 +63,14 @@ public struct LocalAgentProfileSave: Codable, Sendable {
 
 struct LocalAgentProfileRelays: Sendable {
     // Use the same public relays Ambulando reads for kind-0 profiles.
-    private static let urls = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"].compactMap(URL.init(string:))
-    private let session = URLSession(configuration: .ephemeral)
+    static let urls = ["wss://relay.primal.net", "wss://nos.lol", "wss://purplepag.es"].compactMap(URL.init(string:))
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+    private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
 
     func latest(pubkey: String) async throws -> NostrEvent? {
         try await withThrowingTaskGroup(of: [NostrEvent]?.self) { group in
@@ -81,6 +87,20 @@ struct LocalAgentProfileRelays: Sendable {
 
     static func newer(_ a: NostrEvent, _ b: NostrEvent) -> Bool {
         a.created_at != b.created_at ? a.created_at > b.created_at : a.id < b.id
+    }
+
+    static func accepted(_ frame: [Any], id: String) -> Bool {
+        guard frame.count == 4, frame[0] as? String == "OK", frame[1] as? String == id,
+              let flag = frame[2] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+              frame[3] is String else { return false }
+        return flag.boolValue
+    }
+
+    func sendNote(_ event: NostrEvent, to url: URL, valid: @escaping @Sendable () -> Bool) async -> Bool {
+        guard Self.urls.contains(url), valid() else { return false }
+        return (try? await exchange(url, frame: ["EVENT", event.jsonObject], valid: valid) { socket in
+            Self.accepted(try await Self.frame(socket), id: event.id)
+        }) ?? false
     }
 
     func publish(_ event: NostrEvent) async -> Bool {
@@ -134,15 +154,16 @@ struct LocalAgentProfileRelays: Sendable {
         }
     }
 
-    private func exchange<T: Sendable>(_ url: URL, frame: [Any],
+    private func exchange<T: Sendable>(_ url: URL, frame: [Any], valid: @escaping @Sendable () -> Bool = { true },
                                       receive: @escaping @Sendable (URLSessionWebSocketTask) async throws -> T) async throws -> T {
         let message = String(decoding: try JSONSerialization.data(withJSONObject: frame), as: UTF8.self)
-        let socket = session.webSocketTask(with: url)
+        let socket = Self.session.webSocketTask(with: url)
         socket.maximumMessageSize = 64 * 1024
         socket.resume()
         return try await withThrowingTaskGroup(of: T.self) { group in
             defer { socket.cancel(with: .normalClosure, reason: nil); group.cancelAll() }
             group.addTask {
+                guard valid() else { throw CancellationError() }
                 try await socket.send(.string(message))
                 return try await receive(socket)
             }

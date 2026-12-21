@@ -198,6 +198,13 @@ public actor CLISDKAdapter {
             }
         }
 
+        let cliHome = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("ambulando-cli-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: cliHome, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: cliHome) }
+        writeRoots?.append(cliHome.path)
+
         // Preserve broad CLI execution & CLI's own auth, while protecting Keychain files/human vault and read-only folders.
         func policy(trustedClaude: Bool) -> String {
             MinimalKernelPolicy.seatbeltProfile(
@@ -205,6 +212,7 @@ public actor CLISDKAdapter {
                 readOnlyFolders: protected,
                 hostPrivateRoot: hostPrivateRoot.path,
                 writeRoots: writeRoots,
+                cliHome: cliHome.path,
                 trustedClaude: trustedClaude,
                 realHome: home
             )
@@ -270,6 +278,7 @@ public actor CLISDKAdapter {
             }
         }
         // The standalone ambulando-cli reaches the helper signer only through this job's bridge session.
+        env["AMBULANDO_HOME"] = cliHome.path
         if let bridge { env.merge(bridge.environment) { _, new in new } }
         try Task.checkCancellation()
         let proc = try ManagedProcess.launch(

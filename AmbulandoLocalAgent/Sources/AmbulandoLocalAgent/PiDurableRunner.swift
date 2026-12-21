@@ -205,7 +205,7 @@ public actor PiDurableRunner {
         let nodeBinDir = paths.nodeExecutable.deletingLastPathComponent().path
         return [
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-            "TMPDIR": scratchDir.path,
+            "TMPDIR": scratchDir.path, "AMBULANDO_HOME": scratchDir.path,
             "PATH": "\(nodeBinDir):\(basePath)",
             "NODE_NO_WARNINGS": "1",
             "LANG": "en_US.UTF-8",
@@ -213,14 +213,14 @@ public actor PiDurableRunner {
     }
 
     public func probe() async throws -> PiDurableProbeResult {
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-probe-\(UUID().uuidString)")
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
         let profile = MinimalKernelPolicy.seatbeltProfile(
             internetAllowed: false,
             readOnlyFolders: [],
-            hostPrivateRoot: paths.hostPrivateRoot.path
+            hostPrivateRoot: paths.hostPrivateRoot.path, cliHome: scratch.path
         )
         try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
@@ -294,7 +294,7 @@ public actor PiDurableRunner {
             throw LocalAgentError.message("Another Pi Durable job is already running.")
         }
 
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-job-\(UUID().uuidString)")
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
@@ -319,7 +319,7 @@ public actor PiDurableRunner {
             internetAllowed: internetAllowedNow,
             readOnlyFolders: readOnlyPaths,
             hostPrivateRoot: paths.hostPrivateRoot.path,
-            writeRoots: writeRoots
+            writeRoots: writeRoots, cliHome: scratch.path
         )
 
         try Task.checkCancellation()

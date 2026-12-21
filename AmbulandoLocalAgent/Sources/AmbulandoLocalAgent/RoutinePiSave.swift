@@ -4,7 +4,7 @@ enum RoutinePiSave {
     static func write(_ bytes: Data, revision: Int, lease: HostLaunchBridge.Lease) async throws {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let bin = home.appendingPathComponent(".local/bin")
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ambulando-cli-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
@@ -18,7 +18,7 @@ enum RoutinePiSave {
                              "--expected-revision", String(revision), "--json"]
         process.environment = lease.environment.merging([
             "PATH": bin.path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": scratch.path, "TMPDIR": scratch.path
+            "HOME": scratch.path, "TMPDIR": scratch.path, "AMBULANDO_HOME": scratch.path
         ]) { current, _ in current }
         process.currentDirectoryURL = scratch
         process.standardInput = handle

@@ -427,6 +427,13 @@ public final class LocalAgentIdentity: Sendable {
         }
     }
 
+    func signPublicNote(content: String) throws -> NostrEvent {
+        try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: .init(kind: 1, tags: [], content: content,
+                createdAt: Int64(Date().timeIntervalSince1970)), secretScalar: scalar)
+        }
+    }
+
     func signProfile(content: String, createdAt: Int64) throws -> NostrEvent {
         try withSecretScalar { scalar in
             try NostrSerialization.sign(template: .init(kind: 0, tags: [], content: content, createdAt: createdAt), secretScalar: scalar)

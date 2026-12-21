@@ -69,8 +69,7 @@ public struct HostBridgeContext: Codable, Sendable, Equatable {
 }
 
 /// `ambulando.host-bridge.v1`: lets an `ambulando-cli` started inside a helper-launched CLI job
-/// act as that local agent. The helper keeps every key. The only signing operation is a
-/// policy-checked NIP-98 header for the job's own NStack binding. See docs/mac-cli-host-bridge.md.
+/// act as that local agent. The helper keeps every key. Signing is limited to structured operations. See docs/mac-cli-host-bridge.md.
 public final class HostLaunchBridge: @unchecked Sendable {
     public static let shared = HostLaunchBridge()
     public static let version = 1
@@ -98,6 +97,14 @@ public final class HostLaunchBridge: @unchecked Sendable {
         let agentNpub: String
         let sign: Signer?
         let authorized: @Sendable () -> Bool
+        var noteSigner: Signer? {
+            guard let sign, sign.identity.npub == agentNpub, context.repair_only != true,
+                  let workspace = context.workspace_id, sign.policy.allowedWorkspaces == [workspace],
+                  let origin = context.origin, let url = URL(string: origin),
+                  let normalized = try? AgentSigningPolicy.normalizedOrigin(url),
+                  sign.policy.allowedNStackOrigins == [normalized] else { return nil }
+            return sign
+        }
         var root: Root?
         init(context: HostBridgeContext, agentId: String, agentNpub: String, sign: Signer?,
              authorized: @escaping @Sendable () -> Bool) {
@@ -131,7 +138,30 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private var listener: Int32 = -1
     public private(set) var socketPath: String?
 
-    public init() {}
+    typealias Approval = @Sendable (String, String) -> Bool
+    typealias Delivery = @Sendable (NostrEvent, URL, @escaping @Sendable () -> Bool) async -> Bool
+    private let approve: Approval
+    private let deliver: Delivery
+    private let prompt = DispatchSemaphore(value: 1)
+
+    init(approve: @escaping Approval, deliver: @escaping Delivery) {
+        self.approve = approve
+        self.deliver = deliver
+    }
+
+    public convenience init() {
+        self.init(approve: { npub, content in
+            var response: CFOptionFlags = 0
+            let destinations = LocalAgentProfileRelays.urls.map(\.absoluteString).joined(separator: ", ")
+            let detail = "Bot \(npub)\n\(destinations)\n\nExact note (quoted)\n\(content.debugDescription)"
+            let status = CFUserNotificationDisplayAlert(20, 0, nil, nil, nil,
+                "Publish this bot note publicly on Nostr?" as CFString, detail as CFString,
+                "Cancel" as CFString, "Publish once" as CFString, nil, &response)
+            return status == 0 && response == kCFUserNotificationAlternateResponse
+        }, deliver: { event, url, valid in
+            await LocalAgentProfileRelays().sendNote(event, to: url, valid: valid)
+        })
+    }
 
     // MARK: Listener
 
@@ -269,6 +299,46 @@ public final class HostLaunchBridge: @unchecked Sendable {
         }
         guard session.authorized() else { return Self.failure("session_expired", "This job no longer has workspace access.") }
         switch request["op"] as? String {
+        case "nostr_publish":
+            guard Set(request.keys) == ["v", "session", "op", "content"],
+                  let version = request["v"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+                  let content = request["content"] as? String, content.utf8.count <= 4096,
+                  !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return Self.failure("bad_request", "Expected only a nonempty note of up to 4096 bytes.")
+            }
+            guard let signer = session.noteSigner, let start = Self.processInfo(peerPID)?.start,
+                  prompt.wait(timeout: .now()) == .success else {
+                return Self.failure("operation_denied", "Publishing unavailable.")
+            }
+            defer { prompt.signal() }
+            let key = SHA256Hex.of(token)
+            let valid: @Sendable () -> Bool = { [self] in
+                lock.withLock { sessions[key] === session && session.root == root }
+                    && Self.processInfo(peerPID)?.start == start && Self.descends(peerPID, from: root)
+                    && session.authorized()
+            }
+            guard valid(), approve(session.agentNpub, content), valid(),
+                  let event = try? signer.identity.signPublicNote(content: content) else {
+                return Self.failure("operation_denied", "No current approval to publish.")
+            }
+            let reply = StepReply()
+            Task.detached { [deliver] in
+                defer { reply.done.signal() }
+                await withTaskGroup(of: String?.self) { group in
+                    for url in LocalAgentProfileRelays.urls {
+                        group.addTask {
+                            guard valid(), await deliver(event, url, valid) else { return nil }
+                            return url.absoluteString
+                        }
+                    }
+                    for await url in group { if let url { reply.relays.append(url) } }
+                }
+            }
+            reply.done.wait()
+            guard !reply.relays.isEmpty, valid() else {
+                return Self.failure("publish_unconfirmed", "Publication unconfirmed.")
+            }
+            return ["v": Self.version, "ok": true, "result": ["event_id": event.id, "relays": reply.relays.sorted()] as [String: Any]]
         case "hello":
             return hello(session, store: store)
         case "routine_step_data":
@@ -310,7 +380,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private func hello(_ session: Session, store: LocalAgentSecretStore?) -> [String: Any] {
         var response: [String: Any] = ["v": Self.version, "ok": true,
                                        "agent": ["id": session.agentId, "npub": session.agentNpub],
-                                       "operations": Self.operations + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
+                                       "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
         if let data = try? JSONEncoder().encode(session.context),
            let context = try? JSONSerialization.jsonObject(with: data) {
             response["context"] = context
@@ -572,5 +642,6 @@ struct StepConflict: Error { let revision: Int }
 private final class StepReply: @unchecked Sendable {
     let done = DispatchSemaphore(value: 0)
     var data: Data?
+    var relays: [String] = []
     var conflict: Int?
 }
