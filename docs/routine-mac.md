@@ -294,12 +294,19 @@ from a failure message or from Pi's temporary session database after cleanup.
   grant, revoked binding, changed edition or uncertain result fails closed.
   There is no automatic failover. Use a newly assigned edition for changes.
 
-- **Delete** archives the Routine before cancelling the current execution
-  head. It preserves versions and run history. If cancellation is unconfirmed,
-  check channel management access and retry. Archived Routines cannot resume.
-  Pause and Delete require the server to enforce Routine state on admission
-  and execution operations.
+## Delete a Routine
 
+Choose **Delete Routine…** beside the Routine in the list or in its details.
+Check the name before confirming. This also works for saved drafts. To discard
+unsaved builder changes, choose **Cancel**.
+
+Deletion requires an online workspace and Routine write access. It archives
+the displayed revision for everyone. If it changed, review the refreshed
+Routine before confirming again. Scheduled, triggered and manual launches
+stop. Claimed work can finish, and versions, run history and chat remain.
+The host checks the workspace before launching and removes verified archived
+schedules during recovery or at the next due slot. While offline it keeps
+unverified entries dormant.
 
 ## Manual input rules
 

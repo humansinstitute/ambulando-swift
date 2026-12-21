@@ -27,6 +27,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         let workspace = Fixtures.workspaceId
         let lock = NSLock()
         var state = "active"
+        var rejectArchive = false
         var revision = 1
         var head = UUID().uuidString.lowercased()
         var action = "assign"
@@ -76,6 +77,22 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 if let bytes = request.httpBody {
                     XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(bytes)]))
                     let body = try CoreJSON.parse(bytes)
+                    if url.path.hasSuffix("/batch") {
+                        XCTAssertEqual(request.httpMethod, "POST")
+                        let ops = try XCTUnwrap(body["ops"]?.values)
+                        XCTAssertEqual(ops.count, 1)
+                        let op = try XCTUnwrap(ops.first)
+                        XCTAssertEqual(op["table"]?.text, "routines")
+                        XCTAssertEqual(op["key"]?.text, routine)
+                        XCTAssertEqual(op["kind"]?.text, "update")
+                        XCTAssertEqual(op["data"], .object(["state": .string("archived")]))
+                        XCTAssertEqual(op["expected_row_version"]?.text, String(revision))
+                        if denyWrites { return (403, ["code": "denied"]) }
+                        if rejectArchive { return (409, ["code": "conflict"]) }
+                        state = "archived"
+                        revision += 1
+                        return (200, ["status": "committed"])
+                    }
                     if url.path.hasSuffix("/execution/admission") {
                         requests.append(body)
                         switch body["action"]?.text {
@@ -436,21 +453,26 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         try await set(true)
         XCTAssertEqual(server.state, "active")
         XCTAssertEqual(server.cancellations, 0)
-        try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
-        XCTAssertEqual(server.state, "archived")
-        XCTAssertEqual(server.cancellations, 2)
-        XCTAssertEqual(server.action, "cancel")
-        do { try await set(true); XCTFail("resurrected archive") } catch {}
-        try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
-        XCTAssertEqual(server.cancellations, 2)
-        server.action = "assign"
-        server.denyCancel = true
-        do {
-            try await runtime.deleteRoutine(routineId: server.routine, channel: server.channel)
-            XCTFail("unconfirmed cancellation")
-        } catch let error as FreshCoreError {
-            XCTAssertEqual(error.code, "archived_cancel_unconfirmed")
+        func snapshot() -> CoreJSON {
+            .object(["id": .string(server.routine), "workspace_id": .string(server.workspace),
+                     "container_id": .string(server.channel), "row_version": .string(String(server.revision)),
+                     "state": .string(server.state)])
         }
+        let stale = snapshot()
+        try await set(false)
+        do { try await runtime.deleteRoutine(stale); XCTFail("deleted newer revision") } catch {}
+        server.denyWrites = true
+        do { try await runtime.deleteRoutine(snapshot()); XCTFail("unauthorised archive") } catch {}
+        server.denyWrites = false
+        server.rejectArchive = true
+        do { try await runtime.deleteRoutine(snapshot()); XCTFail("ignored conflict") } catch {}
+        server.rejectArchive = false
+        XCTAssertEqual(server.state, "paused")
+        server.action = "claim"
+        try await runtime.deleteRoutine(snapshot())
         XCTAssertEqual(server.state, "archived")
+        XCTAssertEqual(server.cancellations, 0)
+        XCTAssertEqual(server.action, "claim")
+        do { try await set(true); XCTFail("resurrected archive") } catch {}
     }
 }

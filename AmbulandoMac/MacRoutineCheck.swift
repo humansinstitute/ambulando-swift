@@ -139,6 +139,15 @@
       }
       if path.hasSuffix("/batch"), request.httpMethod == "POST", let body = request.httpBody {
         let batch = try CoreJSON.parse(body)
+        if let ops = batch["ops"]?.values, ops.count == 1, let op = ops.first,
+          op["table"]?.text == "routines", op["key"]?.text == id(3), op["kind"]?.text == "update",
+          op["data"] == .object(["state": .string("archived")]) {
+          guard mode != "denied" else { return try answer(["code": "denied"], 403) }
+          guard op["expected_row_version"]?.text == (routineState.load() == nil ? "1" : "2")
+          else { return try answer(["code": "conflict"], 409) }
+          routineState.save("archived")
+          return try answer(["status": "committed"])
+        }
         guard let ops = batch["ops"]?.values, !ops.isEmpty,
           ops.allSatisfy({ $0["kind"]?.text == "insert" && $0["container_id"]?.text == FixtureTower.generalChannel
             && $0["expected_row_version"]?.text == "0" && names.contains($0["table"]?.text ?? "") })
@@ -235,7 +244,8 @@
         "summary": "Three priorities selected.",
       ]
       let records: [String: [Row]] = [
-        "routines": [row(3, ["name": "Morning priorities", "state": routineState.load() ?? "active"])],
+        "routines": [row(3, ["name": "Morning priorities", "state": routineState.load() ?? "active",
+          "row_version": routineState.load() == nil ? "1" : "2"])],
         "routine_versions": mode == "stale"
           ? [version, row(8, ["routine_id": id(3), "version_no": 2, "state": "draft"])] : [version],
         "routine_editions": [row(4, ["payload": payload])],
@@ -353,6 +363,7 @@
       await settle()
       try press(window, "sidebar.loops")
       try await waitFor(window, "routine.item." + F.id(3), "Routines list")
+      try await waitFor(window, "routine.delete." + F.id(3), "list deletion control")
       try require(model.loopsSelected, "original loops route")
       model.showWorkspaceHome()
       await settle()
@@ -565,6 +576,13 @@
       sheet.orderOut(nil)
       sheet.contentViewController = nil
       try await checkRunMessage(window, model: model)
+      try await waitFor(window, "routine.delete." + F.id(3), "detail deletion control")
+      let before = try await load("ready")
+      guard let displayed = before.rows["routines"]?.first else { throw Failure(description: "Missing Routine") }
+      try await runtime.deleteRoutine(displayed)
+      let after = try await load("ready")
+      try require(after.proposals[F.id(4)]?.isCurrent == false && after.runs == before.runs,
+        "archived edition cannot launch and history survives")
       print("PASS Routines scoped reads, permission checks, history, results, visual builder, canonical save and pause/resume")
     }
 

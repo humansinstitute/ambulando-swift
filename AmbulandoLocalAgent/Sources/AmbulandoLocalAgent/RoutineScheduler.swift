@@ -246,6 +246,16 @@ struct HostScheduleDispatch {
 }
 
 extension LocalAgentRegistry {
+    // Forget future slots without cancelling a task that may already hold a claim.
+    func retireSchedule(key: String, scope: RoutineAuthority, state: String) throws {
+        guard state == "archived" else { return }
+        var entries = try HostSchedule.load(secretStore)
+        guard entries[key]?.request.scope == scope else { return }
+        entries[key] = nil
+        try HostSchedule.save(entries, to: secretStore)
+        scheduleDispatch.forget(key)
+    }
+
     func updateSchedule(key: String, enable: Bool?, request: RoutineLaunch?) throws -> Data {
         var entries = try HostSchedule.load(secretStore)
         if let enable {
