@@ -107,6 +107,7 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
   public var inputs: [String: String]
   public var permissions: [String]
   public var functionSource: String
+  public var expectedData: RoutineExpectedData?
   public var extraConfig: [String: CoreJSON]
 
   public init(
@@ -120,6 +121,7 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
     inputs: [String: String] = [:],
     permissions: [String] = [],
     functionSource: String = "",
+    expectedData: RoutineExpectedData? = nil,
     extraConfig: [String: CoreJSON] = [:]
   ) {
     self.id = id
@@ -132,6 +134,7 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
     self.inputs = inputs
     self.permissions = permissions
     self.functionSource = functionSource
+    self.expectedData = expectedData
     self.extraConfig = extraConfig
   }
 
@@ -195,6 +198,9 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
     }
     fields["prompt"] = .string(prompt)
     fields["inputs"] = .object(inputs.mapValues(CoreJSON.string))
+    if let expectedData {
+      fields["expected_data"] = expectedData.toCoreJSON()
+    }
     return String(decoding: try CoreJSON.object(fields).canonicalData(), as: UTF8.self)
   }
 }
@@ -247,6 +253,10 @@ public struct RoutineStepPreview: Equatable, Sendable, Identifiable {
   public let resolvedInputs: [RoutineResolvedInput]
   public let prompt: String
   public let renderedPrompt: String
+  public let expectedData: RoutineExpectedData?
+  public let upstreamDataSteps: [String]
+  public let cliInstructionPreview: String?
+  public let generatedSchemaJSON: String?
 }
 
 public struct CompiledRoutine: Sendable, Equatable {
@@ -564,7 +574,14 @@ public struct RoutineDefinition: Equatable, Sendable {
     let agentNpub = configFields["agent"]?.text ?? ""
     let prompt = configFields["prompt"]?.text ?? ""
     let inputs: [String: String] = configFields["inputs"]?.fields?.compactMapValues(\.text) ?? [:]
-    let known: Set<String> = ["agent", "prompt", "inputs"]
+    var known: Set<String> = ["agent", "prompt", "inputs"]
+    var expectedData: RoutineExpectedData?
+    if let rawExpected = configFields["expected_data"], rawExpected != .null {
+      if let parsed = try? RoutineExpectedData.parse(rawExpected) {
+        expectedData = parsed
+        known.insert("expected_data")
+      }
+    }
     let extra = configFields.filter { !known.contains($0.key) }
     return RoutineStepDraft(
       stepKey: stepKey,
@@ -576,6 +593,7 @@ public struct RoutineDefinition: Equatable, Sendable {
       inputs: inputs,
       permissions: permissions,
       functionSource: functionSource,
+      expectedData: expectedData,
       extraConfig: extra
     )
   }
@@ -752,6 +770,16 @@ public struct RoutineDefinition: Equatable, Sendable {
       {
         err("step.perms.\(key)", step: key, "Step '\(key)' contains invalid permission declarations.")
       }
+      if let expectedData = step.expectedData {
+        issues.append(contentsOf: expectedData.validationIssues(
+          stepKey: key,
+          stepTitle: step.title,
+          isAgentStep: step.kind == "agent",
+          provider: step.extraConfig["provider"]?.text
+        ))
+      } else if let rawExpected = step.extraConfig["expected_data"], rawExpected != .null {
+        err("step.expected_data.invalid.\(key)", step: key, "Step '\(step.title.isEmpty ? key : step.title)' has an invalid expected_data configuration.")
+      }
       if let cfg = try? step.canonicalConfigJSON(), cfg.utf16.count > 32768 {
         err("step.config.limit.\(key)", step: key, "Step '\(key)' configuration exceeds 32 KiB.")
       }
@@ -925,6 +953,19 @@ public struct RoutineDefinition: Equatable, Sendable {
           promptParts.append("[\(item.friendlySource) (\(item.sourceToken))]\n\(item.sampleText)")
         }
 
+        let upstreamDataSteps = step.dependsOn.filter { depKey in
+          stepByKey[depKey]?.expectedData != nil
+        }
+        let cliPreview = step.kind == "agent" && step.extraConfig["provider"]?.text != "apple_on_device"
+          ? RoutineExpectedData.promptConventionText(
+            routineName: name,
+            stepKey: step.stepKey,
+            expectedData: step.expectedData,
+            upstreamDataSteps: upstreamDataSteps
+          )
+          : nil
+        let generatedSchema = step.expectedData?.effectiveSchema?.prettyPrinted()
+
         out.append(RoutineStepPreview(
           waveIndex: wave.id,
           badge: badge,
@@ -937,7 +978,11 @@ public struct RoutineDefinition: Equatable, Sendable {
           dependsOn: step.dependsOn,
           resolvedInputs: resolved,
           prompt: body,
-          renderedPrompt: promptParts.joined(separator: "\n\n")
+          renderedPrompt: promptParts.joined(separator: "\n\n"),
+          expectedData: step.expectedData,
+          upstreamDataSteps: upstreamDataSteps,
+          cliInstructionPreview: cliPreview,
+          generatedSchemaJSON: generatedSchema
         ))
       }
     }
@@ -1154,6 +1199,44 @@ public struct RoutineLedgerStepResult: Equatable, Sendable, Identifiable {
   public let dataJSON: String?
   public let files: [String]
   public let dir: String?
+  public let stepData: RoutineStepDataRef?
+  public let dataOmitted: Bool
+  public let validationErrors: [RoutineStepValidationError]
+  public let repairAttempted: Bool
+
+  public init(
+    stepKey: String,
+    inputsJSON: String?,
+    startedAt: String?,
+    finishedAt: String?,
+    state: String,
+    result: String?,
+    error: String?,
+    errorCode: String?,
+    dataJSON: String?,
+    files: [String],
+    dir: String?,
+    stepData: RoutineStepDataRef? = nil,
+    dataOmitted: Bool = false,
+    validationErrors: [RoutineStepValidationError] = [],
+    repairAttempted: Bool = false
+  ) {
+    self.stepKey = stepKey
+    self.inputsJSON = inputsJSON
+    self.startedAt = startedAt
+    self.finishedAt = finishedAt
+    self.state = state
+    self.result = result
+    self.error = error
+    self.errorCode = errorCode
+    self.dataJSON = dataJSON
+    self.files = files
+    self.dir = dir
+    self.stepData = stepData
+    self.dataOmitted = dataOmitted
+    self.validationErrors = validationErrors
+    self.repairAttempted = repairAttempted
+  }
 }
 
 public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
@@ -1229,6 +1312,10 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
           val == .null ? nil : (try? String(decoding: val.canonicalData(), as: UTF8.self))
         }
         let files = entry["files"]?.values?.compactMap(\.text) ?? []
+        let stepDataRef = RoutineStepDataRef.parse(entry["step_data"])
+        let dataOmitted = entry["data_omitted"]?.flag ?? false
+        let validationErrors = RoutineStepValidationError.parseList(entry["validation_errors"])
+        let repairAttempted = entry["repair_attempted"]?.flag ?? false
         parsedSteps.append(RoutineLedgerStepResult(
           stepKey: key,
           inputsJSON: entry["inputs"].flatMap { try? String(decoding: $0.canonicalData(), as: UTF8.self) },
@@ -1240,7 +1327,11 @@ public struct RoutineLedgerRun: Equatable, Sendable, Identifiable {
           errorCode: stepErrorCode,
           dataJSON: dataJSON,
           files: files,
-          dir: entry["dir"]?.text
+          dir: entry["dir"]?.text,
+          stepData: stepDataRef,
+          dataOmitted: dataOmitted,
+          validationErrors: validationErrors,
+          repairAttempted: repairAttempted
         ))
       }
     }

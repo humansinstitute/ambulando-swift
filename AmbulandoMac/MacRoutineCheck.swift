@@ -79,11 +79,42 @@
           "app_npub": FixtureTower.appNpub, "subject_id": id(3), "version_id": id(4),
           "decision_id": id(6), "occurrence_id": id(8), "source_id": source, "kind": "manual"]
         let result: Row = ["state": mode == "lateFailure" ? "failed" : "succeeded", "output_step_id": "choose", "steps": ["choose": ["inputs": ["a": "fixture"],
-          "started_at": "2026-12-01T08:00:00Z", "finished_at": "2026-12-01T08:00:01Z", "result": "Fixture output"]]]
+          "started_at": "2026-12-01T08:00:00Z", "finished_at": "2026-12-01T08:00:01Z", "result": "Fixture output",
+          "data_omitted": true,
+          "step_data": [
+            "revision": 2,
+            "attempt_id": id(7),
+            "attempt_no": 2,
+            "data_sha256": String(repeating: "a", count: 64),
+            "size_bytes": 73728,
+            "stored_in_nstack": true
+          ] as Row]]]
         var intent = admission
         intent["action"] = "complete"
         intent["result_sha256"] = try AmbulandoCore.SHA256Hex.of(CoreJSON.parse(JSONSerialization.data(withJSONObject: result)).canonicalData())
         return try answer(["items": [["admission": admission, "intent": intent, "result": result, "completion": id(9)]]])
+      }
+      if path.hasSuffix("/execution/step-data") {
+        guard mode != "denied", request.httpMethod == "POST", let bytes = request.httpBody,
+          let body = try? CoreJSON.parse(bytes)
+        else { return try answer([:], 403) }
+        let stepRecord: Row = [
+          "step_key": body["step_key"]?.text ?? "choose",
+          "attempt_id": id(7),
+          "attempt_no": 2,
+          "revision": 2,
+          "size_bytes": 73728,
+          "data": [
+            "ideas": ["Last Train", "Night Bakers"],
+            "recommendation": "Last Train",
+            "confidence": 85,
+            "episode_count": 2,
+          ] as Row,
+        ]
+        if body["action"]?.text == "list" {
+          return try answer(["steps": [stepRecord]])
+        }
+        return try answer(["step_data": stepRecord, "history": [stepRecord]])
       }
       if path.hasSuffix("/execution/devices") {
         guard mode != "denied", request.httpMethod == "POST",
@@ -407,8 +438,10 @@
       try await waitFor(window, "routine.ledger." + F.id(8), "completed test history")
       try press(window, "routine.ledger." + F.id(8))
       try await waitFor(window, "routine.step.choose", "step detail")
+      try await waitFor(window, "routine.step.savedData.choose", "durable saved data section")
       try require(containsText(window, "Fixture output") && containsText(window, "Started ") &&
         containsText(window, "a · fixture"), "inputs, timing and output")
+      try require(containsText(window, "Saved data") && containsText(window, "Last Train"), "durable step data loaded from NStack")
       let firstSource = F.execution.load()
       try press(window, "routine.overview")
       F.scenario.save("rejected")
@@ -487,6 +520,7 @@
       try require(seen.contains("routine.builder.addFunction"), "disabled Function choice shown")
       try require(seen.contains("routine.builder.step.prompt.step_1") && seen.contains("routine.builder.step.prompt.step_2"),
         "opening prompt and follow-up instructions")
+      try require(seen.contains("routine.builder.step.expectedToggle.step_1"), "expected data toggle exposed")
       try require(seen.contains("routine.builder.step.input.step_2.step_1"), "Final reply picker")
       try require(seen.contains("routine.builder.savePropose") && seen.contains("routine.builder.saveDraft"),
         "save actions exposed")

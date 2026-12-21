@@ -69,7 +69,14 @@ There is no automatic takeover. Disabling a local schedule leaves the binding in
    **Save version** writes the canonical edition in one atomic batch and
    returns `@[Name](mention:routine:<id>)`. Editing saves a new version and
    keeps unknown configuration keys and triggers. The same definitions are
-   written by the agent CLI.
+   written by the Ambulando CLI.
+   Each agent step can optionally define **Expected Data** (`config_json.expected_data`)
+   using typed variables (**Text**, **Number**, **Percentage** 0–100, **List**) or
+   lossless **Advanced** mode for nested JSON Schema (which is preserved when
+   switching views). Steps with Expected Data preview the read-only **Ambulando CLI**
+   instructions (`ambulando routines step-data set` / `get`) and generated JSON Schema,
+   and can enable optional **Validate saved data** (with one corrective retry by default).
+   Expected Data requires a CLI-capable agent and is incompatible with `apple_on_device`.
 2. Build 342 selects this Mac by its enrolled key when available. A new
    manual routine starts active. Scheduled routines start paused.
    Saving a draft skips assignment. Editing keeps the existing state and
@@ -111,7 +118,13 @@ execution lock. **Refresh status** checks for newer evidence.
 
 The Mac matches a launch by source only until its occurrence is known.
 A later success for the same Routine cannot settle a different attempt.
-Expand a run to inspect recorded step details, timing and available output.
+Expand a run to inspect recorded step details, timing, validation status,
+available output and expandable **Saved data** variables plus raw JSON.
+When a step's durable structured output is stored in NStack (including outputs
+over 64 KiB omitted from the inline completion summary), expanding the run
+retrieves the saved data on demand via `execution/step-data` and can inspect
+saved revision history without changing the App Data manifest version (works on
+storage 6 and 7).
 **Run again** opens the current edition for review and normal authorization.
 Confirming starts a separate occurrence. To recover an existing post, use
 the delivery controls instead.

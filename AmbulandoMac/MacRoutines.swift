@@ -719,6 +719,14 @@ private struct RoutineBrowser: View {
                      let agent = config["agent"]?.text {
                     Text("Agent · " + agentName(agent) + " · " + agent)
                   } else { Text("No agent recorded for this step.").foregroundStyle(.secondary) }
+                  if step.repairAttempted {
+                    Text("Corrective retry attempted")
+                      .font(.caption2.bold())
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background(Color.orange.opacity(0.14), in: Capsule())
+                      .foregroundStyle(.orange)
+                  }
                   if step.inputsJSON == nil { Text("Inputs were not retained.").foregroundStyle(.secondary) }
                   if let start = step.startedAt {
                     let date = ChatTime.date(start)
@@ -750,11 +758,44 @@ private struct RoutineBrowser: View {
                       .font(.callout)
                       .foregroundStyle(.red)
                   }
-                  if let rawData = step.dataJSON, !rawData.isEmpty {
-                    DisclosureGroup("Supporting data") {
-                      Text(verbatim: rawData).font(.caption.monospaced())
+                  if !step.validationErrors.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                      Label(
+                        "Validation issues (\(step.validationErrors.count))",
+                        systemImage: "exclamationmark.triangle.fill"
+                      )
+                      .font(.caption.bold())
+                      .foregroundStyle(.orange)
+                      ForEach(step.validationErrors) { vErr in
+                        Text(verbatim: "• \(vErr.path): \(vErr.message) (\(vErr.code))")
+                          .font(.caption)
+                      }
+                      Text("Response and saved data are preserved for review.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityIdentifier("routine.step.validationErrors." + step.stepKey)
+                  }
+                  let stepExpectedData: AmbulandoCore.RoutineExpectedData? = {
+                    guard let def = stepNames.first(where: { $0.stepKey == step.stepKey }),
+                      let cfg = try? CoreJSON.parse(Data(def.label("config_json").utf8)),
+                      let rawExpected = cfg["expected_data"], rawExpected != .null
+                    else { return nil }
+                    return try? AmbulandoCore.RoutineExpectedData.parse(rawExpected)
+                  }()
+                  if step.dataJSON != nil || step.stepData != nil || step.dataOmitted {
+                    RoutineSavedDataSection(
+                      step: step,
+                      expectedData: stepExpectedData,
+                      channel: channel,
+                      subjectId: parsed.subjectId,
+                      occurrenceId: parsed.occurrenceId,
+                      boundary: model.selectedWorkspaceBoundary
+                    )
+                    .id("\(parsed.occurrenceId):\(step.stepKey):\(step.stepData?.revision ?? 0)")
                   }
                   if !step.files.isEmpty {
                     Text("Files: " + step.files.joined(separator: ", "))
@@ -988,7 +1029,7 @@ private struct RoutineBrowser: View {
       if row.active {
         activeRun(row.run, name: row.name, attempt: row.attempt, proposal: row.proposal)
       } else {
-        ledgerRunCard(row.run, name: row.name, data: data, channel: row.proposal?.channel,
+        ledgerRunCard(row.run, name: row.name, data: data, channel: row.channel,
                       savedLocally: row.attempt?.state == "savedLocally")
       }
     } else if let attempt = entry.local, let proposal = data.proposals[entry.version] {
@@ -1115,7 +1156,7 @@ private struct RoutineBrowser: View {
         .accessibilityIdentifier("routines.new")
         Button("Manage Routine Devices") { select(.devices) }
       }
-      Text("Build Routines visually or ask an agent via CLI. Run prepares an unassigned version on its selected Mac.")
+      Text("Build Routines visually or ask an agent via the Ambulando CLI. Run prepares an unassigned version on its selected Mac.")
         .font(.callout).foregroundStyle(.secondary)
     }
     if recent {
@@ -1123,7 +1164,7 @@ private struct RoutineBrowser: View {
     } else if items.isEmpty {
       Text(page == .schedule ? "No schedules in the latest versions."
         : page == .functions ? "No Fx functions in the latest versions."
-        : "No visible Routines yet. Click New Routine to build one, or ask an agent via CLI.").foregroundStyle(.secondary)
+        : "No visible Routines yet. Click New Routine to build one, or ask an agent via the Ambulando CLI.").foregroundStyle(.secondary)
     } else {
       if page == .schedule { Text("Latest schedules · Enable each schedule in Routine details.") }
       if page == .functions { Text("Fx functions · Open a Routine to review the source.") }
@@ -1426,6 +1467,40 @@ private struct RoutineBrowser: View {
                     Text(name + " ← " + (mappings[name]?.text ?? ""))
                   }
                 }
+                if let rawExpected = config["expected_data"], rawExpected != .null,
+                   let expected = try? AmbulandoCore.RoutineExpectedData.parse(rawExpected) {
+                  VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                      Text("Expected data (Ambulando CLI)").font(.caption.bold())
+                      Text(expected.mode == .advanced ? "Advanced JSON" : "Typed fields")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                      if expected.validate {
+                        Text(expected.repairAttempts > 0 ? "Validate · 1 retry" : "Validate · no retry")
+                          .font(.caption2.bold())
+                          .padding(.horizontal, 6)
+                          .padding(.vertical, 2)
+                          .background(Color.green.opacity(0.12), in: Capsule())
+                          .foregroundStyle(.green)
+                      }
+                    }
+                    ForEach(expected.summaryLines(), id: \.self) { line in
+                      Text(verbatim: "• " + line).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let schema = expected.effectiveSchema {
+                      DisclosureGroup("Generated JSON Schema") {
+                        Text(verbatim: schema.prettyPrinted()).font(.caption2.monospaced())
+                      }
+                      .font(.caption)
+                    }
+                  }
+                  .padding(8)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                }
               }
             }
           } label: {
@@ -1569,10 +1644,25 @@ private struct RoutineBrowser: View {
           .foregroundStyle(stepState == "failed" ? .red : .primary)
           .accessibilityIdentifier("routine.result")
         if let output = step["result"]?.text { OutputActions(text: output) }
-        if let raw = step["data_json"]?.text {
-          DisclosureGroup("Supporting data") {
-            Text(verbatim: raw).font(.body.monospaced()).accessibilityIdentifier(
-              "routine.data." + step.key)
+        if let raw = step["data_json"]?.text, !raw.isEmpty {
+          let parsedData = try? CoreJSON.parse(Data(raw.utf8))
+          let stepExpected: AmbulandoCore.RoutineExpectedData? = {
+            guard let def = edition?.payload["steps"]?.values?.first(where: { $0.stepKey == step.stepKey }),
+              let cfg = try? CoreJSON.parse(Data(def.label("config_json").utf8)),
+              let rawExp = cfg["expected_data"], rawExp != .null
+            else { return nil }
+            return try? AmbulandoCore.RoutineExpectedData.parse(rawExp)
+          }()
+          DisclosureGroup("Saved data") {
+            if let parsedData {
+              RoutineStructuredDataView(value: parsedData, expectedData: stepExpected)
+            }
+            DisclosureGroup("View saved JSON") {
+              OutputActions(text: parsedData?.prettyPrinted() ?? raw)
+              Text(verbatim: parsedData?.prettyPrinted() ?? raw)
+                .font(.body.monospaced())
+                .accessibilityIdentifier("routine.data." + step.key)
+            }
           }.accessibilityIdentifier("routine.expand." + step.key)
         }
         let files = data.rows["artifact_refs", default: []].filter {
@@ -1610,6 +1700,417 @@ private struct RoutineBrowser: View {
 
 extension CoreJSON {
   fileprivate var stepKey: String { label("step_key") }
+}
+
+private struct RoutineSavedDataSection: View {
+  @Environment(AppModel.self) private var model
+  let step: RoutineLedgerStepResult
+  let expectedData: AmbulandoCore.RoutineExpectedData?
+  let channel: String?
+  let subjectId: String
+  let occurrenceId: String
+  let boundary: WorkspaceBoundary?
+
+  @State private var loadedResult: RoutineStepDataReadResult?
+  @State private var loading = false
+  @State private var loadError = ""
+  @State private var showRawJSON = false
+  @State private var showHistory = false
+
+  private var inlineValue: CoreJSON? {
+    guard let raw = step.dataJSON, !raw.isEmpty else { return nil }
+    return try? CoreJSON.parse(Data(raw.utf8))
+  }
+
+  private var activeValue: CoreJSON? {
+    loadedResult?.current?.data ?? inlineValue
+  }
+
+  private var activePrettyJSON: String? {
+    if let val = activeValue { return val.prettyPrinted() }
+    return step.dataJSON
+  }
+
+  private var variableCountLabel: String? {
+    guard let fields = activeValue?.fields else { return nil }
+    return fields.count == 1 ? "1 variable" : "\(fields.count) variables"
+  }
+
+  private func formattedBytes(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+  }
+
+  private func revisionTitle(_ rev: AmbulandoCore.RoutineStepDataRecord) -> String {
+    var parts = ["Rev \(rev.revision)"]
+    if let attempt = rev.attemptNo { parts.append("Attempt \(attempt)") }
+    if let size = rev.sizeBytes { parts.append(formattedBytes(size)) }
+    return parts.joined(separator: " · ")
+  }
+
+  private var headerRow: some View {
+    HStack(spacing: 8) {
+      Label("Saved data", systemImage: "tray.full")
+        .font(.caption.bold())
+      if let countLabel = variableCountLabel {
+        Text(countLabel)
+          .font(.caption2.bold())
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(Color.green.opacity(0.14), in: Capsule())
+          .foregroundStyle(.green)
+      }
+      if let ref = step.stepData {
+        let sizeText = ref.sizeBytes > 0 ? " · \(formattedBytes(ref.sizeBytes))" : ""
+        Text("Rev \(ref.revision)\(sizeText) · NStack")
+          .font(.caption2.monospaced())
+          .foregroundStyle(.secondary)
+      }
+      Spacer()
+      if loading {
+        ProgressView().controlSize(.mini)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var dataContent: some View {
+    if let value = activeValue {
+      RoutineStructuredDataView(value: value, expectedData: expectedData)
+    } else if step.dataOmitted || step.stepData != nil {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(
+          step.dataOmitted
+            ? "Inline data was omitted from the 64 KB run summary. The full structured output is stored in NStack."
+            : "Structured output is stored in NStack."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        Button(loading ? "Loading from NStack…" : "Load saved data from NStack") {
+          Task { await fetchDurableData(includeHistory: false) }
+        }
+        .controlSize(.small)
+        .disabled(loading || channel == nil)
+        .accessibilityIdentifier("routine.step.loadData." + step.stepKey)
+      }
+    }
+  }
+
+  private var actionButtons: some View {
+    HStack(spacing: 8) {
+      if step.stepData != nil && activeValue != nil && loadedResult == nil {
+        Button("Reload from NStack") {
+          Task { await fetchDurableData(includeHistory: false) }
+        }
+        .controlSize(.mini)
+        .disabled(loading || channel == nil)
+        .accessibilityIdentifier("routine.step.reloadData." + step.stepKey)
+      }
+      if let ref = step.stepData, (ref.revision > 1 || step.repairAttempted || loadedResult != nil) {
+        Button(showHistory ? "Hide revision history" : "Revision history") {
+          showHistory.toggle()
+          if showHistory && (loadedResult?.history.isEmpty ?? true) {
+            Task { await fetchDurableData(includeHistory: true) }
+          }
+        }
+        .controlSize(.mini)
+        .disabled(loading || channel == nil)
+        .accessibilityIdentifier("routine.step.historyData." + step.stepKey)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var historySection: some View {
+    if showHistory, let history = loadedResult?.history, !history.isEmpty {
+      VStack(alignment: .leading, spacing: 6) {
+        Text("Saved revisions (\(history.count))")
+          .font(.caption2.bold())
+          .foregroundStyle(.secondary)
+        ForEach(history) { rev in
+          DisclosureGroup(revisionTitle(rev)) {
+            if let data = rev.data {
+              RoutineStructuredDataView(value: data, expectedData: expectedData)
+            } else {
+              Text("No payload attached to this revision entry.").font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+          .font(.caption)
+        }
+      }
+      .padding(8)
+      .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+    }
+  }
+
+  @ViewBuilder
+  private var rawJSONSection: some View {
+    if let pretty = activePrettyJSON, !pretty.isEmpty {
+      DisclosureGroup("View saved JSON", isExpanded: $showRawJSON) {
+        VStack(alignment: .leading, spacing: 6) {
+          OutputActions(text: pretty)
+          Text(verbatim: pretty)
+            .font(.caption.monospaced())
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.top, 4)
+      }
+      .font(.caption)
+      .accessibilityIdentifier("routine.step.rawJson." + step.stepKey)
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      headerRow
+      dataContent
+      if !loadError.isEmpty {
+        Text(verbatim: loadError)
+          .font(.caption)
+          .foregroundStyle(.red)
+      }
+      actionButtons
+      historySection
+      rawJSONSection
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    .accessibilityIdentifier("routine.step.savedData." + step.stepKey)
+    .task {
+      if activeValue == nil && (step.dataOmitted || step.stepData != nil) && loadedResult == nil && !loading && loadError.isEmpty {
+        await fetchDurableData(includeHistory: false)
+      }
+    }
+  }
+
+  private func fetchDurableData(includeHistory: Bool) async {
+    guard !loading, let channel, let scope = boundary,
+      let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
+      target.isCurrent, target.boundary == scope, let runtime = target.typed
+    else {
+      loadError = "Workspace unavailable. Refresh Routines to load step data."
+      return
+    }
+    loading = true
+    loadError = ""
+    defer { loading = false }
+    let attemptId = step.stepData?.attemptId
+    let key = "routine-step-data-\(occurrenceId)-\(step.stepKey)-\(includeHistory ? "hist" : "cur")"
+    do {
+      let result = try await target.runtime.engine.perform(key, priority: .user) {
+        try await runtime.routineStepDataRead(
+          channel: channel,
+          subjectId: subjectId,
+          occurrenceId: occurrenceId,
+          stepKey: step.stepKey,
+          attemptId: includeHistory ? nil : attemptId,
+          includeHistory: includeHistory
+        )
+      }
+      guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+      loadedResult = result
+      if result.current == nil && result.history.isEmpty {
+        loadError = "No saved step data found in NStack for this step."
+      }
+    } catch let err as FreshCoreError {
+      guard !Task.isCancelled else { return }
+      switch err.code {
+      case "step_data_not_found":
+        loadError = "No saved step data found in NStack (or server does not yet expose step-data storage)."
+      default:
+        let suffix = err.status.map { " (HTTP \($0))" } ?? ""
+        loadError = "Could not load saved data from NStack\(suffix). Check channel access and connection."
+      }
+    } catch {
+      guard !Task.isCancelled else { return }
+      loadError = "Could not load saved data from NStack. Check connection and try again."
+    }
+  }
+}
+
+private struct RoutineStructuredDataView: View {
+  let value: CoreJSON
+  let expectedData: AmbulandoCore.RoutineExpectedData?
+
+  private var fieldByKey: [String: RoutineExpectedField] {
+    guard let fields = expectedData?.fields else { return [:] }
+    return Dictionary(fields.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+  }
+
+  private func orderedKeys(for map: [String: CoreJSON]) -> [String] {
+    var ordered: [String] = []
+    if let fields = expectedData?.fields {
+      for field in fields where map[field.key] != nil {
+        if !ordered.contains(field.key) { ordered.append(field.key) }
+      }
+    }
+    for key in map.keys.sorted() where !ordered.contains(key) {
+      ordered.append(key)
+    }
+    return ordered
+  }
+
+  private func label(for key: String) -> String {
+    if let field = fieldByKey[key] { return field.displayLabel }
+    let spaced = key.replacingOccurrences(of: "_", with: " ")
+    guard let first = spaced.first else { return key }
+    return first.uppercased() + spaced.dropFirst()
+  }
+
+  var body: some View {
+    if let map = value.fields {
+      if map.isEmpty {
+        Text("Empty object `{}`").font(.caption).foregroundStyle(.secondary)
+      } else {
+        VStack(alignment: .leading, spacing: 6) {
+          let keys = orderedKeys(for: map)
+          ForEach(Array(keys.enumerated()), id: \.element) { idx, key in
+            if idx > 0 { Divider() }
+            if let entry = map[key] {
+              RoutineDataEntryRow(
+                label: label(for: key),
+                value: entry,
+                fieldType: fieldByKey[key]?.type,
+                depth: 0
+              )
+            }
+          }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+      }
+    } else {
+      RoutineDataEntryRow(label: "Value", value: value, fieldType: nil, depth: 0)
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+  }
+}
+
+private struct RoutineDataEntryRow: View {
+  let label: String
+  let value: CoreJSON
+  let fieldType: RoutineExpectedFieldType?
+  let depth: Int
+
+  private func scalarText(_ val: CoreJSON) -> String {
+    switch val {
+    case .string(let s): return s
+    case .integer(let i):
+      return fieldType == .percentage ? "\(i)%" : String(i)
+    case .decimal(let d):
+      return fieldType == .percentage ? "\(d)%" : d
+    case .bool(let b): return b ? "true" : "false"
+    case .null: return "null"
+    case .array, .object: return val.prettyPrinted()
+    }
+  }
+
+  var body: some View {
+    switch value {
+    case .array(let items):
+      if items.isEmpty {
+        HStack(alignment: .top) {
+          Text(verbatim: label).font(.callout.bold())
+          Spacer()
+          Text("0 items").font(.callout).foregroundStyle(.secondary)
+        }
+      } else if depth >= 4 {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: label).font(.callout.bold())
+          Text(verbatim: value.prettyPrinted()).font(.caption.monospaced())
+        }
+      } else {
+        DisclosureGroup {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+              if let nestedMap = item.fields {
+                VStack(alignment: .leading, spacing: 4) {
+                  Text("\(idx + 1).").font(.caption.bold()).foregroundStyle(.secondary)
+                  ForEach(nestedMap.keys.sorted(), id: \.self) { subKey in
+                    if let subVal = nestedMap[subKey] {
+                      RoutineDataEntryRow(
+                        label: subKey.replacingOccurrences(of: "_", with: " ").capitalized,
+                        value: subVal,
+                        fieldType: nil,
+                        depth: depth + 1
+                      )
+                    }
+                  }
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+              } else {
+                HStack(alignment: .top, spacing: 6) {
+                  Text("\(idx + 1).").font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                  Text(verbatim: scalarText(item)).font(.callout).textSelection(.enabled)
+                }
+              }
+            }
+          }
+          .padding(.top, 4)
+        } label: {
+          HStack {
+            Text(verbatim: label).font(.callout.bold())
+            Spacer()
+            Text("\(items.count) \(items.count == 1 ? "item" : "items")")
+              .font(.caption.bold())
+              .foregroundStyle(Color.accentColor)
+          }
+        }
+      }
+    case .object(let map):
+      if map.isEmpty {
+        HStack(alignment: .top) {
+          Text(verbatim: label).font(.callout.bold())
+          Spacer()
+          Text("{}").font(.callout.monospaced()).foregroundStyle(.secondary)
+        }
+      } else if depth >= 4 {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(verbatim: label).font(.callout.bold())
+          Text(verbatim: value.prettyPrinted()).font(.caption.monospaced())
+        }
+      } else {
+        DisclosureGroup {
+          VStack(alignment: .leading, spacing: 4) {
+            ForEach(map.keys.sorted(), id: \.self) { subKey in
+              if let subVal = map[subKey] {
+                RoutineDataEntryRow(
+                  label: subKey.replacingOccurrences(of: "_", with: " ").capitalized,
+                  value: subVal,
+                  fieldType: nil,
+                  depth: depth + 1
+                )
+              }
+            }
+          }
+          .padding(.top, 4)
+        } label: {
+          HStack {
+            Text(verbatim: label).font(.callout.bold())
+            Spacer()
+            Text("\(map.count) \(map.count == 1 ? "field" : "fields")")
+              .font(.caption.bold())
+              .foregroundStyle(Color.accentColor)
+          }
+        }
+      }
+    default:
+      HStack(alignment: .top, spacing: 12) {
+        Text(verbatim: label).font(.callout.bold())
+        Spacer()
+        Text(verbatim: scalarText(value))
+          .font(.callout)
+          .multilineTextAlignment(.trailing)
+          .textSelection(.enabled)
+      }
+    }
+  }
 }
 
 struct RoutineDevicesPanel: View {

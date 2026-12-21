@@ -310,24 +310,57 @@
       else { throw FreshCoreError("routine_profile_unavailable") }
     }
 
+    private enum RoutinePostEndpoint {
+      case execution, admission, devices, stepData
+    }
+
     // Keep ordinary clients and the general URL allowlist closed. Only the
-    // Mac custodian and history commands below can select these POSTs.
+    // Mac custodian, history and durable step-data read commands below can select these POSTs.
     private func routinePost(_ body: Data, history: Bool = false, devices: Bool = false) async throws -> (status: Int, body: Data) {
+      let endpoint: RoutinePostEndpoint = devices ? .devices : history ? .admission : .execution
+      return try await routinePost(body, endpoint: endpoint)
+    }
+
+    private func routinePost(_ body: Data, endpoint: RoutinePostEndpoint) async throws -> (status: Int, body: Data) {
       let base = "/api/v5/workspaces/\(boundary.workspaceId)/apps/\(boundary.appNpub)"
       let origin = try TowerOrigin(boundary.origin)
+      let maxBody = endpoint == .admission ? 20000 : 8192
       guard TowerOrigin.typedManifestBaseIsValid(base), origin.url.scheme == "https",
-        body.count <= (history ? 20000 : 8192), let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
-      let intent = history ? CoreJSON.object(fields) : fields["intent"]
+        body.count <= maxBody, let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
+      let intent: CoreJSON? = (endpoint == .admission || endpoint == .stepData) ? CoreJSON.object(fields) : fields["intent"]
       guard let action = intent?["action"]?.text else { throw TowerError.unsafePath }
-      if devices {
-        guard !history, ["challenge", "list", "enroll", "add_group", "remove_group", "revoke"].contains(action)
+      switch endpoint {
+      case .devices:
+        guard ["challenge", "list", "enroll", "add_group", "remove_group", "revoke"].contains(action)
         else { throw TowerError.unsafePath }
-      } else {
-        guard (history && action == "pending") || UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
-        history ? ["history", "pending", "admit"].contains(action) : ["binding","inspect","enroll","assign","cancel"].contains(action)
-      else { throw TowerError.unsafePath }
+      case .stepData:
+        guard ["read", "list"].contains(action),
+          UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+          UUID(uuidString: intent?["subject_id"]?.text ?? "") != nil,
+          UUID(uuidString: intent?["occurrence_id"]?.text ?? "") != nil
+        else { throw TowerError.unsafePath }
+        if action == "read" {
+          guard let key = intent?["step_key"]?.text, !key.isEmpty else { throw TowerError.unsafePath }
+          if let attemptId = intent?["attempt_id"]?.text, UUID(uuidString: attemptId) == nil {
+            throw TowerError.unsafePath
+          }
+        }
+      case .admission:
+        guard action == "pending" || UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+          ["history", "pending", "admit"].contains(action)
+        else { throw TowerError.unsafePath }
+      case .execution:
+        guard UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
+          ["binding", "inspect", "enroll", "assign", "cancel"].contains(action)
+        else { throw TowerError.unsafePath }
       }
-      let suffix = devices ? "/execution/devices" : history ? "/execution/admission" : "/execution"
+      let suffix: String
+      switch endpoint {
+      case .devices: suffix = "/execution/devices"
+      case .admission: suffix = "/execution/admission"
+      case .execution: suffix = "/execution"
+      case .stepData: suffix = "/execution/step-data"
+      }
       let url = origin.url.appendingPathComponent(String(base.dropFirst()) + suffix)
       var request = URLRequest(url: url)
       request.httpMethod = "POST"
@@ -344,6 +377,83 @@
       let (bytes, response) = try await transport.send(request)
       guard response.url == url else { throw TowerError.unsafePath }
       return (response.statusCode, bytes)
+    }
+
+    public func routineStepDataRead(
+      channel: String,
+      subjectId: String,
+      occurrenceId: String,
+      stepKey: String,
+      attemptId: String? = nil,
+      includeHistory: Bool = false
+    ) async throws -> RoutineStepDataReadResult {
+      guard UUID(uuidString: channel) != nil,
+        UUID(uuidString: subjectId) != nil,
+        UUID(uuidString: occurrenceId) != nil,
+        !stepKey.isEmpty,
+        attemptId.map({ UUID(uuidString: $0) != nil }) ?? true
+      else { throw FreshCoreError("routine_scope_mismatch") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        var body: [String: CoreJSON] = [
+          "action": .string("read"),
+          "channel_id": .string(channel),
+          "subject_id": .string(subjectId),
+          "occurrence_id": .string(occurrenceId),
+          "step_key": .string(stepKey),
+        ]
+        if let attemptId { body["attempt_id"] = .string(attemptId) }
+        if includeHistory { body["include_history"] = .bool(true) }
+        let response = try await routinePost(CoreJSON.object(body).canonicalData(), endpoint: .stepData)
+        if response.status == 404 {
+          throw FreshCoreError("step_data_not_found", status: 404)
+        }
+        guard response.status == 200 else {
+          let code = (try? CoreJSON.parse(response.body))?["code"]?.text ?? "step_data_unavailable"
+          throw FreshCoreError(code, status: response.status)
+        }
+        let parsed = try CoreJSON.parse(response.body, limit: includeHistory ? 4_000_000 : 2_000_000)
+        return RoutineStepDataReadResult.parse(stepKey: stepKey, response: parsed)
+      }
+    }
+
+    public func routineStepDataList(
+      channel: String,
+      subjectId: String,
+      occurrenceId: String,
+      includeData: Bool = false
+    ) async throws -> [RoutineStepDataRecord] {
+      guard UUID(uuidString: channel) != nil,
+        UUID(uuidString: subjectId) != nil,
+        UUID(uuidString: occurrenceId) != nil
+      else { throw FreshCoreError("routine_scope_mismatch") }
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
+      return try await client.withTypedScope {
+        try await verifyRoutines(tables)
+        var body: [String: CoreJSON] = [
+          "action": .string("list"),
+          "channel_id": .string(channel),
+          "subject_id": .string(subjectId),
+          "occurrence_id": .string(occurrenceId),
+        ]
+        if includeData { body["include_data"] = .bool(true) }
+        let response = try await routinePost(CoreJSON.object(body).canonicalData(), endpoint: .stepData)
+        if response.status == 404 {
+          throw FreshCoreError("step_data_not_found", status: 404)
+        }
+        guard response.status == 200 else {
+          let code = (try? CoreJSON.parse(response.body))?["code"]?.text ?? "step_data_unavailable"
+          throw FreshCoreError(code, status: response.status)
+        }
+        let parsed = try CoreJSON.parse(response.body, limit: includeData ? 4_000_000 : 1_000_000)
+        let rows = parsed["steps"]?.values ?? parsed["items"]?.values ?? parsed["records"]?.values ?? []
+        return rows.compactMap { RoutineStepDataRecord.parse($0) }
+      }
     }
 
     public func enrollRoutineMachine(channel: String, agent: String, fingerprint: String,

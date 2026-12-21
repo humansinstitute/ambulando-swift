@@ -668,6 +668,15 @@ struct MacRoutineBuilder: View {
             .accessibilityIdentifier("routine.builder.step.prompt." + current.stepKey)
           }
 
+          StepExpectedDataEditor(
+            routineName: draft.name,
+            step: step,
+            upstreamDataSteps: current.dependsOn.filter { depKey in
+              draft.steps.first(where: { $0.stepKey == depKey })?.expectedData != nil
+            }
+          )
+          .id(current.id)
+
           HStack(spacing: 8) {
             if current.finalReplySources.isEmpty {
               Button {
@@ -917,6 +926,37 @@ struct MacRoutineBuilder: View {
                   .padding(8)
                   .frame(maxWidth: .infinity, alignment: .leading)
                   .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                if let cliInstruction = item.cliInstructionPreview {
+                  VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                      Text("Added automatically")
+                        .font(.caption2.bold())
+                      Text("Read only")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                      Spacer()
+                    }
+                    Text(verbatim: cliInstruction)
+                      .font(.caption.monospaced())
+                      .textSelection(.enabled)
+                    if let schemaJSON = item.generatedSchemaJSON {
+                      DisclosureGroup("View generated JSON") {
+                        Text(verbatim: schemaJSON)
+                          .font(.caption2.monospaced())
+                          .textSelection(.enabled)
+                          .frame(maxWidth: .infinity, alignment: .leading)
+                          .padding(.top, 4)
+                      }
+                      .font(.caption2)
+                    }
+                  }
+                  .padding(8)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                }
               }
               .padding(.leading, 8)
               .overlay(alignment: .leading) {
@@ -1124,5 +1164,496 @@ private struct FlowLayout: Layout {
       rowHeight = max(rowHeight, size.height)
       x += size.width + spacing
     }
+  }
+}
+
+private struct StepExpectedDataEditor: View {
+  let routineName: String
+  @Binding var step: RoutineStepDraft
+  let upstreamDataSteps: [String]
+
+  @State private var advancedText = ""
+  @State private var advancedError = ""
+  @State private var preservedAdvancedSchema: CoreJSON?
+  @State private var preservedAdvancedText: String?
+  @State private var hasCustomAdvancedDraft = false
+  @State private var lastValidPreviewSchema: CoreJSON?
+  @State private var showPromptPreview = false
+  @State private var showGeneratedJSON = false
+  @State private var initialized = false
+
+  private var isAppleOnDevice: Bool {
+    step.extraConfig["provider"]?.text == "apple_on_device"
+  }
+
+  private var isEnabled: Bool {
+    step.expectedData != nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Text("Expected Data")
+          .font(.callout.bold())
+        Text("Optional")
+          .font(.caption2.bold())
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(Color.accentColor.opacity(0.12), in: Capsule())
+          .foregroundStyle(Color.accentColor)
+        Spacer()
+        if isAppleOnDevice {
+          if isEnabled {
+            Button("Remove", role: .destructive) {
+              step.expectedData = nil
+            }
+            .controlSize(.small)
+          }
+        } else {
+          Toggle("Expected Data", isOn: Binding(
+            get: { step.expectedData != nil },
+            set: { enabled in
+              if enabled {
+                if step.expectedData == nil {
+                  step.expectedData = AmbulandoCore.RoutineExpectedData(
+                    mode: .fields,
+                    fields: [RoutineExpectedField(key: "", label: "", type: .text, required: true)],
+                    validate: false,
+                    repairAttempts: 0
+                  )
+                }
+              } else {
+                step.expectedData = nil
+                advancedError = ""
+              }
+            }
+          ))
+          .toggleStyle(.switch)
+          .labelsHidden()
+          .controlSize(.small)
+          .accessibilityIdentifier("routine.builder.step.expectedToggle." + step.stepKey)
+        }
+      }
+
+      if isAppleOnDevice {
+        Text("Expected data uses the Ambulando CLI and is incompatible with Apple on-device steps.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      } else if let expected = step.expectedData {
+        Picker("Mode", selection: Binding(
+          get: { expected.mode },
+          set: { switchMode(to: $0) }
+        )) {
+          Text("Fields").tag(RoutineExpectedDataMode.fields)
+          Text("Advanced").tag(RoutineExpectedDataMode.advanced)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 240)
+        .accessibilityIdentifier("routine.builder.step.expectedMode." + step.stepKey)
+
+        if expected.mode == .fields {
+          fieldsEditor(expected)
+        } else {
+          advancedEditor(expected)
+        }
+
+        Divider()
+        validationControls(expected)
+
+        if let convention = previewConvention(for: expected) {
+          Divider()
+          DisclosureGroup("Agent prompt preview (Ambulando CLI)", isExpanded: $showPromptPreview) {
+            VStack(alignment: .leading, spacing: 8) {
+              VStack(alignment: .leading, spacing: 2) {
+                Text("YOUR PROMPT")
+                  .font(.caption2.bold())
+                  .foregroundStyle(.secondary)
+                Text(verbatim: step.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(No instructions yet)" : step.prompt)
+                  .font(.caption)
+              }
+              Divider()
+              HStack(spacing: 6) {
+                Text("Added automatically")
+                  .font(.caption.bold())
+                Text("Read only")
+                  .font(.caption2.bold())
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 2)
+                  .background(Color.accentColor.opacity(0.14), in: Capsule())
+                  .foregroundStyle(Color.accentColor)
+              }
+              Text(verbatim: convention)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+
+              if let previewSchema = expected.effectiveSchema ?? lastValidPreviewSchema {
+                DisclosureGroup("View generated JSON", isExpanded: $showGeneratedJSON) {
+                  Text(verbatim: previewSchema.prettyPrinted())
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .font(.caption)
+              }
+            }
+            .padding(.top, 6)
+          }
+          .font(.caption.bold())
+          .accessibilityIdentifier("routine.builder.step.promptPreview." + step.stepKey)
+        }
+      } else {
+        Text("Optionally define structured variables for this agent to save with the Ambulando CLI.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    .onAppear { syncInitialState() }
+  }
+
+  @ViewBuilder
+  private func fieldsEditor(_ expected: AmbulandoCore.RoutineExpectedData) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      if hasCustomAdvancedDraft && preservedAdvancedSchema != nil {
+        HStack(spacing: 6) {
+          Image(systemName: "info.circle").foregroundStyle(Color.accentColor)
+          Text("Nested Advanced schema is preserved if you switch back to Advanced mode. Saving in Fields mode uses the typed fields below.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+      }
+
+      HStack(spacing: 8) {
+        Text("Variable name").font(.caption2.bold()).foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Text("Type").font(.caption2.bold()).foregroundStyle(.secondary)
+          .frame(width: 120, alignment: .leading)
+        Text("Req").font(.caption2.bold()).foregroundStyle(.secondary)
+          .frame(width: 34, alignment: .center)
+        Color.clear.frame(width: 24, height: 1)
+      }
+
+      ForEach(Array(expected.fields.enumerated()), id: \.element.id) { idx, field in
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 8) {
+            TextField("Name (e.g. Ideas)", text: Binding(
+              get: { field.label.isEmpty ? field.key : field.label },
+              set: { newValue in
+                guard var updated = step.expectedData, updated.fields.indices.contains(idx) else { return }
+                let oldDerived = RoutineExpectedField.deriveKey(from: updated.fields[idx].label)
+                let wasAutoDerived = updated.fields[idx].key.isEmpty || updated.fields[idx].key == oldDerived
+                updated.fields[idx].label = newValue
+                if wasAutoDerived {
+                  updated.fields[idx].key = RoutineExpectedField.deriveKey(from: newValue)
+                }
+                step.expectedData = updated
+                if let derived = updated.effectiveSchema { lastValidPreviewSchema = derived }
+              }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .accessibilityIdentifier("routine.builder.step.fieldName.\(step.stepKey).\(idx)")
+
+            Picker("Type", selection: Binding(
+              get: { field.type },
+              set: { newType in
+                guard var updated = step.expectedData, updated.fields.indices.contains(idx) else { return }
+                updated.fields[idx].type = newType
+                step.expectedData = updated
+                if let derived = updated.effectiveSchema { lastValidPreviewSchema = derived }
+              }
+            )) {
+              ForEach(RoutineExpectedFieldType.allCases, id: \.self) { t in
+                Text(t.displayName).tag(t)
+              }
+            }
+            .labelsHidden()
+            .frame(width: 120)
+            .accessibilityIdentifier("routine.builder.step.fieldType.\(step.stepKey).\(idx)")
+
+            Toggle("Required", isOn: Binding(
+              get: { field.required },
+              set: { req in
+                guard var updated = step.expectedData, updated.fields.indices.contains(idx) else { return }
+                updated.fields[idx].required = req
+                step.expectedData = updated
+                if let derived = updated.effectiveSchema { lastValidPreviewSchema = derived }
+              }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .frame(width: 34)
+            .help("Require this variable during validation")
+
+            Button(role: .destructive) {
+              guard var updated = step.expectedData, updated.fields.indices.contains(idx) else { return }
+              updated.fields.remove(at: idx)
+              step.expectedData = updated
+              if let derived = updated.effectiveSchema { lastValidPreviewSchema = derived }
+            } label: {
+              Image(systemName: "minus.circle")
+            }
+            .buttonStyle(.borderless)
+            .frame(width: 24)
+            .help("Remove variable")
+          }
+
+          HStack(spacing: 6) {
+            if !field.key.isEmpty {
+              Text("Key: \(field.key)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            }
+            if field.type == .percentage {
+              Text("0–100")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            } else if field.type == .list {
+              Text("List of text values")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+
+      Button {
+        guard var updated = step.expectedData else { return }
+        updated.fields.append(RoutineExpectedField(key: "", label: "", type: .text, required: true))
+        step.expectedData = updated
+      } label: {
+        Label("Add variable", systemImage: "plus")
+      }
+      .controlSize(.small)
+      .accessibilityIdentifier("routine.builder.step.addVariable." + step.stepKey)
+    }
+  }
+
+  @ViewBuilder
+  private func advancedEditor(_ expected: AmbulandoCore.RoutineExpectedData) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text("Define nested JSON Schema for the agent (e.g. lists of objects). Switching views preserves your nested schema.")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        Spacer()
+        if !expected.fields.isEmpty {
+          Button("Sync from fields") {
+            let seeded = AmbulandoCore.RoutineExpectedData.derivedSchema(from: expected.fields)
+            let formatted = seeded.prettyPrinted()
+            advancedText = formatted
+            preservedAdvancedText = formatted
+            preservedAdvancedSchema = seeded
+            lastValidPreviewSchema = seeded
+            hasCustomAdvancedDraft = false
+            advancedError = ""
+            if var updated = step.expectedData {
+              updated.schema = seeded
+              step.expectedData = updated
+            }
+          }
+          .controlSize(.mini)
+        }
+        Button("Format JSON") {
+          if let parsed = try? CoreJSON.parse(Data(advancedText.utf8)) {
+            let formatted = parsed.prettyPrinted()
+            advancedText = formatted
+            preservedAdvancedText = formatted
+            preservedAdvancedSchema = parsed
+            lastValidPreviewSchema = parsed
+          }
+        }
+        .controlSize(.mini)
+        .disabled((try? CoreJSON.parse(Data(advancedText.utf8))) == nil)
+      }
+
+      TextEditor(text: Binding(
+        get: { advancedText },
+        set: { updateAdvancedText($0) }
+      ))
+      .font(.caption.monospaced())
+      .frame(minHeight: 130, maxHeight: 240)
+      .padding(4)
+      .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+      .overlay(
+        RoundedRectangle(cornerRadius: 6)
+          .stroke(advancedError.isEmpty ? Color.secondary.opacity(0.25) : Color.red.opacity(0.6), lineWidth: 1)
+      )
+      .accessibilityIdentifier("routine.builder.step.advancedJson." + step.stepKey)
+
+      if !advancedError.isEmpty {
+        Text(verbatim: advancedError)
+          .font(.caption)
+          .foregroundStyle(.red)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func validationControls(_ expected: AmbulandoCore.RoutineExpectedData) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Validate saved data").font(.callout.bold())
+          Text(
+            expected.validate
+              ? "Check the saved values against the schema before the next step starts."
+              : "The next step starts without checking the saved values or asking the agent to retry."
+          )
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Toggle("Validate saved data", isOn: Binding(
+          get: { expected.validate },
+          set: { enabled in
+            guard var updated = step.expectedData else { return }
+            updated.validate = enabled
+            updated.repairAttempts = enabled ? max(1, updated.repairAttempts == 0 ? 1 : updated.repairAttempts) : 0
+            step.expectedData = updated
+          }
+        ))
+        .toggleStyle(.switch)
+        .labelsHidden()
+        .controlSize(.small)
+        .accessibilityIdentifier("routine.builder.step.validateToggle." + step.stepKey)
+      }
+
+      if expected.validate {
+        HStack(spacing: 10) {
+          Text("Corrective retry").font(.caption).foregroundStyle(.secondary)
+          Picker("Corrective retry", selection: Binding(
+            get: { expected.repairAttempts },
+            set: { attempts in
+              guard var updated = step.expectedData else { return }
+              updated.repairAttempts = attempts
+              step.expectedData = updated
+            }
+          )) {
+            Text("1 retry (default)").tag(1)
+            Text("No retry (0)").tag(0)
+          }
+          .labelsHidden()
+          .frame(width: 150)
+          .accessibilityIdentifier("routine.builder.step.repairAttempts." + step.stepKey)
+          Spacer()
+        }
+        Text(
+          expected.repairAttempts > 0
+            ? "If validation fails, the agent gets one corrective retry to fix only the saved data. Output and data are preserved if retry fails."
+            : "If validation fails, the step stops and preserves its output and saved data for review."
+        )
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+      }
+    }
+  }
+
+  private func syncInitialState() {
+    guard !initialized else { return }
+    initialized = true
+    guard let expected = step.expectedData else { return }
+    if expected.mode == .advanced, let schema = expected.schema {
+      let pretty = schema.prettyPrinted()
+      advancedText = pretty
+      preservedAdvancedText = pretty
+      preservedAdvancedSchema = schema
+      hasCustomAdvancedDraft = true
+      lastValidPreviewSchema = schema
+    } else if let schema = expected.effectiveSchema {
+      lastValidPreviewSchema = schema
+    }
+  }
+
+  private func switchMode(to newMode: RoutineExpectedDataMode) {
+    guard var updated = step.expectedData, updated.mode != newMode else { return }
+    switch newMode {
+    case .advanced:
+      updated.mode = .advanced
+      if hasCustomAdvancedDraft, let draft = preservedAdvancedText {
+        advancedText = draft
+        updated.schema = try? CoreJSON.parse(Data(draft.utf8))
+        validateCurrentAdvancedText()
+      } else {
+        let seeded = AmbulandoCore.RoutineExpectedData.derivedSchema(from: updated.fields)
+        updated.schema = seeded
+        let pretty = seeded.prettyPrinted()
+        advancedText = pretty
+        preservedAdvancedText = pretty
+        preservedAdvancedSchema = seeded
+        lastValidPreviewSchema = seeded
+        advancedError = ""
+      }
+    case .fields:
+      if updated.mode == .advanced {
+        if let schema = updated.schema {
+          preservedAdvancedSchema = schema
+        }
+        if !advancedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          preservedAdvancedText = advancedText
+        }
+      }
+      updated.mode = .fields
+      if updated.fields.isEmpty {
+        let inferred = AmbulandoCore.RoutineExpectedData.inferredFields(from: updated.schema ?? preservedAdvancedSchema)
+        updated.fields = inferred.isEmpty
+          ? [RoutineExpectedField(key: "", label: "", type: .text, required: true)]
+          : inferred
+      }
+      advancedError = ""
+    }
+    step.expectedData = updated
+  }
+
+  private func updateAdvancedText(_ text: String) {
+    advancedText = text
+    preservedAdvancedText = text
+    hasCustomAdvancedDraft = true
+    guard var updated = step.expectedData else { return }
+    do {
+      let parsed = try CoreJSON.parse(Data(text.utf8))
+      let subsetErrors = AmbulandoCore.RoutineExpectedData.validateSchemaSubset(parsed)
+      updated.schema = parsed
+      preservedAdvancedSchema = parsed
+      if subsetErrors.isEmpty {
+        lastValidPreviewSchema = parsed
+        advancedError = ""
+      } else {
+        advancedError = subsetErrors.first ?? "Unsupported JSON Schema keyword."
+      }
+    } catch {
+      updated.schema = nil
+      advancedError = "Enter a valid JSON object. Preview keeps the last valid structure."
+    }
+    step.expectedData = updated
+  }
+
+  private func validateCurrentAdvancedText() {
+    guard let parsed = try? CoreJSON.parse(Data(advancedText.utf8)) else {
+      advancedError = "Enter a valid JSON object. Preview keeps the last valid structure."
+      return
+    }
+    let subsetErrors = AmbulandoCore.RoutineExpectedData.validateSchemaSubset(parsed)
+    advancedError = subsetErrors.first ?? ""
+  }
+
+  private func previewConvention(for expected: AmbulandoCore.RoutineExpectedData) -> String? {
+    var previewCopy = expected
+    if previewCopy.mode == .advanced && previewCopy.schema == nil {
+      previewCopy.schema = lastValidPreviewSchema
+    }
+    return AmbulandoCore.RoutineExpectedData.promptConventionText(
+      routineName: routineName,
+      stepKey: step.stepKey,
+      expectedData: previewCopy,
+      upstreamDataSteps: upstreamDataSteps
+    )
   }
 }
