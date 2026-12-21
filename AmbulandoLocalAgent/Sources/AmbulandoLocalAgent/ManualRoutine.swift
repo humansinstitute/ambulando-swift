@@ -6,6 +6,8 @@ struct RoutineResult: Sendable, Equatable {
     var data: Data = Data("null".utf8)
     var files: [String] = []
     var dir: String?
+    var stepDataRef: RoutineStepDataRef? = nil
+    var repairAttempted: Bool = false
 
     func fields() throws -> RoutineObject {
         guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw RoutineError.emptyReply }
@@ -51,6 +53,10 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
     let message: String
     let fatalAuthority: Bool
     var partial: String? = nil
+    var partialData: Data? = nil
+    var stepDataRef: RoutineStepDataRef? = nil
+    var validationErrors: [RoutineStepValidationError]? = nil
+    var repairAttempted: Bool = false
 
     var errorDescription: String? { "\(step): \(message)" }
 
@@ -60,7 +66,9 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
         }
         if let existing = error as? RoutineStepFailure {
             return Self(step: step, code: existing.code, message: existing.message,
-                        fatalAuthority: existing.fatalAuthority, partial: existing.partial)
+                        fatalAuthority: existing.fatalAuthority, partial: existing.partial,
+                        partialData: existing.partialData, stepDataRef: existing.stepDataRef,
+                        validationErrors: existing.validationErrors, repairAttempted: existing.repairAttempted)
         }
         if let routine = error as? RoutineError {
             let fatal: Bool = switch routine {
@@ -90,7 +98,7 @@ protocol ManualRoutineDriver: Sendable {
     func claim(_ consent: RoutineConsent, step: String) async throws -> RoutineAuthority.Head
     func restrictedAgent(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, prompt: String, inputs: Data, permissions: [String]) async throws -> RoutineResult
     func runAgentStep(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: RoutineDraft.Step,
-                      agent: String, inputs: Data) async throws -> RoutineResult
+                      agent: String, inputs: Data, upstreamSteps: [String]) async throws -> RoutineResult
     func activeStart() async -> RoutineAuthority.Head?
     // Commit only against the same current startEvent. No automatic replay.
     func complete(
@@ -104,7 +112,7 @@ protocol ManualRoutineDriver: Sendable {
 
 extension ManualRoutineDriver {
     func runAgentStep(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: RoutineDraft.Step,
-                      agent: String, inputs: Data) async throws -> RoutineResult {
+                      agent: String, inputs: Data, upstreamSteps: [String]) async throws -> RoutineResult {
         try await restrictedAgent(scope: scope, startEvent: startEvent, prompt: step.prompt,
                                   inputs: inputs, permissions: step.permissions)
     }
@@ -244,8 +252,9 @@ struct ManualRoutine: Sendable {
                                         _ = try await checkStart(active, occurrence: occurrence)
                                     }
                                 } else {
+                                    let upstream = plan.transitiveDependencies(of: step.key)
                                     result = try await driver.runAgentStep(scope: scope, startEvent: active,
-                                        step: step, agent: stepAgent, inputs: arguments)
+                                        step: step, agent: stepAgent, inputs: arguments, upstreamSteps: upstream)
                                 }
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
                                 _ = try result.fields()
@@ -254,9 +263,12 @@ struct ManualRoutine: Sendable {
                                 return (step.key, result, refreshed)
                             } catch {
                                 await (driver as? LedgerRoutineDriver)?.finished(step.key)
-                                if let partial = (error as? RoutineStepFailure)?.partial {
+                                if let stepFailure = error as? RoutineStepFailure,
+                                   stepFailure.partial != nil || stepFailure.partialData != nil {
                                     do {
-                                        try await (driver as? LedgerRoutineDriver)?.preserve(step.key, occurrence: occurrence, partial: partial)
+                                        try await (driver as? LedgerRoutineDriver)?.preserve(
+                                            step.key, occurrence: occurrence,
+                                            partial: stepFailure.partial, partialData: stepFailure.partialData)
                                     } catch {
                                         throw RoutineStepWrappedError(step: step.key, startEvent: claimedStart, underlying: error)
                                     }

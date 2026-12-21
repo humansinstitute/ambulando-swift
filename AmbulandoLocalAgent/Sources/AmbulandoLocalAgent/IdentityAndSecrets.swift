@@ -157,6 +157,10 @@ public struct AgentSigningPolicy: Sendable {
     /// The standalone CLI's own NStack record-sync v2 cache client (register, page, ack, checkpoint, retire)
     /// through the host bridge. Off for the helper's own requests.
     public var allowsCLIRecordSync = false
+    /// Occurrence-scoped step data read/write route for an active CLI routine step (`POST .../execution/step-data`).
+    public var allowsRoutineStepData = false
+    /// When true (during a routine data repair attempt), only read-only GETs and `POST .../execution/step-data` are signable.
+    public var routineRepairOnly = false
 
     public init(allowedNStackOrigins: Set<String> = [], allowedWorkspaces: Set<String> = [], allowedRelayOrigin: String? = nil) {
         self.allowedNStackOrigins = allowedNStackOrigins
@@ -192,6 +196,15 @@ public struct AgentSigningPolicy: Sendable {
         let path = url.path
         guard !path.contains(".."), !path.contains("//") else {
             throw LocalAgentError.message("Agent signer denied malformed path.")
+        }
+        if allowsRoutineStepData, let app = routineApp, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
+           let workspace = allowedWorkspaces.first, isLowercaseUUID(workspace),
+           url.query == nil, url.fragment == nil,
+           method == "POST", path == "/api/v5/workspaces/\(workspace)/apps/\(app)/execution/step-data" {
+            return
+        }
+        if routineRepairOnly, method != "GET" {
+            throw LocalAgentError.message("Agent signer denied non-step-data write during routine repair: \(method) \(path)")
         }
         if method == "GET", path == "/api/v4/flightdeck-pg/workspaces" { return }
         if let app = routineApp, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
@@ -825,7 +838,13 @@ extension RoutineMachine {
             body = [:]
         case .query(let query):
             let (url, data) = try query.request(scope)
-            path = url == base ? "execution" : "execution/admission"
+            if url == base {
+                path = "execution"
+            } else if url.lastPathComponent == "step-data" {
+                path = "execution/step-data"
+            } else {
+                path = "execution/admission"
+            }
             guard let fields = try JSONSerialization.jsonObject(with: data) as? RoutineObject
             else { throw RoutineError.unsupportedAuthority }
             body = fields
