@@ -142,6 +142,9 @@ public struct TypedInboxTables: Sendable {
             guard (200...299).contains(r.status), let o = Self.object(r.body), let page = o["rows"]?.values else {
                 throw TypedInboxTablesError(status: r.status, code: Self.object(r.body)?["code"]?.text)
             }
+            if table == RemoteReview.table, o["reset_required"]?.flag == true || o["access_changed"]?.flag == true {
+                throw TypedInboxTablesError(status: r.status, code: "remote_access_changed")
+            }
             out += page.filter { $0["deleted_at"]?.text == nil }
             if o["has_more"]?.flag != true { return out }
             guard let next = o["after"]?.text, !next.isEmpty, next != after else { throw TypedInboxTablesError(status: r.status, code: "malformed_cursor") }

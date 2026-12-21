@@ -224,7 +224,7 @@ public final class HostControlServer: @unchecked Sendable {
                     struct Req: Decodable { let name: String; let baseFolder: String?; let claudeToken: String }
                     let req = try decoder.decode(Req.self, from: body)
                     return (200, encodeJSON(try await registry.create(name: req.name, baseFolder: req.baseFolder, claudeToken: req.claudeToken)))
-                case ("POST", "/v1/agents/provision"):
+                case ("POST", "/v1/agents/provision"), ("POST", "/v1/agents/provision-claimed"):
                     let req = try decoder.decode(RemoteProvisionBody.self, from: body)
                     return (200, encodeJSON(try await registry.provision(req.request())))
                 case ("GET", "/v1/agents/remote"):
@@ -504,7 +504,7 @@ public actor LocalAgentHostClient {
     /// Provisions (or resumes) the agent for a verified remote definition. Use the host-level client (`agentId == nil`).
     public func provisionAgent(_ request: RemoteProvisionRequest) async throws -> LocalAgentSummary {
         let body = try JSONEncoder().encode(RemoteProvisionBody(request))
-        return try await send("POST", path: "/v1/agents/provision", body: body, timeout: 60, as: LocalAgentSummary.self)
+        return try await send("POST", path: request.launch == nil ? "/v1/agents/provision" : "/v1/agents/provision-claimed", body: body, timeout: 60, as: LocalAgentSummary.self)
     }
 
     /// Local agents bound to workspace definitions. Use the host-level client.

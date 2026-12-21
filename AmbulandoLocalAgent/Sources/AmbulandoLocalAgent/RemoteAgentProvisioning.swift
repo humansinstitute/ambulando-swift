@@ -50,8 +50,29 @@ public struct AgentHomeWorkspace: Codable, Sendable, Equatable, Hashable {
 
 /// Links a locally provisioned agent to the remote definition that created it. The definition ID makes provisioning
 /// idempotent: a retried or replayed request always resolves to the same local agent and identity.
+public struct RemoteLaunch: Codable, Sendable, Equatable {
+    static let service = LocalAgentHostEngine.receiptService
+    public let claim, instructions, workingFolder: String
+    public let paths: [String]
+
+    public init(claim: String, instructions: String, workingFolder: String, paths: [String]) {
+        self.claim = claim
+        self.instructions = instructions
+        self.workingFolder = workingFolder
+        self.paths = paths
+    }
+
+    func validate(root: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Ambulando Remote").path) throws {
+        guard isLowercaseUUID(claim), !instructions.isEmpty, instructions.unicodeScalars.count <= 8192,
+              paths.contains(workingFolder), paths.count <= 50, Set(paths).count == paths.count,
+              paths.allSatisfy({ $0.hasPrefix(root + "/") && canonicalFilesystemPath($0) == $0 && AgentHome.canOpen($0) })
+        else { throw LocalAgentError.message("Remote folder or launch policy refused.") }
+    }
+}
+
 public struct RemoteAgentBinding: Codable, Sendable, Equatable {
     public let definitionId: String
+    public var claim: String? = nil
     public var home: AgentHomeWorkspace
     public let template: AgentTemplateReference
 }
@@ -63,7 +84,10 @@ public struct RemoteProvisionRequest: Sendable, Equatable {
     public let home: AgentHomeWorkspace
     public let template: AgentTemplateReference
 
-    public init(definitionId: String, name: String, home: AgentHomeWorkspace, template: AgentTemplateReference) {
+    public let launch: RemoteLaunch?
+
+    public init(definitionId: String, name: String, home: AgentHomeWorkspace, template: AgentTemplateReference, launch: RemoteLaunch? = nil) {
+        self.launch = launch
         self.definitionId = definitionId
         self.name = name
         self.home = home
@@ -79,7 +103,10 @@ public struct RemoteAgentEntry: Codable, Sendable, Equatable {
 struct RemoteProvisionBody: Codable {
     let definitionId, name, origin, workspaceId, appNpub, templateRef, templateVersion: String
 
+    let launch: RemoteLaunch?
+
     init(_ r: RemoteProvisionRequest) {
+        launch = r.launch
         definitionId = r.definitionId
         name = r.name
         origin = r.home.origin
@@ -92,7 +119,7 @@ struct RemoteProvisionBody: Codable {
     func request() throws -> RemoteProvisionRequest {
         RemoteProvisionRequest(definitionId: definitionId, name: name,
                                home: try AgentHomeWorkspace(origin: origin, workspaceId: workspaceId, appNpub: appNpub),
-                               template: AgentTemplateReference(name: templateRef, version: templateVersion))
+                               template: AgentTemplateReference(name: templateRef, version: templateVersion), launch: launch)
     }
 }
 
@@ -117,9 +144,17 @@ extension LocalAgentRegistry {
     /// whatever name the retry carries; a definition already bound to another home is refused rather than rebound.
     public func provision(_ request: RemoteProvisionRequest) async throws -> LocalAgentSummary {
         guard isLowercaseUUID(request.definitionId) else { throw LocalAgentError.message("Invalid agent definition.") }
+        try request.launch?.validate()
         if let existing = remoteRecord(definitionId: request.definitionId) {
-            guard existing.remote?.home == request.home else {
+            guard existing.remote?.home == request.home, existing.remote?.claim == request.launch?.claim else {
                 throw LocalAgentError.message("This agent definition belongs to another home workspace.")
+            }
+            if let launch = request.launch {
+                let engine = try engine(id: existing.id)
+                guard let bytes = try secretStore.read(service: RemoteLaunch.service, account: "remote-launch-" + engine.identity.publicKeyHex),
+                      try JSONDecoder().decode(RemoteLaunch.self, from: bytes) == launch else {
+                    throw LocalAgentError.message("Remote launch settings mismatch.")
+                }
             }
             guard let row = try await list().first(where: { $0.id == existing.id }) else {
                 throw LocalAgentError.message("Agent removed during setup.")
@@ -130,7 +165,7 @@ extension LocalAgentRegistry {
             throw LocalAgentError.message("This Mac does not have agent template \(request.template.name) version \(request.template.version).")
         }
         return try await create(name: request.name, remote: RemoteAgentBinding(definitionId: request.definitionId,
-                                                                               home: request.home, template: request.template))
+                                                                               claim: request.launch?.claim, home: request.home, template: request.template), launch: request.launch)
     }
 
     /// Migration of an agent that already exists on this machine: binds it to a new definition in a workspace it is already

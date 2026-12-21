@@ -391,6 +391,7 @@ public actor LocalAgentHostEngine {
     /// Deletes this agent's signing key and provider key from the Keychain (agent removal). Never touches files in its folder.
     public func destroyKeys() throws {
         try updateClaudeToken(nil)
+        try secretStore.delete(service: RemoteLaunch.service, account: "remote-launch-" + identity.publicKeyHex)
         try secretStore.delete(service: Self.receiptService, account: identity.publicKeyHex)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.identityService, account: identityAccount)
         try secretStore.delete(service: KeychainLocalAgentSecretStore.providerService, account: providerAccount)
@@ -865,7 +866,20 @@ public actor LocalAgentHostEngine {
 
     private var home: AgentHome?
 
-    func useHome(_ home: AgentHome) {
+    private var remoteClaim: String?
+
+    private func remoteLaunch(_ folders: [FolderGrant]) throws -> RemoteLaunch? {
+        guard let remoteClaim else { return nil }
+        guard let data = try secretStore.read(service: RemoteLaunch.service, account: "remote-launch-" + identity.publicKeyHex),
+              let launch = try? JSONDecoder().decode(RemoteLaunch.self, from: data), launch.claim == remoteClaim,
+              folders.contains(where: { $0.canonicalPath == launch.workingFolder })
+        else { throw LocalAgentError.message("Remote working folder unavailable.") }
+        try launch.validate()
+        return launch
+    }
+
+    func useHome(_ home: AgentHome, claim: String? = nil) {
+        remoteClaim = claim
         self.home = home
     }
 
@@ -959,11 +973,13 @@ public actor LocalAgentHostEngine {
     }
 
     func sessionContext(_ prompt: String, explicitWorkDir: String?, folders: [FolderGrant], metadata: String? = nil) throws -> (String, String) {
-        let directory = explicitWorkDir ?? home?.path
+        let launch = try remoteLaunch(folders)
+        let directory = explicitWorkDir ?? launch?.workingFolder ?? home?.path
             ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
             ?? folders.first?.canonicalPath
             ?? FileManager.default.temporaryDirectory.path
         var instructions: [String] = []
+        if let launch { instructions.append(launch.instructions) }
         if let home { instructions.append(try home.instructions()) }
         if let settings = try loadReceipt(), settings.agent == identity.publicKeyHex, !settings.instructions.isEmpty {
             instructions.append(settings.instructions)
@@ -1165,6 +1181,7 @@ public actor LocalAgentHostEngine {
                 let output = try await worker.cli.run(
                     jobId: job.id,
                     kind: cliKind,
+                    remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
                     approveAll: provider.defaultApproveAll,
                     executableOverride: provider.cliExecutablePath,
                     prompt: prompt,
@@ -1744,7 +1761,10 @@ extension LocalAgentHostEngine {
 
         let scratchDir: URL?
         let workDir: String
-        if let home, folders.contains(where: { $0.canonicalPath == home.path }) {
+        if let launch = try remoteLaunch(folders) {
+            scratchDir = nil
+            workDir = launch.workingFolder
+        } else if let home, folders.contains(where: { $0.canonicalPath == home.path }) {
             scratchDir = nil
             workDir = home.path
         } else if let rw = folders.first(where: { $0.mode == .readWrite }) {
@@ -1884,6 +1904,7 @@ extension LocalAgentHostEngine {
                     try await cliWorker.run(
                         jobId: jobId,
                         kind: cliKind,
+                        remoteInternet: remoteClaim == nil ? nil : internet.isCurrentlyAllowed(),
                         approveAll: original.defaultApproveAll,
                         executableOverride: original.cliExecutablePath,
                         prompt: promptText,

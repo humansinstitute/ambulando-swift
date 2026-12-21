@@ -308,7 +308,7 @@ import RoutineStorage
       guard response.status == 200, let caps = try? CoreJSON.parse(response.body),
         caps["features"]?.values?.contains(.string("channel_approval_v1")) == true,
         caps.verifiesRoutineProfile(profile, required: RoutineLibrary.names),
-        !requireData || caps["storage_manifest_sha256"]?.text == StepChunks.digest
+        !requireData || [StepChunks.digest, RemoteAgentStorage.digest].contains(caps["storage_manifest_sha256"]?.text ?? "")
       else { throw FreshCoreError("routine_profile_unavailable") }
     }
 

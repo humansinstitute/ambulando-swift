@@ -4,7 +4,7 @@ import Testing
 
 @Suite(.serialized)
 struct CLISDKAdapterTests {
-    private func run(routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
+    private func run(remoteInternet: Bool? = nil, routine: Bool = false, kind: BYOCLIKind = .codex, script: String? = nil, executable: String? = nil, prompt: String = "-test",
                      approveAll: Bool = false, readOnly: [String]? = nil, readWrite: [String] = [],
                      timeout: Duration = .seconds(3), saved: String? = nil, cancelWhenThinking: Bool = false) async throws -> (CLISDKRunOutput, [String]) {
         let fm = FileManager.default
@@ -42,11 +42,20 @@ struct CLISDKAdapterTests {
         defer { pair.continuation.finish() }
         let observe: (@Sendable (RoutineActivity, UUID?) -> Void)? = routine ? { @Sendable _, _ in } : nil
         let result = try await adapter.run(jobId: UUID().uuidString, kind: kind,
-            approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
+            remoteInternet: remoteInternet, approveAll: approveAll, executableOverride: executable ?? cli.path, prompt: prompt, workDir: work.path,
             readOnlyFolders: readOnly ?? [canonicalFilesystemPath(work.appendingPathComponent("readonly").path)],
             readWriteFolders: readWrite, routineActivity: observe, progress: pair.continuation)
         pair.continuation.finish()
         return (result, await consumer.value)
+    }
+
+    @Test func remoteInstructionsStayOutOfArguments() async throws {
+        let (result, _) = try await run(remoteInternet: false, script: """
+        case "$*" in *private-example*) exit 1 ;; esac
+        test "$(/bin/cat)" = private-example || exit 2
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+        """, prompt: "private-example")
+        #expect(result.text == "ok")
     }
 
     @Test func onlyInstalledClaudeCanLookUpSecurityServer() async throws {

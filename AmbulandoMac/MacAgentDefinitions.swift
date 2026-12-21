@@ -154,6 +154,10 @@ final class MacAgentDefinitions {
         var problems = [String]()
         var storage7Unavailable = false
         if let reconciler = found.reconciler {
+            if let machine = found.machine, locallyEnabled(found) {
+                do { try await processApprovals(found, machine) }
+                catch { problems.append("Remote approvals unavailable. Retrying.") }
+            }
             do {
                 if let report = found.modelReport {
                     try await reconciler.syncOffer(label: found.deviceName, offered: nil,
@@ -202,11 +206,91 @@ final class MacAgentDefinitions {
         requestRefresh(workspaceId: ctx.workspaceId)
     }
 
+    private func locallyEnabled(_ context: Context) -> Bool {
+        context.current() && UserDefaults.standard.string(forKey: "remoteHost." + context.scope) == context.bindingId
+    }
+
+    func allowRemote(_ enabled: Bool, scope: String, model: AppModel) async throws {
+        if !enabled {
+            UserDefaults.standard.removeObject(forKey: "remoteHost." + scope)
+            return
+        }
+        let context = try await selectedContext(model)
+        guard context.current(), context.scope == scope, model.selectedWorkspaceBoundary?.id == scope else {
+            throw IdentityError.locked
+        }
+        UserDefaults.standard.set(context.bindingId, forKey: "remoteHost." + scope)
+        requestRefresh(workspaceId: context.workspaceId)
+    }
+
+    private func processApprovals(_ context: Context, _ machine: MacAgentMachineHost) async throws {
+        let store = try context.typed.remoteReviews(owner: context.ownerActor)
+        let binding = context.bindingId
+        var retry = false
+        for review in try await store.read() where review.target == binding && [.approve, .claim].contains(review.action) {
+            guard locallyEnabled(context) else { return }
+            do {
+                try await RemoteClaimJournal.shared.resume(review, scope: context.scope, binding: binding,
+                    send: { item, action, reason, key in
+                        if action == .claim {
+                            try await self.checkHost(context, machine, item)
+                        }
+                        try await store.send(item, action, reason: reason, key: key)
+                    }, current: {
+                        try await store.read().first { $0.agent == review.agent }
+                    }, provision: { item in
+                        try await self.install(item, context, machine)
+                    })
+            } catch { retry = true }
+        }
+        if retry { throw AgentApplyFailure("remote_retry") }
+    }
+
+    private func checkHost(_ context: Context, _ machine: MacAgentMachineHost, _ item: RemoteReview) async throws {
+        let devices = try await context.typed.routineDevices(.list)
+        let rows = try await context.store.authorizationRows()
+        let settings = item.hostSettings
+        guard locallyEnabled(context), item.target == context.bindingId,
+              devices.contains(where: { $0.id == item.target && $0.fingerprint == context.fingerprint && !$0.revoked }),
+              rows.chiefActorId == item.proposer, rows.members.contains(item.proposer),
+              AgentDefinitions.offeredBindings(rows.machines, ownerActorId: context.ownerActor).contains(item.target),
+              item.action == .approve || AgentDefinitions.modelUsable(machine.models, harness: settings.harness, modelId: settings.modelId)
+        else { throw AgentApplyFailure("host_policy") }
+    }
+
+    private func install(_ review: RemoteReview, _ context: Context, _ machine: MacAgentMachineHost) async throws -> String {
+        try await checkHost(context, machine, review)
+        let settings = review.hostSettings
+        let launch = RemoteLaunch(claim: review.id, instructions: review.instructions,
+                                  workingFolder: review.workingFolder, paths: settings.folders.map(\.path))
+        guard locallyEnabled(context) else { throw AgentApplyFailure("host_policy") }
+        // The unsandboxed helper resolves the user's home and checks directory descriptors.
+        let summary: LocalAgentSummary
+        do {
+            summary = try await machine.client.provisionAgent(RemoteProvisionRequest(
+                definitionId: review.agent, name: settings.name, home: machine.home, template: .current, launch: launch))
+        } catch is LocalAgentError { throw AgentApplyFailure("host_policy") }
+        let binding = AgentHostBinding(localId: summary.id, definitionId: review.agent,
+                                       homeWorkspaceId: context.workspaceId, agentNpub: summary.agentNpub)
+        try await checkHost(context, machine, review)
+        try await machine.enrol(binding, workspaceId: context.workspaceId)
+        let previous = try await machine.currentSettings(localId: summary.id)
+        try await checkHost(context, machine, review)
+        if !previous.sameEffect(settings) {
+            try await machine.apply(settings, previous: previous, to: binding, workspaceId: context.workspaceId)
+        }
+        guard try await machine.currentSettings(localId: summary.id).sameEffect(settings) else {
+            throw AgentApplyFailure("settings_mismatch")
+        }
+        return summary.agentNpub
+    }
+
     /// Owner action (D1): offer or withdraw this Mac for delegated drafting in the selected workspace. The workspace Chief of Staff
     /// can then draft agents here; each new agent still waits for Approve on this Mac.
     func setOffered(_ offered: Bool, model: AppModel) async throws {
         let context = try await selectedContext(model)
         guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
+        if !offered { UserDefaults.standard.removeObject(forKey: "remoteHost." + context.scope) }
         try await reconciler.setOffered(offered)
         if context.current() { offers[context.workspaceId] = offered }
         requestRefresh(workspaceId: context.workspaceId)
@@ -253,9 +337,10 @@ final class MacAgentDefinitions {
         let deviceName: String
         let modelReport: (ids: [String], reportedAt: String)?
         /// Nil when this pass has no current signed model report (the report is retried next pass).
+        var machine: MacAgentMachineHost? = nil
         let reconciler: AgentMachineReconciler?
         let reportProblem: String?
-        let current: @MainActor () -> Bool
+        let current: @MainActor @Sendable () -> Bool
         let store: AgentWorkspaceTables
         let coalescedStore: CoalescedAgentDefinitionStore<AgentWorkspaceTables>
         /// Nil without a Personal Inbox here: consents are then left for the local enable.
@@ -286,7 +371,7 @@ final class MacAgentDefinitions {
         else { return nil }
         if await gate.shouldSkipRoutinesCheck(for: scope, force: force) { return nil }
         let account = model.agentAccount
-        let current: @MainActor () -> Bool = { [weak self, weak model] in
+        let current: @MainActor @Sendable () -> Bool = { [weak self, weak model] in
             guard let self, let model else { return false }
             return self.generation == token && model.agentAccount == account && model.isUnlocked
                 && entry.enabled && entry.runtime === runtime && model.enabledWorkspaceEntries.contains { $0 === entry }
@@ -377,7 +462,9 @@ final class MacAgentDefinitions {
         }
         let reconciler = AgentMachineReconciler(workspaceId: workspaceId, ownerActorId: ownerActor, machineBindingId: device.id,
                                                 store: coalescedStore, host: machine, approval: approval)
-        return make(reconciler, report: (ids, reportedAt))
+        var result = make(reconciler, report: (ids, reportedAt))
+        result.machine = machine
+        return result
     }
 
     /// Phase 3 (machine rule 5): a verified consent, by the owner or a live delegate who did not write the edition, enables
@@ -459,7 +546,7 @@ struct MacAgentMachineHost: AgentMachineHost {
     func bindings() async throws -> [AgentHostBinding] {
         let agents = try await client.agents()
         return try await client.remoteAgents().compactMap { entry in
-            guard let agent = agents.first(where: { $0.id == entry.agentId }) else { return nil }
+            guard entry.binding.claim == nil, let agent = agents.first(where: { $0.id == entry.agentId }) else { return nil }
             return AgentHostBinding(localId: entry.agentId, definitionId: entry.binding.definitionId,
                                     homeWorkspaceId: entry.binding.home.workspaceId, agentNpub: agent.agentNpub,
                                     templateVersion: entry.binding.template.version)
@@ -642,7 +729,10 @@ struct MacAgentDefinitionOffer: View {
                     .toggleStyle(.switch)
                     .disabled(busy || !model.isUnlocked)
                     .accessibilityIdentifier("agentDefinitions.offer")
-                    Text(offered ? "The workspace Chief of Staff can propose new agents here. You approve each one on this Mac."
+                    if offered, let scope = model.selectedWorkspaceBoundary {
+                        RemoteHostConsent(scope: scope.id).id(scope.id)
+                    }
+                    Text(offered ? "The workspace Chief of Staff can propose new agents here."
                                  : "Only you can create agents on this Mac.")
                         .font(.amb(.caption)).foregroundStyle(.secondary)
                     if let failure { Text(failure).font(.amb(.caption)).foregroundStyle(.red) }
@@ -779,5 +869,34 @@ struct MacAgentDefinitionAdopt: View {
         .disabled(busy || !model.isUnlocked)
         .accessibilityIdentifier("agentDefinitions.adopt")
         if let result { Text(result).font(.amb(.caption)).foregroundStyle(.secondary) }
+    }
+}
+
+
+private struct RemoteHostConsent: View {
+    @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui
+    let scope: String
+    @State private var enabled = false
+    @State private var busy = false
+    @State private var failed = false
+
+    var body: some View {
+        Toggle("Allow agents approved on other devices", isOn: Binding(get: { enabled }, set: { value in
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    try await ui.agentDefinitions.allowRemote(value, scope: scope, model: model)
+                    enabled = value
+                    failed = false
+                } catch { failed = true }
+            }
+        }))
+        .onAppear { enabled = UserDefaults.standard.string(forKey: "remoteHost." + scope) != nil }
+        .disabled(busy || !model.isUnlocked)
+        Text("Only existing folders inside ~/Ambulando Remote are eligible. Each agent also gets a private home.")
+            .font(.caption)
+        if failed { Text("Couldn’t change remote hosting.") }
     }
 }

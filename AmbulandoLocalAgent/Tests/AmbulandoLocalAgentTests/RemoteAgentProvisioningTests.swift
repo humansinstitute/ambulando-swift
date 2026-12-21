@@ -232,3 +232,22 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         await registry.shutdownAll()
     }
 }
+
+extension RemoteAgentProvisioningTests {
+    func testRemoteWorkingFolderPolicyRejectsEscapeAndReplacement() throws {
+        let root = URL(fileURLWithPath: canonicalFilesystemPath(try tempDir("policy").path))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        func launch(_ path: String) -> RemoteLaunch {
+            RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: "Private test",
+                         workingFolder: path, paths: [path])
+        }
+        try launch(folder.path).validate(root: root.path)
+        XCTAssertThrowsError(try launch(root.path).validate(root: root.path))
+        XCTAssertThrowsError(try launch(folder.path + "/..").validate(root: root.path))
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: root.deletingLastPathComponent())
+        XCTAssertThrowsError(try launch(folder.path).validate(root: root.path))
+    }
+}

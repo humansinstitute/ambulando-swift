@@ -119,6 +119,7 @@ public actor CLISDKAdapter {
     public func run(
         jobId: String,
         kind: BYOCLIKind,
+        remoteInternet: Bool? = nil,
         approveAll: Bool = false,
         executableOverride: String?,
         prompt: String,
@@ -198,6 +199,17 @@ public actor CLISDKAdapter {
             }
         }
 
+        let privateInput = remoteInternet != nil
+        var arguments = args
+        if privateInput {
+            guard kind == .codex || kind == .claudeCode, arguments.suffix(2) == ["--", prompt] else {
+                throw LocalAgentError.message("This CLI does not support private input.")
+            }
+            arguments.removeLast(2)
+            if kind == .codex { arguments.append("-") }
+            writeRoots = (writeRoots ?? []) + readWriteFolders
+        }
+
         let cliHome = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("ambulando-cli-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: cliHome, withIntermediateDirectories: false,
@@ -208,7 +220,8 @@ public actor CLISDKAdapter {
         // Preserve broad CLI execution & CLI's own auth, while protecting Keychain files/human vault and read-only folders.
         func policy(trustedClaude: Bool) -> String {
             MinimalKernelPolicy.seatbeltProfile(
-                internetAllowed: true,
+                internetAllowed: remoteInternet ?? true,
+                remoteReadRoots: privateInput ? readOnlyFolders + readWriteFolders + [home + "/." + (kind == .codex ? "codex" : "claude"), canonicalFilesystemPath(executable)] : nil,
                 readOnlyFolders: protected,
                 hostPrivateRoot: hostPrivateRoot.path,
                 writeRoots: writeRoots,
@@ -283,7 +296,7 @@ public actor CLISDKAdapter {
         try Task.checkCancellation()
         let proc = try ManagedProcess.launch(
             executable: "/usr/bin/sandbox-exec",
-            arguments: ["-p", profile, target ?? executable] + args,
+            arguments: ["-p", profile, target ?? executable] + arguments,
             environment: env,
             directory: canonicalFilesystemPath(workDir)
         )
@@ -292,6 +305,12 @@ public actor CLISDKAdapter {
         if kind == .antigravity {
             acp = AntigravityTurn(process: proc, directory: canonicalFilesystemPath(workDir), prompt: prompt, approveAll: approveAll)
         } else {
+            if privateInput && !proc.send(prompt, bounded: true) {
+                proc.closeInput()
+                _ = await proc.terminate()
+                activeProcess = nil
+                throw LocalAgentError.message("Could not deliver private input.")
+            }
             // Codex reads supplemental stdin even with an argv prompt.
             proc.closeInput()
             routineActivity?(.promptSent, nil)

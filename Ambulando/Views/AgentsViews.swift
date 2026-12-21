@@ -25,6 +25,21 @@ struct AgentsView: View {
     @State private var tab = MacAgentTab.overview
     @State private var filter = AgentFilter.all
     #endif
+    @State private var reviewing = false
+
+    @ViewBuilder private var reviewButton: some View {
+        if model.isUnlocked, let scope = model.selectedWorkspaceBoundary, scope.workspaceId == workspace.id,
+           workspace.ownerNpub == scope.signerNpub,
+           let runtime = model.workspaceEntries.first(where: { $0.boundary == scope && $0.enabled })?.runtime,
+           let typed = runtime.typedInbox {
+            Button("Agent approvals") { reviewing = true }
+                .sheet(isPresented: $reviewing) {
+                    RemoteReviewSheet(scope: scope, typed: typed, store: runtime.store, label: workspace.label)
+                        .id(scope.id)
+                }
+        }
+    }
+
     @State private var showingSetup = false
     @State private var grantPending: String?
     @State private var grantProblem: String?
@@ -48,6 +63,7 @@ struct AgentsView: View {
         let stale = value.activity.filter { AgentLiveness.phase($0, now: now) == .stopped }
         let recent = value.activity.filter(\.isTerminal)
         List {
+            reviewButton
             Section("Agents in this workspace") {
                 if value.agents.isEmpty {
                     Text(snapshot.loaded ? "No agents are installed in this workspace." : "Loading…").font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
@@ -434,6 +450,7 @@ extension AgentsView {
                 }.pickerStyle(.menu).fixedSize().accessibilityIdentifier("agents.filter")
                 TextField("Find agent", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
                     .accessibilityIdentifier("agents.search")
+                reviewButton
                 MacExecutionButton()
                 MacCreateAgentButton { id in
                     query = ""
@@ -625,3 +642,103 @@ extension AgentsView {
     }
 }
 #endif
+
+private struct RemoteReviewSheet: View {
+    let scope: WorkspaceBoundary
+    let typed: TypedInboxRuntime
+    let store: LocalStore
+    let label: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var reviews = [RemoteReview]()
+    @State private var problem: String?
+    @State private var busy = false
+    @State private var feedback = [String: String]()
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text(label).font(.headline)
+                Spacer()
+                Button("Refresh") { Task { await refresh() } }.disabled(busy)
+                Button("Done") { dismiss() }
+            }
+            if busy { ProgressView() }
+            if let problem { Text(problem) }
+            if reviews.isEmpty && !busy && problem == nil { Text("No agent proposals.") }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(reviews) { review in
+                        card(review)
+                        Divider()
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding()
+        #if os(macOS)
+        .frame(minWidth: 510, minHeight: 480)
+        #endif
+        .privacySensitive()
+        .task { await refresh() }
+    }
+
+    private func card(_ review: RemoteReview) -> some View {
+        let s = review.settings
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: s.name).font(.headline)
+            Text("Revision \(review.revision) · \(review.action.rawValue)")
+            Text("Agent \(review.agent)\nProposed by \(review.proposer)\nMachine \(review.target)")
+            Text("Harness \(s.harness.rawValue) · Model \(s.modelId)\nInternet \(s.internet.rawValue)")
+            Text("Working folder \(review.workingFolder)")
+            ForEach(s.folders, id: \.path) { folder in Text("\(folder.mode.rawValue) · \(folder.path)") }
+            Text("Additional instructors")
+            if s.instructors.isEmpty { Text("None") }
+            ForEach(s.instructors, id: \.self) { Text(verbatim: $0) }
+            Text("Instructions").bold()
+            Text(verbatim: review.instructions).fixedSize(horizontal: false, vertical: true)
+            if !review.reason.isEmpty { Text(verbatim: review.reason) }
+            if review.action == .propose {
+                TextField("Changes needed", text: Binding(get: { feedback[review.id] ?? "" }, set: { feedback[review.id] = $0 }))
+                HStack {
+                    Button("Approve") { decide(review, .approve) }
+                    Button("Reject", role: .destructive) { decide(review, .reject) }
+                    Button("Request changes") { decide(review, .requestChanges) }
+                        .disabled(feedback[review.id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } else if review.action == .approve {
+                Text("Waiting for the target machine.")
+                Button("Revoke approval") { decide(review, .revoke) }
+            }
+        }.disabled(busy)
+    }
+
+    private func service() async throws -> RemoteReviewStore {
+        guard let owner = try await store.reader.members(workspaceId: scope.workspaceId)
+            .first(where: { $0.npub == scope.signerNpub }) else { throw FreshCoreError("owner_unavailable") }
+        return try typed.remoteReviews(owner: owner.actorId.lowercased())
+    }
+
+    private func decide(_ review: RemoteReview, _ action: RemoteReview.Action) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            var failed = false
+            do {
+                try await service().send(review, action, reason: action == .requestChanges ? feedback[review.id] ?? "" : "")
+            } catch { failed = true }
+            await refresh()
+            if failed { problem = "Decision unconfirmed. Check the current revision before trying again." }
+        }
+    }
+
+    private func refresh() async {
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do { reviews = try await service().read() }
+        catch {
+            reviews = []
+            problem = "Approvals unavailable. Check connectivity and workspace storage support."
+        }
+    }
+}

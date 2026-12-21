@@ -175,7 +175,7 @@ public actor LocalAgentRegistry {
                 records[index].baseFolder = home.path
                 try persist()
             }
-            await engine.useHome(home)
+            await engine.useHome(home, claim: record.remote?.claim)
             engines[record.id] = engine
             await engine.boot(installSystemObservers: installSystemObservers, sweepOrphans: false)
             if swept > 0 { engine.db.log("warn", category: "recovery", "Swept \(swept) orphaned child process(es) on host boot.") }
@@ -300,7 +300,7 @@ public actor LocalAgentRegistry {
     /// Everything from the duplicate checks to `persist()` stays synchronous, so concurrent requests for the same definition
     /// or slug cannot both pass the checks inside this actor.
     func create(name: String, baseFolder: String? = nil, claudeToken: String? = nil,
-                remote: RemoteAgentBinding?) async throws -> LocalAgentSummary {
+                remote: RemoteAgentBinding?, launch: RemoteLaunch? = nil) async throws -> LocalAgentSummary {
         let token = try claudeToken.map(ClaudeSubscription.validated)
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 60 else { throw LocalAgentError.message("Agent name must be 1 to 60 characters.") }
@@ -323,6 +323,10 @@ public actor LocalAgentRegistry {
         // Configure the new engine before publishing it. Keep this synchronous until
         // persist succeeds so another request cannot race the slug and folder checks.
         do {
+            if let launch {
+                try secretStore.insert(service: RemoteLaunch.service, account: "remote-launch-" + engine.identity.publicKeyHex,
+                                       data: JSONEncoder().encode(launch))
+            }
             try engine.db.setFolderGrants([FolderGrant(path: home.path, mode: .readWrite)])
             if let token {
                 var config = ProviderConfiguration.managedDefault.switching(to: .byoCLISDK)
@@ -339,7 +343,7 @@ public actor LocalAgentRegistry {
             throw error
         }
         engines[record.id] = engine
-        await engine.useHome(home)
+        await engine.useHome(home, claim: record.remote?.claim)
         await engine.boot(installSystemObservers: observersInstalled, sweepOrphans: false)
         guard let row = try await list().first(where: { $0.id == record.id }) else {
             throw LocalAgentError.message("Agent removed during setup.")

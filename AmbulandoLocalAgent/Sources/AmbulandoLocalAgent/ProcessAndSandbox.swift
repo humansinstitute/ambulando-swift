@@ -418,6 +418,7 @@ public enum MinimalKernelPolicy {
 
     public static func seatbeltProfile(
         internetAllowed: Bool,
+        remoteReadRoots: [String]? = nil,
         readOnlyFolders: [String],
         hostPrivateRoot: String,
         writeRoots: [String]? = nil,
@@ -429,6 +430,13 @@ public enum MinimalKernelPolicy {
             "(version 1)",
             "(allow default)",
         ]
+
+        if let remoteReadRoots {
+            lines.append("(deny file-read-data (subpath \(quote(realHome))))")
+            for path in remoteReadRoots {
+                lines.append("(allow file-read-data (subpath \(quote(path))))")
+            }
+        }
 
         // When replacing a CLI's own workspace sandbox, constrain writes here first.
         // The protected-path and read-only denials below always take precedence.
