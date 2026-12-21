@@ -106,14 +106,28 @@ struct BrowserView: View {
                 .accessibilityIdentifier("browser.return")
                 Button { browser.selected?.webView.goBack() } label: { Image(systemName: "chevron.left").barTarget() }
                     .disabled(!(browser.selected?.canGoBack ?? false)).accessibilityLabel("Back").accessibilityIdentifier("browser.back")
+                #if os(macOS)
+                if let tab = browser.selected, tab.canGoForward {
+                    Button { tab.webView.goForward() } label: { Image(systemName: "chevron.right").barTarget() }
+                        .accessibilityLabel("Forward").accessibilityIdentifier("browser.forward")
+                }
+                #else
                 Button { browser.selected?.webView.goForward() } label: { Image(systemName: "chevron.right").barTarget() }
                     .disabled(!(browser.selected?.canGoForward ?? false)).accessibilityLabel("Forward").accessibilityIdentifier("browser.forward")
+                #endif
             }
             addressField
             if editing {
                 Button("Cancel") { editing = false }.font(.amb(.subheadline)).padding(.leading, 8).frame(minHeight: 44)
                     .accessibilityIdentifier("browser.address.cancel")
             } else {
+                #if os(macOS)
+                if let tab = browser.selected, tab.privateViewer == nil, !tab.isBlank, let url = tab.url {
+                    Button { browser.reload(url, in: tab) } label: { Image(systemName: "arrow.clockwise").barTarget() }
+                        .accessibilityLabel("Refresh page").help("Refresh page")
+                        .accessibilityIdentifier("browser.refresh")
+                }
+                #endif
                 Button { browser.showingTabs = true } label: {
                     Text("\(browser.tabs.count)").font(.amb(.caption).weight(.bold)).frame(minWidth: 20, minHeight: 20)
                         .overlay(RoundedRectangle(cornerRadius: 5).stroke(Amb.foreground, lineWidth: 1.5))
@@ -379,97 +393,138 @@ struct NostrApprovalSheet: View {
     private var host: String { URL(string: prompt.context.origin)?.host ?? prompt.context.origin }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label(host, systemImage: "lock.fill").font(.amb(.title3).weight(.semibold)).foregroundStyle(Amb.foreground)
-                            .accessibilityIdentifier("nostr.origin")
-                        Text(prompt.context.origin.hasPrefix("local://") ? "Verified local installation" : prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
-                        if let installation, !installation.isEmpty { Text(verbatim: installation).font(.caption) }
-                        Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.foreground)
-                    }
-                    .padding(.vertical, 4)
+        #if os(macOS)
+        VStack(spacing: 0) {
+            Text(navigationTitle).font(.title2.bold())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).padding(.top, 20)
+            review.formStyle(.grouped)
+            Divider()
+            HStack(spacing: 12) {
+                Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("nostr.deny")
+                Spacer()
+                if !prompt.context.origin.hasPrefix("local://") {
+                    Button("Always allow for this site") { decide(.allow(remember: true)) }
+                        .accessibilityIdentifier("nostr.alwaysAllow")
                 }
-                if case .sign(let event) = prompt.kind {
-                    Section("What will be signed") {
-                        LabeledContent("Kind", value: "\(event.kind) · \(Self.kindName(event.kind))")
-                        LabeledContent("Time", value: Date(timeIntervalSince1970: TimeInterval(event.createdAt)).formatted(date: .abbreviated, time: .standard))
-                        if event.content.isEmpty {
-                            Text("No content").foregroundStyle(Amb.mutedForeground)
-                        } else {
-                            ScrollView {
-                                #if os(macOS)
-                                Text(verbatim: event.content).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                                #else
-                                Text(String(event.content.prefix(4000)) + (event.content.count > 4000 ? "…" : ""))
-                                    .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                                #endif
-                            }
-                                .frame(maxHeight: 180)
-                                .accessibilityIdentifier("nostr.content")
-                        }
-                    }
-                    if !event.tags.isEmpty {
-                        Section("Tags (\(event.tags.count))") {
-                            ScrollView {
-                                Text(verbatim: String(reflecting: event.tags))
-                                    .font(.amb(.caption, design: .monospaced)).lineLimit(nil)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                            }.frame(maxHeight: 150)
-                        }
-                    }
-                }
-                if let detail = cipherDetail {
-                    Section(detail.title) {
-                        LabeledContent("With", value: detail.isSelf ? "Your own key (private data)" : shortNpub(NostrKeys.npub(publicKeyHex: detail.peer) ?? detail.peer))
-                        LabeledContent("Size", value: "\(detail.bytes) bytes")
-                    }
-                }
-                if let npub = prompt.npub {
-                    Section("Your key") { Text(shortNpub(npub)).font(.amb(.footnote, design: .monospaced)) }
-                }
-                Section {
-                    Button("Allow once") { decide(.allow(remember: false)) }
-                        .accessibilityIdentifier("nostr.allow")
-                    if !prompt.context.origin.hasPrefix("local://") {
-                        Button("Always allow for this site") { decide(.allow(remember: true)) }
-                            .accessibilityIdentifier("nostr.alwaysAllow")
-                    }
-                    #if os(macOS)
-                    if prompt.context.origin.hasPrefix("local://") {
-                        Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
-                            .accessibilityIdentifier("nostr.allowType")
-                        Text("Allow all key requests for this app")
-                        HStack {
-                            Button("60 minutes") { decide(.allowAll(.hour)) }
-                                .accessibilityIdentifier("nostr.allowHour")
-                            Button("24 hours") { decide(.allowAll(.day)) }
-                                .accessibilityIdentifier("nostr.allowDay")
-                            Button("1 week") { decide(.allowAll(.week)) }
-                                .accessibilityIdentifier("nostr.allowWeek")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    #else
-                    if prompt.context.origin.hasPrefix("local://") {
-                        Button("Allow key requests for this launch (up to 60 minutes)") { decide(.allowAll(.hour)) }
-                    }
-                    #endif
-                    Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
-                        .accessibilityIdentifier("nostr.deny")
-                } footer: {
-                    Text(permissionExplanation)
-                }
+                Button("Allow once") { decide(.allow(remember: false)) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("nostr.allow")
             }
-            .navigationTitle(navigationTitle)
-            .inlineTitle()
-
+            .padding(20)
+        }
+        .macSheetSize(minWidth: 500, idealWidth: 580, minHeight: 500, idealHeight: 640)
+        #else
+        NavigationStack {
+            review.navigationTitle(navigationTitle).inlineTitle()
         }
         .presentationDetents([.medium, .large])
-        .macSheetSize(minWidth: 480, idealWidth: 580, minHeight: 500, idealHeight: 640)
+        #endif
+    }
+
+    private var review: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    #if os(macOS)
+                    Label(host, systemImage: "lock.fill").font(.headline)
+                        .accessibilityIdentifier("nostr.origin")
+                    Text(verbatim: prompt.context.origin.hasPrefix("local://") ? "Verified local installation" : prompt.context.origin).font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary).textSelection(.enabled)
+                    if let installation, !installation.isEmpty { Text(verbatim: installation) }
+                    Text("This site " + summary).padding(.top, 4)
+                    #else
+                    Label(host, systemImage: "lock.fill").font(.amb(.title3).weight(.semibold)).foregroundStyle(Amb.foreground)
+                        .accessibilityIdentifier("nostr.origin")
+                    Text(prompt.context.origin.hasPrefix("local://") ? "Verified local installation" : prompt.context.origin).font(.amb(.caption, design: .monospaced)).foregroundStyle(Amb.mutedForeground)
+                    if let installation, !installation.isEmpty { Text(verbatim: installation).font(.caption) }
+                    Text(summary).font(.amb(.subheadline)).foregroundStyle(Amb.foreground)
+                    #endif
+                }
+                #if os(macOS)
+                .fixedSize(horizontal: false, vertical: true)
+                #endif
+                .padding(.vertical, 4)
+            }
+            if case .sign(let event) = prompt.kind {
+                Section("What will be signed") {
+                    LabeledContent("Kind", value: "\(event.kind) · \(Self.kindName(event.kind))")
+                    LabeledContent("Time", value: Date(timeIntervalSince1970: TimeInterval(event.createdAt)).formatted(date: .abbreviated, time: .standard))
+                    if event.content.isEmpty {
+                        Text("No content").foregroundStyle(Amb.mutedForeground)
+                    } else {
+                        ScrollView {
+                            #if os(macOS)
+                            Text(verbatim: event.content).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                            #else
+                            Text(String(event.content.prefix(4000)) + (event.content.count > 4000 ? "…" : ""))
+                                .font(.amb(.footnote, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                            #endif
+                        }
+                            .frame(maxHeight: 180)
+                            .accessibilityIdentifier("nostr.content")
+                    }
+                }
+                if !event.tags.isEmpty {
+                    Section("Tags (\(event.tags.count))") {
+                        ScrollView {
+                            Text(verbatim: String(reflecting: event.tags))
+                                .font(.amb(.caption, design: .monospaced)).lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                        }.frame(maxHeight: 150)
+                    }
+                }
+            }
+            if let detail = cipherDetail {
+                Section(detail.title) {
+                    LabeledContent("With", value: detail.isSelf ? "Your own key (private data)" : shortNpub(NostrKeys.npub(publicKeyHex: detail.peer) ?? detail.peer))
+                    LabeledContent("Size", value: "\(detail.bytes) bytes")
+                }
+            }
+            if let npub = prompt.npub {
+                Section("Your key") { Text(shortNpub(npub)).font(.amb(.footnote, design: .monospaced)) }
+            }
+            #if os(macOS)
+            Section("Access") {
+                Text(permissionExplanation).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if prompt.context.origin.hasPrefix("local://") {
+                    Button("Allow all \(operation) until revoked") { decide(.allow(remember: true)) }
+                        .accessibilityIdentifier("nostr.allowType")
+                    Text("Allow all key requests for this app")
+                    HStack {
+                        Button("60 minutes") { decide(.allowAll(.hour)) }
+                            .accessibilityIdentifier("nostr.allowHour")
+                        Button("24 hours") { decide(.allowAll(.day)) }
+                            .accessibilityIdentifier("nostr.allowDay")
+                        Button("1 week") { decide(.allowAll(.week)) }
+                            .accessibilityIdentifier("nostr.allowWeek")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            #else
+            Section {
+                Button("Allow once") { decide(.allow(remember: false)) }
+                    .accessibilityIdentifier("nostr.allow")
+                if !prompt.context.origin.hasPrefix("local://") {
+                    Button("Always allow for this site") { decide(.allow(remember: true)) }
+                        .accessibilityIdentifier("nostr.alwaysAllow")
+                }
+                if prompt.context.origin.hasPrefix("local://") {
+                    Button("Allow key requests for this launch (up to 60 minutes)") { decide(.allowAll(.hour)) }
+                }
+                Button("Deny", role: .cancel) { decide(.deny(remember: false)) }
+                    .accessibilityIdentifier("nostr.deny")
+            } footer: {
+                Text(permissionExplanation)
+            }
+            #endif
+        }
     }
 
     private var permissionExplanation: String {

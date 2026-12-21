@@ -388,6 +388,10 @@ codesign -d --entitlements - --xml /Applications/Ambulando.app/Contents/Helpers/
   content and remain visible on record screens. Chat is optional from Mac build 114 (Settings → Sections → Show Chat, initially off). The window toolbar has sync status, Search, Browser and Settings.
 - The in-app browser (with `window.nostr`) is its own window; **Back to Ambulando** or closing it ends the browsing
   presentation, and websites can then no longer ask for signatures.
+- From Mac build 406, **Refresh page** beside the address reloads the active web tab. Blank tabs and installed
+  sites omit it. Forward appears when available. The browser menu still offers Stop loading.
+  Nostr requests show the site, origin and permission scope in a scrollable review. Deny and Allow once stay
+  visible. Always allow for this site remembers the displayed scope for that origin and account.
 - **Refresh data** (build 99) is available beside the sections, in an open conversation, in the browser bar and from
   Account or ⌘R. It updates the selected workspace and current view while keeping navigation, unsent replies,
   pending attachments and document edits. A spinner indicates work; the result icon explains completion or failure.

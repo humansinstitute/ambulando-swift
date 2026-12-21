@@ -5,6 +5,49 @@ import AmbulandoCore
 
 /// Real WKWebView bridge regression. Run only in the isolated Test bundle; no real keys, relay or user data.
 extension MacThreadRegression {
+    private static func browserConsentCheck(_ model: AppModel, store: LocalStore, identity: IdentityService) async throws {
+        let browser = model.browser
+        await browser.configure(store: store, signer: { identity }, locked: false)
+        defer { browser.closeAll(); browser.samplePage = nil }
+        browser.open(nil)
+        guard let blank = browser.selected else { throw Failure(description: "blank tab") }
+        for _ in 0..<80 where blank.webView.window == nil { try await Task.sleep(for: .milliseconds(100)) }
+        guard let window = blank.webView.window else { throw Failure(description: "browser window") }
+        await settle()
+        try require(find(window, "browser.refresh") == nil, "blank tab hides refresh")
+        let url = URL(string: "https://review.sample.invalid:8443/")!
+        browser.samplePage = (url, "<title>First</title>")
+        browser.open(url)
+        guard let tab = browser.selected else { throw Failure(description: "web tab") }
+        for _ in 0..<80 where tab.webView.title != "First" { try await Task.sleep(for: .milliseconds(100)) }
+        await settle()
+        browser.samplePage = (url, "<title>Refreshed</title>")
+        try press(window, "browser.refresh")
+        for _ in 0..<80 where tab.webView.title != "Refreshed" { try await Task.sleep(for: .milliseconds(100)) }
+        try require(tab.webView.title == "Refreshed" && blank.isBlank && browser.selected === tab, "reload active tab")
+        for allow in [false, true] {
+            _ = try await tab.webView.evaluateJavaScript("""
+            window.result = null;
+            window.nostr.signEvent({kind:1, tags:[['t','fixture']], content:'x'.repeat(4100)+'end-marker'})
+                .then(e => window.result = e.sig).catch(() => window.result = 'denied'); true
+            """)
+            for _ in 0..<80 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(50)) }
+            await settle()
+            guard let sheet = window.attachedSheet else { throw Failure(description: "signer sheet") }
+            try require(containsText(sheet, "review.sample.invalid:8443") && containsText(sheet, "end-marker"), "origin and full event")
+            for id in ["nostr.deny", "nostr.alwaysAllow", "nostr.allow"] {
+                guard let control = find(sheet, id), sheet.frame.contains(frame(of: control)) else {
+                    throw Failure(description: "visible decision " + id)
+                }
+            }
+            try press(sheet, allow ? "nostr.allow" : "nostr.deny")
+            await settle()
+            let result = try await tab.webView.evaluateJavaScript("window.result") as? String
+            try require(allow ? result?.count == 128 : result == "denied", "signer response")
+        }
+        print("PASS browser refresh, signer layout, deny and allow once")
+    }
+
     static func nip44Check(model: AppModel) async throws {
         try require(Bundle.main.bundleIdentifier == "studio.otherstuff.ambulando.mac.test", "NIP44 check requires isolated Test bundle")
         guard let store = model.store else { throw Failure(description: "No fixture store") }
@@ -14,6 +57,7 @@ extension MacThreadRegression {
         let identity = IdentityService(vaultURL: directory.appendingPathComponent("vault.json"), secrets: MacRegressionVaultStore())
         try await identity.importIdentity(nsec: Bech32.encode(hrp: "nsec", data: Data(repeating: 0x43, count: 32)), pin: "123456")
         let own = try await identity.publicKeyHex()
+        try await browserConsentCheck(model, store: store, identity: identity)
         let initial = "[[\"g\",\"wss://test.invalid\"]]"
         let payload = try await identity.nip44(.encrypt(peer: own, plaintext: initial), expectedPublicKey: own)
         let fixture = try await identity.sign(NostrEventTemplate(kind: 10318, tags: [], content: payload))
