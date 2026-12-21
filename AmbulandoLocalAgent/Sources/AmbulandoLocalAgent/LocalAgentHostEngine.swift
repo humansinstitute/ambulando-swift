@@ -1883,7 +1883,13 @@ extension LocalAgentHostEngine {
             } catch {
                 bridgeLease1?.close()
                 if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    var failure = RoutineStepFailure.classify(error, step: stepKey)
+                    if let read = try? await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey), read.found {
+                        failure.partialData = read.data
+                        failure.stepDataRef = read.ref
+                    }
                     try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                    throw failure
                 }
                 throw error
             }
@@ -1970,6 +1976,14 @@ extension LocalAgentHostEngine {
 
                 if expectedData.effectiveRepairAttempts >= 1,
                    let stepDataClient, let occurrence, let stepKey {
+                    // The general SDK runner needs network and writable provider state.
+                    // Never fall back to it for a repair. Only the injected runner is isolated.
+                    guard cliStepRunner != nil else {
+                        throw RoutineStepFailure(step: stepKey, code: "repair_unavailable",
+                            message: "Validation failed. An isolated repair runner is unavailable.",
+                            fatalAuthority: false, partial: parsed1.result, partialData: savedRecord?.data,
+                            stepDataRef: savedRecord?.ref, validationErrors: errors1)
+                    }
                     let repairAttempt = try await stepDataClient.openAttempt(
                         occurrence: occurrence, stepKey: stepKey, agentNpub: identity.npub,
                         upstreamSteps: upstreamSteps, repairOnly: true
@@ -1989,14 +2003,14 @@ extension LocalAgentHostEngine {
                         output2 = try await runCLITurn(promptText: fullRepairPrompt, writeFolders: [], lease: repairLease)
                     } catch {
                         repairLease?.close()
+                        let latest = try? await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
                         try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
-                        throw RoutineStepFailure(
-                            step: stepKey, code: "validation_failed",
-                            message: "Step data repair failed: \(errors1.map(\.message).joined(separator: "; "))",
-                            fatalAuthority: false, partial: parsed1.result,
-                            partialData: savedRecord?.found == true ? savedRecord?.data : nil,
-                            stepDataRef: savedRecord?.ref, validationErrors: errors1, repairAttempted: true
-                        )
+                        var failure = RoutineStepFailure.classify(error, step: stepKey)
+                        failure.partial = failure.partial ?? parsed1.result
+                        failure.partialData = latest?.found == true ? latest?.data : savedRecord?.data
+                        failure.stepDataRef = latest?.ref ?? savedRecord?.ref
+                        failure.repairAttempted = true
+                        throw failure
                     }
                     repairLease?.close()
                     guard try verifyUnchanged() else {
@@ -2012,7 +2026,13 @@ extension LocalAgentHostEngine {
                         return combineResult(prose: parsed1, saved: saved2, repairAttempted: true)
                     }
                     try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
-                    let finalErrors = errors2.isEmpty ? errors1 : errors2
+                    if output2.status != "completed" {
+                        let code = output2.exitCode == 0 ? "cli_failed" : "cli_exit_\(output2.exitCode)"
+                        throw RoutineStepFailure(step: stepKey, code: code, message: "Repair CLI failed.",
+                            fatalAuthority: false, partial: parsed1.result, partialData: saved2.data,
+                            stepDataRef: saved2.ref, validationErrors: errors2, repairAttempted: true)
+                    }
+                    let finalErrors = errors2
                     let msg = "Saved step data failed validation after repair: " + finalErrors.map { "\($0.path): \($0.message)" }.joined(separator: "; ")
                     throw RoutineStepFailure(
                         step: stepKey, code: "validation_failed", message: String(msg.prefix(1000)),

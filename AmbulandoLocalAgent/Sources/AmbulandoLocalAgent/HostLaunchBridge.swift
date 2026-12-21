@@ -74,7 +74,7 @@ public struct HostBridgeContext: Codable, Sendable, Equatable {
 public final class HostLaunchBridge: @unchecked Sendable {
     public static let shared = HostLaunchBridge()
     public static let version = 1
-    static let maxFrame = 524_288
+    static let maxFrame = 1_048_576
 
     /// The agent identity and the helper's own signing policy for the job's binding.
     public struct Signer: Sendable {
@@ -319,6 +319,43 @@ public final class HostLaunchBridge: @unchecked Sendable {
         }
     }
 
+    static func permitsStepBody(_ bytes: Data, context: HostBridgeContext) -> Bool {
+        guard bytes.first == 123, bytes.last == 125, !bytes.contains(0),
+              String(data: bytes, encoding: .utf8) != nil,
+              let body = try? JSONSerialization.jsonObject(with: bytes) as? RoutineObject,
+              let attempt = context.attempt_id, let occurrence = context.occurrence_id,
+              let routine = context.routine_id, let channel = context.channel_id,
+              let current = context.step_key,
+              body["attempt_id"] as? String == attempt, body["occurrence_id"] as? String == occurrence,
+              body["subject_id"] as? String == routine, body["channel_id"] as? String == channel
+        else { return false }
+
+        // Count top-level members before trusting a dictionary that collapses duplicate keys.
+        var depth = 0, members = 0
+        var quoted = false, escaped = false
+        for byte in bytes {
+            if escaped { escaped = false; continue }
+            if quoted && byte == 92 { escaped = true; continue }
+            if byte == 34 { quoted.toggle(); continue }
+            if quoted { continue }
+            switch byte {
+            case 123, 91: depth += 1
+            case 125, 93: depth -= 1
+            case 58 where depth == 1: members += 1
+            default: break
+            }
+        }
+        guard members == body.count else { return false }
+        let key = body["step_key"] as? String
+        switch body["action"] as? String {
+        case "write": return key == current && body["data"] != nil
+        case "read":
+            return key == current || (context.repair_only != true && (context.upstream_steps ?? []).contains(key ?? ""))
+        case "list": return context.repair_only != true
+        default: return false
+        }
+    }
+
     private func signNIP98(_ session: Session, _ request: [String: Any], token: String) -> [String: Any] {
         guard let signer = session.sign, let origin = session.context.origin, let workspace = session.context.workspace_id
         else { return Self.failure("no_workspace_binding", "This job has no workspace binding.") }
@@ -355,12 +392,18 @@ public final class HostLaunchBridge: @unchecked Sendable {
         }
         do {
             var policy = signer.policy
-            if session.context.job_kind == "routine", session.context.attempt_id != nil, let app = session.context.app_npub {
-                policy.routineApp = app
-                policy.allowsRoutineStepData = true
-                if session.context.repair_only == true {
-                    policy.routineRepairOnly = true
-                }
+            policy.routineApp = nil
+            policy.stepDataApp = nil
+            let context = session.context
+            policy.routineRepairOnly = context.repair_only == true
+            if policy.routineRepairOnly || url.path.hasPrefix(v5Prefix) {
+                guard context.job_kind == "routine", let app = context.app_npub,
+                      method == "POST", raw == "\(bound)/api/v5/workspaces/\(workspace)/apps/\(app)/execution/step-data",
+                      let encoded = request["body_base64"] as? String,
+                      let bytes = Data(base64Encoded: encoded), SHA256Hex.of(bytes) == hash,
+                      Self.permitsStepBody(bytes, context: context)
+                else { return Self.failure("operation_denied", "Expected an attempt-bound step-data request.") }
+                policy.stepDataApp = app
             }
             if request["source_message_id"] != nil || url.path.hasPrefix("/api/v4/storage/") {
                 guard method == "GET", hash == nil, let message = request["source_message_id"] as? String,

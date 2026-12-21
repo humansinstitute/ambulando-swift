@@ -162,6 +162,9 @@ struct RoutineExpectedData: Codable, Sendable, Equatable {
             }
         case "array":
             if let items = obj["items"] { try validateSchemaNode(items, depth: depth + 1) }
+            if case .int(let low) = obj["minItems"], case .int(let high) = obj["maxItems"], low > high {
+                throw RoutineError.invalidDefinition
+            }
             if let minItems = obj["minItems"] {
                 guard case .int(let n) = minItems, n >= 0 else { throw RoutineError.invalidDefinition }
             }
@@ -169,6 +172,9 @@ struct RoutineExpectedData: Codable, Sendable, Equatable {
                 guard case .int(let n) = maxItems, n >= 0 else { throw RoutineError.invalidDefinition }
             }
         case "string":
+            if case .int(let low) = obj["minLength"], case .int(let high) = obj["maxLength"], low > high {
+                throw RoutineError.invalidDefinition
+            }
             if let minLen = obj["minLength"] {
                 guard case .int(let n) = minLen, n >= 0 else { throw RoutineError.invalidDefinition }
             }
@@ -336,10 +342,7 @@ public struct RoutineStepValidationError: Codable, Sendable, Equatable {
 enum RoutineSchemaValidator {
     static func validate(data: Any?, against expected: RoutineExpectedData) throws -> [RoutineStepValidationError] {
         let schema = try expected.effectiveSchema()
-        guard let data, !(data is NSNull) else {
-            if case .object(let obj) = schema, case .string("null") = obj["type"] {
-                return []
-            }
+        guard let data else {
             return [RoutineStepValidationError(
                 path: "$",
                 code: "missing_step_data",
@@ -449,7 +452,7 @@ enum RoutineSchemaValidator {
             if case .array(let req) = spec["required"] {
                 for item in req {
                     guard case .string(let key) = item else { continue }
-                    if obj[key] == nil || obj[key] is NSNull {
+                    if obj[key] == nil {
                         errors.append(.init(path: "\(path).\(key)", code: "required", message: "Missing required field '\(key)'."))
                     }
                 }

@@ -379,6 +379,17 @@ final class RoutineStepDataTests: XCTestCase {
         return dir
     }
 
+    func testRequiredNullAndInvertedBounds() throws {
+        for (kind, suffix) in [("string", "Length"), ("array", "Items")] {
+            XCTAssertThrowsError(try RoutineExpectedData.validateSchemaNode(.object([
+                "type": .string(kind), "min" + suffix: .int(3), "max" + suffix: .int(2)])))
+        }
+        let expected = try RoutineExpectedData.parse(from: ["mode": "advanced", "validate": true,
+            "schema": ["type": "object", "required": ["x"], "properties": ["x": ["type": "null"]]]] as RoutineObject)
+        XCTAssertTrue(try RoutineSchemaValidator.validate(data: ["x": NSNull()], against: expected).isEmpty)
+        XCTAssertEqual(try RoutineSchemaValidator.validate(data: RoutineObject(), against: expected).count, 1)
+    }
+
     func testHostBridgeRepairOnlyRestrictsNonStepDataWrites() throws {
         let root = try shortTempDir("br")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -417,7 +428,39 @@ final class RoutineStepDataTests: XCTestCase {
         lease.attach(pid: getpid())
         let token = try XCTUnwrap(lease.environment["AMBULANDO_HOST_SESSION"])
         let now = Int(Date().timeIntervalSince1970)
-        let bodyHash = SHA256Hex.of(Data("{}".utf8))
+        let body: RoutineObject = ["action": "write", "attempt_id": attemptID, "channel_id": ch,
+            "subject_id": routineID, "occurrence_id": occID, "step_key": "extract_ideas",
+            "expected_revision": 0, "data": ["confidence": 85.1]]
+        let bytes = try JSONSerialization.data(withJSONObject: body)
+        let bodyHash = SHA256Hex.of(bytes)
+        var ordinary = ctx
+        ordinary.repair_only = nil
+        let normal = try XCTUnwrap(bridge.open(context: ordinary, agentId: "a1", agentNpub: identity.npub,
+            sign: .init(identity: identity, policy: policy), authorized: { true }))
+        defer { normal.close() }
+        normal.attach(pid: getpid())
+        let normalToken = try XCTUnwrap(normal.environment["AMBULANDO_HOST_SESSION"])
+        func signs(_ session: String, _ path: String, _ data: Data?, digest: String? = nil) -> Bool {
+            var request: RoutineObject = ["v": 1, "session": session, "op": "sign_nip98",
+                "method": "POST", "url": "https://fixture.invalid/api/v5/workspaces/\(ws)/apps/\(app)/" + path,
+                "body_sha256": digest ?? data.map { SHA256Hex.of($0) } ?? bodyHash, "created_at": now]
+            request["body_base64"] = data?.base64EncodedString()
+            return bridge.respond(to: request, peerUID: geteuid(), peerPID: getpid())["ok"] as? Bool == true
+        }
+        for session in [token, normalToken] {
+            let route = "execution/step-data"
+            XCTAssertTrue(signs(session, route, bytes))
+            XCTAssertFalse(signs(session, "batch", bytes))
+            XCTAssertFalse(signs(session, route, nil))
+            XCTAssertFalse(signs(session, route, bytes, digest: SHA256Hex.of(Data())))
+            for field in ["channel_id", "attempt_id", "occurrence_id", "subject_id", "step_key", "action"] {
+                var changed = body
+                changed[field] = stepId()
+                XCTAssertFalse(signs(session, route, try JSONSerialization.data(withJSONObject: changed)))
+            }
+            let duplicate = Data("{\"action\":\"list\",".utf8) + bytes.dropFirst()
+            XCTAssertFalse(signs(session, route, duplicate))
+        }
 
         // 1. hello exposes routine execution context & repair_only
         let hello = bridge.respond(to: ["v": 1, "session": token, "op": "hello"], peerUID: geteuid(), peerPID: getpid())
@@ -430,6 +473,7 @@ final class RoutineStepDataTests: XCTestCase {
 
         // 2. sign_nip98 ALLOWS POST .../execution/step-data during repair
         let stepDataRes = bridge.respond(to: [
+            "body_base64": bytes.base64EncodedString(),
             "v": 1, "session": token, "op": "sign_nip98",
             "method": "POST",
             "url": "https://fixture.invalid/api/v5/workspaces/\(ws)/apps/\(app)/execution/step-data",
@@ -556,6 +600,22 @@ final class RoutineStepDataTests: XCTestCase {
             transition: { try await ledgerServer.transition($0, $1, $2) }
         )
 
+        let canonical = #"{"confidence":85.1,"score":0.3,"x":1e-7}"#
+        let digestHex = SHA256Hex.of(Data(canonical.utf8))
+        for text in [canonical, canonical + " ", nil] {
+            var reply: RoutineObject = ["found": true, "revision": 1, "attempt_id": stepId(),
+                "attempt_no": 1, "data_sha256": digestHex, "data": ["confidence": 85.1]]
+            reply["data_canonical"] = text
+            let response = try JSONSerialization.data(withJSONObject: reply)
+            let client = RoutineLedger(scope: scope, executorID: ledgerServer.executor,
+                query: { _ in response }, transition: ledger.transition)
+            do {
+                let saved = try await client.readStepData(occurrence: ledgerServer.occurrence, stepKey: "extract_ideas")
+                XCTAssertEqual(text, canonical)
+                XCTAssertEqual(saved.data, Data(canonical.utf8))
+            } catch RoutineError.writeUnconfirmed { XCTAssertNotEqual(text, canonical) }
+        }
+
         let largeNotes = String(repeating: "podcast-transcript-detail-", count: 3200) // ~83 KiB (> 64 KiB!)
         let agent1Turns = LockedCounter()
         let seenRepairWriteFolders = LockedBox<[String]?>(nil)
@@ -674,6 +734,29 @@ final class RoutineStepDataTests: XCTestCase {
         )
 
         let runInputs = Data(#"{"transcript":"02:10 Last Train. 18:40 Night Bakers."}"#.utf8)
+        let failedServer = TwoAgentLedgerServer(scope: scope)
+        let failedDriver = LedgerRoutineDriver(
+            ledger: RoutineLedger(scope: scope, executorID: failedServer.executor,
+                query: { try await failedServer.query($0) },
+                transition: { try await failedServer.transition($0, $1, $2) }),
+            authority: { review },
+            stepAgent: { step, _, _, _, _, _ in
+                let issue = RoutineStepValidationError(path: "$", code: "invalid", message: String(repeating: "x", count: 3000))
+                throw RoutineStepFailure(step: step.key, code: "validation_failed", message: "Invalid data",
+                    fatalAuthority: false, partial: "Initial answer", validationErrors: Array(repeating: issue, count: 500))
+            })
+        do {
+            _ = try await ManualRoutine(pool: AgentCapacityPool(), driver: failedDriver, scope: scope, localDevice: device)
+                .run(edition: editionBytes, occurrence: stepId(), inputs: runInputs)
+            XCTFail("Expected validation failure")
+        } catch let failure as RoutineStepFailure { XCTAssertEqual(failure.code, "validation_failed") }
+        let failedBytes = await failedServer.storedInlineBytes
+        let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(failedBytes)) as? RoutineObject)
+        let failed = try XCTUnwrap((receipt["steps"] as? RoutineObject)?["extract_ideas"] as? RoutineObject)
+        XCTAssertEqual(failed["validation_error_count"] as? Int, 500)
+        XCTAssertEqual(failed["validation_errors_truncated"] as? Bool, true)
+        XCTAssertNil(failed["validation_errors"])
+
         let finalOutputs = try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
             .run(edition: editionBytes, occurrence: stepId(), inputs: runInputs)
 
@@ -690,6 +773,7 @@ final class RoutineStepDataTests: XCTestCase {
         let inlineBytes = try XCTUnwrap(rawInlineBytes)
         let summary = try XCTUnwrap(JSONSerialization.jsonObject(with: inlineBytes) as? RoutineObject)
         XCTAssertLessThanOrEqual(inlineBytes.count, 65_536)
+        XCTAssertNotNil((summary["outputs"] as? RoutineObject)?["ranking"])
         let stepsMap = try XCTUnwrap(summary["steps"] as? RoutineObject)
         let extractSummary = try XCTUnwrap(stepsMap["extract_ideas"] as? RoutineObject)
         XCTAssertEqual(extractSummary["result"] as? String, "I'd record Last Train first. Night Bakers is my second pick.")
@@ -737,6 +821,37 @@ final class RoutineStepDataTests: XCTestCase {
             binding: stepId(), decision: stepId(), edition: stepId(), grant: stepId(),
             snapshot: String(repeating: "1", count: 64), workspaceDevice: true
         )
+
+        for scenario in ["firstThrow", "repairThrow", "repairExit"] {
+            let run = stepId()
+            let counter = LockedCounter()
+            do {
+                _ = try await cliEngine.routineAgent(
+                    "Give confidence", inputs: Data("{}".utf8), binding: binding,
+                    routineScope: scope, stepKey: "score", occurrence: run,
+                    expectedData: expected, stepDataClient: stepServer,
+                    cliStepRunner: { _, _, lease in
+                        let turn = counter.increment()
+                        let token = try XCTUnwrap(lease?.environment["AMBULANDO_HOST_SESSION"])
+                        lease?.attach(pid: getpid())
+                        let hello = bridge.respond(to: ["v": 1, "session": token, "op": "hello"], peerUID: geteuid(), peerPID: getpid())
+                        let attempt = try XCTUnwrap((hello["context"] as? RoutineObject)?["attempt_id"] as? String)
+                        _ = try await stepServer.agentWrite(occurrence: run, stepKey: "score", attemptID: attempt,
+                            agentNpub: cliEngine.identity.npub, expectedRevision: turn - 1,
+                            value: ["confidence": turn == 1 ? 150 : 80])
+                        if scenario == "firstThrow" || (scenario == "repairThrow" && turn == 2) {
+                            throw CancellationError()
+                        }
+                        return CLISDKRunOutput(status: turn == 1 ? "completed" : "failed", text: "Answer", exitCode: turn == 1 ? 0 : 7)
+                    })
+                XCTFail("Expected CLI failure")
+            } catch let failure as RoutineStepFailure {
+                XCTAssertEqual(failure.code, scenario == "repairExit" ? "cli_exit_7" : "cancelled")
+                XCTAssertEqual(failure.stepDataRef?.revision, scenario == "firstThrow" ? 1 : 2)
+                XCTAssertNotNil(failure.partialData)
+                XCTAssertTrue(failure.validationErrors?.isEmpty ?? true)
+            }
+        }
 
         let turns = LockedCounter()
         do {

@@ -57,7 +57,7 @@ A failed check returns `unauthenticated` or `session_expired`.
 
 Each request uses a unix stream socket. Each connection carries one request and one
 response. A frame is a 4-byte big-endian length followed by UTF-8 JSON, with a
-maximum of 512 KiB. Every request includes `"v": 1` and `"session": "<token>"`.
+maximum of 1 MiB. Every request includes `"v": 1` and `"session": "<token>"`.
 Errors use `{"v":1,"ok":false,"code","message"}`.
 
 ## Operations
@@ -68,7 +68,7 @@ Returns `agent {id, npub}`, `device {npub, fingerprint}` or `device_error`, and
 `operations: ["hello","sign_nip98","sign_message"]`. `expires_at` is `null`, because
 the session ends with the job. It also returns a `context` snapshot taken at admission:
 `origin`, `workspace_id`, `app_npub`, `scope_id`, `channel_id`, `thread_id`, `task_id`,
-`trigger_message_id`, `job_id` and `job_kind` (`chat|task|local`).
+`trigger_message_id`, `job_id` and `job_kind` (`chat|task|local|routine`).
 
 Unknown fields are omitted. Only lowercase UUID routing values are passed through.
 A `local` job has no binding, so `sign_*` returns `no_workspace_binding`. Channel,
@@ -76,9 +76,31 @@ thread and task are defaults for replies. They do not limit signing. Explicit
 destinations elsewhere in the session workspace are signed, and NStack decides
 whether they are permitted.
 
+### Routine step data
+
+A Routine attempt also supplies `routine_id`, `version_id`, `occurrence_id`, `step_key`,
+`attempt_id`, `attempt_no`, `upstream_steps` and, for repair, `repair_only`.
+Its only App Data v5 signing route is
+`POST /api/v5/workspaces/{workspace_id}/apps/{app_npub}/execution/step-data`.
+Send `body_base64` as standard Base64 of the exact UTF-8 JSON body. The bridge
+checks the digest, rejects duplicate top-level keys and binds channel, subject,
+occurrence and attempt to the session. A step may write its own data, read its
+own or upstream data and list through its attempt. NStack enforces list visibility.
+The helper retains exclusive control of attempt lifecycle and batch signing.
+
+Repair sessions can only read and write the current step through that route.
+The general CLI providers cannot confine tools to the Ambulando CLI while
+preventing other filesystem and network effects. The executor therefore reports
+`repair_unavailable` and preserves the first answer when isolation is unavailable.
+A prompt or a folder allowlist alone cannot authorize repair.
+
+For a found record the executor verifies `data_sha256` against the UTF-8 bytes of
+`data_canonical` and consumes those bytes. Missing or unverifiable canonical data
+fails the read. Older CLI and server versions require coordinated updates.
+
 ### `sign_nip98`
 
-The request is `{method, url, body_sha256, created_at, source_message_id?}` and the response is
+The request is `{method, url, body_sha256, created_at, source_message_id?, body_base64?}` and the response is
 `{authorization: "Nostr <base64 event>", app_npub}`.
 
 - `method` must be one of GET, POST, PUT, PATCH or DELETE. The URL must be absolute, with no userinfo or fragment.

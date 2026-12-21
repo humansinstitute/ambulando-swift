@@ -158,8 +158,8 @@ public struct AgentSigningPolicy: Sendable {
     /// through the host bridge. Off for the helper's own requests.
     public var allowsCLIRecordSync = false
     /// Occurrence-scoped step data read/write route for an active CLI routine step (`POST .../execution/step-data`).
-    public var allowsRoutineStepData = false
-    /// When true (during a routine data repair attempt), only read-only GETs and `POST .../execution/step-data` are signable.
+    var stepDataApp: String?
+    /// When true (during a routine data repair attempt), only `POST .../execution/step-data` are signable.
     public var routineRepairOnly = false
 
     public init(allowedNStackOrigins: Set<String> = [], allowedWorkspaces: Set<String> = [], allowedRelayOrigin: String? = nil) {
@@ -197,13 +197,13 @@ public struct AgentSigningPolicy: Sendable {
         guard !path.contains(".."), !path.contains("//") else {
             throw LocalAgentError.message("Agent signer denied malformed path.")
         }
-        if allowsRoutineStepData, let app = routineApp, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
+        if let app = stepDataApp, payloadHash != nil, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
            let workspace = allowedWorkspaces.first, isLowercaseUUID(workspace),
            url.query == nil, url.fragment == nil,
            method == "POST", path == "/api/v5/workspaces/\(workspace)/apps/\(app)/execution/step-data" {
             return
         }
-        if routineRepairOnly, method != "GET" {
+        if routineRepairOnly {
             throw LocalAgentError.message("Agent signer denied non-step-data write during routine repair: \(method) \(path)")
         }
         if method == "GET", path == "/api/v4/flightdeck-pg/workspaces" { return }

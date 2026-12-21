@@ -262,7 +262,7 @@ extension RoutineLedger: RoutineStepDataClient {
             "step_key": stepKey,
         ]
         let reply = try await read(.stepData(Data(try routineJSON(reqObj).utf8)))
-        let found = reply["found"] as? Bool ?? false
+        guard let found = reply["found"] as? Bool else { throw RoutineError.writeUnconfirmed }
         let revision = reply["revision"] as? Int ?? 0
         if !found {
             return RoutineStepDataRecord(
@@ -278,14 +278,14 @@ extension RoutineLedger: RoutineStepDataClient {
                 recordedAt: nil
             )
         }
-        guard let rawValue = reply["data"],
+        guard let canonical = reply["data_canonical"] as? String,
               let expectedHash = reply["data_sha256"] as? String,
               let attemptID = reply["attempt_id"] as? String, isLowercaseUUID(attemptID),
               let attemptNo = reply["attempt_no"] as? Int, attemptNo >= 1
         else { throw RoutineError.writeUnconfirmed }
-        let canonical = try routineJSON(rawValue)
         let bytes = Data(canonical.utf8)
-        guard SHA256Hex.of(bytes) == expectedHash else { throw RoutineError.writeUnconfirmed }
+        guard SHA256Hex.of(bytes) == expectedHash,
+              (try? JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)) != nil else { throw RoutineError.writeUnconfirmed }
         return RoutineStepDataRecord(
             found: true,
             revision: revision,
@@ -541,20 +541,6 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             }
         }
         var inline = Data(try routineJSON(fields).utf8)
-        // Drop duplicated mappings before moving any answer out of the
-        // signed envelope. These are transport decisions, never step limits.
-        if inline.count > 65536 {
-            var steps = fields["steps"] as? RoutineObject ?? [:]
-            for key in steps.keys {
-                guard var entry = steps[key] as? RoutineObject else { continue }
-                if entry.removeValue(forKey: "inputs") != nil { entry["inputs_omitted"] = true }
-                steps[key] = entry
-            }
-            fields["steps"] = steps
-            fields["outputs"] = RoutineObject()
-            fields["outputs_omitted"] = true
-            inline = Data(try routineJSON(fields).utf8)
-        }
         if inline.count > 65536 {
             // Structured data already persisted durably in NStack (`execution/step-data`)
             // can be omitted from the 64 KiB completion summary without losing it.
@@ -574,6 +560,32 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 inline = Data(try routineJSON(fields).utf8)
                 if inline.count <= 65536 { break }
             }
+        }
+        // Drop duplicated mappings before moving any answer out of the
+        // signed envelope. These are transport decisions, never step limits.
+        if inline.count > 65536 {
+            var steps = fields["steps"] as? RoutineObject ?? [:]
+            for key in steps.keys {
+                guard var entry = steps[key] as? RoutineObject else { continue }
+                if entry.removeValue(forKey: "inputs") != nil { entry["inputs_omitted"] = true }
+                steps[key] = entry
+            }
+            fields["steps"] = steps
+            inline = Data(try routineJSON(fields).utf8)
+        }
+        if inline.count > 65536 {
+            fields["outputs"] = RoutineObject()
+            fields["outputs_omitted"] = true
+            inline = Data(try routineJSON(fields).utf8)
+        }
+        if inline.count > 65536, let failed = fields["failed_step"] as? String,
+           var steps = fields["steps"] as? RoutineObject, var entry = steps[failed] as? RoutineObject {
+            if entry.removeValue(forKey: "validation_errors") != nil { entry["validation_errors_truncated"] = true }
+            entry["result"] = nil
+            entry["details_omitted"] = true
+            steps[failed] = entry
+            fields["steps"] = steps
+            inline = Data(try routineJSON(fields).utf8)
         }
         if inline.count > 65536 {
             guard answers != nil else { throw RoutineError.writeUnconfirmed }
@@ -681,7 +693,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             }
             var failedEntry: RoutineObject = [
                 "state": "failed",
-                "error": failure.message,
+                "error": String(decoding: failure.message.utf8.prefix(2000), as: UTF8.self),
                 "error_code": failure.code,
             ]
             if let partial = failure.partial, !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -691,7 +703,9 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 failedEntry["step_data"] = ref.toRoutineObject()
             }
             if let errors = failure.validationErrors, !errors.isEmpty {
-                failedEntry["validation_errors"] = errors.map { $0.toRoutineObject() }
+                failedEntry["validation_errors"] = errors.prefix(25).map { $0.toRoutineObject() }
+                failedEntry["validation_error_count"] = errors.count
+                if errors.count > 25 { failedEntry["validation_errors_truncated"] = true }
             }
             if failure.repairAttempted {
                 failedEntry["repair_attempted"] = true
@@ -701,7 +715,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             stepMap[step] = failedEntry
             return [
                 "state": "failed",
-                "error": failure.message,
+                "error": String(decoding: failure.message.utf8.prefix(2000), as: UTF8.self),
                 "error_code": failure.code,
                 "failed_step": step,
                 "outputs": RoutineObject(),
