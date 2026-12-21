@@ -554,7 +554,7 @@ private struct PhoneRoutines: View {
     @State private var busy = false
     @State private var message = ""
     @State private var deletion: CoreJSON?
-    @State private var pendingCancellations: [CoreJSON] = []
+
     @State private var history: [String: [RoutineLedgerRun]] = [:]
     @State private var editing: RoutineProposal?
     @State private var assignment: RoutineProposal?
@@ -579,11 +579,6 @@ private struct PhoneRoutines: View {
         List {
             if busy { ProgressView() }
             if !message.isEmpty { Text(message) }
-            ForEach(pendingCancellations.indices, id: \.self) { index in
-                let item = pendingCancellations[index]
-                Text("Archived \(item["name"]?.text ?? "Routine"). Future runs are blocked. Cancellation needs channel management access.")
-                Button("Retry cancellation") { archive(item) }
-            }
             if model.phoneRoutineID != nil { Button("All Routines") { model.phoneRoutineID = nil } }
             if library != nil && rows.isEmpty { Text("No matching Routines. Check your workspace and access.") }
             Text("Start a real test run on the assigned Mac. Test results are private to run history unless you choose to post.")
@@ -660,8 +655,8 @@ private struct PhoneRoutines: View {
         }
         .task { await update { _ in } }
         .refreshable { await update { _ in } }
-        .confirmationDialog("Delete Routine and stop future runs? History will be preserved.",
-            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion) { row in
+        .confirmationDialog("Delete “\(deletion?["name"]?.text ?? "Routine")”? Future schedules and triggers stop. Current runs can finish. History and chat are kept.",
+            isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible, presenting: deletion) { row in
             Button("Delete Routine", role: .destructive) {
                 archive(row)
             }
@@ -681,15 +676,7 @@ private struct PhoneRoutines: View {
     }
 
     private func archive(_ row: CoreJSON) {
-        guard let id = row["id"]?.text, let channel = row["container_id"]?.text else { return }
-        perform { runtime in
-            do {
-                try await runtime.deleteRoutine(routineId: id, channel: channel)
-                pendingCancellations.removeAll { $0 == row }
-            } catch let error as FreshCoreError where error.code == "archived_cancel_unconfirmed" {
-                if !pendingCancellations.contains(row) { pendingCancellations.append(row) }
-            }
-        }
+        perform { runtime in try await runtime.deleteRoutine(row) }
     }
 
     private func perform(_ action: @escaping @MainActor (TypedInboxRuntime) async throws -> Void) {

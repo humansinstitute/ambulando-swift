@@ -337,7 +337,9 @@ extension LocalAgentRegistry {
         var recovery = ledger
         recovery.validateReplay = {
             let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
-            try RoutineLaunch.requireActive(state)
+            // An archived Routine may still owe a completion for an existing claim.
+            // confirm() verifies the exact started occurrence before replaying completion.
+            if state != "archived" { try RoutineLaunch.requireActive(state) }
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
         }
@@ -346,7 +348,23 @@ extension LocalAgentRegistry {
                                              answers: item.post == nil ? nil : answers, canComplete: canComplete)
     }
 
+    // Check one installed schedule per recovery pass, even if its next slot is months away.
+    // Never infer deletion from an unavailable device, binding or row.
+    private func reconcileSchedule(after last: String) async -> String {
+        guard let entries = try? HostSchedule.load(secretStore),
+              let key = entries.keys.filter({ $0 > last }).min() ?? entries.keys.min(),
+              let entry = entries[key], (try? entry.key) == key else { return "" }
+        let scope = entry.request.scope
+        do {
+            let (engine, binding, device, current, _) = try await connectLedger(scope, pipe: nil, deliveryOnly: true)
+            let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
+            if try current() { try retireSchedule(key: key, scope: scope, state: state) }
+        } catch { /* Keep the schedule for revalidation. */ }
+        return key
+    }
+
     func retryDeliveries() async {
+        var last = ""
         while !Task.isCancelled {
             if let items = try? await DeliveryOutbox.shared.pending(secretStore) {
                 for item in items {
@@ -356,6 +374,7 @@ extension LocalAgentRegistry {
                     } catch { continue }
                 }
             }
+            last = await reconcileSchedule(after: last)
             try? await Task.sleep(for: .seconds(60))
         }
     }
@@ -369,6 +388,10 @@ extension LocalAgentRegistry {
             // Workspace pause/resume (from any client) governs host schedules. Only an
             // authoritative "active" row lets any occurrence start.
             let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
+            if state == "archived", request.trigger == "schedule" {
+                let key = try HostSchedule(request: request, cursor: Date()).key
+                try retireSchedule(key: key, scope: scope, state: state)
+            }
             try RoutineLaunch.requireActive(state)
         }
         var children = [String: (engine: ManualRoutine, edition: Data)]()
@@ -405,12 +428,22 @@ extension LocalAgentRegistry {
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
             return request.review
-        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope in
+        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope, upstreamSteps in
             guard try current() else { throw RoutineError.unsupportedAuthority }
-            if step.provider == "apple_on_device" { return try await restrictedRoutineAgent(step.prompt, data) }
+            if step.provider == "apple_on_device" {
+                if step.expectedData != nil {
+                    throw RoutineStepFailure(step: step.key, code: "cli_unavailable",
+                                             message: "This step defines expected data and requires an agent with Ambulando CLI access.",
+                                             fatalAuthority: false)
+                }
+                return try await restrictedRoutineAgent(step.prompt, data)
+            }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
-                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence,
+                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID,
+                                                        stepKey: step.key, occurrence: occurrence,
+                                                        upstreamSteps: upstreamSteps, expectedData: step.expectedData,
+                                                        stepDataClient: ledger,
                                                         journal: journal, source: request.source)
         })
         try await driver.configure(delivery: delivery, store: secretStore, journal: journal,

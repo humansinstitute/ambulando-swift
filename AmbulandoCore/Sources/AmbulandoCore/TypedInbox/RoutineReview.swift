@@ -158,7 +158,7 @@
           (try? validate(bytes, routine, version, channel, agents.primary, digest)) != nil
         else { continue }
         let current =
-          header["state"]?.text == "proposed"
+          parents[routine]?["state"]?.text != "archived" && header["state"]?.text == "proposed"
           && related("routine_versions").allSatisfy {
             $0["routine_id"]?.text != routine || $0["id"]?.text == version
               || ($0["version_no"]?.number ?? .max) < number
@@ -822,30 +822,17 @@
       try await transition(routineId: routineId, channel: channel, targetState: active ? "active" : "paused")
     }
 
-    public func deleteRoutine(routineId: String, channel: String) async throws {
-      _ = try await transition(routineId: routineId, channel: channel, targetState: "archived")
-      // The archive is durable even if the caller cannot manage the execution head.
-      do {
-        let inspect = try CoreJSON.object(["intent": .object(["action": .string("inspect"),
-          "subject_id": .string(routineId), "channel_id": .string(channel)])]).canonicalData()
-        for attempt in 0...2 {
-          let response = try await routinePost(inspect)
-          guard response.status == 200, let head = try CoreJSON.parse(response.body)["head"] else { break }
-          guard let cancel = try RoutineAssignment.cancellation(head, channel: channel, routine: routineId) else { return }
-          guard attempt < 2 else { break }
-          if attempt > 0 {
-            _ = try await transition(routineId: routineId, channel: channel, targetState: "archived", verifyOnly: true)
-          }
-          let result = try await routinePost(cancel.canonicalData())
-          guard result.status == 200 || result.status == 409 else { break }
-        }
-      } catch {
-        throw FreshCoreError("archived_cancel_unconfirmed")
-      }
-      throw FreshCoreError("archived_cancel_unconfirmed")
+    public func deleteRoutine(_ displayed: CoreJSON) async throws {
+      guard displayed["workspace_id"]?.text == boundary.workspaceId,
+        let id = displayed["id"]?.text, let channel = displayed["container_id"]?.text,
+        let revision = Self.rowVersionString(displayed),
+        ["active", "paused"].contains(displayed["state"]?.text ?? "")
+      else { throw FreshCoreError("routine_unavailable") }
+      // Archive only the confirmed revision. Claimed runs still need their assignment to finish.
+      _ = try await transition(routineId: id, channel: channel, targetState: "archived", expected: revision)
     }
 
-    private func transition(routineId: String, channel: String, targetState: String, verifyOnly: Bool = false) async throws -> String {
+    private func transition(routineId: String, channel: String, targetState: String, expected: String? = nil) async throws -> String {
       guard UUID(uuidString: routineId)?.uuidString.lowercased() == routineId,
         UUID(uuidString: channel)?.uuidString.lowercased() == channel
       else { throw FreshCoreError("routine_scope_mismatch") }
@@ -864,12 +851,15 @@
           let rowVersion = Self.rowVersionString(current)
         else { throw FreshCoreError("routine_unavailable") }
         if current["state"]?.text == targetState { return targetState }
-        guard !verifyOnly, ["active", "paused"].contains(current["state"]?.text ?? "") else {
+        guard expected == nil || expected == rowVersion, ["active", "paused"].contains(current["state"]?.text ?? "") else {
           throw FreshCoreError("routine_unavailable")
         }
         let op = TypedRowOp("routines", routineId, "update", rowVersion, .object(["state": .string(targetState)]))
         try Task.checkCancellation()
-        let result = try await tables.write(op, mutationId: UUID().uuidString.lowercased())
+        let mutation = UUID().uuidString.lowercased()
+        let result = try await expected == nil
+          ? tables.write(op, mutationId: mutation)
+          : tables.batch(mutationId: mutation, [op])
         guard case .committed = result,
           let saved = try await tables.read("routines", routineId),
           saved["id"]?.text == routineId, saved["workspace_id"]?.text == workspace,

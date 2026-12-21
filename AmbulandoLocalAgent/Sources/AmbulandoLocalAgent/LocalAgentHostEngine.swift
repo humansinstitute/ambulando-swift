@@ -1718,7 +1718,12 @@ extension LocalAgentHostEngine {
         routineScope: RoutineAuthority? = nil,
         scopeID: String? = nil,
         stepKey: String? = nil,
-        occurrence: String? = nil, journal: AttemptJournal? = nil, source: String? = nil
+        occurrence: String? = nil,
+        upstreamSteps: [String] = [],
+        expectedData: RoutineExpectedData? = nil,
+        stepDataClient: (any RoutineStepDataClient)? = nil,
+        journal: AttemptJournal? = nil, source: String? = nil,
+        cliStepRunner: (@Sendable (String, [String], HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput)? = nil
     ) async throws -> RoutineResult {
         guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.profileUnavailable }
         let original = try db.providerConfig()
@@ -1766,17 +1771,20 @@ extension LocalAgentHostEngine {
         }
         record(.preparing)
         defer { record(.preparing, ended: true) }
-        let stepPrompt = Self.formatRoutinePrompt(prompt, inputs: inputs)
-        var context = ["workspace_id": binding.workspaceId]
-        context["channel_id"] = routineScope?.channel
-        context["scope_id"] = scopeID
-        context["routine_id"] = routineScope?.routine
-        context["version_id"] = routineScope?.edition
-        context["step_key"] = stepKey
-        context["occurrence_id"] = occurrence
-        let dispatch = try Self.agentDispatch(stepPrompt, source: context)
-        let (_, fullPrompt) = try sessionContext(dispatch.prompt, explicitWorkDir: workDir,
-                                                folders: folders, metadata: dispatch.metadata)
+
+        func buildFullPrompt(_ basePrompt: String) throws -> String {
+            var context = ["workspace_id": binding.workspaceId]
+            context["channel_id"] = routineScope?.channel
+            context["scope_id"] = scopeID
+            context["routine_id"] = routineScope?.routine
+            context["version_id"] = routineScope?.edition
+            context["step_key"] = stepKey
+            context["occurrence_id"] = occurrence
+            let dispatch = try Self.agentDispatch(basePrompt, source: context)
+            let (_, fullPrompt) = try sessionContext(dispatch.prompt, explicitWorkDir: workDir,
+                                                     folders: folders, metadata: dispatch.metadata)
+            return fullPrompt
+        }
 
         switch original.mode {
         case .byoCLISDK:
@@ -1784,19 +1792,31 @@ extension LocalAgentHostEngine {
             let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
             let rwPaths = folders.filter { $0.mode == .readWrite }.map(\.canonicalPath)
             let cliWorker = makeWorkers().cli
-            var bridgeLease: HostLaunchBridge.Lease?
-            if let url = URL(string: binding.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
+
+            func openBridge(attempt: RoutineStepDataAttempt?, repairOnly: Bool) -> HostLaunchBridge.Lease? {
+                guard let url = URL(string: binding.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) else {
+                    return nil
+                }
                 let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [binding.workspaceId])
                 let bridgeContext = HostBridgeContext(
                     origin: binding.origin,
                     workspace_id: binding.workspaceId,
                     app_npub: binding.appNpub,
-                    scope_id: scopeID, channel_id: routineScope?.channel,
+                    scope_id: scopeID,
+                    channel_id: routineScope?.channel,
                     job_id: jobId,
-                    job_kind: "routine"
+                    job_kind: "routine",
+                    routine_id: routineScope?.routine,
+                    version_id: routineScope?.edition,
+                    occurrence_id: occurrence,
+                    step_key: stepKey,
+                    attempt_id: attempt?.attemptID,
+                    attempt_no: attempt?.attemptNo,
+                    upstream_steps: attempt?.upstreamSteps ?? (upstreamSteps.isEmpty ? nil : upstreamSteps),
+                    repair_only: repairOnly ? true : nil
                 )
                 let dbRef = db, identityRef = identity
-                bridgeLease = launchBridge.open(
+                return launchBridge.open(
                     context: bridgeContext,
                     agentId: agentKey,
                     agentNpub: identityRef.npub,
@@ -1811,35 +1831,221 @@ extension LocalAgentHostEngine {
                     }) == true
                 }
             }
-            defer { bridgeLease?.close() }
-            let output = try await withTaskCancellationHandler {
-                try await cliWorker.run(
-                    jobId: jobId,
-                    kind: cliKind,
-                    approveAll: original.defaultApproveAll,
-                    executableOverride: original.cliExecutablePath,
-                    prompt: fullPrompt,
-                    workDir: workDir,
-                    readOnlyFolders: roPaths,
-                    readWriteFolders: rwPaths,
-                    bridge: bridgeLease, routineActivity: { record($0, session: $1) }
-                )
-            } onCancel: { Task { await cliWorker.cancelActive() } }
-            guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
-            guard output.status == "completed" else {
-                let code = output.exitCode == 0 ? "cli_failed" : "cli_exit_\(output.exitCode)"
-                let rawMsg = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let msg = SecretRedactor.redact(rawMsg.isEmpty ? "CLI agent session failed." : rawMsg)
-                throw RoutineStepFailure(step: stepKey ?? "agent", code: code, message: String(msg.prefix(1000)), fatalAuthority: false,
-                                         partial: output.partial)
-            }
-            do { return try Self.parseRoutineSessionOutput(output.text) }
-            catch let error as RoutineError {
-                throw RoutineStepFailure(step: stepKey ?? "agent", code: error.rawValue, message: error.localizedDescription,
-                                         fatalAuthority: false, partial: output.text.isEmpty ? nil : output.text)
+
+            func runCLITurn(promptText: String, writeFolders: [String], lease: HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput {
+                if let cliStepRunner {
+                    return try await cliStepRunner(promptText, writeFolders, lease)
+                }
+                return try await withTaskCancellationHandler {
+                    try await cliWorker.run(
+                        jobId: jobId,
+                        kind: cliKind,
+                        approveAll: original.defaultApproveAll,
+                        executableOverride: original.cliExecutablePath,
+                        prompt: promptText,
+                        workDir: workDir,
+                        readOnlyFolders: roPaths,
+                        readWriteFolders: writeFolders,
+                        bridge: lease, routineActivity: { record($0, session: $1) }
+                    )
+                } onCancel: { Task { await cliWorker.cancelActive() } }
             }
 
+            let baseStepPrompt = Self.formatRoutinePrompt(prompt, inputs: inputs)
+            var activeAttempt: RoutineStepDataAttempt? = nil
+            if let stepDataClient, let occurrence, let stepKey {
+                activeAttempt = try await stepDataClient.openAttempt(
+                    occurrence: occurrence, stepKey: stepKey, agentNpub: identity.npub,
+                    upstreamSteps: upstreamSteps, repairOnly: false
+                )
+            }
+
+            let effectivePrompt: String
+            if let routineScope, let occurrence, let stepKey, let activeAttempt {
+                let convention = RoutinePromptConvention.renderExecutionContext(
+                    routineID: routineScope.routine,
+                    occurrenceID: occurrence,
+                    stepKey: stepKey,
+                    attemptNo: activeAttempt.attemptNo,
+                    upstreamSteps: activeAttempt.upstreamSteps,
+                    expectedData: expectedData
+                )
+                effectivePrompt = "\(baseStepPrompt)\n\n\(convention)"
+            } else {
+                effectivePrompt = baseStepPrompt
+            }
+
+            let fullPrompt1 = try buildFullPrompt(effectivePrompt)
+            let bridgeLease1 = openBridge(attempt: activeAttempt, repairOnly: false)
+            let output1: CLISDKRunOutput
+            do {
+                output1 = try await runCLITurn(promptText: fullPrompt1, writeFolders: rwPaths, lease: bridgeLease1)
+            } catch {
+                bridgeLease1?.close()
+                if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                }
+                throw error
+            }
+            bridgeLease1?.close()
+
+            guard try verifyUnchanged() else {
+                if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                }
+                throw RoutineError.unsupportedAuthority
+            }
+            guard output1.status == "completed" else {
+                var savedRef: RoutineStepDataRef? = nil
+                var savedBytes: Data? = nil
+                if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    if let read = try? await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey), read.found {
+                        savedRef = read.ref
+                        savedBytes = read.data
+                    }
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                }
+                let code = output1.exitCode == 0 ? "cli_failed" : "cli_exit_\(output1.exitCode)"
+                let rawMsg = output1.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let msg = SecretRedactor.redact(rawMsg.isEmpty ? "CLI agent session failed." : rawMsg)
+                throw RoutineStepFailure(step: stepKey ?? "agent", code: code, message: String(msg.prefix(1000)), fatalAuthority: false,
+                                         partial: output1.partial, partialData: savedBytes, stepDataRef: savedRef)
+            }
+
+            let parsed1: RoutineResult
+            do {
+                parsed1 = try Self.parseRoutineSessionOutput(output1.text)
+            } catch let error as RoutineError {
+                var savedRef: RoutineStepDataRef? = nil
+                var savedBytes: Data? = nil
+                if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    if let read = try? await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey), read.found {
+                        savedRef = read.ref
+                        savedBytes = read.data
+                    }
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                }
+                throw RoutineStepFailure(step: stepKey ?? "agent", code: error.rawValue, message: error.localizedDescription,
+                                         fatalAuthority: false, partial: output1.text.isEmpty ? nil : output1.text,
+                                         partialData: savedBytes, stepDataRef: savedRef)
+            }
+
+            // Read back independently saved step data from NStack (when step-data client is active)
+            var savedRecord: RoutineStepDataRecord? = nil
+            if let stepDataClient, let occurrence, let stepKey {
+                savedRecord = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
+            }
+
+            func combineResult(prose: RoutineResult, saved: RoutineStepDataRecord?, repairAttempted: Bool) -> RoutineResult {
+                if let saved, saved.found {
+                    return RoutineResult(result: prose.result, data: saved.data, files: prose.files, dir: prose.dir,
+                                         stepDataRef: saved.ref, repairAttempted: repairAttempted)
+                }
+                return RoutineResult(result: prose.result, data: prose.data, files: prose.files, dir: prose.dir,
+                                     stepDataRef: nil, repairAttempted: repairAttempted)
+            }
+
+            // Optional schema validation + at most ONE restricted repair attempt
+            if let expectedData, expectedData.effectiveValidate {
+                let candidateObj: Any?
+                if let savedRecord, savedRecord.found {
+                    candidateObj = try? JSONSerialization.jsonObject(with: savedRecord.data, options: .fragmentsAllowed)
+                } else if stepDataClient == nil {
+                    candidateObj = try? JSONSerialization.jsonObject(with: parsed1.data, options: .fragmentsAllowed)
+                } else {
+                    candidateObj = nil
+                }
+                let errors1 = try RoutineSchemaValidator.validate(data: candidateObj, against: expectedData)
+                if errors1.isEmpty {
+                    if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                        try await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "succeeded")
+                    }
+                    return combineResult(prose: parsed1, saved: savedRecord, repairAttempted: false)
+                }
+
+                // Attempt 1 failed validation: close attempt 1 as failed (preserving attempt 1 data in NStack).
+                if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "failed")
+                }
+
+                if expectedData.effectiveRepairAttempts >= 1,
+                   let stepDataClient, let occurrence, let stepKey {
+                    let repairAttempt = try await stepDataClient.openAttempt(
+                        occurrence: occurrence, stepKey: stepKey, agentNpub: identity.npub,
+                        upstreamSteps: upstreamSteps, repairOnly: true
+                    )
+                    let repairPrompt = RoutinePromptConvention.renderRepairPrompt(
+                        stepKey: stepKey,
+                        previousProse: parsed1.result,
+                        previousSavedData: savedRecord?.found == true ? savedRecord?.data : nil,
+                        errors: errors1,
+                        expectedData: expectedData
+                    )
+                    let fullRepairPrompt = try buildFullPrompt(repairPrompt)
+                    let repairLease = openBridge(attempt: repairAttempt, repairOnly: true)
+                    let output2: CLISDKRunOutput
+                    do {
+                        // Restrict user folder writes during repair (empty readWriteFolders).
+                        output2 = try await runCLITurn(promptText: fullRepairPrompt, writeFolders: [], lease: repairLease)
+                    } catch {
+                        repairLease?.close()
+                        try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
+                        throw RoutineStepFailure(
+                            step: stepKey, code: "validation_failed",
+                            message: "Step data repair failed: \(errors1.map(\.message).joined(separator: "; "))",
+                            fatalAuthority: false, partial: parsed1.result,
+                            partialData: savedRecord?.found == true ? savedRecord?.data : nil,
+                            stepDataRef: savedRecord?.ref, validationErrors: errors1, repairAttempted: true
+                        )
+                    }
+                    repairLease?.close()
+                    guard try verifyUnchanged() else {
+                        try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
+                        throw RoutineError.unsupportedAuthority
+                    }
+                    let saved2 = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
+                    let obj2: Any? = saved2.found ? (try? JSONSerialization.jsonObject(with: saved2.data, options: .fragmentsAllowed)) : nil
+                    let errors2 = try RoutineSchemaValidator.validate(data: obj2, against: expectedData)
+                    if output2.status == "completed", errors2.isEmpty {
+                        try await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "succeeded")
+                        // Preserve attempt 1's substantive prose when repair only fixed saved data.
+                        return combineResult(prose: parsed1, saved: saved2, repairAttempted: true)
+                    }
+                    try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
+                    let finalErrors = errors2.isEmpty ? errors1 : errors2
+                    let msg = "Saved step data failed validation after repair: " + finalErrors.map { "\($0.path): \($0.message)" }.joined(separator: "; ")
+                    throw RoutineStepFailure(
+                        step: stepKey, code: "validation_failed", message: String(msg.prefix(1000)),
+                        fatalAuthority: false, partial: parsed1.result,
+                        partialData: saved2.found ? saved2.data : (savedRecord?.found == true ? savedRecord?.data : nil),
+                        stepDataRef: saved2.ref ?? savedRecord?.ref, validationErrors: finalErrors, repairAttempted: true
+                    )
+                }
+
+                let msg = "Saved step data failed validation: " + errors1.map { "\($0.path): \($0.message)" }.joined(separator: "; ")
+                throw RoutineStepFailure(
+                    step: stepKey ?? "agent", code: "validation_failed", message: String(msg.prefix(1000)),
+                    fatalAuthority: false, partial: parsed1.result,
+                    partialData: savedRecord?.found == true ? savedRecord?.data : nil,
+                    stepDataRef: savedRecord?.ref, validationErrors: errors1, repairAttempted: false
+                )
+            }
+
+            if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
+                try await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: attempt.attemptID, state: "succeeded")
+            }
+            return combineResult(prose: parsed1, saved: savedRecord, repairAttempted: false)
+
         case .byoOpenRouter, .managedTinfoil:
+            if expectedData != nil {
+                throw RoutineStepFailure(
+                    step: stepKey ?? "agent",
+                    code: "cli_unavailable",
+                    message: "This step defines expected data and requires an agent with Ambulando CLI access.",
+                    fatalAuthority: false
+                )
+            }
+            let fullPrompt = try buildFullPrompt(Self.formatRoutinePrompt(prompt, inputs: inputs))
             let fixture = secretStore is InMemorySecretStore &&
                 URL(string: original.tinfoilRelayOrigin ?? "")?.host == "127.0.0.1"
             if original.mode == .managedTinfoil && !fixture && !original.permitsSpending(at: Date()) {

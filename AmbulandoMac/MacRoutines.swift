@@ -259,8 +259,8 @@ private struct RoutineBrowser: View {
   @State private var savedNotice = ""
   @State private var notice = ""
   @State private var builderSheet: RoutineBuilderSheet?
-  @State private var deleting = false
-  @State private var pendingCancellations: [CoreJSON] = []
+  @State private var deletion: CoreJSON?
+
   @State private var togglingState = false
   @State private var devices: [WorkspaceRoutineDevice] = []
   @State private var memberNames = [String: String]()
@@ -312,11 +312,6 @@ private struct RoutineBrowser: View {
       }
       Divider()
       if !notice.isEmpty { Text(notice).foregroundStyle(.secondary) }
-      ForEach(pendingCancellations, id: \.key) { item in
-        Text("Archived \(item.label("name")). Future runs are blocked. Cancellation needs channel management access.")
-        Button("Retry cancellation") { toggleRoutineState(item, enable: false, delete: true) }
-          .disabled(togglingState)
-      }
       if page == .devices, let scope = model.selectedWorkspaceBoundary {
         ScrollView { RoutineDevicesPanel(scope: scope, changed: { devices = $0 }).id(scope.id) }
       } else if busy {
@@ -365,6 +360,14 @@ private struct RoutineBrowser: View {
     }
     .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(Amb.background)
+    .confirmationDialog("Delete “\(deletion?.label("name") ?? "Routine")”?",
+      isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
+      titleVisibility: .visible, presenting: deletion) { item in
+        Button("Delete Routine", role: .destructive) { toggleRoutineState(item, enable: false, delete: true) }
+        Button("Cancel", role: .cancel) {}
+      } message: { _ in
+        Text("This removes the Routine for everyone and stops future schedules, triggers and manual launches. Runs already underway can finish. Run history and chat are kept.")
+      }
     .sheet(item: $builderSheet) { item in
       if let scope = model.selectedWorkspaceBoundary {
         MacRoutineBuilder(
@@ -1130,55 +1133,58 @@ private struct RoutineBrowser: View {
         let proposal = data.proposals[version?.key ?? ""]
         let definition = data.definitions[version?.key ?? ""]
         let routineState = item.label("state").isEmpty ? "active" : item.label("state")
-        Button {
-          routine = item
-        } label: {
-          GroupBox {
-            HStack {
-              VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                  Text(verbatim: proposal?.payload.label("name") ?? item.label("name")).font(
-                    .headline)
-                  Text(routineState == "paused" ? "Paused" : "Active")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background((routineState == "paused" ? Color.orange : Color.green).opacity(0.14), in: Capsule())
-                    .foregroundStyle(routineState == "paused" ? .orange : .green)
-                }
-                Text(
-                  version?.label("state") == "proposed"
-                      ? "Saved version"
-                      : version?.label("state") == "draft" ? "Draft" : routineState.capitalized
-                )
-                .foregroundStyle(Color.accentColor)
-                if let definition {
-                  Text(definition.scheduleEnabled ? definition.schedule.displaySummary : "Manual only")
-                    .font(.callout)
-                } else if let proposal {
-                  Text(schedule(proposal.payload)).font(.callout)
-                }
-                if page == .functions, let proposal {
-                  ForEach(proposal.payload["steps"]?.values ?? [], id: \.stepKey) { step in
-                    if step.label("kind") == "function" {
-                      Label(step.label("title"), systemImage: "function")
+        HStack {
+          Button {
+            routine = item
+          } label: {
+            GroupBox {
+              HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                  HStack(spacing: 8) {
+                    Text(verbatim: item.label("name")).font(
+                      .headline)
+                    Text(routineState == "paused" ? "Paused" : "Active")
+                      .font(.caption2.bold())
+                      .padding(.horizontal, 6)
+                      .padding(.vertical, 2)
+                      .background((routineState == "paused" ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                      .foregroundStyle(routineState == "paused" ? .orange : .green)
+                  }
+                  Text(
+                    version?.label("state") == "proposed"
+                        ? "Saved version"
+                        : version?.label("state") == "draft" ? "Draft" : routineState.capitalized
+                  )
+                  .foregroundStyle(Color.accentColor)
+                  if let definition {
+                    Text(definition.scheduleEnabled ? definition.schedule.displaySummary : "Manual only")
+                      .font(.callout)
+                  } else if let proposal {
+                    Text(schedule(proposal.payload)).font(.callout)
+                  }
+                  if page == .functions, let proposal {
+                    ForEach(proposal.payload["steps"]?.values ?? [], id: \.stepKey) { step in
+                      if step.label("kind") == "function" {
+                        Label(step.label("title"), systemImage: "function")
+                      }
                     }
                   }
+                  machine(
+                    proposal?.payload.label("assigned_device_id") ?? version?.label(
+                      "assigned_device_id") ?? item.label("assigned_device_id"), data)
+                  if let latest {
+                    summary(latest)
+                  } else {
+                    Text("Open execution history").foregroundStyle(.secondary)
+                  }
                 }
-                machine(
-                  proposal?.payload.label("assigned_device_id") ?? version?.label(
-                    "assigned_device_id") ?? item.label("assigned_device_id"), data)
-                if let latest {
-                  summary(latest)
-                } else {
-                  Text("Open execution history").foregroundStyle(.secondary)
-                }
-              }
-              Spacer()
-              Image(systemName: "chevron.right")
-            }.padding(6)
-          }.contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityIdentifier("routine.item." + item.key)
+                Spacer()
+                Image(systemName: "chevron.right")
+              }.padding(6)
+            }.contentShape(Rectangle())
+          }.buttonStyle(.plain).accessibilityIdentifier("routine.item." + item.key)
+          deleteButton(item)
+        }
       }
     }
   }
@@ -1215,6 +1221,12 @@ private struct RoutineBrowser: View {
     .font(.callout).foregroundStyle(.secondary)
   }
 
+  private func deleteButton(_ item: CoreJSON) -> some View {
+    Button("Delete Routine…", systemImage: "trash", role: .destructive) { deletion = item }
+      .disabled(togglingState)
+      .accessibilityIdentifier("routine.delete." + item.key)
+  }
+
   @ViewBuilder private func history(_ item: CoreJSON, _ data: RoutineLibrary) -> some View {
     let list = versions(item, data)
     let latestVersion = list.first
@@ -1246,15 +1258,9 @@ private struct RoutineBrowser: View {
             NSPasteboard.general.setString(token, forType: .string)
             notice = "Routine reference copied."
           }.accessibilityIdentifier("routine.copyRef." + item.key)
-          Divider()
-          Button("Delete…", systemImage: "trash", role: .destructive) { deleting = true }
-            .disabled(togglingState)
         } label: {
           Image(systemName: "ellipsis.circle").accessibilityLabel("More actions")
         }.menuStyle(.borderlessButton).fixedSize()
-          .confirmationDialog("Delete this Routine and stop future runs? History will be preserved.", isPresented: $deleting) {
-            Button("Delete Routine", role: .destructive) { toggleRoutineState(item, enable: false, delete: true) }
-          }
       }
     }
 
@@ -1271,6 +1277,8 @@ private struct RoutineBrowser: View {
       }
       Button("Runs") { showingRuns = true }
         .disabled(showingRuns).accessibilityIdentifier("routine.runs")
+      Spacer()
+      deleteButton(item)
     }.buttonStyle(.bordered)
     if showingRuns {
       executionHistory(item, data)
@@ -1316,7 +1324,8 @@ private struct RoutineBrowser: View {
   private func toggleRoutineState(_ item: CoreJSON, enable: Bool, delete: Bool = false) {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
-      target.isCurrent, let runtime = target.typed
+      scope == cacheKey.boundary, target.boundary == scope, target.runtime === runtimeOwner,
+      target.isCurrent, !togglingState, let runtime = target.typed
     else { return }
     let channel = item.label("container_id")
     togglingState = true
@@ -1326,10 +1335,11 @@ private struct RoutineBrowser: View {
         // The workspace row is the single pause switch for every client. Agent Host schedules stay
         // installed and skip slots while paused, so Enable resumes them without reassignment.
         if delete {
-          try await runtime.deleteRoutine(routineId: item.key, channel: channel)
+          try await runtime.deleteRoutine(item)
           guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-          pendingCancellations.removeAll { $0.key == item.key }
-          routine = nil
+          runtimeOwner.routineListCache = nil
+          savedNotice = "Routine deleted. Run history and chat are kept."
+          if routine?.key == item.key { routine = nil }
           refresh = UUID()
           return
         }
@@ -1337,13 +1347,14 @@ private struct RoutineBrowser: View {
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         notice = state == "paused" ? "Routine disabled. Future scheduled runs are paused." : "Routine enabled."
         refresh = UUID()
-      } catch let error as FreshCoreError where error.code == "archived_cancel_unconfirmed" {
-        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        if !pendingCancellations.contains(item) { pendingCancellations.append(item) }
-        routine = nil
-        refresh = UUID()
       } catch {
-        notice = "Could not update Routine state. Check channel permissions and connection."
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        if delete {
+          savedNotice = "Deletion unconfirmed. Check access and review the latest Routine before trying again."
+          refresh = UUID()
+        } else {
+          notice = "Could not update Routine state. Check channel permissions and connection."
+        }
       }
     }
   }

@@ -687,6 +687,8 @@ private actor LedgerFixture {
             }
         case .pending:
             value = ["pending": claim == nil ? [admission].compactMap { $0 } : []]
+        case .stepData:
+            value = [:]
         }
         return Data(try routineJSON(value).utf8)
     }
@@ -813,7 +815,10 @@ extension RoutineEngineTests {
         let saved = try XCTUnwrap(HostSchedule.load(reopened)[key])
         XCTAssertEqual(saved.failure, 2)
         XCTAssertEqual(saved.cursor, entry.cursor)
-        let stopped = try await restarted.updateSchedule(key: key, enable: false, request: nil)
+        try await restarted.retireSchedule(key: key, scope: scope, state: "paused")
+        XCTAssertNotNil(try HostSchedule.load(reopened)[key])
+        try await restarted.retireSchedule(key: key, scope: scope, state: "archived")
+        let stopped = try await restarted.updateSchedule(key: key, enable: nil, request: nil)
         XCTAssertEqual(stopped, Data([0]))
         XCTAssertNil(try HostSchedule.load(reopened)[key])
         await restarted.shutdownAll()

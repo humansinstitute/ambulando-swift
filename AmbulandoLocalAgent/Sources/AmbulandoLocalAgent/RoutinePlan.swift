@@ -156,6 +156,7 @@ struct RoutineDraft: Codable, Sendable {
         var provider: String? = nil
         var action: RoutineAction? = nil
         var functionSource: String? = nil
+        var expectedData: RoutineExpectedData? = nil
         var extraConfig: [String: RoutineJSONValue]? = nil
     }
     let base: Base?
@@ -187,7 +188,7 @@ struct RoutinePlan: Sendable {
     ]
     private static let reservedStepConfigKeys: Set<String> = [
         "agent", "prompt", "inputs", "provider", "action", "runtime", "sha256",
-        "child_subject_id", "child_version_id",
+        "child_subject_id", "child_version_id", "expected_data",
     ]
 
     let draft: RoutineDraft
@@ -198,6 +199,21 @@ struct RoutinePlan: Sendable {
     var permissions: [String] { Set(order.flatMap(\.permissions)).sorted() }
     func effectiveAgent(for step: RoutineDraft.Step) -> String { step.agent ?? agent }
     var allAgents: [String] { Set(order.map(effectiveAgent(for:))).sorted() }
+
+    /// Returns all transitive upstream step keys for `stepKey` in deterministic topological order.
+    func transitiveDependencies(of stepKey: String) -> [String] {
+        let byKey = Dictionary(uniqueKeysWithValues: order.map { ($0.key, $0) })
+        guard let target = byKey[stepKey] else { return [] }
+        var seen = Set<String>()
+        var stack = target.dependencies
+        while let dep = stack.popLast() {
+            if dep == stepKey || !seen.insert(dep).inserted { continue }
+            if let node = byKey[dep] {
+                stack.append(contentsOf: node.dependencies)
+            }
+        }
+        return order.map(\.key).filter { seen.contains($0) }
+    }
 
     init(_ draft: RoutineDraft, channel: String, agent: String, proposed: Bool) throws {
         try self.init(draft, channel: channel, agent: agent, proposed: proposed, edition: nil)
@@ -268,11 +284,17 @@ struct RoutinePlan: Sendable {
                 else { throw RoutineError.invalidDefinition }
                 functionSource = nil
             }
+            let expectedData: RoutineExpectedData?
+            if let rawExpected = config["expected_data"] {
+                expectedData = try RoutineExpectedData.parse(from: rawExpected)
+            } else {
+                expectedData = nil
+            }
             let extra = try decodeExtraConfig(config, excluding: Self.reservedStepConfigKeys)
             return .init(
                 key: key, title: title, prompt: prompt, dependencies: deps, permissions: permissions,
                 inputs: inputs, agent: stepAgent, provider: provider, action: action,
-                functionSource: functionSource, extraConfig: extra)
+                functionSource: functionSource, expectedData: expectedData, extraConfig: extra)
         }
         let primaryStepAgent = parsedSteps.first(where: { $0.action == nil && $0.functionSource == nil })?.agent
             ?? parsedSteps.first?.agent
@@ -396,7 +418,15 @@ struct RoutinePlan: Sendable {
             }
             if let provider = step.provider {
                 guard provider == "apple_on_device", step.permissions.isEmpty,
-                      step.action == nil, step.functionSource == nil else { throw RoutineError.invalidDefinition }
+                      step.action == nil, step.functionSource == nil, step.expectedData == nil else {
+                    throw RoutineError.invalidDefinition
+                }
+            }
+            if let expectedData = step.expectedData {
+                guard step.action == nil, step.functionSource == nil else {
+                    throw RoutineError.invalidDefinition
+                }
+                try expectedData.validateDefinition()
             }
             try step.action?.validate(step)
             if let source = step.functionSource {
@@ -438,6 +468,9 @@ struct RoutinePlan: Sendable {
             }
             if let provider = step.provider {
                 fields["provider"] = provider
+            }
+            if let expectedData = step.expectedData {
+                fields["expected_data"] = expectedData.toRoutineObject()
             }
             if let action = step.action {
                 fields["action"] = try routineFields(action)
