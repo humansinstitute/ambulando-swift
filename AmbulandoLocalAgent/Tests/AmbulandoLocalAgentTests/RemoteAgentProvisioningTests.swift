@@ -234,6 +234,35 @@ final class RemoteAgentProvisioningTests: XCTestCase {
 }
 
 extension RemoteAgentProvisioningTests {
+    func testMiniMeProjectLaunchAndRetry() async throws {
+        let root = try tempDir("minime")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("Users/mini/code/wm/autopilot")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let path = canonicalFilesystemPath(project.path)
+        let registry = try LocalAgentRegistry(hostRoot: root.appendingPathComponent("host"),
+            baseParent: root.appendingPathComponent("agents"), secretStore: InMemorySecretStore(), deviceName: "MiniMe")
+        try await registry.bootAll(installSystemObservers: false, sweepOrphans: false)
+        let briefing = String(repeating: "Review Autopilot. Preserve local edits.\n", count: 180)
+        let launch = RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: briefing,
+            workingFolder: path, paths: [path], localProject: path, modes: [.readWrite])
+        let request = RemoteProvisionRequest(definitionId: UUID().uuidString.lowercased(), name: "Autopilot",
+            home: try home(), template: .current, launch: launch)
+        let first = try await registry.provision(request)
+        let replay = try await registry.provision(request)
+        XCTAssertEqual(first.id, replay.id)
+        let engine = try await registry.engine(id: first.id)
+        let grants = [FolderGrant(path: path)]
+        try await engine.setFolderGrants(grants)
+        let context = try await engine.sessionContext("Task", explicitWorkDir: root.path, folders: grants)
+        XCTAssertEqual(context.0, path)
+        XCTAssertTrue(context.1.contains(briefing))
+        do {
+            _ = try await engine.sessionContext("Task", explicitWorkDir: nil, folders: grants + [FolderGrant(path: root.path)])
+            XCTFail("Additional root accepted")
+        } catch {}
+    }
+
     func testRemoteWorkingFolderPolicyRejectsEscapeAndReplacement() throws {
         let root = URL(fileURLWithPath: canonicalFilesystemPath(try tempDir("policy").path))
         defer { try? FileManager.default.removeItem(at: root) }
@@ -243,11 +272,18 @@ extension RemoteAgentProvisioningTests {
             RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: "Private test",
                          workingFolder: path, paths: [path])
         }
+        let approved = RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: "Full briefing",
+                                    workingFolder: folder.path, paths: [folder.path], localProject: folder.path, modes: [.readWrite])
+        try approved.validate()
+        XCTAssertThrowsError(try launch(folder.path).validate())
+        XCTAssertThrowsError(try RemoteLaunch(claim: approved.claim, instructions: approved.instructions,
+            workingFolder: folder.path, paths: [folder.path, root.path], localProject: folder.path, modes: [.readWrite, .readWrite]).validate())
         try launch(folder.path).validate(root: root.path)
         XCTAssertThrowsError(try launch(root.path).validate(root: root.path))
         XCTAssertThrowsError(try launch(folder.path + "/..").validate(root: root.path))
         try FileManager.default.removeItem(at: folder)
         try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: root.deletingLastPathComponent())
+        XCTAssertThrowsError(try approved.validate())
         XCTAssertThrowsError(try launch(folder.path).validate(root: root.path))
     }
 }

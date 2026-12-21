@@ -32,11 +32,16 @@ struct AgentsView: View {
            workspace.ownerNpub == scope.signerNpub,
            let runtime = model.workspaceEntries.first(where: { $0.boundary == scope && $0.enabled })?.runtime,
            let typed = runtime.typedInbox {
+            #if os(macOS)
+            MacApprovalSummary(scope: scope, typed: typed, store: runtime.store, label: workspace.label)
+                .id(scope.id)
+            #else
             Button("Agent approvals") { reviewing = true }
                 .sheet(isPresented: $reviewing) {
                     RemoteReviewSheet(scope: scope, typed: typed, store: runtime.store, label: workspace.label)
                         .id(scope.id)
                 }
+            #endif
         }
     }
 
@@ -450,7 +455,6 @@ extension AgentsView {
                 }.pickerStyle(.menu).fixedSize().accessibilityIdentifier("agents.filter")
                 TextField("Find agent", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 240)
                     .accessibilityIdentifier("agents.search")
-                reviewButton
                 MacExecutionButton()
                 MacCreateAgentButton { id in
                     query = ""
@@ -459,6 +463,7 @@ extension AgentsView {
                 }.disabled(ui.localAgent.busy || ui.localAgent.taskRunning)
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
+            reviewButton
             Divider()
             MacAgentsColumns {
                 ScrollView {
@@ -742,3 +747,64 @@ private struct RemoteReviewSheet: View {
         }
     }
 }
+
+#if os(macOS)
+private struct MacApprovalSummary: View {
+    let scope: WorkspaceBoundary
+    let typed: TypedInboxRuntime
+    let store: LocalStore
+    let label: String
+    @State private var showing = false
+    @State private var status = "Checking approvals…"
+    @State private var legacy = [AgentEdition]()
+    @State private var legacyFailed = false
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Button("Agent approvals") { showing = true }
+                Text(status)
+                Spacer()
+            }
+            if legacyFailed { Text("Legacy drafts unavailable.") }
+            ForEach(legacy) { draft in
+                Text("Legacy draft · \(draft.settings.name) · Target \(draft.machineBindingId) · Read only. No signed remote briefing. Do not recreate this agent.")
+                    .font(.caption).textSelection(.enabled)
+            }
+        }
+        .padding(.horizontal, 20).padding(.bottom, 8)
+        .sheet(isPresented: $showing) {
+            RemoteReviewSheet(scope: scope, typed: typed, store: store, label: label)
+        }
+        .task(id: showing) {
+            while !showing && !Task.isCancelled {
+                await refresh()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
+    }
+
+    private func refresh() async {
+        do {
+            guard let member = try await store.reader.members(workspaceId: scope.workspaceId)
+                .first(where: { $0.npub == scope.signerNpub }) else { throw FreshCoreError("owner_unavailable") }
+            let owner = member.actorId.lowercased()
+            do {
+                let rows = try await typed.agentWorkspaceTables(ownerActorId: owner).rows()
+                try Task.checkCancellation()
+                legacy = rows.legacyDrafts(owner: owner)
+                legacyFailed = false
+            } catch {
+                if Task.isCancelled { return }
+                legacyFailed = true
+            }
+            let reviews = try await typed.remoteReviews(owner: owner).read()
+            try Task.checkCancellation()
+            let count = reviews.filter { $0.action == .propose }.count
+            status = count == 0 ? "No remote drafts waiting" : "\(count) awaiting your approval"
+        } catch {
+            if !Task.isCancelled { status = "Remote approvals unavailable" }
+        }
+    }
+}
+#endif

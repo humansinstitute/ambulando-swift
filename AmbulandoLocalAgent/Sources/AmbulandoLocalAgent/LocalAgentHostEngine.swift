@@ -875,6 +875,13 @@ public actor LocalAgentHostEngine {
               folders.contains(where: { $0.canonicalPath == launch.workingFolder })
         else { throw LocalAgentError.message("Remote working folder unavailable.") }
         try launch.validate()
+        let external = folders.filter { $0.canonicalPath != home?.path }
+        guard external.count == launch.paths.count, launch.paths.enumerated().allSatisfy({ index, path in
+            external.contains { grant in
+                grant.path.utf8.elementsEqual(path.utf8) && grant.canonicalPath.utf8.elementsEqual(path.utf8)
+                    && (launch.modes == nil || launch.modes?[index] == grant.mode)
+            }
+        }) else { throw LocalAgentError.message("Remote folder grants changed.") }
         return launch
     }
 
@@ -974,7 +981,7 @@ public actor LocalAgentHostEngine {
 
     func sessionContext(_ prompt: String, explicitWorkDir: String?, folders: [FolderGrant], metadata: String? = nil) throws -> (String, String) {
         let launch = try remoteLaunch(folders)
-        let directory = explicitWorkDir ?? launch?.workingFolder ?? home?.path
+        let directory = launch?.workingFolder ?? explicitWorkDir ?? home?.path
             ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
             ?? folders.first?.canonicalPath
             ?? FileManager.default.temporaryDirectory.path

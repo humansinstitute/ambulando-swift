@@ -14,6 +14,24 @@ extension ChiefOfStaffAssignment {
 
 /// Storage 7 rows of one workspace as the owner reads them, plus live workspace membership and assignment.
 public struct AgentWorkspaceRows: Sendable {
+    /// Informational only. A missing status is not authorization to create or adopt.
+    public func legacyDrafts(owner: String) -> [AgentEdition] {
+        editions.filter { draft in
+            draft.kind == .create && draft.meta.ownerId == owner &&
+            !statuses.contains { status in
+                status.agentId == draft.agentId && status.machineBindingId == draft.machineBindingId &&
+                status.state != .awaitingLocalApproval
+            }
+        }
+    }
+
+    public func conflictsWithLegacyAgent(id: String, target: String, name: String) -> Bool {
+        editions.contains { edition in
+            edition.agentId == id || (edition.kind == .create && edition.machineBindingId == target &&
+                edition.settings.name.caseInsensitiveCompare(name) == .orderedSame)
+        }
+    }
+
     public var editions: [AgentEdition]
     public var grants: [AgentGrant]
     public var machines: [AgentMachineOffer]

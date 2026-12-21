@@ -19,6 +19,33 @@ final class RemoteReviewTests: XCTestCase {
                  ]) : .null])
     }
 
+    func testAirPeteApprovalPreservesMiniMeProjectAndBriefing() throws {
+        let project = "/Users/mini/code/wm/autopilot"
+        let briefing = String(repeating: "Review Autopilot. Preserve local edits.\n", count: 180)
+        let target = UUID().uuidString.lowercased()
+        var fields = try XCTUnwrap(event("propose").fields)
+        var spec = try XCTUnwrap(fields["spec"]?.fields)
+        spec["machine_binding_id"] = .string(target)
+        spec["name"] = .string("Autopilot")
+        spec["instructions"] = .string(briefing)
+        spec["model_id"] = .string("default")
+        spec["working_folder"] = .string(project)
+        spec["folders"] = .array([.object(["path": .string(project), "mode": .string("read_write")])])
+        fields["spec"] = .object(spec)
+        let proposal = CoreJSON.object(fields)
+        let approval = event("approve", after: proposal)
+        let claim = event("claim", after: approval)
+        let result = try XCTUnwrap(RemoteReview.read([claim, approval, proposal], owner: owner).first)
+        XCTAssertEqual(result.target, target)
+        XCTAssertEqual(result.instructions, briefing)
+        XCTAssertEqual(result.workingFolder, project)
+        XCTAssertEqual(result.hostSettings.folders, [try AgentFolder(path: project, mode: .readWrite)])
+        XCTAssertEqual(result.hostSettings.modelId, "")
+        spec["working_folder"] = .string(project + "/other")
+        fields["spec"] = .object(spec)
+        XCTAssertThrowsError(try RemoteReview.read([.object(fields)], owner: owner))
+    }
+
     func testChangesRequireNewRevisionAndDecisionHasNoInstructions() throws {
         let p = event("propose"), c = event("request_changes", after: p)
         XCTAssertThrowsError(try RemoteReview.read([p,c,event("propose", after: c)], owner: owner))

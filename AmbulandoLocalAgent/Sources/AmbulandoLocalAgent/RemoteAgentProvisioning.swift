@@ -54,18 +54,29 @@ public struct RemoteLaunch: Codable, Sendable, Equatable {
     static let service = LocalAgentHostEngine.receiptService
     public let claim, instructions, workingFolder: String
     public let paths: [String]
+    // Supplied only by the trusted local owner client, never decoded from proposal settings.
+    private let localProject: String?
+    let modes: [FolderAccessMode]?
 
-    public init(claim: String, instructions: String, workingFolder: String, paths: [String]) {
+    public init(claim: String, instructions: String, workingFolder: String, paths: [String], localProject: String? = nil, modes: [FolderAccessMode]? = nil) {
         self.claim = claim
         self.instructions = instructions
         self.workingFolder = workingFolder
         self.paths = paths
+        self.localProject = localProject
+        self.modes = modes
     }
 
     func validate(root: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Ambulando Remote").path) throws {
-        guard isLowercaseUUID(claim), !instructions.isEmpty, instructions.unicodeScalars.count <= 8192,
-              paths.contains(workingFolder), paths.count <= 50, Set(paths).count == paths.count,
-              paths.allSatisfy({ $0.hasPrefix(root + "/") && canonicalFilesystemPath($0) == $0 && AgentHome.canOpen($0) })
+        guard modes == nil || modes?.count == paths.count,
+              localProject == nil || modes != nil,
+              isLowercaseUUID(claim), !instructions.isEmpty, instructions.unicodeScalars.count <= 8192,
+              paths.contains(where: { $0.utf8.elementsEqual(workingFolder.utf8) }), paths.count <= 50, Set(paths).count == paths.count,
+              paths.allSatisfy({ path in
+                  let exact = localProject.map { path.utf8.elementsEqual($0.utf8) } ?? false
+                  return (exact || path.hasPrefix(root + "/")) && !path.utf8.contains(0)
+                      && canonicalFilesystemPath(path).utf8.elementsEqual(path.utf8) && AgentHome.canOpen(path)
+              })
         else { throw LocalAgentError.message("Remote folder or launch policy refused.") }
     }
 }

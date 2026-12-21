@@ -1,5 +1,6 @@
 import AmbulandoCore
 import AmbulandoLocalAgent
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -212,6 +213,7 @@ final class MacAgentDefinitions {
 
     func allowRemote(_ enabled: Bool, scope: String, model: AppModel) async throws {
         if !enabled {
+            UserDefaults.standard.removeObject(forKey: "remoteProject." + scope)
             UserDefaults.standard.removeObject(forKey: "remoteHost." + scope)
             return
         }
@@ -252,6 +254,7 @@ final class MacAgentDefinitions {
         let settings = item.hostSettings
         guard locallyEnabled(context), item.target == context.bindingId,
               devices.contains(where: { $0.id == item.target && $0.fingerprint == context.fingerprint && !$0.revoked }),
+              !rows.conflictsWithLegacyAgent(id: item.agent, target: item.target, name: settings.name),
               rows.chiefActorId == item.proposer, rows.members.contains(item.proposer),
               AgentDefinitions.offeredBindings(rows.machines, ownerActorId: context.ownerActor).contains(item.target),
               item.action == .approve || AgentDefinitions.modelUsable(machine.models, harness: settings.harness, modelId: settings.modelId)
@@ -261,8 +264,13 @@ final class MacAgentDefinitions {
     private func install(_ review: RemoteReview, _ context: Context, _ machine: MacAgentMachineHost) async throws -> String {
         try await checkHost(context, machine, review)
         let settings = review.hostSettings
+        let permission = UserDefaults.standard.dictionary(forKey: "remoteProject." + context.scope)
+        let project = permission?["binding"] as? String == context.bindingId ? permission?["path"] as? String : nil
         let launch = RemoteLaunch(claim: review.id, instructions: review.instructions,
-                                  workingFolder: review.workingFolder, paths: settings.folders.map(\.path))
+                                  workingFolder: review.workingFolder, paths: settings.folders.map(\.path),
+                                  localProject: project.flatMap { path in
+                                      settings.folders.contains { $0.path.utf8.elementsEqual(path.utf8) } ? path : nil
+                                  }, modes: settings.folders.map { $0.mode == .readWrite ? .readWrite : .readOnly })
         guard locallyEnabled(context) else { throw AgentApplyFailure("host_policy") }
         // The unsandboxed helper resolves the user's home and checks directory descriptors.
         let summary: LocalAgentSummary
@@ -290,7 +298,10 @@ final class MacAgentDefinitions {
     func setOffered(_ offered: Bool, model: AppModel) async throws {
         let context = try await selectedContext(model)
         guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
-        if !offered { UserDefaults.standard.removeObject(forKey: "remoteHost." + context.scope) }
+        if !offered {
+            UserDefaults.standard.removeObject(forKey: "remoteProject." + context.scope)
+            UserDefaults.standard.removeObject(forKey: "remoteHost." + context.scope)
+        }
         try await reconciler.setOffered(offered)
         if context.current() { offers[context.workspaceId] = offered }
         requestRefresh(workspaceId: context.workspaceId)
@@ -526,6 +537,8 @@ final class MacAgentDefinitions {
     }
 
     private func ask(_ edition: AgentEdition, _ current: AgentPortableSettings?, workspace: String, scope: String) {
+        // Delegated storage-7 creates have no immutable launch instructions or signed working directory.
+        guard edition.kind != .create || edition.meta.creatorActorId == edition.meta.ownerId else { return }
         let item = Pending(edition: edition, workspace: workspace, scope: scope, current: current)
         if !pending.contains(item) { pending.removeAll { $0.id == item.id }; pending.append(item) }
     }
@@ -561,6 +574,9 @@ struct MacAgentMachineHost: AgentMachineHost {
     }
 
     func provision(_ edition: AgentEdition) async throws -> AgentHostBinding {
+        guard edition.kind != .create || edition.meta.creatorActorId == edition.meta.ownerId else {
+            throw AgentApplyFailure("legacy_draft")
+        }
         let summary = try await client.provisionAgent(RemoteProvisionRequest(
             definitionId: edition.agentId, name: edition.settings.name, home: home,
             template: AgentTemplateReference(name: edition.templateRef, version: edition.templateVersion)))
@@ -878,6 +894,7 @@ private struct RemoteHostConsent: View {
     @Environment(MacUI.self) private var ui
     let scope: String
     @State private var enabled = false
+    @State private var project: String?
     @State private var busy = false
     @State private var failed = false
 
@@ -889,13 +906,37 @@ private struct RemoteHostConsent: View {
                 do {
                     try await ui.agentDefinitions.allowRemote(value, scope: scope, model: model)
                     enabled = value
+                    if !value { project = nil }
                     failed = false
                 } catch { failed = true }
             }
         }))
         .onAppear { enabled = UserDefaults.standard.string(forKey: "remoteHost." + scope) != nil }
         .disabled(busy || !model.isUnlocked)
-        Text("Only existing folders inside ~/Ambulando Remote are eligible. Each agent also gets a private home.")
+        if enabled {
+            Button("Authorize project for remote agents…") {
+                guard let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) else { return }
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = false
+                panel.canChooseDirectories = true
+                panel.canCreateDirectories = false
+                panel.resolvesAliases = false
+                panel.message = "Allow remotely approved agents in this workspace to request read or write access to this exact project."
+                guard panel.runModal() == .OK, let path = panel.url?.path, path != "/",
+                      model.isUnlocked, model.selectedWorkspaceBoundary?.id == scope,
+                      UserDefaults.standard.string(forKey: "remoteHost." + scope) == binding else { return }
+                UserDefaults.standard.set(["binding": binding, "path": path], forKey: "remoteProject." + scope)
+                project = path
+            }
+            .onAppear {
+                let entry = UserDefaults.standard.dictionary(forKey: "remoteProject." + scope)
+                if entry?["binding"] as? String == UserDefaults.standard.string(forKey: "remoteHost." + scope) {
+                    project = entry?["path"] as? String
+                }
+            }
+            if let project { Text(verbatim: project) }
+        }
+        Text("New agents can request folders under ~/Ambulando Remote or the exact authorized project. Turning off hosting clears project permission for future agents.")
             .font(.caption)
         if failed { Text("Couldn’t change remote hosting.") }
     }

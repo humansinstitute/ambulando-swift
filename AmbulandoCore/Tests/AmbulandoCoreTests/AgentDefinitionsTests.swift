@@ -55,6 +55,21 @@ final class AgentDefinitionsTests: XCTestCase {
                                   folders: v["folders"]!.values!.map { try AgentFolder(path: $0["path"]!.text!, mode: .init(rawValue: $0["mode"]!.text!)!) })
     }
 
+    func testLegacyOfferWithoutStatusIsVisibleButCannotBeReused() throws {
+        let draft = try row(4, Over(name: "Autopilot"), by: delegate)
+        var rows = AgentWorkspaceRows(editions: [draft])
+        XCTAssertEqual(rows.legacyDrafts(owner: owner), [draft])
+        XCTAssertTrue(rows.legacyDrafts(owner: delegate).isEmpty)
+        XCTAssertTrue(rows.conflictsWithLegacyAgent(id: draft.agentId, target: Self.id(8), name: "Other"))
+        XCTAssertTrue(rows.conflictsWithLegacyAgent(id: Self.id(9), target: draft.machineBindingId, name: "autopilot"))
+        XCTAssertFalse(rows.conflictsWithLegacyAgent(id: Self.id(9), target: Self.id(8), name: "Autopilot"))
+        rows.statuses = [AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId,
+                                     requested: draft, applied: nil, state: .awaitingLocalApproval)]
+        XCTAssertEqual(rows.legacyDrafts(owner: owner), [draft])
+        rows.statuses = [AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId, requested: draft, applied: nil, state: .rejected)]
+        XCTAssertTrue(rows.legacyDrafts(owner: owner).isEmpty)
+    }
+
     func testAccessExpansionPerTheSharedVectors() throws {
         let cases = try XCTUnwrap(Self.vectors["expands_access"]?.values)
         XCTAssertEqual(cases.count, 9)
