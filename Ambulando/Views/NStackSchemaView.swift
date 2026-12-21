@@ -134,7 +134,10 @@ struct SchemaSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if summary.version == 6 {
+            if summary.version == 9 {
+                Text("Adds permanent storage for remote agent proposals and decisions. This update grants no folder access and approves no agents. Older clients may pause sync.").font(.amb(.footnote))
+                Text("Base checksum \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+            } else if summary.version == 6 {
                 Text("Permanent storage update only. Older clients may pause sync. Confirm server support before approving. This does not enable execution.").font(.amb(.footnote))
                 Text("Base checksum \(summary.baseSha256)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
             } else {
@@ -142,7 +145,7 @@ struct SchemaSummary: View {
             }
             block("Adds \(summary.addedTables.count) tables", summary.addedTables)
             block("Keeps unchanged", summary.preservedTables)
-            block("Permits", (summary.version == 6 ? [] : [
+            block("Permits", ([6, 9].contains(summary.version) ? [] : [
                 "You: " + summary.ownerPermissions.joined(separator: ", "),
                 "Your Chief of Staff: " + summary.chiefOfStaffPermissions.joined(separator: ", "),
             ]) + summary.verbs.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" })

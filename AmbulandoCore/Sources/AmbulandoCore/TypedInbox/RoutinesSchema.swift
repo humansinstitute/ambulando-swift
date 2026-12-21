@@ -37,7 +37,7 @@ enum RoutinesSchema {
     static func approve(client: TowerClient, path: String, prior: TypedInboxPackage.Profile,
                         candidate: TypedInboxPackage.Profile? = profile) async throws {
         guard let profile = candidate, prior.version == profile.base.version, prior.sha256 == profile.base.sha256,
-              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile else { throw Failure(code: "unreviewed_base") }
+              profile == RoutinesSchema.profile || profile == AgentsSchema.profile || profile == StepSchema.profile || profile == RemoteAgentsSchema.profile else { throw Failure(code: "unreviewed_base") }
         let digest = profile.sha256
         try await client.withTypedScope {
             func exchange(_ method: String, _ suffix: String, _ body: CoreJSON? = nil, read: String? = nil) async throws -> CoreJSON {
@@ -82,5 +82,20 @@ enum StepSchema {
               let manifest = try? CoreJSON.parse(Data(contentsOf: url)), manifest["version"]?.number == 8,
               (try? SHA256Hex.of(manifest.manifestCanonicalData())) == StepChunks.digest else { return nil }
         return .init(version: 8, sha256: StepChunks.digest, base: AgentsSchema.storage, manifest: manifest)
+    }()
+}
+
+/// Sol e85cefe, release-9.json. Only the reviewed storage 8 can precede this release.
+enum RemoteAgentsSchema {
+    static let profile: TypedInboxPackage.Profile? = {
+        guard let prior = StepSchema.profile,
+              let url = Bundle.module.url(forResource: "ambulando-remote-agents-v9", withExtension: "json"),
+              let release = try? CoreJSON.parse(Data(contentsOf: url)),
+              release["manifest_version"]?.number == 9, release["manifest_sha256"]?.text == RemoteReview.digest,
+              release["install_from"] == .array([.object(["manifest_version": .integer(prior.version),
+                                                         "manifest_sha256": .string(prior.sha256)])]),
+              let manifest = release["manifest"], manifest["version"]?.number == 9,
+              (try? SHA256Hex.of(manifest.manifestCanonicalData())) == RemoteReview.digest else { return nil }
+        return .init(version: 9, sha256: RemoteReview.digest, base: StepSchema.storage, manifest: manifest)
     }()
 }

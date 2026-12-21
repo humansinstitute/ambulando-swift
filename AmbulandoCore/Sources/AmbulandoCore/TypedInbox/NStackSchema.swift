@@ -2,7 +2,7 @@ import Foundation
 
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
-    case routines, agents, stepData
+    case routines, agents, stepData, remoteAgents
 }
 
 /// One schema version in this build's reviewed chain for Ambulando App Data: the installed base this build starts from, then each
@@ -82,6 +82,7 @@ public enum NStackSchemaCatalog {
             remaining.append(Node(kind: .routines, profile: candidate))
             if let agents = AgentsSchema.profile { remaining.append(Node(kind: .agents, profile: agents)) }
             if let step = StepSchema.profile { remaining.append(Node(kind: .stepData, profile: step)) }
+            if let remote = RemoteAgentsSchema.profile { remaining.append(Node(kind: .remoteAgents, profile: remote)) }
         }
         let produced = Set(remaining.map { TypedInboxInstallBase(version: $0.profile.version, sha256: $0.profile.sha256) })
         // The chain starts at the one base that no reviewed profile produces, then follows each profile whose base is the previous one.
@@ -123,6 +124,7 @@ public enum NStackSchemaCatalog {
             if node.kind == .routines, let prior { summary = RoutinesSchema.summary(node.profile, over: prior) }
             if node.kind == .agents, let routines = RoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: routines) }
             if node.kind == .stepData, let agents = AgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: agents) }
+            if node.kind == .remoteAgents, let step = StepSchema.profile { summary = RoutinesSchema.summary(node.profile, over: step) }
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
                                              summary: summary, profile: node.profile))
@@ -134,6 +136,7 @@ public enum NStackSchemaCatalog {
         switch kind {
         case .routines: return "Routines tables (version 6)"
         case .agents: return "Agents tables (version 7)"
+        case .remoteAgents: return "Remote agent approvals (version 9)"
         case .stepData: return "Optional Routine step data (version 8)"
         case .inbox: return "Personal Inbox tables (version \(version))"
         case .chiefOfStaff: return "Chief of Staff topic index tables (version \(version))"
@@ -190,8 +193,10 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
-        case .stepData:
-            guard profile == StepSchema.profile, let prior = AgentsSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
+        case .stepData, .remoteAgents:
+            let remote = entry.kind == .remoteAgents
+            guard profile == (remote ? RemoteAgentsSchema.profile : StepSchema.profile),
+                  let prior = remote ? StepSchema.profile : AgentsSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)
@@ -220,6 +225,7 @@ public enum NStackSchemaApprovalFailure {
     }
 
     public static func message(_ error: Error, entry: NStackSchemaEntry) -> String {
+        if entry.kind == .remoteAgents { return "Remote agent schema approval unconfirmed. Check the installed version before retrying." }
         if entry.version == 6 { return "Routines approval unconfirmed. Check again before retrying. " + error.localizedDescription }
         if error is CancellationError { return "Approval was interrupted. Nothing was approved; check again." }
         if let error = error as? TypedInboxApprovalError, let text = error.errorDescription { return text }

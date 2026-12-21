@@ -16,6 +16,8 @@ The Mac Agents landing page counts waiting v9 proposals independently of the tar
 
 ## Storage and recovery
 
+In **Settings → NStack Schema**, an owner starting at verified version 7 must approve version 8 first. After the installed checksum refreshes, review and approve version 9 separately. A different version 8 checksum blocks the upgrade. Confirm version 9 under applied versions before opening remote approvals.
+
 The native candidate uses the canonical version 8 manifest with version set to 9 and NStack's exact `docs/contract/agent_remote_events.json` added under `tables.agent_remote_events`. The SHA-256 of the canonical manifest must match `RemoteAgentStorage.digest`. Require a guarded NStack server and a fresh empty event table before activating storage. Provisioning and schema installation are separate operations. These commands are disabled for encrypted workspaces until a protected event contract exists.
 
 Only a claim that is still the chain head can trigger local provisioning. The local journal records the claim ID before sending and the outcome before reporting. A lost acknowledgement retries the same event. An interrupted creation resumes by definition ID and claim with the original identity. Never transfer claims between machines or delete the journal to retry a failed setup. Inspect the local binding and settings after a terminal failure. Legacy editions and local Autopilot approvals cannot stand in for a remote claim.

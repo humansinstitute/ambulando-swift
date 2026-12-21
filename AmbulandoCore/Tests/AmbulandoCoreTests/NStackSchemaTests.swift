@@ -16,8 +16,8 @@ final class NStackSchemaTests: XCTestCase {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    private let extraVersions: [Int64] = [6, 7, 8]
-    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData]
+    private let extraVersions: [Int64] = [6, 7, 8, 9]
+    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData, .remoteAgents]
 
 
     func testReviewedChain() {
@@ -123,7 +123,7 @@ final class NStackSchemaTests: XCTestCase {
         let pending = snapshot(.installed(AgentsSchema.storage)).pending
         XCTAssertEqual(pending.map(\.version), [8])
         XCTAssertEqual(pending.first?.summary?.addedTables, ["routine_step_data"])
-        XCTAssertTrue(snapshot(.installed(StepSchema.storage)).awaiting.isEmpty)
+        XCTAssertEqual(snapshot(.installed(StepSchema.storage)).pending.map(\.version), [9])
         XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "8", storageSha: StepSchema.storage.sha256))
         XCTAssertTrue(snapshot(.installed(.init(version: 7, sha256: RoutinesSchema.digest))).pending.isEmpty)
 
@@ -217,9 +217,27 @@ extension NStackSchemaTests {
         }
     }
 
+    func testRemoteApprovalRequiresVerifiedStepData() async throws {
+        let seven = snapshot(.installed(AgentsSchema.storage))
+        XCTAssertEqual(seven.pending.map(\.version), [8])
+        XCTAssertEqual(seven.entries.last?.status, .waiting(onVersion: 8))
+        XCTAssertTrue(snapshot(.installed(.init(version: 8, sha256: AgentsSchema.digest))).pending.isEmpty)
+        let eight = snapshot(.installed(StepSchema.storage))
+        XCTAssertEqual(eight.pending.map(\.version), [9])
+        let entry = try XCTUnwrap(eight.pending.first)
+        XCTAssertEqual(entry.kind, .remoteAgents)
+        XCTAssertEqual(entry.baseSha256, StepSchema.storage.sha256)
+        XCTAssertEqual(entry.sha256, "3e9873ce354fb553d1c301665ec2d81e663a3fddb7ed1b9e2ef3022932b970b3")
+        XCTAssertEqual(entry.summary?.addedTables, ["agent_remote_events"])
+        XCTAssertTrue(snapshot(.installed(RemoteReview.storage)).awaiting.isEmpty)
+        try await signedApproval(prior: try XCTUnwrap(StepSchema.profile), candidate: try XCTUnwrap(RemoteAgentsSchema.profile))
+    }
+
     private func signedApproval(prior: TypedInboxPackage.Profile, candidate: TypedInboxPackage.Profile) async throws {
-        let path = "/api/v5/workspaces/\(TypedChiefOfStaffLiveShapeTests.ws)/apps/\(TypedChiefOfStaffLiveShapeTests.app)"
-        let identity = try await makeIdentity()
+        let path = "/api/v5/workspaces/\(TypedChiefOfStaffLiveShapeTests.ws)/apps/\(Fixtures.appNpub)"
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let identity = try await makeIdentity(directory: directory)
         let next = String(candidate.version), last = String(prior.version)
         for mode in ["success", "changedBase", "collision", "wrongDigest", "wrongApproval", "badReadback"] {
             let transport = StubTransport { request in
@@ -253,7 +271,17 @@ extension NStackSchemaTests {
             let client = TowerClient(origin: try TowerOrigin("https://nstack.example"), transport: transport,
                                      signer: identity, typedManifestBase: path)
             do {
-                try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: candidate)
+                if candidate.version >= 8 {
+                    let connection = ConnectionRecord(origin: try TowerOrigin("https://nstack.example"), signerNpub: TestKeys.npub, towerNpub: nil)
+                    let workspace = try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(TypedChiefOfStaffLiveShapeTests.ws, label: "Fixture")))
+                    let runtime = try TypedInboxRuntime.make(boundary: WorkspaceBoundary(connection: connection, workspace: workspace),
+                        store: LocalStore(directory: directory.appendingPathComponent(mode)), signer: identity,
+                        transport: transport, engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
+                    let entry = try XCTUnwrap(snapshot(.installed(candidate.base)).pending.first)
+                    try await runtime.approveSchema(entry)
+                } else {
+                    try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: candidate)
+                }
                 XCTAssertEqual(mode, "success")
             } catch is RoutinesSchema.Failure { XCTAssertNotEqual(mode, "success") }
             let count = ["changedBase": 1, "collision": 2, "wrongDigest": 2, "wrongApproval": 4][mode] ?? 5
