@@ -1820,11 +1820,17 @@ extension LocalAgentHostEngine {
                     repair_only: repairOnly ? true : nil
                 )
                 let dbRef = db, identityRef = identity
+                var signer = HostLaunchBridge.Signer(identity: identityRef, policy: policy)
+                if let attempt, let stepDataClient, attempt.agentNpub == identityRef.npub {
+                    signer.stepExchange = { bytes in
+                        try await stepDataClient.exchangeStepData(bytes, writer: identityRef.npub)
+                    }
+                }
                 return launchBridge.open(
                     context: bridgeContext,
                     agentId: agentKey,
                     agentNpub: identityRef.npub,
-                    sign: .init(identity: identityRef, policy: policy)
+                    sign: signer
                 ) {
                     guard (try? dbRef.desiredState()) == .enabled,
                           (try? dbRef.providerConfig()) == original,

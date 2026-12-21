@@ -394,6 +394,10 @@ extension LocalAgentRegistry {
             }
             try RoutineLaunch.requireActive(state)
         }
+        let stepStore = RoutineDataStore(client: engine.nstackClient, binding: binding, scope: scope, current: current) { run in
+            guard case .started(_, let occurrence) = try await ledger.startForRun(run), occurrence == run
+            else { throw RoutineError.unsupportedAuthority }
+        }
         var children = [String: (engine: ManualRoutine, edition: Data)]()
         for child in request.children {
             let (runner, _) = try await prepareRoutine(child, pipe: pipe)
@@ -443,7 +447,7 @@ extension LocalAgentRegistry {
                                                         routineScope: scope, scopeID: admittedScope ?? delivery.scopeID,
                                                         stepKey: step.key, occurrence: occurrence,
                                                         upstreamSteps: upstreamSteps, expectedData: step.expectedData,
-                                                        stepDataClient: ledger,
+                                                        stepDataClient: step.expectedData == nil && upstreamSteps.isEmpty ? nil : stepStore,
                                                         journal: journal, source: request.source)
         })
         try await driver.configure(delivery: delivery, store: secretStore, journal: journal,

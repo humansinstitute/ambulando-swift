@@ -687,8 +687,6 @@ private actor LedgerFixture {
             }
         case .pending:
             value = ["pending": claim == nil ? [admission].compactMap { $0 } : []]
-        case .stepData:
-            value = [:]
         }
         return Data(try routineJSON(value).utf8)
     }

@@ -122,9 +122,12 @@ Expand a run to inspect recorded step details, timing, validation status,
 available output and expandable **Saved data** variables plus raw JSON.
 When a step's durable structured output is stored in NStack (including outputs
 over 64 KiB omitted from the inline completion summary), expanding the run
-retrieves the saved data on demand via `execution/step-data` and can inspect
-saved revision history without changing the App Data manifest version (works on
-storage 6 and 7).
+retrieves saved revisions on demand from the channel's App Data rows.
+To enable this optional feature, review **Manage Workspace → NStack Schema**
+and approve version 8 over version 7. Deferring leaves existing Routines usable.
+Approval adds an empty history table. It does not backfill old runs or edit
+existing editions. Steps that request saved data need a standard workspace,
+a compatible host and CLI, and channel access for the executor.
 **Run again** opens the current edition for review and normal authorization.
 Confirming starts a separate occurrence. To recover an existing post, use
 the delivery controls instead.

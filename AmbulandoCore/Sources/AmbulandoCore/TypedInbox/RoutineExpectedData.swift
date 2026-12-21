@@ -564,6 +564,7 @@ public struct RoutineStepDataRef: Equatable, Sendable {
   public let dataSHA256: String
   public let sizeBytes: Int64
   public let storedInNStack: Bool
+  public let historySHA256: String?
 
   public init(
     revision: Int64,
@@ -571,7 +572,7 @@ public struct RoutineStepDataRef: Equatable, Sendable {
     attemptNo: Int64,
     dataSHA256: String,
     sizeBytes: Int64,
-    storedInNStack: Bool
+    storedInNStack: Bool, historySHA256: String? = nil
   ) {
     self.revision = revision
     self.attemptId = attemptId
@@ -579,6 +580,7 @@ public struct RoutineStepDataRef: Equatable, Sendable {
     self.dataSHA256 = dataSHA256
     self.sizeBytes = sizeBytes
     self.storedInNStack = storedInNStack
+    self.historySHA256 = historySHA256
   }
 
   public static func parse(_ json: CoreJSON?) -> RoutineStepDataRef? {
@@ -596,7 +598,7 @@ public struct RoutineStepDataRef: Equatable, Sendable {
       attemptNo: attemptNo,
       dataSHA256: sha,
       sizeBytes: sizeBytes,
-      storedInNStack: stored
+      storedInNStack: stored, historySHA256: obj["history_sha256"]?.text
     )
   }
 }

@@ -1,3 +1,4 @@
+import RoutineStorage
 import Foundation
 import XCTest
 @testable import AmbulandoCore
@@ -280,6 +281,7 @@ final class RoutineStepDataTests: XCTestCase, @unchecked Sendable {
     let storageVersion: Int
     var requests: [CoreJSON] = []
     var statusOverride: Int?
+    var subject = ""
 
     init(storageVersion: Int) {
       self.storageVersion = storageVersion
@@ -291,10 +293,10 @@ final class RoutineStepDataTests: XCTestCase, @unchecked Sendable {
       if url.path.hasSuffix("/encryption/state") {
         return (200, ["workspace_id": workspace, "mode": "standard"])
       }
-      XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
+      XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), url.lastPathComponent == "capabilities" ? "6" : "8")
       if url.lastPathComponent == "capabilities" {
         let profile = try XCTUnwrap(RoutinesSchema.profile)
-        let storageDigest = storageVersion == 7 ? AgentsSchema.digest : profile.sha256
+        let storageDigest = storageVersion == 8 ? StepChunks.digest : storageVersion == 7 ? AgentsSchema.digest : profile.sha256
         let tables: [[String: Any]] = RoutineLibrary.names.map {
           ["name": $0, "binding": ["state": "active", "verified": true] as [String: Any]]
         }
@@ -315,70 +317,42 @@ final class RoutineStepDataTests: XCTestCase, @unchecked Sendable {
           ] as [String: Any],
         ] as [String: Any])
       }
-      XCTAssertTrue(url.path.hasSuffix("/execution/step-data"))
+      XCTAssertTrue(url.path.hasSuffix("/tables/routine_step_data/query"))
       let bytes = try XCTUnwrap(request.httpBody)
       XCTAssertTrue(signature.tags.contains(["payload", SHA256Hex.of(bytes)]))
-      XCTAssertTrue(signature.tags.contains { $0.first == "nonce" })
+      XCTAssertEqual(request.httpMethod, "POST")
       let body = try CoreJSON.parse(bytes)
       requests.append(body)
       if let statusOverride {
         return (statusOverride, ["code": statusOverride == 404 ? "not_found" : "denied"])
       }
       let bigText = String(repeating: "podcast-idea-", count: 6000) // > 72 KiB durable payload
-      switch body["action"]?.text {
-      case "read":
-        let current: [String: Any] = [
-          "step_key": "find_ideas",
-          "attempt_id": "55555555-5555-4555-8555-555555555555",
-          "attempt_no": 2,
-          "revision": 2,
-          "size_bytes": bigText.utf8.count,
-          "data": [
-            "ideas": ["Last Train", "Night Bakers"],
-            "recommendation": "Last Train",
-            "confidence": 85,
-            "notes": bigText,
-          ] as [String: Any],
-        ]
-        var resp: [String: Any] = ["step_data": current]
-        if body["include_history"] == .bool(true) {
-          resp["history"] = [
-            [
-              "step_key": "find_ideas",
-              "attempt_id": "55555555-5555-4555-8555-555555555554",
-              "attempt_no": 1,
-              "revision": 1,
-              "data": ["ideas": ["Last Train"]],
-            ] as [String: Any],
-            current,
-          ]
-        }
-        return (200, resp)
-      case "list":
-        return (200, [
-          "steps": [
-            [
-              "step_key": "find_ideas",
-              "attempt_id": "55555555-5555-4555-8555-555555555555",
-              "attempt_no": 2,
-              "revision": 2,
-              "data": ["ideas": ["Last Train", "Night Bakers"]],
-            ] as [String: Any],
-          ],
-        ])
-      default:
-        throw URLError(.unsupportedURL)
+      let filters = try XCTUnwrap(body["where"]?.values)
+      let channel = try XCTUnwrap(filters[0]["value"]?.text)
+      let occurrence = try XCTUnwrap(filters[1]["value"]?.text)
+      var rows = [StepChunks.Row]()
+      for revision in 1...2 {
+        let data = try JSONSerialization.data(withJSONObject: ["confidence": 85, "notes": bigText] as StepChunks.Row, options: .sortedKeys)
+        let batch = try StepChunks.batch(channel: channel, subject: subject, occurrence: occurrence, step: "find_ideas",
+          attempt: "55555555-5555-4555-8555-55555555555\(revision + 3)", revision: revision, bytes: data)
+        rows += try XCTUnwrap(batch["ops"] as? [StepChunks.Row])
       }
+      return (200, ["rows": Array(rows.reversed()), "has_more": false])
     }
   }
 
-  func testDurableStepDataReadAndListWorkOnStorage6And7() async throws {
+  func testDurableStepDataReadAndListRequireStorage8() async throws {
     let channel = UUID().uuidString.lowercased()
     let subject = UUID().uuidString.lowercased()
     let occurrence = UUID().uuidString.lowercased()
     let attemptId = "55555555-5555-4555-8555-555555555555"
 
-    for storageVersion in [6, 7] {
+    let payload = try JSONSerialization.data(withJSONObject: ["confidence": 85, "notes": String(repeating: "podcast-idea-", count: 6000)] as StepChunks.Row, options: .sortedKeys)
+    let hash = SHA256Hex.of(payload)
+    let history = "55555555-5555-4555-8555-555555555554:1:\(hash)\n\(attemptId):2:\(hash)"
+    let ref = RoutineStepDataRef(revision: 2, attemptId: attemptId, attemptNo: 2, dataSHA256: hash,
+      sizeBytes: Int64(payload.count), storedInNStack: true, historySHA256: SHA256Hex.of(Data(history.utf8)))
+    for storageVersion in [6, 7, 8] {
       let server = StepDataServer(storageVersion: storageVersion)
       let directory = temporaryDirectory()
       defer { try? FileManager.default.removeItem(at: directory) }
@@ -395,41 +369,50 @@ final class RoutineStepDataTests: XCTestCase, @unchecked Sendable {
         assignment: { nil }
       )
 
+      server.subject = subject
+      if storageVersion < 8 {
+        do {
+          _ = try await runtime.routineStepDataList(channel: channel, subjectId: subject, occurrenceId: occurrence, references: [:])
+          XCTFail("Expected deferred schema")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_profile_unavailable") }
+        XCTAssertTrue(server.requests.isEmpty)
+        continue
+      }
       let readResult = try await runtime.routineStepDataRead(
         channel: channel,
         subjectId: subject,
         occurrenceId: occurrence,
         stepKey: "find_ideas",
-        attemptId: attemptId,
+        reference: ref,
         includeHistory: true
       )
       XCTAssertEqual(readResult.current?.revision, 2)
       XCTAssertEqual(readResult.current?.data?["confidence"]?.number, 85)
       XCTAssertGreaterThan(readResult.current?.data?["notes"]?.text?.utf8.count ?? 0, 65536)
       XCTAssertEqual(readResult.history.count, 2)
+      let forged = RoutineStepDataRecord(stepKey: "find_ideas", attemptId: UUID().uuidString, revision: 2, dataSHA256: hash)
+      XCTAssertThrowsError(try TypedInboxRuntime.verifySavedSteps([forged], reference: ref, history: false))
+      XCTAssertThrowsError(try TypedInboxRuntime.verifySavedSteps([forged, readResult.history[1]], reference: ref, history: true))
 
       let listResult = try await runtime.routineStepDataList(
         channel: channel,
         subjectId: subject,
         occurrenceId: occurrence,
-        includeData: true
+        references: ["find_ideas": ref], includeData: true
       )
       XCTAssertEqual(listResult.count, 1)
       XCTAssertEqual(listResult[0].stepKey, "find_ideas")
 
       XCTAssertEqual(server.requests.count, 2)
-      XCTAssertEqual(server.requests[0]["action"]?.text, "read")
-      XCTAssertEqual(server.requests[0]["include_history"], .bool(true))
-      XCTAssertEqual(server.requests[1]["action"]?.text, "list")
-      XCTAssertEqual(server.requests[1]["include_data"], .bool(true))
-
+      XCTAssertEqual(server.requests[0]["where"]?.values?.count, 3)
+      XCTAssertEqual(server.requests[1]["where"]?.values?.count, 2)
       server.statusOverride = 404
       do {
         _ = try await runtime.routineStepDataRead(
           channel: channel,
           subjectId: subject,
           occurrenceId: occurrence,
-          stepKey: "missing"
+          stepKey: "missing", reference: ref
         )
         XCTFail("Expected 404 to throw step_data_not_found")
       } catch let err as FreshCoreError {

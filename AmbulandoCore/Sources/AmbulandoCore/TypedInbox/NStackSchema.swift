@@ -2,9 +2,7 @@ import Foundation
 
 public enum NStackSchemaKind: String, Sendable, Equatable {
     case inbox, chiefOfStaff
-    #if os(macOS)
-    case routines, agents
-    #endif
+    case routines, agents, stepData
 }
 
 /// One schema version in this build's reviewed chain for Ambulando App Data: the installed base this build starts from, then each
@@ -79,13 +77,12 @@ public enum NStackSchemaCatalog {
     public static func snapshot(installed: NStackSchemaInstalled, inbox: TypedInboxPackage, chiefOfStaff: TypedChiefOfStaffPackage?, canApprove: Bool) -> NStackSchemaSnapshot {
         struct Node { let kind: NStackSchemaKind; let profile: TypedInboxPackage.Profile }
         var remaining = inbox.profiles.map { Node(kind: .inbox, profile: $0) } + (chiefOfStaff?.profiles ?? []).map { Node(kind: .chiefOfStaff, profile: $0) }
-        #if os(macOS)
         let prior = chiefOfStaff?.profiles.first { $0.version == 5 && $0.sha256 == RoutinesSchema.base.sha256 }
         if prior != nil, let candidate = RoutinesSchema.profile {
             remaining.append(Node(kind: .routines, profile: candidate))
             if let agents = AgentsSchema.profile { remaining.append(Node(kind: .agents, profile: agents)) }
+            if let step = StepSchema.profile { remaining.append(Node(kind: .stepData, profile: step)) }
         }
-        #endif
         let produced = Set(remaining.map { TypedInboxInstallBase(version: $0.profile.version, sha256: $0.profile.sha256) })
         // The chain starts at the one base that no reviewed profile produces, then follows each profile whose base is the previous one.
         guard let first = remaining.first(where: { !produced.contains($0.profile.base) }) else {
@@ -123,10 +120,9 @@ public enum NStackSchemaCatalog {
                                          baseVersion: nil, baseSha256: nil, status: status(0), summary: nil, profile: nil)]
         for (offset, node) in chain.enumerated() {
             var summary = node.kind == .inbox ? inbox.summary(for: node.profile) : chiefOfStaff?.summary(for: node.profile)
-            #if os(macOS)
             if node.kind == .routines, let prior { summary = RoutinesSchema.summary(node.profile, over: prior) }
             if node.kind == .agents, let routines = RoutinesSchema.profile { summary = RoutinesSchema.summary(node.profile, over: routines) }
-            #endif
+            if node.kind == .stepData, let agents = AgentsSchema.profile { summary = RoutinesSchema.summary(node.profile, over: agents) }
             entries.append(NStackSchemaEntry(kind: node.kind, title: title(node.kind, node.profile.version), version: node.profile.version, sha256: node.profile.sha256,
                                              baseVersion: node.profile.base.version, baseSha256: node.profile.base.sha256, status: status(offset + 1),
                                              summary: summary, profile: node.profile))
@@ -136,10 +132,9 @@ public enum NStackSchemaCatalog {
 
     static func title(_ kind: NStackSchemaKind, _ version: Int64) -> String {
         switch kind {
-        #if os(macOS)
         case .routines: return "Routines tables (version 6)"
         case .agents: return "Agents tables (version 7)"
-        #endif
+        case .stepData: return "Optional Routine step data (version 8)"
         case .inbox: return "Personal Inbox tables (version \(version))"
         case .chiefOfStaff: return "Chief of Staff topic index tables (version \(version))"
         }
@@ -188,7 +183,6 @@ extension TypedInboxRuntime {
     public func approveSchema(_ entry: NStackSchemaEntry) async throws {
         guard entry.status == .pending, let profile = entry.profile else { throw TypedInboxApprovalError("not_pending") }
         switch entry.kind {
-        #if os(macOS)
         case .routines:
             guard profile == RoutinesSchema.profile, let prior = chiefOfStaffPackage?.profiles.first(where: { $0.version == 5 }) else {
                 throw RoutinesSchema.Failure(code: "unreviewed_profile")
@@ -196,6 +190,11 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior)
+        case .stepData:
+            guard profile == StepSchema.profile, let prior = AgentsSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
+            let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
+            let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
+            try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)
         case .agents:
             guard profile == AgentsSchema.profile, let prior = RoutinesSchema.profile else { throw RoutinesSchema.Failure(code: "unreviewed_profile") }
             // No machine, model or host-readiness prerequisite: owner authority, the reviewed profile and base, and Tower's checksum are the
@@ -203,7 +202,6 @@ extension TypedInboxRuntime {
             let path = "/api/v5/workspaces/\(boundary.workspaceId.lowercased())/apps/\(boundary.appNpub)"
             let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer, typedManifestBase: path)
             try await RoutinesSchema.approve(client: client, path: path, prior: prior, candidate: profile)
-        #endif
         case .inbox: try await approve(profile)
         case .chiefOfStaff: try await approveChiefOfStaff(profile)
         }
@@ -217,9 +215,7 @@ public enum NStackSchemaApprovalFailure {
     public static func code(_ error: Error) -> String {
         if case TowerError.http(let status, let code, _) = error { return code ?? "http_\(status)" }
         if let error = error as? FreshCoreError { return error.code }
-        #if os(macOS)
         if let error = error as? RoutinesSchema.Failure { return error.code }
-        #endif
         return "network"
     }
 
@@ -228,13 +224,10 @@ public enum NStackSchemaApprovalFailure {
         if error is CancellationError { return "Approval was interrupted. Nothing was approved; check again." }
         if let error = error as? TypedInboxApprovalError, let text = error.errorDescription { return text }
         if let error = error as? TypedChiefOfStaffApprovalError, let text = error.errorDescription { return text }
-        #if os(macOS)
         if entry.kind == .agents { return agents(error) }
-        #endif
         return "The schema could not be approved (\(code(error))). Nothing was approved."
     }
 
-    #if os(macOS)
     /// Storage 7. The review checks run before anything is staged, so those refusals can say nothing was approved. Any later failure
     /// may follow staging and is reported as unconfirmed.
     static func agents(_ error: Error) -> String {
@@ -251,5 +244,4 @@ public enum NStackSchemaApprovalFailure {
         else { detail = "" }
         return "Agents storage 7 approval was not confirmed (\(code(error))). " + detail + "Check the installed version before retrying."
     }
-    #endif
 }

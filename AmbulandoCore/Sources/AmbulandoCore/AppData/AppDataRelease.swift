@@ -132,9 +132,7 @@ public enum AppDataCompatibility {
     }
 
     public static func allows(_ profile: AppDataProfile, storage: String?, storageSha: String? = nil) -> Bool {
-        #if os(macOS)
         if profile == .v53, RoutinesSchema.storages.contains(where: { String($0.version) == storage && $0.sha256 == storageSha }) { return true }
-        #endif
         return production.contains { matches($0, profile, storage, storageSha) } || lock.withLock { injected.contains { matches($0, profile, storage, storageSha) } }
     }
 

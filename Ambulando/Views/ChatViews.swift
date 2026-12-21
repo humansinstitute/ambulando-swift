@@ -2358,6 +2358,9 @@ struct LinkedRoutineRun: View {
                             if let inputs = step.inputsJSON { Text(verbatim: "Inputs  " + inputs) }
                             if let result = step.result { Text(verbatim: "Output  " + result) }
                             if let data = step.dataJSON { Text(verbatim: data) }
+                            if let ref = step.stepData {
+                                SavedRoutineStep(boundary: boundary, link: link, step: step.stepKey, reference: ref)
+                            }
                             if let error = step.error { Text(verbatim: error).foregroundStyle(.red) }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
@@ -2393,5 +2396,50 @@ struct LinkedRoutineRun: View {
             } catch {}
             failed = true
         }
+    }
+}
+
+private struct SavedRoutineStep: View {
+    @Environment(AppModel.self) private var model
+    let boundary: WorkspaceBoundary?
+    let link: RoutineRunLink
+    let step: String
+    let reference: RoutineStepDataRef
+    @State private var loaded: String?
+    @State private var loading = false
+    @State private var failed = false
+
+    var body: some View {
+        DisclosureGroup("Saved data · revision \(reference.revision)") {
+            if let loaded {
+                Text(verbatim: loaded).font(.caption.monospaced()).textSelection(.enabled)
+            } else if loading {
+                ProgressView()
+            } else {
+                Button(failed ? "Retry loading saved data" : "Load saved data") {
+                    Task { await load() }
+                }
+                if failed { Text("Could not verify this revision. Check access and the workspace schema.") }
+            }
+        }
+    }
+
+    private func load() async {
+        guard let boundary, model.selectedWorkspaceBoundary == boundary,
+              let target = model.personalInboxTarget(workspaceId: link.workspace),
+              target.boundary == boundary, target.isCurrent, let runtime = target.typed else { return }
+        loading = true
+        defer { loading = false }
+        let request = link, key = step, ref = reference
+        do {
+            let result = try await target.runtime.engine.perform("routine-data-\(request.occurrence)-\(key)-\(ref.attemptId)", priority: .user) {
+                try await runtime.routineStepDataRead(channel: request.channel, subjectId: request.routine,
+                    occurrenceId: request.occurrence, stepKey: key, reference: ref)
+            }
+            guard target.isCurrent, model.selectedWorkspaceBoundary == boundary, model.isUnlocked else { return }
+            guard result.current?.revision == ref.revision, result.current?.dataSHA256 == ref.dataSHA256
+            else { failed = true; return }
+            loaded = result.rawJSON
+        } catch { failed = true }
     }
 }

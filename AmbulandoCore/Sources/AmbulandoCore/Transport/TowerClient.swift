@@ -97,6 +97,7 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         guard p.count >= 8, p[0].isEmpty, p[1] == "api", p[2] == "v5", p[3] == "workspaces", UUID(uuidString: p[4]) != nil, p[5] == "apps",
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
+        if rest == ["tables", "routine_step_data", "query"] { return true }
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
         if rest.count >= 3, rest[0] == "tables", RoutineLibrary.names.contains(rest[1]) {
             if rest.count == 3 { return rest[2] == "query" }

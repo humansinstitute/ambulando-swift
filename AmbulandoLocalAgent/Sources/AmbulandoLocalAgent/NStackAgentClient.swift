@@ -1070,3 +1070,54 @@ extension NStackAgentClient {
     }
 
 }
+
+import RoutineStorage
+
+extension NStackAgentClient {
+    // Only host-generated requests. The bridge never accepts a URL, table or batch.
+    func stepRows(binding: WorkspaceEnrollmentBinding, scope: RoutineAuthority, occurrence: String,
+                  step: String, write: StepChunks.Record? = nil,
+                  current: @Sendable () throws -> Bool) async throws -> [StepChunks.Record] {
+        guard binding.enabled, binding.agentNpub == identity.npub, binding.origin == scope.origin,
+              binding.workspaceId == scope.workspace, binding.appNpub == scope.app,
+              isLowercaseUUID(occurrence), isLowercaseUUID(scope.channel), isLowercaseUUID(scope.routine)
+        else { throw RoutineError.unsupportedAuthority }
+        let base = "/api/v5/workspaces/\(scope.workspace)/apps/\(scope.app)"
+        let state = try await routineRequest(binding, path: "/api/v4/flightdeck-pg/workspaces/\(scope.workspace)/encryption/state", current: current)
+        guard state["workspace_id"] as? String == scope.workspace, state["mode"] as? String == "standard"
+        else { throw RoutineError.unsupportedAuthority }
+        let caps = try await routineRequest(binding, path: base + "/capabilities", current: current)
+        try RoutineTool.verifyProfile(caps)
+        guard caps["storage_manifest_sha256"] as? String == StepChunks.digest else { throw RoutineError.profileUnavailable }
+
+        func send(_ suffix: String, _ body: RoutineObject, isolation: isolated NStackAgentClient) async throws -> Data {
+            try Task.checkCancellation()
+            guard try current() else { throw RoutineError.unsupportedAuthority }
+            var request = try signedRequest(binding: binding, method: "POST", pathAndQuery: base + suffix, bodyObject: body, routine: true)
+            request.setValue("8", forHTTPHeaderField: "x-nstack-app-data-manifest-version")
+            let (data, response) = try await session.data(for: request, delegate: NoRedirectDelegate())
+            guard try current(), response.url == request.url, let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode), data.count <= 2_000_000 else { throw RoutineError.writeUnconfirmed }
+            return data
+        }
+        if let write {
+            _ = try await send("/batch", StepChunks.batch(channel: scope.channel, subject: scope.routine,
+                occurrence: occurrence, step: step, attempt: write.attempt, revision: write.revision, bytes: write.bytes), isolation: self)
+        }
+        var rows = [RoutineObject]()
+        var body: RoutineObject = ["where": [("container_id", scope.channel), ("occurrence_id", occurrence), ("step_key", step)]
+            .map { ["column": $0.0, "op": "eq", "value": $0.1] }, "limit": 32]
+        for _ in 0..<32 {
+            let data = try await send("/tables/routine_step_data/query", body, isolation: self)
+            guard let result = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+                  let page = result["rows"] as? [RoutineObject] else { throw RoutineError.writeUnconfirmed }
+            rows += page
+            if result["has_more"] as? Bool != true {
+                return try StepChunks.decode(rows, channel: scope.channel, subject: scope.routine, occurrence: occurrence, step: step)
+            }
+            guard let cursor = result["after"] as? String, !cursor.isEmpty else { throw RoutineError.writeUnconfirmed }
+            body["after"] = cursor
+        }
+        throw RoutineError.writeUnconfirmed
+    }
+}

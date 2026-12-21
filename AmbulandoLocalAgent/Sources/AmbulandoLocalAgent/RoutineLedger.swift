@@ -9,7 +9,6 @@ protocol LedgerAdmission: ManualRoutineDriver {
 enum LedgerQuery: Sendable {
     case inspect, binding, pending, read(String), deliver(String)
     case admit(trigger: String, source: String, inputs: Data, post: Bool? = nil)
-    case stepData(Data)
 
     func request(_ scope: RoutineAuthority) throws -> (URL, Data) {
         guard let origin = URL(string: scope.origin), origin.scheme == "https",
@@ -50,14 +49,7 @@ enum LedgerQuery: Sendable {
             fields["source_id"] = source
             fields["version_id"] = scope.edition
             fields["inputs"] = object
-        case .stepData(let payload):
-            guard let extra = try JSONSerialization.jsonObject(with: payload) as? RoutineObject else {
-                throw RoutineError.invalidDefinition
-            }
-            url.appendPathComponent("step-data")
-            for (k, v) in extra { fields[k] = v }
-            fields["channel_id"] = scope.channel
-            fields["subject_id"] = scope.routine
+
         }
         return (url, Data(try routineJSON(fields).utf8))
     }
@@ -212,92 +204,6 @@ struct RoutineLedger: Sendable {
               let row = rows.first(where: { $0["source_id"] as? String == source && $0["kind"] as? String == "api" })
         else { throw RoutineError.unsupportedAuthority }
         return (try validate(row, trigger: trigger, source: source, inputs: inputs), row["scope_id"] as? String)
-    }
-}
-
-extension RoutineLedger: RoutineStepDataClient {
-    func openAttempt(occurrence: String, stepKey: String, agentNpub: String,
-                     upstreamSteps: [String], repairOnly: Bool) async throws -> RoutineStepDataAttempt {
-        let reqObj: RoutineObject = [
-            "action": "open_attempt",
-            "occurrence_id": occurrence,
-            "step_key": stepKey,
-            "agent_npub": agentNpub,
-            "upstream_steps": upstreamSteps,
-            "repair_only": repairOnly,
-        ]
-        let reply = try await read(.stepData(Data(try routineJSON(reqObj).utf8)))
-        guard let attemptID = reply["attempt_id"] as? String, isLowercaseUUID(attemptID),
-              let attemptNo = reply["attempt_no"] as? Int, attemptNo >= 1,
-              let state = reply["state"] as? String,
-              let curRev = reply["current_revision"] as? Int, curRev >= 0
-        else { throw RoutineError.writeUnconfirmed }
-        return RoutineStepDataAttempt(
-            attemptID: attemptID,
-            attemptNo: attemptNo,
-            stepKey: stepKey,
-            agentNpub: agentNpub,
-            upstreamSteps: upstreamSteps,
-            state: state,
-            repairOnly: repairOnly,
-            currentRevision: curRev
-        )
-    }
-
-    func closeAttempt(occurrence: String, stepKey: String, attemptID: String, state: String) async throws {
-        let reqObj: RoutineObject = [
-            "action": "close_attempt",
-            "occurrence_id": occurrence,
-            "step_key": stepKey,
-            "attempt_id": attemptID,
-            "state": state,
-        ]
-        _ = try await read(.stepData(Data(try routineJSON(reqObj).utf8)))
-    }
-
-    func readStepData(occurrence: String, stepKey: String) async throws -> RoutineStepDataRecord {
-        let reqObj: RoutineObject = [
-            "action": "read",
-            "occurrence_id": occurrence,
-            "step_key": stepKey,
-        ]
-        let reply = try await read(.stepData(Data(try routineJSON(reqObj).utf8)))
-        guard let found = reply["found"] as? Bool else { throw RoutineError.writeUnconfirmed }
-        let revision = reply["revision"] as? Int ?? 0
-        if !found {
-            return RoutineStepDataRecord(
-                found: false,
-                revision: 0,
-                attemptID: reply["attempt_id"] as? String,
-                attemptNo: reply["attempt_no"] as? Int,
-                attemptState: reply["attempt_state"] as? String,
-                writerNpub: nil,
-                data: Data("null".utf8),
-                dataSHA256: nil,
-                sizeBytes: 0,
-                recordedAt: nil
-            )
-        }
-        guard let canonical = reply["data_canonical"] as? String,
-              let expectedHash = reply["data_sha256"] as? String,
-              let attemptID = reply["attempt_id"] as? String, isLowercaseUUID(attemptID),
-              let attemptNo = reply["attempt_no"] as? Int, attemptNo >= 1
-        else { throw RoutineError.writeUnconfirmed }
-        let bytes = Data(canonical.utf8)
-        guard SHA256Hex.of(bytes) == expectedHash,
-              (try? JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)) != nil else { throw RoutineError.writeUnconfirmed }
-        return RoutineStepDataRecord(
-            found: true,
-            revision: revision,
-            attemptID: attemptID,
-            attemptNo: attemptNo,
-            attemptState: reply["attempt_state"] as? String,
-            writerNpub: reply["writer_npub"] as? String,
-            data: bytes,
-            dataSHA256: expectedHash,
-            sizeBytes: reply["size_bytes"] as? Int ?? bytes.count,
-            recordedAt: reply["recorded_at"] as? String
-        )
     }
 }
 
@@ -542,7 +448,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         }
         var inline = Data(try routineJSON(fields).utf8)
         if inline.count > 65536 {
-            // Structured data already persisted durably in NStack (`execution/step-data`)
+            // Structured data already persisted durably in App Data
             // can be omitted from the 64 KiB completion summary without losing it.
             var steps = fields["steps"] as? RoutineObject ?? [:]
             let durableKeys = steps.keys.filter { key in

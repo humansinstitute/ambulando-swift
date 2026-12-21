@@ -88,6 +88,9 @@ struct NStackSchemaView: View {
     @ViewBuilder private func pendingRow(_ entry: NStackSchemaEntry, snapshot: NStackSchemaSnapshot, target: NStackSchemaTarget?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(entry.title).font(.amb(.subheadline).weight(.semibold))
+            if entry.kind == .stepData {
+                Text("Save structured results for steps that request them. Existing Routines can continue without this update. Approval adds storage only and leaves earlier runs unchanged.").font(.amb(.footnote))
+            }
             if let summary = entry.summary { SchemaSummary(summary: summary) }
             switch entry.status {
             case .pending:
@@ -201,6 +204,9 @@ struct NStackSchemaNotice: ViewModifier {
                     ForEach(pending) { entry in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(entry.title).font(.amb(.subheadline).weight(.semibold))
+            if entry.kind == .stepData {
+                Text("Save structured results for steps that request them. Existing Routines can continue without this update. Approval adds storage only and leaves earlier runs unchanged.").font(.amb(.footnote))
+            }
                             if let summary = entry.summary { SchemaSummary(summary: summary) }
                         }
                     }

@@ -5,6 +5,7 @@ let package = Package(
     name: "AmbulandoCore",
     platforms: [.iOS(.v18), .macOS(.v15)],
     products: [
+        .library(name: "RoutineStorage", targets: ["RoutineStorage"]),
         .library(name: "AmbulandoCore", targets: ["AmbulandoCore"]),
         .library(name: "AmbulandoSyncCrypto", targets: ["AmbulandoSyncCrypto"]),
     ],
@@ -16,6 +17,7 @@ let package = Package(
         .package(url: "https://github.com/krzyzanowskim/CryptoSwift", exact: "1.9.0"),
     ],
     targets: [
+        .target(name: "RoutineStorage"),
         .target(
             name: "AmbulandoSyncCrypto",
             dependencies: [
@@ -26,10 +28,11 @@ let package = Package(
             name: "AmbulandoCore",
             dependencies: [
                 "AmbulandoSyncCrypto",
+                "RoutineStorage",
                 .product(name: "P256K", package: "swift-secp256k1"),
                 .product(name: "CryptoSwift", package: "CryptoSwift"),
             ],
-            resources: [.copy("TypedInbox/Resources/ambulando-routines-v6.json"), .copy("AgentDefinitions/Resources/ambulando-agents-v7.json"), .copy("FreshCore/Resources/ambulando-core-v1.json"), .copy("FreshCore/Resources/ambulando-core-v1-60.json"), .copy("TypedInbox/Resources/ambulando-typed-inbox-v1.json"), .copy("TypedInbox/Resources/inbox-channel-defaults.md"), .copy("TypedInbox/ChiefOfStaff/Resources/ambulando-typed-chief-of-staff-v1.json")],
+            resources: [.copy("TypedInbox/Resources/ambulando-routine-step-data-v8.json"), .copy("TypedInbox/Resources/ambulando-routines-v6.json"), .copy("AgentDefinitions/Resources/ambulando-agents-v7.json"), .copy("FreshCore/Resources/ambulando-core-v1.json"), .copy("FreshCore/Resources/ambulando-core-v1-60.json"), .copy("TypedInbox/Resources/ambulando-typed-inbox-v1.json"), .copy("TypedInbox/Resources/inbox-channel-defaults.md"), .copy("TypedInbox/ChiefOfStaff/Resources/ambulando-typed-chief-of-staff-v1.json")],
             linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .testTarget(name: "AmbulandoSyncCryptoTests", dependencies: ["AmbulandoSyncCrypto"]),

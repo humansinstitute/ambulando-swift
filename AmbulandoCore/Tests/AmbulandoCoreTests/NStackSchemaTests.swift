@@ -16,13 +16,9 @@ final class NStackSchemaTests: XCTestCase {
         NStackSchemaCatalog.snapshot(installed: installed, inbox: inbox, chiefOfStaff: cos, canApprove: canApprove)
     }
 
-    #if os(macOS)
-    private let extraVersions: [Int64] = [6, 7]
-    private let extraKinds: [NStackSchemaKind] = [.routines, .agents]
-    #else
-    private let extraVersions: [Int64] = []
-    private let extraKinds: [NStackSchemaKind] = []
-    #endif
+    private let extraVersions: [Int64] = [6, 7, 8]
+    private let extraKinds: [NStackSchemaKind] = [.routines, .agents, .stepData]
+
 
     func testReviewedChain() {
         let s = snapshot(.installed(v2))
@@ -61,7 +57,6 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(s.pending.first?.title, "Chief of Staff topic index tables (version 5)")
     }
 
-    #if os(macOS)
     func testOnV5OnlyExactRoutinesSuccessorIsPending() throws {
         let s = snapshot(.installed(v5))
         XCTAssertEqual(s.pending.map(\.version), [6])
@@ -125,7 +120,11 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertEqual(item.baseSha256, RoutinesSchema.digest)
         XCTAssertEqual(item.summary?.addedTables, AgentsSchema.tables.sorted())
         XCTAssertEqual(item.summary?.verbs, [:], "storage 7 adds no verb")
-        XCTAssertTrue(snapshot(.installed(AgentsSchema.storage)).awaiting.isEmpty)
+        let pending = snapshot(.installed(AgentsSchema.storage)).pending
+        XCTAssertEqual(pending.map(\.version), [8])
+        XCTAssertEqual(pending.first?.summary?.addedTables, ["routine_step_data"])
+        XCTAssertTrue(snapshot(.installed(StepSchema.storage)).awaiting.isEmpty)
+        XCTAssertTrue(AppDataCompatibility.allows(.v53, storage: "8", storageSha: StepSchema.storage.sha256))
         XCTAssertTrue(snapshot(.installed(.init(version: 7, sha256: RoutinesSchema.digest))).pending.isEmpty)
 
         let v7 = try XCTUnwrap(AgentsSchema.profile?.manifest), v6 = try XCTUnwrap(RoutinesSchema.profile?.manifest)
@@ -155,15 +154,6 @@ final class NStackSchemaTests: XCTestCase {
         XCTAssertFalse(caps(.init(version: 8, sha256: AgentsSchema.digest)).verifiesRoutineProfile(routines, required: ["devices"]))
     }
 
-    #else
-    func testOnV5EverythingIsAppliedAndNothingIsPending() {
-        let s = snapshot(.installed(v5))
-        XCTAssertEqual(s.entries.map(\.status), [.applied, .applied, .applied, .applied])
-        XCTAssertTrue(s.pending.isEmpty)
-        XCTAssertTrue(s.awaiting.isEmpty)
-    }
-
-    #endif
 
     func testUnknownBaseFailsClosedAndNothingIsOfferedOrClaimedApplied() {
         // Right version number, wrong digest: not the reviewed base.
@@ -209,6 +199,10 @@ final class NStackSchemaTests: XCTestCase {
 extension NStackSchemaTests {
     func testRoutinesSignedApprovalAndCollisionHandling() async throws {
         try await signedApproval(prior: try XCTUnwrap(cos.profiles.last), candidate: try XCTUnwrap(RoutinesSchema.profile))
+    }
+
+    func testStepDataSignedApprovalOverExactlyV7() async throws {
+        try await signedApproval(prior: try XCTUnwrap(AgentsSchema.profile), candidate: try XCTUnwrap(StepSchema.profile))
     }
 
     func testAgentsSignedApprovalOverExactlyV6() async throws {

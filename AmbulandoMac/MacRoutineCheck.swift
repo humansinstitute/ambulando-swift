@@ -57,8 +57,9 @@
         ])
       }
       guard path.hasPrefix("/api/v5/"),
-        request.value(forHTTPHeaderField: "x-nstack-app-data-manifest-version") == "6"
+        request.value(forHTTPHeaderField: "x-nstack-app-data-manifest-version") == (path.hasSuffix("/tables/routine_step_data/query") ? "8" : "6")
       else { return nil }
+      let saved = Data(#"{"confidence":85,"episode_count":2,"ideas":["Last Train","Night Bakers"],"recommendation":"Last Train"}"#.utf8)
       let digest = "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c"
       let names = [
         "routines", "routine_versions", "routine_steps", "routine_triggers", "routine_editions",
@@ -85,8 +86,8 @@
             "revision": 2,
             "attempt_id": id(7),
             "attempt_no": 2,
-            "data_sha256": String(repeating: "a", count: 64),
-            "size_bytes": 73728,
+            "data_sha256": AmbulandoCore.SHA256Hex.of(saved),
+            "size_bytes": saved.count,
             "stored_in_nstack": true
           ] as Row]]]
         var intent = admission
@@ -94,27 +95,12 @@
         intent["result_sha256"] = try AmbulandoCore.SHA256Hex.of(CoreJSON.parse(JSONSerialization.data(withJSONObject: result)).canonicalData())
         return try answer(["items": [["admission": admission, "intent": intent, "result": result, "completion": id(9)]]])
       }
-      if path.hasSuffix("/execution/step-data") {
-        guard mode != "denied", request.httpMethod == "POST", let bytes = request.httpBody,
-          let body = try? CoreJSON.parse(bytes)
-        else { return try answer([:], 403) }
-        let stepRecord: Row = [
-          "step_key": body["step_key"]?.text ?? "choose",
-          "attempt_id": id(7),
-          "attempt_no": 2,
-          "revision": 2,
-          "size_bytes": 73728,
-          "data": [
-            "ideas": ["Last Train", "Night Bakers"],
-            "recommendation": "Last Train",
-            "confidence": 85,
-            "episode_count": 2,
-          ] as Row,
-        ]
-        if body["action"]?.text == "list" {
-          return try answer(["steps": [stepRecord]])
-        }
-        return try answer(["step_data": stepRecord, "history": [stepRecord]])
+      if path.hasSuffix("/tables/routine_step_data/query") {
+        guard mode != "denied", request.httpMethod == "POST" else { return try answer([:], 403) }
+        let row: Row = ["container_id": FixtureTower.generalChannel, "subject_id": id(3), "occurrence_id": id(8),
+          "step_key": "choose", "attempt_id": id(7), "revision": 2, "chunk_index": 0, "chunk_count": 1,
+          "payload_base64": saved.base64EncodedString()]
+        return try answer(["rows": [row], "has_more": false])
       }
       if path.hasSuffix("/execution/devices") {
         guard mode != "denied", request.httpMethod == "POST",
@@ -152,8 +138,8 @@
         }
         return try answer([
           "contract": "app-data-v5", "app_slug": "ambulando", "ready": true,
-          "manifest_version": "6", "manifest_sha256": digest, "storage_manifest_version": "6",
-          "storage_manifest_sha256": digest,
+          "manifest_version": "6", "manifest_sha256": digest, "storage_manifest_version": "8",
+          "storage_manifest_sha256": "7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09",
           "read_profile": [
             "version": "6", "verified": true, "selection": "x-nstack-app-data-manifest-version",
           ] as Row,

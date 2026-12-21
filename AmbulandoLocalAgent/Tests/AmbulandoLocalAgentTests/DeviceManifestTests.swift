@@ -33,7 +33,7 @@ private final class InstalledManifestTransport: URLProtocol, @unchecked Sendable
 }
 
 final class DeviceManifestTests: XCTestCase {
-    private func profile(storage: String, storageSha: String, read: String = "6", sha: String = RoutineTool.digest) -> RoutineObject {
+    func profile(storage: String, storageSha: String, read: String = "6", sha: String = RoutineTool.digest) -> RoutineObject {
         let tables: [RoutineObject] = ["routines", "routine_versions", "routine_steps", "routine_triggers",
                                        "routine_editions", "routine_assignments", "routine_decisions"].map {
             ["name": $0, "binding": ["verified": true, "state": "active"] as RoutineObject]
@@ -97,12 +97,12 @@ final class DeviceManifestTests: XCTestCase {
         do { _ = try await send(); XCTFail() } catch RoutineError.writeUnconfirmed {}
         XCTAssertEqual(InstalledManifestTransport.sent, [RoutineTool.agentsDigest])
 
-        // An unreviewed manifest is never named; both reviewed ones denied fails closed.
+        // An unreviewed manifest is never named; all reviewed ones denied fails closed.
         InstalledManifestTransport.installed = String(repeating: "f", count: 64)
         InstalledManifestTransport.status = 200
         InstalledManifestTransport.sent = []
         do { _ = try await send(); XCTFail() } catch RoutineError.writeUnconfirmed {}
         XCTAssertEqual(Set(InstalledManifestTransport.sent), RoutineTool.acceptedDigests)
-        XCTAssertEqual(InstalledManifestTransport.sent.count, 2)
+        XCTAssertEqual(InstalledManifestTransport.sent.count, RoutineTool.acceptedDigests.count)
     }
 }

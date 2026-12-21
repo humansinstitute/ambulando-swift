@@ -1895,7 +1895,7 @@ private struct RoutineSavedDataSection: View {
     loading = true
     loadError = ""
     defer { loading = false }
-    let attemptId = step.stepData?.attemptId
+    guard let reference = step.stepData else { loadError = "No saved revision was recorded for this step."; return }
     let key = "routine-step-data-\(occurrenceId)-\(step.stepKey)-\(includeHistory ? "hist" : "cur")"
     do {
       let result = try await target.runtime.engine.perform(key, priority: .user) {
@@ -1904,7 +1904,7 @@ private struct RoutineSavedDataSection: View {
           subjectId: subjectId,
           occurrenceId: occurrenceId,
           stepKey: step.stepKey,
-          attemptId: includeHistory ? nil : attemptId,
+          reference: reference,
           includeHistory: includeHistory
         )
       }

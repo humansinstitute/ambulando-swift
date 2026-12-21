@@ -1,13 +1,24 @@
+import RoutineStorage
 import Foundation
 import XCTest
 @testable import AmbulandoLocalAgent
 
 private func stepId() -> String { UUID().uuidString.lowercased() }
 
-/// In-memory NStack `execution/step-data` fixture enforcing the real server invariants:
+/// In-memory host fixture enforcing attempt invariants:
 /// active-attempt agent binding, optimistic `expected_revision` CAS, upstream read checks,
 /// closed-attempt fencing, and durability across completion/failure (up to 512 KiB).
 private actor StepDataServerFixture: RoutineStepDataClient {
+    func exchangeStepData(_ request: Data, writer: String) async throws -> Data {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? RoutineObject)
+        let run = try XCTUnwrap(body["occurrence_id"] as? String)
+        let step = try XCTUnwrap(body["step_key"] as? String)
+        let rev = try agentWrite(occurrence: run, stepKey: step, attemptID: XCTUnwrap(body["attempt_id"] as? String),
+            agentNpub: writer, expectedRevision: XCTUnwrap(body["expected_revision"] as? Int), value: XCTUnwrap(body["data"]))
+        let saved = try await readStepData(occurrence: run, stepKey: step)
+        return try JSONSerialization.data(withJSONObject: ["ok": true, "revision": rev, "data_sha256": saved.dataSHA256 ?? ""] as RoutineObject)
+    }
+
     struct Attempt {
         let attemptID: String
         let attemptNo: Int
@@ -224,8 +235,6 @@ private actor TwoAgentLedgerServer {
             reply = receipt
         case .deliver:
             reply = ["message_id": stepId()]
-        case .stepData:
-            reply = [:]
         }
         return Data(try routineJSON(reply).utf8)
     }
@@ -420,15 +429,7 @@ final class RoutineStepDataTests: XCTestCase {
                 let call = ["type": "function", "function": ["name": deny && !initial ? "bash" : "save_step_data", "arguments": args]] as RoutineObject
                 return .json(200, ["choices": [["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]]])
             }
-            guard req.pathAndQuery.hasSuffix("/execution/step-data"),
-                  let body = try? JSONSerialization.jsonObject(with: req.body) as? RoutineObject,
-                  let attempt = body["attempt_id"] as? String, let rev = body["expected_revision"] as? Int,
-                  let data = body["data"] as? [String: Int],
-                  let next = try? await stepServer.agentWrite(occurrence: occ, stepKey: "score", attemptID: attempt,
-                      agentNpub: original.agentNpub, expectedRevision: rev, value: data),
-                  let saved = try? await stepServer.readStepData(occurrence: occ, stepKey: "score")
-            else { return .json(400, [:]) }
-            return .json(200, ["ok": true, "revision": next, "data_sha256": saved.dataSHA256 ?? ""])
+            return .json(404, [:])
         }
         var binding = original
         binding.origin = server.baseURL
@@ -463,7 +464,7 @@ final class RoutineStepDataTests: XCTestCase {
             XCTAssertEqual(failure.partialData, Data(#"{"confidence":150}"#.utf8))
         }
         XCTAssertEqual(calls.value, 2)
-        XCTAssertEqual(server.requests.count, deny ? 3 : 4)
+        XCTAssertEqual(server.requests.count, 2)
         let states = await stepServer.attemptStates(occurrence: occ, stepKey: "score")
         XCTAssertEqual(states, ["failed", deny ? "failed" : "succeeded"])
     }
@@ -527,7 +528,7 @@ final class RoutineStepDataTests: XCTestCase {
         }
         for session in [token, normalToken] {
             let route = "execution/step-data"
-            XCTAssertTrue(signs(session, route, bytes))
+            XCTAssertFalse(signs(session, route, bytes))
             XCTAssertFalse(signs(session, "batch", bytes))
             XCTAssertFalse(signs(session, route, nil))
             XCTAssertFalse(signs(session, route, bytes, digest: SHA256Hex.of(Data())))
@@ -549,7 +550,7 @@ final class RoutineStepDataTests: XCTestCase {
         XCTAssertEqual(returnedCtx["attempt_id"] as? String, attemptID)
         XCTAssertEqual(returnedCtx["repair_only"] as? Bool, true)
 
-        // 2. sign_nip98 ALLOWS POST .../execution/step-data during repair
+        // 2. sign_nip98 DENIES POST .../execution/step-data during repair
         let stepDataRes = bridge.respond(to: [
             "body_base64": bytes.base64EncodedString(),
             "v": 1, "session": token, "op": "sign_nip98",
@@ -558,7 +559,7 @@ final class RoutineStepDataTests: XCTestCase {
             "body_sha256": bodyHash,
             "created_at": now,
         ], peerUID: geteuid(), peerPID: getpid())
-        XCTAssertEqual(stepDataRes["ok"] as? Bool, true)
+        XCTAssertEqual(stepDataRes["ok"] as? Bool, false)
 
         // 3. sign_nip98 DENIES chat/task writes during repair
         let chatWriteRes = bridge.respond(to: [
@@ -679,20 +680,17 @@ final class RoutineStepDataTests: XCTestCase {
         )
 
         let canonical = #"{"confidence":85.1,"score":0.3,"x":1e-7}"#
-        let digestHex = SHA256Hex.of(Data(canonical.utf8))
-        for text in [canonical, canonical + " ", nil] {
-            var reply: RoutineObject = ["found": true, "revision": 1, "attempt_id": stepId(),
-                "attempt_no": 1, "data_sha256": digestHex, "data": ["confidence": 85.1]]
-            reply["data_canonical"] = text
-            let response = try JSONSerialization.data(withJSONObject: reply)
-            let client = RoutineLedger(scope: scope, executorID: ledgerServer.executor,
-                query: { _ in response }, transition: ledger.transition)
-            do {
-                let saved = try await client.readStepData(occurrence: ledgerServer.occurrence, stepKey: "extract_ideas")
-                XCTAssertEqual(text, canonical)
-                XCTAssertEqual(saved.data, Data(canonical.utf8))
-            } catch RoutineError.writeUnconfirmed { XCTAssertNotEqual(text, canonical) }
-        }
+        XCTAssertEqual(try RoutineDataStore.canonicalPayload(Data(("{\"data\":" + canonical + "}").utf8)), Data(canonical.utf8))
+        let batch = try StepChunks.batch(channel: scope.channel, subject: scope.routine, occurrence: ledgerServer.occurrence,
+            step: "extract_ideas", attempt: stepId(), revision: 1, bytes: Data(canonical.utf8))
+        let chunks = try XCTUnwrap(batch["ops"] as? [RoutineObject])
+        let saved = try StepChunks.decode(chunks, channel: scope.channel, subject: scope.routine,
+            occurrence: ledgerServer.occurrence, step: "extract_ideas")
+        XCTAssertEqual(saved.first?.bytes, Data(canonical.utf8))
+        XCTAssertThrowsError(try StepChunks.decode(chunks + chunks, channel: scope.channel, subject: scope.routine,
+            occurrence: ledgerServer.occurrence, step: "extract_ideas"))
+        XCTAssertThrowsError(try StepChunks.decode(chunks, channel: scope.channel, subject: scope.routine,
+            occurrence: stepId(), step: "extract_ideas"))
 
         let largeNotes = String(repeating: "podcast-transcript-detail-", count: 3200) // ~83 KiB (> 64 KiB!)
         let agent1Turns = LockedCounter()
@@ -995,4 +993,120 @@ private final class LockedBox<T>: @unchecked Sendable {
     init(_ value: T) { storage = value }
     func set(_ value: T) { lock.withLock { storage = value } }
     func get() -> T { lock.withLock { storage } }
+}
+
+private final class StepTableTransport: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var rows = [RoutineObject]()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let reply: RoutineObject
+        XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
+        switch url.lastPathComponent {
+        case "state": reply = ["workspace_id": url.pathComponents[5], "mode": "standard"]
+        case "capabilities":
+            reply = DeviceManifestTests().profile(storage: "8", storageSha: StepChunks.digest)
+        default:
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-nstack-app-data-manifest-version"), "8")
+            var bytes = request.httpBody ?? Data()
+            if let stream = request.httpBodyStream {
+                stream.open(); defer { stream.close() }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while case let n = stream.read(&buffer, maxLength: 4096), n > 0 { bytes.append(contentsOf: buffer.prefix(n)) }
+            }
+            let body = try! JSONSerialization.jsonObject(with: bytes) as! RoutineObject
+            if url.lastPathComponent == "batch" {
+                let ops = body["ops"] as! [RoutineObject]
+                XCTAssertTrue(ops.allSatisfy { $0["table"] as? String == StepChunks.table && $0["kind"] as? String == "insert" })
+                Self.rows += ops
+                reply = ["ok": true]
+            } else {
+                XCTAssertTrue(url.path.hasSuffix("/tables/routine_step_data/query"))
+                reply = ["rows": Self.rows, "has_more": false]
+            }
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: reply))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension RoutineStepDataTests {
+    func testInstalledCLIThroughHostToAppData() async throws {
+        let cli = NSHomeDirectory() + "/.local/bin/ambulando"
+        guard FileManager.default.isExecutableFile(atPath: cli) else { throw XCTSkip("Requires Ambulando CLI") }
+        let root = try shortTempDir("rpc")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secrets = InMemorySecretStore()
+        let bridge = HostLaunchBridge()
+        try bridge.listen(directory: root, store: secrets)
+        defer { bridge.stop() }
+        let (engine, binding) = try await makeEngine(dir: root, store: secrets, bridge: bridge)
+        let scope = RoutineAuthority(origin: binding.origin, service: binding.trustedAuthors[0],
+            workspace: binding.workspaceId, app: binding.appNpub, channel: stepId(),
+            owner: binding.trustedAuthors[0], executor: binding.agentNpub,
+            installation: String(repeating: "e", count: 64), suite: RoutineMachine.suite,
+            fingerprint: String(repeating: "f", count: 64), routine: stepId(), binding: stepId(),
+            decision: stepId(), edition: stepId(), grant: stepId(), snapshot: String(repeating: "1", count: 64), workspaceDevice: true)
+        StepTableTransport.rows = []
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StepTableTransport.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let run = stepId()
+        let store = RoutineDataStore(client: NStackAgentClient(identity: engine.identity, urlSession: session),
+                                     binding: binding, scope: scope, current: { true }, verifyRun: { XCTAssertEqual($0, run) })
+        let attempt = try await store.openAttempt(occurrence: run, stepKey: "score", agentNpub: binding.agentNpub,
+                                                  upstreamSteps: [], repairOnly: false)
+        XCTAssertTrue(StepTableTransport.rows.isEmpty)
+        var signer = HostLaunchBridge.Signer(identity: engine.identity, policy: .init())
+        signer.stepExchange = { try await store.exchangeStepData($0, writer: binding.agentNpub) }
+        let context = HostBridgeContext(origin: scope.origin, workspace_id: scope.workspace, app_npub: scope.app,
+            channel_id: scope.channel, job_id: stepId(), job_kind: "routine", routine_id: scope.routine,
+            version_id: scope.edition, occurrence_id: run, step_key: "score", attempt_id: attempt.attemptID, attempt_no: 1)
+        let lease = try XCTUnwrap(bridge.open(context: context, agentId: stepId(), agentNpub: binding.agentNpub,
+                                               sign: signer, authorized: { true }))
+        defer { lease.close() }
+        lease.attach(pid: getpid())
+        func invoke(_ args: [String], success: Bool) throws -> String {
+            let process = Process(), pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: cli)
+            process.arguments = ["routines", "step-data"] + args + ["--json"]
+            process.environment = lease.environment.merging(["HOME": root.path, "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"]) { a, _ in a }
+            process.standardOutput = pipe
+            process.standardError = pipe
+            try process.run()
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus == 0, success, output)
+            return output
+        }
+        let file = root.appendingPathComponent("score.json")
+        try Data(#"{"confidence":85.1}"#.utf8).write(to: file)
+        let set = ["set", "--json-file", file.path, "--expected-revision", "0"]
+        _ = try invoke(set, success: true)
+        XCTAssertTrue(try invoke(["get"], success: true).contains("85.1"))
+        XCTAssertTrue(try invoke(["get", "--history"], success: true).contains("history"))
+        XCTAssertTrue(try invoke(["get", "--all"], success: true).contains("85.1"))
+        XCTAssertTrue(try invoke(set, success: false).contains("step_data_conflict"))
+        _ = try invoke(["get", "--step", "unrelated"], success: false)
+        let original = StepTableTransport.rows
+        var forged = try XCTUnwrap(original.first?["data"] as? RoutineObject)
+        forged["attempt_id"] = stepId()
+        StepTableTransport.rows[0]["data"] = forged
+        _ = try invoke(["get"], success: false)
+        forged["attempt_id"] = attempt.attemptID
+        forged["payload_base64"] = Data("{}".utf8).base64EncodedString()
+        StepTableTransport.rows[0]["data"] = forged
+        _ = try invoke(["get"], success: false)
+        StepTableTransport.rows = original
+        try await store.closeAttempt(occurrence: run, stepKey: "score", attemptID: attempt.attemptID, state: "succeeded")
+        _ = try invoke(["get"], success: false)
+        lease.close()
+        _ = try invoke(set, success: false)
+        XCTAssertEqual(StepTableTransport.rows.count, 1)
+    }
 }

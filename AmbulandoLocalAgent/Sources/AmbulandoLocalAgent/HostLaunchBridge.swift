@@ -79,6 +79,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     /// The agent identity and the helper's own signing policy for the job's binding.
     public struct Signer: Sendable {
         let identity: LocalAgentIdentity
+        var stepExchange: (@Sendable (Data) async throws -> Data)? = nil
         let policy: AgentSigningPolicy
         public init(identity: LocalAgentIdentity, policy: AgentSigningPolicy) {
             self.identity = identity
@@ -270,6 +271,33 @@ public final class HostLaunchBridge: @unchecked Sendable {
         switch request["op"] as? String {
         case "hello":
             return hello(session, store: store)
+        case "routine_step_data":
+            guard session.context.job_kind == "routine", let exchange = session.sign?.stepExchange,
+                  let encoded = request["body_base64"] as? String, let bytes = Data(base64Encoded: encoded),
+                  Self.permitsStepBody(bytes, context: session.context)
+            else { return Self.failure("operation_denied", "Expected an attempt-bound request.") }
+            // Only the bounded socket worker waits. Network work runs on the executor.
+            let reply = StepReply()
+            let key = SHA256Hex.of(token)
+            Task.detached { [self] in
+                defer { reply.done.signal() }
+                guard lock.withLock({ sessions[key] === session }), session.authorized() else { return }
+                do { reply.data = try await exchange(bytes) }
+                catch let error as StepConflict { reply.conflict = error.revision }
+                catch {}
+            }
+            reply.done.wait()
+            guard lock.withLock({ sessions[key] === session }), session.authorized() else {
+                return Self.failure("session_expired", "Routine attempt ended.")
+            }
+            if let revision = reply.conflict {
+                var error = Self.failure("step_data_conflict", "Step data changed.")
+                error["current_revision"] = revision
+                return error
+            }
+            guard let data = reply.data, let result = try? JSONSerialization.jsonObject(with: data) as? RoutineObject
+            else { return Self.failure("step_data_unavailable", "Step data unavailable.") }
+            return ["v": Self.version, "ok": true, "result": result]
         case "sign_nip98":
             return signNIP98(session, request, token: token)
         case "sign_message":
@@ -282,7 +310,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private func hello(_ session: Session, store: LocalAgentSecretStore?) -> [String: Any] {
         var response: [String: Any] = ["v": Self.version, "ok": true,
                                        "agent": ["id": session.agentId, "npub": session.agentNpub],
-                                       "operations": Self.operations, "expires_at": NSNull()]
+                                       "operations": Self.operations + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
         if let data = try? JSONEncoder().encode(session.context),
            let context = try? JSONSerialization.jsonObject(with: data) {
             response["context"] = context
@@ -393,17 +421,8 @@ public final class HostLaunchBridge: @unchecked Sendable {
         do {
             var policy = signer.policy
             policy.routineApp = nil
-            policy.stepDataApp = nil
-            let context = session.context
-            policy.routineRepairOnly = context.repair_only == true
-            if policy.routineRepairOnly || url.path.hasPrefix(v5Prefix) {
-                guard context.job_kind == "routine", let app = context.app_npub,
-                      method == "POST", raw == "\(bound)/api/v5/workspaces/\(workspace)/apps/\(app)/execution/step-data",
-                      let encoded = request["body_base64"] as? String,
-                      let bytes = Data(base64Encoded: encoded), SHA256Hex.of(bytes) == hash,
-                      Self.permitsStepBody(bytes, context: context)
-                else { return Self.failure("operation_denied", "Expected an attempt-bound step-data request.") }
-                policy.stepDataApp = app
+            guard session.context.repair_only != true, !url.path.hasPrefix(v5Prefix) else {
+                return Self.failure("operation_denied", "Routine data uses a scoped host operation.")
             }
             if request["source_message_id"] != nil || url.path.hasPrefix("/api/v4/storage/") {
                 guard method == "GET", hash == nil, let message = request["source_message_id"] as? String,
@@ -546,4 +565,12 @@ public final class HostLaunchBridge: @unchecked Sendable {
             }
         }
     }
+}
+
+struct StepConflict: Error { let revision: Int }
+
+private final class StepReply: @unchecked Sendable {
+    let done = DispatchSemaphore(value: 0)
+    var data: Data?
+    var conflict: Int?
 }

@@ -1,3 +1,4 @@
+import RoutineStorage
 import Foundation
 
 enum RoutineTool: String, CaseIterable {
@@ -10,9 +11,9 @@ enum RoutineTool: String, CaseIterable {
     static let agentsDigest = "2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9"
     /// Reviewed Ambulando manifests this host may name in device-signed requests. A successor is added only with its
     /// reviewed canonical digest; v6 stays accepted.
-    static let acceptedDigests: Set<String> = [digest, agentsDigest]
+    static let acceptedDigests: Set<String> = [digest, agentsDigest, StepChunks.digest]
     /// Installed storage this host reads Routines behind: v6 itself, or v7 which keeps the v6 read profile.
-    static let storages: [String: String] = ["6": digest, "7": agentsDigest]
+    static let storages: [String: String] = ["6": digest, "7": agentsDigest, "8": StepChunks.digest]
 
     static func verifyProfile(_ profile: RoutineObject) throws {
         guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",

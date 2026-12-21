@@ -80,23 +80,32 @@ whether they are permitted.
 
 A Routine attempt also supplies `routine_id`, `version_id`, `occurrence_id`, `step_key`,
 `attempt_id`, `attempt_no`, `upstream_steps` and, for repair, `repair_only`.
-Its only App Data v5 signing route is
-`POST /api/v5/workspaces/{workspace_id}/apps/{app_npub}/execution/step-data`.
-Send `body_base64` as standard Base64 of the exact UTF-8 JSON body. The bridge
-checks the digest, rejects duplicate top-level keys and binds channel, subject,
-occurrence and attempt to the session. A step may write its own data, read its
-own or upstream data and list through its attempt. NStack enforces list visibility.
-The helper retains exclusive control of attempt lifecycle and batch signing.
+The host advertises `routine_step_data` for active data attempts. Send
+`body_base64` as standard Base64 of the UTF-8 JSON request for read, list or write.
+The host checks process ancestry, session, channel, subject, occurrence, attempt
+and allowed steps. It returns a JSON `result` object or `step_data_conflict` with
+`current_revision` for a confirmed stale write. It rejects direct App Data signing.
+The executor constructs the filtered queries and insert batches and checks the
+saved bytes on readback. Repair can only read and write the current step.
 
-Repair sessions can only read and write the current step through that route.
 The general CLI providers cannot confine tools to the Ambulando CLI while
 preventing other filesystem and network effects. The executor therefore reports
 `repair_unavailable` and preserves the first answer when isolation is unavailable.
 A prompt or a folder allowlist alone cannot authorize repair.
 
-For a found record the executor verifies `data_sha256` against the UTF-8 bytes of
-`data_canonical` and consumes those bytes. Missing or unverifiable canonical data
-fails the read. Older CLI and server versions require coordinated updates.
+An owner or manager must explicitly approve Ambulando App Data v8 before
+using saved step data. This uses the existing channel read and write permissions.
+The host limits a job to its own and authorized upstream steps. The underlying
+table remains channel-visible. Update the CLI and host together.
+
+The executor splits up to 512 KiB of canonical JSON into 32,768-character
+Base64 chunks and inserts them atomically. A run accepts only the ordered
+attempts, revisions and byte digests that its host acknowledged. The signed
+completion points to the current attempt, revision and SHA-256. For more than
+one revision the optional `history_sha256` covers the UTF-8 lines
+`attempt_id:revision:data_sha256` in ascending revision order, joined by LF
+without a trailing LF. Runs verifies this digest before displaying history.
+An older reference can still verify the current revision independently.
 
 #### Eligibility for automatic repair
 

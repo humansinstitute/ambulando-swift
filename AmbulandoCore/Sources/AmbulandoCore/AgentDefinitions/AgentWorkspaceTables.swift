@@ -51,7 +51,7 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
         let response = try await client.exchange(method: "GET", path: tables.base + "/capabilities", appNpub: nil, jsonBody: nil,
                                                  appDataManifestVersion: "7")
         guard response.status == 200, let profile = AgentsSchema.profile,
-              (try? CoreJSON.parse(response.body))?.verifiesTypedProfile(profile, storage: AgentsSchema.storage, required: AgentsSchema.tables) == true
+              let caps = try? CoreJSON.parse(response.body), [AgentsSchema.storage, StepSchema.storage].contains(where: { caps.verifiesTypedProfile(profile, storage: $0, required: AgentsSchema.tables) })
         else { throw FreshCoreError("agents_profile_unavailable") }
     }
 

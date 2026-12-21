@@ -252,7 +252,8 @@ struct ManualRoutine: Sendable {
                                         _ = try await checkStart(active, occurrence: occurrence)
                                     }
                                 } else {
-                                    let upstream = plan.transitiveDependencies(of: step.key)
+                                    let producers = Set(plan.order.filter { $0.expectedData != nil }.map(\.key))
+                                    let upstream = plan.transitiveDependencies(of: step.key).filter { producers.contains($0) }
                                     result = try await driver.runAgentStep(scope: scope, startEvent: active,
                                         step: step, agent: stepAgent, inputs: arguments, upstreamSteps: upstream)
                                 }

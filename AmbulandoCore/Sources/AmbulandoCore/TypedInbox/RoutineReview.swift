@@ -1,3 +1,4 @@
+import RoutineStorage
   import Foundation
 
   public struct RoutinePreflightError: LocalizedError, Sendable {
@@ -291,7 +292,7 @@
       }
     }
 
-    private func verifyRoutines(_ tables: TypedInboxTables) async throws {
+    private func verifyRoutines(_ tables: TypedInboxTables, requireData: Bool = false) async throws {
       let client = tables.client
       let workspace = boundary.workspaceId
       let state = try await client.exchange(
@@ -306,12 +307,13 @@
         appDataManifestVersion: "6")
       guard response.status == 200, let caps = try? CoreJSON.parse(response.body),
         caps["features"]?.values?.contains(.string("channel_approval_v1")) == true,
-        caps.verifiesRoutineProfile(profile, required: RoutineLibrary.names)
+        caps.verifiesRoutineProfile(profile, required: RoutineLibrary.names),
+        !requireData || caps["storage_manifest_sha256"]?.text == StepChunks.digest
       else { throw FreshCoreError("routine_profile_unavailable") }
     }
 
     private enum RoutinePostEndpoint {
-      case execution, admission, devices, stepData
+      case execution, admission, devices
     }
 
     // Keep ordinary clients and the general URL allowlist closed. Only the
@@ -327,24 +329,12 @@
       let maxBody = endpoint == .admission ? 20000 : 8192
       guard TowerOrigin.typedManifestBaseIsValid(base), origin.url.scheme == "https",
         body.count <= maxBody, let fields = try CoreJSON.parse(body).fields else { throw TowerError.unsafePath }
-      let intent: CoreJSON? = (endpoint == .admission || endpoint == .stepData) ? CoreJSON.object(fields) : fields["intent"]
+      let intent: CoreJSON? = (endpoint == .admission) ? CoreJSON.object(fields) : fields["intent"]
       guard let action = intent?["action"]?.text else { throw TowerError.unsafePath }
       switch endpoint {
       case .devices:
         guard ["challenge", "list", "enroll", "add_group", "remove_group", "revoke"].contains(action)
         else { throw TowerError.unsafePath }
-      case .stepData:
-        guard ["read", "list"].contains(action),
-          UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
-          UUID(uuidString: intent?["subject_id"]?.text ?? "") != nil,
-          UUID(uuidString: intent?["occurrence_id"]?.text ?? "") != nil
-        else { throw TowerError.unsafePath }
-        if action == "read" {
-          guard let key = intent?["step_key"]?.text, !key.isEmpty else { throw TowerError.unsafePath }
-          if let attemptId = intent?["attempt_id"]?.text, UUID(uuidString: attemptId) == nil {
-            throw TowerError.unsafePath
-          }
-        }
       case .admission:
         guard action == "pending" || UUID(uuidString: intent?["channel_id"]?.text ?? "") != nil,
           ["history", "pending", "admit"].contains(action)
@@ -359,7 +349,6 @@
       case .devices: suffix = "/execution/devices"
       case .admission: suffix = "/execution/admission"
       case .execution: suffix = "/execution"
-      case .stepData: suffix = "/execution/step-data"
       }
       let url = origin.url.appendingPathComponent(String(base.dropFirst()) + suffix)
       var request = URLRequest(url: url)
@@ -379,44 +368,70 @@
       return (response.statusCode, bytes)
     }
 
+    private func savedSteps(_ tables: TypedInboxTables, channel: String, subject: String,
+                            occurrence: String, step: String?, includeData: Bool) async throws -> [RoutineStepDataRecord] {
+      try await verifyRoutines(tables, requireData: true)
+      var filters = [("container_id", channel), ("occurrence_id", occurrence)]
+      if let step { filters.append(("step_key", step)) }
+      var query: [String: CoreJSON] = ["limit": .integer(32), "where": .array(filters.map {
+        .object(["column": .string($0.0), "op": .string("eq"), "value": .string($0.1)])
+      })]
+      var rows = [StepChunks.Row]()
+      for _ in 0..<100 {
+        let response = try await tables.client.exchange(method: "POST", path: tables.base + "/tables/routine_step_data/query",
+          appNpub: nil, jsonBody: try CoreJSON.object(query).canonicalData(), appDataManifestVersion: "8")
+        guard response.status == 200, let result = try JSONSerialization.jsonObject(with: response.body) as? StepChunks.Row,
+              let page = result["rows"] as? [StepChunks.Row] else {
+          throw FreshCoreError(response.status == 404 ? "step_data_not_found" : "step_data_unavailable", status: response.status)
+        }
+        rows += page
+        if result["has_more"] as? Bool != true {
+          return try StepChunks.decode(rows, channel: channel, subject: subject, occurrence: occurrence, step: step).map {
+            RoutineStepDataRecord(stepKey: $0.step, attemptId: $0.attempt, revision: Int64($0.revision),
+              data: includeData ? try CoreJSON.parse($0.bytes, limit: 524288) : nil,
+              dataSHA256: SHA256Hex.of($0.bytes), sizeBytes: Int64($0.bytes.count))
+          }
+        }
+        guard let cursor = result["after"] as? String, !cursor.isEmpty else { throw FreshCoreError("malformed_cursor") }
+        query["after"] = .string(cursor)
+      }
+      throw FreshCoreError("too_many_pages")
+    }
+
     public func routineStepDataRead(
       channel: String,
       subjectId: String,
       occurrenceId: String,
       stepKey: String,
-      attemptId: String? = nil,
+      reference: RoutineStepDataRef,
       includeHistory: Bool = false
     ) async throws -> RoutineStepDataReadResult {
       guard UUID(uuidString: channel) != nil,
         UUID(uuidString: subjectId) != nil,
         UUID(uuidString: occurrenceId) != nil,
         !stepKey.isEmpty,
-        attemptId.map({ UUID(uuidString: $0) != nil }) ?? true
+        UUID(uuidString: reference.attemptId) != nil, reference.storedInNStack
       else { throw FreshCoreError("routine_scope_mismatch") }
       let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
       return try await client.withTypedScope {
-        try await verifyRoutines(tables)
-        var body: [String: CoreJSON] = [
-          "action": .string("read"),
-          "channel_id": .string(channel),
-          "subject_id": .string(subjectId),
-          "occurrence_id": .string(occurrenceId),
-          "step_key": .string(stepKey),
-        ]
-        if let attemptId { body["attempt_id"] = .string(attemptId) }
-        if includeHistory { body["include_history"] = .bool(true) }
-        let response = try await routinePost(CoreJSON.object(body).canonicalData(), endpoint: .stepData)
-        if response.status == 404 {
-          throw FreshCoreError("step_data_not_found", status: 404)
-        }
-        guard response.status == 200 else {
-          let code = (try? CoreJSON.parse(response.body))?["code"]?.text ?? "step_data_unavailable"
-          throw FreshCoreError(code, status: response.status)
-        }
-        let parsed = try CoreJSON.parse(response.body, limit: includeHistory ? 4_000_000 : 2_000_000)
-        return RoutineStepDataReadResult.parse(stepKey: stepKey, response: parsed)
+        let records = try await savedSteps(tables, channel: channel, subject: subjectId, occurrence: occurrenceId,
+          step: stepKey, includeData: true)
+        guard let latest = records.last else { throw FreshCoreError("step_data_not_found", status: 404) }
+        try Self.verifySavedSteps(records, reference: reference, history: includeHistory)
+        return .init(current: latest, history: includeHistory ? records : [], rawJSON: latest.data?.prettyPrinted() ?? "")
+      }
+    }
+
+    static func verifySavedSteps(_ records: [RoutineStepDataRecord], reference: RoutineStepDataRef, history: Bool) throws {
+      guard let latest = records.last, latest.attemptId == reference.attemptId,
+            latest.revision == reference.revision, latest.dataSHA256 == reference.dataSHA256
+      else { throw FreshCoreError("step_data_mismatch") }
+      if history && records.count > 1 {
+        let lines = records.map { "\($0.attemptId):\($0.revision):\($0.dataSHA256 ?? "")" }
+        guard SHA256Hex.of(Data(lines.joined(separator: "\n").utf8)) == reference.historySHA256
+        else { throw FreshCoreError("step_data_mismatch") }
       }
     }
 
@@ -424,7 +439,7 @@
       channel: String,
       subjectId: String,
       occurrenceId: String,
-      includeData: Bool = false
+      references: [String: RoutineStepDataRef], includeData: Bool = false
     ) async throws -> [RoutineStepDataRecord] {
       guard UUID(uuidString: channel) != nil,
         UUID(uuidString: subjectId) != nil,
@@ -434,25 +449,14 @@
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
       return try await client.withTypedScope {
-        try await verifyRoutines(tables)
-        var body: [String: CoreJSON] = [
-          "action": .string("list"),
-          "channel_id": .string(channel),
-          "subject_id": .string(subjectId),
-          "occurrence_id": .string(occurrenceId),
-        ]
-        if includeData { body["include_data"] = .bool(true) }
-        let response = try await routinePost(CoreJSON.object(body).canonicalData(), endpoint: .stepData)
-        if response.status == 404 {
-          throw FreshCoreError("step_data_not_found", status: 404)
+        let records = try await savedSteps(tables, channel: channel, subject: subjectId, occurrence: occurrenceId,
+          step: nil, includeData: includeData)
+        let groups = Dictionary(grouping: records, by: \.stepKey)
+        return try references.keys.sorted().compactMap { key in
+          guard let ref = references[key], let group = groups[key] else { throw FreshCoreError("step_data_mismatch") }
+          try Self.verifySavedSteps(group, reference: ref, history: false)
+          return group.last
         }
-        guard response.status == 200 else {
-          let code = (try? CoreJSON.parse(response.body))?["code"]?.text ?? "step_data_unavailable"
-          throw FreshCoreError(code, status: response.status)
-        }
-        let parsed = try CoreJSON.parse(response.body, limit: includeData ? 4_000_000 : 1_000_000)
-        let rows = parsed["steps"]?.values ?? parsed["items"]?.values ?? parsed["records"]?.values ?? []
-        return rows.compactMap { RoutineStepDataRecord.parse($0) }
       }
     }
 

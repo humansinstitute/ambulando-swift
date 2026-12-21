@@ -497,6 +497,8 @@ public struct RoutineStepDataRecord: Sendable, Equatable {
     public let sizeBytes: Int
     public let recordedAt: String?
 
+    var historySHA256: String? = nil
+
     var ref: RoutineStepDataRef? {
         guard found, revision > 0, let attemptID, let attemptNo, let dataSHA256 else { return nil }
         return RoutineStepDataRef(
@@ -505,7 +507,7 @@ public struct RoutineStepDataRecord: Sendable, Equatable {
             attemptNo: attemptNo,
             dataSHA256: dataSHA256,
             sizeBytes: sizeBytes,
-            storedInNStack: true
+            storedInNStack: true, historySHA256: historySHA256
         )
     }
 }
@@ -518,8 +520,10 @@ public struct RoutineStepDataRef: Codable, Sendable, Equatable {
     public let sizeBytes: Int
     public let storedInNStack: Bool
 
+    var historySHA256: String? = nil
+
     func toRoutineObject() -> RoutineObject {
-        [
+        var result: RoutineObject = [
             "revision": revision,
             "attempt_id": attemptID,
             "attempt_no": attemptNo,
@@ -527,12 +531,15 @@ public struct RoutineStepDataRef: Codable, Sendable, Equatable {
             "size_bytes": sizeBytes,
             "stored_in_nstack": storedInNStack,
         ]
+        result["history_sha256"] = historySHA256
+        return result
     }
 }
 
-/// Abstracts occurrence-scoped step-data operations against NStack (`execution/step-data`)
+/// Abstracts occurrence-scoped step-data operations through the trusted host
 /// so both the real Mac executor and unit/integration fixtures share one contract.
 protocol RoutineStepDataClient: Sendable {
+    func exchangeStepData(_ request: Data, writer: String) async throws -> Data
     func openAttempt(occurrence: String, stepKey: String, agentNpub: String,
                      upstreamSteps: [String], repairOnly: Bool) async throws -> RoutineStepDataAttempt
     func closeAttempt(occurrence: String, stepKey: String, attemptID: String, state: String) async throws
