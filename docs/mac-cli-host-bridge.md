@@ -98,6 +98,34 @@ For a found record the executor verifies `data_sha256` against the UTF-8 bytes o
 `data_canonical` and consumes those bytes. Missing or unverifiable canonical data
 fails the read. Older CLI and server versions require coordinated updates.
 
+#### Eligibility for automatic repair
+
+Check both provider execution and bridge authority before opening a repair
+attempt. The bridge verifies the calling process belongs to the attached
+process tree. It cannot prevent that process from using other tools or
+contacting other services independently.
+
+| Execution path | Why automatic repair stays disabled |
+| --- | --- |
+| Ordinary Claude Code, Codex, OpenCode and Antigravity | The adapters allow general provider execution. Denying a permission request or excluding external MCP configuration does not remove all unrelated tools. |
+| Claude subscription token | The process policy permits only the verified Claude executable. The installed Ambulando CLI cannot run as a child. File tools remain available. |
+| Pi Durable | Routine-only mode blocks every tool. Switching a CLI agent to Pi would change the configured provider. |
+
+An eligible adapter must start a fresh turn without the original task,
+session history, project instructions, hooks or folder grants. Supply the
+schema, validation errors and prior output as untrusted data. Expose only
+a typed step-data tool that invokes the installed Ambulando CLI with fixed
+operation and scope, with no model-selected paths, commands or extra flags.
+Bind the bridge to the CLI process tree. Enforce one repair turn and one
+conditional write against the failed revision. Verify the new attempt,
+revision, canonical data and schema on readback before accepting success.
+Never extract a replacement value from assistant prose.
+
+The injected runner tests exercise orchestration. Before enabling a provider,
+test its real tool boundary with unrelated filesystem, shell, network and
+other-tool requests. Check that denial leaves the first answer and saved
+revision available and that no further turn starts.
+
 ### `sign_nip98`
 
 The request is `{method, url, body_sha256, created_at, source_message_id?, body_base64?}` and the response is
