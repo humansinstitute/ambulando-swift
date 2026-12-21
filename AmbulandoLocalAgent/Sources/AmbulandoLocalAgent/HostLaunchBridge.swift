@@ -16,10 +16,21 @@ public struct HostBridgeContext: Codable, Sendable, Equatable {
     public var trigger_message_id: String?
     public var job_id: String
     public var job_kind: String
+    public var routine_id: String?
+    public var version_id: String?
+    public var occurrence_id: String?
+    public var step_key: String?
+    public var attempt_id: String?
+    public var attempt_no: Int?
+    public var upstream_steps: [String]?
+    public var repair_only: Bool?
 
     public init(origin: String? = nil, workspace_id: String? = nil, app_npub: String? = nil, scope_id: String? = nil,
                 channel_id: String? = nil, thread_id: String? = nil, task_id: String? = nil,
-                trigger_message_id: String? = nil, job_id: String, job_kind: String) {
+                trigger_message_id: String? = nil, job_id: String, job_kind: String,
+                routine_id: String? = nil, version_id: String? = nil, occurrence_id: String? = nil,
+                step_key: String? = nil, attempt_id: String? = nil, attempt_no: Int? = nil,
+                upstream_steps: [String]? = nil, repair_only: Bool? = nil) {
         self.origin = origin
         self.workspace_id = workspace_id
         self.app_npub = app_npub
@@ -30,6 +41,14 @@ public struct HostBridgeContext: Codable, Sendable, Equatable {
         self.trigger_message_id = trigger_message_id
         self.job_id = job_id
         self.job_kind = job_kind
+        self.routine_id = routine_id
+        self.version_id = version_id
+        self.occurrence_id = occurrence_id
+        self.step_key = step_key
+        self.attempt_id = attempt_id
+        self.attempt_no = attempt_no
+        self.upstream_steps = upstream_steps
+        self.repair_only = repair_only
     }
 
     /// Builds the snapshot from a stored job trigger and its admitted binding. Values that
@@ -328,8 +347,21 @@ public final class HostLaunchBridge: @unchecked Sendable {
             let id = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
             guard id == workspace else { return Self.failure("workspace_denied", "URL is not this job's workspace.") }
         }
+        let v5Prefix = "/api/v5/workspaces/"
+        if url.path.hasPrefix(v5Prefix) {
+            let rest = url.path.dropFirst(v5Prefix.count)
+            let id = rest.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard id == workspace else { return Self.failure("workspace_denied", "URL is not this job's workspace.") }
+        }
         do {
             var policy = signer.policy
+            if session.context.job_kind == "routine", session.context.attempt_id != nil, let app = session.context.app_npub {
+                policy.routineApp = app
+                policy.allowsRoutineStepData = true
+                if session.context.repair_only == true {
+                    policy.routineRepairOnly = true
+                }
+            }
             if request["source_message_id"] != nil || url.path.hasPrefix("/api/v4/storage/") {
                 guard method == "GET", hash == nil, let message = request["source_message_id"] as? String,
                       let app = session.context.app_npub,
@@ -361,6 +393,9 @@ public final class HostLaunchBridge: @unchecked Sendable {
     /// Structured kind 33358 message instruction for the session workspace. Channel and thread
     /// may differ from the session defaults; NStack permissions decide whether the post is allowed.
     private func signMessage(_ session: Session, _ request: [String: Any]) -> [String: Any] {
+        if session.context.repair_only == true {
+            return Self.failure("operation_denied", "Chat message writes are disabled during routine data repair.")
+        }
         guard let signer = session.sign, let workspace = session.context.workspace_id
         else { return Self.failure("no_workspace_binding", "This job has no workspace binding.") }
         guard let requested = request["workspace_id"] as? String, isLowercaseUUID(requested) else {

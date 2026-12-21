@@ -405,12 +405,22 @@ extension LocalAgentRegistry {
             guard try await ledger.read(.pending)["pending"] is [RoutineObject], try current()
             else { throw RoutineError.unsupportedAuthority }
             return request.review
-        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope in
+        }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope, upstreamSteps in
             guard try current() else { throw RoutineError.unsupportedAuthority }
-            if step.provider == "apple_on_device" { return try await restrictedRoutineAgent(step.prompt, data) }
+            if step.provider == "apple_on_device" {
+                if step.expectedData != nil {
+                    throw RoutineStepFailure(step: step.key, code: "cli_unavailable",
+                                             message: "This step defines expected data and requires an agent with Ambulando CLI access.",
+                                             fatalAuthority: false)
+                }
+                return try await restrictedRoutineAgent(step.prompt, data)
+            }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
-                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID, stepKey: step.key, occurrence: occurrence,
+                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID,
+                                                        stepKey: step.key, occurrence: occurrence,
+                                                        upstreamSteps: upstreamSteps, expectedData: step.expectedData,
+                                                        stepDataClient: ledger,
                                                         journal: journal, source: request.source)
         })
         try await driver.configure(delivery: delivery, store: secretStore, journal: journal,
