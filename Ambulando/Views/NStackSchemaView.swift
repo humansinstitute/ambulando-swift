@@ -5,6 +5,9 @@ import SwiftUI
 /// approval. Opening it reads only; one tap on Approve stages over the exact installed base, verifies the checksum, approves and reads back.
 struct NStackSchemaView: View {
     @Environment(AppModel.self) private var model
+    #if os(macOS)
+    @Environment(MacUI.self) private var ui: MacUI?
+    #endif
     @State private var load: NStackSchemaLoad?
     @State private var approving: String?
     @State private var failure: String?
@@ -95,6 +98,12 @@ struct NStackSchemaView: View {
                             let message = await model.approveNStackSchema(target, entry: entry)
                             approving = nil
                             if let message { failure = message }
+                            else {
+                                #if os(macOS)
+                                ui?.agentDefinitions.requestRefresh(workspaceId: target.boundary.workspaceId)
+                                await MacRoutineExecution.receiver.notifyEligibilityChanged(boundary: target.boundary)
+                                #endif
+                            }
                             attempt += 1
                         }
                     }

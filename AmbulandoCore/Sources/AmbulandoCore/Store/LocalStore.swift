@@ -191,10 +191,14 @@ public actor StoreWriter {
     let changes: ChangeCoalescer
     private var fileCache: FileCache?
     private var cacheAccessGeneration: UInt64 = 0
+    private var fileChangeGeneration: [String: UInt64] = [:]
     private var recoveryDirectories: [URL] = []
     public func bindFileCache(_ cache: FileCache, recoveryDirectories: [URL] = []) {
         fileCache = cache; self.recoveryDirectories = recoveryDirectories
     }
+
+    func filesGeneration(workspaceId: String) -> UInt64 { fileChangeGeneration[workspaceId, default: 0] }
+    func bumpFilesGeneration(workspaceId: String) { fileChangeGeneration[workspaceId, default: 0] &+= 1 }
 
     public func fileCacheLease() -> UInt64 { cacheAccessGeneration }
     /// Serialize cache writes with revocation: an in-flight download cannot recreate removed bytes after cleanup.

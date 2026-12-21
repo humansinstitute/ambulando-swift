@@ -38,6 +38,7 @@ extension StoreWriter {
             if removed > 0 { keys.insert(ChangeKey(.access, workspaceId)) }
             return (removed, keys)
         }
+        if keys.contains(ChangeKey(.files, workspaceId)) { bumpFilesGeneration(workspaceId: workspaceId) }
         await emit(keys)
         return removed
     }

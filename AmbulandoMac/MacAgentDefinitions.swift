@@ -26,17 +26,45 @@ final class MacAgentDefinitions {
     private(set) var offers = [String: Bool]()
     /// Local answers and acted consents survive restarts (owner decisions on this Mac only).
     let ledger: any AgentOwnerLedger
-    private var refreshRequested = false
+    /// Coalesces overlapping live reads between this owner session and `MacRemoteAgentEditor`.
+    let reads: AgentWorkspaceReadCoordinator
+    /// Gates unsupported workspaces and pre-storage-7 dependent work while preserving bootstrap model reports.
+    let gate: AgentOwnerWorkspaceGate
+    private let wakeup = AgentCycleWakeup()
+    private var forcedWorkspaces: Set<String> = []
+    private var forceAll = false
     private var generation = UUID()
 
-    init(ledger: any AgentOwnerLedger = AgentDefaultsLedger(.standard)) { self.ledger = ledger }
+    init(
+        ledger: any AgentOwnerLedger = AgentDefaultsLedger(.standard),
+        reads: AgentWorkspaceReadCoordinator = AgentWorkspaceReadCoordinator(),
+        gate: AgentOwnerWorkspaceGate = AgentOwnerWorkspaceGate()
+    ) {
+        self.ledger = ledger
+        self.reads = reads
+        self.gate = gate
+    }
 
-    func requestRefresh() { refreshRequested = true }
+    func requestRefresh(workspaceId: String? = nil) {
+        if let workspaceId {
+            forcedWorkspaces.insert(workspaceId)
+            Task { [gate] in await gate.resetWorkspace(workspaceId: workspaceId) }
+        } else {
+            forceAll = true
+            Task { [gate] in await gate.resetAll() }
+        }
+        Task { [wakeup] in await wakeup.wake() }
+    }
 
     func decide(_ item: Pending, approve: Bool) {
         ledger.setDecision(AgentLedgerApproval.key(scope: item.scope, editionId: item.edition.id), approve: approve)
         pending.removeAll { $0.id == item.id }
-        refreshRequested = true
+        requestRefresh()
+    }
+
+    /// Loads the Local Agent Host control descriptor off the main actor so disk I/O and `kill(pid, 0)` never run on UI.
+    nonisolated static func loadDescriptorOffMain() async -> HostControlEndpointDescriptor? {
+        await Task.detached(priority: .utility) { MacLocalAgentBridge.loadDescriptor() }.value
     }
 
     func run(_ model: AppModel) async {
@@ -45,55 +73,119 @@ final class MacAgentDefinitions {
         pending = []
         notes = [:]
         offers = [:]
+        forcedWorkspaces = []
+        forceAll = false
+        await reads.invalidateAll()
+        await gate.resetAll()
         #if AMBULANDO_TEST
         return
         #else
         guard model.fixture == nil, let account = model.agentAccount else { return }
         while !Task.isCancelled && generation == token && model.agentAccount == account {
-            refreshRequested = false
-            for entry in model.enabledWorkspaceEntries {
-                guard !Task.isCancelled, generation == token, model.agentAccount == account else { return }
-                await pass(model, entry, token: token)
+            let cycleForceAll = forceAll
+            let cycleForced = forcedWorkspaces
+            forceAll = false
+            forcedWorkspaces = []
+            let entries = model.enabledWorkspaceEntries
+            let hasCandidates = entries.contains {
+                $0.enabled && $0.connection.id == model.connection?.id
+                    && $0.workspace.ownerNpub == $0.boundary.signerNpub
+                    && $0.boundary.signerNpub == model.connection?.signerNpub
+                    && $0.runtime?.typedInbox != nil
+                    && $0.connection.towerNpub != nil
             }
-            for _ in 0..<120 where !Task.isCancelled && generation == token && !refreshRequested {
-                try? await Task.sleep(for: .seconds(1))
+            if hasCandidates {
+                let descriptor = await Self.loadDescriptorOffMain()
+                let fingerprint = descriptor == nil ? nil : await AgentRoutineSetup.fingerprint()
+                if let descriptor, let fingerprint {
+                    let catalogue = AgentOwnerCycleCatalogue {
+                        (try? await ManagedRelayPayerClient.activeModels(origin: ManagedRelayPayerClient.origin)) ?? []
+                    }
+                    for entry in entries {
+                        guard !Task.isCancelled, generation == token, model.agentAccount == account else { return }
+                        let forced = cycleForceAll || cycleForced.contains(entry.workspace.id)
+                        await pass(model, entry, token: token, descriptor: descriptor, fingerprint: fingerprint,
+                                   catalogue: catalogue, force: forced)
+                    }
+                }
             }
+            guard !Task.isCancelled, generation == token, model.agentAccount == account else { return }
+            await wakeup.wait(for: .seconds(120))
         }
         #endif
     }
 
     /// One owner-session pass for one workspace. Reconciling editions and applying trigger consents are independent: a
     /// failing model report, edition read or Agent Host call never holds back a consent check, and the reverse.
-    private func pass(_ model: AppModel, _ entry: EnabledWorkspaceEntry, token: UUID) async {
+    /// Pre-storage-7 workspaces still report usable models (bootstrap), while gating storage-7-dependent work.
+    private func pass(
+        _ model: AppModel,
+        _ entry: EnabledWorkspaceEntry,
+        token: UUID,
+        descriptor: HostControlEndpointDescriptor,
+        fingerprint: String,
+        catalogue: AgentOwnerCycleCatalogue,
+        force: Bool
+    ) async {
         let workspaceId = entry.workspace.id
         let found: Context
         do {
-            guard let made = try await context(model, entry, token: token) else { return }
+            guard let made = try await context(model, entry, token: token, descriptor: descriptor,
+                                               fingerprint: fingerprint, catalogue: catalogue, force: force) else { return }
             found = made
         } catch {
             guard generation == token else { return }
-            // Storage 7 not installed is the normal state before activation.
-            notes[workspaceId] = Self.unavailable(error) ? nil : "Agent definitions unavailable. Retrying."
+            if Self.unavailable(error) {
+                await gate.recordStorage7Unavailable(for: entry.boundary)
+                offers[workspaceId] = nil
+                notes[workspaceId] = nil
+            } else {
+                notes[workspaceId] = "Agent definitions unavailable. Retrying."
+            }
+            return
+        }
+        // Storage 7 gating happens ONLY after device check + bootstrap model reporting in `context(...)`.
+        if await gate.shouldSkipStorage7Work(for: entry.boundary, force: force) {
+            guard found.current() else { return }
+            offers[workspaceId] = nil
+            notes[workspaceId] = nil
             return
         }
         var problems = [String]()
+        var storage7Unavailable = false
         if let reconciler = found.reconciler {
             do {
+                if let report = found.modelReport {
+                    try await reconciler.syncOffer(label: found.deviceName, offered: nil,
+                                                   modelIds: report.ids, modelsReportedAt: report.reportedAt)
+                }
                 let steps = try await reconciler.reconcile()
+                await gate.recordStorage7Supported(for: entry.boundary)
                 let blocked = Set(steps.values.compactMap { if case let .blocked(r) = $0 { r } else { nil } })
                 if !blocked.isEmpty { problems.append("Blocked: " + blocked.sorted().joined(separator: ", ")) }
                 if found.current() { offers[workspaceId] = try await reconciler.currentOffer()?.offered }
             } catch {
-                if !Self.unavailable(error) { problems.append("Agent definitions unavailable. Retrying.") }
+                if Self.unavailable(error) {
+                    storage7Unavailable = true
+                    await gate.recordStorage7Unavailable(for: entry.boundary)
+                    if found.current() { offers[workspaceId] = nil }
+                } else {
+                    problems.append("Agent definitions unavailable. Retrying.")
+                }
             }
         } else if let reason = found.reportProblem {
             problems.append(reason)
         }
         guard found.current() else { return }
-        if found.target == nil {
-            problems.append("Set up the Personal Inbox here to run routines started from other devices.")
-        } else {
-            await applyConsents(found, model)
+        if !storage7Unavailable {
+            if found.target == nil {
+                problems.append("Set up the Personal Inbox here to run routines started from other devices.")
+            } else {
+                let consentsUnavailable = await applyConsents(found, model)
+                if consentsUnavailable {
+                    await gate.recordStorage7Unavailable(for: entry.boundary)
+                }
+            }
         }
         guard found.current() else { return }
         notes[workspaceId] = problems.isEmpty ? nil : problems.joined(separator: " ")
@@ -104,9 +196,10 @@ final class MacAgentDefinitions {
     /// Owner action: records an agent this Mac already hosts as a definition homed in the selected workspace, with its
     /// current portable settings (rev 1 `adopt`). No new identity, no copy and no file sync.
     func adopt(_ localId: String, model: AppModel) async throws {
-        guard let reconciler = try await selectedContext(model).reconciler else { throw AgentApplyFailure("machine_not_reported") }
+        let ctx = try await selectedContext(model)
+        guard let reconciler = ctx.reconciler else { throw AgentApplyFailure("machine_not_reported") }
         _ = try await reconciler.adopt(localId: localId)
-        refreshRequested = true
+        requestRefresh(workspaceId: ctx.workspaceId)
     }
 
     /// Owner action (D1): offer or withdraw this Mac for delegated drafting in the selected workspace. A Chief of Staff with
@@ -116,7 +209,7 @@ final class MacAgentDefinitions {
         guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
         try await reconciler.setOffered(offered)
         if context.current() { offers[context.workspaceId] = offered }
-        refreshRequested = true
+        requestRefresh(workspaceId: context.workspaceId)
     }
 
     /// Row 18 preview for the selected workspace: what this Mac runs for the agent now, without files or secrets, and
@@ -135,24 +228,36 @@ final class MacAgentDefinitions {
         guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
         let edition = try await reconciler.promoteFromMachine(localId: localId, preview: preview)
         ledger.setDecision(AgentLedgerApproval.key(scope: context.scope, editionId: edition.id), approve: true)
-        refreshRequested = true
+        requestRefresh(workspaceId: context.workspaceId)
     }
 
     private func selectedContext(_ model: AppModel) async throws -> Context {
         guard let boundary = model.selectedWorkspaceBoundary,
               let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary }),
-              let context = try await context(model, entry, token: generation) else { throw IdentityError.locked }
+              let descriptor = await Self.loadDescriptorOffMain(),
+              let fingerprint = await AgentRoutineSetup.fingerprint() else { throw IdentityError.locked }
+        let catalogue = AgentOwnerCycleCatalogue {
+            (try? await ManagedRelayPayerClient.activeModels(origin: ManagedRelayPayerClient.origin)) ?? []
+        }
+        guard let context = try await context(model, entry, token: generation, descriptor: descriptor,
+                                              fingerprint: fingerprint, catalogue: catalogue, force: true) else {
+            throw IdentityError.locked
+        }
         return context
     }
 
     struct Context {
         let workspaceId: String
+        let boundary: WorkspaceBoundary
         let scope: String
+        let deviceName: String
+        let modelReport: (ids: [String], reportedAt: String)?
         /// Nil when this pass has no current signed model report (the report is retried next pass).
         let reconciler: AgentMachineReconciler?
         let reportProblem: String?
         let current: @MainActor () -> Bool
         let store: AgentWorkspaceTables
+        let coalescedStore: CoalescedAgentDefinitionStore<AgentWorkspaceTables>
         /// Nil without a Personal Inbox here: consents are then left for the local enable.
         let target: PersonalInboxTarget?
         let typed: TypedInboxRuntime
@@ -161,16 +266,25 @@ final class MacAgentDefinitions {
         let fingerprint: String
     }
 
-    /// The owner-session context for one workspace on the current account. Nil where this session is not the owner or this
-    /// Mac is not enrolled there. The reconciler is present only after this machine's signed model report and its owner
-    /// offer are current; members and delegation are always read live.
-    private func context(_ model: AppModel, _ entry: EnabledWorkspaceEntry, token: UUID) async throws -> Context? {
+    /// The owner-session context for one workspace on the current account. Nil where this session is not the owner, this
+    /// Mac is not enrolled or revoked there, or the workspace's Routines check is backed off. Bootstrap model reporting
+    /// runs before storage-7 checks so storage-7 approval sees this Mac's models.
+    private func context(
+        _ model: AppModel,
+        _ entry: EnabledWorkspaceEntry,
+        token: UUID,
+        descriptor: HostControlEndpointDescriptor,
+        fingerprint: String,
+        catalogue: AgentOwnerCycleCatalogue,
+        force: Bool
+    ) async throws -> Context? {
         let scope = entry.boundary
-        guard let descriptor = MacLocalAgentBridge.loadDescriptor(), let connection = model.connection,
+        guard let connection = model.connection,
               entry.connection.id == connection.id, let sync = model.sync, let manager = model.manager,
               entry.workspace.ownerNpub == scope.signerNpub, scope.signerNpub == connection.signerNpub,
-              let runtime = entry.runtime, let typed = runtime.typedInbox, let service = entry.connection.towerNpub,
-              let fingerprint = await AgentRoutineSetup.fingerprint() else { return nil }
+              let runtime = entry.runtime, let typed = runtime.typedInbox, let service = entry.connection.towerNpub
+        else { return nil }
+        if await gate.shouldSkipRoutinesCheck(for: scope, force: force) { return nil }
         let account = model.agentAccount
         let current: @MainActor () -> Bool = { [weak self, weak model] in
             guard let self, let model else { return false }
@@ -181,29 +295,63 @@ final class MacAgentDefinitions {
         let workspaceId = scope.workspaceId
         guard let ownerActor = try await runtime.store.reader.members(workspaceId: workspaceId)
             .first(where: { $0.npub == owner })?.actorId.lowercased() else { return nil }
-        let store = try typed.agentWorkspaceTables(ownerActorId: ownerActor)
-        guard let device = try await typed.routineDevices(.list).first(where: { $0.fingerprint == fingerprint && !$0.revoked }) else {
-            notes[workspaceId] = "Enrol this Mac in Routines to host agents here."
+        let rawStore = try typed.agentWorkspaceTables(ownerActorId: ownerActor)
+        let coalescedStore = CoalescedAgentDefinitionStore(base: rawStore, boundary: scope,
+                                                           ownerActorId: ownerActor, coordinator: reads,
+                                                           forceReads: force)
+        let devices: [WorkspaceRoutineDevice]
+        do {
+            devices = try await reads.devices(for: scope, force: force) {
+                try await typed.routineDevices(.list)
+            }
+            await gate.recordRoutinesSuccess(for: scope)
+        } catch {
+            await gate.recordRoutinesFailure(for: scope, error: error)
+            if AgentOwnerWorkspaceGate.isRoutinesUnsupported(error) {
+                if current() {
+                    offers[workspaceId] = nil
+                    notes[workspaceId] = nil
+                }
+                return nil
+            }
+            throw error
+        }
+        guard let device = devices.first(where: { $0.fingerprint == fingerprint && !$0.revoked }) else {
+            await gate.recordNotEnrolledOrRevoked(for: scope)
+            if current() {
+                offers[workspaceId] = nil
+                pending.removeAll { $0.scope == scope.id }
+                notes[workspaceId] = "Enrol this Mac in Routines to host agents here."
+            }
             return nil
         }
         let target = runtime.personalInbox.map { PersonalInboxTarget(entry: entry, runtime: runtime, sender: $0) }
-        func make(_ reconciler: AgentMachineReconciler?, problem: String? = nil) -> Context {
-            Context(workspaceId: workspaceId, scope: scope.id, reconciler: reconciler, reportProblem: problem, current: current,
-                    store: store, target: target, typed: typed, ownerActor: ownerActor, bindingId: device.id, fingerprint: fingerprint)
+        func make(_ reconciler: AgentMachineReconciler?, report: (ids: [String], reportedAt: String)? = nil,
+                  problem: String? = nil) -> Context {
+            Context(workspaceId: workspaceId, boundary: scope, scope: scope.id, deviceName: device.name,
+                    modelReport: report, reconciler: reconciler, reportProblem: problem, current: current,
+                    store: rawStore, coalescedStore: coalescedStore, target: target, typed: typed,
+                    ownerActor: ownerActor, bindingId: device.id, fingerprint: fingerprint)
         }
-        // Only the managed relay's public tariff list; the host decides what is usable here.
-        let catalogue = (try? await ManagedRelayPayerClient.activeModels(origin: ManagedRelayPayerClient.origin)) ?? []
+        // Only the managed relay's public tariff list (fetched once per cycle); the host decides what is usable here.
+        let modelsCatalogue = await catalogue.models()
         let ids: [String], reportedAt: String
-        do {
-            let report = try await AgentRoutineSetup.reportModels(WorkspaceModelReport(
-                origin: scope.origin, service: service, workspace: workspaceId, app: scope.appNpub, binding: device.id,
-                manifest: AgentsSchema.digest, catalogue: catalogue))
-            guard let object = try JSONSerialization.jsonObject(with: report) as? [String: Any],
-                  let reported = object["model_ids"] as? [String], let at = object["models_reported_at"] as? String
-            else { return make(nil, problem: "This Mac’s model list couldn’t be confirmed. Retrying.") }
-            (ids, reportedAt) = (reported, at)
-        } catch {
-            return make(nil, problem: "This Mac’s model list couldn’t be reported. Retrying.")
+        if let reused = await gate.reusableModelReport(for: scope, device: device, catalogue: modelsCatalogue, force: force) {
+            (ids, reportedAt) = (reused.modelIds, reused.reportedAt)
+        } else {
+            do {
+                let report = try await AgentRoutineSetup.reportModels(WorkspaceModelReport(
+                    origin: scope.origin, service: service, workspace: workspaceId, app: scope.appNpub, binding: device.id,
+                    manifest: AgentsSchema.digest, catalogue: modelsCatalogue))
+                guard let object = try JSONSerialization.jsonObject(with: report) as? [String: Any],
+                      let reported = object["model_ids"] as? [String], let at = object["models_reported_at"] as? String
+                else { return make(nil, problem: "This Mac’s model list couldn’t be confirmed. Retrying.") }
+                (ids, reportedAt) = (reported, at)
+                await gate.recordModelReport(for: scope, bindingId: device.id, catalogue: modelsCatalogue,
+                                             modelIds: reported, reportedAt: at)
+            } catch {
+                return make(nil, problem: "This Mac’s model list couldn’t be reported. Retrying.")
+            }
         }
         guard current() else { return nil }
         let machine = MacAgentMachineHost(
@@ -217,7 +365,7 @@ final class MacAgentDefinitions {
                 try await manager.confirmAgentGroups(connection, entry.workspace, npub: npub, encrypted: target.encrypted)
                 return target.encrypted
             },
-            members: { try await store.memberNpubs() },
+            members: { try await rawStore.memberNpubs() },
             sign: { template in
                 guard await current() else { throw IdentityError.locked }
                 try await sync.identity.requireSigner(npub: owner)
@@ -228,26 +376,36 @@ final class MacAgentDefinitions {
             await self?.ask(edition, settings, workspace: label, scope: scope.id)
         }
         let reconciler = AgentMachineReconciler(workspaceId: workspaceId, ownerActorId: ownerActor, machineBindingId: device.id,
-                                                store: store, host: machine, approval: approval)
-        do {
-            try await reconciler.syncOffer(label: device.name, offered: nil, modelIds: ids, modelsReportedAt: reportedAt)
-        } catch where !Self.unavailable(error) {
-            // The offer is retried next pass; reconciling and consents still run.
-        }
-        return make(reconciler)
+                                                store: coalescedStore, host: machine, approval: approval)
+        return make(reconciler, report: (ids, reportedAt))
     }
 
     /// Phase 3 (machine rule 5): a verified consent, by the owner or a live delegate who did not write the edition, enables
     /// the approved schedule of the **current** assignment on this Mac instead of the local enable. Each assignment is read
     /// through the existing execution checks; nothing is assigned, re-signed or relayed. Acts once per assignment
     /// (`AgentOwnerConsents`), and a failure on one version never stops the others.
-    private func applyConsents(_ context: Context, _ model: AppModel) async {
-        guard let target = context.target else { return }
+    /// Returns `true` if storage 7 reported `agents_profile_unavailable`.
+    @discardableResult
+    private func applyConsents(_ context: Context, _ model: AppModel) async -> Bool {
+        guard let target = context.target else { return false }
         let scope = target.boundary
-        guard let service = target.entry.connection.towerNpub,
-              let consents = try? await context.store.consents().filter({ $0.pins.bindingId == context.bindingId }),
-              !consents.isEmpty, let delegation = try? await context.store.delegation(),
-              let library = try? await context.typed.routineLibrary(validate: MacRoutineExecution.validator) else { return }
+        guard let service = target.entry.connection.towerNpub else { return false }
+        let consents: [RoutineTriggerConsent]
+        do {
+            consents = try await context.store.consents().filter { $0.pins.bindingId == context.bindingId }
+        } catch {
+            return Self.unavailable(error)
+        }
+        guard !consents.isEmpty else { return false }
+        let delegation: (grants: [AgentGrant], members: Set<String>)
+        if let rows = try? await context.coalescedStore.rows() {
+            delegation = (rows.grants, rows.members)
+        } else if let live = try? await context.store.delegation() {
+            delegation = live
+        } else {
+            return false
+        }
+        guard let library = try? await context.typed.routineLibrary(validate: MacRoutineExecution.validator) else { return false }
         var candidates = [AgentConsentCandidate]()
         for version in Set(consents.map(\.pins.versionId)).sorted() {
             guard context.current(), let proposal = library.proposals[version], proposal.isCurrent,
@@ -274,9 +432,10 @@ final class MacAgentDefinitions {
                                                              source: UUID().uuidString.lowercased(), scheduleKey: key)
                 }))
         }
-        guard context.current(), !candidates.isEmpty else { return }
+        guard context.current(), !candidates.isEmpty else { return false }
         _ = await AgentOwnerConsents.apply(consents, candidates: candidates, ownerActorId: context.ownerActor,
                                            grants: delegation.grants, members: delegation.members, ledger: ledger, scope: scope.id)
+        return false
     }
 
     private func ask(_ edition: AgentEdition, _ current: AgentPortableSettings?, workspace: String, scope: String) {

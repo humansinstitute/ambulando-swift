@@ -1603,6 +1603,7 @@ extension CoreJSON {
 
 struct RoutineDevicesPanel: View {
   @Environment(AppModel.self) private var model
+  @Environment(MacUI.self) private var ui: MacUI?
   let scope: WorkspaceBoundary
   var group: AdministrationRow?
   var changed: ([WorkspaceRoutineDevice]) -> Void = { _ in }
@@ -1788,6 +1789,15 @@ struct RoutineDevicesPanel: View {
       devices = rows
       confirmed = true
       changed(rows)
+      switch command {
+      case .list: break
+      case .enroll, .membership, .revoke:
+        if let ui {
+          await ui.agentDefinitions.reads.invalidate(boundary: scope)
+          ui.agentDefinitions.requestRefresh(workspaceId: scope.workspaceId)
+        }
+        await MacRoutineExecution.receiver.notifyEligibilityChanged(boundary: scope)
+      }
     } catch {
       guard !Task.isCancelled else { return }
       notice = "Device access unconfirmed. Check workspace management permission, the standard v6 service and your connection. Refresh before retrying."
@@ -1868,31 +1878,67 @@ enum MacRoutineExecution {
 
   struct QueuedRun: Error {}
 
+  /// Coalesced, backoff-aware coordinator for manual Routine pickup across unlocked workspaces.
+  static let receiver = RoutineRequestReceiver()
+
   static func receiveRequests(_ model: AppModel) async {
-    var cursors = [WorkspaceBoundary: String]()
-    while model.isUnlocked && !Task.isCancelled {
-      do { try await Task.sleep(for: .seconds(30)) } catch { return }
-      guard model.fixture == nil, model.agentAccount != nil,
-        let key = await AgentRoutineSetup.enrolledFingerprint() else { continue }
-      for entry in model.enabledWorkspaceEntries {
-        guard let runtime = entry.runtime, let sender = runtime.personalInbox, let typed = runtime.typedInbox,
-          let page = try? await typed.pendingManualRuns(fingerprint: key, cursor: cursors[entry.boundary]) else { continue }
-        cursors[entry.boundary] = page.cursor
-        guard !page.rows.isEmpty,
-          let library = try? await typed.routineLibrary(validate: validator) else { continue }
-        let target = PersonalInboxTarget(entry: entry, runtime: runtime, sender: sender)
+    guard model.isUnlocked else {
+      await receiver.reset()
+      return
+    }
+    await receiver.runLoop(
+      isRunning: { await MainActor.run { model.isUnlocked } },
+      snapshot: {
+        await MainActor.run {
+          let eligible = model.isUnlocked && model.fixture == nil && model.agentAccount != nil
+          let targets = model.enabledWorkspaceEntries.map { entry in
+            RoutineRequestReceiver.WorkspaceTarget(
+              boundary: entry.boundary,
+              eligible: entry.enabled && entry.runtime != nil && entry.runtime?.personalInbox != nil && entry.runtime?.typedInbox != nil
+            )
+          }
+          return (eligible, targets)
+        }
+      },
+      fingerprint: { await AgentRoutineSetup.enrolledFingerprint() },
+      poll: { boundary, key, cursor in
+        let resolved: (entry: EnabledWorkspaceEntry, runtime: NativeWorkspaceRuntime, sender: PersonalInboxSender, typed: TypedInboxRuntime)? = await MainActor.run {
+          guard model.isUnlocked, model.fixture == nil, model.agentAccount != nil,
+                let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary }),
+                entry.enabled, let runtime = entry.runtime, let sender = runtime.personalInbox, let typed = runtime.typedInbox
+          else { return nil }
+          return (entry, runtime, sender, typed)
+        }
+        guard let resolved else { return .transientFailure }
+        let page: (rows: [CoreJSON], cursor: String?)
+        do {
+          page = try await resolved.typed.pendingManualRuns(fingerprint: key, cursor: cursor)
+        } catch {
+          return RoutineRequestReceiver.classify(error)
+        }
+        guard !page.rows.isEmpty else { return .healthy(nextCursor: page.cursor) }
+        guard let library = try? await resolved.typed.routineLibrary(validate: validator) else {
+          return .healthy(nextCursor: page.cursor)
+        }
+        await MainActor.run {
+          // Validate target currency before launching any admitted occurrence.
+          _ = resolved.entry.enabled
+        }
+        let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
         for row in page.rows {
-          guard !Task.isCancelled, target.isCurrent, model.isUnlocked,
-            let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
-            proposal.channel == row.label("channel_id"), proposal.payload["routine_id"] == row["subject_id"],
-            let inputs = try? row["inputs"]?.canonicalData(), let occurrence = row["occurrence_id"]?.text,
-            UUID(uuidString: occurrence) != nil, let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
+          let shouldRun = await MainActor.run { !Task.isCancelled && target.isCurrent && model.isUnlocked }
+          guard shouldRun,
+                let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
+                proposal.channel == row.label("channel_id"), proposal.payload["routine_id"] == row["subject_id"],
+                let inputs = try? row["inputs"]?.canonicalData(), let occurrence = row["occurrence_id"]?.text,
+                UUID(uuidString: occurrence) != nil, let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
           else { continue }
           _ = try? await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
             postToChat: post == .bool(true), queued: row)
         }
+        return .healthy(nextCursor: page.cursor)
       }
-    }
+    )
   }
 
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,

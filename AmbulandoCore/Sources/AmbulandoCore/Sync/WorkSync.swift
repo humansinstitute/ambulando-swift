@@ -9,6 +9,7 @@ extension WorkspaceSync {
     public static func docsKey(_ w: String, _ c: String) -> String { "docs:\(w):\(c)" }
     public static func docKey(_ w: String, _ d: String) -> String { "doc:\(w):\(d)" }
     public static func filesKey(_ w: String, _ c: String) -> String { "files:\(w):\(c)" }
+    public static func fileInboxKey(_ w: String) -> String { "file-inbox:\(w)" }
     public static func inboxKey(_ w: String) -> String { "inbox:\(w)" }
     public static func reactionsKey(_ w: String, _ scope: String) -> String { "reactions:\(w):\(scope)" }
 
@@ -119,9 +120,9 @@ extension WorkspaceSync {
                 let api = sync.api(origin: try TowerOrigin(connection.origin))
                 let files = try await api.channelFiles(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
-                let changed = try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files.files, completeChannel: files.complete ? channel : nil)
-                if changed > 0 {
-                    await sync.refreshFilePositionsIfNeeded(api, connection, workspace)
+                let changed = try await sync.store.writer.upsertFilesTrackingChanges(workspaceId: workspace.id, files.files, completeChannel: files.complete ? channel : nil)
+                if !changed.isEmpty {
+                    await sync.refreshFilePositionsIfNeeded(api, connection, workspace, changedFileIds: changed)
                 }
                 let folders = try await api.channelFolders(workspaceId: workspace.id, appNpub: workspace.appNpub, channelId: channel)
                 try Task.checkCancellation()
@@ -149,20 +150,22 @@ extension WorkspaceSync {
                 guard files.allSatisfy({ $0.workspaceId == workspace.id && $0.channelId == channelId }) else { throw TowerError.malformed("mention files") }
                 try Task.checkCancellation()
                 try await sync.identity.requireReader(npub: connection.signerNpub)
-                let changed = try await sync.store.writer.upsertFiles(workspaceId: workspace.id, files, completeChannel: channelId, expectedAccessEpoch: accessEpoch, cancelled: { cancellation.isCancelled })
-                if changed > 0 { await sync.refreshFilePositionsIfNeeded(api, connection, workspace) }
+                let changed = try await sync.store.writer.upsertFilesTrackingChanges(workspaceId: workspace.id, files, completeChannel: channelId, expectedAccessEpoch: accessEpoch, cancelled: { cancellation.isCancelled })
+                if !changed.isEmpty { await sync.refreshFilePositionsIfNeeded(api, connection, workspace, changedFileIds: changed) }
             }
         } onCancel: { cancellation.cancel() }
     }
 
-    // File lists can finish after the first Inbox snapshot. Coalesce a follow-up
-    // on its existing key, even when navigation can reuse an earlier baseline.
-    private func refreshFilePositionsIfNeeded(_ api: TowerAPI, _ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async {
+    // File lists can finish after the first Inbox snapshot. Coalesce an incremental
+    // file-position follow-up for only the changed files instead of rebuilding the whole inbox.
+    private func refreshFilePositionsIfNeeded(_ api: TowerAPI, _ connection: ConnectionRecord, _ workspace: WorkspaceRecord,
+                                              changedFileIds: Set<String>) async {
         let access = await api.appDataAccess(.fileResourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
-        guard access.route == .generic else { return }
-        await engine.enqueue(Self.inboxKey(workspace.id), priority: .background, delay: .milliseconds(250),
+        guard access.route == .generic, let key = try? WorkspaceBoundary(connection: connection, workspace: workspace).id else { return }
+        await inboxSnapshots.recordChangedFiles(key, ids: changedFileIds)
+        await engine.enqueue(Self.fileInboxKey(workspace.id), priority: .background, delay: .milliseconds(250),
                              retries: SyncBackoff.readRetries) {
-            try await self.synchronizeInbox(connection, workspace)
+            try await self.synchronizeQueuedFileInbox(connection, workspace)
         }
     }
 
@@ -181,7 +184,8 @@ extension WorkspaceSync {
     /// Refresh only the resources named by supported events. A moved or inaccessible record
     /// may be absent from its old channel, so reconcile with the complete snapshot in that case.
     func synchronizeViewStateEvents(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord,
-                                    targets: [EventPlan.ViewStateScope: [String: TowerEvent]]) async throws {
+                                    targets: [EventPlan.ViewStateScope: [String: TowerEvent]],
+                                    preferNonFileFallback: Bool = false) async throws {
         let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
         let complete = try await inboxSnapshots.refreshScoped(key) {
             try await self.identity.requireReader(npub: connection.signerNpub)
@@ -226,22 +230,102 @@ extension WorkspaceSync {
             return true
         }
         if !complete {
-            try await synchronizeInbox(connection, workspace)
-            await engine.clearConnectionFailure(Self.inboxKey(workspace.id))
+            if preferNonFileFallback {
+                try await synchronizeNonFileInbox(connection, workspace)
+            } else {
+                try await synchronizeInbox(connection, workspace)
+                await engine.clearConnectionFailure(Self.inboxKey(workspace.id))
+            }
         }
     }
 
+    /// Publishes verified non-file view states (threads, tasks, documents) immediately without waiting for or pruning
+    /// file view states. Used to unblock chat unread in mixed event batches before slow or failing file work.
+    func synchronizeNonFileInbox(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async throws {
+        let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
+        let sync = self
+        _ = try await inboxSnapshots.refreshScoped(key) {
+            try await sync.identity.requireReader(npub: connection.signerNpub)
+            let api = sync.api(origin: try TowerOrigin(connection.origin))
+            let states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
+            try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true, scope: .nonFile)
+            try await sync.hydrateInbox(states, key: key, workspace: workspace, api: api)
+            return true
+        }
+    }
+
+    /// Reconciles generic file inbox states for either a specific set of changed files (incremental) or the full
+    /// workspace file partition (complete validated snapshot). Never prunes partial snapshots and preserves stale good
+    /// file states if the personal partition read fails or is suspended.
+    func synchronizeFileInbox(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord,
+                              changedFileIds: Set<String> = [], requireFull: Bool = false) async throws {
+        let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
+        let sync = self
+        try await inboxSnapshots.refreshFileInbox(key) {
+            try await sync.identity.requireReader(npub: connection.signerNpub)
+            let api = sync.api(origin: try TowerOrigin(connection.origin))
+            let fileAccess = await api.appDataAccess(.fileResourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
+            if fileAccess.route == .typed { return }
+            let queued = await sync.inboxSnapshots.takeChangedFiles(key)
+            let targetIds = changedFileIds.union(queued)
+            do {
+                if !requireFull && !targetIds.isEmpty {
+                    let active = try await sync.store.reader.fileInboxCandidates(workspaceId: workspace.id, fileIds: targetIds)
+                    let activeIds = Set(active.map(\.id))
+                    let positions: FileInboxPositions
+                    if activeIds.isEmpty {
+                        guard fileAccess.route == .generic, fileAccess.profile?.hasInbox == true else {
+                            throw TowerAPI.appDataSuspended
+                        }
+                        positions = FileInboxPositions(stored: [:])
+                    } else {
+                        guard let fetched = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                                             fileIds: activeIds, access: fileAccess) else { return }
+                        positions = fetched
+                    }
+                    try await FileInboxReconciler.reconcile(store: sync.store, workspaceId: workspace.id,
+                                                            positions: positions, fileIds: targetIds, complete: false)
+                } else {
+                    guard let positions = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub,
+                                                                           access: fileAccess) else { return }
+                    try await FileInboxReconciler.reconcile(store: sync.store, workspaceId: workspace.id,
+                                                            positions: positions, fileIds: nil, complete: true)
+                }
+            } catch {
+                if !queued.isEmpty { await sync.inboxSnapshots.restoreChangedFiles(key, ids: queued) }
+                throw error
+            }
+        }
+    }
+
+    private func synchronizeQueuedFileInbox(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async throws {
+        let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
+        let hasBaseline = await inboxSnapshots.hasBaseline(key)
+        try await synchronizeFileInbox(connection, workspace, changedFileIds: [], requireFull: !hasBaseline)
+    }
+
     /// Shared by visible refresh and event materialization. Events await every dirty rerun before committing their cursor.
+    /// On generic workspaces, verified non-file view states (chat/task/doc unread) are published before fetching file read
+    /// positions so a slow or failing file partition never blocks chat unread or wipes stale good file state.
     func synchronizeInbox(_ connection: ConnectionRecord, _ workspace: WorkspaceRecord, reuseBaseline: Bool = false) async throws {
         let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
         let sync = self
         try await inboxSnapshots.refresh(key, reuseBaseline: reuseBaseline) {
             try await sync.identity.requireReader(npub: connection.signerNpub)
             let api = sync.api(origin: try TowerOrigin(connection.origin))
+            let fileAccess = await api.appDataAccess(.fileResourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
             let states = try await api.viewStates(workspaceId: workspace.id, appNpub: workspace.appNpub)
-            let files = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub)
-            try await sync.store.writer.replaceInbox(workspaceId: workspace.id, states: states, files: files)
+            if fileAccess.route == .typed {
+                try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true)
+                try await sync.hydrateInbox(states, key: key, workspace: workspace, api: api)
+                return
+            }
+            try await sync.store.writer.upsertViewStates(workspaceId: workspace.id, states, complete: true, scope: .nonFile)
             try await sync.hydrateInbox(states, key: key, workspace: workspace, api: api)
+            if let files = try await api.fileInboxPositions(workspaceId: workspace.id, appNpub: workspace.appNpub, access: fileAccess) {
+                try await FileInboxReconciler.reconcile(store: sync.store, workspaceId: workspace.id,
+                                                        positions: files, fileIds: nil, complete: true)
+            }
         }
     }
 

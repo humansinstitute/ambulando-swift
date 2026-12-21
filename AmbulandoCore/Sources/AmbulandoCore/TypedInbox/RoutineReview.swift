@@ -515,7 +515,8 @@
       fields["cursor"] = cursor.map(CoreJSON.string)
       let body = CoreJSON.object(fields)
       let response = try await routinePost(body.canonicalData(), history: true)
-      guard response.status == 200, let rows = try CoreJSON.parse(response.body)["pending"]?.values,
+      guard response.status == 200 else { throw FreshCoreError("invalid_pending_runs", status: response.status) }
+      guard let rows = try CoreJSON.parse(response.body)["pending"]?.values,
         rows.count <= 20, rows.allSatisfy({
           $0["workspace_id"]?.text == boundary.workspaceId && $0["app_npub"]?.text == boundary.appNpub &&
           $0["kind"]?.text == "manual" && $0["trigger_key"]?.text == "manual"

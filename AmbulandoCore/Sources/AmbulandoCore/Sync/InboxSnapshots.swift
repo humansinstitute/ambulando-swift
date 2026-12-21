@@ -5,6 +5,8 @@ import Foundation
 actor InboxSnapshots {
     private var running: [String: Task<Void, Error>] = [:]
     private var scoped: [String: Task<Bool, Error>] = [:]
+    private var fileRunning: [String: Task<Void, Error>] = [:]
+    private var pendingFileIds: [String: Set<String>] = [:]
     private var dirty = Set<String>()
     private var baselines = Set<String>()
     private var gone: [String: ContinuousClock.Instant] = [:]
@@ -21,8 +23,25 @@ actor InboxSnapshots {
     }
     func markGone(_ resource: String) { gone[resource] = ContinuousClock.now + Self.goneLifetime }
 
+    func hasBaseline(_ key: String) -> Bool { baselines.contains(key) }
+    func markBaseline(_ key: String) { baselines.insert(key) }
+
+    func recordChangedFiles(_ key: String, ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        pendingFileIds[key, default: []].formUnion(ids)
+    }
+
+    func takeChangedFiles(_ key: String) -> Set<String> {
+        pendingFileIds.removeValue(forKey: key) ?? []
+    }
+
+    func restoreChangedFiles(_ key: String, ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        pendingFileIds[key, default: []].formUnion(ids)
+    }
+
     func refresh(_ key: String, reuseBaseline: Bool, work: @escaping @Sendable () async throws -> Void) async throws {
-        while let task = scoped[key] {
+        while let task = scoped[key] ?? fileRunning[key].map({ t in Task<Bool, Error> { try await t.value; return true } }) {
             _ = try? await task.value
             try Task.checkCancellation()
         }
@@ -62,6 +81,25 @@ actor InboxSnapshots {
         } onCancel: { task.cancel() }
     }
 
+    /// Serializes incremental or complete file-inbox reconciliation against full inbox snapshots for the same workspace.
+    func refreshFileInbox(_ key: String, work: @escaping @Sendable () async throws -> Void) async throws {
+        while running[key] != nil || fileRunning[key] != nil {
+            try Task.checkCancellation()
+            if let task = running[key] { _ = try? await task.value }
+            else if let task = fileRunning[key] { _ = try? await task.value }
+        }
+        try Task.checkCancellation()
+        let task = Task {
+            defer { fileRunning[key] = nil }
+            try await work()
+        }
+        fileRunning[key] = task
+        try await withTaskCancellationHandler {
+            try await task.value
+            try Task.checkCancellation()
+        } onCancel: { task.cancel() }
+    }
+
     func isDirty(_ key: String) -> Bool { dirty.contains(key) }
 
     func invalidate(_ key: String) {
@@ -75,8 +113,14 @@ actor InboxSnapshots {
         do {
             repeat {
                 dirty.remove(key)
+                let subsumed = pendingFileIds.removeValue(forKey: key) ?? []
                 try Task.checkCancellation()
-                try await work()
+                do {
+                    try await work()
+                } catch {
+                    if !subsumed.isEmpty { pendingFileIds[key, default: []].formUnion(subsumed) }
+                    throw error
+                }
                 try Task.checkCancellation()
             } while dirty.contains(key)
             baselines.insert(key)

@@ -24,7 +24,8 @@ final class MacRemoteAgentEditorModel {
 
     /// The editor service of one enabled workspace on the current connection, or nil where it doesn't apply (generic
     /// workspace, not a member yet). Reads and writes are signed by this session's own key only.
-    static func service(_ entry: EnabledWorkspaceEntry) async throws -> RemoteAgentEditorService? {
+    static func service(_ entry: EnabledWorkspaceEntry, reads: AgentWorkspaceReadCoordinator? = nil,
+                        force: Bool = false) async throws -> RemoteAgentEditorService? {
         guard entry.enabled, let runtime = entry.runtime, let typed = runtime.typedInbox,
               let ownerNpub = entry.workspace.ownerNpub else { return nil }
         let reader = runtime.store.reader
@@ -33,8 +34,21 @@ final class MacRemoteAgentEditorModel {
         guard let owner = members.first(where: { $0.npub == ownerNpub })?.actorId,
               let me = members.first(where: { $0.npub == entry.boundary.signerNpub })?.actorId else { return nil }
         let tables = try typed.remoteAgentEditorTables(ownerActorId: owner)
-        return RemoteAgentEditorService(workspaceId: workspaceId, ownerActorId: owner, selfActorId: me, store: tables, devices: {
-            try await typed.routineDevices(.list).map { (id: $0.id, name: $0.name, revoked: $0.revoked, modelIds: $0.modelIds) }
+        let store: any RemoteAgentEditorStore = if let reads {
+            CoalescedAgentDefinitionStore(base: tables, boundary: entry.boundary, ownerActorId: owner,
+                                          coordinator: reads, forceReads: force)
+        } else {
+            tables
+        }
+        let boundary = entry.boundary
+        return RemoteAgentEditorService(workspaceId: workspaceId, ownerActorId: owner, selfActorId: me, store: store, devices: {
+            let list: [WorkspaceRoutineDevice]
+            if let reads {
+                list = try await reads.devices(for: boundary, force: force) { try await typed.routineDevices(.list) }
+            } else {
+                list = try await typed.routineDevices(.list)
+            }
+            return list.map { (id: $0.id, name: $0.name, revoked: $0.revoked, modelIds: $0.modelIds) }
         })
     }
 
@@ -48,7 +62,7 @@ final class MacRemoteAgentEditorModel {
         }
     }
 
-    func refresh(_ model: AppModel) async {
+    func refresh(_ model: AppModel, reads: AgentWorkspaceReadCoordinator? = nil, force: Bool = false) async {
         guard model.fixture == nil, let boundary = model.selectedWorkspaceBoundary,
               let entry = model.enabledWorkspaceEntries.first(where: { $0.boundary == boundary }) else {
             snapshot = nil
@@ -67,7 +81,7 @@ final class MacRemoteAgentEditorModel {
         }
         let owner = entry.workspace.ownerNpub == boundary.signerNpub
         do {
-            guard let service = try await Self.service(entry) else {
+            guard let service = try await Self.service(entry, reads: reads, force: force) else {
                 guard generation == token else { return }
                 self.service = nil
                 note = nil
@@ -99,6 +113,7 @@ final class MacRemoteAgentEditorModel {
 /// The Agents screen entry point: agents set up from this workspace, create, Chief of Staff and machine offers.
 struct MacRemoteAgentsSection: View {
     @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui: MacUI?
     @State private var editor = MacRemoteAgentEditorModel()
     @State private var sheet: Sheet?
 
@@ -124,10 +139,10 @@ struct MacRemoteAgentsSection: View {
             if visible { content }
         }
         .task(id: model.selectedWorkspaceBoundary?.id) {
-            await editor.refresh(model)
+            await editor.refresh(model, reads: ui?.agentDefinitions.reads)
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                await editor.refresh(model)
+                await editor.refresh(model, reads: ui?.agentDefinitions.reads)
             }
         }
         .sheet(item: $sheet) { item in
@@ -140,7 +155,7 @@ struct MacRemoteAgentsSection: View {
             HStack {
                 Text("Set up on enrolled machines").font(.amb(.footnote).weight(.semibold)).foregroundStyle(Amb.mutedForeground)
                 Spacer()
-                Button { Task { await editor.refresh(model) } } label: { Image(systemName: "arrow.clockwise") }
+                Button { Task { await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true) } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).help("Refresh agent settings").accessibilityIdentifier("agents.remote.refresh")
             }
             if let note = editor.note {
@@ -213,6 +228,7 @@ struct MacRemoteAgentsSection: View {
 /// Create (agent nil) or edit one agent. Save signs one edition and closes; the machine applies it in the background.
 struct MacRemoteAgentEditorSheet: View {
     @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui: MacUI?
     let editor: MacRemoteAgentEditorModel
     let service: RemoteAgentEditorService
     let snapshot: RemoteAgentEditorSnapshot
@@ -421,7 +437,7 @@ struct MacRemoteAgentEditorSheet: View {
                             ForEach(targets) { entry in
                                 Button(entry.workspace.label) {
                                     run {
-                                        guard let target = try await MacRemoteAgentEditorModel.service(entry) else { throw FreshCoreError("not_member") }
+                                        guard let target = try await MacRemoteAgentEditorModel.service(entry, reads: ui?.agentDefinitions.reads) else { throw FreshCoreError("not_member") }
                                         _ = try await target.backup(agent)
                                     }
                                 }
@@ -454,13 +470,16 @@ struct MacRemoteAgentEditorSheet: View {
             defer { working = false }
             do {
                 try await work()
-                await editor.refresh(model)
+                if let workspaceId = model.selectedWorkspaceBoundary?.workspaceId {
+                    ui?.agentDefinitions.requestRefresh(workspaceId: workspaceId)
+                }
+                await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true)
                 close()
             } catch {
                 let code = (error as? FreshCoreError)?.code ?? ""
                 self.error = code.isEmpty ? "Couldn't save. Check the connection and try again."
                     : "Couldn't save: " + RemoteAgentEditor.reasonLabel(code) + "."
-                if code == "conflict" { await editor.refresh(model) }
+                if code == "conflict" { await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true) }
             }
         }
     }
@@ -469,6 +488,7 @@ struct MacRemoteAgentEditorSheet: View {
 /// Owner only: explicit read-and-write delegation of agent settings (`agent_grants`). Only the owner sees them.
 struct MacRemoteAgentDelegatesSheet: View {
     @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui: MacUI?
     let editor: MacRemoteAgentEditorModel
     let service: RemoteAgentEditorService
     let snapshot: RemoteAgentEditorSnapshot
@@ -508,7 +528,10 @@ struct MacRemoteAgentDelegatesSheet: View {
             do {
                 try await service.setDelegate(person.actorId, enabled: on)
                 message = nil
-                await editor.refresh(model)
+                if let workspaceId = model.selectedWorkspaceBoundary?.workspaceId {
+                    ui?.agentDefinitions.requestRefresh(workspaceId: workspaceId)
+                }
+                await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true)
             } catch {
                 message = "Not changed: " + RemoteAgentEditor.reasonLabel((error as? FreshCoreError)?.code ?? "") + ". Try again when connected."
             }
@@ -520,6 +543,7 @@ struct MacRemoteAgentDelegatesSheet: View {
 /// has reported its usable models; offering changes nothing else on its record.
 struct MacRemoteAgentMachinesSheet: View {
     @Environment(AppModel.self) private var model
+    @Environment(MacUI.self) private var ui: MacUI?
     let editor: MacRemoteAgentEditorModel
     let service: RemoteAgentEditorService
     let snapshot: RemoteAgentEditorSnapshot
@@ -560,7 +584,10 @@ struct MacRemoteAgentMachinesSheet: View {
             do {
                 try await service.setOffered(machine.bindingId, offered: on)
                 message = nil
-                await editor.refresh(model)
+                if let workspaceId = model.selectedWorkspaceBoundary?.workspaceId {
+                    ui?.agentDefinitions.requestRefresh(workspaceId: workspaceId)
+                }
+                await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true)
             } catch {
                 message = "Not changed: " + RemoteAgentEditor.reasonLabel((error as? FreshCoreError)?.code ?? "") + "."
             }

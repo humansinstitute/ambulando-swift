@@ -330,36 +330,112 @@ extension WorkspaceSync {
     }
 
     /// Applies one ordered batch: tombstones first, then the records it names (visible channel first, bounded
-    /// concurrency). Throws if a record could not be read, so the caller keeps the cursor and the batch is replayed.
+    /// concurrency). Verified chat and non-file unread states are published before mixed file waits so a slow or
+    /// failing file list/partition never delays chat unread or wipes stale good file state. Throws if any required
+    /// refresh could not be read, keeping the event cursor un-advanced so the batch replays cleanly.
     public func applyEvents(_ events: [TowerEvent], _ connection: ConnectionRecord, _ workspace: WorkspaceRecord) async throws {
         let plan = EventPlan.make(events, workspaceId: workspace.id)
         try await store.writer.applyTombstones(workspaceId: workspace.id, plan.tombstones)
         try await applyActivityChanges(plan.activityChanges, workspaceId: workspace.id)
         let visible = await live.feed(workspace.id).visibleChannelId
-        // An Inbox replacement depends on the new file list, regardless of
-        // which concurrent network request would have completed first.
-        let deferInbox = plan.refreshes.contains(.inbox) && plan.refreshes.contains {
+        let api = api(origin: try TowerOrigin(connection.origin))
+
+        let fileRefreshes = plan.refreshes.filter {
             if case .channelFiles = $0 { return true }
             return false
-        }
-        let ordered = plan.refreshes.filter { !deferInbox || $0 != .inbox }.sorted { Self.rank($0, visible) < Self.rank($1, visible) }
-        let api = api(origin: try TowerOrigin(connection.origin))
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            var running = 0
-            for refresh in ordered {
-                if running >= Self.liveFetchConcurrency { try await group.next(); running -= 1 }
-                let version = plan.versions[refresh]
-                group.addTask { try await self.materialize(refresh, version: version, connection, workspace, api: api, visible: visible) }
-                running += 1
+        }.sorted { Self.rank($0, visible) < Self.rank($1, visible) }
+        let nonFileRefreshes = plan.refreshes.filter { refresh in
+            if refresh == .inbox { return false }
+            if case .channelFiles = refresh { return false }
+            return true
+        }.sorted { Self.rank($0, visible) < Self.rank($1, visible) }
+        let hasFileWork = !fileRefreshes.isEmpty || plan.fileInboxEvents
+
+        // Phase 1: Non-file refreshes + independently verified chat/non-file unread BEFORE waiting on file fetches.
+        if !nonFileRefreshes.isEmpty {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                var running = 0
+                for refresh in nonFileRefreshes {
+                    if running >= Self.liveFetchConcurrency { try await group.next(); running -= 1 }
+                    let version = plan.versions[refresh]
+                    group.addTask { try await self.materialize(refresh, version: version, connection, workspace, api: api, visible: visible) }
+                    running += 1
+                }
+                try await group.waitForAll()
             }
-            try await group.waitForAll()
         }
 
-        if deferInbox {
-            try await materialize(.inbox, version: nil, connection, workspace, api: api, visible: visible)
-        } else if !plan.refreshes.contains(.inbox), !plan.viewStateTargets.isEmpty {
-            try await synchronizeViewStateEvents(connection, workspace, targets: plan.viewStateTargets)
+        let needFullInboxAtEnd: Bool
+        if plan.nonFileInboxEvents {
+            if hasFileWork {
+                // Mixed batch: publish verified chat/task/doc unread now without touching or pruning file states.
+                try await synchronizeNonFileInbox(connection, workspace)
+                needFullInboxAtEnd = true
+            } else {
+                try await materialize(.inbox, version: nil, connection, workspace, api: api, visible: visible)
+                needFullInboxAtEnd = false
+            }
+        } else {
+            if !plan.viewStateTargets.isEmpty {
+                try await synchronizeViewStateEvents(connection, workspace, targets: plan.viewStateTargets,
+                                                     preferNonFileFallback: hasFileWork)
+            }
+            needFullInboxAtEnd = false
         }
+
+        // Phase 2: Channel file lists, then file inbox reconciliation. Any failure here leaves verified Phase 1
+        // chat unread published and stale good file state intact while keeping the event cursor replayable.
+        var changedFileIds = plan.fileEventIds
+        if !fileRefreshes.isEmpty {
+            try await withThrowingTaskGroup(of: Set<String>.self) { group in
+                var running = 0
+                for refresh in fileRefreshes {
+                    if running >= Self.liveFetchConcurrency {
+                        if let ids = try await group.next() { changedFileIds.formUnion(ids) }
+                        running -= 1
+                    }
+                    if case .channelFiles(let channel) = refresh {
+                        group.addTask { try await self.materializeChannelFiles(channel, workspace: workspace, api: api) }
+                        running += 1
+                    }
+                }
+                while let ids = try await group.next() { changedFileIds.formUnion(ids) }
+            }
+        }
+
+        if plan.fileInboxEvents || needFullInboxAtEnd {
+            let fileAccess = await api.appDataAccess(.fileResourceViewState, workspaceId: workspace.id, appNpub: workspace.appNpub)
+            if fileAccess.route == .typed {
+                try await materialize(.inbox, version: nil, connection, workspace, api: api, visible: visible)
+            } else {
+                let key = try WorkspaceBoundary(connection: connection, workspace: workspace).id
+                let hasBaseline = await inboxSnapshots.hasBaseline(key)
+                let requireFull = needFullInboxAtEnd || changedFileIds.isEmpty || !hasBaseline
+                try await synchronizeFileInbox(connection, workspace, changedFileIds: changedFileIds, requireFull: requireFull)
+                if needFullInboxAtEnd {
+                    await inboxSnapshots.markBaseline(key)
+                    await engine.clearConnectionFailure(Self.inboxKey(workspace.id))
+                }
+            }
+        }
+    }
+
+    private func materializeChannelFiles(_ channel: String, workspace: WorkspaceRecord, api: TowerAPI) async throws -> Set<String> {
+        let w = workspace.id, app = workspace.appNpub
+        try Task.checkCancellation()
+        let files: (files: [FileRecord], complete: Bool)
+        do { files = try await api.channelFiles(workspaceId: w, appNpub: app, channelId: channel) }
+        catch TowerError.http(400, "resource-not-found", _) {
+            // This list authorizes the channel itself before listing files. A historical event
+            // can outlive that channel. Keep cached files/drafts/outbox: this is not an empty list.
+            // All other validation, route, permission and transport errors remain replayable.
+            return []
+        }
+        let changed = try await store.writer.upsertFilesTrackingChanges(workspaceId: w, files.files, completeChannel: files.complete ? channel : nil)
+        let folders = try await api.channelFolders(workspaceId: w, appNpub: app, channelId: channel)
+        try await store.writer.upsertFolders(workspaceId: w, channelId: channel, folders.folders, complete: folders.complete)
+        try await store.writer.saveListSync(workspaceId: w, key: Self.filesKey(w, channel), complete: files.complete)
+        return changed
     }
 
     /// Agent lifecycles carried by events are merged directly (every renewal's deadline reaches the device without a
@@ -447,18 +523,7 @@ extension WorkspaceSync {
             try await store.writer.upsertDocs(workspaceId: w, page.docs, completeChannel: page.complete ? channel : nil)
             try await store.writer.saveListSync(workspaceId: w, key: Self.docsKey(w, channel), complete: page.complete)
         case .channelFiles(let channel):
-            let files: (files: [FileRecord], complete: Bool)
-            do { files = try await api.channelFiles(workspaceId: w, appNpub: app, channelId: channel) }
-            catch TowerError.http(400, "resource-not-found", _) {
-                // This list authorizes the channel itself before listing files. A historical event
-                // can outlive that channel. Keep cached files/drafts/outbox: this is not an empty list.
-                // All other validation, route, permission and transport errors remain replayable.
-                return
-            }
-            try await store.writer.upsertFiles(workspaceId: w, files.files, completeChannel: files.complete ? channel : nil)
-            let folders = try await api.channelFolders(workspaceId: w, appNpub: app, channelId: channel)
-            try await store.writer.upsertFolders(workspaceId: w, channelId: channel, folders.folders, complete: folders.complete)
-            try await store.writer.saveListSync(workspaceId: w, key: Self.filesKey(w, channel), complete: files.complete)
+            _ = try await materializeChannelFiles(channel, workspace: workspace, api: api)
         case .reactions(_, let message):
             let list = try await api.reactions(workspaceId: w, appNpub: app, targetType: "message", targetId: message)
             try await store.writer.replaceReactions(workspaceId: w, targets: [message], list)

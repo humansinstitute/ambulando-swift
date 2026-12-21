@@ -393,8 +393,17 @@ extension StoreWriter {
     @discardableResult
     public func upsertFiles(workspaceId: String, _ records: [FileRecord], completeChannel: String? = nil,
                             expectedAccessEpoch: String? = nil, cancelled: @Sendable () -> Bool = { false }) async throws -> Int {
+        try await upsertFilesTrackingChanges(workspaceId: workspaceId, records, completeChannel: completeChannel,
+                                             expectedAccessEpoch: expectedAccessEpoch, cancelled: cancelled).count
+    }
+
+    /// Like `upsertFiles`, returning the exact inserted, updated, moved, archived or removed file IDs so
+    /// generic file-inbox reconciliation can update only the changed files instead of rescanning the workspace.
+    @discardableResult
+    func upsertFilesTrackingChanges(workspaceId: String, _ records: [FileRecord], completeChannel: String? = nil,
+                                    expectedAccessEpoch: String? = nil, cancelled: @Sendable () -> Bool = { false }) async throws -> Set<String> {
         let rows = records.filter { $0.workspaceId == workspaceId }
-        let changed: Int = try db.transaction {
+        let changedIds: Set<String> = try db.transaction {
             try Task.checkCancellation()
             guard !cancelled() else { throw CancellationError() }
             if let expectedAccessEpoch {
@@ -402,7 +411,7 @@ extension StoreWriter {
                 let saved = try current.step() ? current.text(0) ?? "" : ""
                 guard saved == expectedAccessEpoch else { throw CancellationError() }
             }
-            var changed = 0
+            var changedIds = Set<String>()
             let s = try db.prepare("""
             INSERT INTO files(workspace_id, id, scope_id, channel_id, folder_id, storage_object_id, display_name, description, content_type,
                               size_bytes, sha256, archived, row_version, created_at, updated_at, raw) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -416,15 +425,29 @@ extension StoreWriter {
                 try s.run([.text(workspaceId), .text(r.id), r.scopeId.sql, .text(r.channelId), r.folderId.sql, r.storageObjectId.sql, .text(r.displayName),
                            r.description.sql, r.contentType.sql, r.sizeBytes.map { .int(Int64($0)) } ?? .null, r.sha256.sql, .int(r.archived ? 1 : 0),
                            .int(Int64(r.rowVersion)), .text(r.createdAt), .text(r.updatedAt), .blob(r.raw)])
-                changed += db.changes
+                if db.changes > 0 { changedIds.insert(r.id) }
             }
             if let channel = completeChannel {
-                changed += try removeMissing(table: "files", workspaceId: workspaceId, column: "channel_id", value: channel, keep: Set(rows.map(\.id)))
+                let keep = Set(rows.map(\.id))
+                let q = try db.prepare("SELECT id FROM files WHERE workspace_id = ? AND channel_id = ?")
+                try q.bind([.text(workspaceId), .text(channel)])
+                var gone: [String] = []
+                while try q.step() { let id = q.text(0)!; if !keep.contains(id) { gone.append(id) } }
+                if !gone.isEmpty {
+                    let d = try db.prepare("DELETE FROM files WHERE workspace_id = ? AND id = ?")
+                    for id in gone {
+                        try d.run([.text(workspaceId), .text(id)])
+                        if db.changes > 0 { changedIds.insert(id) }
+                    }
+                }
             }
-            return changed
+            return changedIds
         }
-        if changed > 0 { await emit([ChangeKey(.files, workspaceId)]) }
-        return changed
+        if !changedIds.isEmpty {
+            bumpFilesGeneration(workspaceId: workspaceId)
+            await emit([ChangeKey(.files, workspaceId)])
+        }
+        return changedIds
     }
 
     @discardableResult
@@ -454,15 +477,41 @@ extension StoreWriter {
 
     // MARK: View states
 
+    /// Which resource partition `upsertViewStates` writes and (when `complete`) prunes.
+    public enum ViewStateReconcileScope: Sendable, Equatable {
+        case all
+        case nonFile
+        case fileOnly
+    }
+
     /// Stores Tower's view states. A newer local read position (marked on this device, not yet confirmed) is kept.
     /// Tower's inbox state replaces ours only when its version is newer; a write's own reply or a conflict's current state
     /// (`authoritative`) also replaces an equal version, which is how an optimistic local change is confirmed.
     @discardableResult
-    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false, authoritative: Bool = false) async throws -> Int {
-        let rows = records.filter { $0.workspaceId == workspaceId }
-        let take = "(excluded.inbox_version IS NOT NULL AND excluded.inbox_version \(authoritative ? ">=" : ">") COALESCE(view_states.inbox_version, -1))"
+    public func upsertViewStates(workspaceId: String, _ records: [ViewStateRecord], complete: Bool = false,
+                                 authoritative: Bool = false, scope: ViewStateReconcileScope = .all,
+                                 emitChange: Bool = true) async throws -> Int {
+        let rows = records.filter { r in
+            guard r.workspaceId == workspaceId else { return false }
+            switch scope {
+            case .all: return true
+            case .nonFile: return r.resourceType != .file
+            case .fileOnly: return r.resourceType == .file
+            }
+        }
         let changed: Int = try db.transaction {
-            var changed = 0
+            try upsertViewStatesInTransaction(workspaceId: workspaceId, rows: rows, complete: complete,
+                                              authoritative: authoritative, scope: scope)
+        }
+        if emitChange && changed > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
+        return changed
+    }
+
+    func upsertViewStatesInTransaction(workspaceId: String, rows: [ViewStateRecord], complete: Bool,
+                                       authoritative: Bool, scope: ViewStateReconcileScope) throws -> Int {
+        let take = "(excluded.inbox_version IS NOT NULL AND excluded.inbox_version \(authoritative ? ">=" : ">") COALESCE(view_states.inbox_version, -1))"
+        var changed = 0
+        if !rows.isEmpty {
             let s = try db.prepare("""
             INSERT INTO view_states(workspace_id, resource_type, resource_id, scope_id, channel_id, activity_version, viewed_activity_version,
                                     attention_activity_version, row_version, updated_at, mention_activity_version, channel_mentions_only,
@@ -496,18 +545,22 @@ extension StoreWriter {
                            r.inboxUnreadActivityVersion.map { .int(Int64($0)) } ?? .null, .int(r.inboxDismissed ? 1 : 0), .int(r.inboxUnreadFlag ? 1 : 0)])
                 changed += db.changes
             }
-            if complete {
-                let keep = Set(rows.map(\.id))
-                let q = try db.prepare("SELECT resource_type, resource_id FROM view_states WHERE workspace_id = ?")
-                try q.bind([.text(workspaceId)])
-                var gone: [(String, String)] = []
-                while try q.step() { let t = q.text(0)!, r = q.text(1)!; if !keep.contains("\(t):\(r)") { gone.append((t, r)) } }
-                let d = try db.prepare("DELETE FROM view_states WHERE workspace_id = ? AND resource_type = ? AND resource_id = ?")
-                for (t, r) in gone { try d.run([.text(workspaceId), .text(t), .text(r)]); changed += 1 }
-            }
-            return changed
         }
-        if changed > 0 { await emit([ChangeKey(.viewStates, workspaceId)]) }
+        if complete {
+            let keep = Set(rows.map(\.id))
+            let typeFilter: String
+            switch scope {
+            case .all: typeFilter = ""
+            case .nonFile: typeFilter = " AND resource_type != 'file'"
+            case .fileOnly: typeFilter = " AND resource_type = 'file'"
+            }
+            let q = try db.prepare("SELECT resource_type, resource_id FROM view_states WHERE workspace_id = ?\(typeFilter)")
+            try q.bind([.text(workspaceId)])
+            var gone: [(String, String)] = []
+            while try q.step() { let t = q.text(0)!, r = q.text(1)!; if !keep.contains("\(t):\(r)") { gone.append((t, r)) } }
+            let d = try db.prepare("DELETE FROM view_states WHERE workspace_id = ? AND resource_type = ? AND resource_id = ?")
+            for (t, r) in gone { try d.run([.text(workspaceId), .text(t), .text(r)]); changed += 1 }
+        }
         return changed
     }
 

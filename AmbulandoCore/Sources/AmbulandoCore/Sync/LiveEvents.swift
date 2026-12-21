@@ -196,6 +196,9 @@ public struct EventPlan: Sendable, Equatable {
     }
 
     var viewStateTargets: [ViewStateScope: [String: TowerEvent]] = [:]
+    var fileInboxEvents = false
+    var nonFileInboxEvents = false
+    var fileEventIds: Set<String> = []
     public var refreshes: Set<Refresh> = []
     public var activityChanges: [ActivityChange] = []
     public var tombstones: Set<Tombstone> = []
@@ -279,10 +282,15 @@ public struct EventPlan: Sendable, Equatable {
                 if let doc = e.parentId, !fold { plan.insert(.doc(doc), version: nil) }
                 else if let channel { plan.refreshes.insert(.channelDocs(channel)) }
             case "file", "file_folder", "file_comment":
-                if deleted, e.entityType == "file", let id = e.entityId { plan.tombstones.insert(.file(id)) }
+                if deleted, e.entityType == "file", let id = e.entityId { plan.tombstones.insert(.file(id)); plan.fileEventIds.insert(id) }
+                else if e.entityType == "file", let id = e.entityId { plan.fileEventIds.insert(id) }
+                else if e.entityType == "file_comment", let id = e.parentId { plan.fileEventIds.insert(id) }
                 if let channel { plan.refreshes.insert(.channelFiles(channel)) }
                 // A file's activity (new version, move, comment) moves its personal inbox card; the view-state projection says how.
-                if e.entityType != "file_folder" { plan.refreshes.insert(.inbox) }
+                if e.entityType != "file_folder" {
+                    plan.refreshes.insert(.inbox)
+                    plan.fileInboxEvents = true
+                }
             case "reaction":
                 if deleted, let id = e.entityId { plan.tombstones.insert(.reaction(id)) }
                 if let target = e.parentId, let channel, !fold { plan.refreshes.insert(.reactions(channelId: channel, messageId: target)) }
@@ -296,6 +304,7 @@ public struct EventPlan: Sendable, Equatable {
                     }
                 } else {
                     plan.refreshes.insert(.inbox)
+                    plan.nonFileInboxEvents = true
                 }
             case "scope", "channel":
                 plan.refreshes.insert(.structure)
@@ -342,6 +351,7 @@ public struct EventPlan: Sendable, Equatable {
         plan.versions = plan.versions.filter { plan.refreshes.contains($0.key) }
         if plan.refreshes.contains(.access), !plan.viewStateTargets.isEmpty {
             plan.refreshes.insert(.inbox)
+            plan.nonFileInboxEvents = true
         }
         return plan
     }

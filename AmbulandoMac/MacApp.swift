@@ -56,8 +56,18 @@ struct AmbulandoMacApp: App {
                 delegate.model.sceneDidBecomeActive()
             }
             .task(id: delegate.model.isUnlocked) {
-                if !delegate.model.isUnlocked { MacRoutineWatches.shared.stopAll() }
+                if !delegate.model.isUnlocked {
+                    MacRoutineWatches.shared.stopAll()
+                    await MacRoutineExecution.receiver.reset()
+                }
                 delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
+            }
+            .onChange(of: delegate.model.agentAccount) { _, _ in
+                Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
+            }
+            .onChange(of: delegate.model.enabledWorkspaceEntries.map(\.boundary)) { _, _ in
+                delegate.ui.agentDefinitions.requestRefresh()
+                Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
             }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
             .task(id: delegate.model.agentAccount) { await delegate.ui.agentDefinitions.run(delegate.model) }
@@ -71,7 +81,12 @@ struct AmbulandoMacApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         // The app keeps syncing with the window closed (as desktop chat apps do); live updates restart on activation.
-        .onChange(of: scenePhase) { _, phase in if phase == .active { delegate.model.sceneDidBecomeActive() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                delegate.model.sceneDidBecomeActive()
+                Task { await MacRoutineExecution.receiver.notifyCheck() }
+            }
+        }
         .commands { AmbulandoCommands(model: delegate.model, ui: delegate.ui) }
 
         // Each canvas in a window of its own, beside the main window or full screen (as the web's canvas page).
