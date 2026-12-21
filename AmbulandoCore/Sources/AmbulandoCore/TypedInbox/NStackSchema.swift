@@ -214,3 +214,48 @@ extension TypedInboxRuntime {
         }
     }
 }
+
+/// What the NStack Schema screen says when Approve did not complete. Presentation only: every gate, write and authority decision stays in
+/// `approveSchema` and Tower. Messages use reason codes and the typed errors' own safe descriptions, never raw response bodies.
+public enum NStackSchemaApprovalFailure {
+    /// Short reason code. A transport failure is `network`; a typed refusal keeps its own code instead of being reported as `network`.
+    public static func code(_ error: Error) -> String {
+        if case TowerError.http(let status, let code, _) = error { return code ?? "http_\(status)" }
+        if let error = error as? FreshCoreError { return error.code }
+        #if os(macOS)
+        if let error = error as? RoutinesSchema.Failure { return error.code }
+        #endif
+        return "network"
+    }
+
+    public static func message(_ error: Error, entry: NStackSchemaEntry) -> String {
+        if entry.version == 6 { return "Routines approval unconfirmed. Check again before retrying. " + error.localizedDescription }
+        if error is CancellationError { return "Approval was interrupted. Nothing was approved; check again." }
+        if let error = error as? TypedInboxApprovalError, let text = error.errorDescription { return text }
+        if let error = error as? TypedChiefOfStaffApprovalError, let text = error.errorDescription { return text }
+        #if os(macOS)
+        if entry.kind == .agents { return agents(error) }
+        #endif
+        return "The schema could not be approved (\(code(error))). Nothing was approved."
+    }
+
+    #if os(macOS)
+    /// Storage 7. The readiness and review checks run before anything is staged, so those refusals can say nothing was approved and name
+    /// the machines still to report. Any later failure may follow staging and is reported as unconfirmed.
+    static func agents(_ error: Error) -> String {
+        if let failure = error as? RoutinesSchema.Failure {
+            switch failure.code {
+            case "machines_not_ready": return (failure.errorDescription ?? "Every enrolled machine must report its models first.") + " Nothing was approved."
+            case "unreviewed_profile", "unreviewed_base":
+                return "This build cannot approve Agents storage 7 over the installed schema (\(failure.code)). Nothing was approved."
+            default: break
+            }
+        }
+        let detail: String
+        if let error = error as? TowerError { detail = (error.errorDescription ?? "") + " " }
+        else if error is URLError { detail = "The network request failed. " }
+        else { detail = "" }
+        return "Agents storage 7 approval was not confirmed (\(code(error))). " + detail + "Check the installed version before retrying."
+    }
+    #endif
+}

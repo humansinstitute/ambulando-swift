@@ -421,10 +421,72 @@ extension NStackSchemaTests {
                 if !ready {
                     XCTAssertEqual(failure.waiting, ["Mini"], "names the machine that has not reported")
                     XCTAssertTrue(failure.errorDescription?.contains("Still waiting for: Mini") == true)
+                    let shown = NStackSchemaApprovalFailure.message(failure, entry: entry)
+                    XCTAssertTrue(shown.contains("Still waiting for: Mini") && shown.hasSuffix("Nothing was approved."), shown)
+                    XCTAssertFalse(shown.contains("network"), "a readiness refusal is not a network failure")
                 }
             }
             XCTAssertEqual(manifestWrites.lock.withLock { manifestWrites.n } > 0, ready, ready ? "staging proceeds" : "nothing is staged")
         }
+    }
+}
+#endif
+
+/// What Approve shows when it did not complete. Storage 7 refusals keep their typed reason and machine names instead of "network";
+/// storage 6, the Inbox and the Chief of Staff keep their existing text.
+extension NStackSchemaTests {
+    func testApprovalFailureTextKeepsExistingInboxAndGenericMessages() throws {
+        let v3 = try XCTUnwrap(snapshot(.installed(v2)).entries.first { $0.version == 3 })
+        XCTAssertEqual(NStackSchemaApprovalFailure.message(TypedInboxApprovalError("http_403"), entry: v3), TypedInboxApprovalError("http_403").errorDescription)
+        XCTAssertEqual(NStackSchemaApprovalFailure.message(TypedChiefOfStaffApprovalError("http_409"), entry: v3), TypedChiefOfStaffApprovalError("http_409").errorDescription)
+        XCTAssertEqual(NStackSchemaApprovalFailure.message(CancellationError(), entry: v3), "Approval was interrupted. Nothing was approved; check again.")
+        XCTAssertEqual(NStackSchemaApprovalFailure.message(URLError(.notConnectedToInternet), entry: v3), "The schema could not be approved (network). Nothing was approved.")
+        XCTAssertEqual(NStackSchemaApprovalFailure.message(TowerError.http(status: 403, code: "forbidden", stage: nil), entry: v3),
+                       "The schema could not be approved (forbidden). Nothing was approved.")
+        XCTAssertEqual(NStackSchemaApprovalFailure.code(FreshCoreError("device_request_denied")), "device_request_denied")
+        XCTAssertEqual(NStackSchemaApprovalFailure.code(TowerError.http(status: 502, code: nil, stage: nil)), "http_502")
+    }
+}
+
+#if os(macOS)
+extension NStackSchemaTests {
+    func testRoutinesV6ApprovalFailureTextIsUnchanged() throws {
+        let v6 = try XCTUnwrap(snapshot(.installed(v5)).pending.first)
+        XCTAssertEqual(v6.kind, .routines)
+        for error: Error in [RoutinesSchema.Failure(code: "stage_mismatch"), CancellationError(), URLError(.timedOut),
+                             TowerError.http(status: 409, code: "manifest_version_reused", stage: nil)] {
+            XCTAssertEqual(NStackSchemaApprovalFailure.message(error, entry: v6),
+                           "Routines approval unconfirmed. Check again before retrying. " + error.localizedDescription)
+        }
+    }
+
+    func testAgentsV7ApprovalFailureShowsTypedReasonInsteadOfNetwork() throws {
+        let v7 = try XCTUnwrap(snapshot(.installed(RoutinesSchema.storage)).pending.first)
+        XCTAssertEqual(v7.kind, .agents)
+        func shown(_ error: Error) -> String { NStackSchemaApprovalFailure.message(error, entry: v7) }
+
+        // Readiness is checked before anything is staged: the waiting machines are named and nothing was approved.
+        let waiting = shown(RoutinesSchema.Failure(code: "machines_not_ready", waiting: ["MiniMe"]))
+        XCTAssertTrue(waiting.hasPrefix("Update the Ambulando agent host on every enrolled machine first."), waiting)
+        XCTAssertTrue(waiting.contains("Still waiting for: MiniMe."), waiting)
+        XCTAssertTrue(waiting.hasSuffix("Nothing was approved."), waiting)
+        XCTAssertFalse(waiting.contains("network"))
+        XCTAssertTrue(shown(RoutinesSchema.Failure(code: "machines_not_ready")).hasSuffix("reported its models. Nothing was approved."))
+
+        for code in ["unreviewed_profile", "unreviewed_base"] {
+            XCTAssertEqual(shown(RoutinesSchema.Failure(code: code)),
+                           "This build cannot approve Agents storage 7 over the installed schema (\(code)). Nothing was approved.")
+        }
+        // Later failures may follow staging, so they are unconfirmed and keep their own reason.
+        XCTAssertEqual(shown(RoutinesSchema.Failure(code: "approval_mismatch")),
+                       "Agents storage 7 approval was not confirmed (approval_mismatch). Check the installed version before retrying.")
+        let denied = TowerError.http(status: 403, code: "forbidden", stage: nil)
+        XCTAssertEqual(shown(denied), "Agents storage 7 approval was not confirmed (forbidden). " + denied.errorDescription! + " Check the installed version before retrying.")
+        XCTAssertEqual(shown(FreshCoreError("device_request_denied")),
+                       "Agents storage 7 approval was not confirmed (device_request_denied). Check the installed version before retrying.")
+        XCTAssertEqual(shown(URLError(.notConnectedToInternet)),
+                       "Agents storage 7 approval was not confirmed (network). The network request failed. Check the installed version before retrying.")
+        XCTAssertEqual(shown(CancellationError()), "Approval was interrupted. Nothing was approved; check again.")
     }
 }
 #endif
