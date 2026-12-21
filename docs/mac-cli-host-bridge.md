@@ -109,7 +109,24 @@ contacting other services independently.
 | --- | --- |
 | Ordinary Claude Code, Codex, OpenCode and Antigravity | The adapters allow general provider execution. Denying a permission request or excluding external MCP configuration does not remove all unrelated tools. |
 | Claude subscription token | The process policy permits only the verified Claude executable. The installed Ambulando CLI cannot run as a child. File tools remain available. |
-| Pi Durable | Routine-only mode blocks every tool. Switching a CLI agent to Pi would change the configured provider. |
+| Managed Tinfoil and ordinary Pi turns | Ordinary Routine-only mode blocks every tool. No other provider can borrow the OpenRouter adapter. |
+
+For a Pi agent configured with BYO OpenRouter and a bound expected-data
+step, the worker uses the existing inference gateway and configured model.
+Each attempt makes one non-streaming completion before creating any Pi
+registry or session. The initial `save_step_data` call takes an object and
+a prose answer. Repair accepts only the object. The model must support
+forced function calls. Missing, mixed or multiple calls fail closed.
+
+The host passes canonical JSON on stdin to
+`~/.local/bin/ambulando routines step-data set --json-file - --expected-revision N --json`.
+The CLI alone receives the bridge lease. Repair checks the schema before
+writing and requires the opening revision to match the failed revision.
+Readback must match the attempt ID and number, next revision, submitted
+bytes and digest. A denied repair leaves the first revision available.
+Run `swift test --filter testPiInstalledCLIRepair` from AmbulandoLocalAgent
+with runtime dependencies installed to exercise the worker and installed
+CLI against loopback inference and step-data fixtures.
 
 An eligible adapter must start a fresh turn without the original task,
 session history, project instructions, hooks or folder grants. Supply the
@@ -227,7 +244,7 @@ workspace and route denials, exact event tags and device-key reuse.
 
 ## Not covered
 
-- Pi Durable jobs, which already use typed host tools.
+- Ordinary Pi Durable jobs outside the dedicated Routine save path.
 - CLI routes beyond the read and record-sync sets above: approvals, search, storage upload, edit leases and document or file writes. Widen it only with an explicit route list.
 - Live record-sync against a real Tower workspace. The interop uses the CLI repo's NStack double, which does not verify Schnorr signatures itself; the test verifies them separately.
 - Publishing agent-to-device registration to NStack.

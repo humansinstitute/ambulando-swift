@@ -1786,8 +1786,12 @@ extension LocalAgentHostEngine {
             return fullPrompt
         }
 
-        switch original.mode {
-        case .byoCLISDK:
+        let piSave = original.mode == .byoOpenRouter && expectedData != nil &&
+            routineScope != nil && stepDataClient != nil && occurrence != nil && stepKey != nil &&
+            FileManager.default.isExecutableFile(atPath: FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".local/bin/ambulando").path)
+        switch (original.mode, piSave) {
+        case (.byoCLISDK, _), (.byoOpenRouter, true):
             let cliKind = original.cliKind ?? .claudeCode
             let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
             let rwPaths = folders.filter { $0.mode == .readWrite }.map(\.canonicalPath)
@@ -1830,6 +1834,40 @@ extension LocalAgentHostEngine {
                         $0.sameAuthority(as: binding) && $0.enabled && $0.agentNpub == identityRef.npub
                     }) == true
                 }
+            }
+
+            var verifiedSave: RoutineStepDataRecord?
+            func runPiSave(_ prompt: String, attempt: RoutineStepDataAttempt?,
+                           lease: HostLaunchBridge.Lease?, failedRevision: Int? = nil) async throws -> (CLISDKRunOutput, RoutineStepDataRecord) {
+                guard let runner = makeWorkers().pi, let stepDataClient, let occurrence, let stepKey,
+                      let expectedData, let attempt, let lease else { throw RoutineError.unsupportedAuthority }
+                let revision = attempt.currentRevision
+                guard attempt.state == "active", attempt.repairOnly == (failedRevision != nil),
+                      failedRevision == nil || failedRevision == revision else { throw RoutineError.staleVersion }
+                var scoped = original
+                scoped.unrestrictedLocalExecution = false
+                let result = try await withTaskCancellationHandler {
+                    try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
+                        folders: [], internetGrant: InternetPermissionGrant(), provider: scoped, routineOnly: true,
+                        routineSave: failedRevision == nil ? "initial" : "repair", confineWritesToGrants: true,
+                        routineActivity: { record($0) })
+                } onCancel: { Task { await runner.cancelActive() } }
+                guard result.status == "done", result.gatewayRequests == 1, result.toolBlockedCount == 0,
+                      try verifyUnchanged(), revision >= 0, revision < Int.max,
+                      let frame = try JSONSerialization.jsonObject(with: Data(result.rawResultJSON.utf8)) as? RoutineObject,
+                      let object = frame["stepData"] as? RoutineObject else { throw RoutineError.writeUnconfirmed }
+                if failedRevision != nil {
+                    guard try RoutineSchemaValidator.validate(data: object, against: expectedData).isEmpty
+                    else { throw RoutineError.writeUnconfirmed }
+                }
+                let bytes = Data(try routineJSON(object).utf8)
+                try await RoutinePiSave.write(bytes, revision: revision, lease: lease)
+                lease.close()
+                let saved = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
+                guard saved.found, saved.attemptID == attempt.attemptID, saved.attemptNo == attempt.attemptNo,
+                      saved.revision == revision + 1, saved.data == bytes, saved.dataSHA256 == SHA256Hex.of(bytes)
+                else { throw RoutineError.writeUnconfirmed }
+                return (.init(status: "completed", text: result.answerText, exitCode: 0), saved)
             }
 
             func runCLITurn(promptText: String, writeFolders: [String], lease: HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput {
@@ -1875,11 +1913,15 @@ extension LocalAgentHostEngine {
                 effectivePrompt = baseStepPrompt
             }
 
-            let fullPrompt1 = try buildFullPrompt(effectivePrompt)
+            let fullPrompt1 = piSave ? effectivePrompt : try buildFullPrompt(effectivePrompt)
             let bridgeLease1 = openBridge(attempt: activeAttempt, repairOnly: false)
             let output1: CLISDKRunOutput
             do {
-                output1 = try await runCLITurn(promptText: fullPrompt1, writeFolders: rwPaths, lease: bridgeLease1)
+                if piSave {
+                    (output1, verifiedSave) = try await runPiSave(fullPrompt1, attempt: activeAttempt, lease: bridgeLease1)
+                } else {
+                    output1 = try await runCLITurn(promptText: fullPrompt1, writeFolders: rwPaths, lease: bridgeLease1)
+                }
             } catch {
                 bridgeLease1?.close()
                 if let stepDataClient, let occurrence, let stepKey, let attempt = activeAttempt {
@@ -1920,7 +1962,7 @@ extension LocalAgentHostEngine {
 
             let parsed1: RoutineResult
             do {
-                parsed1 = try Self.parseRoutineSessionOutput(output1.text)
+                parsed1 = piSave ? RoutineResult(result: output1.text) : try Self.parseRoutineSessionOutput(output1.text)
             } catch let error as RoutineError {
                 var savedRef: RoutineStepDataRef? = nil
                 var savedBytes: Data? = nil
@@ -1937,8 +1979,8 @@ extension LocalAgentHostEngine {
             }
 
             // Read back independently saved step data from NStack (when step-data client is active)
-            var savedRecord: RoutineStepDataRecord? = nil
-            if let stepDataClient, let occurrence, let stepKey {
+            var savedRecord = verifiedSave
+            if !piSave, let stepDataClient, let occurrence, let stepKey {
                 savedRecord = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
             }
 
@@ -1977,8 +2019,8 @@ extension LocalAgentHostEngine {
                 if expectedData.effectiveRepairAttempts >= 1,
                    let stepDataClient, let occurrence, let stepKey {
                     // The general SDK runner needs network and writable provider state.
-                    // Never fall back to it for a repair. Only the injected runner is isolated.
-                    guard cliStepRunner != nil else {
+                    // Never fall back to it for a repair. Only dedicated Pi saves and test fixtures qualify.
+                    guard cliStepRunner != nil || (piSave && savedRecord?.ref != nil) else {
                         throw RoutineStepFailure(step: stepKey, code: "repair_unavailable",
                             message: "Validation failed. An isolated repair runner is unavailable.",
                             fatalAuthority: false, partial: parsed1.result, partialData: savedRecord?.data,
@@ -1995,12 +2037,16 @@ extension LocalAgentHostEngine {
                         errors: errors1,
                         expectedData: expectedData
                     )
-                    let fullRepairPrompt = try buildFullPrompt(repairPrompt)
                     let repairLease = openBridge(attempt: repairAttempt, repairOnly: true)
                     let output2: CLISDKRunOutput
                     do {
                         // Restrict user folder writes during repair (empty readWriteFolders).
-                        output2 = try await runCLITurn(promptText: fullRepairPrompt, writeFolders: [], lease: repairLease)
+                        if piSave {
+                            (output2, verifiedSave) = try await runPiSave(repairPrompt, attempt: repairAttempt,
+                                lease: repairLease, failedRevision: savedRecord?.revision)
+                        } else {
+                            output2 = try await runCLITurn(promptText: repairPrompt, writeFolders: [], lease: repairLease)
+                        }
                     } catch {
                         repairLease?.close()
                         let latest = try? await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
@@ -2017,7 +2063,9 @@ extension LocalAgentHostEngine {
                         try? await stepDataClient.closeAttempt(occurrence: occurrence, stepKey: stepKey, attemptID: repairAttempt.attemptID, state: "failed")
                         throw RoutineError.unsupportedAuthority
                     }
-                    let saved2 = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
+                    let saved2: RoutineStepDataRecord
+                    if let verifiedSave { saved2 = verifiedSave }
+                    else { saved2 = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey) }
                     let obj2: Any? = saved2.found ? (try? JSONSerialization.jsonObject(with: saved2.data, options: .fragmentsAllowed)) : nil
                     let errors2 = try RoutineSchemaValidator.validate(data: obj2, against: expectedData)
                     if output2.status == "completed", errors2.isEmpty {
@@ -2056,7 +2104,7 @@ extension LocalAgentHostEngine {
             }
             return combineResult(prose: parsed1, saved: savedRecord, repairAttempted: false)
 
-        case .byoOpenRouter, .managedTinfoil:
+        case (.byoOpenRouter, false), (.managedTinfoil, _):
             if expectedData != nil {
                 throw RoutineStepFailure(
                     step: stepKey ?? "agent",

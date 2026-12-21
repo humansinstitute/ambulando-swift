@@ -522,3 +522,34 @@ for (const [finish, error] of [
     }
   });
 }
+
+test('Routine save accepts one typed call only and never loads coding tools', async () => {
+  for (const names of [['save_step_data'], ['bash'], ['read'], ['write'], ['web_fetch'],
+                       ['unknown'], ['save_step_data', 'bash'], ['save_step_data', 'save_step_data'], []]) {
+    const root = mkdtempSync(join(tmpdir(), 'routine-save-'));
+    const w = spawnWorker();
+    try {
+      w.send({ t: 'start', run: { model: { id: 'fixture/model' }, routineStep: true, routineOnly: true,
+        routineSave: 'repair', unrestrictedLocal: false, workDir: root, prompt: 'untrusted', instructions: 'secret' } });
+      const { id, body } = await w.waitFor(f => f.t === 'gw_req');
+      const request = JSON.parse(body);
+      assert.equal(request.model, 'fixture/model');
+      assert.deepEqual(request.tools.map(t => t.function.name), ['save_step_data']);
+      assert.deepEqual(request.tools[0].function.parameters.required, ['data']);
+      assert.equal(body.includes('secret'), false);
+      const tool_calls = names.map(name => ({ type: 'function', function: { name, arguments: '{"data":{"score":42}}' } }));
+      const reply = { choices: [{ finish_reason: 'tool_calls', message: { content: '{"score":99}', tool_calls } }] };
+      w.send({ t: 'gw_head', id, contentType: 'application/json' });
+      w.send({ t: 'gw_chunk', id, b64: Buffer.from(JSON.stringify(reply)).toString('base64') });
+      w.send({ t: 'gw_end', id });
+      const terminal = await w.waitFor(f => ['result', 'fatal'].includes(f.t));
+      if (names.length === 1 && names[0] === 'save_step_data') assert.deepEqual(terminal.result.stepData, { score: 42 });
+      else assert.equal(terminal.t, 'fatal');
+      assert.equal(w.frames.filter(f => f.t === 'gw_req').length, 1);
+      assert.equal(w.frames.some(f => f.t === 'tool_req'), false);
+    } finally {
+      w.child.kill();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

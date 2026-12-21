@@ -390,6 +390,84 @@ final class RoutineStepDataTests: XCTestCase {
         XCTAssertEqual(try RoutineSchemaValidator.validate(data: RoutineObject(), against: expected).count, 1)
     }
 
+    func testPiInstalledCLIRepair() async throws {
+        try await exercisePiRepair(deny: false)
+        try await exercisePiRepair(deny: true)
+    }
+
+    private func exercisePiRepair(deny: Bool) async throws {
+        guard FileManager.default.isExecutableFile(atPath: NSHomeDirectory() + "/.local/bin/ambulando") else {
+            throw XCTSkip("Requires installed Ambulando CLI")
+        }
+        let root = try shortTempDir("pi")
+        guard PiDurablePaths.locateDefault(hostPrivateRoot: root) != nil else {
+            try? FileManager.default.removeItem(at: root)
+            throw XCTSkip("Requires Pi runtime")
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = InMemorySecretStore()
+        let bridge = HostLaunchBridge()
+        try bridge.listen(directory: root, store: store)
+        defer { bridge.stop() }
+        let (cliEngine, original) = try await makeEngine(mode: .byoOpenRouter, dir: root, store: store, bridge: bridge)
+        let stepServer = StepDataServerFixture()
+        let occ = stepId()
+        let calls = LockedCounter()
+        let server = try LocalHTTPTestServer { req in
+            if req.pathAndQuery == "/chat/completions" {
+                let initial = calls.increment() == 1
+                let args = initial ? #"{"answer":"First answer","data":{"confidence":150}}"# : #"{"data":{"confidence":75}}"#
+                let call = ["type": "function", "function": ["name": deny && !initial ? "bash" : "save_step_data", "arguments": args]] as RoutineObject
+                return .json(200, ["choices": [["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]]])
+            }
+            guard req.pathAndQuery.hasSuffix("/execution/step-data"),
+                  let body = try? JSONSerialization.jsonObject(with: req.body) as? RoutineObject,
+                  let attempt = body["attempt_id"] as? String, let rev = body["expected_revision"] as? Int,
+                  let data = body["data"] as? [String: Int],
+                  let next = try? await stepServer.agentWrite(occurrence: occ, stepKey: "score", attemptID: attempt,
+                      agentNpub: original.agentNpub, expectedRevision: rev, value: data),
+                  let saved = try? await stepServer.readStepData(occurrence: occ, stepKey: "score")
+            else { return .json(400, [:]) }
+            return .json(200, ["ok": true, "revision": next, "data_sha256": saved.dataSHA256 ?? ""])
+        }
+        var binding = original
+        binding.origin = server.baseURL
+        try cliEngine.db.saveBinding(binding)
+        try await cliEngine.setProviderConfig(.init(mode: .byoOpenRouter, modelId: "test/model", openRouterBaseURL: server.baseURL))
+        try await cliEngine.setOpenRouterAPIKey("fixture")
+        let expected = RoutineExpectedData(
+            mode: .fields,
+            fields: [.init(key: "confidence", label: "Confidence", type: .percentage, required: true)],
+            validate: true,
+            repairAttempts: 1
+        )
+        let scope = RoutineAuthority(
+            origin: binding.origin, service: NostrKeys.npub(publicKeyHex: String(repeating: "d", count: 64))!,
+            workspace: binding.workspaceId, app: binding.appNpub, channel: stepId(),
+            owner: binding.trustedAuthors[0], executor: cliEngine.identity.npub,
+            installation: String(repeating: "e", count: 64), suite: RoutineMachine.suite,
+            fingerprint: String(repeating: "f", count: 64), routine: stepId(),
+            binding: stepId(), decision: stepId(), edition: stepId(), grant: stepId(),
+            snapshot: String(repeating: "1", count: 64), workspaceDevice: true
+        )
+        do {
+            let result = try await cliEngine.routineAgent("Extract", inputs: Data("{}".utf8), binding: binding,
+                routineScope: scope, stepKey: "score", occurrence: occ, expectedData: expected, stepDataClient: stepServer)
+            XCTAssertFalse(deny)
+            XCTAssertEqual(result.result, "First answer")
+            XCTAssertEqual(result.stepDataRef?.revision, 2)
+        } catch let failure as RoutineStepFailure where deny {
+            XCTAssertTrue(failure.repairAttempted)
+            XCTAssertEqual(failure.partial, "First answer")
+            XCTAssertEqual(failure.stepDataRef?.revision, 1)
+            XCTAssertEqual(failure.partialData, Data(#"{"confidence":150}"#.utf8))
+        }
+        XCTAssertEqual(calls.value, 2)
+        XCTAssertEqual(server.requests.count, deny ? 3 : 4)
+        let states = await stepServer.attemptStates(occurrence: occ, stepKey: "score")
+        XCTAssertEqual(states, ["failed", deny ? "failed" : "succeeded"])
+    }
+
     func testHostBridgeRepairOnlyRestrictsNonStepDataWrites() throws {
         let root = try shortTempDir("br")
         defer { try? FileManager.default.removeItem(at: root) }

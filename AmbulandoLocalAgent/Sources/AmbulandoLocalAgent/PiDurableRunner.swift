@@ -281,6 +281,7 @@ public actor PiDurableRunner {
         internetGrant: InternetPermissionGrant,
         provider: ProviderConfiguration,
         routineOnly: Bool = false,
+        routineSave: String? = nil,
         confineWritesToGrants: Bool = false,
         instructions: String? = nil,
         history: [[String: String]] = [],
@@ -297,6 +298,10 @@ public actor PiDurableRunner {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: scratch) }
 
+        if let routineSave {
+            guard routineOnly, confineWritesToGrants, provider.mode == .byoOpenRouter,
+                  ["initial", "repair"].contains(routineSave) else { throw RoutineError.unsupportedAuthority }
+        }
         if routineOnly {
             guard folders.isEmpty, !internetGrant.isCurrentlyAllowed(), !provider.unrestrictedLocalExecution,
                   onHostTool == nil, history.isEmpty,
@@ -322,7 +327,7 @@ public actor PiDurableRunner {
             executable: "/usr/bin/sandbox-exec",
             arguments: ["-p", profile, paths.nodeExecutable.path, paths.workerScript.path],
             environment: cleanChildEnvironment(scratchDir: scratch),
-            directory: workDir
+            directory: routineSave == nil ? workDir : scratch.path
         )
         usingRouter = provider.mode == .byoOpenRouter
         activeProcess = proc
@@ -348,6 +353,7 @@ public actor PiDurableRunner {
         let iso = ISO8601DateFormatter()
         let runSpec: [String: Any] = [
             "routineOnly": routineOnly,
+            "routineSave": routineSave ?? "",
             "routineStep": confineWritesToGrants,
             "managedTinfoil": provider.mode == .managedTinfoil,
             "managedCallLimit": provider.managedCallLimit,
@@ -355,7 +361,7 @@ public actor PiDurableRunner {
                 "id": provider.modelId,
                 "contextWindow": provider.mode == .byoOpenRouter ? (provider.routerContext ?? 128_000) : 128_000,
             ],
-            "workDir": canonicalFilesystemPath(workDir),
+            "workDir": routineSave == nil ? canonicalFilesystemPath(workDir) : scratch.path,
             "sessionDb": sessionDb,
             "folders": folders.map { ["path": $0.canonicalPath, "mode": $0.mode.rawValue] },
             "unrestrictedLocal": provider.unrestrictedLocalExecution,
