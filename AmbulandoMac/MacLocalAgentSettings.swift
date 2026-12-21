@@ -859,31 +859,49 @@ private struct MacTrustedAuthors: View {
     @State private var names = LiveQuery<[String: String]>(initial: [:])
     @State private var search = ""
 
-    private var choices: [String] {
-        Set(names.value.keys).union(binding.trustedAuthors).filter { key in
-            key != binding.agentNpub && key != boundary.signerNpub &&
-            (search.isEmpty || key.localizedCaseInsensitiveContains(search) ||
-                names.value[key]?.localizedCaseInsensitiveContains(search) == true)
-        }.sorted { (names.value[$0] ?? $0, $0) < (names.value[$1] ?? $1, $1) }
+    private func author(_ key: String, selected: Bool) -> some View {
+        let name = names.value[key] ?? "Outside the cached directory"
+        return HStack(spacing: 6) {
+            Text(name).lineLimit(1).frame(maxWidth: 150, alignment: .leading)
+            Text(shortNpub(key)).font(.caption.monospaced()).foregroundStyle(.secondary)
+            Button {
+                Task { await agent.changeAuthor(key, allow: !selected, binding: binding, boundary: boundary, model: model) }
+            } label: {
+                Image(systemName: selected ? "xmark.circle.fill" : "plus.circle.fill")
+                    .padding(3).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(selected ? "Remove" : "Trust") \(name) \(shortNpub(key))")
+            .disabled(agent.busy || binding.authorNonce == nil)
+        }
+        .help("\(name)\n\(key)")
     }
 
     var body: some View {
+        let picker = TrustedAuthorPicker(directory: names.value, trusted: binding.trustedAuthors,
+                                         owner: boundary.signerNpub, agent: binding.agentNpub, search: search)
         DisclosureGroup("Trusted authors (\(binding.trustedAuthors.count))") {
             Text("You · Always trusted").font(.headline)
             Text(boundary.signerNpub).font(.caption.monospaced()).textSelection(.enabled)
             Text("Trusted people and agents can send instructions and assign tasks. Changes apply to new requests immediately.")
-            TextField("Find a name or npub", text: $search)
-            if choices.isEmpty { Text("No other matching workspace members.") }
-            ForEach(choices, id: \.self) { key in
-                Toggle(isOn: Binding(get: { binding.trustedAuthors.contains(key) }, set: { allow in
-                    Task { await agent.changeAuthor(key, allow: allow, binding: binding, boundary: boundary, model: model) }
-                })) {
-                    VStack(alignment: .leading) {
-                        Text(names.value[key] ?? "Outside the cached directory")
-                        Text(key).font(.caption.monospaced()).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                if !picker.selected.isEmpty {
+                    ComposerFlow {
+                        ForEach(picker.selected, id: \.self) { key in
+                            author(key, selected: true)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(Amb.primary.opacity(0.12), in: Capsule())
+                        }
                     }
                 }
-                .disabled(agent.busy || binding.authorNonce == nil)
+                TextField("Find a name or npub", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if picker.matches.isEmpty { Text("No other matching workspace members.") }
+                    ForEach(picker.matches, id: \.self) { key in
+                        author(key, selected: false)
+                    }
+                }
             }
             if binding.authorNonce == nil { Text("Restart the updated helper to change trusted authors.") }
         }
