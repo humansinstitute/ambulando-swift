@@ -35,6 +35,7 @@ private actor FakeStore: AgentDefinitionStore {
     func add(_ e: AgentEdition) { data.editions.append(e) }
     func add(_ s: AgentStatus) { data.statuses.append(s) }
     func add(_ g: AgentGrant) { data.grants.append(g) }
+    func assign(_ actor: String?) { data.chiefActorId = actor }
     func set(members: Set<String>) { data.members = members }
     /// An edition written by `writer` (the engine stamps the NIP-98 author).
     func insert(_ e: AgentEdition, by writer: String) throws {
@@ -44,26 +45,15 @@ private actor FakeStore: AgentDefinitionStore {
                                               homeWorkspaceId: e.homeWorkspaceId, machineBindingId: e.machineBindingId, settings: e.settings,
                                               templateVersion: e.templateVersion))
     }
-    func grant(_ grantee: String) {
-        clock += 1
-        data.grants.append(AgentGrant(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: owner, creatorActorId: owner,
-                                                         createdAt: "2026-12-20T00:00:\(clock)Z"), granteeId: grantee, canRead: true, canWrite: true))
-    }
+
 }
 
 /// The editor's view of the same rows as one signer: a delegate can't read grants; writes are stamped with the signer.
 private struct EditorView: RemoteAgentEditorStore {
     let store: FakeStore
     let signer: String
-    let seesGrants: Bool
-    func rows() async throws -> AgentWorkspaceRows {
-        var rows = try await store.rows()
-        if !seesGrants { rows.grants = [] }
-        return rows
-    }
+    func rows() async throws -> AgentWorkspaceRows { try await store.rows() }
     func insertEdition(_ edition: AgentEdition) async throws { try await store.insert(edition, by: signer) }
-    func insertGrant(granteeId: String) async throws { await store.grant(granteeId) }
-    func deleteGrant(rowId: String) async throws {}
     func saveMachine(_ offer: AgentMachineOffer, existingId: String?) async throws { try await store.saveMachine(offer, existingId: existingId) }
 }
 
@@ -117,7 +107,13 @@ private actor FakeHost: AgentMachineHost {
 private actor FakeApproval: AgentLocalApproval {
     var answer: Bool?
     var asked = 0
-    func decision(for edition: AgentEdition, current: AgentPortableSettings?) async -> Bool? { asked += 1; return answer }
+    private var revoke: FakeStore?
+    func revokeDuringApproval(_ store: FakeStore) { revoke = store }
+    func decision(for edition: AgentEdition, current: AgentPortableSettings?) async -> Bool? {
+        asked += 1
+        await revoke?.assign(nil)
+        return answer
+    }
     func set(_ a: Bool?) { answer = a }
 }
 
@@ -219,7 +215,7 @@ final class AgentMachineReconcilerTests: XCTestCase {
 
     func testDelegatesDraftOnlyOnOfferedBindingsAndNeverWiden() async throws {
         let (store, host, approval, r) = make()
-        await store.add(grant())
+        await store.assign(delegate)
         await store.add(try t.row(1, by: delegate))
         var steps = try await r.reconcile()
         XCTAssertEqual(steps[agent], .blocked("binding_not_offered"))
@@ -355,7 +351,7 @@ final class AgentMachineReconcilerTests: XCTestCase {
         do { try await r.setOffered(true); XCTFail("no offer row before the machine reported its models") }
         catch let failure as AgentApplyFailure { XCTAssertEqual(failure.reason, "machine_not_reported") }
         try await r.syncOffer(label: "Mini", offered: nil, modelIds: ["claude_code/claude-opus-5-5"], modelsReportedAt: "2026-12-20T00:00:00Z")
-        await store.add(grant())
+        await store.assign(delegate)
         await store.add(try t.row(1, by: delegate))
         var steps = try await r.reconcile()
         XCTAssertEqual(steps[agent], .blocked("binding_not_offered"))
@@ -384,7 +380,7 @@ final class AgentMachineReconcilerTests: XCTestCase {
 
     func testADelegateWhoLeftTheWorkspaceIsNoLongerTrusted() async throws {
         let (store, host, approval, r) = make()
-        await store.add(grant())
+        await store.assign(delegate)
         await store.add(try t.row(1))
         await approval.set(true)
         _ = try await r.reconcile()
@@ -471,22 +467,35 @@ final class AgentMachineReconcilerTests: XCTestCase {
         XCTAssertEqual(retry[agent], .provisioned, "the idempotent retry applies it fully")
     }
 
-    /// Since 4a33fcb: the owner offers this Mac (host control), an explicitly granted delegate drafts on it from the editor,
-    /// the owner approves locally and the host provisions it. A peer delegate's later edit that the owner session reports
-    /// as requested is the delegate editor's head even though it can't read the peer's grant.
-    func testExplicitDelegateCanCreateOnTheOfferedMacEndToEnd() async throws {
+    func testLegacyGrantAndRevokedChiefCannotProvisionEvenWithApproval() async throws {
+        let (store, _, approval, r) = make()
+        await store.add(grant())
+        try await r.syncOffer(label: "Mini", offered: true, modelIds: ["claude_code/claude-opus-5-5"],
+                              modelsReportedAt: "2026-12-20T00:00:00Z")
+        await store.add(try t.row(1, by: delegate))
+        let legacy = try await r.reconcile()
+        XCTAssertEqual(legacy[agent], .skipped)
+        await store.assign(delegate)
+        let pending = try await r.reconcile()
+        XCTAssertEqual(pending[agent], .waiting)
+        await store.assign(nil)
+        await approval.set(true)
+        let revoked = try await r.reconcile()
+        XCTAssertEqual(revoked[agent], .skipped)
+        await store.assign(delegate)
+        await approval.revokeDuringApproval(store)
+        let changedDuringApproval = try await r.reconcile()
+        XCTAssertEqual(changedDuringApproval[agent], .skipped)
+    }
+
+    func testChiefCanCreateOnTheOfferedMacEndToEnd() async throws {
         let (store, host, approval, r) = make()
-        let peer = AgentDefinitionsTests.id(4)
-        await store.set(members: [owner, delegate, peer])
+        await store.assign(delegate)
         await host.set(models: ["claude_code", "claude_code/claude-opus-5-5"])
         try await r.syncOffer(label: "Mac mini", offered: nil, modelIds: ["claude_code", "claude_code/claude-opus-5-5"],
                               modelsReportedAt: "2026-12-20T00:00:00Z")
-        let ownerEditor = RemoteAgentEditorService(workspaceId: workspace, ownerActorId: owner, selfActorId: owner,
-                                                   store: EditorView(store: store, signer: owner, seesGrants: true), devices: { [] })
-        try await ownerEditor.setDelegate(delegate, enabled: true)
-        try await ownerEditor.setDelegate(peer, enabled: true)
         let mine = RemoteAgentEditorService(workspaceId: workspace, ownerActorId: owner, selfActorId: delegate,
-                                            store: EditorView(store: store, signer: delegate, seesGrants: false), devices: { [] })
+                                            store: EditorView(store: store, signer: delegate), devices: { [] })
         var snapshot = try await mine.load()
         XCTAssertEqual(snapshot.machines.map(\.offered), [false])
         do { _ = try await mine.create(try t.settings(AgentDefinitionsTests.Over(model: "")), machineBindingId: binding); XCTFail() }
@@ -502,27 +511,12 @@ final class AgentMachineReconcilerTests: XCTestCase {
         steps = try await r.reconcile()
         XCTAssertEqual(steps[created.agentId], .provisioned)
 
-        // A peer delegate renames it; the Mac can't apply it yet, so the owner session reports it requested (blocked), not applied.
-        let peerEditor = RemoteAgentEditorService(workspaceId: workspace, ownerActorId: owner, selfActorId: peer,
-                                                  store: EditorView(store: store, signer: peer, seesGrants: false), devices: { [] })
-        let peerEdit = try await peerEditor.edit(created.agentId, settings: try t.settings(AgentDefinitionsTests.Over(model: "", name: "Peer")),
-                                                 expectedHeadId: created.id)
-        await host.set(fail: AgentApplyFailure("folder_unavailable"))
-        steps = try await r.reconcile()
-        XCTAssertEqual(steps[created.agentId], .blocked("folder_unavailable"))
-        let view = try await mine.load().agent(created.agentId)
-        XCTAssertEqual(view?.head?.id, peerEdit.id, "the reported requested edition is the delegate's head")
-        XCTAssertEqual(view?.chain.requested.rejected, [], "a peer it can't place is never rejected")
-        XCTAssertEqual(view?.applied?.id, created.id, "applied stays distinct")
-        XCTAssertEqual(view?.chain.requested.baseline?.id, created.id, "an unapplied peer edit never becomes the baseline")
-        XCTAssertEqual(view?.chain.next.revisionNo, 3)
-        // The delegate's next save continues from there and the owner session can apply it.
-        await host.set(fail: nil)
-        let fixed = try await mine.edit(created.agentId, settings: try t.settings(AgentDefinitionsTests.Over(model: "", name: "Mine")),
-                                        expectedHeadId: peerEdit.id)
-        steps = try await r.reconcile()
-        XCTAssertEqual(steps[created.agentId], .applied)
-        let status = await store.statusWrites.last
-        XCTAssertEqual(status?.appliedEditionId, fixed.id)
+        await store.assign(nil)
+        let revoked = try await mine.load()
+        XCTAssertFalse(revoked.canEdit)
+        do {
+            _ = try await mine.create(try t.settings(AgentDefinitionsTests.Over(model: "")), machineBindingId: binding)
+            XCTFail("revoked Chief of Staff created a draft")
+        } catch is FreshCoreError {}
     }
 }

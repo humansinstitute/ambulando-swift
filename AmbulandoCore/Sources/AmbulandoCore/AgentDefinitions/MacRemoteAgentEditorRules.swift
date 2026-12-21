@@ -106,12 +106,10 @@ public struct RemoteAgentEditorSnapshot: Sendable, Equatable {
     public let ownerActorId: String
     public let selfActorId: String
     public let isOwner: Bool
-    /// Not the owner, yet rows in the owner's scope are visible: only an explicit owner grant allows that.
+    /// The current verified Chief of Staff for this workspace.
     public let selfIsDelegate: Bool
     public let agents: [RemoteAgentView]
     public let machines: [RemoteAgentMachine]
-    /// Owner only: live delegations the owner made, by grantee actor id.
-    public let grants: [AgentGrant]
     public let offers: [AgentMachineOffer]
 
     public var canEdit: Bool { isOwner || selfIsDelegate }
@@ -132,22 +130,21 @@ public struct RemoteAgentEditorSnapshot: Sendable, Equatable {
         let owner = ownerActorId.lowercased(), me = selfActorId.lowercased()
         let isOwner = !owner.isEmpty && owner == me
         let scopedEditions = rows.editions.filter { AgentDefinitions.inOwnerScope($0.meta, ownerActorId: owner) }
-        let scopedOffers = rows.machines.filter { $0.meta.map { AgentDefinitions.inOwnerScope($0, ownerActorId: owner) } ?? false }
-        let selfIsDelegate = !isOwner && !me.isEmpty && rows.members.contains(me) && !(scopedEditions.isEmpty && scopedOffers.isEmpty)
-        // A delegate cannot read grants: it trusts the owner and itself; the machine applies the full rule.
-        let delegates = isOwner ? AgentDefinitions.ownerDelegates(rows.grants, ownerActorId: owner, members: rows.members)
-            : (selfIsDelegate ? [me] : [])
+        let delegates = rows.agentEditors
+        let selfIsDelegate = !isOwner && !me.isEmpty && delegates.contains(me)
+        guard isOwner || selfIsDelegate else {
+            return RemoteAgentEditorSnapshot(ownerActorId: owner, selfActorId: me, isOwner: false,
+                                             selfIsDelegate: false, agents: [], machines: [], offers: [])
+        }
         let authority: (AgentEdition) -> AgentAuthority? = {
             AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates)
         }
         let byId = Dictionary(scopedEditions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let agents = Set(scopedEditions.map(\.agentId)).sorted().compactMap { agentId -> RemoteAgentView? in
             let status = AgentDefinitions.currentStatus(rows.statuses, ownerActorId: owner, agentId: agentId)
-            // A delegate can't read peer grants: it follows the requested edition the owner session reported (Android
-            // parity). The applied edition stays distinct, and only applied or owner-written editions set the baseline.
             let chain = AgentDefinitions.editorChain(rows.editions, ownerActorId: owner, agentId: agentId, authority: authority,
                                                      appliedEditionId: status?.appliedEditionId ?? "",
-                                                     reportedEditionId: isOwner ? nil : (status?.requestedEditionId ?? ""))
+                                                     reportedEditionId: nil)
             guard chain.head != nil else { return nil }
             return RemoteAgentView(agentId: agentId, chain: chain, status: status, applied: status.flatMap { byId[$0.appliedEditionId] })
         }.sorted { ($0.name.lowercased(), $0.agentId) < ($1.name.lowercased(), $1.agentId) }
@@ -166,9 +163,8 @@ public struct RemoteAgentEditorSnapshot: Sendable, Equatable {
                                    revoked: false, offered: $0.offered, offerRowId: $0.meta?.id)
             }.sorted { ($0.name, $0.bindingId) < ($1.name, $1.bindingId) }
         }
-        let grants = isOwner ? rows.grants.filter { $0.meta.creatorActorId == owner && $0.canRead && $0.canWrite } : []
         return RemoteAgentEditorSnapshot(ownerActorId: owner, selfActorId: me, isOwner: isOwner, selfIsDelegate: selfIsDelegate,
-                                         agents: agents, machines: machines, grants: grants, offers: Array(offers.values))
+                                         agents: agents, machines: machines, offers: Array(offers.values))
     }
 }
 
@@ -390,8 +386,7 @@ public enum RemoteAgentEditor {
 public protocol RemoteAgentEditorStore: Sendable {
     func rows() async throws -> AgentWorkspaceRows
     func insertEdition(_ edition: AgentEdition) async throws
-    func insertGrant(granteeId: String) async throws
-    func deleteGrant(rowId: String) async throws
+    func editorAuthorizationRows() async throws -> AgentWorkspaceRows
     func saveMachine(_ offer: AgentMachineOffer, existingId: String?) async throws
 }
 
@@ -415,8 +410,8 @@ public struct RemoteAgentEditorService: Sendable {
 
     public var isOwner: Bool { ownerActorId == selfActorId }
 
-    public func load() async throws -> RemoteAgentEditorSnapshot {
-        let rows = try await store.rows()
+    public func load(forWrite: Bool = false) async throws -> RemoteAgentEditorSnapshot {
+        let rows = forWrite ? try await store.editorAuthorizationRows() : try await store.rows()
         // Only the owner may list the device directory; a delegate sees the owner's offers.
         let devices = isOwner ? try await devices() : []
         return RemoteAgentEditorSnapshot.project(rows, ownerActorId: ownerActorId, selfActorId: selfActorId, devices: devices)
@@ -431,7 +426,7 @@ public struct RemoteAgentEditorService: Sendable {
     /// Create a new agent on a machine (also the semantic copy: a fresh `agent_id`, so a fresh identity on the machine).
     @discardableResult
     public func create(_ settings: AgentPortableSettings, machineBindingId: String) async throws -> AgentEdition {
-        let snapshot = try await load()
+        let snapshot = try await load(forWrite: true)
         let edition = try RemoteAgentEditor.createEdition(settings, machineBindingId: machineBindingId, workspaceId: workspaceId, snapshot: snapshot)
         return try await checked(edition, nil, snapshot)
     }
@@ -440,7 +435,7 @@ public struct RemoteAgentEditorService: Sendable {
     /// since, nothing is written and `conflict` is thrown so they review the current revision first.
     @discardableResult
     public func edit(_ agentId: String, settings: AgentPortableSettings, expectedHeadId: String) async throws -> AgentEdition {
-        let snapshot = try await load()
+        let snapshot = try await load(forWrite: true)
         guard let view = snapshot.agent(agentId) else { throw FreshCoreError("agent_not_on_machine") }
         guard view.head?.id == expectedHeadId else { throw FreshCoreError("conflict") }
         return try await checked(try RemoteAgentEditor.editEdition(settings, view: view, snapshot: snapshot), view, snapshot)
@@ -449,7 +444,7 @@ public struct RemoteAgentEditorService: Sendable {
     /// Store or refresh a passive backup of `source` (read in its home) here.
     @discardableResult
     public func backup(_ source: RemoteAgentView) async throws -> AgentEdition {
-        let snapshot = try await load()
+        let snapshot = try await load(forWrite: true)
         let target = snapshot.agent(source.agentId)
         return try await checked(try RemoteAgentEditor.backupEdition(of: source, target: target, targetSnapshot: snapshot), target, snapshot)
     }
@@ -457,31 +452,16 @@ public struct RemoteAgentEditorService: Sendable {
     /// Owner only: make this workspace the agent's home on `machineBindingId`.
     @discardableResult
     public func promote(_ agentId: String, machineBindingId: String) async throws -> AgentEdition {
-        let snapshot = try await load()
+        let snapshot = try await load(forWrite: true)
         guard let view = snapshot.agent(agentId) else { throw FreshCoreError("invalid_backup") }
         let edition = try RemoteAgentEditor.promoteEdition(view, machineBindingId: machineBindingId, workspaceId: workspaceId, snapshot: snapshot)
         return try await checked(edition, view, snapshot)
     }
 
-    /// Owner only: an explicit read-and-write delegation to a current member, or its removal.
-    public func setDelegate(_ granteeId: String, enabled: Bool) async throws {
-        guard isOwner else { throw FreshCoreError("owner_only") }
-        let grantee = granteeId.lowercased()
-        let rows = try await store.rows()
-        guard grantee != ownerActorId, rows.members.contains(grantee) else { throw FreshCoreError("not_member") }
-        let existing = rows.grants.filter { $0.granteeId == grantee && $0.meta.creatorActorId == ownerActorId }
-        if enabled {
-            if existing.contains(where: { $0.canRead && $0.canWrite }) { return }
-            try await store.insertGrant(granteeId: grantee)
-        } else {
-            for grant in existing { try await store.deleteGrant(rowId: grant.meta.id) }
-        }
-    }
-
     /// Owner only: offer (or withdraw) an enrolled machine for delegated drafting. Only the machine's existing offer row
     /// changes; its signed model list stays as the machine reported it.
     public func setOffered(_ bindingId: String, offered: Bool) async throws {
-        let snapshot = try await load()
+        let snapshot = try await load(forWrite: true)
         guard snapshot.isOwner else { throw FreshCoreError("owner_only") }
         guard let current = snapshot.offers.first(where: { $0.bindingId == bindingId }), let rowId = current.meta?.id else {
             throw FreshCoreError("machine_not_reported")
@@ -503,28 +483,11 @@ extension TypedInboxRuntime {
     }
 }
 
+extension RemoteAgentEditorStore {
+    public func editorAuthorizationRows() async throws -> AgentWorkspaceRows { try await rows() }
+}
+
 extension AgentWorkspaceTables: RemoteAgentEditorStore {
-    public func insertGrant(granteeId: String) async throws {
-        let id = UUID().uuidString.lowercased()
-        try await insert("agent_grants", id: id, fields: .object(["grantee_id": .string(granteeId.lowercased()),
-                                                                   "can_read": .bool(true), "can_write": .bool(true)]))
-    }
-
-    public func deleteGrant(rowId: String) async throws {
-        try await client.withTypedScope {
-            try await verify()
-            guard let row = try await tables.read("agent_grants", rowId) else { return }
-            guard let version = row["row_version"]?.text ?? row["row_version"]?.number.map(String.init) else {
-                throw FreshCoreError("agent_grant_invalid")
-            }
-            switch try await tables.write(TypedRowOp("agent_grants", rowId, "delete", version), mutationId: UUID().uuidString.lowercased()) {
-            case .committed: return
-            case let .conflict(code, _): throw FreshCoreError("agent_write_conflict" + (code.map { ":" + $0 } ?? ""))
-            case let .failed(status, code): throw TypedInboxTablesError(status: status, code: code)
-            }
-        }
-    }
-
     /// Phase 3, requester side: signs and stores a consent for exactly this assignment, unless an equal consent by the
     /// same author already exists (checked before signing). Returns whether a new consent was written.
     @discardableResult

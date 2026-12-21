@@ -6,20 +6,6 @@ import XCTest
 /// The editor's App Data writes over a stub transport: grant and revoke rows, and the requester-signed trigger consent,
 /// written once per exact assignment and never re-signed when an equal consent exists. No network, no keychain.
 final class MacRemoteAgentEditorTablesTests: XCTestCase {
-    func testGrantRowsCarryOnlyTheGranteeAndFlagsAndRevokeDeletesAtTheReadVersion() async throws {
-        let server = AgentWorkspaceTablesTests.Server()
-        let store = try await AgentWorkspaceTablesTests().store(server)
-        let grantee = AgentDefinitionsTests.id(5)
-        try await store.insertGrant(granteeId: grantee.uppercased())
-        try await store.deleteGrant(rowId: AgentDefinitionsTests.id(6))
-        let writes = server.lock.withLock { server.writes }
-        XCTAssertEqual(writes.map(\.0), ["POST", "DELETE"])
-        XCTAssertEqual(writes.map(\.1), ["agent_grants", "agent_grants"])
-        XCTAssertEqual(writes[0].2["data"], .object(["grantee_id": .string(grantee), "can_read": .bool(true), "can_write": .bool(true)]))
-        XCTAssertEqual(writes[0].2["expected_row_version"]?.text, "0")
-        XCTAssertEqual(writes[1].2["expected_row_version"]?.text, "3")
-    }
-
     func testConsentIsSignedByTheRequesterOnceForAnExactAssignment() async throws {
         let server = AgentWorkspaceTablesTests.Server()
         let store = try await AgentWorkspaceTablesTests().store(server)

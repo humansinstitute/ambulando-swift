@@ -55,16 +55,31 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
         else { throw FreshCoreError("agents_profile_unavailable") }
     }
 
+    var viewerNpub: String?
+
+    private func currentChief(_ live: [MemberRecord]) async -> String? {
+        guard let viewerNpub, live.contains(where: { $0.kind?.lowercased() == "agent" }),
+              let ownerHint, let owner = live.first(where: { $0.actorId.lowercased() == ownerHint }),
+              owner.workspaceId == workspaceId, NostrKeys.isValidNpub(owner.npub) else { return nil }
+        let service = ChiefOfStaffService(api: TowerAPI(client: client), workspace: workspaceId,
+                                          ownerNpub: owner.npub, appNpub: appNpub, viewerNpub: viewerNpub)
+        guard case let .ready(_, _, _, assignment) = try? await service.readAssignment(verifyAcl: true) else { return nil }
+        return assignment.agentEditor(in: workspaceId, members: live)
+    }
+
     public func rows() async throws -> AgentWorkspaceRows {
-        try await client.withTypedScope {
+        let live = try await members()
+        let members = Set(live.map { $0.actorId.lowercased() })
+        var rows = try await client.withTypedScope {
             try await verify()
-            let members = try await memberActorIds()
             return AgentWorkspaceRows(editions: try await tables.rows("agent_editions").compactMap { try? AgentEdition(row: $0) },
                                       grants: try await tables.rows("agent_grants").compactMap { try? AgentGrant(row: $0) },
                                       machines: try await tables.rows("agent_machines").compactMap { try? AgentMachineOffer(row: $0) },
                                       statuses: try await tables.rows("agent_status").compactMap { try? AgentStatus(row: $0) },
                                       members: members)
         }
+        rows.chiefActorId = await currentChief(live)
+        return rows
     }
 
     /// Phase 3: trigger consents whose signed envelope verifies again here. Malformed or forged rows are skipped.
@@ -140,6 +155,7 @@ extension TypedInboxRuntime {
     public func agentWorkspaceTables(ownerActorId: String, members: (@Sendable () async throws -> [MemberRecord])? = nil) throws -> AgentWorkspaceTables {
         var store = AgentWorkspaceTables(client: TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer),
                                          workspaceId: boundary.workspaceId, appNpub: boundary.appNpub, members: members)
+        store.viewerNpub = boundary.signerNpub
         store.ownerHint = ownerActorId.lowercased()
         return store
     }

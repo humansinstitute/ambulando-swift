@@ -118,12 +118,11 @@ struct MacRemoteAgentsSection: View {
     @State private var sheet: Sheet?
 
     enum Sheet: Identifiable {
-        case create(RemoteAgentDraft), edit(String), delegates, machines
+        case create(RemoteAgentDraft), edit(String), machines
         var id: String {
             switch self {
             case .create: "create"
             case let .edit(id): "edit:" + id
-            case .delegates: "delegates"
             case .machines: "machines"
             }
         }
@@ -168,7 +167,6 @@ struct MacRemoteAgentsSection: View {
                     Button("Create agent on a machine…") { sheet = .create(RemoteAgentDraft()) }
                         .disabled(!snapshot.canEdit).accessibilityIdentifier("agents.remote.create")
                     if snapshot.isOwner {
-                        Button("Chief of Staff…") { sheet = .delegates }.accessibilityIdentifier("agents.remote.delegates")
                         Button("Machines…") { sheet = .machines }.accessibilityIdentifier("agents.remote.machines")
                     }
                 }.font(.amb(.caption))
@@ -209,8 +207,6 @@ struct MacRemoteAgentsSection: View {
                                               initial: RemoteAgentDraft(editing: agent), close: { sheet = nil },
                                               copy: { sheet = .create(RemoteAgentDraft.copy(of: $0)) })
                 } else { closedNote }
-            case .delegates:
-                MacRemoteAgentDelegatesSheet(editor: editor, service: service, snapshot: snapshot, close: { sheet = nil })
             case .machines:
                 MacRemoteAgentMachinesSheet(editor: editor, service: service, snapshot: snapshot, close: { sheet = nil })
             }
@@ -480,60 +476,6 @@ struct MacRemoteAgentEditorSheet: View {
                 self.error = code.isEmpty ? "Couldn't save. Check the connection and try again."
                     : "Couldn't save: " + RemoteAgentEditor.reasonLabel(code) + "."
                 if code == "conflict" { await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true) }
-            }
-        }
-    }
-}
-
-/// Owner only: explicit read-and-write delegation of agent settings (`agent_grants`). Only the owner sees them.
-struct MacRemoteAgentDelegatesSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(MacUI.self) private var ui: MacUI?
-    let editor: MacRemoteAgentEditorModel
-    let service: RemoteAgentEditorService
-    let snapshot: RemoteAgentEditorSnapshot
-    let close: () -> Void
-    @State private var working = false
-    @State private var message: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Chief of Staff for agent settings").font(.amb(.title3).weight(.semibold))
-            Text("A Chief of Staff can see these agents, draft new ones on machines you offer and make edits that don't widen access. Wider folders, internet access or new instructors still need your own save.")
-                .font(.amb(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    let granted = Set((editor.snapshot ?? snapshot).grants.map(\.granteeId))
-                    ForEach(editor.people.filter { $0.actorId != snapshot.ownerActorId }) { person in
-                        Toggle(isOn: Binding(get: { granted.contains(person.actorId) }, set: { on in change(person, on) })) {
-                            VStack(alignment: .leading) {
-                                Text(person.label)
-                                Text(person.npub).font(.caption.monospaced()).foregroundStyle(.secondary)
-                            }
-                        }.disabled(working)
-                    }
-                }
-            }
-            if let message { Text(message).foregroundStyle(.secondary) }
-            HStack { Spacer(); Button("Done", action: close).keyboardShortcut(.defaultAction).disabled(working) }
-        }
-        .padding()
-        .accessibilityIdentifier("agents.remote.delegates.sheet")
-    }
-
-    private func change(_ person: MacRemoteAgentEditorModel.Person, _ on: Bool) {
-        working = true
-        Task {
-            defer { working = false }
-            do {
-                try await service.setDelegate(person.actorId, enabled: on)
-                message = nil
-                if let workspaceId = model.selectedWorkspaceBoundary?.workspaceId {
-                    ui?.agentDefinitions.requestRefresh(workspaceId: workspaceId)
-                }
-                await editor.refresh(model, reads: ui?.agentDefinitions.reads, force: true)
-            } catch {
-                message = "Not changed: " + RemoteAgentEditor.reasonLabel((error as? FreshCoreError)?.code ?? "") + ". Try again when connected."
             }
         }
     }

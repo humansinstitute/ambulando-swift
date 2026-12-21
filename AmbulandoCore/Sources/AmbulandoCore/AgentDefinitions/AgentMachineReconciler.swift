@@ -1,26 +1,46 @@
 import Foundation
 
-/// Storage 7 rows of one workspace as the owner reads them, plus current member actor ids (for `ownerDelegates`).
+extension ChiefOfStaffAssignment {
+    /// Use only after the canonical file, its provenance and channel ACL have been verified.
+    func agentEditor(in workspace: String, members: [MemberRecord]) -> String? {
+        guard workspaceId == workspace, let actor = assignedActorId, let npub = assignedNpub else { return nil }
+        let matches = members.filter { $0.actorId.lowercased() == actor || $0.npub == npub }
+        guard matches.count == 1, let member = matches.first, member.workspaceId == workspace,
+              member.actorId.lowercased() == actor, member.npub == npub, member.kind?.lowercased() == "agent"
+        else { return nil }
+        return actor
+    }
+}
+
+/// Storage 7 rows of one workspace as the owner reads them, plus live workspace membership and assignment.
 public struct AgentWorkspaceRows: Sendable {
     public var editions: [AgentEdition]
     public var grants: [AgentGrant]
     public var machines: [AgentMachineOffer]
     public var statuses: [AgentStatus]
+    /// Resolved from the canonical assignment, never inferred from storage grants.
+    public var chiefActorId: String?
+    var agentEditors: Set<String> {
+        guard let chiefActorId, members.contains(chiefActorId) else { return [] }
+        return [chiefActorId]
+    }
     public var members: Set<String>
 
     public init(editions: [AgentEdition] = [], grants: [AgentGrant] = [], machines: [AgentMachineOffer] = [],
-                statuses: [AgentStatus] = [], members: Set<String> = []) {
+                statuses: [AgentStatus] = [], members: Set<String> = [], chiefActorId: String? = nil) {
         self.editions = editions
         self.grants = grants
         self.machines = machines
         self.statuses = statuses
         self.members = members
+        self.chiefActorId = chiefActorId
     }
 }
 
 /// App Data access for one workspace under the owner's own signature. The owner session never signs for anyone else.
 public protocol AgentDefinitionStore: Sendable {
     func rows() async throws -> AgentWorkspaceRows
+    func authorizationRows() async throws -> AgentWorkspaceRows
     func insertEdition(_ edition: AgentEdition) async throws
     func insertStatus(_ status: AgentStatus) async throws
     /// Inserts the owner's offer, or updates the existing row `existingId`.
@@ -109,8 +129,8 @@ public struct AgentMachineReconciler: Sendable {
     }
 
     func pass() async throws -> Pass {
-        let rows = try await store.rows()
-        let delegates = AgentDefinitions.ownerDelegates(rows.grants, ownerActorId: ownerActorId, members: rows.members)
+        let rows = try await store.authorizationRows()
+        let delegates = rows.agentEditors
         let owner = ownerActorId
         return Pass(rows: rows,
                     authority: { AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates) },
@@ -151,6 +171,14 @@ public struct AgentMachineReconciler: Sendable {
         let declined = status.map { $0.machineBindingId == machineBindingId && $0.requestedEditionId == edition.id
             && $0.state == .rejected && $0.reason == Self.rejectedLocally } ?? false
         if declined { return .rejected }
+        // Approval or work on another agent can outlive the assignment or machine offer.
+        func stillAuthorized() async throws -> Bool {
+            guard pass.authority(edition) == .delegate else { return true }
+            let fresh = try await store.authorizationRows()
+            guard fresh.agentEditors.contains(edition.meta.creatorActorId) else { return false }
+            return edition.kind != .create || AgentDefinitions.offeredBindings(fresh.machines, ownerActorId: ownerActorId)
+                .contains(machineBindingId)
+        }
         func ask(_ current: AgentPortableSettings?) async -> Bool? { await approval.decision(for: edition, current: current) }
         func block(_ reason: String) async throws -> Step {
             try await report(.blocked, reason)
@@ -184,6 +212,7 @@ public struct AgentMachineReconciler: Sendable {
                 return .rejected
             case true?:
                 do {
+                    guard try await stillAuthorized() else { return .skipped }
                     let made = try await host.provision(edition)
                     try await host.enrol(made, workspaceId: workspaceId)
                     try await host.apply(edition.settings, previous: nil, to: made, workspaceId: workspaceId)
@@ -196,6 +225,7 @@ public struct AgentMachineReconciler: Sendable {
             guard let bound else { return try await block("agent_not_on_machine") }
             do {
                 let current = try await host.currentSettings(localId: bound.localId)
+                guard try await stillAuthorized() else { return .skipped }
                 // A create applied by no earlier pass (interrupted provision): finish the idempotent enrolment first.
                 if applied == nil { try await host.enrol(bound, workspaceId: workspaceId) }
                 try await host.apply(edition.settings, previous: current, to: bound, workspaceId: workspaceId)
@@ -257,8 +287,8 @@ public struct AgentMachineReconciler: Sendable {
         let (settings, bound) = try await machineSettings(localId: localId)
         guard bound.homeWorkspaceId != workspaceId else { throw AgentApplyFailure("already_home") }
         guard settings.sameEffect(preview) else { throw AgentApplyFailure("settings_changed") }
-        let rows = try await store.rows()
-        let delegates = AgentDefinitions.ownerDelegates(rows.grants, ownerActorId: ownerActorId, members: rows.members)
+        let rows = try await store.authorizationRows()
+        let delegates = rows.agentEditors
         let owner = ownerActorId
         let requested = AgentDefinitions.requestedEdition(rows.editions, ownerActorId: owner, agentId: bound.definitionId, authority: {
             AgentDefinitions.authorAuthority($0.meta.creatorActorId, ownerActorId: owner, delegates: delegates)
@@ -290,7 +320,7 @@ public struct AgentMachineReconciler: Sendable {
         let bound: AgentHostBinding
         if let existing { bound = existing }
         else { bound = try await host.adopt(localId: localId, definitionId: UUID().uuidString.lowercased(), workspaceId: workspaceId) }
-        let rows = try await store.rows()
+        let rows = try await store.authorizationRows()
         let mine = rows.editions.filter {
             $0.agentId == bound.definitionId && $0.kind == .adopt && $0.revisionNo == 1 && $0.baseEditionId.isEmpty
                 && $0.meta.ownerId == ownerActorId && $0.meta.creatorActorId == ownerActorId
@@ -337,4 +367,8 @@ public struct AgentMachineReconciler: Sendable {
         if let current, current.samePayload(next) { return }
         try await store.saveMachine(next, existingId: current?.meta?.id)
     }
+}
+
+extension AgentDefinitionStore {
+    public func authorizationRows() async throws -> AgentWorkspaceRows { try await rows() }
 }

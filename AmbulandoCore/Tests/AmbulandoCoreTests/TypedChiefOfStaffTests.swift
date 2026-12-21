@@ -38,7 +38,9 @@ final class TypedChiefOfStaffTests: XCTestCase {
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try lock.withLock {
                 let path = request.url!.path
-                let relative = String(path[path.range(of: "/apps/\(TypedWorld.app)/")!.upperBound...])
+                if path.hasSuffix("/sync-encryption") { return try reply(request, 200, ["enabled": .bool(false)]) }
+                guard let route = path.range(of: "/apps/\(TypedWorld.app)/") else { return try reply(request, 404, [:]) }
+                let relative = String(path[route.upperBound...])
                 let header = request.value(forHTTPHeaderField: AppDataTransport.profileHeader)
                 calls.append("\(request.httpMethod!) \(relative)" + (header.map { " [\($0)]" } ?? ""))
                 switch (request.httpMethod!, relative) {
@@ -136,6 +138,7 @@ final class TypedChiefOfStaffTests: XCTestCase {
                                     TypedInboxInstallBase(version: 5, sha256: v5.sha256): TypedInboxInstallBase(version: 3, sha256: v3Sha)]
         #if os(macOS)
         expected[RoutinesSchema.storage] = TypedInboxInstallBase(version: 3, sha256: v3Sha)
+        expected[AgentsSchema.storage] = TypedInboxInstallBase(version: 3, sha256: v3Sha)
         #endif
         XCTAssertEqual(successors, expected, "All reviewed successors map to the Inbox root")
         guard case .current(let viaV5) = inbox.resolve(installedVersion: 5, installedSha256: v5.sha256, successors: successors) else { return XCTFail("Inbox not current over v5") }

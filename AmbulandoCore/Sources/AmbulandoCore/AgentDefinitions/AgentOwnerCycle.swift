@@ -214,6 +214,8 @@ public struct CoalescedAgentDefinitionStore<Base: AgentDefinitionStore>: AgentDe
         }
     }
 
+    public func authorizationRows() async throws -> AgentWorkspaceRows { try await base.authorizationRows() }
+
     public func insertEdition(_ edition: AgentEdition) async throws {
         try await base.insertEdition(edition)
         await coordinator.invalidateRows(for: boundary, ownerActorId: ownerActorId)
@@ -231,15 +233,7 @@ public struct CoalescedAgentDefinitionStore<Base: AgentDefinitionStore>: AgentDe
 }
 
 extension CoalescedAgentDefinitionStore: RemoteAgentEditorStore where Base: RemoteAgentEditorStore {
-    public func insertGrant(granteeId: String) async throws {
-        try await base.insertGrant(granteeId: granteeId)
-        await coordinator.invalidateRows(for: boundary, ownerActorId: ownerActorId)
-    }
-
-    public func deleteGrant(rowId: String) async throws {
-        try await base.deleteGrant(rowId: rowId)
-        await coordinator.invalidateRows(for: boundary, ownerActorId: ownerActorId)
-    }
+    public func editorAuthorizationRows() async throws -> AgentWorkspaceRows { try await base.editorAuthorizationRows() }
 }
 
 /// Per-cycle model catalogue reuse + per-workspace gating for `MacAgentDefinitions`.

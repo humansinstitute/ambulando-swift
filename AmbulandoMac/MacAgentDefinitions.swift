@@ -202,8 +202,8 @@ final class MacAgentDefinitions {
         requestRefresh(workspaceId: ctx.workspaceId)
     }
 
-    /// Owner action (D1): offer or withdraw this Mac for delegated drafting in the selected workspace. A Chief of Staff with
-    /// an explicit owner grant can then draft agents here; each new agent still waits for Approve on this Mac.
+    /// Owner action (D1): offer or withdraw this Mac for delegated drafting in the selected workspace. The workspace Chief of Staff
+    /// can then draft agents here; each new agent still waits for Approve on this Mac.
     func setOffered(_ offered: Bool, model: AppModel) async throws {
         let context = try await selectedContext(model)
         guard let reconciler = context.reconciler else { throw AgentApplyFailure("machine_not_reported") }
@@ -622,8 +622,8 @@ struct MacAgentDefinitionApprovals: View {
     }
 }
 
-/// Owner control for the selected workspace (D1): offer this Mac to explicit delegates (a Chief of Staff the owner granted
-/// agent editing) for drafting new agents. Shown only where this Mac reported its models as the workspace owner. Each new
+/// Owner control for the selected workspace (D1): offer this Mac to the workspace Chief of Staff
+/// for drafting new agents. Shown only where this Mac reported its models as the workspace owner. Each new
 /// agent still waits for Approve here; withdrawing stops further delegated drafts but changes no existing agent.
 struct MacAgentDefinitionOffer: View {
     @Environment(AppModel.self) private var model
@@ -642,7 +642,7 @@ struct MacAgentDefinitionOffer: View {
                     .toggleStyle(.switch)
                     .disabled(busy || !model.isUnlocked)
                     .accessibilityIdentifier("agentDefinitions.offer")
-                    Text(offered ? "People you granted agent editing can propose new agents here. You approve each one on this Mac."
+                    Text(offered ? "The workspace Chief of Staff can propose new agents here. You approve each one on this Mac."
                                  : "Only you can create agents on this Mac.")
                         .font(.amb(.caption)).foregroundStyle(.secondary)
                     if let failure { Text(failure).font(.amb(.caption)).foregroundStyle(.red) }

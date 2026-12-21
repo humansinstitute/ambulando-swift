@@ -377,11 +377,12 @@ agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machin
   same request is never asked again, so a declined request stays declined on any owner session.
 - **Offering this Mac to delegates.** The owner turns on **Let delegates draft agents on this Mac** (Agents, On this
   Mac) to set `offered` on this machine's `agent_machines` row; the model report keeps that choice. Only then can a
-  Chief of Staff with an explicit owner grant create an agent here (`binding_not_offered` otherwise), and each new
+  workspace Chief of Staff draft an agent here (`binding_not_offered` otherwise), and each new
   agent still waits for Approve. Turning it off stops further delegated creates and changes no existing agent.
-- **Delegation and membership.** Delegates are live owner-created grants with read and write whose grantee is a
-  current member, read from NStack on every pass (never the local replica). If the member list can't be read, no
-  delegated edition or consent is acted on.
+- **Agent editing.** The Mac checks the current workspace’s verified Chief of Staff assignment and matches the
+  assigned actor ID and npub to a live agent member. Missing or unverifiable assignments leave only owner rights.
+  Routine trigger consent retains its separate grant checks. Storage 7 still enforces its own row permissions.
+  A designation alone does not change server access, and a legacy grant alone cannot authorize host application.
 - **Approval preview = applied.** Approve shows exactly the edition's portable settings. After applying, the host
   reads the agent's settings back; if they don't have the same effect (`applied_mismatch`), the edition is not marked
   applied and the pass retries.
@@ -392,9 +393,6 @@ agent definitions: owner-private `agent_editions`, `agent_status`, `agent_machin
   nothing is written. The confirmation is the local approval, so the next pass switches the home, applies and reads
   back. A backup-based promote from another device (the editor) remains the fallback when the machine's settings can't
   be read.
-- **Delegate view of requested.** A delegate's device can't read peer grants, so the editor follows the requested
-  edition the owner session reports in its status (as Android does) and never marks authors it can't place as rejected.
-  The applied edition stays separate, and only applied or owner-written editions set the "no widening" reference.
 - **Existing agents.** **Allow editing from other devices** (agent settings, Workspace section) records the agent's current
   portable settings as revision 1 `adopt`. It keeps the same identity and files and does no file sync.
 - **Trigger consent (phase 3).** A verified consent by the owner, or by a live delegate who did not write the edition,

@@ -61,7 +61,6 @@ final class MacRemoteAgentEditorTests: XCTestCase {
         let writer: String
         var clock = 0
         var inserted: [AgentEdition] = []
-        var grantWrites: [String] = []
         var machineWrites: [(AgentMachineOffer, String?)] = []
 
         init(_ rows: AgentWorkspaceRows, writer: String) {
@@ -84,17 +83,6 @@ final class MacRemoteAgentEditorTests: XCTestCase {
                                           templateVersion: edition.templateVersion)
             inserted.append(stored)
             rowsValue.editions.append(stored)
-        }
-
-        func insertGrant(granteeId: String) async throws {
-            grantWrites.append("+" + granteeId)
-            rowsValue.grants.append(AgentGrant(meta: AgentRowMeta(id: UUID().uuidString.lowercased(), ownerId: writer, creatorActorId: writer,
-                                                                  createdAt: stamp()), granteeId: granteeId, canRead: true, canWrite: true))
-        }
-
-        func deleteGrant(rowId: String) async throws {
-            grantWrites.append("-" + rowId)
-            rowsValue.grants.removeAll { $0.meta.id == rowId }
         }
 
         func saveMachine(_ offer: AgentMachineOffer, existingId: String?) async throws {
@@ -135,7 +123,7 @@ final class MacRemoteAgentEditorTests: XCTestCase {
 
     func testOwnerSeesTheDirectoryDelegateOnlyOffersAndStrangerNothing() async throws {
         let rows = AgentWorkspaceRows(machines: [try Self.offer(Self.mini, offered: true), try Self.offer(Self.laptop, offered: false)],
-                                      members: [Self.owner, Self.delegate, Self.stranger])
+                                      members: [Self.owner, Self.delegate, Self.stranger], chiefActorId: Self.delegate)
         let owner = try await service(FakeStore(rows, writer: Self.owner), as: Self.owner).load()
         XCTAssertTrue(owner.isOwner)
         XCTAssertEqual(owner.machines.map(\.bindingId), [Self.mini, Self.laptop], "sorted by name")
@@ -181,7 +169,7 @@ final class MacRemoteAgentEditorTests: XCTestCase {
     // MARK: - Saves
 
     func testOwnerCreatesEditsAndAStaleFormNeverOverwritesANewerRevision() async throws {
-        let store = FakeStore(AgentWorkspaceRows(members: [Self.owner, Self.delegate]), writer: Self.owner)
+        let store = FakeStore(AgentWorkspaceRows(members: [Self.owner, Self.delegate], chiefActorId: Self.delegate), writer: Self.owner)
         let owner = service(store, as: Self.owner)
         let created = try await owner.create(try Self.settings(), machineBindingId: Self.mini)
         XCTAssertEqual(created.kind, .create)
@@ -220,15 +208,14 @@ final class MacRemoteAgentEditorTests: XCTestCase {
     }
 
     func testDelegateDraftsOnlyOnOfferedMachinesAndCannotWiden() async throws {
-        let ownerStore = FakeStore(AgentWorkspaceRows(machines: [try Self.offer(Self.mini, offered: false)], members: [Self.owner, Self.delegate]),
+        let ownerStore = FakeStore(AgentWorkspaceRows(machines: [try Self.offer(Self.mini, offered: false)], members: [Self.owner, Self.delegate], chiefActorId: Self.delegate),
                                    writer: Self.owner)
         let owner = service(ownerStore, as: Self.owner)
         let created = try await owner.create(try Self.settings(folders: ["/agents/r"]), machineBindingId: Self.mini)
-        try await owner.setDelegate(Self.delegate, enabled: true)
         let rows = await ownerStore.rowsValue
 
-        // The delegate reads the owner's rows (not the grants) through their own grant.
-        let delegateStore = FakeStore(AgentWorkspaceRows(editions: rows.editions, machines: rows.machines, members: rows.members), writer: Self.delegate)
+        // The current Chief of Staff sees the owner’s offers.
+        let delegateStore = FakeStore(AgentWorkspaceRows(editions: rows.editions, machines: rows.machines, members: rows.members, chiefActorId: Self.delegate), writer: Self.delegate)
         let delegate = service(delegateStore, as: Self.delegate)
         do {
             _ = try await delegate.create(try Self.settings("Writer"), machineBindingId: Self.mini)
@@ -265,27 +252,8 @@ final class MacRemoteAgentEditorTests: XCTestCase {
         let again = try await delegate.edit(created.agentId, settings: try Self.settings(), expectedHeadId: narrowed.id)
         XCTAssertEqual(again.revisionNo, 3)
 
-        // Promotion is the owner's alone; grants are the owner's alone.
-        do { try await delegate.setDelegate(Self.member, enabled: true); XCTFail("delegate granted") }
-        catch let e as FreshCoreError { XCTAssertEqual(e.code, "owner_only") }
         do { try await delegate.setOffered(Self.mini, offered: false); XCTFail("delegate changed an offer") }
         catch let e as FreshCoreError { XCTAssertEqual(e.code, "owner_only") }
-    }
-
-    func testOwnerGrantsOnlyCurrentMembersAndRevokes() async throws {
-        let store = FakeStore(AgentWorkspaceRows(members: [Self.owner, Self.delegate]), writer: Self.owner)
-        let owner = service(store, as: Self.owner)
-        do { try await owner.setDelegate(Self.stranger, enabled: true); XCTFail("granted a non-member") }
-        catch let e as FreshCoreError { XCTAssertEqual(e.code, "not_member") }
-        try await owner.setDelegate(Self.delegate, enabled: true)
-        try await owner.setDelegate(Self.delegate, enabled: true)
-        let granted = try await owner.load().grants.map(\.granteeId)
-        XCTAssertEqual(granted, [Self.delegate])
-        try await owner.setDelegate(Self.delegate, enabled: false)
-        let remaining = try await owner.load().grants
-        XCTAssertTrue(remaining.isEmpty)
-        let writes = await store.grantWrites
-        XCTAssertEqual(writes.count, 2, "a repeated grant writes nothing")
     }
 
     func testBackupRefreshPromoteAndSemanticCopy() async throws {
@@ -324,7 +292,7 @@ final class MacRemoteAgentEditorTests: XCTestCase {
         XCTAssertFalse(homed?.isBackupOnly ?? true)
 
         // A delegate cannot promote.
-        let delegateStore = FakeStore(AgentWorkspaceRows(editions: await otherStore.rowsValue.editions, members: [Self.owner, Self.delegate]),
+        let delegateStore = FakeStore(AgentWorkspaceRows(editions: await otherStore.rowsValue.editions, members: [Self.owner, Self.delegate], chiefActorId: Self.delegate),
                                       writer: Self.delegate)
         do { _ = try await service(delegateStore, as: Self.delegate, workspace: Self.otherWorkspace).promote(created.agentId, machineBindingId: Self.mini) }
         catch let e as FreshCoreError { XCTAssertTrue(["owner_only", "invalid_backup"].contains(e.code), e.code) }

@@ -35,6 +35,25 @@ import Testing
 
     let nowIso = "2026-11-28T00:00:00.000Z"
 
+    @Test func agentEditingRequiresCurrentWorkspaceAndExactLiveAgent() throws {
+        let assignment = sampleAssignment(assignedActorId: agentId, assignedNpub: agentNpub)
+        func member(_ workspace: String, _ key: String, _ kind: String = "agent") -> MemberRecord {
+            MemberRecord(workspaceId: workspace, actorId: agentId, npub: key, kind: kind, displayName: nil)
+        }
+        let live = member(wsId, agentNpub)
+        #expect(assignment.agentEditor(in: wsId, members: [live]) == agentId)
+        #expect(assignment.agentEditor(in: otherWsId, members: [member(otherWsId, agentNpub)]) == nil)
+        #expect(assignment.agentEditor(in: wsId, members: [member(otherWsId, agentNpub)]) == nil)
+        #expect(assignment.agentEditor(in: wsId, members: [member(wsId, memberNpub)]) == nil)
+        #expect(assignment.agentEditor(in: wsId, members: [member(wsId, agentNpub, "human")]) == nil)
+        #expect(assignment.agentEditor(in: wsId, members: []) == nil)
+        var unassigned = assignment.toJSONObject()
+        unassigned["assigned_actor_id"] = NSNull()
+        unassigned["assigned_npub"] = NSNull()
+        let revoked = try ChiefOfStaffAssignment.parse(unassigned)
+        #expect(revoked.agentEditor(in: wsId, members: [live]) == nil)
+    }
+
     private func sampleAssignment(
         rev: Int = 1,
         assignedActorId: String? = nil,
@@ -950,6 +969,7 @@ private final class FakeChiefNStack: @unchecked Sendable {
             autopilotRequests.append(request)
             return autopilot
         }
+        if path.hasSuffix("/sync-encryption") { return (200, ["enabled": false]) }
         let groupAdmins = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1", groupWorkspace = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
         if path.hasSuffix("/me") {
             return (200, ["identity": ["workspace_id": t.wsId, "workspace_owner_npub": t.ownerNpub, "app_npub": t.appNpub],

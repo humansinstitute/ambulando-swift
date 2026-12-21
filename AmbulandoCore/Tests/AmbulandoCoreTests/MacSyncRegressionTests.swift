@@ -514,6 +514,9 @@ final class MacSyncRegressionTests: XCTestCase {
         clock.advance(.seconds(6))
         _ = try await ownerStore.rows()
         XCTAssertEqual(rowFetches.value, 5)
+        _ = try await ownerStore.authorizationRows()
+        _ = try await editorStore.editorAuthorizationRows()
+        XCTAssertEqual(rowFetches.value, 7, "host and editor authorization must bypass the display cache")
     }
 
     func testAgentOwnerGatePreservesBootstrapBeforeStorage7HandlesRevocationAndReusesCycleCatalogue() async throws {
