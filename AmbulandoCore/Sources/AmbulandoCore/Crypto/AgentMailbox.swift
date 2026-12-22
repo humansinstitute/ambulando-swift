@@ -390,10 +390,13 @@ extension AgentMailbox {
 
     private func managementItems(pending: Bool) throws -> [Item] {
         let db = try managementDatabase()
-        let statement = try db.prepare(pending ? "SELECT bytes FROM pending" : "SELECT bytes FROM verified")
-        var items = [Item]()
-        while try statement.step() { items.append(try JSONDecoder().decode(Item.self, from: statement.blob(0))) }
-        return items
+        // Statement holds an unowned connection. Release builds can otherwise close it after prepare.
+        return try withExtendedLifetime(db) {
+            let statement = try db.prepare(pending ? "SELECT bytes FROM pending" : "SELECT bytes FROM verified")
+            var items = [Item]()
+            while try statement.step() { items.append(try JSONDecoder().decode(Item.self, from: statement.blob(0))) }
+            return items
+        }
     }
 
     private func remember(_ items: [Item], records: [String: ManagementRecord]) throws {
