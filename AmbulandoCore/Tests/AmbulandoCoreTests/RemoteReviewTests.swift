@@ -19,6 +19,55 @@ final class RemoteReviewTests: XCTestCase {
                  ]) : .null])
     }
 
+    func testRemoteStoreLoadsProposalsAndOnlyAppendsUUIDEvents() async throws {
+        let workspace = Fixtures.workspaceId
+        let events = try ["codex", "claude_code"].map { harness -> [String: Any] in
+            var row = try XCTUnwrap(event("propose").fields)
+            row["workspace_id"] = .string(workspace)
+            row["agent_id"] = .string(UUID().uuidString.lowercased())
+            var spec = try XCTUnwrap(row["spec"]?.fields)
+            spec["harness"] = .string(harness)
+            spec["model_id"] = .string("default")
+            row["spec"] = .object(spec)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: CoreJSON.object(row).canonicalData()) as? [String: Any])
+        }
+        let page = try JSONSerialization.data(withJSONObject: ["rows": events, "has_more": false])
+        let client = TowerClient(origin: try TowerOrigin("https://fixture.example"), transport: StubTransport { request in
+            _ = try decodeAuthorization(request)
+            let url = try XCTUnwrap(request.url)
+            if url.lastPathComponent == "state" { return (200, ["workspace_id": workspace, "mode": "standard"]) }
+            XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "9")
+            if url.lastPathComponent == "capabilities" {
+                return (200, ["app_slug": "ambulando", "contract": "app-data-v5", "ready": true,
+                    "manifest_version": "9", "storage_manifest_version": "9",
+                    "manifest_sha256": RemoteReview.digest, "storage_manifest_sha256": RemoteReview.digest,
+                    "read_profile": ["version": "9", "verified": true] as [String: Any],
+                    "tables": [["name": RemoteReview.table, "binding": ["state": "active", "verified": true]] as [String: Any]]])
+            }
+            XCTAssertEqual(request.httpMethod, "POST")
+            if url.path.hasSuffix("/tables/agent_remote_events/query") {
+                return (200, page)
+            }
+            XCTAssertTrue(url.path.contains("/tables/agent_remote_events/rows/"))
+            XCTAssertNotNil(UUID(uuidString: url.lastPathComponent))
+            return (200, [:])
+        }, signer: try await makeIdentity())
+        let tables = TypedInboxTables(client: client, workspaceId: workspace, appNpub: TestKeys.npub,
+                                      profileVersion: 9, allowed: [RemoteReview.table])
+        let store = RemoteReviewStore(client: client, workspace: workspace, owner: owner, tables: tables)
+        let reviews = try await store.read()
+        XCTAssertEqual(reviews.filter { $0.action == .propose }.count, 2)
+        try await store.send(XCTUnwrap(reviews.first), .reject)
+        let path = tables.base + "/tables/agent_remote_events"
+        for suffix in ["/rows/invalid", "/query/extra", "_other/query", "/rows/\(agent)/extra"] {
+            XCTAssertFalse(TowerOrigin.appDataPath(path + suffix))
+        }
+        do {
+            _ = try await client.signed(method: "DELETE", path: path + "/rows/" + agent, query: [], appNpub: nil, jsonBody: nil)
+            XCTFail("Immutable history")
+        } catch TowerError.unsafePath {}
+    }
+
     func testRemoteCLIDefaultsRequireBareHarness() throws {
         for harness in ["codex", "claude_code"] {
             var row = try XCTUnwrap(event("propose").fields)

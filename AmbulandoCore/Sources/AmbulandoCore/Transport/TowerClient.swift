@@ -97,6 +97,11 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
         guard p.count >= 8, p[0].isEmpty, p[1] == "api", p[2] == "v5", p[3] == "workspaces", UUID(uuidString: p[4]) != nil, p[5] == "apps",
               NostrKeys.isValidNpub(p[6]) else { return false }
         let rest = Array(p[7...])
+        // Remote review history is append-only and separate from the v7 agents profile.
+        if rest.starts(with: ["tables", RemoteReview.table]) {
+            if rest.count == 3 { return rest[2] == "query" }
+            return rest.count == 4 && rest[2] == "rows" && UUID(uuidString: rest[3])?.uuidString.lowercased() == rest[3]
+        }
         if rest == ["tables", "routine_step_data", "query"] { return true }
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
         if rest.count >= 3, rest[0] == "tables", RoutineLibrary.names.contains(rest[1]) {
@@ -273,6 +278,9 @@ public struct TowerClient: Sendable {
         var jsonBody = jsonBody
         guard let signer else { throw IdentityError.locked }
         try Task.checkCancellation()
+        if path.hasPrefix("/api/v5/"), path.contains("/tables/\(RemoteReview.table)/") {
+            guard method == "POST", query.isEmpty else { throw TowerError.unsafePath }
+        }
         if path.hasPrefix("/api/v5/"), path.contains("/tables/artifact_refs/rows/"), method != "GET" {
             throw TowerError.unsafePath
         }

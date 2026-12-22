@@ -25,3 +25,9 @@ The native candidate uses the canonical version 8 manifest with version set to 9
 Only a claim that is still the chain head can trigger local provisioning. The local journal records the claim ID before sending and the outcome before reporting. A lost acknowledgement retries the same event. An interrupted creation resumes by definition ID and claim with the original identity. Never transfer claims between machines or delete the journal to retry a failed setup. Inspect the local binding and settings after a terminal failure. Legacy editions and local Autopilot approvals cannot stand in for a remote claim.
 
 The Mac refreshes the machine offer timestamp from a new signed model report after ten minutes even when models are unchanged. A refresh preserves the owner’s offer choice. A recent offer alone does not confirm that hosting is enabled or that a project is authorized.
+
+## Troubleshooting an unavailable approval list
+
+If both the Agents summary and the approval sheet report unavailable, check the signed transport as well as the workspace profile. The v9 reader queries `agent_remote_events` by POST. Decisions and host events append by POST to a fresh lowercase UUID row. Neither operation belongs in the v7 manifest. Run `swift test --package-path AmbulandoCore --filter RemoteReviewTests` to exercise the reader through the signing path with a local stub.
+
+An exact owner rejection with reason `legacy_draft_retired` removes the matching unsigned draft from the pending list. It leaves the edition in history. A signed proposal with the same name has its own agent ID and remains independently reviewable.
