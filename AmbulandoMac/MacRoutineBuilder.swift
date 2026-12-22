@@ -616,6 +616,17 @@ struct MacRoutineBuilder: View {
               Text("Input from earlier steps (Final reply · result.result)")
                 .font(.caption.bold())
                 .foregroundStyle(.secondary)
+              let lists = otherSteps.flatMap { $0.listSources }
+              if !lists.isEmpty || !current.iterationSource.isEmpty {
+                Picker("Run once per list item", selection: step.iterationSource) {
+                  Text("Off").tag("")
+                  ForEach(lists, id: \.self) { source in Text(source).tag(source) }
+                }
+                if !current.iterationSource.isEmpty {
+                  Text("Use {{item}} in instructions. Sessions run in parallel and return replies in list order.")
+                    .font(.caption)
+                }
+              }
               FlowLayout(spacing: 6) {
                 ForEach(otherSteps) { upstream in
                   let active = current.isReceivingFinalReply(from: upstream.stepKey)

@@ -218,6 +218,11 @@ struct ManualRoutine: Sendable {
                         } catch {
                             throw RoutineStepWrappedError(step: step.key, startEvent: latestStart, underlying: error)
                         }
+                        let items: [Data]?
+                        if case .string(let path) = step.extraConfig?["for_each"] {
+                            do { items = try Self.items(path, results: results) }
+                            catch { throw RoutineStepWrappedError(step: step.key, startEvent: latestStart, underlying: error) }
+                        } else { items = nil }
                         let stepAgent = plan.effectiveAgent(for: step)
                         group.addTask {
                             var claimedStart: RoutineAuthority.Head?
@@ -228,7 +233,7 @@ struct ManualRoutine: Sendable {
                                         stepAgent, scope.channel, scope.routine, occurrence, step.key,
                                     ], interactive: false,
                                     created: Date().timeIntervalSince1970)
-                                let waiting = step.action?.kind == .trigger_routine
+                                let waiting = step.action?.kind == .trigger_routine || items != nil
                                 if !waiting { try pool.submitRoutine(ticket, function: step.functionSource != nil) }
                                 defer { if !waiting { pool.finish(ticket) } }
                                 var permits = ticket.signal.stream.makeAsyncIterator()
@@ -242,7 +247,27 @@ struct ManualRoutine: Sendable {
                                 claimedStart = active
                                 await (driver as? LedgerRoutineDriver)?.executing(step.key, inputs: arguments)
                                 let result: RoutineResult
-                                if let action = step.action {
+                                if let items {
+                                    result = try await Self.parallel(items, step: step.key) { index, item in
+                                        let child = AgentCapacityPool.Ticket(lane: ticket.lane + [String(index)],
+                                            interactive: false, created: Date().timeIntervalSince1970)
+                                        try pool.submitRoutine(child)
+                                        defer { pool.finish(child) }
+                                        var permits = child.signal.stream.makeAsyncIterator()
+                                        guard await permits.next() != nil else { throw CancellationError() }
+                                        try await verify()
+                                        let live = try await checkStart(active, occurrence: occurrence)
+                                        var worker = step
+                                        let value = String(decoding: item, as: UTF8.self)
+                                        worker.prompt = step.prompt.contains("{{item}}")
+                                            ? step.prompt.replacingOccurrences(of: "{{item}}", with: value)
+                                            : step.prompt + "\nList item (JSON): " + value
+                                        // Each session receives its item directly. Opening shared step-data
+                                        // attempts under the same ledger step would race sibling sessions.
+                                        return try await driver.runAgentStep(scope: scope, startEvent: live,
+                                            step: worker, agent: stepAgent, inputs: arguments, upstreamSteps: [])
+                                    }
+                                } else if let action = step.action {
                                     result = try await perform(action, step: step.key, inputs: arguments, startEvent: active,
                                                                ancestors: ancestors, occurrence: occurrence)
                                 } else if let source = step.functionSource {
@@ -328,6 +353,51 @@ struct ManualRoutine: Sendable {
                 await driver.interrupted(scope, occurrence: occurrence, step: wrapped.step)
             }
             throw wrapped.underlying
+        }
+    }
+}
+
+extension ManualRoutine {
+    static func items(_ path: String, results: [String: RoutineResult]) throws -> [Data] {
+        let parts = path.split(separator: ".", maxSplits: 1)
+        guard let key = parts.first, let result = results[String(key)] else { throw RoutineError.invalidMapping }
+        let root = try JSONSerialization.jsonObject(with: result.data, options: .fragmentsAllowed)
+        let value: Any? = parts.count == 1 ? root : (root as? RoutineObject)?[String(parts[1])]
+        guard let array = value as? [Any] else { throw RoutineError.invalidMapping }
+        return try array.map { try JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed, .sortedKeys]) }
+    }
+
+    static func parallel(_ items: [Data], step: String,
+                         execute: @escaping @Sendable (Int, Data) async throws -> RoutineResult) async throws -> RoutineResult {
+        try await withThrowingTaskGroup(of: (Int, RoutineResult).self) { group in
+            var ordered = Array<RoutineResult?>(repeating: nil, count: items.count)
+            var next = 0
+            func enqueue() {
+                let index = next
+                next += 1
+                group.addTask {
+                    do {
+                        let reply = try await execute(index, items[index])
+                        _ = try reply.fields()
+                        return (index, reply)
+                    } catch {
+                        let failure = RoutineStepFailure.classify(error, step: step)
+                        guard !failure.fatalAuthority else { throw failure }
+                        throw RoutineStepFailure(step: step, code: failure.code,
+                            message: "Item \(index + 1) of \(items.count): \(failure.message)", fatalAuthority: false)
+                    }
+                }
+            }
+            // Limit waiting tasks even when an upstream list is very large.
+            while next < min(items.count, 32) { enqueue() }
+            while let (index, reply) = try await group.next() {
+                ordered[index] = reply
+                if next < items.count { enqueue() }
+            }
+            let replies = ordered.compactMap { $0 }
+            let data = try JSONEncoder().encode(replies.map(\.result))
+            return RoutineResult(result: String(decoding: data, as: UTF8.self), data: data,
+                                 files: replies.flatMap(\.files))
         }
     }
 }

@@ -149,7 +149,8 @@ struct RoutineDraft: Codable, Sendable {
         let number: Int
     }
     struct Step: Codable, Sendable {
-        let key, title, prompt: String
+        let key, title: String
+        var prompt: String
         let dependencies, permissions: [String]
         let inputs: [String: String]
         var agent: String? = nil
@@ -415,6 +416,12 @@ struct RoutinePlan: Sendable {
                 guard Set(extra.keys).isDisjoint(with: Self.reservedStepConfigKeys) else {
                     throw RoutineError.invalidDefinition
                 }
+            }
+            if let source = step.extraConfig?["for_each"] {
+                guard case .string(let path) = source,
+                      step.dependencies.contains(String(path.prefix { $0 != "." })),
+                      step.provider == nil, step.action == nil, step.functionSource == nil,
+                      step.expectedData == nil, step.permissions.isEmpty else { throw RoutineError.invalidDefinition }
             }
             if let provider = step.provider {
                 guard provider == "apple_on_device", step.permissions.isEmpty,

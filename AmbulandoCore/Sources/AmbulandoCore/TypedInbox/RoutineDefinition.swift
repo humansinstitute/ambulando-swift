@@ -185,8 +185,30 @@ public struct RoutineStepDraft: Equatable, Sendable, Identifiable {
         inputs.removeValue(forKey: key)
       }
       let stillReferenced = inputs.values.contains { $0.hasPrefix("\(upstreamKey).") }
-      if !stillReferenced {
+      if !stillReferenced && !iterationSource.hasPrefix(upstreamKey + ".") && iterationSource != upstreamKey {
         dependsOn.removeAll { $0 == upstreamKey }
+      }
+    }
+  }
+
+  public var listSources: [String] {
+    let schema = expectedData?.effectiveSchema?.fields
+    if schema?["type"]?.text == "array" { return [stepKey] }
+    return (schema?["properties"]?.fields ?? [:]).compactMap { name, value in
+      value.fields?["type"]?.text == "array" ? stepKey + "." + name : nil
+    }.sorted()
+  }
+
+  public var iterationSource: String {
+    get { extraConfig["for_each"]?.text ?? "" }
+    set {
+      let previous = iterationSource.split(separator: ".").first.map(String.init)
+      extraConfig["for_each"] = newValue.isEmpty ? nil : .string(newValue)
+      if let previous, !inputs.values.contains(where: { $0.hasPrefix(previous + ".") }) {
+        dependsOn.removeAll { $0 == previous }
+      }
+      if let source = newValue.split(separator: ".").first.map(String.init), !dependsOn.contains(source) {
+        dependsOn.append(source)
       }
     }
   }
@@ -748,6 +770,12 @@ public struct RoutineDefinition: Equatable, Sendable {
       }
 
       let depSet = Set(step.dependsOn)
+      if step.extraConfig["for_each"] != nil {
+        if step.kind != "agent" || step.expectedData != nil || step.extraConfig["provider"] != nil ||
+            !steps.contains(where: { depSet.contains($0.stepKey) && $0.listSources.contains(step.iterationSource) }) {
+          err("step.iteration.\(key)", step: key, "Choose an earlier Expected Data list and use a regular agent with final replies only.")
+        }
+      }
       for (inputKey, path) in step.inputs {
         let parts = path.components(separatedBy: ".")
         if !Self.isValidIdentifier(inputKey) || parts.count != 2 {

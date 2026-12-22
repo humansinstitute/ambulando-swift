@@ -380,6 +380,31 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testListRoundTripAndConsolidation() async throws {
+        let routine = RoutineDraft(base: nil, name: "Batches", summary: "Join", device: device,
+            inputs: [], outputs: ["answer": "join.result"], steps: [
+                .init(key: "source", title: "Source", prompt: "Batches", dependencies: [], permissions: [], inputs: [:]),
+                .init(key: "map", title: "Map", prompt: "Process {{item}}", dependencies: ["source"],
+                      permissions: [], inputs: [:], extraConfig: ["for_each": .string("source.batches")]),
+                .init(key: "join", title: "Join", prompt: "Join", dependencies: ["map"],
+                      permissions: [], inputs: ["results": "map.result"])
+            ])
+        let plan = try RoutinePlan(routine, channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let driver = Fixture(scope: scope)
+        let pool = AgentCapacityPool()
+        var limits = AgentCapacity()
+        limits.agents = 1
+        limits.reserved = 0
+        try pool.configure(limits)
+        let engine = ManualRoutine(pool: pool, driver: driver, scope: scope, localDevice: device)
+        let output = try await engine.run(edition: JSONSerialization.data(withJSONObject: plan.payload()),
+                                          occurrence: id(), inputs: Data("{}".utf8))
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: output)["answer"], "Done")
+        let history = await driver.history
+        XCTAssertEqual(history.filter { $0 == "complete map" }.count, 1)
+    }
+
     func testApprovedOutputAndRevocation() async throws {
         let plan = try RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true)
         let authority = try makeScope(plan)
@@ -475,6 +500,13 @@ private actor Fixture: FxStorage {
         guard case .started(_, let occurrence) = startEvent, occurrences.contains(occurrence), !revoked else {
             throw RoutineError.unsupportedAuthority
         }
+        if prompt == "Batches" { return .init(result: "ready", data: Data(#"{"batches":[1,2,3]}"#.utf8)) }
+        if prompt.hasPrefix("Process ") { return .init(result: prompt) }
+        if prompt == "Join" {
+            let joined = try JSONDecoder().decode([String: String].self, from: inputs)
+            XCTAssertEqual(joined["results"], #"["Process 1","Process 2","Process 3"]"#)
+            return .init(result: "Done")
+        }
         if prompt == "Read tasks" {
             XCTAssertEqual(permissions, ["tasks.read"])
             XCTAssertEqual(String(decoding: inputs, as: UTF8.self), #"{"filter":"open"}"#)
@@ -488,7 +520,7 @@ private actor Fixture: FxStorage {
         _ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String, result: RoutineResult,
         finalOutputs: Data?
     ) {
-        XCTAssertEqual(finalOutputs != nil, step == "choose")
+        XCTAssertEqual(finalOutputs != nil, step == "choose" || step == "join")
         history.append("complete " + step)
     }
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) {
@@ -1710,5 +1742,33 @@ extension RoutineEngineTests {
 private extension Array where Element == String {
     func reordered(by order: [String], keys: [String]) -> [String] {
         order.compactMap { key in keys.firstIndex(of: key).map { self[$0] } }
+    }
+}
+
+final class RoutineListTests: XCTestCase {
+    func testOrderedResults() async throws {
+        for count in [0, 1, 4, 100] {
+            let values = (0..<count).map(String.init)
+            let source = RoutineResult(result: "ok", data: try JSONEncoder().encode(["batches": values]))
+            let items = try ManualRoutine.items("read.batches", results: ["read": source])
+            let answer = try await ManualRoutine.parallel(items, step: "choose") { index, data in
+                if index == 0 { try await Task.sleep(for: .milliseconds(20)) }
+                return RoutineResult(result: try JSONDecoder().decode(String.self, from: data))
+            }
+            XCTAssertEqual(try JSONDecoder().decode([String].self, from: answer.data), values)
+        }
+    }
+
+    func testFailureBlocksJoin() async throws {
+        XCTAssertThrowsError(try ManualRoutine.items("read.batches", results: [:]))
+        do {
+            _ = try await ManualRoutine.parallel([Data(), Data()], step: "choose") { index, _ in
+                guard index == 0 else { throw RoutineError.emptyReply }
+                return RoutineResult(result: "ok")
+            }
+            XCTFail("Unexpected join")
+        } catch let failure as RoutineStepFailure {
+            XCTAssertTrue(failure.message.contains("Item 2 of 2"))
+        }
     }
 }
