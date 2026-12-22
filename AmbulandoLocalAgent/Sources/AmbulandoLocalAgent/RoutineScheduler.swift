@@ -1,3 +1,4 @@
+import RoutineStorage
 import CryptoKit
 import Foundation
 
@@ -75,7 +76,18 @@ struct RoutineSchedule: Codable, Sendable {
         return fields
     }
 
+    private var slots: RoutineSlots? {
+        func value(_ key: String) -> Int? {
+            guard let raw = extraConfig?[key] else { return nil }
+            guard case .int(let n) = raw else { return -1 }
+            return Int(n)
+        }
+        return RoutineSlots(timezone: timezone, weekdays: weekdays, hour: hour, minute: minute,
+                            interval: value("interval_minutes"), end: value("end_minute"))
+    }
+
     func validate() throws {
+        guard slots != nil else { throw RoutineError.invalidDefinition }
         guard TimeZone.knownTimeZoneIdentifiers.contains(timezone) || timezone == "UTC",
             !weekdays.isEmpty, weekdays == Set(weekdays).sorted(),
             weekdays.allSatisfy({ (1...7).contains($0) }),
@@ -89,22 +101,10 @@ struct RoutineSchedule: Codable, Sendable {
     // oldest first for catch-up-all. Never scan an unbounded outage.
     func due(after cursor: Date, now: Date) throws -> Date? {
         try validate()
-        guard cursor < now, let zone = TimeZone(identifier: timezone) else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
         let policy = missed ?? "catch_up_once"
-        let forward = policy == "catch_up_all"
-        let start = calendar.startOfDay(for: forward ? cursor : now)
-        for offset in 0...14 {
-            guard let day = calendar.date(byAdding: .day, value: forward ? offset : -offset, to: start),
-                weekdays.contains((calendar.component(.weekday, from: day) + 5) % 7 + 1),
-                let slot = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day,
-                                         matchingPolicy: .strict, repeatedTimePolicy: .first),
-                calendar.isDate(slot, inSameDayAs: day), slot > cursor, slot <= now
-            else { continue }
-            return policy == "skip" && now.timeIntervalSince(slot) >= 60 ? nil : slot
-        }
-        return nil
+        guard cursor < now, let slot = slots?.occurrence(after: cursor, through: now,
+            newest: policy != "catch_up_all") else { return nil }
+        return policy == "skip" && now.timeIntervalSince(slot) >= 60 ? nil : slot
     }
 }
 

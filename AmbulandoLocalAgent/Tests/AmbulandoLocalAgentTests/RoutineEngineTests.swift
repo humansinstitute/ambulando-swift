@@ -1822,3 +1822,20 @@ final class RoutineListTests: XCTestCase {
         }
     }
 }
+
+extension RoutineEngineTests {
+    func testIntervalScheduleDueWindows() throws {
+        let config = #"{"timezone":"UTC","weekdays":[1],"hour":9,"minute":0,"interval_minutes":45,"end_minute":630}"#
+        var schedule = try JSONDecoder().decode(RoutineSchedule.self, from: Data(config.utf8))
+        let start = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-21T09:00:00Z"))
+        let late = start.addingTimeInterval(7200)
+        XCTAssertEqual(try schedule.due(after: start, now: late), start.addingTimeInterval(5400))
+        schedule.missed = "skip"
+        XCTAssertNil(try schedule.due(after: start, now: late))
+        schedule.missed = "catch_up_all"
+        XCTAssertEqual(try schedule.due(after: start, now: late), start.addingTimeInterval(2700))
+        XCTAssertNil(try schedule.due(after: start.addingTimeInterval(5400), now: late))
+        schedule.extraConfig?["interval_minutes"] = .int(14)
+        XCTAssertThrowsError(try schedule.validate())
+    }
+}

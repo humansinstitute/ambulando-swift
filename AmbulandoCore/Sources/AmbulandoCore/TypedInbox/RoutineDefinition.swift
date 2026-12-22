@@ -1,3 +1,4 @@
+import RoutineStorage
 import Foundation
 
 public struct RoutineScheduleConfig: Equatable, Sendable {
@@ -77,8 +78,42 @@ public struct RoutineScheduleConfig: Equatable, Sendable {
     return sorted.compactMap { (1...7).contains($0) ? names[$0 - 1] : nil }.joined(separator: ", ")
   }
 
+  private func minutes(_ key: String) -> Int? {
+    guard let raw = extraConfig[key] else { return nil }
+    guard case .integer(let n) = raw else { return -1 }
+    return Int(n)
+  }
+
+  public var intervalMinutes: Int? {
+    get { minutes("interval_minutes") }
+    set { extraConfig["interval_minutes"] = newValue.map { .integer(Int64($0)) } }
+  }
+
+  public var endMinute: Int? {
+    get { minutes("end_minute") }
+    set { extraConfig["end_minute"] = newValue.map { .integer(Int64($0)) } }
+  }
+
+  public var slots: RoutineSlots? {
+    RoutineSlots(timezone: timezone, weekdays: weekdays, hour: hour, minute: minute,
+                 interval: intervalMinutes, end: endMinute)
+  }
+
+  public func upcoming(after date: Date) -> [Date] {
+    guard let slots else { return [] }
+    var result: [Date] = []
+    while result.count < 3, let next = slots.occurrence(after: result.last ?? date) {
+      result.append(next)
+    }
+    return result
+  }
+
   public var displaySummary: String {
-    "\(formattedWeekdays) at \(formattedTime) · \(timezone)"
+    if let intervalMinutes {
+      let end = endMinute.map { String(format: " through %02d:%02d", $0 / 60, $0 % 60) } ?? " until midnight"
+      return "Every \(intervalMinutes) minutes · \(formattedWeekdays) from \(formattedTime)\(end) · \(timezone)"
+    }
+    return "\(formattedWeekdays) at \(formattedTime) · \(timezone)"
   }
 }
 
@@ -849,6 +884,9 @@ public struct RoutineDefinition: Equatable, Sendable {
       }
       if !(0...23).contains(schedule.hour) || !(0...59).contains(schedule.minute) {
         err("schedule.time", "Choose a valid start time.")
+      }
+      if schedule.slots == nil {
+        err("schedule.window", "Choose valid days, a repeat of at least 15 minutes and an end later than the start.")
       }
       if !Self.supportedMissedPolicies.contains(schedule.missed) {
         err("schedule.missed", "Unsupported missed-schedule policy '\(schedule.missed)'.")

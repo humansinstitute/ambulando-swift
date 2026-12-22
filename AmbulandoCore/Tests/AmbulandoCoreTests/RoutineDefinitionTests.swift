@@ -252,4 +252,21 @@ final class RoutineDefinitionTests: XCTestCase {
     XCTAssertEqual(MentionType(rawValue: "routine"), .routine)
   }
 }
+
+extension RoutineDefinitionTests {
+  func testVisualScheduleRoundTrip() throws {
+    var schedule = RoutineScheduleConfig(timezone: "UTC", weekdays: [1], hour: 9)
+    let monday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-21T09:00:00Z"))
+    XCTAssertEqual(schedule.upcoming(after: monday).first, monday.addingTimeInterval(604800))
+    schedule.intervalMinutes = 45
+    schedule.endMinute = 630
+    let saved = try RoutineScheduleConfig.parse(configJSON: schedule.canonicalConfigJSON())
+    XCTAssertEqual(saved, schedule)
+    XCTAssertEqual(saved.upcoming(after: monday), [2700, 5400, 604800].map { monday.addingTimeInterval($0) })
+    schedule.endMinute = 540
+    XCTAssertNil(schedule.slots)
+    schedule.weekdays = []
+    XCTAssertTrue(schedule.upcoming(after: monday).isEmpty)
+  }
+}
 #endif

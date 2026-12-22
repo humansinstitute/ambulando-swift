@@ -432,6 +432,89 @@ struct MacRoutineBuilder: View {
     }
   }
 
+  @State private var customInterval = false
+
+  private var repetition: Binding<Int> {
+    Binding(get: {
+      guard let interval = draft.schedule.intervalMinutes else {
+        return draft.schedule.weekdays.count == 7 ? 0 : -1
+      }
+      return customInterval || ![15, 30, 45, 60].contains(interval) ? -2 : interval
+    }, set: { choice in
+      customInterval = choice == -2
+      if choice == -2 {
+        draft.schedule.intervalMinutes = draft.schedule.intervalMinutes ?? 90
+      } else if choice > 0 {
+        draft.schedule.intervalMinutes = choice
+      } else {
+        draft.schedule.intervalMinutes = nil
+        draft.schedule.endMinute = nil
+        if choice == 0 {
+          draft.schedule.weekdays = Array(1...7)
+        } else if draft.schedule.weekdays.count == 7 {
+          draft.schedule.weekdays = [1]
+        }
+      }
+    })
+  }
+
+  private var repeatControls: some View {
+    VStack(alignment: .leading) {
+      Picker("Repeat", selection: repetition) {
+        ForEach([15, 30, 45], id: \.self) { Text("Every \($0) minutes").tag($0) }
+        Text("Hourly").tag(60)
+        Text("Daily").tag(0)
+        Text("Weekly on selected days").tag(-1)
+        Text("Custom interval").tag(-2)
+      }
+      if repetition.wrappedValue == -2 {
+        HStack {
+          Text("Every")
+          TextField("Minutes", value: Binding(
+            get: { draft.schedule.intervalMinutes ?? 90 },
+            set: { draft.schedule.intervalMinutes = $0 }), format: .number)
+            .frame(width: 70)
+          Text("minutes (15–1439)")
+        }
+      }
+      if draft.schedule.intervalMinutes != nil {
+        HStack {
+          Toggle("Set end time", isOn: Binding(
+            get: { draft.schedule.endMinute != nil },
+            set: { draft.schedule.endMinute = $0 ? max(1020, min(1439, draft.schedule.hour * 60 + draft.schedule.minute + 60)) : nil }))
+          if let end = draft.schedule.endMinute {
+            DatePicker("End time", selection: Binding(get: {
+              Calendar.current.date(from: DateComponents(hour: end / 60, minute: end % 60)) ?? Date()
+            }, set: { date in
+              draft.schedule.endMinute = Calendar.current.component(.hour, from: date) * 60
+                + Calendar.current.component(.minute, from: date)
+            }), displayedComponents: .hourAndMinute).labelsHidden()
+          }
+        }
+      }
+    }
+  }
+
+  private var schedulePreview: some View {
+    TimelineView(.everyMinute) { context in
+      let schedule = draft.schedule
+      let dates = schedule.upcoming(after: context.date)
+      if dates.isEmpty {
+        Text("Check selected days, interval and start/end times.").foregroundStyle(.orange)
+      } else {
+        VStack(alignment: .leading, spacing: 4) {
+          Text(schedule.displaySummary).fontWeight(.medium)
+          Text("Next three scheduled times").foregroundStyle(.secondary)
+          ForEach(dates, id: \.self) { date in
+            Text(date, format: .dateTime.weekday().month().day().hour().minute())
+          }
+        }
+        .environment(\.timeZone, TimeZone(identifier: schedule.timezone) ?? .current)
+        .font(.caption)
+      }
+    }
+  }
+
   private var scheduleCard: some View {
     GroupBox {
       VStack(alignment: .leading, spacing: 10) {
@@ -443,6 +526,7 @@ struct MacRoutineBuilder: View {
             .accessibilityIdentifier("routine.builder.scheduleToggle")
         }
         if draft.scheduleEnabled {
+          repeatControls
           Text("New scheduled routines start paused. Enable the routine before testing, then enable its schedule separately.").font(.caption)
           HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
@@ -476,22 +560,25 @@ struct MacRoutineBuilder: View {
               let dayLabels = [(1, "Mon"), (2, "Tue"), (3, "Wed"), (4, "Thu"), (5, "Fri"), (6, "Sat"), (7, "Sun")]
               ForEach(dayLabels, id: \.0) { day, label in
                 let selected = draft.schedule.weekdays.contains(day)
-                Button(label) {
+                Button {
                   if selected {
-                    if draft.schedule.weekdays.count > 1 {
-                      draft.schedule.weekdays.removeAll { $0 == day }
-                    }
+                    draft.schedule.weekdays.removeAll { $0 == day }
                   } else {
                     draft.schedule.weekdays = (draft.schedule.weekdays + [day]).sorted()
                   }
+                } label: {
+                  Text(label).padding(.vertical, 5).frame(minWidth: 40)
+                    .foregroundStyle(selected ? Color.white : Color.primary)
+                    .background(selected ? Color.purple : Color.secondary.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 6))
                 }
-                .buttonStyle(.bordered)
-                .tint(selected ? .accentColor : .secondary)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
               }
             }
           }
 
+          schedulePreview
           DisclosureGroup("Schedule options", isExpanded: $showScheduleOptions) {
             HStack(spacing: 14) {
               Picker("Missed run", selection: $draft.schedule.missed) {
