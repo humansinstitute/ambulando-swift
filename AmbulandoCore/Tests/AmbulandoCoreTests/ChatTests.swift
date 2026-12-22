@@ -310,6 +310,51 @@ final class OutboxTests: XCTestCase {
         XCTAssertEqual(h.tower.recordedPosts.count, 2)
     }
 
+    func testInaccessibleAgentBecomesText() async throws {
+        let h = try await ChatHarness.make()
+        h.tower.inject(.inaccessibleAgent)
+        let agent = Mention(type: .agent, npub: TestKeys.npub, label: "nstack")
+        let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "Hi @nstack", mentions: [agent],
+            target: h.target(), connection: h.connection, workspace: h.workspace))
+        try await waitFor(timeout: 7) { try await h.store.reader.outboxItem(id: item.id) == nil }
+        let posts = h.tower.recordedPosts
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(h.tower.messageCount, 1)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(posts.last).body) as? [String: Any])
+        XCTAssertEqual(body["body"] as? String, "Hi @nstack")
+        XCTAssertEqual(body["client_request_id"] as? String, item.id)
+        XCTAssertNil(body["mentions"])
+    }
+
+    func testUnindexedRejectionKeepsLabelsAndRecordLinks() async throws {
+        let h = try await ChatHarness.make()
+        h.tower.inject(.inaccessibleAgent)
+        let person = Mention(type: .person, npub: TestKeys.npub, label: "Ann")
+        let agent = Mention(type: .agent, npub: "npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5", label: "Rick")
+        let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "Hi @Ann @Rick @[Plan](mention:doc:123)", mentions: [person, agent],
+            target: h.target(), connection: h.connection, workspace: h.workspace))
+        try await waitFor(timeout: 7) { try await h.store.reader.outboxItem(id: item.id) == nil }
+        let posts = h.tower.recordedPosts
+        XCTAssertEqual(posts.count, 2)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(posts.last).body) as? [String: Any])
+        XCTAssertEqual(body["body"] as? String, "Hi @Ann @Rick @[Plan](mention:doc:123)")
+        XCTAssertNil(body["mentions"])
+    }
+
+    func testDiscardRejectedFrozenMessage() async throws {
+        let h = try await ChatHarness.make()
+        h.tower.inject(.status(400, "validation_error"))
+        let item = try await XCTUnwrapAsync(try await h.outbox.send(text: "draft", mentions: [],
+            target: h.target(), connection: h.connection, workspace: h.workspace))
+        try await waitFor { try await h.store.reader.outboxItem(id: item.id)?.state == .failed }
+        try await h.outbox.discard(item.id, restoreDraft: false)
+        await h.outbox.kick(h.connection)
+        await h.engine.waitUntilIdle()
+        let removed = try await h.store.reader.outboxItem(id: item.id)
+        XCTAssertNil(removed)
+        XCTAssertEqual(h.tower.recordedPosts.count, 1)
+    }
+
     func testPermanentFailuresWaitForTheUser() async throws {
         for (status, code, expected) in [(404, "thread_not_found", "This thread no longer exists."),
                                          (409, "idempotency_conflict", "Tower already has a different message with this request. Edit and send it as a new message."),

@@ -296,7 +296,8 @@ public struct OutboxSender: Sendable {
                     }
                     continue
                 }
-                let inherited = ready.threadId == nil ? nil : try await store.reader.thread(workspaceId: ready.workspaceId, id: ready.threadId!)?.inheritedAgentRecipient
+                let suppressInheritance = try await store.reader.state("outbox.noInheritance." + ready.id) != nil
+                let inherited = ready.threadId == nil || suppressInheritance ? nil : try await store.reader.thread(workspaceId: ready.workspaceId, id: ready.threadId!)?.inheritedAgentRecipient
                 var uploads = [String: MessageAttachment]()
                 for ref in StorageMarkdown.references(in: ready.body) {
                     guard let encoded = try await store.reader.state("transfer.attachment." + ref.storageObjectId),
@@ -343,6 +344,20 @@ public struct OutboxSender: Sendable {
                 }
                 outcome = .retryable(status: nil, code: nil, message: Self.networkMessage(error))
             case .success(let reply):
+                // The denial has no recipient index. Keep the labels as plain text
+                // for all unresolved actors, leaving record links intact.
+                if reply.status == 400,
+                   let json = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any],
+                   json["code"] as? String == "validation_error",
+                   let fields = (json["details"] as? [String: Any])?["fields"] as? [[String: Any]],
+                   fields.count == 1, fields[0]["path"] as? String == "metadata.mentions",
+                   fields[0]["code"] as? String == "inaccessible_actor",
+                   item.mentions.contains(where: { $0.type.isActor }) {
+                    try await store.writer.removeRejectedMentions(item, request: request)
+                    blocked.insert(conversation)
+                    nextRetry = 1
+                    continue
+                }
                 outcome = OutboxRequest.classify(status: reply.status, body: reply.body, attempts: item.attempts + 1)
                 if case .accepted = outcome {
                     guard let ack = Self.acknowledgement(reply.body, item: item) else {
