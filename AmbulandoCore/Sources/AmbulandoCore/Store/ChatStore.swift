@@ -75,7 +75,8 @@ public struct OutboxItem: Sendable, Equatable, Identifiable {
     public var artefactContext: Data? = nil
 
     public var target: ChatTarget { ChatTarget(connectionId: connectionId, workspaceId: workspaceId, channelId: channelId, threadId: threadId) }
-    public var canDiscard: Bool { state != .sending && request == nil }
+    public var canDiscard: Bool { state != .sending && (request == nil ||
+        (state == .failed && lastStatus == 400 && lastCode == "validation_error")) }
     public var canRestoreDraft: Bool {
         canDiscard && artefactContext == nil && attachments.allSatisfy {
             !$0.staged.isEmpty && ($0.text != nil || $0.mimeType.hasPrefix("image/"))
@@ -304,6 +305,27 @@ extension StoreWriter {
         return true
     }
 
+    /// The server rejected this exact request before commit. Rebuild and sign on the
+    /// regular send path, retaining the request ID and all staged attachments.
+    func removeRejectedMentions(_ item: OutboxItem, request: Data) async throws {
+        let actors = item.mentions.filter(\.type.isActor)
+        let body = actors.reduce(item.body) { $0.replacingOccurrences(of: $1.token, with: $1.visible) }
+        try db.transaction {
+            try db.prepare("""
+                UPDATE outbox SET body = ?, mentions = ?, request = NULL, state = ?, updated_at = ?,
+                    attempts = attempts + 1 WHERE id = ? AND state = ? AND request = ?
+                """).run([.text(body),
+                    .text(JSONText.mentions(item.mentions.filter { !$0.type.isActor })),
+                    .text(OutboxState.awaitingSignature.rawValue), .text(now()), .text(item.id),
+                    .text(OutboxState.sending.rawValue), .blob(request)])
+            guard db.changes > 0 else { return }
+            // A reply must not silently route back to an inherited agent after de-tagging.
+            try db.prepare("INSERT OR IGNORE INTO app_state(key,value) VALUES(?, '1')")
+                .run([.text("outbox.noInheritance." + item.id)])
+        }
+        if let key = try outboxChange(item.id) { await emit([key]) }
+    }
+
     public func markOutbox(id: String, state: OutboxState, status: Int? = nil, code: String? = nil, error: String? = nil,
                            countAttempt: Bool = false) async throws {
         try db.prepare("""
@@ -320,6 +342,7 @@ extension StoreWriter {
             _ = try writeMessages([message], keys: &keys)
             if let thread { _ = try writeThreads([thread], keys: &keys) }
             try db.prepare("DELETE FROM outbox WHERE id = ?").run([.text(id)])
+            try db.prepare("DELETE FROM app_state WHERE key = ?").run([.text("outbox.noInheritance." + id)])
         }
         await emit(keys)
     }
@@ -356,6 +379,7 @@ extension StoreWriter {
                 kept = !item.attachments.isEmpty
             }
             try db.prepare("DELETE FROM outbox WHERE id = ?").run([.text(id)])
+            try db.prepare("DELETE FROM app_state WHERE key = ?").run([.text("outbox.noInheritance." + id)])
         }
         await emit([ChangeKey(.outbox, item.workspaceId, chatScope: .conversation(channelId: item.channelId, threadId: item.threadId)), ChangeKey(.drafts, item.workspaceId)])
         return kept

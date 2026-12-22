@@ -6,7 +6,7 @@ import XCTest
 /// forward cursor paging (`created_at ASC, id ASC`), trimmed body, kind 33358 verification, NIP-98 payload hash,
 /// and `client_request_id` replay / `idempotency_conflict`. Failures can be injected per POST.
 final class FakeChatTower: @unchecked Sendable {
-    enum Fault { case offline, dropResponseAfterCommit, status(Int, String) }
+    enum Fault { case inaccessibleAgent, offline, dropResponseAfterCommit, status(Int, String) }
 
     struct Post { let request: URLRequest; let body: Data; let auth: NostrEvent }
 
@@ -121,6 +121,12 @@ final class FakeChatTower: @unchecked Sendable {
         guard auth.tags.contains(["payload", SHA256Hex.of(bodyData)]) else { return (401, ["code": "payload_mismatch"]) }
         guard request.value(forHTTPHeaderField: "x-flightdeck-pg-app-npub") != nil else { return (400, ["code": "app_npub_required"]) }
         let fault: Fault? = lock.withLock { faults.isEmpty ? nil : faults.removeFirst() }
+        if case .inaccessibleAgent = fault {
+            return (400, ["code": "validation_error", "details": ["fields": [
+                ["path": "metadata.mentions", "code": "inaccessible_actor",
+                 "message": "mentioned actor is not permitted in this channel"]
+            ]]])
+        }
         if case .offline = fault { throw URLError(.notConnectedToInternet) }
         if case .status(let status, let code) = fault { return (status, ["code": code, "error": code, "status": status]) }
         let object = try JSONSerialization.jsonObject(with: bodyData) as! [String: Any]
