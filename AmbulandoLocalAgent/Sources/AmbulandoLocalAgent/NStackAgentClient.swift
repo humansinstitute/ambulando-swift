@@ -1087,8 +1087,7 @@ extension NStackAgentClient {
         guard state["workspace_id"] as? String == scope.workspace, state["mode"] as? String == "standard"
         else { throw RoutineError.unsupportedAuthority }
         let caps = try await routineRequest(binding, path: base + "/capabilities", current: current)
-        try RoutineTool.verifyProfile(caps)
-        guard caps["storage_manifest_sha256"] as? String == StepChunks.digest else { throw RoutineError.profileUnavailable }
+        try RoutineTool.verifyProfile(caps, requireStepData: true)
 
         func send(_ suffix: String, _ body: RoutineObject, isolation: isolated NStackAgentClient) async throws -> Data {
             try Task.checkCancellation()

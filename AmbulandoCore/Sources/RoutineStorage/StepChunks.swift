@@ -7,6 +7,7 @@ public enum RemoteAgentStorage {
 
 public enum StepChunks {
     public static let digest = "7f490205ddfcfd5a486dda6809de9a965a705f5113cb68ea0e4beefcdaf8dc09"
+    public static let compatibleDigests: Set<String> = [digest, RemoteAgentStorage.digest]
     public static let table = "routine_step_data"
     public enum Failure: Error { case malformed }
     public typealias Row = [String: Any]

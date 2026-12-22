@@ -5,6 +5,7 @@ typealias RoutineObject = [String: Any]
 
 enum RoutineError: String, LocalizedError {
     case invalidDefinition, invalidDependency, invalidMapping, staleVersion, unsupportedAuthority
+    case storageUnavailable, bindingUnavailable, hostDisabled, workerUnavailable, modelUnavailable
     case profileUnavailable, writeUnconfirmed, invalidResult
     case emptyReply, malformedReply, incompleteReply
     var errorDescription: String? {
@@ -16,7 +17,12 @@ enum RoutineError: String, LocalizedError {
         case .incompleteReply: "The provider stopped before a complete final answer. Check partial work before retrying."
         case .malformedReply: "Expected a JSON object with only a result string and a data value."
         case .invalidResult: "Check the step output format."
-        case .profileUnavailable: "Check that the assigned agent profile is available."
+        case .profileUnavailable: "NStack Routine capabilities require a verified v6 read profile, atomic batches and channel approvals."
+        case .storageUnavailable: "NStack storage version or digest is unsupported. Structured Routine data requires verified v8 or v9 storage."
+        case .bindingUnavailable: "NStack Routine table binding is missing, duplicated, inactive or unverified."
+        case .hostDisabled: "The local agent host is disabled or shutting down."
+        case .workerUnavailable: "The configured Pi worker is unavailable on this Mac."
+        case .modelUnavailable: "Apple on-device execution requires macOS 26 or later and an available system language model."
         case .writeUnconfirmed: "Run unconfirmed. Check Recent Runs and connectivity before retrying."
         }
     }
@@ -421,7 +427,7 @@ struct RoutinePlan: Sendable {
                 guard case .string(let path) = source,
                       step.dependencies.contains(String(path.prefix { $0 != "." })),
                       step.provider == nil, step.action == nil, step.functionSource == nil,
-                      step.expectedData == nil, step.permissions.isEmpty else { throw RoutineError.invalidDefinition }
+                      step.expectedData == nil else { throw RoutineError.invalidDefinition }
             }
             if let provider = step.provider {
                 guard provider == "apple_on_device", step.permissions.isEmpty,

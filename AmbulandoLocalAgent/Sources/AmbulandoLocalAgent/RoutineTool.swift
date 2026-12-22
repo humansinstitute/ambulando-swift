@@ -15,12 +15,15 @@ enum RoutineTool: String, CaseIterable {
     /// Installed storage this host reads Routines behind: v6 itself, or v7 which keeps the v6 read profile.
     static let storages: [String: String] = ["6": digest, "7": agentsDigest, "8": StepChunks.digest, "9": RemoteAgentStorage.digest]
 
-    static func verifyProfile(_ profile: RoutineObject) throws {
+    static func verifyProfile(_ profile: RoutineObject, requireStepData: Bool = false) throws {
+        guard let storage = profile["storage_manifest_version"] as? String,
+              let storageSha = storages[storage],
+              profile["storage_manifest_sha256"] as? String == storageSha,
+              !requireStepData || StepChunks.compatibleDigests.contains(storageSha)
+        else { throw RoutineError.storageUnavailable }
         guard profile["contract"] as? String == "app-data-v5", profile["app_slug"] as? String == "ambulando",
             profile["ready"] as? Bool == true, profile["manifest_version"] as? String == "6",
-            let storage = profile["storage_manifest_version"] as? String, let storageSha = storages[storage],
             profile["manifest_sha256"] as? String == digest,
-            profile["storage_manifest_sha256"] as? String == storageSha,
             let read = profile["read_profile"] as? RoutineObject, read["verified"] as? Bool == true,
             read["version"] as? String == "6",
             read["selection"] as? String == "x-nstack-app-data-manifest-version",
@@ -34,7 +37,7 @@ enum RoutineTool: String, CaseIterable {
             let entries = tables.filter { $0["name"] as? String == table }
             guard entries.count == 1, let binding = entries.first?["binding"] as? RoutineObject,
                 binding["verified"] as? Bool == true, binding["state"] as? String == "active"
-            else { throw RoutineError.profileUnavailable }
+            else { throw RoutineError.bindingUnavailable }
         }
     }
 }
@@ -46,17 +49,26 @@ extension LocalAgentHostEngine {
             let channel = trigger["channel_id"], isLowercaseUUID(channel),
             let binding = try db.listBindings().first(where: { $0.id == job.bindingId && $0.enabled })
         else { return nil }
+        return boundRoutineTools(binding, channel: channel) { [db] in
+            try db.getJob(job.id)?.status == "running"
+        }
+    }
+
+    /// Chat jobs and Routine steps have distinct lifetimes, but identical authoring tools and scope checks.
+    func boundRoutineTools(_ binding: WorkspaceEnrollmentBinding, channel: String,
+                           active: @escaping @Sendable () throws -> Bool)
+        -> @Sendable (String, RoutineObject) async throws -> String {
         return { [db, nstackClient, capacity] name, input in
-            guard let tool = RoutineTool(rawValue: name) else { throw RoutineError.unsupportedAuthority }
-            let data = try JSONSerialization.data(withJSONObject: input)
-            return try await nstackClient.authorRoutine(tool, data: data, binding: binding, channel: channel, defaults: capacity.settings) {
-                guard try db.getJob(job.id)?.status == "running",
-                    let live = try db.listBindings().first(where: { $0.id == job.bindingId })
-                else { return false }
-                return live.enabled && live.origin == binding.origin && live.appNpub == binding.appNpub
-                    && live.agentNpub == binding.agentNpub && live.workspaceId == binding.workspaceId
-                    && live.trustedAuthors == binding.trustedAuthors
+            @Sendable func current() throws -> Bool {
+                guard !Task.isCancelled, try active() else { return false }
+                return try db.listBindings().contains {
+                    $0.id == binding.id && $0.enabled && $0.sameAuthority(as: binding)
+                }
             }
+            guard let tool = RoutineTool(rawValue: name), isLowercaseUUID(channel), try current()
+            else { throw RoutineError.unsupportedAuthority }
+            return try await nstackClient.authorRoutine(tool, data: JSONSerialization.data(withJSONObject: input),
+                binding: binding, channel: channel, defaults: capacity.settings, current: current)
         }
     }
 }

@@ -759,6 +759,24 @@ private actor LedgerFixture {
 }
 
 extension RoutineEngineTests {
+    func testMixedAgentLaunchPreservesReviewedPermissions() throws {
+        let draft = RoutineDraft(base: nil, name: "Mixed", summary: "Test", device: device, inputs: [],
+            outputs: ["answer":"review.result"], steps: [
+                .init(key: "ask", title: "Ask", prompt: "Summarize", dependencies: [], permissions: [],
+                      inputs: [:], provider: "apple_on_device"),
+                .init(key: "review", title: "Review", prompt: "Review", dependencies: ["ask"],
+                      permissions: ["document.read"], inputs: ["text":"ask.result"])
+            ])
+        let plan = try RoutinePlan(draft, channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan)
+        let request = try RoutineLaunch(origin: scope.origin, service: scope.service, workspace: workspace,
+            app: scope.app, channel: channel, owner: scope.owner, executor: scope.executor, point: scope.installation,
+            fingerprint: scope.fingerprint, routine: plan.routine, binding: device, decision: id(),
+            version: plan.version, grant: id(), digest: plan.digest(), creator: id(), reviewer: id(),
+            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+        XCTAssertEqual(try request.validate().permissions, ["document.read"])
+    }
+
     func testSingleClaimJSONAgentToSandboxAndLostCompletionReply() async throws {
         let spec = RoutineDraft(base: nil, name: "Transform", summary: "Test", device: device, inputs: [],
             outputs: ["answer":"choose.data"], steps: [

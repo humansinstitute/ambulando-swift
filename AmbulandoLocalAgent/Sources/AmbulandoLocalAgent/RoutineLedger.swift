@@ -407,7 +407,8 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
 
     func runAgentStep(scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: RoutineDraft.Step,
                       agent: String, inputs: Data, upstreamSteps: [String]) async throws -> RoutineResult {
-        guard step.permissions.isEmpty, scope == ledger.scope, sameOccurrence(startEvent), !ended,
+        // Reviewed declarations never add grants to the configured agent. Legacy drivers cannot handle them.
+        guard step.permissions.isEmpty || stepAgent != nil, scope == ledger.scope, sameOccurrence(startEvent), !ended,
               let occurrence
         else { throw RoutineError.unsupportedAuthority }
         stepAgents[step.key] = agent

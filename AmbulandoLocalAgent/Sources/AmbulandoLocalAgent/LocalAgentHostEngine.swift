@@ -1760,6 +1760,7 @@ extension LocalAgentHostEngine {
         inputs: Data,
         binding: WorkspaceEnrollmentBinding,
         routineScope: RoutineAuthority? = nil,
+        routineCurrent: (@Sendable () throws -> Bool)? = nil,
         scopeID: String? = nil,
         stepKey: String? = nil,
         occurrence: String? = nil,
@@ -1770,7 +1771,7 @@ extension LocalAgentHostEngine {
         piStepRunner: (@Sendable (String) async throws -> RoutineResult)? = nil,
         cliStepRunner: (@Sendable (String, [String], HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput)? = nil
     ) async throws -> RoutineResult {
-        guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.profileUnavailable }
+        guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.hostDisabled }
         let original = try db.providerConfig()
         let folders = try db.folderGrants()
         let internet = try db.internetGrant()
@@ -1898,7 +1899,7 @@ extension LocalAgentHostEngine {
                 let answer: String
                 if failedRevision != nil {
                     // A retry only fixes the saved object. Never replay the agent's side effects.
-                    guard let runner = makeWorkers().pi else { throw RoutineError.profileUnavailable }
+                    guard let runner = makeWorkers().pi else { throw RoutineError.workerUnavailable }
                     var scoped = original
                     scoped.unrestrictedLocalExecution = false
                     let result = try await withTaskCancellationHandler {
@@ -2189,7 +2190,16 @@ extension LocalAgentHostEngine {
                 )
             }
             if let piStepRunner { return try await piStepRunner(fullPrompt) }
-            guard let runner = makeWorkers().pi else { throw RoutineError.profileUnavailable }
+            guard let runner = makeWorkers().pi else { throw RoutineError.workerUnavailable }
+            let tools: (@Sendable (String, RoutineObject) async throws -> String)?
+            if let scope = routineScope, let routineCurrent, scope.workspace == binding.workspaceId,
+               scope.origin == binding.origin, scope.app == binding.appNpub,
+               binding.trustedAuthors.contains(scope.owner), isLowercaseUUID(scope.channel) {
+                tools = boundRoutineTools(binding, channel: scope.channel) { [db] in
+                    try routineCurrent() && db.desiredState() == .enabled && db.providerConfig() == original
+                        && db.folderGrants() == folders && db.internetGrant() == internet
+                }
+            } else { tools = nil }
             let result = try await withTaskCancellationHandler {
                 try await runner.run(
                     jobId: jobId,
@@ -2200,6 +2210,7 @@ extension LocalAgentHostEngine {
                     internetGrant: internet,
                     provider: original,
                     confineWritesToGrants: !original.unrestrictedLocalExecution,
+                    onHostTool: tools,
                     routineActivity: { record($0) }
                 )
             } onCancel: { Task { await runner.cancelActive() } }

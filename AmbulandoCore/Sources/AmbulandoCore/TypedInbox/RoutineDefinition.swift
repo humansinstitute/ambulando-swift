@@ -798,6 +798,10 @@ public struct RoutineDefinition: Equatable, Sendable {
       {
         err("step.perms.\(key)", step: key, "Step '\(key)' contains invalid permission declarations.")
       }
+      if step.kind == "agent", let provider = step.extraConfig["provider"],
+         provider.text != "apple_on_device" || !step.permissions.isEmpty {
+        err("step.provider.\(key)", step: key, "Select the configured agent, or use Apple on-device without tool permissions.")
+      }
       if let expectedData = step.expectedData {
         issues.append(contentsOf: expectedData.validationIssues(
           stepKey: key,
@@ -832,6 +836,9 @@ public struct RoutineDefinition: Equatable, Sendable {
     }
 
     if scheduleEnabled {
+      if !inputs.isEmpty {
+        warn("schedule.inputs", "Scheduled runs cannot supply manual inputs. Remove the inputs before enabling this schedule on a Mac.")
+      }
       if !TimeZone.knownTimeZoneIdentifiers.contains(schedule.timezone) && schedule.timezone != "UTC" {
         err("schedule.tz", "Unknown schedule timezone '\(schedule.timezone)'.")
       }

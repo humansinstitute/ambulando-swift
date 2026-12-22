@@ -73,7 +73,8 @@ struct RoutineStepFailure: Error, LocalizedError, Sendable, Equatable {
         if let routine = error as? RoutineError {
             let fatal: Bool = switch routine {
             case .unsupportedAuthority, .writeUnconfirmed, .staleVersion: true
-            case .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult,
+            case .storageUnavailable, .bindingUnavailable, .hostDisabled, .workerUnavailable, .modelUnavailable,
+                 .invalidDefinition, .invalidDependency, .invalidMapping, .profileUnavailable, .invalidResult,
                  .emptyReply, .incompleteReply, .malformedReply: false
             }
             return .init(step: step, code: routine.rawValue,
@@ -157,7 +158,7 @@ struct ManualRoutine: Sendable {
         if let ledger = driver as? LedgerRoutineDriver {
             guard plan.order.allSatisfy({ step in
                 if step.functionSource != nil || step.action != nil { return true }
-                return step.permissions.isEmpty && (ledger.supportsPerStepAgent || step.provider == ledger.provider)
+                return ledger.supportsPerStepAgent || (step.permissions.isEmpty && step.provider == ledger.provider)
             }) else { throw RoutineError.unsupportedAuthority }
         }
         var results = [String: RoutineResult]()

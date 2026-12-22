@@ -417,7 +417,7 @@ public struct RoutineExpectedData: Equatable, Sendable {
       err("kind", "Step '\(label)' cannot configure expected data unless it is an agent step.")
     }
     if provider == "apple_on_device" {
-      err("provider", "Expected data uses the Ambulando CLI and is incompatible with Apple on-device steps ('\(label)').")
+      err("provider", "Apple on-device steps cannot save structured data ('\(label)').")
     }
     if !(0...1).contains(repairAttempts) {
       err("repair", "Step '\(label)' repair attempts must be 0 or 1.")
@@ -523,14 +523,14 @@ public struct RoutineExpectedData: Equatable, Sendable {
     ]
     if !upstreamDataSteps.isEmpty {
       lines.append("")
-      lines.append("Read structured data from earlier steps with the Ambulando CLI:")
+      lines.append("Use mapped data from earlier steps. With the Ambulando CLI you can also run")
       for upstream in upstreamDataSteps {
         lines.append("  ambulando routines step-data get --step \(upstream)")
       }
     }
     if let expectedData {
       lines.append("")
-      lines.append("Save your structured output using the Ambulando CLI:")
+      lines.append("The host saves structured Pi replies. For Ambulando CLI sessions use")
       lines.append("  ambulando routines step-data set --json-file <path>")
       let summary = expectedData.summaryLines()
       if !summary.isEmpty {

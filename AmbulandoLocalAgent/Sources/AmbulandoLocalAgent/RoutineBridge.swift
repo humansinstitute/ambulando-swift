@@ -82,8 +82,7 @@ public struct RoutineLaunch: Codable, Sendable {
         let plan = try RoutinePlan(edition: edition, scope: scope)
         try review.verify(plan, expected: scope, localDevice: scope.binding)
         guard isLowercaseUUID(source), inputs.count <= 16384,
-              plan.order.allSatisfy({ $0.action != nil || $0.permissions.isEmpty }),
-              Set(plan.order.filter { $0.functionSource == nil && $0.action == nil }.map(\.provider)).count <= 1,
+              plan.order.allSatisfy({ $0.functionSource == nil || $0.permissions.isEmpty }),
               ["manual", "schedule", "api", "nstack_event"].contains(trigger),
               (trigger == "schedule") == (slot != nil), slot == nil || plan.draft.schedule != nil
         else { throw RoutineError.unsupportedAuthority }
@@ -414,14 +413,20 @@ extension LocalAgentRegistry {
             if stepEngines[agentNpub] != nil { continue }
             if agentNpub == scope.executor { stepEngines[agentNpub] = (engine, binding); continue }
             let candidates = engines.values.filter { $0.identity.npub == agentNpub }
-            guard candidates.count == 1, let stepEngine = candidates.first else { throw RoutineError.unsupportedAuthority }
+            guard candidates.count == 1, let stepEngine = candidates.first else {
+                throw RoutineStepFailure(step: step.key, code: "agent_resolution",
+                    message: "Expected one local agent for this step. Found \(candidates.count).", fatalAuthority: true)
+            }
             let stepBindings = try stepEngine.db.listBindings().filter {
                 $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspace &&
                 $0.appNpub == scope.app && $0.agentNpub == agentNpub && $0.trustedAuthors.contains(scope.owner)
             }
             guard stepBindings.count == 1, let stepBinding = stepBindings.first,
                   try stepEngine.db.desiredState() == .enabled
-            else { throw RoutineError.unsupportedAuthority }
+            else {
+                throw RoutineStepFailure(step: step.key, code: "agent_binding",
+                    message: "This step needs an enabled host and one trusted agent binding in this workspace.", fatalAuthority: true)
+            }
             stepEngines[agentNpub] = (stepEngine, stepBinding)
         }
         let journal = try pipe != nil && request.trigger == "manual" ? AttemptJournal(root: hostRoot, scope: scope) : nil
@@ -441,7 +446,7 @@ extension LocalAgentRegistry {
             }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,
-                                                        routineScope: scope, scopeID: admittedScope ?? delivery.scopeID,
+                                                        routineScope: scope, routineCurrent: current, scopeID: admittedScope ?? delivery.scopeID,
                                                         stepKey: step.key, occurrence: occurrence,
                                                         upstreamSteps: upstreamSteps, expectedData: step.expectedData,
                                                         stepDataClient: step.expectedData == nil && upstreamSteps.isEmpty ? nil : stepStore,

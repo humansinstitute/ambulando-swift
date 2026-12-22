@@ -288,6 +288,47 @@ final class RoutineStepDataTests: XCTestCase {
         return (engine, binding)
     }
 
+    func testChatAndStepAuthoringToolsRespectLifetimeAndBinding() async throws {
+        let root = try shortTempDir("tools")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (engine, binding) = try await makeEngine(mode: .byoOpenRouter, dir: root,
+            store: InMemorySecretStore(), bridge: HostLaunchBridge())
+        let channel = stepId()
+        let active = LockedBox(true)
+        let tools = await engine.boundRoutineTools(binding, channel: channel) { active.get() }
+        let draft: RoutineObject = ["name": "Check", "summary": "Summary", "device": stepId(),
+            "inputs": [], "outputs": ["answer": "ask.result"],
+            "steps": [["key": "ask", "title": "Ask", "prompt": "Review", "dependencies": [],
+                       "permissions": [], "inputs": [:]] as RoutineObject]]
+        let result = try await tools("routine_validate", draft)
+        XCTAssertTrue(result.contains("valid"))
+        active.set(false)
+        do { _ = try await tools("routine_validate", draft); XCTFail() }
+        catch RoutineError.unsupportedAuthority {}
+        active.set(true)
+        var revoked = binding
+        revoked.enabled = false
+        try engine.db.saveBinding(revoked)
+        do { _ = try await tools("routine_validate", draft); XCTFail() }
+        catch RoutineError.unsupportedAuthority {}
+    }
+
+    func testReviewedStructuredStorageProfiles() throws {
+        for (version, digest) in RoutineTool.storages {
+            let profile = DeviceManifestTests().profile(storage: version, storageSha: digest)
+            try RoutineTool.verifyProfile(profile)
+            if ["8", "9"].contains(version) {
+                try RoutineTool.verifyProfile(profile, requireStepData: true)
+            } else {
+                XCTAssertThrowsError(try RoutineTool.verifyProfile(profile, requireStepData: true))
+            }
+        }
+        let mismatch = DeviceManifestTests().profile(storage: "9", storageSha: StepChunks.digest)
+        XCTAssertThrowsError(try RoutineTool.verifyProfile(mismatch, requireStepData: true)) {
+            XCTAssertEqual($0 as? RoutineError, .storageUnavailable)
+        }
+    }
+
     func testExpectedDataValidationAndNestedSchema() throws {
         // 1. Variable form mode: text, number, percentage (0..100), list of strings
         let fieldsExpected = RoutineExpectedData(
