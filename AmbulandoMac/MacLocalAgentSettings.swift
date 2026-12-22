@@ -173,7 +173,7 @@ struct MacLocalAgentSettingsSection: View {
                             .font(.amb(.caption)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Remove", role: .destructive) { Task { await agent.revokeEnrolment(binding.id) } }
+                    Button("Disconnect", role: .destructive) { Task { await agent.revokeEnrolment(binding.id) } }
                 }
             }
             if let workspace = model.selectedWorkspace {
@@ -707,7 +707,7 @@ struct MacAgentKeyRow: View {
 }
 
 /// Online management actions are additive. Leaving this section alone changes no group access.
-private struct MacAgentGroups: View {
+struct MacAgentGroups: View {
     @Environment(AppModel.self) private var model
     let connection: ConnectionRecord
     let workspace: WorkspaceRecord

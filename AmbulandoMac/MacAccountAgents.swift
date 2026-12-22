@@ -116,12 +116,55 @@ final class MacAccountAgents {
                             verifiedMember = pending.value.displayName
                         }
                     }
+                    let destination = model.enabledWorkspaceEntries.first {
+                        $0.connection.id == connection.id && $0.boundary.origin == target.origin &&
+                        $0.boundary.appNpub == target.app && $0.boundary.signerNpub == connection.signerNpub &&
+                        $0.boundary.workspaceId == pending?.value.displayName && $0.boundary.workspaceId != target.workspace &&
+                        $0.workspace.ownerNpub == connection.signerNpub && $0.runtime != nil
+                    }
+                    if controls, let pending, ["enrolWorkspace", "revokeWorkspace"].contains(pending.value.name) {
+                        verifiedMember = destination?.boundary.workspaceId
+                    }
                     let revision = (snapshot?.revision ?? 0) + 1
                     let event = try pending.map { try JSONDecoder().decode(AmbulandoLocalAgent.NostrEvent.self, from: JSONEncoder().encode($0.event)) }
                     let command = ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: revision,
                                                     editRevision: pending?.value.revision ?? 0, event: event, controls: controls, verifiedMember: verifiedMember)
                     let proof: AmbulandoLocalAgent.NostrEvent
-                    do { proof = try await local.1.management(command) }
+                    do {
+                        let response = try await local.1.management(command)
+                        if controls, let pending, let event, let destination,
+                           ["enrolWorkspace", "revokeWorkspace"].contains(pending.value.name),
+                           response.pubkey == target.agent, AmbulandoLocalAgent.NostrSerialization.verify(response),
+                           try SignedAgentProfile.parse(response.content, target: target, revision: revision,
+                               snapshot: true, controls: true).runtime?.workspaceAuthorization == event.id {
+                            let workspace = destination.boundary.workspaceId
+                            let npub = local.0.agentNpub
+                            guard active(), destination.enabled, let runtime = destination.runtime else { throw IdentityError.locked }
+                            if pending.value.name == "enrolWorkspace" {
+                                let member = try await runtime.sync.addLocalAgentMember(connection, destination.workspace, agentNpub: npub)
+                                guard active(), destination.enabled, destination.runtime === runtime,
+                                      member.origin == target.origin, member.workspaceId == workspace, member.appNpub == target.app,
+                                      member.ownerNpub == connection.signerNpub, member.humanNpub == connection.signerNpub
+                                else { throw IdentityError.locked }
+                                try await runtime.manager.confirmAgentGroups(connection, destination.workspace, npub: npub, encrypted: member.encrypted)
+                                guard active(), destination.enabled, destination.runtime === runtime else { throw IdentityError.locked }
+                                let binding = try await local.1.enroll(origin: target.origin, workspaceId: workspace,
+                                    appNpub: target.app, trustedAuthors: [connection.signerNpub], encrypted: member.encrypted)
+                                guard binding.enabled, binding.agentNpub == npub, binding.workspaceId == workspace,
+                                      binding.origin == target.origin, binding.appNpub == target.app,
+                                      binding.subscriptionId != nil, binding.cursor != nil else { throw IdentityError.locked }
+                            } else {
+                                guard let binding = state.bindings.first(where: {
+                                    $0.enabled && $0.workspaceId == workspace && $0.appNpub == target.app &&
+                                    $0.origin == target.origin && $0.agentNpub == npub && $0.trustedAuthors.first == connection.signerNpub
+                                }) else { throw IdentityError.locked }
+                                try await local.1.revokeEnrollment(bindingId: binding.id)
+                            }
+                            var completion = command
+                            completion.completedWorkspaceEvent = event.id
+                            proof = try await local.1.management(completion)
+                        } else { proof = response }
+                    }
                     catch {
                         // A crash after commit but before PUT leaves the signed request on the server.
                         // Read the durable receipt without reapplying the command.
@@ -906,6 +949,7 @@ private struct SignedProfileForm: View {
 }
 
 struct MacRemoteControls: View {
+    @Environment(AppModel.self) private var model
     let entry: OwnedAgentEntry
     let tab: MacAgentTab
     let roster: MacAccountAgents
@@ -948,6 +992,37 @@ struct MacRemoteControls: View {
 
     @ViewBuilder private func access(_ snapshot: SignedAgentProfile) -> some View {
         if let runtime = snapshot.runtime {
+            Section("Workspaces") {
+                if let ids = runtime.workspaces {
+                    ForEach(ids, id: \.self) { id in
+                        let destination = model.enabledWorkspaceEntries.first {
+                            $0.boundary.workspaceId == id && $0.boundary.origin == snapshot.target.origin &&
+                            $0.boundary.appNpub == snapshot.target.app && $0.connection.id == model.connection?.id
+                        }
+                        HStack {
+                            Text(destination?.workspace.label ?? id)
+                            Spacer()
+                            if id == snapshot.target.workspace { Text("Management home") }
+                            else if let destination, destination.workspace.ownerNpub == destination.boundary.signerNpub {
+                                action("Disconnect", .revokeWorkspace, argument: id)
+                            }
+                        }
+                    }
+                    if let current = model.selectedWorkspaceBoundary, current.origin == snapshot.target.origin,
+                       current.appNpub == snapshot.target.app,
+                       let workspace = model.selectedWorkspace, workspace.ownerNpub == current.signerNpub {
+                        if ids.contains(current.workspaceId), let connection = model.connection,
+                           let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: snapshot.target.agent) {
+                            MacAgentGroups(connection: connection, workspace: workspace, boundary: current,
+                                           npub: npub, name: entry.snapshot.name)
+                                .id(current.id + npub)
+                        } else if current.workspaceId != snapshot.target.workspace {
+                            action("Enrol in " + workspace.label, .enrolWorkspace, argument: current.workspaceId)
+                        }
+                    }
+                    Text("Enable the workspace on the host first. Disconnect stops agent notifications and keeps workspace membership.").font(.caption)
+                } else { Text("Update the host and agent helper to manage workspace access.") }
+            }
             LabeledContent("Internet", value: runtime.internet)
             if runtime.expires > 0 {
                 LabeledContent("Expires", value: Date(timeIntervalSince1970: Double(runtime.expires)).formatted())
@@ -1029,7 +1104,7 @@ struct MacRemoteControls: View {
                 LabeledContent("Last command", value: pending ? "Pending" : snapshot.status.capitalized)
                 if failed { Text("Could not sign or queue the command. Refresh and try again.").foregroundStyle(.red) }
                 if roster.managementError { Text("Sync failed. Last verified state shown.").foregroundStyle(.orange) }
-                if tab != .activity { Text("Each change signs a command for this agent. Commands expire after three minutes.").font(.caption) }
+                if tab != .activity { Text("Host changes sign a command for this agent. Commands expire after three minutes.").font(.caption) }
                 switch tab {
                 case .overview: overview(snapshot)
                 case .access: access(snapshot)

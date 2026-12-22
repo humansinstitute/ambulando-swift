@@ -1470,6 +1470,7 @@ private struct HostReceipt: Codable {
     var profileStatus = "online"
     var controlsRevision: UInt64?
     var controlsRequest: String?
+    var workspaceReservation: String?
     var controlsStatus: String?
     var managementRevision: UInt64?
     var managementRequest: String?
@@ -1498,6 +1499,7 @@ private struct HostReceipt: Codable {
         profileStatus = try c.decodeIfPresent(String.self, forKey: .profileStatus) ?? "online"
         controlsRevision = try c.decodeIfPresent(UInt64.self, forKey: .controlsRevision)
         controlsRequest = try c.decodeIfPresent(String.self, forKey: .controlsRequest)
+        workspaceReservation = try c.decodeIfPresent(String.self, forKey: .workspaceReservation)
         controlsStatus = try c.decodeIfPresent(String.self, forKey: .controlsStatus)
         managementRevision = try c.decodeIfPresent(UInt64.self, forKey: .managementRevision)
         managementRequest = try c.decodeIfPresent(String.self, forKey: .managementRequest)
@@ -2227,6 +2229,7 @@ extension LocalAgentHostEngine {
 public struct ManagementCommand: Codable, Sendable {
     public let workspace, app: String
     public let controls: Bool
+    public var completedWorkspaceEvent: String?
     public let verifiedMember: String?
     public let snapshotRevision, editRevision: UInt64
     public let event: NostrEvent?
@@ -2335,6 +2338,10 @@ extension LocalAgentHostEngine {
             value.internet = state.internet.isCurrentlyAllowed() ? state.internet.mode.rawValue : "off"
             value.expires = Int(state.internet.expiresAt?.timeIntervalSince1970 ?? 0)
             value.enrolled = state.health.enrolledWorkspaceCount
+            value.workspaces = state.bindings.filter {
+                $0.enabled && $0.origin == binding.origin && $0.appNpub == binding.appNpub &&
+                $0.agentNpub == identity.npub && $0.trustedAuthors.first == binding.trustedAuthors.first
+            }.map(\.workspaceId).sorted()
             value.trusted = state.bindings.first { $0.id == binding.id }?.trustedAuthors ?? []
             value.installed = state.installedCLIs.map(\.rawValue)
             let modelKey = DeviceManifest.key(origin: binding.origin, workspace: binding.workspaceId, app: binding.appNpub)
@@ -2361,29 +2368,54 @@ extension LocalAgentHostEngine {
                              SHA256Hex.of(encoder.encode(db.providerConfig())), SHA256Hex.of(encoder.encode(db.folderGrants()))]
             return SHA256Hex.of(try encoder.encode(parts))
         }
+        // Reserve a command durably before the app performs owner-only membership work.
+        // A crash leaves a rejected receipt. Only the initial IPC reply may authorize work.
+        var authorization: String?
         if let proof = command.event {
             let now = Int64(Date().timeIntervalSince1970)
             guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind, proof.tags == ManagementProfile.tags,
                   proof.created_at <= now, proof.created_at >= now - 180, proof.content.utf8.count <= 48000,
-                  NostrSerialization.verify(proof), command.editRevision > (receipt.controlsRevision ?? 0) else { throw invalid }
+                  NostrSerialization.verify(proof) else { throw invalid }
             let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
                                                    snapshot: false, controls: true)
-            guard receipt.controlsRequest != edit.request, let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
+            guard let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
             let before = try project()
-            receipt.controlsRevision = edit.revision
-            receipt.controlsRequest = edit.request
-            if edit.base != (try base(before, receipt.generation)) {
-                receipt.controlsStatus = "conflict"
-            } else if try applyControl(action, edit, binding: binding, before: before, verifiedMember: command.verifiedMember) {
-                receipt.generation = UUID()
+            let destination = edit.displayName
+            let connected = before.workspaces?.contains(destination) == true
+            if let completed = command.completedWorkspaceEvent {
+                guard completed == proof.id, receipt.workspaceReservation == completed,
+                      receipt.controlsRevision == edit.revision, receipt.controlsRequest == edit.request,
+                      (action == .enrolWorkspace && connected) || (action == .revokeWorkspace && !connected)
+                else { throw invalid }
+                receipt.workspaceReservation = nil
                 receipt.controlsStatus = "applied"
-                effect = action
+                receipt.generation = UUID()
             } else {
-                receipt.controlsStatus = "rejected"
+                guard command.editRevision > (receipt.controlsRevision ?? 0), receipt.controlsRequest != edit.request else { throw invalid }
+                receipt.workspaceReservation = nil
+                receipt.controlsRevision = edit.revision
+                receipt.controlsRequest = edit.request
+                if edit.base != (try base(before, receipt.generation)) {
+                    receipt.controlsStatus = "conflict"
+                } else if action == .enrolWorkspace || action == .revokeWorkspace {
+                    receipt.controlsStatus = "rejected"
+                    if destination != binding.workspaceId, command.verifiedMember == destination,
+                       connected == (action == .revokeWorkspace) {
+                        receipt.workspaceReservation = proof.id
+                        authorization = proof.id
+                    }
+                } else if try applyControl(action, edit, binding: binding, before: before, verifiedMember: command.verifiedMember) {
+                    receipt.generation = UUID()
+                    receipt.controlsStatus = "applied"
+                    effect = action
+                } else {
+                    receipt.controlsStatus = "rejected"
+                }
             }
             try saveReceipt(receipt, create: false)
         }
-        let projection = try project()
+        var projection = try project()
+        projection.workspaceAuthorization = authorization
         var result = ManagementProfile(target: target, revision: command.snapshotRevision,
             base: try base(projection, receipt.generation), request: receipt.controlsRequest ?? "",
             status: receipt.controlsStatus ?? "online", name: "", displayName: "", about: "",
@@ -2398,6 +2430,7 @@ extension LocalAgentHostEngine {
         let argument = edit.displayName
         var provider = try db.providerConfig()
         switch action {
+        case .enrolWorkspace, .revokeWorkspace: return false
         case .start, .stop:
             try db.setDesiredState(action == .start ? .enabled : .stopped)
         case .internet:

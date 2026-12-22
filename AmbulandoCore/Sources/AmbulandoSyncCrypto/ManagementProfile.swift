@@ -95,6 +95,8 @@ public struct ManagementProfile: Sendable, Equatable {
 public struct ManagementRuntime: Codable, Equatable, Sendable {
     public var desired = "", connection = "", version = "", build = ""
     public var provider = "", model = "", cli = "", internet = ""
+    public var workspaces: [String]?
+    public var workspaceAuthorization: String?
     public var expires = 0, enrolled = 0
     public var automatic = false, routerAvailable = false, claudeAvailable = false, piAvailable = false
     public var models = [String]()
@@ -105,6 +107,7 @@ public struct ManagementRuntime: Codable, Equatable, Sendable {
 
 extension ManagementProfile {
     public enum Action: String, Sendable, CaseIterable {
+        case enrolWorkspace, revokeWorkspace
         case start, stop, internet, cli, model, ask, folder, removeAuthor, addAuthor
     }
 

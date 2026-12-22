@@ -115,5 +115,39 @@ final class ManagementWireTests: XCTestCase {
         let denied = try await reopened.management(unsafe, device: "fixture")
         XCTAssertEqual(try ManagementProfile.parse(denied.content, target: target, revision: 8, snapshot: true, controls: true).status, "rejected")
         XCTAssertTrue(try reopened.db.folderGrants().isEmpty)
+        func submit(_ command: ManagementCommand) async throws -> ManagementProfile {
+            let reply = try await reopened.management(command, device: "fixture")
+            return try ManagementProfile.parse(reply.content, target: target, revision: command.snapshotRevision,
+                                                snapshot: true, controls: true)
+        }
+        XCTAssertEqual(revoked.runtime?.workspaces, [target.workspace])
+        let home = try await submit(control(revoked.command(.revokeWorkspace, argument: target.workspace, subject: "",
+                                                           sequence: 8), verified: target.workspace))
+        XCTAssertEqual(home.status, "rejected")
+        XCTAssertNil(home.runtime?.workspaceAuthorization)
+        let other = "other"
+        let unauthorized = try await submit(control(home.command(.enrolWorkspace, argument: other, subject: "", sequence: 9)))
+        XCTAssertNil(unauthorized.runtime?.workspaceAuthorization)
+        var command = try control(unauthorized.command(.enrolWorkspace, argument: other, subject: "", sequence: 10), verified: other)
+        let reserved = try await submit(command)
+        XCTAssertEqual(reserved.runtime?.workspaceAuthorization, command.event?.id)
+        do { _ = try await submit(command); XCTFail("Replay") } catch {}
+        command.completedWorkspaceEvent = command.event?.id
+        do { _ = try await submit(command); XCTFail("Unconfirmed binding") } catch {}
+        let binding = WorkspaceEnrollmentBinding(origin: target.origin, workspaceId: other, appNpub: target.app,
+            agentNpub: engine.identity.npub, trustedAuthors: [try XCTUnwrap(NostrKeys.npub(publicKeyHex: owner))])
+        try reopened.db.saveBinding(binding)
+        let applied = try await submit(command)
+        XCTAssertEqual(applied.status, "applied")
+        XCTAssertNil(applied.runtime?.workspaceAuthorization)
+        XCTAssertEqual(applied.runtime?.workspaces, [other, target.workspace])
+        var disconnect = try control(applied.command(.revokeWorkspace, argument: other, subject: "", sequence: 11), verified: other)
+        let accepted = try await submit(disconnect)
+        XCTAssertEqual(accepted.runtime?.workspaceAuthorization, disconnect.event?.id)
+        try await reopened.revokeWorkspaceEnrollment(bindingId: binding.id)
+        disconnect.completedWorkspaceEvent = disconnect.event?.id
+        let disconnected = try await submit(disconnect)
+        XCTAssertEqual(disconnected.status, "applied")
+        XCTAssertEqual(disconnected.runtime?.workspaces, [target.workspace])
     }
 }
