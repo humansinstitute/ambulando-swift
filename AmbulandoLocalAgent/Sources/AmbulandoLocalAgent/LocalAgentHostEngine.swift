@@ -1767,6 +1767,7 @@ extension LocalAgentHostEngine {
         expectedData: RoutineExpectedData? = nil,
         stepDataClient: (any RoutineStepDataClient)? = nil,
         journal: AttemptJournal? = nil, source: String? = nil,
+        piStepRunner: (@Sendable (String) async throws -> RoutineResult)? = nil,
         cliStepRunner: (@Sendable (String, [String], HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput)? = nil
     ) async throws -> RoutineResult {
         guard !isShutDown, try db.desiredState() == .enabled else { throw RoutineError.profileUnavailable }
@@ -1791,7 +1792,7 @@ extension LocalAgentHostEngine {
         if let launch = try remoteLaunch(folders) {
             scratchDir = nil
             workDir = launch.workingFolder
-        } else if let home, folders.contains(where: { $0.canonicalPath == home.path }) {
+        } else if let home {
             scratchDir = nil
             workDir = home.path
         } else if let rw = folders.first(where: { $0.mode == .readWrite }) {
@@ -1833,12 +1834,8 @@ extension LocalAgentHostEngine {
             return fullPrompt
         }
 
-        let piSave = original.mode == .byoOpenRouter && expectedData != nil &&
-            routineScope != nil && stepDataClient != nil && occurrence != nil && stepKey != nil &&
-            FileManager.default.isExecutableFile(atPath: FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".local/bin/ambulando").path)
-        switch (original.mode, piSave) {
-        case (.byoCLISDK, _), (.byoOpenRouter, true):
+        let piSave = original.mode != .byoCLISDK && expectedData != nil && stepDataClient != nil
+        if original.mode == .byoCLISDK || piSave {
             let cliKind = original.cliKind ?? .claudeCode
             let roPaths = folders.filter { $0.mode == .readOnly }.map(\.canonicalPath)
             let rwPaths = folders.filter { $0.mode == .readWrite }.map(\.canonicalPath)
@@ -1891,36 +1888,51 @@ extension LocalAgentHostEngine {
 
             var verifiedSave: RoutineStepDataRecord?
             func runPiSave(_ prompt: String, attempt: RoutineStepDataAttempt?,
-                           lease: HostLaunchBridge.Lease?, failedRevision: Int? = nil) async throws -> (CLISDKRunOutput, RoutineStepDataRecord) {
-                guard let runner = makeWorkers().pi, let stepDataClient, let occurrence, let stepKey,
-                      let expectedData, let attempt, let lease else { throw RoutineError.unsupportedAuthority }
+                           failedRevision: Int? = nil) async throws -> (CLISDKRunOutput, RoutineStepDataRecord) {
+                guard let stepDataClient, let occurrence, let stepKey,
+                      let expectedData, let attempt, let routineScope, attempt.agentNpub == agent else { throw RoutineError.unsupportedAuthority }
                 let revision = attempt.currentRevision
                 guard attempt.state == "active", attempt.repairOnly == (failedRevision != nil),
                       failedRevision == nil || failedRevision == revision else { throw RoutineError.staleVersion }
-                var scoped = original
-                scoped.unrestrictedLocalExecution = false
-                let result = try await withTaskCancellationHandler {
-                    try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
-                        folders: [], internetGrant: InternetPermissionGrant(), provider: scoped, routineOnly: true,
-                        routineSave: failedRevision == nil ? "initial" : "repair", confineWritesToGrants: true,
-                        routineActivity: { record($0) })
-                } onCancel: { Task { await runner.cancelActive() } }
-                guard result.status == "done", result.gatewayRequests == 1, result.toolBlockedCount == 0,
-                      try verifyUnchanged(), revision >= 0, revision < Int.max,
-                      let frame = try JSONSerialization.jsonObject(with: Data(result.rawResultJSON.utf8)) as? RoutineObject,
-                      let object = frame["stepData"] as? RoutineObject else { throw RoutineError.writeUnconfirmed }
+                let object: RoutineObject
+                let answer: String
                 if failedRevision != nil {
-                    guard try RoutineSchemaValidator.validate(data: object, against: expectedData).isEmpty
+                    // A retry only fixes the saved object. Never replay the agent's side effects.
+                    guard let runner = makeWorkers().pi else { throw RoutineError.profileUnavailable }
+                    var scoped = original
+                    scoped.unrestrictedLocalExecution = false
+                    let result = try await withTaskCancellationHandler {
+                        try await runner.run(jobId: jobId, bindingId: binding.id, prompt: prompt, workDir: workDir,
+                            folders: [], internetGrant: InternetPermissionGrant(), provider: scoped, routineOnly: true,
+                            routineSave: "repair", confineWritesToGrants: true, routineActivity: { record($0) })
+                    } onCancel: { Task { await runner.cancelActive() } }
+                    guard result.status == "done", result.gatewayRequests == 1, result.toolBlockedCount == 0,
+                          let frame = try JSONSerialization.jsonObject(with: Data(result.rawResultJSON.utf8)) as? RoutineObject,
+                          let repaired = frame["stepData"] as? RoutineObject,
+                          try RoutineSchemaValidator.validate(data: repaired, against: expectedData).isEmpty
                     else { throw RoutineError.writeUnconfirmed }
+                    object = repaired
+                    answer = result.answerText
+                } else {
+                    let reply = try await runPi(prompt)
+                    guard let data = try JSONSerialization.jsonObject(with: reply.data, options: .fragmentsAllowed) as? RoutineObject
+                    else { throw RoutineError.malformedReply }
+                    object = data
+                    answer = reply.result
                 }
-                let bytes = Data(try routineJSON(object).utf8)
-                try await RoutinePiSave.write(bytes, revision: revision, lease: lease)
-                lease.close()
+                guard try verifyUnchanged(), revision >= 0, revision < Int.max else { throw RoutineError.unsupportedAuthority }
+                let request = try JSONSerialization.data(withJSONObject: [
+                    "action": "write", "attempt_id": attempt.attemptID, "occurrence_id": occurrence,
+                    "subject_id": routineScope.routine, "channel_id": routineScope.channel,
+                    "step_key": stepKey, "expected_revision": revision, "data": object
+                ] as RoutineObject)
+                let bytes = try RoutineDataStore.canonicalPayload(request)
+                _ = try await stepDataClient.exchangeStepData(request, writer: agent)
                 let saved = try await stepDataClient.readStepData(occurrence: occurrence, stepKey: stepKey)
                 guard saved.found, saved.attemptID == attempt.attemptID, saved.attemptNo == attempt.attemptNo,
                       saved.revision == revision + 1, saved.data == bytes, saved.dataSHA256 == SHA256Hex.of(bytes)
                 else { throw RoutineError.writeUnconfirmed }
-                return (.init(status: "completed", text: result.answerText, exitCode: 0), saved)
+                return (.init(status: "completed", text: answer, exitCode: 0), saved)
             }
 
             func runCLITurn(promptText: String, writeFolders: [String], lease: HostLaunchBridge.Lease?) async throws -> CLISDKRunOutput {
@@ -1953,7 +1965,9 @@ extension LocalAgentHostEngine {
             }
 
             let effectivePrompt: String
-            if let routineScope, let occurrence, let stepKey, let activeAttempt {
+            if piSave, let expectedData {
+                effectivePrompt = try expectedData.responsePrompt(baseStepPrompt)
+            } else if let routineScope, let occurrence, let stepKey, let activeAttempt {
                 let convention = RoutinePromptConvention.renderExecutionContext(
                     routineID: routineScope.routine,
                     occurrenceID: occurrence,
@@ -1967,12 +1981,12 @@ extension LocalAgentHostEngine {
                 effectivePrompt = baseStepPrompt
             }
 
-            let fullPrompt1 = piSave ? effectivePrompt : try buildFullPrompt(effectivePrompt)
-            let bridgeLease1 = openBridge(attempt: activeAttempt, repairOnly: false)
+            let fullPrompt1 = try buildFullPrompt(effectivePrompt)
+            let bridgeLease1 = piSave ? nil : openBridge(attempt: activeAttempt, repairOnly: false)
             let output1: CLISDKRunOutput
             do {
                 if piSave {
-                    (output1, verifiedSave) = try await runPiSave(fullPrompt1, attempt: activeAttempt, lease: bridgeLease1)
+                    (output1, verifiedSave) = try await runPiSave(fullPrompt1, attempt: activeAttempt)
                 } else {
                     output1 = try await runCLITurn(promptText: fullPrompt1, writeFolders: rwPaths, lease: bridgeLease1)
                 }
@@ -2074,7 +2088,7 @@ extension LocalAgentHostEngine {
                    let stepDataClient, let occurrence, let stepKey {
                     // The general SDK runner needs network and writable provider state.
                     // Never fall back to it for a repair. Only dedicated Pi saves and test fixtures qualify.
-                    guard cliStepRunner != nil || (piSave && savedRecord?.ref != nil) else {
+                    guard cliStepRunner != nil || (piSave && original.mode == .byoOpenRouter && savedRecord?.ref != nil) else {
                         throw RoutineStepFailure(step: stepKey, code: "repair_unavailable",
                             message: "Validation failed. An isolated repair runner is unavailable.",
                             fatalAuthority: false, partial: parsed1.result, partialData: savedRecord?.data,
@@ -2091,13 +2105,13 @@ extension LocalAgentHostEngine {
                         errors: errors1,
                         expectedData: expectedData
                     )
-                    let repairLease = openBridge(attempt: repairAttempt, repairOnly: true)
+                    let repairLease = piSave ? nil : openBridge(attempt: repairAttempt, repairOnly: true)
                     let output2: CLISDKRunOutput
                     do {
                         // Restrict user folder writes during repair (empty readWriteFolders).
                         if piSave {
                             (output2, verifiedSave) = try await runPiSave(repairPrompt, attempt: repairAttempt,
-                                lease: repairLease, failedRevision: savedRecord?.revision)
+                                failedRevision: savedRecord?.revision)
                         } else {
                             output2 = try await runCLITurn(promptText: repairPrompt, writeFolders: [], lease: repairLease)
                         }
@@ -2158,16 +2172,12 @@ extension LocalAgentHostEngine {
             }
             return combineResult(prose: parsed1, saved: savedRecord, repairAttempted: false)
 
-        case (.byoOpenRouter, false), (.managedTinfoil, _):
-            if expectedData != nil {
-                throw RoutineStepFailure(
-                    step: stepKey ?? "agent",
-                    code: "cli_unavailable",
-                    message: "This step defines expected data and requires an agent with Ambulando CLI access.",
-                    fatalAuthority: false
-                )
-            }
-            let fullPrompt = try buildFullPrompt(Self.formatRoutinePrompt(prompt, inputs: inputs))
+        }
+        let base = Self.formatRoutinePrompt(prompt, inputs: inputs)
+        let reply = try await runPi(buildFullPrompt(expectedData?.responsePrompt(base) ?? base))
+        return try expectedData?.checked(reply, step: stepKey ?? "agent") ?? reply
+
+        func runPi(_ fullPrompt: String) async throws -> RoutineResult {
             let fixture = secretStore is InMemorySecretStore &&
                 URL(string: original.tinfoilRelayOrigin ?? "")?.host == "127.0.0.1"
             if original.mode == .managedTinfoil && !fixture && !original.permitsSpending(at: Date()) {
@@ -2178,13 +2188,8 @@ extension LocalAgentHostEngine {
                     fatalAuthority: false
                 )
             }
+            if let piStepRunner { return try await piStepRunner(fullPrompt) }
             guard let runner = makeWorkers().pi else { throw RoutineError.profileUnavailable }
-            var scoped = original
-            // Pi tools read and write only explicit folder grants; the kernel additionally confines
-            // every write, including bash, to read-write grants and the run's scratch directory.
-            scoped.unrestrictedLocalExecution = false
-            let noFolders = folders.isEmpty
-            let effectiveInternet = noFolders ? InternetPermissionGrant() : internet
             let result = try await withTaskCancellationHandler {
                 try await runner.run(
                     jobId: jobId,
@@ -2192,22 +2197,13 @@ extension LocalAgentHostEngine {
                     prompt: fullPrompt,
                     workDir: workDir,
                     folders: folders,
-                    internetGrant: effectiveInternet,
-                    provider: scoped,
-                    routineOnly: noFolders,
-                    confineWritesToGrants: true,
+                    internetGrant: internet,
+                    provider: original,
+                    confineWritesToGrants: !original.unrestrictedLocalExecution,
                     routineActivity: { record($0) }
                 )
             } onCancel: { Task { await runner.cancelActive() } }
             guard try verifyUnchanged() else { throw RoutineError.unsupportedAuthority }
-            if noFolders, result.toolBlockedCount != 0 {
-                throw RoutineStepFailure(
-                    step: stepKey ?? "agent",
-                    code: "tool_blocked",
-                    message: "Agent attempted a tool without folder grants.",
-                    fatalAuthority: false
-                )
-            }
             return try Self.parseRoutinePiOutput(
                 result.rawResultJSON, provider: original.mode, step: stepKey ?? "agent",
                 runnerError: result.status == "done" ? nil : result.errorCode ?? "agent_failed"

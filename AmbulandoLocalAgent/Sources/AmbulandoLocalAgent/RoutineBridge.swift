@@ -435,12 +435,9 @@ extension LocalAgentRegistry {
         }, actions: actions, stepAgent: { step, agentNpub, data, occurrence, admittedScope, upstreamSteps in
             guard try current() else { throw RoutineError.unsupportedAuthority }
             if step.provider == "apple_on_device" {
-                if step.expectedData != nil {
-                    throw RoutineStepFailure(step: step.key, code: "cli_unavailable",
-                                             message: "This step defines expected data and requires an agent with Ambulando CLI access.",
-                                             fatalAuthority: false)
-                }
-                return try await restrictedRoutineAgent(step.prompt, data)
+                let prompt = try step.expectedData?.responsePrompt(step.prompt) ?? step.prompt
+                let reply = try await restrictedRoutineAgent(prompt, data)
+                return try step.expectedData?.checked(reply, step: step.key) ?? reply
             }
             guard step.provider == nil, let routed = routedEngines[agentNpub] else { throw RoutineError.unsupportedAuthority }
             return try await routed.engine.routineAgent(step.prompt, inputs: data, binding: routed.binding,

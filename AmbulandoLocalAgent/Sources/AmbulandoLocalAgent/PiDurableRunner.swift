@@ -354,7 +354,7 @@ public actor PiDurableRunner {
         let runSpec: [String: Any] = [
             "routineOnly": routineOnly,
             "routineSave": routineSave ?? "",
-            "routineStep": confineWritesToGrants,
+            "routineStep": routineActivity != nil || confineWritesToGrants,
             "managedTinfoil": provider.mode == .managedTinfoil,
             "managedCallLimit": provider.managedCallLimit,
             "model": [

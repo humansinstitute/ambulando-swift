@@ -399,20 +399,43 @@ final class RoutineStepDataTests: XCTestCase {
         XCTAssertEqual(try RoutineSchemaValidator.validate(data: RoutineObject(), against: expected).count, 1)
     }
 
-    func testPiInstalledCLIRepair() async throws {
+    func testStructuredBatchesSavedWithoutCLI() async throws {
+        let root = try shortTempDir("pi")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = InMemorySecretStore()
+        let bridge = HostLaunchBridge()
+        let (cliEngine, binding) = try await makeEngine(mode: .byoOpenRouter, dir: root, store: store, bridge: bridge)
+        let stepServer = StepDataServerFixture()
+        let occ = stepId()
+        let scope = RoutineAuthority(
+            origin: binding.origin, service: NostrKeys.npub(publicKeyHex: String(repeating: "d", count: 64))!,
+            workspace: binding.workspaceId, app: binding.appNpub, channel: stepId(),
+            owner: binding.trustedAuthors[0], executor: cliEngine.identity.npub,
+            installation: String(repeating: "e", count: 64), suite: RoutineMachine.suite,
+            fingerprint: String(repeating: "f", count: 64), routine: stepId(),
+            binding: stepId(), decision: stepId(), edition: stepId(), grant: stepId(),
+            snapshot: String(repeating: "1", count: 64), workspaceDevice: true
+        )
+        let batches = RoutineExpectedData(mode: .fields, fields: [.init(key: "batches", type: .list)], validate: true)
+        let first = try await cliEngine.routineAgent("Extract", inputs: Data("{}".utf8), binding: binding,
+            routineScope: scope, stepKey: "extract", occurrence: occ, expectedData: batches, stepDataClient: stepServer,
+            piStepRunner: { prompt in
+                XCTAssertTrue(prompt.contains("batches"))
+                return try routineAgentResult(Data(#"{"result":"OK","data":{"batches":["one"]}}"#.utf8))
+            })
+        XCTAssertEqual(first.stepDataRef?.revision, 1)
+        XCTAssertEqual(first.data, Data(#"{"batches":["one"]}"#.utf8))
+        let states = await stepServer.attemptStates(occurrence: occ, stepKey: "extract")
+        XCTAssertEqual(states, ["succeeded"])
+    }
+
+    func testPiStructuredAnswerAndRepair() async throws {
         try await exercisePiRepair(deny: false)
         try await exercisePiRepair(deny: true)
     }
 
     private func exercisePiRepair(deny: Bool) async throws {
-        guard FileManager.default.isExecutableFile(atPath: NSHomeDirectory() + "/.local/bin/ambulando") else {
-            throw XCTSkip("Requires installed Ambulando CLI")
-        }
         let root = try shortTempDir("pi")
-        guard PiDurablePaths.locateDefault(hostPrivateRoot: root) != nil else {
-            try? FileManager.default.removeItem(at: root)
-            throw XCTSkip("Requires Pi runtime")
-        }
         defer { try? FileManager.default.removeItem(at: root) }
         let store = InMemorySecretStore()
         let bridge = HostLaunchBridge()
@@ -425,7 +448,11 @@ final class RoutineStepDataTests: XCTestCase {
         let server = try LocalHTTPTestServer { req in
             if req.pathAndQuery == "/chat/completions" {
                 let initial = calls.increment() == 1
-                let args = initial ? #"{"answer":"First answer","data":{"confidence":150}}"# : #"{"data":{"confidence":75}}"#
+                if initial {
+                    let text = #"{"result":"First answer","data":{"confidence":150}}"#
+                    return RoutineSandboxTests.finalTurn(text)
+                }
+                let args = #"{"data":{"confidence":75}}"#
                 let call = ["type": "function", "function": ["name": deny && !initial ? "bash" : "save_step_data", "arguments": args]] as RoutineObject
                 return .json(200, ["choices": [["finish_reason": "tool_calls", "message": ["tool_calls": [call]]]]])
             }
@@ -451,6 +478,7 @@ final class RoutineStepDataTests: XCTestCase {
             binding: stepId(), decision: stepId(), edition: stepId(), grant: stepId(),
             snapshot: String(repeating: "1", count: 64), workspaceDevice: true
         )
+        guard PiDurablePaths.locateDefault(hostPrivateRoot: root) != nil else { throw XCTSkip("Requires Pi runtime") }
         do {
             let result = try await cliEngine.routineAgent("Extract", inputs: Data("{}".utf8), binding: binding,
                 routineScope: scope, stepKey: "score", occurrence: occ, expectedData: expected, stepDataClient: stepServer)
@@ -964,17 +992,11 @@ final class RoutineStepDataTests: XCTestCase {
             XCTAssertEqual(preserved.revision, 2)
         }
 
-        // Non-CLI provider (byoOpenRouter) fails closed on expected_data
-        let (piEngine, piBinding) = try await makeEngine(mode: .byoOpenRouter, dir: root, store: store, bridge: bridge)
-        do {
-            _ = try await piEngine.routineAgent(
-                "Extract", inputs: Data("{}".utf8), binding: piBinding,
-                stepKey: "extract", expectedData: expected
-            )
-            XCTFail("Expected cli_unavailable for non-CLI provider with expected_data")
-        } catch let failure as RoutineStepFailure {
-            XCTAssertEqual(failure.code, "cli_unavailable")
-        }
+        let batches = RoutineExpectedData(mode: .fields, fields: [.init(key: "batches", type: .list)], validate: true)
+        XCTAssertTrue(try batches.responsePrompt("Extract").contains("batches"))
+        let reply = try routineAgentResult(Data(#"{"result":"OK","data":{"batches":["one"]}}"#.utf8))
+        XCTAssertEqual(try batches.checked(reply, step: "extract").data, reply.data)
+        XCTAssertThrowsError(try expected.checked(reply, step: "extract"))
     }
 }
 
