@@ -42,7 +42,37 @@ private final class RoutineTransport: URLProtocol, @unchecked Sendable {
             XCTAssertTrue(NostrSerialization.verify(event))
             XCTAssertTrue(event.tags.contains(["u", url.absoluteString]))
             var response: RoutineObject
-            if url.path.hasSuffix("/encryption/state") {
+            if url.path.hasSuffix("/sync-encryption") {
+                response = ["enabled": false]
+            } else if url.path.hasSuffix("/messages") {
+                XCTAssertEqual(url.path, "/api/v4/flightdeck-pg/workspaces/\(workspace)/channels/\(channel)/messages")
+                var bytes = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count <= 0 { break }
+                        bytes.append(contentsOf: buffer.prefix(count))
+                    }
+                }
+                XCTAssertTrue(event.tags.contains(["payload", SHA256Hex.of(bytes)]))
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? RoutineObject)
+                let run = try XCTUnwrap(body["routine_run"] as? [String: String])
+                XCTAssertEqual(body["client_request_id"] as? String, run["run_id"])
+                XCTAssertEqual(body["create_thread"] as? Bool, true)
+                let signature = try XCTUnwrap(body["message_signature"] as? RoutineObject)
+                let signed = try JSONDecoder().decode(NostrEvent.self,
+                    from: JSONSerialization.data(withJSONObject: XCTUnwrap(signature["nostr_event"])))
+                XCTAssertTrue(NostrSerialization.verify(signed))
+                XCTAssertEqual(signed.pubkey, event.pubkey)
+                XCTAssertEqual(signed.content, body["body"] as? String)
+                XCTAssertEqual(signed.content.utf8.count, 100000)
+                XCTAssertTrue(signed.tags.contains(["run_id", try XCTUnwrap(run["run_id"])]))
+                XCTAssertFalse(signed.tags.contains { $0.first == "thread_id" })
+                response = ["message": ["id": prior]]
+            } else if url.path.hasSuffix("/encryption/state") {
                 response = [
                     "workspace_id": workspace, "mode": url.host == "encrypted.invalid" ? "e1" : "standard",
                 ]
@@ -659,6 +689,13 @@ private actor LedgerFixture {
          "version_id": scope.edition, "grant_id": scope.grant, "payload_sha256": scope.snapshot]
     }
 
+    func publish(_ chat: RoutineChat) throws -> String {
+        XCTAssertEqual(chat.run["run_id"], occurrence)
+        XCTAssertEqual(chat.body, (stored?["delivery"] as? RoutineObject)?["body"] as? String)
+        XCTAssertTrue(messages.insert(occurrence).inserted, "Lost acknowledgement must not duplicate a post")
+        throw URLError(.networkConnectionLost)
+    }
+
     func query(_ action: LedgerQuery) throws -> Data {
         let (url, body) = try action.request(scope)
         XCTAssertEqual(url.host, "fixture.invalid")
@@ -680,15 +717,13 @@ private actor LedgerFixture {
             }
             value = ["head": ["id": completion ?? claim ?? assignment, "intent": intent,
                 "expires_at": ISO8601DateFormatter().string(from: expiry)] as RoutineObject]
-        case .deliver(let requested):
+        case .prepareChat(let requested):
             XCTAssertEqual(requested, occurrence)
-            XCTAssertEqual(request["action"] as? String, "deliver")
+            XCTAssertEqual(request["action"] as? String, "prepare_chat")
             XCTAssertNotNil(completion)
             XCTAssertNotNil(stored?["delivery"])
             deliveries += 1
-            messages.insert(requested)
-            if deliveries == 1 { throw URLError(.networkConnectionLost) }
-            value = ["message_id": occurrence]
+            value = messages.contains(requested) ? ["message_id": occurrence] : ["message_id": NSNull()]
         case .admit(let trigger, _, _, _):
             XCTAssertTrue(url.path.hasSuffix("/execution/admission"))
             var row = request
@@ -820,7 +855,7 @@ extension RoutineEngineTests {
                       permissions: [], inputs: ["text":"ask.data"],
                       functionSource: #"{"input":"text","label":"Answer","operation":"uppercase"}"#)
             ])
-        spec.manualTriggerExtra = ["post_to_chat": .bool(true)]
+        spec.manualTriggerExtra = ["post_to_chat": .bool(false)]
         spec.schedule = RoutineSchedule(timezone: "UTC", weekdays: [1,2,3,4,5,6,7], hour: 8, minute: 0)
         let plan = try RoutinePlan(spec, channel: channel, agent: npub(4), proposed: true)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
@@ -838,6 +873,12 @@ extension RoutineEngineTests {
             edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id(), workspaceDevice: true)
         _ = try request.graph()
         let scope = request.scope
+        var posting = spec
+        posting.manualTriggerExtra = ["post_to_chat": .bool(true)]
+        let invalidPlan = try RoutinePlan(posting, channel: channel, agent: npub(4), proposed: true)
+        var scheduledPost = request
+        scheduledPost.trigger = "schedule"
+        XCTAssertThrowsError(try RoutineDelivery(scheduledPost, plan: invalidPlan))
         let slot = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-14T08:00:00Z"))
         let entry = HostSchedule(request: request, cursor: slot.addingTimeInterval(-60))
         let key = try entry.key
@@ -912,8 +953,9 @@ extension RoutineEngineTests {
         let terminal = try XCTUnwrap(receipt["result"] as? RoutineObject)
         let steps = try XCTUnwrap(terminal["steps"] as? RoutineObject)
         let function = try XCTUnwrap(steps["choose"] as? RoutineObject)
-        XCTAssertEqual((terminal["delivery"] as? RoutineObject)?["body"] as? String, function["result"] as? String)
-        XCTAssertEqual(terminal["post_to_chat"] as? Bool, true)
+        XCTAssertNotNil(function["result"])
+        XCTAssertNil(terminal["delivery"])
+        XCTAssertEqual(terminal["post_to_chat"] as? Bool, false)
         let claims = await server.claims
         XCTAssertEqual(claims, 1)
         XCTAssertThrowsError(try routineAgentResult(Data(#"{"result":"x","data":null,"files":[]}"#.utf8)))
@@ -1419,6 +1461,31 @@ extension RoutineEngineTests {
         try await verifyDeliveryRecovery(fixture: nil)
     }
 
+    func testRoutinePostsFinalAgentSignatureThroughChat() async throws {
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore())
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RoutineTransport.self]
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        let client = NStackAgentClient(identity: identity, urlSession: session)
+        let plan = try RoutinePlan(branchJoinDraft(), channel: channel, agent: npub(4), proposed: true)
+        let scope = try makeScope(plan, direct: true)
+        let binding = WorkspaceEnrollmentBinding(origin: scope.origin, workspaceId: workspace,
+            appNpub: scope.app, agentNpub: identity.npub, trustedAuthors: [scope.owner])
+        let answer = String(repeating: "x", count: 100000)
+        let destination = id()
+        var result: RoutineObject = ["state": "succeeded", "post_to_chat": true, "output_step_id": "final",
+            "scope_id": destination, "delivery": ["scope_id": destination, "body": answer],
+            "steps": ["final": ["agent": identity.npub, "result": answer, "state": "succeeded"]]]
+        let chat = try RoutineChat(scope: scope, occurrence: id(), result: result)
+        let message = try await client.postRoutineChat(chat, binding: binding) { true }
+        XCTAssertEqual(message, prior)
+        result["delivery"] = ["scope_id": destination, "body": "changed"]
+        XCTAssertThrowsError(try RoutineChat(scope: scope, occurrence: id(), result: result))
+        result["state"] = "failed"
+        XCTAssertThrowsError(try RoutineChat(scope: scope, occurrence: id(), result: result))
+    }
+
     func testLongPostRetryWithoutRepeatingAgent() async throws {
         try await verifyDeliveryRecovery(fixture: String(repeating: "x", count: 17353))
         try await verifyDeliveryRecovery(fixture: String(repeating: "x", count: 100000))
@@ -1500,6 +1567,9 @@ extension RoutineEngineTests {
                 consent: { consent }, currentHead: { head })
             _ = try machine.request(.transition(auth), scope: scope)
             return try await server.send(consent, head, inline)
+        }, publishChat: { chat in
+            XCTAssertEqual(chat.author, engine.identity.npub)
+            return try await server.publish(chat)
         })
         let driver = LedgerRoutineDriver(ledger: ledger, authority: { request.review }) { step, _, data, occurrence, admittedScope in
             XCTAssertEqual(admittedScope, scopeID)
@@ -1606,7 +1676,8 @@ extension RoutineEngineTests {
             let server = LedgerFixture(scope, scopeID: scopeID)
             await server.simulateLongRun()
             let ledger = RoutineLedger(scope: scope, executorID: server.executor,
-                query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) })
+                query: { try await server.query($0) }, transition: { try await server.send($0, $1, $2) },
+                publishChat: { try await server.publish($0) })
             let reviewer = Fixture(scope: scope)
             let driver = LedgerRoutineDriver(ledger: ledger, authority: { try await reviewer.review() }) { _, _, _, _, _ in
                 return RoutineResult(result: "Saved answer")

@@ -40,6 +40,12 @@ struct RoutineDelivery: Sendable {
         guard output.map(leaves.contains) ?? !enabled else {
             throw RoutineLaunchFailure(message: "Choose a final output step in Edit Routine before posting to chat.")
         }
+        if enabled {
+            guard let step = plan.order.first(where: { $0.key == output }),
+                  step.action == nil, step.functionSource == nil, step.provider == nil else {
+                throw RoutineLaunchFailure(message: "Choose a local agent as the final output step to post to chat.")
+            }
+        }
     }
 
     // The execution service recomputes this from the signed output step.
@@ -64,6 +70,35 @@ struct RoutineDelivery: Sendable {
     }
 }
 
+struct RoutineChat: Sendable {
+    let author: String
+    let body: String
+    let run: [String: String]
+
+    init(scope: RoutineAuthority, occurrence: String, result: RoutineObject) throws {
+        guard result["state"] as? String == "succeeded", result["post_to_chat"] as? Bool == true,
+              let key = result["output_step_id"] as? String,
+              let steps = result["steps"] as? RoutineObject, let step = steps[key] as? RoutineObject,
+              step["state"] as? String == "succeeded",
+              let agent = step["agent"] as? String, NostrKeys.isValidNpub(agent),
+              let text = step["result"] as? String,
+              let delivery = result["delivery"] as? RoutineObject,
+              let destination = result["scope_id"] as? String, isLowercaseUUID(destination),
+              destination == delivery["scope_id"] as? String,
+              let value = delivery["body"] as? String, !value.isEmpty,
+              value.utf8.elementsEqual(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8),
+              value.utf8.count <= RoutineDelivery.postBytes,
+              !(step["details_omitted"] as? Bool == true && value.utf8.count >= RoutineDelivery.postBytes - 3
+                && value.hasSuffix("… (See Run for the full result.)"))
+        else { throw RoutineError.invalidResult }
+        author = agent
+        body = value
+        run = ["app_npub": scope.app, "workspace_id": scope.workspace, "scope_id": destination,
+               "channel_id": scope.channel, "routine_id": scope.routine, "version_id": scope.edition,
+               "run_id": occurrence]
+    }
+}
+
 /// This envelope lives only in the encrypted host outbox. Old entries with
 /// just a digest can only deliver an already verified completion.
 struct PendingDelivery: Codable, Sendable, Equatable {
@@ -74,7 +109,7 @@ struct PendingDelivery: Codable, Sendable, Equatable {
     var previous: String?
     var post: Bool?
 
-    enum Confirmation { case verified, savedLocally }
+    enum Confirmation { case verified(RoutineObject), savedLocally }
 
     func confirm(_ ledger: RoutineLedger, initial: Bool, canComplete: Bool) async throws -> Confirmation {
         guard ledger.scope == scope else { throw RoutineError.unsupportedAuthority }
@@ -136,12 +171,18 @@ struct PendingDelivery: Codable, Sendable, Equatable {
               let result = receipt["result"] as? RoutineObject, (result["delivery"] is RoutineObject) == (post ?? true),
               SHA256Hex.of(Data(try routineJSON(result).utf8)) == digest else { throw RoutineError.writeUnconfirmed }
         try scope.checkPins(intent)
-        return .verified
+        return .verified(result)
     }
 
-    @discardableResult func deliver(_ ledger: RoutineLedger) async throws -> String {
+    @discardableResult func deliver(_ ledger: RoutineLedger, result: RoutineObject) async throws -> String {
         guard ledger.scope == scope, post != false else { throw RoutineError.unsupportedAuthority }
-        guard let id = try await ledger.read(.deliver(occurrence))["message_id"] as? String, isLowercaseUUID(id)
+        let prepared = try await ledger.read(.prepareChat(occurrence))
+        if let id = prepared["message_id"] as? String, isLowercaseUUID(id) { return id }
+        guard prepared["message_id"] is NSNull, let publish = ledger.publishChat else {
+            throw RoutineError.writeUnconfirmed
+        }
+        let id = try await publish(RoutineChat(scope: scope, occurrence: occurrence, result: result))
+        guard isLowercaseUUID(id)
         else { throw RoutineError.writeUnconfirmed }
         return id
     }
@@ -189,10 +230,11 @@ actor DeliveryOutbox {
                 try AttemptJournal(directory: answers.directory).reconcile(item.occurrence, status: status)
             }
         }
-        if try await item.confirm(ledger, initial: initial, canComplete: canComplete) == .savedLocally {
+        switch try await item.confirm(ledger, initial: initial, canComplete: canComplete) {
+        case .savedLocally:
             guard answers != nil else { throw RoutineError.writeUnconfirmed }
             try record(.savedLocally)
-        } else if item.post != false {
+        case .verified(let result) where item.post != false:
             if !initial, answers != nil, try await ledger.superseded() {
                 // Delivery requires the original assignment even when completion succeeded.
                 try record(.deliveryStopped)
@@ -210,7 +252,7 @@ actor DeliveryOutbox {
                 try store.upsert(service: service, account: account, data: JSONEncoder().encode(items))
             }
             do {
-                let message = try await item.deliver(ledger)
+                let message = try await item.deliver(ledger, result: result)
                 // Losing a local shortcut must never replay an accepted delivery.
                 try? answers?.recordMessage(message, occurrence: item.occurrence)
             }
@@ -219,7 +261,7 @@ actor DeliveryOutbox {
                 throw error
             }
             try answers?.mark(item.occurrence, .posted)
-        } else {
+        case .verified:
             try record(.privateResult)
         }
         try remove(item, store: store)

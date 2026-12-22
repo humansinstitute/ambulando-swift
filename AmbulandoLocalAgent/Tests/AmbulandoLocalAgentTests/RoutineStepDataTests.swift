@@ -233,7 +233,7 @@ private actor TwoAgentLedgerServer {
                 receipt["result"] = storedSummary
             }
             reply = receipt
-        case .deliver:
+        case .prepareChat:
             reply = ["message_id": stepId()]
         }
         return Data(try routineJSON(reply).utf8)

@@ -7,7 +7,7 @@ protocol LedgerAdmission: ManualRoutineDriver {
 /// The executor can only inspect its pinned ledger or request admission.
 /// Assignment, enrolment and device proofs never use this signing path.
 enum LedgerQuery: Sendable {
-    case inspect, binding, pending, read(String), deliver(String)
+    case inspect, binding, pending, read(String), prepareChat(String)
     case admit(trigger: String, source: String, inputs: Data, post: Bool? = nil)
 
     func request(_ scope: RoutineAuthority) throws -> (URL, Data) {
@@ -32,10 +32,10 @@ enum LedgerQuery: Sendable {
             url.appendPathComponent("admission")
             fields["action"] = "read"
             fields["occurrence_id"] = id
-        case .deliver(let id):
+        case .prepareChat(let id):
             guard isLowercaseUUID(id) else { throw RoutineError.invalidDefinition }
             url.appendPathComponent("admission")
-            fields["action"] = "deliver"
+            fields["action"] = "prepare_chat"
             fields["occurrence_id"] = id
         case let .admit(trigger, source, inputs, post):
             if let post { fields["post_to_chat"] = post }
@@ -97,6 +97,7 @@ struct RoutineLedger: Sendable {
     let query: @Sendable (LedgerQuery) async throws -> Data
     let transition: @Sendable (RoutineConsent, RoutineAuthority.Head, Data?) async throws -> Data
 
+    var publishChat: (@Sendable (RoutineChat) async throws -> String)?
     var requestedOccurrence: String?
     var validateReplay: (@Sendable () async throws -> Void)?
 
@@ -518,6 +519,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         }
         guard inline.count <= RoutineDelivery.maximumResultBytes(for: fields) else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
+        let shouldPost = delivery?.enabled == true && fields["state"] as? String == "succeeded"
         let item = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest)
         if fields["state"] as? String == "succeeded", let store, let answers, let delivery {
             let pending = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest,
@@ -531,7 +533,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
         }
         _ = try await ledger.head()
         let consent = RoutineConsent(scope: scope, operation: .complete(resultSHA256: digest), occurrence: occurrence)
-        if delivery?.enabled == true {
+        if shouldPost {
             guard let store else { throw RoutineError.writeUnconfirmed }
             try await DeliveryOutbox.shared.enqueue(item, store: store)
         }
@@ -545,7 +547,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
               let stored = receipt["result"] as? RoutineObject, Data(try routineJSON(stored).utf8) == inline
         else { throw RoutineError.writeUnconfirmed }
         try scope.checkPins(intent)
-        if delivery?.enabled == true, let store {
+        if shouldPost, let store {
             // A delivery error leaves the encrypted outbox intact. Never replay the run.
             try? await DeliveryOutbox.shared.flush(item, ledger: ledger, store: store)
         }

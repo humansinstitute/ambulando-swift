@@ -493,10 +493,16 @@ public final class LocalAgentIdentity: Sendable {
         channelId: String,
         threadId: String?
     ) throws -> [String: Any] {
+        try chatInstructionSignature(body: body, workspaceId: workspaceId, channelId: channelId,
+                                     threadId: threadId, routine: nil)
+    }
+
+    func chatInstructionSignature(body: String, workspaceId: String, channelId: String,
+                                  threadId: String?, routine: RoutineChat?) throws -> [String: Any] {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isLowercaseUUID(workspaceId), isLowercaseUUID(channelId),
               threadId == nil || isLowercaseUUID(threadId!),
-              !trimmed.isEmpty, trimmed.utf8.count <= 64_000 else {
+              !trimmed.isEmpty, trimmed.utf8.count <= (routine == nil ? 64_000 : RoutineDelivery.postBytes) else {
             throw LocalAgentError.message("Chat instruction signer denied route or body.")
         }
         let hash = SHA256Hex.of(trimmed)
@@ -507,6 +513,16 @@ public final class LocalAgentIdentity: Sendable {
             ["channel_id", channelId],
         ]
         if let threadId { tags.append(["thread_id", threadId]) }
+        if let routine {
+            guard threadId == nil, routine.author == npub, routine.body.utf8.elementsEqual(trimmed.utf8),
+                  routine.run["workspace_id"] == workspaceId, routine.run["channel_id"] == channelId
+            else { throw RoutineError.unsupportedAuthority }
+            for name in ["scope_id", "routine_id", "version_id", "run_id"] {
+                guard let value = routine.run[name], isLowercaseUUID(value) else { throw RoutineError.invalidResult }
+                tags.append([name, value])
+            }
+            tags.append(["mentions_sha256", SHA256Hex.of("[]")])
+        }
         let event = try withSecretScalar { scalar in
             try NostrSerialization.sign(template: NostrEventTemplate(kind: 33358, tags: tags, content: trimmed), secretScalar: scalar)
         }

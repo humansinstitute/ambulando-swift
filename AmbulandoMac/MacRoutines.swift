@@ -86,7 +86,7 @@ private struct LocalRoutineOutput: View {
       }
       if let rawResult, let body = try? CoreJSON.parse(Data(rawResult.utf8))["delivery"]?["body"]?.text,
          body.utf8.count >= 99_997, body.hasSuffix("… (See Run for the full result.)") {
-        Text("The reply exceeds the chat size limit. Only an excerpt can be posted. The full answer is saved on the execution Mac.")
+        Text("The reply exceeds the chat size limit. The agent can only post the complete reply. The full answer is saved on the execution Mac.")
           .foregroundStyle(.orange)
       }
       switch sync {

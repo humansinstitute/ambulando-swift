@@ -757,6 +757,11 @@ public struct RoutineDefinition: Equatable, Sendable {
     }
 
     var seenKeys = Set<String>()
+    if postScheduledResults && !steps.contains(where: {
+      $0.stepKey == finalAnswerStep && $0.kind == "agent" && $0.extraConfig["provider"] == nil
+    }) {
+      err("output.agent", "Choose a local agent as the final output step to post to chat.")
+    }
     let allKeys = Set(steps.map(\.stepKey))
     let indexByKey = Dictionary(steps.enumerated().map { ($0.element.stepKey, $0.offset) }, uniquingKeysWith: { a, _ in a })
 

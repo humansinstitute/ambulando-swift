@@ -684,6 +684,26 @@ public actor NStackAgentClient {
     }
 
     /// Sends a signed same-thread chat reply using `client_request_id` idempotency + kind 33358 instruction signature.
+    func postRoutineChat(_ chat: RoutineChat, binding: WorkspaceEnrollmentBinding,
+                         current: @Sendable () throws -> Bool) async throws -> String {
+        // Routine admission is standard-only. Never send a plaintext result after a protection change.
+        guard identity.npub == chat.author, binding.agentNpub == chat.author,
+              chat.run["workspace_id"] == binding.workspaceId, chat.run["app_npub"] == binding.appNpub,
+              let channel = chat.run["channel_id"], let occurrence = chat.run["run_id"],
+              try current(), try await agentKeys(binding) == nil, try current()
+        else { throw RoutineError.unsupportedAuthority }
+        let signature = try identity.chatInstructionSignature(body: chat.body, workspaceId: binding.workspaceId,
+                                                              channelId: channel, threadId: nil, routine: chat)
+        let data = try await executeJSON(binding: binding, method: "POST",
+            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channel)/messages",
+            bodyObject: ["body": chat.body, "create_thread": true, "client_request_id": occurrence,
+                         "message_signature": signature, "routine_run": chat.run])
+        guard let response = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
+              let message = response["message"] as? RoutineObject, let id = message["id"] as? String,
+              isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
+        return id
+    }
+
     public func sendChatReply(
         binding: WorkspaceEnrollmentBinding,
         channelId: String,
