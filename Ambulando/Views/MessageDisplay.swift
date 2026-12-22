@@ -9,6 +9,7 @@ struct MessageDisplay: Sendable {
     /// nil for plain text (no Markdown, mentions or links): rendered as verbatim `Text`, which skips Markdown parsing
     /// and attributed-string resolution, the dominant per-row cost when a channel opens.
     let blocks: [RenderBlock]?
+    let preview: [RenderBlock]?
     let time: String
     let attachments: [MessageAttachment]
     let routineRun: RoutineRunLink?
@@ -57,7 +58,8 @@ final class MessageDisplayCache: @unchecked Sendable {
         for item in all where (item.sizeBytes ?? 0) > (8 << 20) && !attachments.contains(where: { $0.storageObjectId == item.storageObjectId }) {
             attachments.append(item)
         }
-        return MessageDisplay(blocks: MessageText.blocks(m.body), time: ChatTime.label(m.createdAt), attachments: attachments, routineRun: RoutineRunLink(m))
+        let blocks = MessageText.blocks(m.body)
+        return MessageDisplay(blocks: blocks, preview: MessagePreview.make(blocks, plain: m.body), time: ChatTime.label(m.createdAt), attachments: attachments, routineRun: RoutineRunLink(m))
     }
 }
 
@@ -79,5 +81,50 @@ enum MessageText {
         let made = blocks(body)
         memo.setObject(Entry(made), forKey: body as NSString)
         return made
+    }
+}
+
+/// Estimate wrapping once per message revision. Keep tables, lists and code intact.
+enum MessagePreview {
+    static func make(_ blocks: [RenderBlock]?, plain: String) -> [RenderBlock]? {
+        #if os(macOS)
+        let width = 84
+        #else
+        let width = 44
+        #endif
+        if blocks == nil && plain.utf8.count < 21 { return nil }
+        let source = blocks ?? [.paragraph(runs: [InlineRun(text: plain)])]
+        var remaining = 20 * width
+        var preview = [RenderBlock]()
+        for block in source {
+            switch block {
+            case .paragraph(let runs), .heading(_, let runs):
+                var visible = [InlineRun]()
+                for var run in runs {
+                    var end = run.text.startIndex
+                    while end < run.text.endIndex && remaining > 0 {
+                        remaining -= run.text[end].isNewline ? width : 1
+                        run.text.formIndex(after: &end)
+                    }
+                    if end != run.text.endIndex {
+                        if !preview.isEmpty { return preview }
+                        run.text = String(run.text[..<end])
+                        visible.append(run)
+                        return [.paragraph(runs: visible)]
+                    }
+                    visible.append(run)
+                }
+                remaining -= width
+            case .list(_, _, let items): remaining -= items.count * width
+            case .code(_, let text): remaining -= (text.prefix(2000).filter(\.isNewline).count + 1) * width
+            case .table(let rows): remaining -= rows.count * width
+            case .quote(let children): remaining -= children.count * width
+            default: remaining -= width
+            }
+            if remaining < 0 && !preview.isEmpty { return preview }
+            preview.append(block)
+            if remaining <= 0 { break }
+        }
+        return preview.count < source.count ? preview : nil
     }
 }

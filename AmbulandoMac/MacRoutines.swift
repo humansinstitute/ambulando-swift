@@ -84,6 +84,11 @@ private struct LocalRoutineOutput: View {
       if let rawResult, let notice = try? CoreJSON.parse(Data(rawResult.utf8))["local_output"]?.text {
         Text(verbatim: notice).font(.callout)
       }
+      if let rawResult, let body = try? CoreJSON.parse(Data(rawResult.utf8))["delivery"]?["body"]?.text,
+         body.utf8.count >= 99_997, body.hasSuffix("… (See Run for the full result.)") {
+        Text("The reply exceeds the chat size limit. Only an excerpt can be posted. The full answer is saved on the execution Mac.")
+          .foregroundStyle(.orange)
+      }
       switch sync {
       case .savedLocally:
         Text("Saved locally · Sync stopped. The assignment or signer is unavailable. No channel post confirmed.")

@@ -1397,7 +1397,7 @@ extension RoutineEngineTests {
 
     func testRoutineChatBodyMatchesExecutionService() {
         let suffix = "… (See Run for the full result.)"
-        let prefix = String(repeating: "x", count: 8000 - suffix.utf8.count - 2)
+        let prefix = String(repeating: "x", count: 100_000 - suffix.utf8.count - 2)
         XCTAssertEqual(RoutineDelivery.chatBody("\u{FEFF} " + prefix + "👋" + String(repeating: "z", count: 9400)), prefix + suffix)
         XCTAssertEqual(RoutineDelivery.chatBody("  reply\n"), "reply")
         XCTAssertEqual(RoutineDelivery.chatBody("  "), "Routine completed without text output.")
@@ -1410,6 +1410,7 @@ extension RoutineEngineTests {
 
     func testLongPostRetryWithoutRepeatingAgent() async throws {
         try await verifyDeliveryRecovery(fixture: String(repeating: "x", count: 17353))
+        try await verifyDeliveryRecovery(fixture: String(repeating: "x", count: 100000))
     }
 
     private func verifyDeliveryRecovery(fixture: String?) async throws {
@@ -1473,7 +1474,7 @@ extension RoutineEngineTests {
         launch.outputStepID = nil
         let request = launch
         let delivery = try RoutineDelivery(request, plan: plan)
-        XCTAssertLessThanOrEqual(try delivery.message(result: String(repeating: "👋", count: 3000), failed: false)["body"]!.utf8.count, 8000)
+        XCTAssertEqual(try delivery.message(result: String(repeating: "👋", count: 3000), failed: false)["body"]!.utf8.count, 12000)
         XCTAssertFalse(try delivery.message(result: "private", failed: true)["body"]!.contains("private"))
         XCTAssertFalse(try delivery.message(result: " ", failed: false)["body"]!.isEmpty)
         let journal = try AttemptJournal(root: root, scope: scope)
@@ -1503,6 +1504,7 @@ extension RoutineEngineTests {
                 localDevice: device).run(edition: request.edition, occurrence: request.source, inputs: request.inputs)
         }
         let expected = fixture ?? "Fixture final turn"
+        XCTAssertEqual(RoutineDelivery.chatBody(expected), expected)
         XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: result)["final"], expected)
         let reopened = try AttemptJournal(root: root, scope: scope)
         XCTAssertEqual(try reopened.list().first?.state, "completed")

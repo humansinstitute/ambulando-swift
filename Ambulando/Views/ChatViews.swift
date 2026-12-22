@@ -818,6 +818,7 @@ struct PostRow: View, Equatable {
 }
 
 struct MessageRow: View {
+    @State private var expandedMessage: MessageDisplayCache.Record?
     @Environment(AppModel.self) private var model
     let message: MessageRecord
     let people: PeopleDirectory
@@ -895,7 +896,22 @@ struct MessageRow: View {
             if let bodyOverride {
                 if !bodyOverride.isEmpty { MessageBody(text: bodyOverride, muted: true) }
             } else if !message.body.isEmpty {
-                if let blocks = display.blocks { RichBlocksView(blocks: blocks, workspace: workspace) } else { MessageBody(plain: message.body) }
+                let key = MessageDisplayCache.Record(workspace: message.workspaceId, id: message.id)
+                let expanded = expandedMessage == key
+                if let preview = display.preview, !expanded {
+                    RichBlocksView(blocks: preview, workspace: workspace)
+                } else if let blocks = display.blocks {
+                    RichBlocksView(blocks: blocks, workspace: workspace)
+                } else {
+                    MessageBody(plain: message.body)
+                }
+                if display.preview != nil {
+                    Button(expanded ? "See less" : "See more…") {
+                        expandedMessage = expanded ? nil : key
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("message.toggleFullBody")
+                }
             }
             if let workspace {
                 ForEach(display.attachments, id: \.storageObjectId) { attachment in

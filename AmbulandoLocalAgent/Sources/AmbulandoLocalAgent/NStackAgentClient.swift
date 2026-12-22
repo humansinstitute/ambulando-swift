@@ -694,6 +694,9 @@ public actor NStackAgentClient {
         originNotificationId: String?
     ) async throws {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count <= RoutineDelivery.postBytes else {
+            throw LocalAgentError.message("Reply exceeds the 100,000-byte chat limit. Share the complete answer as a text attachment.")
+        }
         let sealed = try await sealReply(binding, body: trimmed, parent: channelId, id: deliveryId, type: "message")
         let signature = try identity.chatInstructionSignature(
             body: sealed?.signedBody ?? trimmed,

@@ -1,7 +1,8 @@
 import Foundation
 
 struct RoutineDelivery: Sendable {
-    static let postBytes = 8000
+    static let postBytes = 100_000
+    static let maximumResultBytes = 1_310_720
     var scopeID: String?
     let enabled: Bool
     let output: String?
