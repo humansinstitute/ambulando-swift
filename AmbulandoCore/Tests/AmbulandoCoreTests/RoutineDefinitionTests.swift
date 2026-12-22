@@ -145,7 +145,14 @@ final class RoutineDefinitionTests: XCTestCase {
     unsupported.steps[0].kind = "webhook_magic"
     XCTAssertFalse(unsupported.validate().filter { $0.severity == .error }.isEmpty)
 
-    // Agents must be workspace members when membership is known.
+    // A device switch must invalidate every unavailable agent, including optional references.
+    let local = Set(definition.steps.map(\.agentNpub))
+    XCTAssertFalse(definition.validate(allowedAgents: local).contains { $0.id.hasPrefix("step.agent.unknown.") })
+    let remote = local.subtracting([ada.agentNpub])
+    XCTAssertTrue(definition.validate(allowedAgents: remote).contains { $0.id == "step.agent.unknown.ada" })
+    var optional = definition
+    optional.steps[0].kind = "function"
+    XCTAssertTrue(optional.validate(allowedAgents: []).contains { $0.id == "step.agent.unknown.socrates" })
     XCTAssertFalse(definition.validate(allowedAgents: []).filter { $0.severity == .error }.isEmpty)
   }
 

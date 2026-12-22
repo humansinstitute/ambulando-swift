@@ -12,7 +12,12 @@ struct MacRoutineBuilder: View {
   @Environment(\.dismiss) private var dismiss
 
   @State private var draft: RoutineDefinition
-  @State private var agents: [MemberRecord] = []
+  @State private var inventory: [MemberRecord] = []
+  @State private var inventoryDevice = ""
+  private var agents: [MemberRecord] {
+    inventoryDevice == draft.assignedDeviceId && activeDevices.contains(where: { $0.id == inventoryDevice })
+      ? inventory : []
+  }
   @State private var localDevice = ""
   @State private var ready = false
   @State private var saving = false
@@ -40,13 +45,38 @@ struct MacRoutineBuilder: View {
     devices.filter { !$0.revoked }
   }
 
+  private func availableAgents(on device: String) async -> [MemberRecord] {
+    guard model.fixture == nil, !device.isEmpty, let store = model.store,
+      let fingerprint = await AgentRoutineSetup.fingerprint(),
+      activeDevices.contains(where: { $0.id == device && $0.fingerprint == fingerprint }),
+      let descriptor = MacLocalAgentBridge.loadDescriptor()
+    else { return [] }
+    let host = LocalAgentHostClient(descriptor: descriptor)
+    guard let rows = try? await host.agents() else { return [] }
+    var allowed = Set<String>()
+    for (npub, matches) in Dictionary(grouping: rows, by: \.agentNpub) {
+      guard !Task.isCancelled else { return [] }
+      guard matches.count == 1, let row = matches.first, row.desiredState == .enabled,
+        let state = try? await host.scoped(to: row.id).state()
+      else { continue }
+      let bindings = state.bindings.filter {
+        $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspaceId &&
+          $0.appNpub == scope.appNpub && $0.agentNpub == npub && $0.trustedAuthors.contains(scope.signerNpub)
+      }
+      if bindings.count == 1 { allowed.insert(npub) }
+    }
+    return ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? [])
+      .filter { $0.kind == "agent" && allowed.contains($0.npub) }
+      .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+  }
+
   private var agentNames: [String: String] {
     Dictionary(agents.map { ($0.npub, $0.label) }, uniquingKeysWith: { first, _ in first })
   }
 
   private var validationIssues: [RoutineValidationIssue] {
-    let allowedAgents = ready ? Set(agents.map(\.npub)) : nil
-    let enrolled = activeDevices.isEmpty ? nil : Set(activeDevices.map(\.id))
+    let allowedAgents = Set(agents.map(\.npub))
+    let enrolled = Set(activeDevices.map(\.id))
     return draft.validate(enrolledDevices: enrolled, allowedAgents: allowedAgents)
   }
 
@@ -160,22 +190,19 @@ struct MacRoutineBuilder: View {
         if !isEditing && draft.assignedDeviceId.isEmpty { draft.assignedDeviceId = match.id }
       }
     }
+    .task(id: draft.assignedDeviceId) {
+      ready = false
+      inventory = []
+      let device = draft.assignedDeviceId
+      let choices = await availableAgents(on: device)
+      guard !Task.isCancelled, draft.assignedDeviceId == device else { return }
+      inventoryDevice = device
+      inventory = choices
+      ready = true
+    }
     .task {
-      guard let store = model.store else {
-        ready = true
-        return
-      }
-      agents = ((try? await store.reader.members(workspaceId: scope.workspaceId)) ?? [])
-        .filter { $0.kind == "agent" }
-        .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
       selectedScope = allChannels.first { $0.id == draft.channelId }?.scopeId ?? ""
       if !channels.contains(where: { $0.id == draft.channelId }) { draft.channelId = "" }
-      if let defaultAgent = agents.first?.npub {
-        for idx in draft.steps.indices where draft.steps[idx].kind == "agent" && draft.steps[idx].agentNpub.isEmpty {
-          draft.steps[idx].agentNpub = defaultAgent
-        }
-      }
-      ready = true
     }
   }
 
@@ -200,11 +227,11 @@ struct MacRoutineBuilder: View {
         .disabled(saving)
         .accessibilityIdentifier("routine.builder.cancel")
       Button("Save draft") { save(propose: false) }
-        .disabled(saving || !validationErrors.isEmpty)
+        .disabled(saving || !ready || !validationErrors.isEmpty)
         .accessibilityIdentifier("routine.builder.saveDraft")
       Button("Save version") { save(propose: true) }
         .buttonStyle(.borderedProminent)
-        .disabled(saving || !validationErrors.isEmpty)
+        .disabled(saving || !ready || !validationErrors.isEmpty)
         .accessibilityIdentifier("routine.builder.savePropose")
     }
     .padding(.horizontal, 20)
@@ -590,7 +617,7 @@ struct MacRoutineBuilder: View {
                   Text(member.label).tag(member.npub)
                 }
                 if !current.agentNpub.isEmpty && !agents.contains(where: { $0.npub == current.agentNpub }) {
-                  Text(String(current.agentNpub.prefix(16)) + "…").tag(current.agentNpub)
+                  Text("Unavailable · " + String(current.agentNpub.prefix(16)) + "…").tag(current.agentNpub).disabled(true)
                 }
               }
               .labelsHidden()
@@ -608,7 +635,7 @@ struct MacRoutineBuilder: View {
           }
 
           if ready && agents.isEmpty {
-            Text("Add an agent to this workspace first.").font(.caption).foregroundStyle(.orange)
+            Text(localDevice.isEmpty || localDevice != draft.assignedDeviceId ? "Open this Routine on its enrolled Mac to verify agents." : "Enable an agent for this workspace in Agent Host, then reopen the Routine.").font(.caption).foregroundStyle(.orange)
           }
 
           if !otherSteps.isEmpty {
@@ -691,7 +718,7 @@ struct MacRoutineBuilder: View {
           HStack(spacing: 8) {
             if current.finalReplySources.isEmpty {
               Button {
-                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? current.agentNpub
+                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? agents.first?.npub ?? ""
                 draft.addAgentStep(agentNpub: nextAgent, after: [current.stepKey])
               } label: {
                 Label("Add follow-up agent", systemImage: "arrow.turn.down.right")
@@ -700,7 +727,7 @@ struct MacRoutineBuilder: View {
               .accessibilityIdentifier("routine.builder.step.followup." + current.stepKey)
             } else {
               Button {
-                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? current.agentNpub
+                let nextAgent = agents.first(where: { $0.npub != current.agentNpub })?.npub ?? agents.first?.npub ?? ""
                 draft.addAgentStep(agentNpub: nextAgent, after: current.finalReplySources)
               } label: {
                 Label("Add parallel recipient", systemImage: "arrow.triangle.branch")
@@ -837,7 +864,7 @@ struct MacRoutineBuilder: View {
   }
 
   private func addNewAgentStep() {
-    let defaultAgent = agents.first?.npub ?? draft.steps.last?.agentNpub ?? ""
+    let defaultAgent = agents.first?.npub ?? ""
     let previous = draft.steps.last?.stepKey
     draft.addAgentStep(agentNpub: defaultAgent, after: previous.map { [$0] } ?? [])
   }
@@ -1090,6 +1117,14 @@ struct MacRoutineBuilder: View {
     Task {
       defer { saving = false }
       do {
+        let choices = await availableAgents(on: toSave.assignedDeviceId)
+        guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        guard draft == toSave else { saveError = "Draft changed. Save again."; return }
+        inventory = choices
+        guard validationErrors.isEmpty else {
+          saveError = "Check the selected device and its enabled agents before saving."
+          return
+        }
         let receipt = try await runtime.saveRoutine(
           toSave, propose: propose,
           validate: MacRoutineExecution.validator)

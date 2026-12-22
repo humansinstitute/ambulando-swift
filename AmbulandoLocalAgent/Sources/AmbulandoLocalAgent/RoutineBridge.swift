@@ -408,7 +408,7 @@ extension LocalAgentRegistry {
         // agent's own enabled binding for the same workspace/app and trusted owner. A step
         // whose agent is absent, duplicated or unbound fails closed before the run starts.
         var stepEngines = [String: (engine: LocalAgentHostEngine, binding: WorkspaceEnrollmentBinding)]()
-        for step in plan.order where step.functionSource == nil && step.action == nil && step.provider == nil {
+        for step in plan.order where step.functionSource == nil && step.action == nil {
             let agentNpub = plan.effectiveAgent(for: step)
             if stepEngines[agentNpub] != nil { continue }
             if agentNpub == scope.executor { stepEngines[agentNpub] = (engine, binding); continue }

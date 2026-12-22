@@ -743,8 +743,6 @@ public struct RoutineDefinition: Equatable, Sendable {
       if step.kind == "agent" {
         if !NostrKeys.isValidNpub(step.agentNpub) {
           err("step.agent.\(key)", step: key, "Choose an agent for '\(step.title.isEmpty ? key : step.title)'.")
-        } else if let allowedAgents, !allowedAgents.contains(step.agentNpub) {
-          err("step.agent.unknown.\(key)", step: key, "Selected agent for '\(step.title.isEmpty ? key : step.title)' is not in this workspace.")
         }
         let trimmedPrompt = step.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedPrompt.isEmpty {
@@ -756,6 +754,9 @@ public struct RoutineDefinition: Equatable, Sendable {
         err("step.agent.\(key)", step: key, "Step '\(key)' has an invalid agent npub.")
       }
 
+      if !step.agentNpub.isEmpty, let allowedAgents, !allowedAgents.contains(step.agentNpub) {
+        err("step.agent.unknown.\(key)", step: key, "Agent for '\(step.title.isEmpty ? key : step.title)' is unavailable on the selected device.")
+      }
       if Set(step.dependsOn).count != step.dependsOn.count {
         err("step.deps.dup.\(key)", step: key, "Step '\(key)' lists duplicate dependencies.")
       }
