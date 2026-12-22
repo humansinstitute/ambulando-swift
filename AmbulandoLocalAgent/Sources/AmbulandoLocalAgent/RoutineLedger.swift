@@ -503,16 +503,15 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
             let sizes = outputs.mapValues { $0.result.utf8.count + $0.data.count }
             for key in sizes.keys.sorted(by: { sizes[$0]! > sizes[$1]! }) {
                 guard var entry = steps[key] as? RoutineObject else { continue }
-                entry["result"] = nil
+                // A signed delivery must remain derivable from the retained step.
+                // The full answer remains in the local journal.
+                let isPost = key == delivery?.output && delivery?.enabled == true
+                    && fields["state"] as? String == "succeeded"
+                entry["result"] = isPost ? RoutineDelivery.chatBody(outputs[key]?.result) : nil
                 entry["data"] = nil
                 entry["details_omitted"] = true
                 steps[key] = entry
                 fields["steps"] = steps
-                if key == delivery?.output, let delivery, delivery.enabled,
-                   fields["state"] as? String == "succeeded", let result = outputs[key]?.result,
-                   result.utf8.count > RoutineDelivery.postBytes {
-                    fields["delivery"] = try delivery.message(result: notice, failed: false)
-                }
                 inline = Data(try routineJSON(fields).utf8)
                 if inline.count <= 65536 { break }
             }

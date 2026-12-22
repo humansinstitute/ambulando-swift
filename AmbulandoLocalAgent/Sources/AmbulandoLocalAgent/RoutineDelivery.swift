@@ -36,14 +36,24 @@ struct RoutineDelivery: Sendable {
         }
     }
 
+    // The execution service recomputes this from the signed output step.
+    // Match ECMAScript trim and truncate at a UTF-8 scalar boundary.
+    static func chatBody(_ result: String?) -> String {
+        let spaces = CharacterSet(charactersIn:
+            "\t\n\u{B}\u{C}\r \u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}" +
+            "\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}")
+        let text = (result ?? "").trimmingCharacters(in: spaces)
+        if text.isEmpty { return "Routine completed without text output." }
+        guard text.utf8.count > postBytes else { return text }
+        let suffix = "… (See Run for the full result.)"
+        var prefix = Array(text.utf8.prefix(postBytes - suffix.utf8.count))
+        while String(bytes: prefix, encoding: .utf8) == nil { prefix.removeLast() }
+        return String(decoding: prefix, as: UTF8.self) + suffix
+    }
+
     func message(result: String?, failed: Bool) throws -> [String: String] {
         guard enabled, let scopeID, isLowercaseUUID(scopeID) else { throw RoutineError.unsupportedAuthority }
-        var body = failed ? "Routine failed. Open See Run for details." :
-            (result ?? "")
-        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body = "Routine completed without text output." }
-        if body.utf8.count > Self.postBytes {
-            body = "The full reply exceeds the chat post size. Open See Run for the result."
-        }
+        let body = failed ? "Routine failed. Open See Run for details." : Self.chatBody(result)
         return ["scope_id": scopeID, "body": body]
     }
 }
