@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import enum AmbulandoSyncCrypto.NIP44
 import enum AmbulandoSyncCrypto.SyncCipher
 import Foundation
@@ -431,6 +432,14 @@ public final class LocalAgentIdentity: Sendable {
         try withSecretScalar { scalar in
             try NostrSerialization.sign(template: .init(kind: 1, tags: [], content: content,
                 createdAt: Int64(Date().timeIntervalSince1970)), secretScalar: scalar)
+        }
+    }
+
+    func managementReceipt(_ profile: ManagementProfile) throws -> NostrEvent {
+        guard profile.target.agent == publicKeyHex, profile.status != "pending" else { throw ManagementProfile.Failure.invalid }
+        return try withSecretScalar { scalar in
+            try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
+                                                        content: profile.content()), secretScalar: scalar)
         }
     }
 

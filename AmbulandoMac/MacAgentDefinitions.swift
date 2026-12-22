@@ -463,7 +463,7 @@ final class MacAgentDefinitions {
             await self?.ask(edition, settings, workspace: label, scope: scope.id)
         }
         let reconciler = AgentMachineReconciler(workspaceId: workspaceId, ownerActorId: ownerActor, machineBindingId: device.id,
-                                                store: coalescedStore, host: machine, approval: approval)
+                                                store: coalescedStore, host: machine, approval: approval, signedManagement: true)
         var result = make(reconciler, report: (ids, reportedAt))
         result.machine = machine
         return result

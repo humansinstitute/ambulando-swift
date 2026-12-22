@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import Foundation
 
 public struct AccountAgent: Codable, Identifiable, Sendable {
@@ -123,6 +124,7 @@ public actor AgentMailbox {
     private let identity: IdentityService
     private let client: TowerClient
     private let directory: URL
+    private let managementOrigin: String
 
     struct Item: Codable {
         let key, revision, ciphertext, updated_at: String
@@ -144,6 +146,7 @@ public actor AgentMailbox {
         self.owner = owner
         self.identity = identity
         self.namespace = namespace
+        managementOrigin = origin.description
         path = "/api/v4/user/private/" + namespace.rawValue
         client = TowerClient(origin: origin, transport: transport, signer: AccountSigner(identity: identity, owner: owner))
         // Partitioned by origin, namespace and account: v1 and v2 caches and queues never mix.
@@ -305,3 +308,174 @@ public actor OpenRouterRecord {
     }
 }
 #endif
+
+public typealias SignedAgentProfile = ManagementProfile
+
+extension AgentMailbox {
+    public struct ManagementRecord: Sendable {
+        public let value: ManagementProfile
+        public let event: NostrEvent
+    }
+
+    private var managementPath: String { "/api/v4/user/private/" + ManagementProfile.namespace }
+
+    private func managementRecord(_ event: NostrEvent, key: String, revision: String,
+                                  targets: [ManagementProfile.Target]) throws -> ManagementRecord {
+        let controls = key.hasPrefix("r_") || key.hasPrefix("c_")
+        let snapshot = key.hasPrefix("s_") || key.hasPrefix("r_")
+        guard event.created_at > 0, event.created_at <= Int(Date().timeIntervalSince1970) + 60, event.kind == ManagementProfile.kind, event.tags == ManagementProfile.tags,
+              event.content.utf8.count <= 48000, SignatureVerifier.verify(event),
+              let number = UInt64(revision), String(number) == revision else { throw Self.invalid }
+        for target in targets where target.origin == managementOrigin && target.owner == owner && event.pubkey == (snapshot ? target.agent : owner) {
+            let expected = snapshot ? (controls ? "r_" : "s_") + String(SHA256Hex.of(target.host + target.agent).prefix(60))
+                                    : (controls ? "c_" : "p_") + String(SHA256Hex.of(target.agent).prefix(60))
+            if key == expected, let profile = try? ManagementProfile.parse(event.content, target: target,
+                                                                          revision: number, snapshot: snapshot, controls: controls) {
+                return ManagementRecord(value: profile, event: event)
+            }
+        }
+        throw Self.invalid
+    }
+
+    private func openManagement(_ item: Item, targets: [ManagementProfile.Target]) async throws -> ManagementRecord {
+        let plaintext = try await identity.nip44(.decrypt(peer: owner, payload: item.ciphertext), expectedPublicKey: owner)
+        let event = try JSONDecoder().decode(NostrEvent.self, from: Data(plaintext.utf8))
+        return try managementRecord(event, key: item.key, revision: item.revision, targets: targets)
+    }
+
+    private func sealedManagement(_ event: NostrEvent, key: String, revision: UInt64,
+                                  target: ManagementProfile.Target) async throws -> Item {
+        _ = try managementRecord(event, key: key, revision: String(revision), targets: [target])
+        let json = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
+        let ciphertext = try await identity.nip44(.encrypt(peer: owner, plaintext: json), expectedPublicKey: owner)
+        return Item(key: key, revision: String(revision), ciphertext: ciphertext, updated_at: "")
+    }
+
+    private func putManagement(_ item: Item) async throws {
+        guard let revision = UInt64(item.revision), revision > 0 else { throw Self.invalid }
+        let body = try JSONEncoder().encode(["expected_revision": String(revision - 1), "ciphertext": item.ciphertext])
+        let data = try await client.request(method: "PUT", path: managementPath + "/" + item.key, jsonBody: body)
+        let result = try JSONDecoder().decode(Item.self, from: data)
+        guard result.key == item.key, result.revision == item.revision, result.ciphertext == item.ciphertext else { throw Self.invalid }
+    }
+
+    public func publishManagement(_ proof: NostrEvent, revision: UInt64, target: ManagementProfile.Target, controls: Bool = false) async throws {
+        let key = (controls ? "r_" : "s_") + String(SHA256Hex.of(target.host + target.agent).prefix(60))
+        try await putManagement(sealedManagement(proof, key: key, revision: revision, target: target))
+    }
+
+    public func enqueueManagement(_ edit: ManagementProfile) async throws {
+        guard edit.status == "pending", edit.target.owner == owner else { throw Self.invalid }
+        let proof = try await identity.signForBrowser(.init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
+                                                            content: edit.content()), expectedPublicKey: owner)
+        let key = (edit.controls ? "c_" : "p_") + String(SHA256Hex.of(edit.target.agent).prefix(60))
+        let item = try await sealedManagement(proof, key: key, revision: edit.revision, target: edit.target)
+        let db = try managementDatabase()
+        try db.transaction {
+            try Task.checkCancellation()
+            // The pending projection is also the immutable send payload. The unique key prevents a second editor replacing it.
+            try db.prepare("INSERT INTO pending(slot, bytes) VALUES(?, ?)").run([.text(key), .blob(try JSONEncoder().encode(item))])
+        }
+    }
+
+    private func managementDatabase() throws -> SQLiteConnection {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let db = try SQLiteConnection(path: directory.appendingPathComponent(ManagementProfile.namespace + ".sqlite").path,
+                                      readOnly: false)
+        try db.execute("PRAGMA synchronous=FULL")
+        try db.execute("CREATE TABLE IF NOT EXISTS pending(slot TEXT PRIMARY KEY, bytes BLOB NOT NULL)")
+        try db.execute("CREATE TABLE IF NOT EXISTS verified(slot TEXT PRIMARY KEY, revision TEXT NOT NULL, event TEXT NOT NULL, bytes BLOB NOT NULL)")
+        return db
+    }
+
+    private func managementItems(pending: Bool) throws -> [Item] {
+        let db = try managementDatabase()
+        let statement = try db.prepare(pending ? "SELECT bytes FROM pending" : "SELECT bytes FROM verified")
+        var items = [Item]()
+        while try statement.step() { items.append(try JSONDecoder().decode(Item.self, from: statement.blob(0))) }
+        return items
+    }
+
+    private func remember(_ items: [Item], records: [String: ManagementRecord]) throws {
+        let db = try managementDatabase()
+        try db.transaction {
+            for item in items {
+                guard let record = records[item.key] else { throw Self.invalid }
+                let old = try db.prepare("SELECT revision,event FROM verified WHERE slot=?").bind([.text(item.key)])
+                if try old.step() {
+                    guard let previous = UInt64(old.text(0) ?? ""), previous <= record.value.revision else { throw Self.invalid }
+                    if previous == record.value.revision {
+                        guard old.text(1) == record.event.id else { throw Self.invalid }
+                        continue
+                    }
+                }
+                try db.prepare("INSERT OR REPLACE INTO verified(slot,revision,event,bytes) VALUES(?,?,?,?)")
+                    .run([.text(item.key), .text(item.revision), .text(record.event.id), .blob(try JSONEncoder().encode(item))])
+            }
+        }
+    }
+
+    public func cachedManagement(targets: [ManagementProfile.Target]) async throws -> [String: ManagementRecord] {
+        var result = [String: ManagementRecord]()
+        for item in try managementItems(pending: false) + managementItems(pending: true) {
+            if let record = try? await openManagement(item, targets: targets) { result[item.key] = record }
+        }
+        return result
+    }
+
+    public func managementRecords(targets: [ManagementProfile.Target]) async throws -> [String: ManagementRecord] {
+        guard !targets.isEmpty else { return [:] }
+        var records = [String: ManagementRecord]()
+        var verifiedItems = [Item]()
+        var cursor: String?
+        var visited = Set<String>()
+        repeat {
+            let query = cursor.map { [URLQueryItem(name: "after", value: $0)] } ?? []
+            let page = try JSONDecoder().decode(Page.self, from: await client.request(path: managementPath, query: query))
+            for item in page.items {
+                guard let record = try? await openManagement(item, targets: targets) else { continue }
+                guard records[item.key] == nil else { throw Self.invalid }
+                records[item.key] = record
+                verifiedItems.append(item)
+            }
+            cursor = page.next_after
+            if let cursor, !visited.insert(cursor).inserted { throw Self.invalid }
+        } while cursor != nil
+        try remember(verifiedItems, records: records)
+        for item in try managementItems(pending: true) {
+            let key = item.key
+            guard let draft = try? await openManagement(item, targets: targets) else { continue }
+            if records[key]?.event.id == draft.event.id {
+                try removePending(item)
+                continue
+            }
+            let now = Int(Date().timeIntervalSince1970)
+            guard draft.event.created_at <= now, draft.event.created_at >= now - (draft.value.controls ? 180 : 86400),
+                  draft.value.revision - 1 == (records[key]?.value.revision ?? 0) else {
+                // Retain the encrypted draft for explicit review, never silently rebase or re-sign it.
+                records["blocked-" + key] = draft
+                continue
+            }
+            try await putManagement(item)
+            records[key] = draft
+        }
+        return records
+    }
+
+    private func removePending(_ item: Item) throws {
+        let db = try managementDatabase()
+        try db.transaction {
+            let row = try db.prepare("SELECT bytes FROM pending WHERE slot=?").bind([.text(item.key)])
+            guard try row.step(), try JSONDecoder().decode(Item.self, from: row.blob(0)).ciphertext == item.ciphertext
+            else { throw Self.invalid }
+            try db.prepare("DELETE FROM pending WHERE slot=?").run([.text(item.key)])
+        }
+    }
+
+    public func discardManagement(_ draft: ManagementProfile) async throws {
+        let key = (draft.controls ? "c_" : "p_") + String(SHA256Hex.of(draft.target.agent).prefix(60))
+        guard let item = try managementItems(pending: true).first(where: { $0.key == key }),
+              try await openManagement(item, targets: [draft.target]).value == draft else { throw Self.invalid }
+        try removePending(item)
+    }
+}

@@ -1,0 +1,119 @@
+import XCTest
+import AmbulandoSyncCrypto
+@testable import AmbulandoLocalAgent
+
+final class ManagementWireTests: XCTestCase {
+    func testAndroidVector() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/fixtures/agents/ambulando-agents-v3.json")
+        let events = try JSONDecoder().decode([String: NostrEvent].self, from: Data(contentsOf: url))
+        let event = try XCTUnwrap(events["command"])
+        XCTAssertTrue(NostrSerialization.verify(event))
+        let target = ManagementProfile.Target(origin: "https://agents.invalid", owner: event.pubkey,
+            host: String(repeating: "a", count: 64), agent: "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+            workspace: "11111111-1111-4111-8111-111111111111", app: "npub1fixture")
+        let edit = try ManagementProfile.parse(event.content, target: target, revision: 2, snapshot: false)
+        XCTAssertEqual(try edit.content(), event.content)
+        for (key, proof) in events {
+            let snapshot = !["command","control"].contains(key)
+            XCTAssertEqual(proof.pubkey, snapshot ? target.agent : target.owner)
+            XCTAssertTrue(NostrSerialization.verify(proof))
+            let parsed = try ManagementProfile.parse(proof.content, target: target, revision: key == "snapshot" ? 1 : 2,
+                                                     snapshot: snapshot, controls: ["control","runtime"].contains(key))
+            XCTAssertEqual(try parsed.content(), proof.content)
+            let changed = NostrEvent(id: proof.id, pubkey: proof.pubkey, created_at: proof.created_at, kind: proof.kind,
+                                     tags: proof.tags, content: proof.content + " ", sig: proof.sig)
+            XCTAssertFalse(NostrSerialization.verify(changed))
+        }
+        XCTAssertThrowsError(try ManagementProfile.parse(event.content, target: target, revision: 3, snapshot: false))
+        for value in [target.origin, target.owner, target.host, target.agent, target.workspace, target.app] {
+            XCTAssertThrowsError(try ManagementProfile.parse(event.content.replacingOccurrences(of: value, with: "wrong"),
+                                                              target: target, revision: 2, snapshot: false))
+        }
+    }
+
+    func testOwnerRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = InMemorySecretStore()
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        let secret = Data(repeating: 1, count: 32)
+        let owner = try NostrSerialization.sign(template: .init(kind: 1, tags: [], content: ""), secretScalar: secret).pubkey
+        let agent = engine.identity.publicKeyHex
+        let target = ManagementProfile.Target(origin: "https://agents.invalid", owner: owner, host: SHA256Hex.of("fixture"),
+                                               agent: agent, workspace: "workspace", app: "app")
+        try engine.db.saveBinding(.init(origin: target.origin, workspaceId: target.workspace, appNpub: target.app,
+            agentNpub: engine.identity.npub, trustedAuthors: [try XCTUnwrap(NostrKeys.npub(publicKeyHex: owner))]))
+        let link = SettingsCommand(owner: owner, origin: target.origin, agent: agent, link: false, edit: nil)
+        let initial = try await engine.accountSettings(link)
+        let edit = ManagementProfile(target: target, revision: 1, base: try XCTUnwrap(initial).base,
+            request: UUID().uuidString.lowercased(), status: "pending", name: "Ada", displayName: "Agent",
+            about: "Hello", instructions: "Fixture", picture: "https://agents.invalid/test.png")
+        func command(_ key: Data, age: Int64 = 0) throws -> ManagementCommand {
+            let proof = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
+                content: edit.content(), createdAt: Int64(Date().timeIntervalSince1970) - age), secretScalar: key)
+            return ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: 2, editRevision: 1, event: proof)
+        }
+        let valid = try command(secret)
+        for (input, device) in [(valid,"wrong"),(try command(Data(repeating: 2,count: 32)),"fixture"),
+                                (try command(secret, age: 90000),"fixture")] {
+            do { _ = try await engine.management(input, device: device); XCTFail("invalid accepted") } catch {}
+        }
+        let result = try await engine.management(valid, device: "fixture")
+        XCTAssertTrue(NostrSerialization.verify(result))
+        XCTAssertEqual(result.pubkey, agent)
+        let snapshot = try ManagementProfile.parse(result.content, target: target, revision: 2, snapshot: true)
+        XCTAssertEqual(snapshot.status, "applied")
+        XCTAssertEqual(snapshot.picture, edit.picture)
+        XCTAssertEqual(snapshot.request, edit.request)
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        do { _ = try await reopened.management(valid, device: "fixture"); XCTFail("replay accepted") } catch {}
+        let stored = try await reopened.accountSettings(link)
+        XCTAssertEqual(stored?.instructions, edit.instructions)
+        XCTAssertEqual(stored?.name, edit.name)
+        let read = ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: 1, editRevision: 0, event: nil, controls: true)
+        let live = try await reopened.management(read, device: "fixture")
+        let runtime = try ManagementProfile.parse(live.content, target: target, revision: 1, snapshot: true, controls: true)
+        XCTAssertEqual(runtime.runtime?.enrolled, 1)
+        XCTAssertFalse(live.content.contains("Fixture"))
+        func control(_ edit: ManagementProfile, verified: String? = nil) throws -> ManagementCommand {
+            let proof = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
+                content: edit.content()), secretScalar: secret)
+            return ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: edit.revision + 1,
+                editRevision: edit.revision, event: proof, controls: true, verifiedMember: verified)
+        }
+        let off = try control(runtime.command(.internet, argument: "off", subject: "", sequence: 1))
+        let receipt = try await reopened.management(off, device: "fixture")
+        XCTAssertTrue(NostrSerialization.verify(receipt))
+        let current = try ManagementProfile.parse(receipt.content, target: target, revision: 2, snapshot: true, controls: true)
+        XCTAssertEqual(current.status, "applied")
+        XCTAssertEqual(current.runtime?.internet, "off")
+        do { _ = try await reopened.management(off, device: "fixture"); XCTFail("control replay accepted") } catch {}
+        let stale = try control(runtime.command(.internet, argument: "always", subject: "", sequence: 2))
+        let conflict = try await reopened.management(stale, device: "fixture")
+        XCTAssertEqual(try ManagementProfile.parse(conflict.content, target: target, revision: 3, snapshot: true, controls: true).status, "conflict")
+        XCTAssertFalse(try reopened.db.internetGrant().isCurrentlyAllowed())
+        let stop = try control(current.command(.stop, argument: "", subject: "", sequence: 3))
+        let stopped = try await reopened.management(stop, device: "fixture")
+        XCTAssertEqual(try ManagementProfile.parse(stopped.content, target: target, revision: 4, snapshot: true, controls: true).runtime?.desired, "stopped")
+        XCTAssertEqual(try reopened.db.desiredState(), .stopped)
+        let source = try ManagementProfile.parse(stopped.content, target: target, revision: 4, snapshot: true, controls: true)
+        let member = try XCTUnwrap(NostrKeys.npub(publicKeyHex: NostrSerialization.sign(
+            template: .init(kind: 1, tags: [], content: ""), secretScalar: Data(repeating: 3, count: 32)).pubkey))
+        let unverified = try control(source.command(.addAuthor, argument: member, subject: "", sequence: 4))
+        let refused = try await reopened.management(unverified, device: "fixture")
+        XCTAssertEqual(try ManagementProfile.parse(refused.content, target: target, revision: 5, snapshot: true, controls: true).status, "rejected")
+        let add = try control(source.command(.addAuthor, argument: member, subject: "", sequence: 5), verified: member)
+        let added = try await reopened.management(add, device: "fixture")
+        let granted = try ManagementProfile.parse(added.content, target: target, revision: 6, snapshot: true, controls: true)
+        XCTAssertEqual(granted.runtime?.trusted.last, member)
+        let remove = try control(granted.command(.removeAuthor, argument: member, subject: "", sequence: 6))
+        let removed = try await reopened.management(remove, device: "fixture")
+        let revoked = try ManagementProfile.parse(removed.content, target: target, revision: 7, snapshot: true, controls: true)
+        XCTAssertEqual(revoked.runtime?.trusted.count, 1)
+        let unsafe = try control(revoked.command(.folder, argument: "read_write", subject: "/", sequence: 7))
+        let denied = try await reopened.management(unsafe, device: "fixture")
+        XCTAssertEqual(try ManagementProfile.parse(denied.content, target: target, revision: 8, snapshot: true, controls: true).status, "rejected")
+        XCTAssertTrue(try reopened.db.folderGrants().isEmpty)
+    }
+}

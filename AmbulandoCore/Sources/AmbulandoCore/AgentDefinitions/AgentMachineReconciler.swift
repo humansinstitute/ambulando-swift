@@ -145,14 +145,16 @@ public struct AgentMachineReconciler: Sendable {
     let store: any AgentDefinitionStore
     let host: any AgentMachineHost
     let approval: any AgentLocalApproval
+    let signedManagement: Bool
 
     public init(workspaceId: String, ownerActorId: String, machineBindingId: String, store: any AgentDefinitionStore,
-                host: any AgentMachineHost, approval: any AgentLocalApproval) {
+                host: any AgentMachineHost, approval: any AgentLocalApproval, signedManagement: Bool = false) {
         self.workspaceId = workspaceId.lowercased()
         self.ownerActorId = ownerActorId.lowercased()
         self.machineBindingId = machineBindingId.lowercased()
         self.store = store
         self.host = host
+        self.signedManagement = signedManagement
         self.approval = approval
     }
 
@@ -225,6 +227,11 @@ public struct AgentMachineReconciler: Sendable {
         if let reason = AgentDefinitions.admission(edition, authority: pass.authority(edition), offeredBindings: pass.offered,
                                                    knownLocalAgent: bound != nil, baseline: requested.baseline) {
             return reason == "not_applicable" ? .skipped : try await block(reason)
+        }
+        // A private management signature is required for changes to an installed home.
+        // Creation retains its existing approval and interrupted-provision recovery.
+        if signedManagement && (edition.kind == .edit || edition.kind == .promote) {
+            return try await block("signed_management_required")
         }
         if edition.kind == .create, requested.root?.homeWorkspaceId != workspaceId { return try await block("home_mismatch") }
         if edition.kind == .adopt {

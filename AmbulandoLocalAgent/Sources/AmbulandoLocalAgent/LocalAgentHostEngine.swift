@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import AppKit
 import CryptoKit
 import Foundation
@@ -32,6 +33,11 @@ public actor LocalAgentHostEngine {
         let cli: CLISDKAdapter
     }
     private let makeWorkers: @Sendable () -> Workers
+    private var confirmedModels = [String: (Date, [String])]()
+    func rememberModels(key: String, ids: [String]) {
+        confirmedModels[key] = (Date(), ids.compactMap { $0.hasPrefix("pi/") ? String($0.dropFirst(3)) : nil })
+    }
+
     private var workers = [String: Workers]()
     private var tasks = [String: Task<Void, Never>]()
     private var activeJobId: String? { workers.keys.sorted().first }
@@ -1462,6 +1468,12 @@ private struct HostReceipt: Codable {
     var profileRevision: UInt64 = 0
     var profileRequest = ""
     var profileStatus = "online"
+    var controlsRevision: UInt64?
+    var controlsRequest: String?
+    var controlsStatus: String?
+    var managementRevision: UInt64?
+    var managementRequest: String?
+    var managementStatus: String?
     var migrated = false
 
     init(owner: String, origin: String, agent: String) {
@@ -1484,6 +1496,12 @@ private struct HostReceipt: Codable {
         profileRevision = try c.decodeIfPresent(UInt64.self, forKey: .profileRevision) ?? 0
         profileRequest = try c.decodeIfPresent(String.self, forKey: .profileRequest) ?? ""
         profileStatus = try c.decodeIfPresent(String.self, forKey: .profileStatus) ?? "online"
+        controlsRevision = try c.decodeIfPresent(UInt64.self, forKey: .controlsRevision)
+        controlsRequest = try c.decodeIfPresent(String.self, forKey: .controlsRequest)
+        controlsStatus = try c.decodeIfPresent(String.self, forKey: .controlsStatus)
+        managementRevision = try c.decodeIfPresent(UInt64.self, forKey: .managementRevision)
+        managementRequest = try c.decodeIfPresent(String.self, forKey: .managementRequest)
+        managementStatus = try c.decodeIfPresent(String.self, forKey: .managementStatus)
         migrated = try c.decodeIfPresent(Bool.self, forKey: .migrated) ?? false
     }
 }
@@ -1586,6 +1604,7 @@ extension LocalAgentHostEngine {
                 let bytes = Data((receipt.generation.uuidString + (event?.id ?? "") + receipt.instructions).utf8)
                 return Data(SHA256.hash(data: bytes)).hexString
             }
+            if command.edit != nil && (receipt.managementRevision != nil || receipt.controlsRevision != nil) { throw ManagementProfile.Failure.invalid }
             if let edit = command.edit, edit.revision > (v2 ? receipt.profileRevision : receipt.revision) {
                 guard UUID(uuidString: edit.request) != nil, edit.status == "pending" else {
                     throw LocalAgentError.message("Invalid request")
@@ -1627,10 +1646,7 @@ extension LocalAgentHostEngine {
                 dirty = true
             }
             if dirty {
-                let encrypted = try AES.GCM.seal(JSONEncoder().encode(receipt), using: receiptEncryptionKey(create: saved == nil),
-                                                 authenticating: Data(identity.publicKeyHex.utf8))
-                guard let combined = encrypted.combined else { throw LocalAgentError.message("Could not seal settings") }
-                try db.saveJSON(combined, key: Self.receiptKey)
+                try saveReceipt(receipt, create: saved == nil)
             }
             var result = AgentSettings(name: profile.name, displayName: profile.displayName, about: profile.about,
                                        instructions: receipt.instructions, base: version(),
@@ -2195,5 +2211,253 @@ extension LocalAgentHostEngine {
                 runnerError: result.status == "done" ? nil : result.errorCode ?? "agent_failed"
             )
         }
+    }
+}
+
+
+extension LocalAgentHostEngine {
+    private func saveReceipt(_ receipt: HostReceipt, create: Bool) throws {
+        let encrypted = try AES.GCM.seal(JSONEncoder().encode(receipt), using: receiptEncryptionKey(create: create),
+                                         authenticating: Data(identity.publicKeyHex.utf8))
+        guard let combined = encrypted.combined else { throw LocalAgentError.message("Could not seal settings") }
+        try db.saveJSON(combined, key: Self.receiptKey)
+    }
+}
+
+public struct ManagementCommand: Codable, Sendable {
+    public let workspace, app: String
+    public let controls: Bool
+    public let verifiedMember: String?
+    public let snapshotRevision, editRevision: UInt64
+    public let event: NostrEvent?
+
+    public init(workspace: String, app: String, snapshotRevision: UInt64, editRevision: UInt64, event: NostrEvent?, controls: Bool = false, verifiedMember: String? = nil) {
+        self.verifiedMember = verifiedMember
+        self.controls = controls
+        self.workspace = workspace
+        self.app = app
+        self.snapshotRevision = snapshotRevision
+        self.editRevision = editRevision
+        self.event = event
+    }
+}
+
+extension LocalAgentHostEngine {
+    func management(_ command: ManagementCommand, device: String) async throws -> NostrEvent {
+        var effect: ManagementProfile.Action?
+        let response = try managementTransaction(command, device: device, effect: &effect)
+        switch effect {
+        case .stop: try await stop()
+        case .start: try await start()
+        case .internet:
+            if try !db.internetGrant().isCurrentlyAllowed() {
+                for worker in workers.values { await worker.pi?.enforceInternetRevocation() }
+            }
+        default: return response
+        }
+        var ignored: ManagementProfile.Action?
+        let read = ManagementCommand(workspace: command.workspace, app: command.app, snapshotRevision: command.snapshotRevision,
+                                     editRevision: 0, event: nil, controls: true)
+        return try managementTransaction(read, device: device, effect: &ignored)
+    }
+
+    private func managementTransaction(_ command: ManagementCommand, device: String,
+                                       effect: inout ManagementProfile.Action?) throws -> NostrEvent {
+        let invalid = ManagementProfile.Failure.invalid
+        guard !profileSaving, !device.isEmpty, command.snapshotRevision > 0 else { throw invalid }
+        return try db.transaction {
+            guard var receipt = try loadReceipt(), receipt.agent == identity.publicKeyHex,
+                  let owner = NostrKeys.npub(publicKeyHex: receipt.owner),
+                  let binding = try db.listBindings().first(where: {
+                      $0.enabled && $0.workspaceId == command.workspace && $0.appNpub == command.app &&
+                      $0.origin == receipt.origin && $0.agentNpub == identity.npub && $0.trustedAuthors.first == owner
+                  }) else { throw invalid }
+            let target = ManagementProfile.Target(origin: binding.origin, owner: receipt.owner,
+                host: SHA256Hex.of(device), agent: identity.publicKeyHex, workspace: binding.workspaceId, app: binding.appNpub)
+            if command.controls {
+                return try runtimeManagement(command, target: target, receipt: &receipt, binding: binding, effect: &effect)
+            }
+            var event = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
+            var profile = LocalAgentProfile(content: event?.content ?? "{}")
+            func version() -> String {
+                SHA256Hex.of(receipt.generation.uuidString + (event?.id ?? "") + receipt.instructions)
+            }
+            if let proof = command.event {
+                let now = Int64(Date().timeIntervalSince1970)
+                guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind,
+                      proof.tags == ManagementProfile.tags, proof.created_at <= now, proof.created_at >= now - 86400,
+                      proof.content.utf8.count <= 48000, NostrSerialization.verify(proof),
+                      command.editRevision > (receipt.managementRevision ?? 0) else { throw invalid }
+                let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision, snapshot: false)
+                guard receipt.managementRequest != edit.request else { throw invalid }
+                receipt.managementRevision = edit.revision
+                receipt.managementRequest = edit.request
+                if edit.base != version() {
+                    receipt.managementStatus = "conflict"
+                } else {
+                    profile = LocalAgentProfile(name: edit.name, displayName: edit.displayName, picture: edit.picture, about: edit.about)
+                    let content = try profile.merging(into: event?.content ?? "{}")
+                    event = try identity.signProfile(content: content, createdAt: max(now, (event?.created_at ?? 0) + 1))
+                    try db.saveJSON(event, key: Self.profileKey)
+                    receipt.instructions = edit.instructions
+                    receipt.generation = UUID()
+                    receipt.managementStatus = "applied"
+                }
+                try saveReceipt(receipt, create: false)
+            }
+            let snapshot = ManagementProfile(target: target, revision: command.snapshotRevision,
+                base: version(), request: receipt.managementRequest ?? "", status: receipt.managementStatus ?? "online",
+                name: profile.name, displayName: profile.displayName, about: profile.about,
+                instructions: receipt.instructions, picture: profile.picture)
+            return try identity.managementReceipt(snapshot)
+        }
+    }
+}
+
+extension LocalAgentHostEngine {
+    private func runtimeManagement(_ command: ManagementCommand, target: ManagementProfile.Target,
+                                   receipt: inout HostReceipt, binding: WorkspaceEnrollmentBinding,
+                                   effect: inout ManagementProfile.Action?) throws -> NostrEvent {
+        let invalid = ManagementProfile.Failure.invalid
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        func project() throws -> ManagementRuntime {
+            let state = try stateSnapshot()
+            var value = ManagementRuntime()
+            value.version = state.health.version
+            value.build = state.health.build ?? ""
+            value.desired = state.health.desiredState.rawValue
+            value.connection = state.health.connectionState.rawValue
+            value.provider = state.provider.mode.rawValue
+            value.model = MachineModels.valid(state.provider.modelId) ? state.provider.modelId : ""
+            value.cli = state.provider.cliKind?.rawValue ?? ""
+            value.automatic = state.provider.defaultApproveAll
+            value.internet = state.internet.isCurrentlyAllowed() ? state.internet.mode.rawValue : "off"
+            value.expires = Int(state.internet.expiresAt?.timeIntervalSince1970 ?? 0)
+            value.enrolled = state.health.enrolledWorkspaceCount
+            value.trusted = state.bindings.first { $0.id == binding.id }?.trustedAuthors ?? []
+            value.installed = state.installedCLIs.map(\.rawValue)
+            let modelKey = DeviceManifest.key(origin: binding.origin, workspace: binding.workspaceId, app: binding.appNpub)
+            if let report = confirmedModels[modelKey], report.0.timeIntervalSinceNow > -900,
+               state.provider.mode == .managedTinfoil, state.provider.permitsSpending(at: Date()),
+               state.provider.managedWorkspace == binding.workspaceId, state.piRuntimeAvailable {
+                value.models = Array(report.1.prefix(64))
+            }
+            value.routerAvailable = state.openRouterKeyStored
+            value.claudeAvailable = state.claudeTokenStored == true
+            value.piAvailable = state.piRuntimeAvailable
+            value.activity = state.recentJobs.filter { $0.bindingId == binding.id }.prefix(10).map {
+                ["queued","running","completed","failed","cancelled","interrupted","waiting"].contains($0.status) ? $0.status : "unknown"
+            }
+            for folder in state.folders { value.folders[folder.canonicalPath] = folder.mode.rawValue }
+            return value
+        }
+        func base(_ state: ManagementRuntime, _ generation: UUID) throws -> String {
+            var stable = state
+            stable.activity = []
+            stable.connection = ""
+            let parts = try [generation.uuidString, binding.id, binding.subscriptionId ?? "",
+                             SHA256Hex.of(encoder.encode(stable)), SHA256Hex.of(encoder.encode(db.internetGrant())),
+                             SHA256Hex.of(encoder.encode(db.providerConfig())), SHA256Hex.of(encoder.encode(db.folderGrants()))]
+            return SHA256Hex.of(try encoder.encode(parts))
+        }
+        if let proof = command.event {
+            let now = Int64(Date().timeIntervalSince1970)
+            guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind, proof.tags == ManagementProfile.tags,
+                  proof.created_at <= now, proof.created_at >= now - 180, proof.content.utf8.count <= 48000,
+                  NostrSerialization.verify(proof), command.editRevision > (receipt.controlsRevision ?? 0) else { throw invalid }
+            let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
+                                                   snapshot: false, controls: true)
+            guard receipt.controlsRequest != edit.request, let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
+            let before = try project()
+            receipt.controlsRevision = edit.revision
+            receipt.controlsRequest = edit.request
+            if edit.base != (try base(before, receipt.generation)) {
+                receipt.controlsStatus = "conflict"
+            } else if try applyControl(action, edit, binding: binding, before: before, verifiedMember: command.verifiedMember) {
+                receipt.generation = UUID()
+                receipt.controlsStatus = "applied"
+                effect = action
+            } else {
+                receipt.controlsStatus = "rejected"
+            }
+            try saveReceipt(receipt, create: false)
+        }
+        let projection = try project()
+        var result = ManagementProfile(target: target, revision: command.snapshotRevision,
+            base: try base(projection, receipt.generation), request: receipt.controlsRequest ?? "",
+            status: receipt.controlsStatus ?? "online", name: "", displayName: "", about: "",
+            instructions: String(decoding: try encoder.encode(projection), as: UTF8.self), picture: "")
+        result.controls = true
+        _ = try ManagementProfile.parse(result.content(), target: target, revision: result.revision, snapshot: true, controls: true)
+        return try identity.managementReceipt(result)
+    }
+
+    private func applyControl(_ action: ManagementProfile.Action, _ edit: ManagementProfile,
+                              binding: WorkspaceEnrollmentBinding, before: ManagementRuntime, verifiedMember: String?) throws -> Bool {
+        let argument = edit.displayName
+        var provider = try db.providerConfig()
+        switch action {
+        case .start, .stop:
+            try db.setDesiredState(action == .start ? .enabled : .stopped)
+        case .internet:
+            guard let mode = InternetPermissionMode(rawValue: argument) else { return false }
+            let current = try db.internetGrant()
+            try db.setInternetGrant(.granted(mode, previousRevision: current.revision))
+        case .cli:
+            guard before.installed.contains(argument), let cli = BYOCLIKind(rawValue: argument),
+                  !provider.unrestrictedLocalExecution, !provider.defaultApproveAll,
+                  provider.cliExecutablePath == nil else { return false }
+            provider = provider.switching(to: .byoCLISDK)
+            provider.cliKind = cli
+            try db.setProviderConfig(provider)
+        case .model:
+            guard provider.mode == .managedTinfoil, provider.permitsSpending(at: Date()),
+                  provider.managedWorkspace == binding.workspaceId,
+                  before.models.contains(argument) else { return false }
+            provider.modelId = argument
+            try db.setProviderConfig(provider)
+        case .ask:
+            provider.defaultApproveAll = false
+            provider.unrestrictedLocalExecution = false
+            try db.setProviderConfig(provider)
+        case .folder:
+            var folders = try db.folderGrants()
+            let path = edit.about
+            let index = folders.firstIndex { $0.canonicalPath.utf8.elementsEqual(path.utf8) }
+            if argument == "remove" {
+                guard let index else { return false }
+                folders.remove(at: index)
+            } else {
+                guard let mode = FolderAccessMode(rawValue: argument),
+                      AgentHome.canOpen(path), canonicalFilesystemPath(path).utf8.elementsEqual(path.utf8) else { return false }
+                if let index {
+                    guard canonicalFilesystemPath(folders[index].path).utf8.elementsEqual(path.utf8) else { return false }
+                    folders[index].mode = mode
+                } else {
+                    // Only an existing accessible project directory. No system, hidden or Library paths.
+                    let home = FileManager.default.homeDirectoryForCurrentUser.path + "/"
+                    guard path.hasPrefix(home), !path.dropFirst(home.count).split(separator: "/").contains(where: {
+                        $0.hasPrefix(".") || $0.lowercased() == "library"
+                    }) else { return false }
+                    folders.append(FolderGrant(path: path, mode: mode))
+                }
+            }
+            try db.setFolderGrants(folders)
+        case .removeAuthor, .addAuthor:
+            var current = binding
+            guard current.trustedAuthors.first != argument, argument != identity.npub else { return false }
+            if action == .addAuthor {
+                guard verifiedMember == argument, NostrKeys.isValidNpub(argument), argument == argument.lowercased(),
+                      !current.trustedAuthors.contains(argument) else { return false }
+                current.trustedAuthors.append(argument)
+            } else {
+                guard current.trustedAuthors.dropFirst().contains(argument) else { return false }
+                current.trustedAuthors.removeAll { $0 == argument }
+            }
+            try db.saveBinding(current)
+            authorNonces[current.id] = nil
+        }
+        return true
     }
 }

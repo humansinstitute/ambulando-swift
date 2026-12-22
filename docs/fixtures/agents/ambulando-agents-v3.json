@@ -1,0 +1,72 @@
+{
+  "command": {
+    "kind": 4279619,
+    "tags": [
+      [
+        "protocol",
+        "org.ambulando.management.v1"
+      ]
+    ],
+    "created_at": 1700000000,
+    "content": "[\"profile\",\"https://agents.invalid\",\"ambulando-agents-v3\",\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\",\"11111111-1111-4111-8111-111111111111\",\"npub1fixture\",\"2\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"22222222-2222-4222-8222-222222222222\",\"pending\",\"Ada\",\"Ada\",\"Hello\",\"Test\",\"\"]",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "c4d97b42bf2e0365680e57395a65a1b02d17c043cf5664611f0296a387cf5765",
+    "sig": "fe0d1f879d9e82137c639568b8b849b46d600918284696ffc21be77bb15bb3baceea2fd00ca25c4cd78d8cae8a6613f30230f8af58b5fa1d31f3a4586ef30290"
+  },
+  "snapshot": {
+    "kind": 4279619,
+    "tags": [
+      [
+        "protocol",
+        "org.ambulando.management.v1"
+      ]
+    ],
+    "created_at": 1699999999,
+    "content": "[\"snapshot\",\"https://agents.invalid\",\"ambulando-agents-v3\",\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\",\"11111111-1111-4111-8111-111111111111\",\"npub1fixture\",\"1\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"\",\"online\",\"Old\",\"Ada\",\"Hello\",\"Test\",\"\"]",
+    "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+    "id": "fd792a888fdcfd4cbafc9ca5b5c0c35a8ba4c5727031572d18f5aa9764335f46",
+    "sig": "d4c04182c7ede5389a46ce0bffa141b0451d4231ddabd6d15ab9bb34ca6f49d87f9247ec50caabdf2f7e75b9b8e541c7a4ef10c40b28e5177178228b77ea9f23"
+  },
+  "receipt": {
+    "kind": 4279619,
+    "tags": [
+      [
+        "protocol",
+        "org.ambulando.management.v1"
+      ]
+    ],
+    "created_at": 1700000001,
+    "content": "[\"snapshot\",\"https://agents.invalid\",\"ambulando-agents-v3\",\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\",\"11111111-1111-4111-8111-111111111111\",\"npub1fixture\",\"2\",\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"22222222-2222-4222-8222-222222222222\",\"applied\",\"Ada\",\"Ada\",\"Hello\",\"Test\",\"\"]",
+    "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+    "id": "d4697df339d5a6f15839392fe9e984c3be279bc0c5dbb3bff2218c92420d8b20",
+    "sig": "d13c7053419cdc8ee9572c08869c646051fa327af6589801ad9b7742287f590caf7a4a1bb41552285d76d1dd16792d1ebc213ed73f51e305c357ed91039ef628"
+  },
+  "control": {
+    "kind": 4279619,
+    "tags": [
+      [
+        "protocol",
+        "org.ambulando.management.v1"
+      ]
+    ],
+    "created_at": 1700000000,
+    "content": "[\"control\",\"https://agents.invalid\",\"ambulando-agents-v3\",\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\",\"11111111-1111-4111-8111-111111111111\",\"npub1fixture\",\"2\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"22222222-2222-4222-8222-222222222222\",\"pending\",\"stop\",\"\",\"\",\"\",\"\"]",
+    "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+    "id": "dee209c92dc8965413bbd08917cc4271176b4b18822a42436fbaa644aea1410d",
+    "sig": "54bb41d9d8b0d1ff180c5892a19e4588099a898847311e0386d266910622fa35d28c7dfb8b2359572846214aa922e0ec649f0aef0034fb8eca8aaa8fc18ff15d"
+  },
+  "runtime": {
+    "kind": 4279619,
+    "tags": [
+      [
+        "protocol",
+        "org.ambulando.management.v1"
+      ]
+    ],
+    "created_at": 1700000001,
+    "content": "[\"runtime\",\"https://agents.invalid\",\"ambulando-agents-v3\",\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766\",\"11111111-1111-4111-8111-111111111111\",\"npub1fixture\",\"2\",\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"22222222-2222-4222-8222-222222222222\",\"applied\",\"\",\"\",\"\",\"{\\\"desired\\\":\\\"stopped\\\",\\\"connection\\\":\\\"stopped\\\",\\\"version\\\":\\\"1.8.0\\\",\\\"build\\\":\\\"419\\\",\\\"provider\\\":\\\"byo_cli_sdk\\\",\\\"model\\\":\\\"\\\",\\\"cli\\\":\\\"codex\\\",\\\"internet\\\":\\\"off\\\",\\\"expires\\\":0,\\\"enrolled\\\":1,\\\"automatic\\\":false,\\\"routerAvailable\\\":false,\\\"claudeAvailable\\\":false,\\\"piAvailable\\\":true,\\\"models\\\":[],\\\"installed\\\":[\\\"codex\\\"],\\\"trusted\\\":[],\\\"activity\\\":[],\\\"folders\\\":{}}\",\"\"]",
+    "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+    "id": "ae18e582a7588f997205106b88c356d9f86a2c70f182960518666f1e4ec3ccd8",
+    "sig": "4131f092a27ef5df6bb8f8705c3a1c5c7ee5469ea8c70a08653fd27942823652f15c379a316e468e96d8e07fd1353e8c253e4b12125baf0cd20b5ce307a0af76"
+  }
+}

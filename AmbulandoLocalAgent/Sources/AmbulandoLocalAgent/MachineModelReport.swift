@@ -70,6 +70,7 @@ extension LocalAgentRegistry {
         guard let object = try JSONSerialization.jsonObject(with: data) as? RoutineObject,
               object["binding_id"] as? String == report.binding, object["model_ids"] as? [String] == ids
         else { throw RoutineError.writeUnconfirmed }
+        for engine in engines.values { await engine.rememberModels(key: key, ids: ids) }
         return data
     }
 }

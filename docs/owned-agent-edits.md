@@ -1,5 +1,7 @@
 # Account agents on Mac
 
+For build 419 and later see [signed management v3](agent-management-v3.md). The following describes the earlier v2 profile flow and the roster and spending records still used for compatibility.
+
 Agents shows one row per agent public key. Rows merge three local sources: agents verified by this Mac's helper, account agents read from private records for the selected NStack origin and account, and agents installed in the current workspace. Use the **Show** menu to choose **All**, **Mine**, **This device** or **Workspace**. Search matches names, about text, machines and workspace capabilities. Each row shows the existing avatar (HTTPS only), status and sources (`This Mac`, host machine, `Mine`, `Workspace`). The list renders cached records first. Network work runs in the account sync loop.
 
 The detail shows **Overview**, **Access**, **Activity** and **Advanced** according to authority and capability. Overview and Advanced are always available. Access and Activity require a linked local agent or a workspace installation. Workspace Access lists the capabilities granted by the workspace and its Autopilot connection. It also includes the inbox-update permission for fresh workspaces. Removing an agent from a workspace removes only its workspace row and access. Its account profile and local settings stay unchanged.

@@ -14,9 +14,8 @@ extension AppModel {
 
 /// Account agents for the selected NStack origin and account.
 ///
-/// Client: reads `ambulando-agents-v2` (one `p_` desired profile per agent, `s_` host receipts)
-/// with `ambulando-agents-v1` as read fallback for hosts that have not moved yet.
-/// Host: this Mac publishes `s_` for verified local agents and applies matching `p_` edits locally.
+/// Legacy slots provide roster discovery and separate spending records.
+/// Only owner-signed v3 events reach the helper for remote edits.
 @MainActor @Observable
 final class MacAccountAgents {
     private(set) var account: String?
@@ -45,6 +44,134 @@ final class MacAccountAgents {
         let current: AgentMailbox
     }
 
+    private(set) var signedProfiles = [String: SignedAgentProfile]()
+    private(set) var desiredProfiles = [String: SignedAgentProfile]()
+    private(set) var blocked = [String: SignedAgentProfile]()
+    private(set) var expired = Set<String>()
+    private(set) var waiting = Set<String>()
+    private(set) var managementError = false
+
+    private func refreshManagement(_ box: AgentMailbox, connection: ConnectionRecord, owner: String,
+                                   locals: [(LocalAgentSummary, LocalAgentHostClient, String, AgentSettings)],
+                                   heartbeat: Bool, cachedOnly: Bool = false, active: () -> Bool) async throws {
+        guard let model = spendingModel else { return }
+        let scopes = model.enabledWorkspaceEntries.filter { $0.connection.id == connection.id }.map(\.boundary)
+        let targets = entries.flatMap { entry in
+            scopes.map { scope in
+                SignedAgentProfile.Target(origin: connection.origin, owner: owner, host: entry.snapshot.host,
+                    agent: entry.agent, workspace: scope.workspaceId, app: scope.appNpub)
+            }
+        }
+        let permitted = signedProfiles.filter { targets.contains($0.value.target) }
+        if permitted.count != signedProfiles.count { signedProfiles = permitted }
+        let records: [String: AgentMailbox.ManagementRecord]
+        if cachedOnly { records = try await box.cachedManagement(targets: targets) }
+        else { records = try await box.managementRecords(targets: targets) }
+        var failed = false
+        guard active() else { return }
+        for entry in entries where entry.hosts.count == 1 {
+            for controls in [false, true] {
+                do {
+                    let key = controls ? "runtime-" + entry.agent : entry.agent
+                    let snapshot = records[controls ? "r_" + entry.snapshot.id.dropFirst(2) : entry.snapshot.id]?.value
+                    let slot = controls ? "c_" + String(entry.snapshot.profileKey.dropFirst(2)) : entry.snapshot.profileKey
+                    let edit = records[slot]
+                    let conflict = records["blocked-" + slot]?.value
+                    if blocked[key] != conflict { blocked[key] = conflict }
+                    let tooOld = edit.map { $0.event.created_at < Int(Date().timeIntervalSince1970) - (controls ? 180 : 86400) } == true
+                    if tooOld && edit?.value.request != snapshot?.request {
+                        expired.insert(key)
+                        waiting.remove(key)
+                    } else { expired.remove(key) }
+                    if let snapshot {
+                        if let previous = signedProfiles[key], snapshot.revision < previous.revision { throw SignedAgentProfile.Failure.invalid }
+                        if signedProfiles[key] != snapshot { signedProfiles[key] = snapshot }
+                        if desiredProfiles[key] != edit?.value { desiredProfiles[key] = edit?.value }
+                        if edit?.value.request == snapshot.request { waiting.remove(key) }
+                    }
+                    guard let local = locals.first(where: { $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
+                          snapshot?.revision != UInt64.max else { continue }
+                    let pending = edit.flatMap { tooOld || $0.value.request == snapshot?.request ? nil : $0 }
+                    guard pending != nil || heartbeat || snapshot == nil || (!controls && snapshot?.base != local.3.base) else { continue }
+                    let state = try await local.1.state()
+                    guard active(), let target = targets.first(where: { candidate in
+                        candidate.agent == entry.agent && (pending?.value.target ?? snapshot?.target ?? candidate) == candidate &&
+                        state.bindings.contains { $0.enabled && $0.workspaceId == candidate.workspace && $0.appNpub == candidate.app &&
+                            $0.origin == candidate.origin && $0.trustedAuthors.first == connection.signerNpub }
+                    }) else { continue }
+                    var verifiedMember: String?
+                    if let pending {
+                        // Query the installation's own workspace client. Never take membership from a mailbox record.
+                        guard let enabled = model.enabledWorkspaceEntries.first(where: {
+                            $0.connection.id == connection.id && $0.boundary.workspaceId == target.workspace &&
+                            $0.boundary.appNpub == target.app && $0.workspace.ownerNpub == connection.signerNpub
+                        }), let runtime = enabled.runtime, let typed = runtime.typedInbox,
+                           let ownerActor = try await runtime.store.reader.members(workspaceId: target.workspace)
+                            .first(where: { $0.npub == connection.signerNpub })?.actorId.lowercased() else { throw IdentityError.locked }
+                        let store = try typed.agentWorkspaceTables(ownerActorId: ownerActor)
+                        let members = try await store.memberNpubs()
+                        guard active(), enabled.enabled, enabled.runtime === runtime,
+                              members.contains(connection.signerNpub), members.contains(local.0.agentNpub) else { throw IdentityError.locked }
+                        if controls && pending.value.name == "addAuthor", members.contains(pending.value.displayName) {
+                            verifiedMember = pending.value.displayName
+                        }
+                    }
+                    let revision = (snapshot?.revision ?? 0) + 1
+                    let event = try pending.map { try JSONDecoder().decode(AmbulandoLocalAgent.NostrEvent.self, from: JSONEncoder().encode($0.event)) }
+                    let command = ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: revision,
+                                                    editRevision: pending?.value.revision ?? 0, event: event, controls: controls, verifiedMember: verifiedMember)
+                    let proof: AmbulandoLocalAgent.NostrEvent
+                    do { proof = try await local.1.management(command) }
+                    catch {
+                        // A crash after commit but before PUT leaves the signed request on the server.
+                        // Read the durable receipt without reapplying the command.
+                        guard active(), pending != nil else { throw error }
+                        proof = try await local.1.management(.init(workspace: target.workspace, app: target.app,
+                            snapshotRevision: revision, editRevision: 0, event: nil, controls: controls))
+                    }
+                    guard active() else { return }
+                    let reply = try JSONDecoder().decode(AmbulandoCore.NostrEvent.self, from: JSONEncoder().encode(proof))
+                    try await box.publishManagement(reply, revision: revision, target: target, controls: controls)
+                } catch {
+                    guard active() else { return }
+                    failed = true
+                }
+            }
+            guard active() else { return }
+        }
+        if failed { throw SignedAgentProfile.Failure.invalid }
+    }
+
+    func discardBlocked(_ key: String) async {
+        guard let draft = blocked[key], let currentBox else { return }
+        do {
+            try await currentBox.discardManagement(draft)
+            guard blocked[key] == draft else { return }
+            blocked[key] = nil
+            waiting.remove(key)
+            requestRefresh()
+        } catch { managementError = true }
+    }
+
+    func signProfile(_ draft: SignedAgentProfile, scope: String?) async throws {
+        let key = draft.controls ? "runtime-" + draft.target.agent : draft.target.agent
+        guard let account, scope == account, let currentBox, let model = spendingModel, model.agentAccount == account,
+              desiredProfiles[key] == nil || desiredProfiles[key]?.request == signedProfiles[key]?.request || expired.contains(key),
+              signedProfiles[key]?.target == draft.target, signedProfiles[key]?.base == draft.base,
+              model.enabledWorkspaceEntries.contains(where: { $0.boundary.workspaceId == draft.target.workspace &&
+                  $0.boundary.appNpub == draft.target.app && $0.boundary.origin == draft.target.origin }),
+              entries.contains(where: { $0.agent == draft.target.agent && $0.hosts.count == 1 && $0.snapshot.host == draft.target.host }),
+              blocked[key] == nil, !waiting.contains(key), (desiredProfiles[key]?.revision ?? 0) < UInt64.max else { throw SignedAgentProfile.Failure.invalid }
+        var edit = SignedAgentProfile(target: draft.target, revision: (desiredProfiles[key]?.revision ?? 0) + 1,
+            base: draft.base, request: UUID().uuidString.lowercased(), status: "pending", name: draft.name,
+            displayName: draft.displayName, about: draft.about, instructions: draft.instructions, picture: draft.picture)
+        edit.controls = draft.controls
+        try await currentBox.enqueueManagement(edit)
+        guard self.account == account else { return }
+        waiting.insert(key)
+        requestRefresh()
+    }
+
     func requestRefresh() { refreshRequested = true }
 
     func run(_ model: AppModel) async {
@@ -57,6 +184,12 @@ final class MacAccountAgents {
         legacy = .init()
         current = .init()
         currentKnown = false
+        signedProfiles = [:]
+        desiredProfiles = [:]
+        blocked = [:]
+        expired = []
+        waiting = []
+        managementError = false
         entries = []
         linked = [:]
         unbound = [:]
@@ -85,6 +218,10 @@ final class MacAccountAgents {
         let cachedCurrent = try? await boxes.current.cached()
         let known = await boxes.current.hasCache()
         if active() { apply(legacy: cachedLegacy ?? .init(), current: cachedCurrent ?? .init(), known: known && cachedCurrent != nil) }
+        if active() {
+            try? await refreshManagement(boxes.current, connection: connection, owner: owner, locals: [],
+                                         heartbeat: false, cachedOnly: true, active: active)
+        }
         var nextBeat = Date.distantPast
         while active() {
             refreshRequested = false
@@ -185,20 +322,26 @@ final class MacAccountAgents {
         var known = currentKnown
         var currentFailed = false
         do {
-            fresh = try await boxes.current.refresh()
+            fresh = try await boxes.current.refresh(deliver: { $0.spendingRequest != nil })
             known = true
         } catch {
             try Task.checkCancellation()
             currentFailed = true
         }
         guard active() else { return }
-        let freshLegacy = try await boxes.legacy.refresh(
-            deliver: OwnedAgentRoster.legacyDeliverable(current: fresh, currentKnown: known))
+        let freshLegacy = try await boxes.legacy.refresh(deliver: { _ in false })
         guard active() else { return }
         apply(legacy: freshLegacy, current: fresh, known: known)
         let failed = freshLegacy.deliveryFailed || fresh.deliveryFailed || currentFailed
         if unavailable != failed { unavailable = failed }
 
+        do {
+            try await refreshManagement(boxes.current, connection: connection, owner: owner, locals: locals,
+                                        heartbeat: heartbeat, active: active)
+            if active() { managementError = false }
+        } catch {
+            if active() { managementError = true }
+        }
         var served = Set<String>()
         for (row, client, key, initial) in locals {
             guard active() else { return }
@@ -237,18 +380,7 @@ final class MacAccountAgents {
         let previous = state.records["s_" + suffix]
         // Once this host serves v2, v1 is kept only as a receipt channel for old clients.
         let migrated = initial.migrated == true || retiring
-        var settings = initial
-        if let edit = state.records["e_" + suffix], edit.host == host, edit.agent == key,
-           let revision = UInt64(edit.revision), revision > initial.revision {
-            // After migration the helper records a rejected receipt instead of applying.
-            let command = AgentSettings(name: edit.name, displayName: edit.displayName, about: edit.about,
-                                        instructions: edit.instructions, base: edit.base, request: edit.request,
-                                        status: edit.status, revision: revision)
-            try await identity.requireSigner(npub: connection.signerNpub)
-            guard active(), let result = try await client.accountSettings(owner: owner, origin: connection.origin,
-                                                                         agent: key, edit: command) else { return }
-            settings = result
-        }
+        let settings = initial
         var snapshot = AccountAgent(owner: owner, host: host, agent: key, machine: row.deviceName,
                                     name: settings.name.isEmpty ? row.name : settings.name,
                                     displayName: settings.displayName, about: settings.about,
@@ -273,19 +405,9 @@ final class MacAccountAgents {
                              state: AgentMailbox.State, box: AgentMailbox, owner: String, identity: IdentityService,
                              connection: ConnectionRecord, heartbeat: Bool, active: () -> Bool) async throws {
         let id = "s_" + String(AmbulandoCore.SHA256Hex.of(host + key).prefix(60))
-        guard var settings = try await client.accountSettings(owner: owner, origin: connection.origin, agent: key,
+        guard let settings = try await client.accountSettings(owner: owner, origin: connection.origin, agent: key,
                                                               namespace: "v2"), active() else { return }
         let previous = state.records[id]
-        if let desired = state.records[AccountAgent.profileKey(agent: key)], desired.spendingRequest == nil, desired.host == host, desired.agent == key,
-           let revision = UInt64(desired.revision), revision > settings.revision {
-            let command = AgentSettings(name: desired.name, displayName: desired.displayName, about: desired.about,
-                                        instructions: desired.instructions, base: desired.base,
-                                        request: desired.request, status: desired.status, revision: revision)
-            try await identity.requireSigner(npub: connection.signerNpub)
-            guard active(), let result = try await client.accountSettings(owner: owner, origin: connection.origin,
-                                                                         agent: key, edit: command, namespace: "v2") else { return }
-            settings = result
-        }
         let spending = try? await spendingSnapshot(client, state: state, previous: previous, owner: owner,
                                                    key: key, host: host, base: settings.base, active: active)
         let usesRouter = row.providerMode == .byoOpenRouter
@@ -413,25 +535,6 @@ final class MacAccountAgents {
         } catch { unavailable = true }
     }
 
-    /// Queues a draft for the namespace its entry currently uses. A v2 draft that adopts a
-    /// legacy v1 draft removes that legacy draft only after the new one is durable.
-    func queue(_ draft: AccountAgent, scope: String?, replacing legacyDraft: AccountAgent? = nil) async throws {
-        let v2 = draft.key == draft.profileKey
-        guard let account, scope == account, let box = v2 ? currentBox : legacyBox,
-              let entry = entries.first(where: { $0.agent == draft.agent }),
-              entry.namespace == (v2 ? .v2 : .v1), entry.snapshot.host == draft.host,
-              entry.block == nil || (legacyDraft != nil && entry.block == .legacyDraft) else { throw IdentityError.locked }
-        try await box.enqueue(draft)
-        guard box === (v2 ? currentBox : legacyBox) else { return }
-        if v2 { current.queued[draft.key] = draft } else { legacy.queued[draft.key] = draft }
-        if let legacyDraft, let legacyBox {
-            try await legacyBox.discard(legacyDraft)
-            legacy.queued[legacyDraft.key] = nil
-        }
-        publish()
-        refreshRequested = true
-    }
-
     func discard(_ draft: AccountAgent) async throws {
         let v2 = draft.key == draft.profileKey
         guard let box = v2 ? currentBox : legacyBox else { throw IdentityError.locked }
@@ -454,130 +557,34 @@ struct MacAccountAgentDetail: View {
     @Environment(AppModel.self) private var model
     let entry: OwnedAgentEntry
     var now = Date()
-    @State private var editing: (draft: AccountAgent, replacing: AccountAgent?)?
-    @State private var error = false
     private var roster: MacAccountAgents { ui.accountAgents }
+    @State private var failed = false
 
     var body: some View {
-        if let editing {
-            AccountAgentEditor(draft: editing.draft, replacing: editing.replacing, entry: entry, roster: roster,
-                               scope: model.agentAccount) { self.editing = nil }
+        if let profile = roster.signedProfiles[entry.agent], profile.target.host == entry.snapshot.host {
+            SignedProfileForm(snapshot: profile, entry: entry, roster: roster, scope: model.agentAccount)
+                .id(entry.snapshot.id)
         } else {
             Section("Account profile") {
-                header
-                if let block = entry.block, block != .waiting {
-                    Text(block.rawValue).font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if entry.status == .pending {
-                    Text("Pending until the host confirms this change. It stays saved if you go offline.")
-                        .font(.amb(.footnote)).foregroundStyle(Amb.mutedForeground)
-                }
-                if entry.status == .failed {
-                    Text("The host did not apply the last change. Edit to try again.").font(.amb(.footnote)).foregroundStyle(Amb.destructive)
-                }
-                if error { Text("Could not change this edit.").foregroundStyle(Amb.destructive) }
-                if !entry.snapshot.about.isEmpty { Text(entry.snapshot.about) }
-                if entry.namespace == .v1 {
-                    Text("Shown from the previous record format.").font(.amb(.caption)).foregroundStyle(Amb.mutedForeground)
-                }
-            }
-            if !entry.legacyQueued.isEmpty {
-                Section("Earlier edit on this Mac") {
-                    ForEach(entry.legacyQueued, id: \.request) { legacy in
-                        Text(legacy.displayName.isEmpty ? legacy.name : legacy.displayName)
-                        HStack {
-                            Button("Review as new edit") {
-                                if let draft = try? entry.draft(adopting: legacy) { editing = (draft, legacy) }
-                            }
-                            Button("Discard", role: .destructive) {
-                                Task { do { try await roster.discard(legacy) } catch { self.error = true } }
-                            }
-                        }
-                    }
-                }
-            }
-            if !entry.snapshot.instructions.isEmpty {
-                Section("Instructions for new tasks") { Text(entry.snapshot.instructions) }
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
                 Text(entry.title).font(.headline)
-                Text(entry.snapshot.machine + " · " + roster.presence(entry, now: now)).font(.amb(.caption))
-                if let seen = entry.seen { Text("Last seen \(seen.formatted())").font(.amb(.caption)).foregroundStyle(.secondary) }
+                Text(entry.snapshot.machine)
+                if let block = entry.block { Text(block.rawValue) }
+                Text(roster.managementError ? "Signed settings unavailable. Retry when connected." :
+                    "Waiting for a signed profile from the home Mac. Check that its helper is up to date and enrolled.")
+                Button("Retry") { roster.requestRefresh() }
             }
-            Spacer()
-            Text(entry.status.rawValue).font(.amb(.caption).weight(.semibold))
-                .foregroundStyle(entry.status == .upToDate ? Amb.mutedForeground : entry.status == .pending ? Amb.warning : Amb.destructive)
-                .accessibilityIdentifier("agents.account.status")
-            if let queued = entry.queued, entry.status == .conflict {
-                Button("Discard local edit") {
-                    Task { do { try await roster.discard(queued) } catch { self.error = true } }
-                }
-            }
-            Button(entry.status == .conflict ? "Review" : "Edit") {
-                if let draft = try? entry.draft() { editing = (draft, nil) }
-            }.disabled(!entry.canEdit || model.agentAccount != roster.account)
-                .accessibilityIdentifier("agents.account.edit")
         }
-    }
-}
-
-private struct AccountAgentEditor: View {
-    @State var draft: AccountAgent
-    let replacing: AccountAgent?
-    let entry: OwnedAgentEntry
-    let roster: MacAccountAgents
-    let scope: String?
-    @Environment(AppModel.self) private var model
-    let dismiss: () -> Void
-    @State private var failed = false
-    @State private var saving = false
-    private var conflictingEdit: AccountAgent? {
-        guard let desired = entry.desired, entry.status == .conflict else { return nil }
-        // The host receipted a conflict, or the edit targeted a host that no longer reports this agent.
-        let target = entry.hosts.first { $0.host == desired.host }
-        guard target == nil || (target?.status == "conflict" && target?.request == desired.request) else { return nil }
-        return desired
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Edit agent · " + draft.machine).font(.headline)
-            if let edit = conflictingEdit, replacing == nil {
-                Text("The host changed before your edit arrived. Review the current settings below.")
-                Button("Load my conflicting edit") {
-                    draft.name = edit.name
-                    draft.displayName = edit.displayName
-                    draft.about = edit.about
-                    draft.instructions = edit.instructions
+        let earlier = entry.legacyQueued + [entry.queued].compactMap { $0 }.filter { $0.spendingRequest == nil }
+        ForEach(earlier, id: \.request) { draft in
+            Section("Earlier unsigned draft") {
+                Text("This draft cannot be delivered automatically. Review and copy any changes into a new signed edit.")
+                Text([draft.name, draft.displayName, draft.about, draft.instructions].joined(separator: "\n")).textSelection(.enabled)
+                Button("Discard draft", role: .destructive) {
+                    Task { do { try await roster.discard(draft) } catch { failed = true } }
                 }
+                if failed { Text("Could not discard this draft.") }
             }
-            TextField("Name", text: $draft.name)
-            TextField("Display name", text: $draft.displayName)
-            TextField("About", text: $draft.about, axis: .vertical).lineLimit(2...5)
-            Text("Instructions for new tasks")
-            TextEditor(text: $draft.instructions).frame(height: 160)
-            Text("Keep credentials out of these fields. The picture and local settings stay unchanged. Changes apply when the host reconnects.")
-                .foregroundStyle(.secondary)
-            if failed { Text("Could not save. Remove credentials, check field lengths, unlock the account and check that the host still runs this agent.").foregroundStyle(.red) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Save changes") {
-                    saving = true
-                    Task {
-                        do { try await roster.queue(draft, scope: scope, replacing: replacing); dismiss() }
-                        catch { failed = true; saving = false }
-                    }
-                }.disabled(saving || scope != model.agentAccount || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("agents.account.save")
-            }
-        }.padding(8)
+        }
     }
 }
 
@@ -672,9 +679,65 @@ extension MacAccountAgents {
                                         "Host created the v2 snapshot; one verified host allows editing")
         try MacThreadRegression.require(remote.current.records[entry.snapshot.profileKey] == nil, "No p_ before the first edit")
         if offline {
+            let engine = try await registry.engine(id: "primary")
+            let workspace = "11111111-1111-4111-8111-111111111111"
+            let app = "npub1fixture"
+            try engine.db.saveBinding(.init(origin: address, workspaceId: workspace, appNpub: app,
+                                            agentNpub: descriptor.agentNpub, trustedAuthors: [npub]))
+            let target = SignedAgentProfile.Target(origin: address, owner: owner, host: hostId, agent: agent,
+                                                    workspace: workspace, app: app)
+            for controls in [false, true] {
+                let snapshotKey = (controls ? "r_" : "s_") + String(entry.snapshot.id.dropFirst(2))
+                let editKey = (controls ? "c_" : "p_") + String(entry.snapshot.profileKey.dropFirst(2))
+                func publish(_ revision: UInt64, edit: AgentMailbox.ManagementRecord?) async throws {
+                    let proof = try edit.map { try JSONDecoder().decode(AmbulandoLocalAgent.NostrEvent.self, from: JSONEncoder().encode($0.event)) }
+                    let result = try await client.management(.init(workspace: workspace, app: app, snapshotRevision: revision,
+                        editRevision: edit?.value.revision ?? 0, event: proof, controls: controls))
+                    let event = try JSONDecoder().decode(AmbulandoCore.NostrEvent.self, from: JSONEncoder().encode(result))
+                    try await hostBoxes.current.publishManagement(event, revision: revision, target: target, controls: controls)
+                }
+                try await publish(1, edit: nil)
+                let first = try await remoteBoxes.current.managementRecords(targets: [target])
+                guard let snapshot = first[snapshotKey]?.value else { throw IdentityError.locked }
+                let pending = controls ? snapshot.command(.stop, argument: "", subject: "", sequence: 1) :
+                    SignedAgentProfile(target: target, revision: 1, base: snapshot.base, request: UUID().uuidString.lowercased(),
+                        status: "pending", name: "Fixture", displayName: "Test", about: "Synthetic", instructions: "Test only", picture: "")
+                try await remoteBoxes.current.enqueueManagement(pending)
+                _ = try await remoteBoxes.current.managementRecords(targets: [target])
+                let received = try await hostBoxes.current.managementRecords(targets: [target])
+                guard let edit = received[editKey] else { throw IdentityError.locked }
+                try await publish(2, edit: edit)
+                let final = try await remoteBoxes.current.managementRecords(targets: [target])
+                guard let receipt = final[snapshotKey]?.value, receipt.status == "applied",
+                      receipt.request == pending.request, controls ? receipt.runtime?.desired == "stopped" : receipt.name == "Fixture"
+                else { throw IdentityError.locked }
+                remote.signedProfiles[controls ? "runtime-" + agent : agent] = receipt
+            }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 920),
+                                  styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            for tab in MacAgentTab.allCases {
+                let view = NSHostingView(rootView: Form {
+                    if tab == .overview { MacAccountAgentDetail(entry: entry) }
+                    MacRemoteControls(entry: entry, tab: tab, roster: remote, scope: address)
+                }.formStyle(.grouped).environment(model).environment(ui).frame(width: 760, height: 920))
+                window.contentView = view
+                window.orderFront(nil)
+                try await Task.sleep(for: .milliseconds(250))
+                view.layoutSubtreeIfNeeded()
+                guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw IdentityError.locked }
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                if let directory = ProcessInfo.processInfo.environment["AMBULANDO_FIXTURE_OUTPUT"] {
+                    try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent(tab.rawValue + ".png"))
+                }
+            }
+            print("PASS signed owner profile and runtime, encrypted CAS roundtrip, four rendered tabs")
+        }
+        if offline {
             let v1Keys = await fixture.keys(.v1)
             try MacThreadRegression.require(v1Keys == [legacySnapshot.id], "No new v1 slots once v2 is served")
-            // Old Mac client: writes a v1 edit after migration. It is receipted, not applied.
+            // Old clients cannot authorize edits after migration.
             let old = AgentMailbox(origin: origin, owner: owner, identity: identity, transport: transport,
                                    root: root.appendingPathComponent("old-client"), namespace: .v1)
             let oldView = try await old.refresh()
@@ -686,9 +749,8 @@ extension MacAccountAgents {
             _ = try await old.refresh()
             try await tick(true)
             let oldReceipt = try await old.refresh()
-            try MacThreadRegression.require(oldReceipt.records[legacySnapshot.id]?.status == "rejected" &&
-                                            oldReceipt.records[legacySnapshot.id]?.request == oldEdit.request &&
-                                            oldReceipt.queued.isEmpty, "Old client edit receipted as rejected")
+            try MacThreadRegression.require(oldReceipt.records[legacySnapshot.id]?.request != oldEdit.request,
+                                            "Legacy edit cannot receive an applied acknowledgement")
             let unchanged = try await client.profile()
             try MacThreadRegression.require(unchanged?.name != oldEdit.name, "Legacy edit after migration not applied")
             try await tick(false)
@@ -761,33 +823,13 @@ extension MacAccountAgents {
         let detail = NSHostingView(rootView: Form { MacAccountAgentDetail(entry: entry) }.environment(ui).environment(model).frame(width: 390))
         try MacThreadRegression.require(detail.fittingSize.height > 40, "Inline account detail rendered")
 
-        // v2 edit: pending without host, receipt, readback.
-        var draft = try entry.draft()
-        draft.name = "Test agent"
-        draft.instructions = "Synthetic only"
-        try await remote.queue(draft, scope: address)
-        try MacThreadRegression.require(remote.entries.first?.status == .pending, "Pending immediately, before delivery")
-        try await tick(false)
-        try await tick(false)
-        try MacThreadRegression.require(remote.current.records[draft.key]?.status == "pending" &&
-                                        remote.entries.first?.status == .pending, "Pending without host")
+        // Retired profile slots cannot bypass owner approval.
+        var unsigned = try entry.draft()
+        unsigned.name = "Unsigned change"
+        try await remoteBoxes.current.put(unsigned)
         try await tick(true)
-        try await tick(false)
-        let ack = remote.entries.first
-        try MacThreadRegression.require(ack?.status == .upToDate && ack?.snapshot.request == draft.request &&
-                                        ack?.snapshot.instructions == draft.instructions, "Host acknowledgement")
         let profile = try await client.profile()
-        try MacThreadRegression.require(profile?.name == draft.name, "Helper profile readback")
-        // A different editor held the original base across the successful change.
-        var stale = try entry.snapshot.pending(after: draft.revision, namespace: .v2)
-        stale.name = "Stale"
-        try await remote.queue(stale, scope: address)
-        try await tick(false)
-        try await tick(true)
-        try await tick(false)
-        let conflict = remote.entries.first
-        try MacThreadRegression.require(conflict?.status == .conflict && conflict?.snapshot.request == stale.request &&
-                                        conflict?.snapshot.name == draft.name, "Stale editor preserved host changes")
+        try MacThreadRegression.require(profile?.name != unsigned.name, "Unsigned edit was not applied")
         // Removing the agent from this Mac withdraws its v2 host snapshot; edits are then blocked.
         if offline {
             try await host.poll(hostBoxes, identity: identity, owner: owner, connection: connection,
@@ -808,3 +850,208 @@ private extension Optional {
     }
 }
 #endif
+
+private struct SignedProfileForm: View {
+    let snapshot: SignedAgentProfile
+    let entry: OwnedAgentEntry
+    let roster: MacAccountAgents
+    let scope: String?
+    @State private var draft: SignedAgentProfile?
+    @State private var saving = false
+    @State private var failed = false
+
+    var body: some View {
+        let desired = roster.desiredProfiles[entry.agent]
+        let pending = roster.waiting.contains(entry.agent) || (!roster.expired.contains(entry.agent) && desired != nil && desired?.request != snapshot.request)
+        Section("Account profile") {
+            LabeledContent("Runs on", value: entry.snapshot.machine)
+            LabeledContent("Host", value: roster.presence(entry, now: Date()))
+            LabeledContent("Workspace", value: snapshot.target.workspace)
+            ManagementDelivery(key: entry.agent, roster: roster)
+            LabeledContent("Signed receipt", value: pending ? "Pending" : snapshot.status.capitalized)
+            if roster.managementError { Text("Sync failed. Showing the last verified settings.").foregroundStyle(.orange) }
+            if let value = Binding($draft) {
+                TextField("Name", text: value.name)
+                TextField("Display name", text: value.displayName)
+                TextField("Picture URL (HTTPS)", text: value.picture)
+                TextField("About", text: value.about, axis: .vertical)
+                Text("Instructions")
+                TextEditor(text: value.instructions).frame(height: 120)
+                Text("Signing approves these changes on the home Mac. Keep credentials out of all fields.")
+                if failed { Text("Could not queue changes. Check the fields and unlock your account.").foregroundStyle(.red) }
+                if value.wrappedValue.base != snapshot.base { Text("The host changed. Reopen the editor to review its settings.") }
+                HStack {
+                    Button("Cancel") { draft = nil }
+                    Button("Sign and save") {
+                        let edit = value.wrappedValue
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            do { try await roster.signProfile(edit, scope: scope); draft = nil }
+                            catch { failed = true }
+                        }
+                    }.disabled(saving || pending || value.wrappedValue.base != snapshot.base)
+                }
+            } else {
+                LabeledContent("Name", value: snapshot.name)
+                LabeledContent("Display name", value: snapshot.displayName)
+                if !snapshot.picture.isEmpty { LabeledContent("Picture", value: snapshot.picture) }
+                Text(snapshot.about)
+                if !snapshot.instructions.isEmpty { Text(snapshot.instructions) }
+                Button("Edit") { failed = false; draft = snapshot }
+                    .disabled(pending || scope != roster.account || entry.hosts.count != 1)
+            }
+        }
+    }
+}
+
+struct MacRemoteControls: View {
+    let entry: OwnedAgentEntry
+    let tab: MacAgentTab
+    let roster: MacAccountAgents
+    let scope: String?
+    @State private var failed = false
+    @State private var submitting = false
+    @State private var member = ""
+    @State private var folder = ""
+
+    private var key: String { "runtime-" + entry.agent }
+    private var snapshot: SignedAgentProfile? { roster.signedProfiles[key] }
+    private var pending: Bool {
+        roster.waiting.contains(key) || (!roster.expired.contains(key) && roster.desiredProfiles[key].map { $0.request != snapshot?.request } == true)
+    }
+
+    private func action(_ title: String, _ action: SignedAgentProfile.Action, argument: String = "", subject: String = "") -> some View {
+        Button(title) {
+            guard let snapshot else { return }
+            let edit = snapshot.command(action, argument: argument, subject: subject, sequence: 1)
+            submitting = true
+            failed = false
+            Task {
+                defer { submitting = false }
+                do { try await roster.signProfile(edit, scope: scope) }
+                catch { failed = true }
+            }
+        }
+        .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
+    }
+
+    @ViewBuilder private func overview(_ snapshot: SignedAgentProfile) -> some View {
+        if let runtime = snapshot.runtime {
+            LabeledContent("Helper", value: runtime.connection)
+            LabeledContent("Enrolled workspaces", value: String(runtime.enrolled))
+            LabeledContent("Inference", value: runtime.provider)
+            if runtime.desired == "stopped" { action("Start agent", .start) }
+            else { action("Stop agent", .stop) }
+        }
+    }
+
+    @ViewBuilder private func access(_ snapshot: SignedAgentProfile) -> some View {
+        if let runtime = snapshot.runtime {
+            LabeledContent("Internet", value: runtime.internet)
+            if runtime.expires > 0 {
+                LabeledContent("Expires", value: Date(timeIntervalSince1970: Double(runtime.expires)).formatted())
+            }
+            Menu("Change internet access") {
+                action("Off", .internet, argument: "off")
+                action("24 hours", .internet, argument: "24h")
+                action("7 days", .internet, argument: "7d")
+                action("Always", .internet, argument: "always")
+            }
+            Text("Trusted authors").font(.headline)
+            ForEach(runtime.trusted, id: \.self) { author in
+                HStack {
+                    Text(author).textSelection(.enabled)
+                    if author == runtime.trusted.first { Text("Owner") }
+                    else { action("Remove", .removeAuthor, argument: author) }
+                }
+            }
+            TextField("Workspace member npub", text: $member)
+            action("Trust workspace member", .addAuthor, argument: member).disabled(member.isEmpty)
+            Text("Folders").font(.headline)
+            ForEach(runtime.folders.keys.sorted(), id: \.self) { path in
+                LabeledContent(path, value: runtime.folders[path] ?? "")
+                HStack {
+                    if runtime.folders[path] != "read_only" {
+                        action("Make read only", .folder, argument: "read_only", subject: path)
+                    }
+                    if runtime.folders[path] == "read_only" {
+                        action("Allow changes", .folder, argument: "read_write", subject: path)
+                    }
+                    action("Remove access", .folder, argument: "remove", subject: path)
+                }
+            }
+            TextField("Absolute folder path on the home Mac", text: $folder)
+            HStack {
+                action("Grant read only", .folder, argument: "read_only", subject: folder)
+                action("Grant read and write", .folder, argument: "read_write", subject: folder)
+            }.disabled(!folder.hasPrefix("/"))
+            Text("Use an existing folder in your home directory. Grant macOS permissions on the home Mac.")
+        }
+    }
+
+    @ViewBuilder private func activity(_ snapshot: SignedAgentProfile) -> some View {
+        if let runtime = snapshot.runtime {
+            if runtime.activity.isEmpty { Text("No recent jobs for this workspace.") }
+            ForEach(Array(runtime.activity.indices), id: \.self) { index in
+                LabeledContent("Recent job \(index + 1)", value: runtime.activity[index])
+            }
+        }
+    }
+
+    @ViewBuilder private func advanced(_ snapshot: SignedAgentProfile) -> some View {
+        if let runtime = snapshot.runtime {
+            LabeledContent("Helper version", value: runtime.version + " · " + runtime.build)
+            LabeledContent("Provider", value: runtime.provider)
+            LabeledContent("Harness", value: runtime.cli)
+            LabeledContent("Model", value: runtime.model)
+            LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
+            LabeledContent("OpenRouter key", value: runtime.routerAvailable ? "Stored" : "Absent")
+            LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Absent")
+            if runtime.automatic { action("Require approvals", .ask) }
+            if !runtime.installed.isEmpty {
+                Menu("Use installed CLI") {
+                    ForEach(runtime.installed, id: \.self) { value in action(value, .cli, argument: value) }
+                }
+            }
+            if !runtime.models.isEmpty {
+                Menu("Change managed model") {
+                    ForEach(runtime.models, id: \.self) { value in action(value, .model, argument: value) }
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        if let snapshot, snapshot.target.host == entry.snapshot.host, snapshot.runtime != nil {
+            Section("Home Mac · " + entry.snapshot.machine) {
+                ManagementDelivery(key: key, roster: roster)
+                LabeledContent("Last command", value: pending ? "Pending" : snapshot.status.capitalized)
+                if failed { Text("Could not sign or queue the command. Refresh and try again.").foregroundStyle(.red) }
+                if roster.managementError { Text("Sync failed. Last verified state shown.").foregroundStyle(.orange) }
+                if tab != .activity { Text("Each change signs a command for this agent. Commands expire after three minutes.").font(.caption) }
+                switch tab {
+                case .overview: overview(snapshot)
+                case .access: access(snapshot)
+                case .activity: activity(snapshot)
+                case .advanced: advanced(snapshot)
+                }
+            }
+        } else if tab == .access {
+            Text("Waiting for signed access settings from the home Mac.")
+        }
+    }
+}
+
+private struct ManagementDelivery: View {
+    let key: String
+    let roster: MacAccountAgents
+    var body: some View {
+        if roster.blocked[key] != nil {
+            Text("The queued change expired or another edit arrived first. Review the latest host settings before signing again.")
+            Button("Discard queued change", role: .destructive) { Task { await roster.discardBlocked(key) } }
+        } else if roster.expired.contains(key) {
+            Text("No receipt before expiry. Check the home Mac’s latest state before retrying.").foregroundStyle(.orange)
+        }
+    }
+}

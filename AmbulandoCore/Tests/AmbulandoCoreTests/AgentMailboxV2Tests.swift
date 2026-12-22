@@ -7,6 +7,8 @@ private actor NamespacedService: HTTPTransport {
     var slots = [String: [String: AgentMailbox.Item]]()
     var offline = false
     var puts = [String]()
+    var managementBodies = [Data]()
+    var interruptOnce = true
     func set(offline value: Bool) { offline = value }
     func store(_ namespace: String, _ item: AgentMailbox.Item) { slots[namespace, default: [:]][item.key] = item }
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -15,9 +17,16 @@ private actor NamespacedService: HTTPTransport {
         let parts = url.path.split(separator: "/").map(String.init)
         let index = try XCTUnwrap(parts.firstIndex(of: "private"))
         let namespace = parts[index + 1]
-        XCTAssertTrue(["ambulando-agents-v1", "ambulando-agents-v2"].contains(namespace))
+        XCTAssertTrue(["ambulando-agents-v1", "ambulando-agents-v2", "ambulando-agents-v3"].contains(namespace))
         XCTAssertNotNil(request.value(forHTTPHeaderField: "Authorization"))
         if let body = request.httpBody {
+            if namespace == "ambulando-agents-v3" {
+                managementBodies.append(body)
+                if interruptOnce {
+                    interruptOnce = false
+                    throw URLError(.networkConnectionLost)
+                }
+            }
             let key = parts[index + 2]
             puts.append(namespace + "/" + key)
             let fields = try JSONDecoder().decode([String: String].self, from: body)
@@ -331,5 +340,52 @@ extension AgentMailboxV2Tests {
         let decoded = try JSONDecoder().decode(AccountAgent.self, from: JSONEncoder().encode(receipt))
         XCTAssertEqual(decoded.spending, receipt.spending)
         XCTAssertEqual(decoded.request, snapshot.request)
+    }
+}
+
+extension AgentMailboxV2Tests {
+    func testManagementOutboxAndRetry() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = try await makeIdentity(directory: root.appendingPathComponent("vault"))
+        let owner = try await identity.publicKeyHex()
+        let service = NamespacedService()
+        let origin = try TowerOrigin("https://agents.test")
+        func mailbox() -> AgentMailbox {
+            AgentMailbox(origin: origin, owner: owner, identity: identity, transport: service, root: root, namespace: .v2)
+        }
+        let target = SignedAgentProfile.Target(origin: origin.description, owner: owner, host: SHA256Hex.of("host"),
+                                               agent: SHA256Hex.of("agent"), workspace: "workspace", app: "app")
+        var edit = SignedAgentProfile(target: target, revision: 1, base: SHA256Hex.of("base"),
+            request: UUID().uuidString.lowercased(), status: "pending", name: "Private name", displayName: "",
+            about: "", instructions: "Confidential directions", picture: "")
+        let box = mailbox()
+        edit.about = "-----BEGIN PRIVATE KEY-----"
+        do { try await box.enqueueManagement(edit); XCTFail("credential accepted") } catch {}
+        edit.about = ""
+        try await box.enqueueManagement(edit)
+        do { _ = try await box.managementRecords(targets: [target]); XCTFail("expected interruption") } catch {}
+        let restarted = mailbox()
+        let local = try await restarted.cachedManagement(targets: [target])
+        XCTAssertEqual(local[AccountAgent.profileKey(agent: target.agent)]?.value, edit)
+        let wrong = SignedAgentProfile.Target(origin: origin.description, owner: owner, host: target.host,
+                                              agent: target.agent, workspace: "elsewhere", app: "app")
+        let isolated = try await restarted.cachedManagement(targets: [wrong])
+        XCTAssertTrue(isolated.isEmpty)
+        _ = try await restarted.managementRecords(targets: [target])
+        let result = try await restarted.managementRecords(targets: [target])
+        let record = try XCTUnwrap(result[AccountAgent.profileKey(agent: target.agent)])
+        XCTAssertTrue(SignatureVerifier.verify(record.event))
+        XCTAssertEqual(record.value, edit)
+        let cached = try await mailbox().cachedManagement(targets: [target])
+        XCTAssertEqual(cached[AccountAgent.profileKey(agent: target.agent)]?.value, edit)
+        let bodies = await service.managementBodies
+        XCTAssertEqual(bodies.count, 2)
+        for body in bodies {
+            let wire = String(decoding: body, as: UTF8.self)
+            XCTAssertFalse(wire.contains(edit.instructions))
+            XCTAssertFalse(wire.contains(edit.name))
+            XCTAssertFalse(wire.contains(edit.request))
+        }
     }
 }

@@ -135,6 +135,19 @@ final class AgentMachineReconcilerTests: XCTestCase {
                    granteeId: delegate, canRead: true, canWrite: true)
     }
 
+    func testSignedManagementBlocksEditionBypass() async throws {
+        let (store, host, approval, _) = make()
+        let reconciler = AgentMachineReconciler(workspaceId: workspace, ownerActorId: owner, machineBindingId: binding,
+            store: store, host: host, approval: approval, signedManagement: true)
+        await approval.set(true)
+        await store.add(try t.row(1))
+        let first = try await reconciler.reconcile()
+        XCTAssertEqual(first[agent], .provisioned)
+        await store.add(try t.row(2, t.edit(2, base: 1) { $0.harness = .pi; $0.model = "" }))
+        let next = try await reconciler.reconcile()
+        XCTAssertEqual(next[agent], .blocked("signed_management_required"))
+    }
+
     func testOwnerCreateWaitsForLocalApprovalThenProvisionsOnceAndAppliesEdits() async throws {
         let (store, host, approval, r) = make()
         let create = try t.row(1)

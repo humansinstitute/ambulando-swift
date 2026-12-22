@@ -294,8 +294,15 @@ public final class HostControlServer: @unchecked Sendable {
             case ("GET", "/v1/state"):
                 return (200, encodeJSON(try await engine.stateSnapshot()))
 
+            case ("POST", "/v1/management-profile"):
+                guard let registry else { throw LocalAgentError.message("Missing device") }
+                let command = try decoder.decode(ManagementCommand.self, from: body)
+                let device = await registry.deviceIdentity().deviceId
+                return (200, encodeJSON(try await engine.management(command, device: device)))
+
             case ("POST", "/v1/account-settings"):
                 let command = try decoder.decode(SettingsCommand.self, from: body)
+                guard registry == nil || command.edit == nil else { throw LocalAgentError.message("Signed settings required") }
                 return (200, encodeJSON(try await engine.accountSettings(command)))
 
             case ("GET", "/v1/profile"):
@@ -561,6 +568,10 @@ public actor LocalAgentHostClient {
 
     public func recentLogs() async throws -> [LocalAgentLogEntry] {
         try await send("GET", path: "/v1/logs", as: [LocalAgentLogEntry].self)
+    }
+
+    public func management(_ command: ManagementCommand) async throws -> NostrEvent {
+        try await send("POST", path: "/v1/management-profile", body: JSONEncoder().encode(command), as: NostrEvent.self)
     }
 
     public func accountSettings(owner: String, origin: String, agent: String, link: Bool = false,

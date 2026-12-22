@@ -507,7 +507,7 @@ extension AgentsView {
 
     @ViewBuilder private func detail(_ row: UnifiedAgent?, _ value: AgentsSnapshot, now: Date) -> some View {
         if let row {
-            let tabs = row.sections.compactMap { MacAgentTab(rawValue: $0.rawValue) }
+            let tabs = row.owned != nil ? [MacAgentTab.overview, .access, .activity, .advanced] : row.sections.compactMap { MacAgentTab(rawValue: $0.rawValue) }
             let shown = tabs.contains(tab) ? tab : .overview
             panel(row, tabs: tabs, shown: shown, value: value, now: now)
         } else if case .activity = selection {
@@ -585,6 +585,16 @@ extension AgentsView {
                 }
                 if shown == .activity { activities(value.activity.filter { $0.agentNpub == npub }, value, now) }
                 if shown == .access, let installed { workspaceAccess(installed) }
+                if let owned = row.owned, !localLinked {
+                    MacRemoteControls(entry: owned, tab: shown, roster: ui.accountAgents, scope: model.agentAccount)
+                        .id(owned.snapshot.id)
+                    if shown == .advanced {
+                        Section("Home Mac") {
+                            LabeledContent("Host identifier", value: owned.snapshot.host)
+                            Text("Manage credentials, key recovery and helper installation on the home Mac.")
+                        }
+                    }
+                }
                 if shown == .advanced && !localLinked, let npub { MacAgentKeyRow(npub: npub) }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         }

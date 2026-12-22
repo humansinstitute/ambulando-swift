@@ -174,10 +174,16 @@ extension LocalAgentProfileTests {
         edit.instructions = "Be precise"
         edit.status = "pending"
         edit.request = UUID().uuidString
-        let applied = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent, edit: edit)
-        XCTAssertEqual(applied?.status, "applied")
+        for namespace in ["v1", "v2"] {
+            do {
+                _ = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent, edit: edit, namespace: namespace)
+                XCTFail("Unsigned legacy edits must not cross production IPC")
+            } catch {}
+        }
         let profile = try await scoped.profile()
-        XCTAssertEqual(profile?.name, edit.name)
+        XCTAssertNotEqual(profile?.name, edit.name)
+        let current = try await scoped.accountSettings(owner: owner, origin: origin, agent: agent)
+        XCTAssertEqual(current?.base, linked?.base)
         await registry.shutdownAll()
     }
 }
