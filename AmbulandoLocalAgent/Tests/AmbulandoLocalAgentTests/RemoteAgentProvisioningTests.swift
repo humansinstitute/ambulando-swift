@@ -263,6 +263,39 @@ extension RemoteAgentProvisioningTests {
         } catch {}
     }
 
+    func testProjectConsentMigrationAndIsolation() {
+        var consent = RemoteProjectConsent(binding: "a", entry: ["binding": "a", "path": "/one"])
+        consent.add("/two")
+        consent.add("/one")
+        consent.add("/")
+        let saved = RemoteProjectConsent(binding: "a", entry: consent.entry)
+        XCTAssertEqual(saved.paths, ["/one", "/two"])
+        XCTAssertEqual(saved.matching(["/one"]), "/one")
+        XCTAssertEqual(saved.matching(["/two"]), "/two")
+        XCTAssertNil(saved.matching(["/", "/one/sub", "/two-more", "/TWO"]))
+        XCTAssertTrue(RemoteProjectConsent(binding: "b", entry: consent.entry).paths.isEmpty)
+    }
+
+    func testTwoSelectedProjectsPermitSeparateLaunchesOnly() throws {
+        let root = URL(fileURLWithPath: canonicalFilesystemPath(try tempDir("projects").path))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dirs = ["one", "two", "three", "one/child"].map { root.appendingPathComponent($0) }
+        for dir in dirs { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false) }
+        var consent = RemoteProjectConsent(binding: "a", entry: ["binding": "a", "path": dirs[0].path])
+        consent.add(dirs[1].path)
+        func validate(_ paths: [String]) throws {
+            try RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: "Test",
+                             workingFolder: paths[0], paths: paths, localProject: consent.matching(paths),
+                             modes: paths.map { _ in .readWrite }).validate()
+        }
+        try validate([dirs[0].path])
+        try validate([dirs[1].path])
+        XCTAssertThrowsError(try validate([dirs[2].path]))
+        XCTAssertThrowsError(try validate([dirs[3].path]))
+        XCTAssertThrowsError(try validate([root.path]))
+        XCTAssertThrowsError(try validate([dirs[0].path, dirs[1].path]))
+    }
+
     func testRemoteWorkingFolderPolicyRejectsEscapeAndReplacement() throws {
         let root = URL(fileURLWithPath: canonicalFilesystemPath(try tempDir("policy").path))
         defer { try? FileManager.default.removeItem(at: root) }

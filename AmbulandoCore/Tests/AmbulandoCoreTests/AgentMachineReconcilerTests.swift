@@ -316,6 +316,11 @@ final class AgentMachineReconcilerTests: XCTestCase {
         XCTAssertEqual(writes.count, 3)
         XCTAssertNotNil(writes[1].1, "updates the existing row")
         XCTAssertEqual(writes[2].0.offered, true, "keeps the owner's choice")
+        try await r.syncOffer(label: "Mini", offered: nil, modelIds: ["pi", "claude_code"], modelsReportedAt: "2026-12-20T00:11:00.123Z")
+        writes = await store.machineWrites
+        XCTAssertEqual(writes.count, 4)
+        XCTAssertTrue(writes[3].0.offered)
+        XCTAssertEqual(writes[3].0.modelsReportedAt, "2026-12-20T00:11:00.123Z")
     }
 
     func testALocalDeclineHoldsAfterARestartWithoutAskingAgain() async throws {

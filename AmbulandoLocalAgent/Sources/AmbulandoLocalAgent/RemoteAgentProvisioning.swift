@@ -218,3 +218,31 @@ extension LocalAgentRegistry {
         return binding
     }
 }
+
+/// Local consent only. Legacy single-path records migrate on the next owner edit.
+public struct RemoteProjectConsent {
+    public let binding: String
+    public private(set) var paths: [String] = []
+
+    public init(binding: String, entry: [String: Any]?) {
+        self.binding = binding
+        guard !binding.isEmpty, entry?["binding"] as? String == binding else { return }
+        if let values = entry?["paths"] as? [String] {
+            for path in values { add(path) }
+        } else if entry?["paths"] == nil, let legacy = entry?["path"] as? String {
+            add(legacy)
+        }
+    }
+
+    public mutating func add(_ path: String) {
+        guard path.hasPrefix("/"), path != "/", !path.utf8.contains(0),
+              !paths.contains(where: { $0.utf8.elementsEqual(path.utf8) }) else { return }
+        paths.append(path)
+    }
+
+    public var entry: [String: Any] { ["binding": binding, "paths": paths] }
+
+    public func matching(_ requested: [String]) -> String? {
+        paths.first { path in requested.contains { $0.utf8.elementsEqual(path.utf8) } }
+    }
+}

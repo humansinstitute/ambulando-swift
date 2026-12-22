@@ -401,7 +401,17 @@ public struct AgentMachineReconciler: Sendable {
         let current = try await currentOffer()
         let next = try AgentMachineOffer(bindingId: machineBindingId, label: label, offered: offered ?? current?.offered ?? false,
                                          modelIds: modelIds, modelsReportedAt: modelsReportedAt)
-        if let current, current.samePayload(next) { return }
+        if let current, current.samePayload(next) {
+            // Republish the signed timestamp at the model report cadence, even with unchanged models.
+            func date(_ value: String) -> Date? {
+                let parser = ISO8601DateFormatter()
+                if let date = parser.date(from: value) { return date }
+                parser.formatOptions.insert(.withFractionalSeconds)
+                return parser.date(from: value)
+            }
+            guard let fresh = date(modelsReportedAt),
+                  date(current.modelsReportedAt).map({ fresh.timeIntervalSince($0) >= 600 }) ?? true else { return }
+        }
         try await store.saveMachine(next, existingId: current?.meta?.id)
     }
 }

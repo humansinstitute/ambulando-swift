@@ -265,12 +265,11 @@ final class MacAgentDefinitions {
         try await checkHost(context, machine, review)
         let settings = review.hostSettings
         let permission = UserDefaults.standard.dictionary(forKey: "remoteProject." + context.scope)
-        let project = permission?["binding"] as? String == context.bindingId ? permission?["path"] as? String : nil
+        let consent = RemoteProjectConsent(binding: context.bindingId, entry: permission)
         let launch = RemoteLaunch(claim: review.id, instructions: review.instructions,
                                   workingFolder: review.workingFolder, paths: settings.folders.map(\.path),
-                                  localProject: project.flatMap { path in
-                                      settings.folders.contains { $0.path.utf8.elementsEqual(path.utf8) } ? path : nil
-                                  }, modes: settings.folders.map { $0.mode == .readWrite ? .readWrite : .readOnly })
+                                  localProject: consent.matching(settings.folders.map(\.path)),
+                                  modes: settings.folders.map { $0.mode == .readWrite ? .readWrite : .readOnly })
         guard locallyEnabled(context) else { throw AgentApplyFailure("host_policy") }
         // The unsandboxed helper resolves the user's home and checks directory descriptors.
         let summary: LocalAgentSummary
@@ -894,7 +893,7 @@ private struct RemoteHostConsent: View {
     @Environment(MacUI.self) private var ui
     let scope: String
     @State private var enabled = false
-    @State private var project: String?
+    @State private var projects: [String] = []
     @State private var busy = false
     @State private var failed = false
 
@@ -906,7 +905,7 @@ private struct RemoteHostConsent: View {
                 do {
                     try await ui.agentDefinitions.allowRemote(value, scope: scope, model: model)
                     enabled = value
-                    if !value { project = nil }
+                    if !value { projects = [] }
                     failed = false
                 } catch { failed = true }
             }
@@ -925,18 +924,30 @@ private struct RemoteHostConsent: View {
                 guard panel.runModal() == .OK, let path = panel.url?.path, path != "/",
                       model.isUnlocked, model.selectedWorkspaceBoundary?.id == scope,
                       UserDefaults.standard.string(forKey: "remoteHost." + scope) == binding else { return }
-                UserDefaults.standard.set(["binding": binding, "path": path], forKey: "remoteProject." + scope)
-                project = path
+                var consent = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: "remoteProject." + scope))
+                consent.add(path)
+                UserDefaults.standard.set(consent.entry, forKey: "remoteProject." + scope)
+                projects = consent.paths
             }
             .onAppear {
-                let entry = UserDefaults.standard.dictionary(forKey: "remoteProject." + scope)
-                if entry?["binding"] as? String == UserDefaults.standard.string(forKey: "remoteHost." + scope) {
-                    project = entry?["path"] as? String
+                let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) ?? ""
+                projects = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: "remoteProject." + scope)).paths
+            }
+            ForEach(Array(projects.enumerated()), id: \.offset) { _, path in
+                HStack {
+                    Text(verbatim: path)
+                    Button("Remove") {
+                        guard model.isUnlocked, model.selectedWorkspaceBoundary?.id == scope,
+                              let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) else { return }
+                        let key = "remoteProject." + scope
+                        let consent = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: key))
+                        projects = consent.paths.filter { !$0.utf8.elementsEqual(path.utf8) }
+                        UserDefaults.standard.set(["binding": binding, "paths": projects] as [String: Any], forKey: key)
+                    }
                 }
             }
-            if let project { Text(verbatim: project) }
         }
-        Text("New agents can request folders under ~/Ambulando Remote or the exact authorized project. Turning off hosting clears project permission for future agents.")
+        Text("New agents can request folders under ~/Ambulando Remote or one exact authorized project. Add each project separately. Turning off hosting clears project permission for future agents.")
             .font(.caption)
         if failed { Text("Couldn’t change remote hosting.") }
     }
