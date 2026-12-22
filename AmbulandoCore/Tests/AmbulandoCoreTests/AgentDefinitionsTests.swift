@@ -65,9 +65,33 @@ final class AgentDefinitionsTests: XCTestCase {
         XCTAssertFalse(rows.conflictsWithLegacyAgent(id: Self.id(9), target: Self.id(8), name: "Autopilot"))
         rows.statuses = [AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId,
                                      requested: draft, applied: nil, state: .awaitingLocalApproval)]
+        let meta = AgentRowMeta(id: Self.id(8), ownerId: owner, creatorActorId: owner, createdAt: "now")
+        rows.statuses[0].meta = meta
         XCTAssertEqual(rows.legacyDrafts(owner: owner), [draft])
+        let waiting = rows.statuses[0]
         rows.statuses = [AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId, requested: draft, applied: nil, state: .rejected)]
         XCTAssertTrue(rows.legacyDrafts(owner: owner).isEmpty)
+        func conflicts() -> Bool {
+            rows.conflictsWithLegacyAgent(id: Self.id(9), target: draft.machineBindingId, name: "AUTOPILOT")
+        }
+        XCTAssertTrue(conflicts())
+        var retired = AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId,
+                                  requested: draft, applied: nil, state: .rejected, reason: AgentWorkspaceRows.retirementReason)
+        retired.meta = draft.meta
+        rows.statuses = [retired]
+        XCTAssertTrue(conflicts(), "delegate cannot retire")
+        retired.meta = meta
+        rows.statuses = [retired, waiting]
+        XCTAssertTrue(rows.legacyDrafts(owner: owner).isEmpty)
+        XCTAssertFalse(conflicts())
+        XCTAssertTrue(rows.conflictsWithLegacyAgent(id: draft.agentId, target: Self.id(8), name: "Other"))
+        rows.editions.append(try row(5, edit(2, base: 4)))
+        XCTAssertTrue(conflicts())
+        rows.editions = [draft]
+        rows.statuses.append(AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId,
+                                         requested: draft, applied: draft, state: .applied))
+        XCTAssertTrue(conflicts())
+        XCTAssertTrue(AgentWorkspaceRows(editions: [try row(4)]).legacyDrafts(owner: owner).isEmpty)
     }
 
     func testAccessExpansionPerTheSharedVectors() throws {

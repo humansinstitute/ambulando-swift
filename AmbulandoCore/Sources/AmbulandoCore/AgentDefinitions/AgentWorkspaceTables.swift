@@ -68,14 +68,26 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
     }
 
     public func rows() async throws -> AgentWorkspaceRows {
+        try await rows(strictHistory: false)
+    }
+
+    public func rows(strictHistory: Bool) async throws -> AgentWorkspaceRows {
         let live = try await members()
         let members = Set(live.map { $0.actorId.lowercased() })
         var rows = try await client.withTypedScope {
             try await verify()
-            return AgentWorkspaceRows(editions: try await tables.rows("agent_editions").compactMap { try? AgentEdition(row: $0) },
+            let editions = try await tables.rows("agent_editions")
+            let statuses = try await tables.rows("agent_status")
+            return AgentWorkspaceRows(editions: try editions.compactMap {
+                                          if strictHistory { return try AgentEdition(row: $0) }
+                                          return try? AgentEdition(row: $0)
+                                      },
                                       grants: try await tables.rows("agent_grants").compactMap { try? AgentGrant(row: $0) },
                                       machines: try await tables.rows("agent_machines").compactMap { try? AgentMachineOffer(row: $0) },
-                                      statuses: try await tables.rows("agent_status").compactMap { try? AgentStatus(row: $0) },
+                                      statuses: try statuses.compactMap {
+                                          if strictHistory { return try AgentStatus(row: $0) }
+                                          return try? AgentStatus(row: $0)
+                                      },
                                       members: members)
         }
         rows.chiefActorId = await currentChief(live)
@@ -114,6 +126,33 @@ public struct AgentWorkspaceTables: AgentDefinitionStore {
 
     public func insertEdition(_ edition: AgentEdition) async throws {
         try await insert("agent_editions", id: edition.id, fields: edition.rowFields)
+    }
+
+    public func retireLegacyDraft(_ draft: AgentEdition) async throws {
+        let stale = FreshCoreError("legacy_draft_changed")
+        guard let owner = ownerHint, owner == draft.meta.ownerId, draft.homeWorkspaceId == workspaceId,
+              let viewerNpub, try await members().contains(where: {
+                  $0.actorId.lowercased() == owner && $0.npub == viewerNpub && $0.workspaceId == workspaceId
+              }) else { throw stale }
+        let status = AgentStatus(agentId: draft.agentId, machineBindingId: draft.machineBindingId,
+                                 requested: draft, applied: nil, state: .rejected,
+                                 reason: AgentWorkspaceRows.retirementReason)
+        let id = CoreCanonicalIds.deterministicNameUUID("legacy-retirement|\(workspaceId)|\(owner)|\(draft.id)")
+        let fresh = try await legacyHistory()
+        guard fresh.legacyDrafts(owner: owner).contains(draft) else { throw stale }
+        try Task.checkCancellation()
+        try await insert("agent_status", id: id, fields: status.rowFields(id: id, ownerId: owner))
+        guard try await legacyHistory().retired(draft) else { throw stale }
+    }
+
+    // Never infer absence from a lossy decode when deciding whether an identity is unused.
+    func legacyHistory() async throws -> AgentWorkspaceRows {
+        try await client.withTypedScope {
+            try await verify()
+            return AgentWorkspaceRows(
+                editions: try await tables.rows("agent_editions").map { try AgentEdition(row: $0) },
+                statuses: try await tables.rows("agent_status").map { try AgentStatus(row: $0) })
+        }
     }
 
     public func insertStatus(_ status: AgentStatus) async throws {

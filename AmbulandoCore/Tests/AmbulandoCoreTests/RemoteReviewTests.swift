@@ -19,6 +19,21 @@ final class RemoteReviewTests: XCTestCase {
                  ]) : .null])
     }
 
+    func testRemoteCLIDefaultsRequireBareHarness() throws {
+        for harness in ["codex", "claude_code"] {
+            var row = try XCTUnwrap(event("propose").fields)
+            var spec = try XCTUnwrap(row["spec"]?.fields)
+            spec["harness"] = .string(harness)
+            spec["model_id"] = .string("default")
+            row["spec"] = .object(spec)
+            let review = try XCTUnwrap(RemoteReview.read([.object(row)], owner: owner).first)
+            XCTAssertEqual(review.settings.modelId, "default")
+            let settings = review.hostSettings
+            XCTAssertTrue(AgentDefinitions.modelUsable([harness], harness: settings.harness, modelId: settings.modelId))
+            XCTAssertFalse(AgentDefinitions.modelUsable([harness + "/specific"], harness: settings.harness, modelId: settings.modelId))
+        }
+    }
+
     func testAirPeteApprovalPreservesMiniMeProjectAndBriefing() throws {
         let project = "/Users/mini/code/wm/autopilot"
         let briefing = String(repeating: "Review Autopilot. Preserve local edits.\n", count: 180)

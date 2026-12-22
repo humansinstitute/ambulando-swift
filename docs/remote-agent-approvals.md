@@ -12,7 +12,9 @@ For Codex and Claude Code, model ID `default` explicitly selects the installed C
 
 ## Legacy drafts
 
-The Mac Agents landing page counts waiting v9 proposals independently of the target helper. Unavailable approvals mean the read failed or the workspace lacks the required profile. Only a successful read can show zero waiting. A delegated v7 creation without a terminal status appears separately as read-only. It has no signed remote working directory and briefing. Do not copy, adopt or resubmit it. A conflicting legacy identity or same-name creation on the target blocks remote claiming.
+The Mac Agents landing page counts waiting v9 proposals independently of the target helper. Unavailable approvals mean the read failed or the workspace lacks the required profile. Only a successful read can show zero waiting. A delegated v7 creation without a terminal status appears separately. It has no signed remote working directory and briefing. Do not copy, adopt or resubmit it. In Mac **Agents**, the owner can choose **Retire draft…** and verify the workspace, agent, edition and target before confirming. This appends an owner rejection to agent_status and preserves the original edition. If confirmation fails, refresh before retrying.
+
+The original agent ID remains reserved. A distinct signed proposal may reuse the name on that target after verified retirement. Another edition, an applied identity or a conflicting status keeps the name reserved. Review the new briefing, project and permissions in **Agent approvals**. Retirement grants no approval.
 
 ## Storage and recovery
 

@@ -14,21 +14,39 @@ extension ChiefOfStaffAssignment {
 
 /// Storage 7 rows of one workspace as the owner reads them, plus live workspace membership and assignment.
 public struct AgentWorkspaceRows: Sendable {
-    /// Informational only. A missing status is not authorization to create or adopt.
-    public func legacyDrafts(owner: String) -> [AgentEdition] {
-        editions.filter { draft in
-            draft.kind == .create && draft.meta.ownerId == owner &&
-            !statuses.contains { status in
-                status.agentId == draft.agentId && status.machineBindingId == draft.machineBindingId &&
-                status.state != .awaitingLocalApproval
-            }
+    static let retirementReason = "legacy_draft_retired"
+
+    // A stale awaiting report can arrive after rejection. Only an exact owner retirement
+    // survives that race. Any evidence of provisioning or another edition keeps the name reserved.
+    private func legacyState(_ draft: AgentEdition, owner: String) -> Bool? {
+        guard draft.kind == .create, draft.revisionNo == 1, draft.baseEditionId.isEmpty,
+              draft.meta.ownerId == owner, draft.meta.creatorActorId != owner,
+              editions.filter({ $0.agentId == draft.agentId }) == [draft] else { return nil }
+        var retired = false
+        for status in statuses where status.agentId == draft.agentId {
+            guard status.meta?.ownerId == owner, status.meta?.creatorActorId == owner,
+                  status.machineBindingId == draft.machineBindingId, status.requestedEditionId == draft.id,
+                  status.requestedRevisionNo == draft.revisionNo, status.appliedEditionId.isEmpty,
+                  status.appliedRevisionNo == 0, status.agentNpub.isEmpty else { return nil }
+            if status.state == .awaitingLocalApproval { continue }
+            guard status.state == .rejected, status.reason == Self.retirementReason else { return nil }
+            retired = true
         }
+        return retired
+    }
+
+    public func legacyDrafts(owner: String) -> [AgentEdition] {
+        editions.filter { legacyState($0, owner: owner) == false }
+    }
+
+    func retired(_ draft: AgentEdition) -> Bool {
+        legacyState(draft, owner: draft.meta.ownerId) == true
     }
 
     public func conflictsWithLegacyAgent(id: String, target: String, name: String) -> Bool {
         editions.contains { edition in
             edition.agentId == id || (edition.kind == .create && edition.machineBindingId == target &&
-                edition.settings.name.caseInsensitiveCompare(name) == .orderedSame)
+                edition.settings.name.caseInsensitiveCompare(name) == .orderedSame && !retired(edition))
         }
     }
 
@@ -172,6 +190,7 @@ public struct AgentMachineReconciler: Sendable {
         let requested = AgentDefinitions.requestedEdition(pass.rows.editions, ownerActorId: ownerActorId, agentId: agentId,
                                                           authority: pass.authority, appliedEditionId: appliedId)
         guard let edition = requested.edition, edition.machineBindingId == machineBindingId else { return .skipped }
+        if pass.rows.retired(edition) { return .rejected }
         let applied = pass.rows.editions.first { $0.id == appliedId }
         let bound = pass.bindings.first { $0.definitionId == agentId }
         // Once an agent's home moved elsewhere, this workspace's editions are passive here (only a promote acts).

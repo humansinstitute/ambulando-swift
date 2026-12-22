@@ -250,7 +250,7 @@ final class MacAgentDefinitions {
 
     private func checkHost(_ context: Context, _ machine: MacAgentMachineHost, _ item: RemoteReview) async throws {
         let devices = try await context.typed.routineDevices(.list)
-        let rows = try await context.store.authorizationRows()
+        let rows = try await context.store.rows(strictHistory: true)
         let settings = item.hostSettings
         guard locallyEnabled(context), item.target == context.bindingId,
               devices.contains(where: { $0.id == item.target && $0.fingerprint == context.fingerprint && !$0.revoked }),

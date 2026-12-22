@@ -42,7 +42,15 @@ final class AgentWorkspaceTablesTests: XCTestCase {
             let table = url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
             if request.httpMethod == "GET" { return (200, ["row": ["id": url.lastPathComponent, "row_version": "3"]]) }
             let body = try CoreJSON.parse(XCTUnwrap(request.httpBody))
-            lock.withLock { writes.append((request.httpMethod!, table, body)) }
+            lock.withLock {
+                writes.append((request.httpMethod!, table, body))
+                if table == "agent_status", var fields = body["data"]?.fields {
+                    fields["id"] = .string(url.lastPathComponent)
+                    fields["created_by_actor_id"] = fields["owner_id"]
+                    fields["created_at"] = .string("now")
+                    rows[table, default: []].append(.object(fields))
+                }
+            }
             return (200, ["row": ["id": url.lastPathComponent]])
         }
     }
@@ -56,6 +64,26 @@ final class AgentWorkspaceTablesTests: XCTestCase {
             store: LocalStore(directory: directory), signer: makeIdentity(), transport: StubTransport { try server.respond($0) },
             engine: SyncEngine(), writeActivity: WorkspaceActivity(), assignment: { nil })
         return try runtime.agentWorkspaceTables(ownerActorId: AgentDefinitionsTests.id(7))
+    }
+
+    func testRetirementRechecksSnapshotAndOnlyAppendsOneOwnerStatus() async throws {
+        let server = Server()
+        let store = try await store(server)
+        let t = AgentDefinitionsTests()
+        let draft = try t.row(4, .init(home: server.workspace), by: t.delegate)
+        var fields = draft.rowFields.fields!
+        fields["created_by_actor_id"] = .string(t.delegate)
+        fields["created_at"] = .string(draft.meta.createdAt)
+        server.rows["agent_editions"] = [.object(fields)]
+        let changed = try t.row(4, .init(home: server.workspace, name: "Changed"), by: t.delegate)
+        do { try await store.retireLegacyDraft(changed); XCTFail("stale preview") } catch {}
+        XCTAssertTrue(server.writes.isEmpty)
+        try await store.retireLegacyDraft(draft)
+        do { try await store.retireLegacyDraft(draft); XCTFail("duplicate") } catch {}
+        XCTAssertEqual(server.writes.map(\.1), ["agent_status"])
+        let history = try await store.rows()
+        XCTAssertEqual(history.editions, [draft])
+        XCTAssertTrue(history.retired(draft))
     }
 
     func testReadsVerifiedRowsSkipsMalformedAndWritesUnderTheOwner() async throws {

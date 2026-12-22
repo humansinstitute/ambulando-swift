@@ -757,6 +757,9 @@ private struct MacApprovalSummary: View {
     @State private var showing = false
     @State private var status = "Checking approvals…"
     @State private var legacy = [AgentEdition]()
+    @State private var selection: AgentEdition?
+    @State private var retiring: AgentEdition?
+    @State private var result = ""
     @State private var legacyFailed = false
 
     var body: some View {
@@ -767,17 +770,46 @@ private struct MacApprovalSummary: View {
                 Spacer()
             }
             if legacyFailed { Text("Legacy drafts unavailable.") }
+            if !result.isEmpty { Text(result) }
             ForEach(legacy) { draft in
-                Text("Legacy draft · \(draft.settings.name) · Target \(draft.machineBindingId) · Read only. No signed remote briefing. Do not recreate this agent.")
-                    .font(.caption).textSelection(.enabled)
+                HStack {
+                    Text("Unsigned legacy draft · \(draft.settings.name) · Target \(draft.machineBindingId)")
+                        .font(.caption).textSelection(.enabled)
+                    Button("Retire draft…") { selection = draft }
+                        .disabled(retiring != nil || legacyFailed)
+                }
             }
         }
         .padding(.horizontal, 20).padding(.bottom, 8)
         .sheet(isPresented: $showing) {
             RemoteReviewSheet(scope: scope, typed: typed, store: store, label: label)
         }
-        .task(id: showing) {
-            while !showing && !Task.isCancelled {
+        .alert("Retire unsigned draft?", isPresented: Binding(
+            get: { selection != nil }, set: { if !$0 { selection = nil } }
+        ), presenting: selection) { draft in
+            Button("Retire draft", role: .destructive) {
+                guard retiring == nil else { return }
+                retiring = draft
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { draft in
+            Text("\(label) · \(draft.settings.name)\nAgent \(draft.agentId)\nEdition \(draft.id)\nTarget \(draft.machineBindingId)\nHistory stays intact. No agent will be created.")
+        }
+        .task(id: retiring?.id) {
+            guard let draft = retiring else { return }
+            defer { retiring = nil }
+            result = "Checking draft…"
+            do {
+                try await typed.agentWorkspaceTables(ownerActorId: draft.meta.ownerId).retireLegacyDraft(draft)
+                legacy.removeAll { $0.id == draft.id }
+                result = "Draft retired. A new signed proposal needs separate approval."
+            } catch {
+                legacyFailed = true
+                result = "Retirement unconfirmed. Check the refreshed draft list before retrying."
+            }
+        }
+        .task(id: showing || retiring != nil) {
+            while !showing && retiring == nil && !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(60))
             }
@@ -790,9 +822,9 @@ private struct MacApprovalSummary: View {
                 .first(where: { $0.npub == scope.signerNpub }) else { throw FreshCoreError("owner_unavailable") }
             let owner = member.actorId.lowercased()
             do {
-                let rows = try await typed.agentWorkspaceTables(ownerActorId: owner).rows()
+                let rows = try await typed.agentWorkspaceTables(ownerActorId: owner).rows(strictHistory: true)
                 try Task.checkCancellation()
-                legacy = rows.legacyDrafts(owner: owner)
+                legacy = rows.legacyDrafts(owner: owner).filter { $0.homeWorkspaceId == scope.workspaceId }
                 legacyFailed = false
             } catch {
                 if Task.isCancelled { return }
