@@ -364,7 +364,10 @@ extension AgentMailboxV2Tests {
         do { try await box.enqueueManagement(edit); XCTFail("credential accepted") } catch {}
         edit.about = ""
         try await box.enqueueManagement(edit)
-        do { _ = try await box.managementRecords(targets: [target]); XCTFail("expected interruption") } catch {}
+        let interrupted = try await box.syncManagement(targets: [target])
+        XCTAssertTrue(interrupted.deliveryFailed)
+        XCTAssertEqual(interrupted.records["queued-" + AccountAgent.profileKey(agent: target.agent)]?.value, edit)
+        XCTAssertNil(interrupted.records[AccountAgent.profileKey(agent: target.agent)])
         let restarted = mailbox()
         let local = try await restarted.cachedManagement(targets: [target])
         XCTAssertEqual(local[AccountAgent.profileKey(agent: target.agent)]?.value, edit)

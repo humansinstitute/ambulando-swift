@@ -141,7 +141,7 @@ final class MacAgentDefinitions {
                 offers[workspaceId] = nil
                 notes[workspaceId] = nil
             } else {
-                notes[workspaceId] = "Agent definitions unavailable. Retrying."
+                notes[workspaceId] = "Workspace provisioning unavailable. Retrying separately from signed settings."
             }
             return
         }
@@ -178,7 +178,7 @@ final class MacAgentDefinitions {
                     await gate.recordStorage7Unavailable(for: entry.boundary)
                     if found.current() { offers[workspaceId] = nil }
                 } else {
-                    problems.append("Agent definitions unavailable. Retrying.")
+                    problems.append("Workspace provisioning unavailable. Retrying separately from signed settings.")
                 }
             }
         } else if let reason = found.reportProblem {

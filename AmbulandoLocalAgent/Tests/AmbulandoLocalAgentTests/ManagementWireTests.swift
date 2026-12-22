@@ -68,6 +68,22 @@ final class ManagementWireTests: XCTestCase {
         XCTAssertEqual(snapshot.request, edit.request)
         let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
         do { _ = try await reopened.management(valid, device: "fixture"); XCTFail("replay accepted") } catch {}
+        // Recover a committed edit after interruption before the private snapshot PUT.
+        let recovery = ManagementCommand(workspace: target.workspace, app: target.app,
+                                         snapshotRevision: 3, editRevision: 0, event: nil)
+        let proof = try await reopened.management(recovery, device: "fixture")
+        XCTAssertTrue(NostrSerialization.verify(proof))
+        XCTAssertEqual(proof.pubkey, agent)
+        let recovered = try ManagementProfile.parse(proof.content, target: target, revision: 3, snapshot: true)
+        XCTAssertEqual(recovered.request, edit.request)
+        XCTAssertEqual(recovered.status, "applied")
+        XCTAssertNotEqual(recovered.base, edit.base)
+        XCTAssertEqual(recovered.base, snapshot.base)
+        XCTAssertEqual(recovered.name, edit.name)
+        XCTAssertEqual(recovered.displayName, edit.displayName)
+        XCTAssertEqual(recovered.about, edit.about)
+        XCTAssertEqual(recovered.instructions, edit.instructions)
+        XCTAssertEqual(recovered.picture, edit.picture)
         let stored = try await reopened.accountSettings(link)
         XCTAssertEqual(stored?.instructions, edit.instructions)
         XCTAssertEqual(stored?.name, edit.name)

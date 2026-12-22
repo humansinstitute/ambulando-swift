@@ -65,9 +65,13 @@ final class MacAccountAgents {
         let permitted = signedProfiles.filter { targets.contains($0.value.target) }
         if permitted.count != signedProfiles.count { signedProfiles = permitted }
         let records: [String: AgentMailbox.ManagementRecord]
-        if cachedOnly { records = try await box.cachedManagement(targets: targets) }
-        else { records = try await box.managementRecords(targets: targets) }
         var failed = false
+        if cachedOnly { records = try await box.cachedManagement(targets: targets) }
+        else {
+            let result = try await box.syncManagement(targets: targets)
+            records = result.records
+            failed = result.deliveryFailed
+        }
         guard active() else { return }
         for entry in entries where entry.hosts.count == 1 {
             for controls in [false, true] {
@@ -75,7 +79,8 @@ final class MacAccountAgents {
                     let key = controls ? "runtime-" + entry.agent : entry.agent
                     let snapshot = records[controls ? "r_" + entry.snapshot.id.dropFirst(2) : entry.snapshot.id]?.value
                     let slot = controls ? "c_" + String(entry.snapshot.profileKey.dropFirst(2)) : entry.snapshot.profileKey
-                    let edit = records[slot]
+                    let queued = records["queued-" + slot]
+                    let edit = queued ?? records[slot]
                     let conflict = records["blocked-" + slot]?.value
                     if blocked[key] != conflict { blocked[key] = conflict }
                     let tooOld = edit.map { $0.event.created_at < Int(Date().timeIntervalSince1970) - (controls ? 180 : 86400) } == true
@@ -89,7 +94,8 @@ final class MacAccountAgents {
                         if desiredProfiles[key] != edit?.value { desiredProfiles[key] = edit?.value }
                         if edit?.value.request == snapshot.request { waiting.remove(key) }
                     }
-                    guard let local = locals.first(where: { $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
+                    // Never apply a cached or unsent draft on the host.
+                    guard !cachedOnly, queued == nil, let local = locals.first(where: { $0.2 == entry.agent && AmbulandoCore.SHA256Hex.of($0.0.deviceId) == entry.snapshot.host }),
                           snapshot?.revision != UInt64.max else { continue }
                     let pending = edit.flatMap { tooOld || $0.value.request == snapshot?.request ? nil : $0 }
                     guard pending != nil || heartbeat || snapshot == nil || (!controls && snapshot?.base != local.3.base) else { continue }
@@ -212,6 +218,7 @@ final class MacAccountAgents {
         try await currentBox.enqueueManagement(edit)
         guard self.account == account else { return }
         waiting.insert(key)
+        desiredProfiles[key] = edit
         requestRefresh()
     }
 
@@ -745,6 +752,18 @@ extension MacAccountAgents {
                 let pending = controls ? snapshot.command(.stop, argument: "", subject: "", sequence: 1) :
                     SignedAgentProfile(target: target, revision: 1, base: snapshot.base, request: UUID().uuidString.lowercased(),
                         status: "pending", name: "Fixture", displayName: "Test", about: "Synthetic", instructions: "Test only", picture: "")
+                if !controls {
+                    var active: ProfileEditSession? = ProfileEditSession(snapshot)
+                    guard let editor = active else { throw IdentityError.locked }
+                    let field = Bindable(wrappedValue: editor).projectedValue.value.name
+                    field.wrappedValue = pending.name
+                    let submitted = editor.value
+                    active = nil
+                    active = ProfileEditSession(snapshot)
+                    field.wrappedValue = "Delayed field update"
+                    try MacThreadRegression.require(submitted.name == pending.name && active?.value == snapshot,
+                                                    "Old text bindings cannot alter submitted or reopened edits")
+                }
                 try await remoteBoxes.current.enqueueManagement(pending)
                 _ = try await remoteBoxes.current.managementRecords(targets: [target])
                 let received = try await hostBoxes.current.managementRecords(targets: [target])
@@ -894,12 +913,24 @@ private extension Optional {
 }
 #endif
 
+// AppKit can still access a text binding while its field is being removed.
+// Give every editing session independent storage that survives those callbacks.
+@MainActor @Observable
+private final class ProfileEditSession {
+    var value: SignedAgentProfile
+    init(_ snapshot: SignedAgentProfile) { value = snapshot }
+
+    func matches(_ snapshot: SignedAgentProfile) -> Bool {
+        value.target == snapshot.target && value.base == snapshot.base
+    }
+}
+
 private struct SignedProfileForm: View {
     let snapshot: SignedAgentProfile
     let entry: OwnedAgentEntry
     let roster: MacAccountAgents
     let scope: String?
-    @State private var draft: SignedAgentProfile?
+    @State private var draft: ProfileEditSession?
     @State private var saving = false
     @State private var failed = false
 
@@ -913,27 +944,41 @@ private struct SignedProfileForm: View {
             ManagementDelivery(key: entry.agent, roster: roster)
             LabeledContent("Signed receipt", value: pending ? "Pending" : snapshot.status.capitalized)
             if roster.managementError { Text("Sync failed. Showing the last verified settings.").foregroundStyle(.orange) }
-            if let value = Binding($draft) {
-                TextField("Name", text: value.name)
-                TextField("Display name", text: value.displayName)
-                TextField("Picture URL (HTTPS)", text: value.picture)
-                TextField("About", text: value.about, axis: .vertical)
-                Text("Instructions")
-                TextEditor(text: value.instructions).frame(height: 120)
+            if pending, let desired, desired.target == snapshot.target, desired.request != snapshot.request {
+                DisclosureGroup("Pending signed changes") {
+                    LabeledContent("Name", value: desired.name)
+                    LabeledContent("Display name", value: desired.displayName)
+                    LabeledContent("Picture", value: desired.picture)
+                    Text(desired.about)
+                    Text(desired.instructions)
+                }
+            }
+            if let session = draft {
+                @Bindable var editor = session
+                let value = $editor.value
+                Group {
+                    TextField("Name", text: value.name)
+                    TextField("Display name", text: value.displayName)
+                    TextField("Picture URL (HTTPS)", text: value.picture)
+                    TextField("About", text: value.about, axis: .vertical)
+                    Text("Instructions")
+                    TextEditor(text: value.instructions).frame(height: 120)
+                }.disabled(saving)
                 Text("Signing approves these changes on the home Mac. Keep credentials out of all fields.")
                 if failed { Text("Could not queue changes. Check the fields and unlock your account.").foregroundStyle(.red) }
-                if value.wrappedValue.base != snapshot.base { Text("The host changed. Reopen the editor to review its settings.") }
+                if !session.matches(snapshot) { Text("The host changed. Reopen the editor to review its settings.") }
                 HStack {
-                    Button("Cancel") { draft = nil }
+                    Button("Cancel") { draft = nil }.disabled(saving)
                     Button("Sign and save") {
-                        let edit = value.wrappedValue
+                        guard !saving, draft === session, session.matches(snapshot) else { return }
+                        let edit = session.value
                         saving = true
                         Task {
                             defer { saving = false }
                             do { try await roster.signProfile(edit, scope: scope); draft = nil }
                             catch { failed = true }
                         }
-                    }.disabled(saving || pending || value.wrappedValue.base != snapshot.base)
+                    }.disabled(saving || pending || !session.matches(snapshot))
                 }
             } else {
                 LabeledContent("Name", value: snapshot.name)
@@ -941,7 +986,7 @@ private struct SignedProfileForm: View {
                 if !snapshot.picture.isEmpty { LabeledContent("Picture", value: snapshot.picture) }
                 Text(snapshot.about)
                 if !snapshot.instructions.isEmpty { Text(snapshot.instructions) }
-                Button("Edit") { failed = false; draft = snapshot }
+                Button("Edit") { failed = false; draft = ProfileEditSession(snapshot) }
                     .disabled(pending || scope != roster.account || entry.hosts.count != 1)
             }
         }

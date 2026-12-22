@@ -427,7 +427,16 @@ extension AgentMailbox {
     }
 
     public func managementRecords(targets: [ManagementProfile.Target]) async throws -> [String: ManagementRecord] {
-        guard !targets.isEmpty else { return [:] }
+        let result = try await syncManagement(targets: targets)
+        guard !result.deliveryFailed else { throw Self.invalid }
+        return result.records
+    }
+
+    /// Keep verified snapshots and other agents' deliveries available if one queued PUT fails.
+    public func syncManagement(targets: [ManagementProfile.Target]) async throws
+        -> (records: [String: ManagementRecord], deliveryFailed: Bool) {
+        guard !targets.isEmpty else { return ([:], false) }
+        var deliveryFailed = false
         var records = [String: ManagementRecord]()
         var verifiedItems = [Item]()
         var cursor: String?
@@ -459,10 +468,17 @@ extension AgentMailbox {
                 records["blocked-" + key] = draft
                 continue
             }
-            try await putManagement(item)
-            records[key] = draft
+            do {
+                try await putManagement(item)
+                records[key] = draft
+            } catch {
+                try Task.checkCancellation()
+                deliveryFailed = true
+                records["queued-" + key] = draft
+                // Leave the exact encrypted draft queued until the server confirms its event ID.
+            }
         }
-        return records
+        return (records, deliveryFailed)
     }
 
     private func removePending(_ item: Item) throws {
