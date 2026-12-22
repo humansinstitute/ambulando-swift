@@ -294,7 +294,7 @@ struct MacUnifiedAgentList: View {
         if row.local != nil { parts.append("This Mac") }
         else if let machine = row.owned?.snapshot.machine, !machine.isEmpty { parts.append(machine) }
         if row.mine { parts.append("Mine") }
-        if row.workspace != nil { parts.append("Workspace") }
+        if row.matches(.workspace) { parts.append("Workspace") }
         return parts.joined(separator: " · ")
     }
 }

@@ -35,6 +35,7 @@ final class RemoteReviewTests: XCTestCase {
         let client = TowerClient(origin: try TowerOrigin("https://fixture.example"), transport: StubTransport { request in
             _ = try decodeAuthorization(request)
             let url = try XCTUnwrap(request.url)
+            if url.lastPathComponent == "sync-encryption" { return (200, ["enabled": false]) }
             if url.lastPathComponent == "state" { return (200, ["workspace_id": workspace, "mode": "standard"]) }
             XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "9")
             if url.lastPathComponent == "capabilities" {
@@ -183,5 +184,40 @@ extension RemoteReviewTests {
         for file in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
             XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains(review.instructions))
         }
+    }
+}
+
+extension RemoteReviewTests {
+    func testRepairRequiresExactLocalFailureAndRunsOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = event("propose"), a = event("approve", after: p), c = event("claim", after: a)
+        var fields = try XCTUnwrap(event("failed", after: c).fields)
+        fields["reason"] = .string("host_policy")
+        let review = try XCTUnwrap(RemoteReview.read([p,a,c,.object(fields)], owner: owner).first)
+        let host = FakeTarget()
+        func run(_ repair: Bool, scope: String = "home") async throws {
+            try await RemoteClaimJournal(directory: root).resume(review, scope: scope, binding: review.target, repair: repair,
+                send: { _,_,_,_ in XCTFail() }, current: { review }, provision: { _ in await host.provision() })
+        }
+        try await run(true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent(SHA256Hex.of(Data(["home",review.target,review.agent].joined(separator: "|").utf8)))
+        let entry = RemoteClaimJournal.Entry(approval: try XCTUnwrap(review.approvalID), claim: try XCTUnwrap(review.claimID),
+            completion: review.id, result: "host_policy", failed: true)
+        try JSONEncoder().encode(entry).write(to: file)
+        try await run(false)
+        try await run(true, scope: "other")
+        let before = await host.count
+        XCTAssertEqual(before, 0)
+        try await run(true)
+        try await run(true)
+        let after = await host.count
+        XCTAssertEqual(after, 1)
+        let journal = RemoteClaimJournal(directory: root)
+        let here = await journal.recoveredEvents([review], scope: "home")
+        let elsewhere = await journal.recoveredEvents([review], scope: "other")
+        XCTAssertEqual(here, [review.id])
+        XCTAssertTrue(elsewhere.isEmpty)
     }
 }

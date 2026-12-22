@@ -197,6 +197,8 @@ public struct UnifiedAgent: Identifiable, Sendable, Equatable {
     public var local: LocalAgentSource?
     public var owned: OwnedAgentEntry?
     public var workspace: WorkspaceAgentSource?
+    // Membership affects filtering only. It must never confer channel installation capabilities.
+    private var enrolled = false
 
     public var name: String {
         if let local, local.linked || owned == nil { return local.name }
@@ -217,7 +219,7 @@ public struct UnifiedAgent: Identifiable, Sendable, Equatable {
         case .all: true
         case .mine: mine
         case .thisDevice: local != nil
-        case .workspace: workspace != nil
+        case .workspace: workspace != nil || enrolled
         }
     }
 
@@ -251,7 +253,7 @@ public struct UnifiedAgent: Identifiable, Sendable, Equatable {
     }
 
     public static func merge(local: [(agent: String, source: LocalAgentSource)], owned: [OwnedAgentEntry],
-                             workspace: [(agent: String, source: WorkspaceAgentSource)]) -> [UnifiedAgent] {
+                             workspace: [(agent: String, source: WorkspaceAgentSource)], memberKeys: Set<String> = []) -> [UnifiedAgent] {
         var rows = [String: UnifiedAgent]()
         func key(_ value: String) -> String? {
             let lower = value.lowercased()
@@ -260,6 +262,7 @@ public struct UnifiedAgent: Identifiable, Sendable, Equatable {
         for item in local { if let k = key(item.agent) { rows[k, default: .init(id: k)].local = item.source } }
         for item in owned { if let k = key(item.agent) { rows[k, default: .init(id: k)].owned = item } }
         for item in workspace { if let k = key(item.agent) { rows[k, default: .init(id: k)].workspace = item.source } }
+        for k in memberKeys where rows[k] != nil { rows[k]?.enrolled = true }
         return rows.values.sorted { ($0.name.lowercased(), $0.id) < ($1.name.lowercased(), $1.id) }
     }
 

@@ -32,11 +32,13 @@ final class RemoteAgentProvisioningTests: XCTestCase {
         let initial = request(definition, home: homeWorkspace)
         let retry = request(definition, name: "Renamed retry", home: homeWorkspace)
         async let a = registry.provision(initial)
-        async let b = registry.provision(retry)
+        async let b = registry.provision(initial)
         let (first, second) = try await (a, b)
         XCTAssertEqual(first.id, second.id)
         XCTAssertEqual(first.agentNpub, second.agentNpub)
-        XCTAssertEqual(first.name, "Analyst", "a retry never renames or recreates the agent")
+        let renamedRetry = try await registry.provision(retry)
+        XCTAssertEqual(renamedRetry.id, first.id)
+        XCTAssertEqual(renamedRetry.name, "Analyst", "a retry never renames or recreates the agent")
         let all = try await registry.list()
         XCTAssertEqual(all.count, 2, "primary plus exactly one provisioned agent")
 
@@ -252,6 +254,8 @@ extension RemoteAgentProvisioningTests {
         let replay = try await registry.provision(request)
         XCTAssertEqual(first.id, replay.id)
         let engine = try await registry.engine(id: first.id)
+        let config = try engine.db.providerConfig()
+        XCTAssertFalse(config.unrestrictedLocalExecution)
         let grants = [FolderGrant(path: path)]
         try await engine.setFolderGrants(grants)
         let context = try await engine.sessionContext("Task", explicitWorkDir: root.path, folders: grants)
@@ -308,6 +312,10 @@ extension RemoteAgentProvisioningTests {
         let approved = RemoteLaunch(claim: UUID().uuidString.lowercased(), instructions: "Full briefing",
                                     workingFolder: folder.path, paths: [folder.path], localProject: folder.path, modes: [.readWrite])
         try approved.validate()
+        for broad in ["/", FileManager.default.homeDirectoryForCurrentUser.path, FileManager.default.homeDirectoryForCurrentUser.path + "/code"] {
+            XCTAssertThrowsError(try RemoteLaunch(claim: approved.claim, instructions: approved.instructions,
+                workingFolder: broad, paths: [broad], localProject: broad, modes: [.readWrite]).validate())
+        }
         XCTAssertThrowsError(try launch(folder.path).validate())
         XCTAssertThrowsError(try RemoteLaunch(claim: approved.claim, instructions: approved.instructions,
             workingFolder: folder.path, paths: [folder.path, root.path], localProject: folder.path, modes: [.readWrite, .readWrite]).validate())

@@ -267,6 +267,11 @@ final class AgentMailboxV2Tests: XCTestCase {
         XCTAssertEqual(rows.filter { $0.matches(.thisDevice) }.map(\.id), [a])
         let ownedOnly = UnifiedAgent.merge(local: [], owned: entries, workspace: [])[0]
         XCTAssertEqual(ownedOnly.sections, [.overview, .advanced])
+        XCTAssertFalse(ownedOnly.matches(.workspace))
+        let member = UnifiedAgent.merge(local: [], owned: entries, workspace: [], memberKeys: [b])[0]
+        XCTAssertTrue(member.matches(.workspace))
+        XCTAssertNil(member.workspace)
+        XCTAssertEqual(member.sections, ownedOnly.sections)
     }
 }
 

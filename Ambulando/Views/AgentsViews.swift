@@ -6,6 +6,7 @@ import SwiftUI
 // explicitly advertised HTTPS; session control and pipeline viewer screens remain unavailable here.
 
 struct AgentsSnapshot: Sendable, Equatable {
+    var memberKeys = Set<String>()
     var agents: [WorkspaceAgentRecord] = []
     var activity: [AgentActivityRecord] = []
     var channelNames: [String: String] = [:]
@@ -182,12 +183,14 @@ struct AgentsView: View {
             async let activity = store.reader.agentActivities(workspaceId: w, channelIds: read)
             async let channels = store.reader.channels(workspaceId: w)
             async let members = store.reader.directoryMembers(workspaceId: w)
-            let names = Dictionary(try await members.map { ($0.npub, $0.label) }, uniquingKeysWith: { a, _ in a })
+            let directory = try await members
+            let keys = Set(directory.compactMap { $0.kind == "agent" ? NostrKeys.publicKeyHex(npub: $0.npub) : nil })
+            let names = Dictionary(directory.map { ($0.npub, $0.label) }, uniquingKeysWith: { a, _ in a })
             let viewer = try await store.reader.viewerNpub(workspaceId: w)
             let agentList = try await agents
             var labels = names
             for agent in agentList { labels[agent.agentNpub] = agent.displayName }
-            return AgentsSnapshot(agents: agentList, activity: try await activity,
+            return AgentsSnapshot(memberKeys: keys, agents: agentList, activity: try await activity,
                                   channelNames: Dictionary(try await channels.map { ($0.id, SidebarNavigation.label($0, viewerNpub: viewer, names: names)) }, uniquingKeysWith: { a, _ in a }),
                                   names: labels)
         }
@@ -428,7 +431,7 @@ extension AgentsView {
                                               avatar: agent.avatarURL, capabilities: agent.capabilities))
         }
         return UnifiedAgent.merge(local: ui.localAgentSources(account: model.agentAccount, sample: sample),
-                                  owned: accountReady ? ui.accountAgents.entries : [], workspace: workspaceRows)
+                                  owned: accountReady ? ui.accountAgents.entries : [], workspace: workspaceRows, memberKeys: value.memberKeys)
     }
 
     private func resolve(_ rows: [UnifiedAgent]) -> UnifiedAgent? {
@@ -655,6 +658,7 @@ private struct RemoteReviewSheet: View {
     let label: String
     @Environment(\.dismiss) private var dismiss
     @State private var reviews = [RemoteReview]()
+    @State private var recovered = Set<String>()
     @State private var problem: String?
     @State private var busy = false
     @State private var feedback = [String: String]()
@@ -691,7 +695,12 @@ private struct RemoteReviewSheet: View {
         let s = review.settings
         return VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: s.name).font(.headline)
-            Text("Revision \(review.revision) · \(review.action.rawValue)")
+            if recovered.contains(review.id) {
+                Text("Revision \(review.revision) · Setup completed on this Mac")
+                Text("The original attempt failed the host policy check.").font(.caption)
+            } else {
+                Text("Revision \(review.revision) · \(review.action.rawValue)")
+            }
             Text("Agent \(review.agent)\nProposed by \(review.proposer)\nMachine \(review.target)")
             Text("Harness \(s.harness.rawValue) · Model \(s.modelId)\nInternet \(s.internet.rawValue)")
             Text("Working folder \(review.workingFolder)")
@@ -701,7 +710,7 @@ private struct RemoteReviewSheet: View {
             ForEach(s.instructors, id: \.self) { Text(verbatim: $0) }
             Text("Instructions").bold()
             Text(verbatim: review.instructions).fixedSize(horizontal: false, vertical: true)
-            if !review.reason.isEmpty { Text(verbatim: review.reason) }
+            if !review.reason.isEmpty && !recovered.contains(review.id) { Text(verbatim: review.reason) }
             if review.action == .propose {
                 TextField("Changes needed", text: Binding(get: { feedback[review.id] ?? "" }, set: { feedback[review.id] = $0 }))
                 HStack {
@@ -740,7 +749,13 @@ private struct RemoteReviewSheet: View {
         busy = true
         problem = nil
         defer { busy = false }
-        do { reviews = try await service().read() }
+        do {
+            let items = try await service().read()
+            #if os(macOS)
+            recovered = await RemoteClaimJournal.shared.recoveredEvents(items, scope: scope.id)
+            #endif
+            reviews = items
+        }
         catch {
             reviews = []
             problem = "Approvals unavailable. Check connectivity and workspace storage support."

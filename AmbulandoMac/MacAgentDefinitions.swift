@@ -168,7 +168,10 @@ final class MacAgentDefinitions {
                 await gate.recordStorage7Supported(for: entry.boundary)
                 let blocked = Set(steps.values.compactMap { if case let .blocked(r) = $0 { r } else { nil } })
                 if !blocked.isEmpty { problems.append("Blocked: " + blocked.sorted().joined(separator: ", ")) }
-                if found.current() { offers[workspaceId] = try await reconciler.currentOffer()?.offered }
+                if found.current() {
+                    let offer = try await reconciler.currentOffer()
+                    offers[workspaceId] = offer.map { $0.offered && locallyEnabled(found) }
+                }
             } catch {
                 if Self.unavailable(error) {
                     storage7Unavailable = true
@@ -211,28 +214,17 @@ final class MacAgentDefinitions {
         context.current() && UserDefaults.standard.string(forKey: "remoteHost." + context.scope) == context.bindingId
     }
 
-    func allowRemote(_ enabled: Bool, scope: String, model: AppModel) async throws {
-        if !enabled {
-            UserDefaults.standard.removeObject(forKey: "remoteProject." + scope)
-            UserDefaults.standard.removeObject(forKey: "remoteHost." + scope)
-            return
-        }
-        let context = try await selectedContext(model)
-        guard context.current(), context.scope == scope, model.selectedWorkspaceBoundary?.id == scope else {
-            throw IdentityError.locked
-        }
-        UserDefaults.standard.set(context.bindingId, forKey: "remoteHost." + scope)
-        requestRefresh(workspaceId: context.workspaceId)
-    }
-
     private func processApprovals(_ context: Context, _ machine: MacAgentMachineHost) async throws {
         let store = try context.typed.remoteReviews(owner: context.ownerActor)
         let binding = context.bindingId
         var retry = false
-        for review in try await store.read() where review.target == binding && [.approve, .claim].contains(review.action) {
+        for review in try await store.read() where review.target == binding {
+            let repair = review.action == .failed && review.reason == "host_policy"
+                && ProcessInfo.processInfo.arguments.contains("--recover-remote-failure=" + review.id)
+            guard repair || [.approve, .claim].contains(review.action) else { continue }
             guard locallyEnabled(context) else { return }
             do {
-                try await RemoteClaimJournal.shared.resume(review, scope: context.scope, binding: binding,
+                try await RemoteClaimJournal.shared.resume(review, scope: context.scope, binding: binding, repair: repair,
                     send: { item, action, reason, key in
                         if action == .claim {
                             try await self.checkHost(context, machine, item)
@@ -264,11 +256,9 @@ final class MacAgentDefinitions {
     private func install(_ review: RemoteReview, _ context: Context, _ machine: MacAgentMachineHost) async throws -> String {
         try await checkHost(context, machine, review)
         let settings = review.hostSettings
-        let permission = UserDefaults.standard.dictionary(forKey: "remoteProject." + context.scope)
-        let consent = RemoteProjectConsent(binding: context.bindingId, entry: permission)
-        let launch = RemoteLaunch(claim: review.id, instructions: review.instructions,
+        let launch = RemoteLaunch(claim: review.claimID ?? review.id, instructions: review.instructions,
                                   workingFolder: review.workingFolder, paths: settings.folders.map(\.path),
-                                  localProject: consent.matching(settings.folders.map(\.path)),
+                                  localProject: review.workingFolder,
                                   modes: settings.folders.map { $0.mode == .readWrite ? .readWrite : .readOnly })
         guard locallyEnabled(context) else { throw AgentApplyFailure("host_policy") }
         // The unsandboxed helper resolves the user's home and checks directory descriptors.
@@ -302,7 +292,9 @@ final class MacAgentDefinitions {
             UserDefaults.standard.removeObject(forKey: "remoteHost." + context.scope)
         }
         try await reconciler.setOffered(offered)
-        if context.current() { offers[context.workspaceId] = offered }
+        guard context.current() else { throw IdentityError.locked }
+        if offered { UserDefaults.standard.set(context.bindingId, forKey: "remoteHost." + context.scope) }
+        offers[context.workspaceId] = offered
         requestRefresh(workspaceId: context.workspaceId)
     }
 
@@ -739,15 +731,12 @@ struct MacAgentDefinitionOffer: View {
             if let offered = definitions.offers[workspaceId] {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle(isOn: Binding(get: { offered }, set: { change($0) })) {
-                        Text("Let delegates draft agents on this Mac").font(.amb(.body))
+                        Text("Remote agent setup").font(.amb(.body))
                     }
                     .toggleStyle(.switch)
                     .disabled(busy || !model.isUnlocked)
                     .accessibilityIdentifier("agentDefinitions.offer")
-                    if offered, let scope = model.selectedWorkspaceBoundary {
-                        RemoteHostConsent(scope: scope.id).id(scope.id)
-                    }
-                    Text(offered ? "The workspace Chief of Staff can propose new agents here."
+                    Text(offered ? "Your approval sets up each draft in its approved folder."
                                  : "Only you can create agents on this Mac.")
                         .font(.amb(.caption)).foregroundStyle(.secondary)
                     if let failure { Text(failure).font(.amb(.caption)).foregroundStyle(.red) }
@@ -884,71 +873,5 @@ struct MacAgentDefinitionAdopt: View {
         .disabled(busy || !model.isUnlocked)
         .accessibilityIdentifier("agentDefinitions.adopt")
         if let result { Text(result).font(.amb(.caption)).foregroundStyle(.secondary) }
-    }
-}
-
-
-private struct RemoteHostConsent: View {
-    @Environment(AppModel.self) private var model
-    @Environment(MacUI.self) private var ui
-    let scope: String
-    @State private var enabled = false
-    @State private var projects: [String] = []
-    @State private var busy = false
-    @State private var failed = false
-
-    var body: some View {
-        Toggle("Allow agents approved on other devices", isOn: Binding(get: { enabled }, set: { value in
-            busy = true
-            Task {
-                defer { busy = false }
-                do {
-                    try await ui.agentDefinitions.allowRemote(value, scope: scope, model: model)
-                    enabled = value
-                    if !value { projects = [] }
-                    failed = false
-                } catch { failed = true }
-            }
-        }))
-        .onAppear { enabled = UserDefaults.standard.string(forKey: "remoteHost." + scope) != nil }
-        .disabled(busy || !model.isUnlocked)
-        if enabled {
-            Button("Authorize project for remote agents…") {
-                guard let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) else { return }
-                let panel = NSOpenPanel()
-                panel.canChooseFiles = false
-                panel.canChooseDirectories = true
-                panel.canCreateDirectories = false
-                panel.resolvesAliases = false
-                panel.message = "Allow remotely approved agents in this workspace to request read or write access to this exact project."
-                guard panel.runModal() == .OK, let path = panel.url?.path, path != "/",
-                      model.isUnlocked, model.selectedWorkspaceBoundary?.id == scope,
-                      UserDefaults.standard.string(forKey: "remoteHost." + scope) == binding else { return }
-                var consent = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: "remoteProject." + scope))
-                consent.add(path)
-                UserDefaults.standard.set(consent.entry, forKey: "remoteProject." + scope)
-                projects = consent.paths
-            }
-            .onAppear {
-                let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) ?? ""
-                projects = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: "remoteProject." + scope)).paths
-            }
-            ForEach(Array(projects.enumerated()), id: \.offset) { _, path in
-                HStack {
-                    Text(verbatim: path)
-                    Button("Remove") {
-                        guard model.isUnlocked, model.selectedWorkspaceBoundary?.id == scope,
-                              let binding = UserDefaults.standard.string(forKey: "remoteHost." + scope) else { return }
-                        let key = "remoteProject." + scope
-                        let consent = RemoteProjectConsent(binding: binding, entry: UserDefaults.standard.dictionary(forKey: key))
-                        projects = consent.paths.filter { !$0.utf8.elementsEqual(path.utf8) }
-                        UserDefaults.standard.set(["binding": binding, "paths": projects] as [String: Any], forKey: key)
-                    }
-                }
-            }
-        }
-        Text("New agents can request folders under ~/Ambulando Remote or one exact authorized project. Add each project separately. Turning off hosting clears project permission for future agents.")
-            .font(.caption)
-        if failed { Text("Couldn’t change remote hosting.") }
     }
 }

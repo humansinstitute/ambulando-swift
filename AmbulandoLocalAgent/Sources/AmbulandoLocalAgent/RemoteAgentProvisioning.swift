@@ -68,8 +68,18 @@ public struct RemoteLaunch: Codable, Sendable, Equatable {
     }
 
     func validate(root: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Ambulando Remote").path) throws {
+        if let localProject {
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
+            guard modes != nil, localProject.utf8.elementsEqual(workingFolder.utf8),
+                  workingFolder.hasPrefix(home + "/") || workingFolder.hasPrefix(canonicalFilesystemPath(FileManager.default.temporaryDirectory.path) + "/"),
+                  workingFolder != home + "/code",
+                  !workingFolder.hasPrefix(home + "/."),
+                  !workingFolder.hasPrefix(home + "/Library/"),
+                  workingFolder.dropFirst(home.count + 1).contains("/") else {
+                throw LocalAgentError.message("Expected an exact project directory.")
+            }
+        }
         guard modes == nil || modes?.count == paths.count,
-              localProject == nil || modes != nil,
               isLowercaseUUID(claim), !instructions.isEmpty, instructions.unicodeScalars.count <= 8192,
               paths.contains(where: { $0.utf8.elementsEqual(workingFolder.utf8) }), paths.count <= 50, Set(paths).count == paths.count,
               paths.allSatisfy({ path in

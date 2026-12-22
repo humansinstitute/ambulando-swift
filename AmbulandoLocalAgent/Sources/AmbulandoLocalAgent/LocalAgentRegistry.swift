@@ -175,6 +175,13 @@ public actor LocalAgentRegistry {
                 records[index].baseFolder = home.path
                 try persist()
             }
+            if record.remote?.claim != nil {
+                var config = try engine.db.providerConfig()
+                if config.unrestrictedLocalExecution {
+                    config.unrestrictedLocalExecution = false
+                    try engine.db.setProviderConfig(config)
+                }
+            }
             await engine.useHome(home, claim: record.remote?.claim)
             engines[record.id] = engine
             await engine.boot(installSystemObservers: installSystemObservers, sweepOrphans: false)
@@ -324,6 +331,9 @@ public actor LocalAgentRegistry {
         // persist succeeds so another request cannot race the slug and folder checks.
         do {
             if let launch {
+                var config = try engine.db.providerConfig()
+                config.unrestrictedLocalExecution = false
+                try engine.db.setProviderConfig(config)
                 try secretStore.insert(service: RemoteLaunch.service, account: "remote-launch-" + engine.identity.publicKeyHex,
                                        data: JSONEncoder().encode(launch))
             }

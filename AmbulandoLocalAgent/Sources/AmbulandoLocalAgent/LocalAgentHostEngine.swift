@@ -330,6 +330,8 @@ public actor LocalAgentHostEngine {
     }
 
     public func setProviderConfig(_ config: ProviderConfiguration) throws {
+        var config = config
+        if remoteClaim != nil { config.unrestrictedLocalExecution = false }
         try db.setProviderConfig(config)
         db.log("info", category: "provider", "Provider mode set to \(config.mode.rawValue) (\(config.modelId)).")
     }

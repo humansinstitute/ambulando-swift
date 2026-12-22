@@ -29,6 +29,8 @@ public struct RemoteReview: Sendable, Identifiable {
         return result
     }
     let owner: String
+    private(set) var approvalID: String? = nil
+    public private(set) var claimID: String? = nil
 
     static func read(_ rows: [CoreJSON], owner: String) throws -> [Self] {
         let invalid = FreshCoreError("invalid_remote_history")
@@ -43,6 +45,7 @@ public struct RemoteReview: Sendable, Identifiable {
             }
             var head = "", revision: Int64 = 0, proposer = "", reason = ""
             var action: Action?, spec: CoreJSON?
+            var approvalID, claimID: String?
             var seen = Set<String>()
             while let row = links.removeValue(forKey: head) {
                 let meta = try AgentRowMeta(row)
@@ -59,6 +62,8 @@ public struct RemoteReview: Sendable, Identifiable {
                     guard meta.creatorActorId == owner, row["spec"] == .null else { throw invalid }
                 }
                 guard row["revision_no"]?.number == revision else { throw invalid }
+                if next == .approve { approvalID = meta.id }
+                if next == .claim { claimID = meta.id }
                 action = next
                 head = meta.id
                 reason = message
@@ -82,7 +87,7 @@ public struct RemoteReview: Sendable, Identifiable {
                 })
             guard settings.folders.contains(where: { $0.path == working }) else { throw invalid }
             return Self(id: head, agent: agent, proposer: proposer, target: target, instructions: instructions,
-                        workingFolder: working, reason: reason, revision: revision, action: action, settings: settings, owner: owner)
+                        workingFolder: working, reason: reason, revision: revision, action: action, settings: settings, owner: owner, approvalID: approvalID, claimID: claimID)
         }
     }
 
@@ -166,14 +171,30 @@ public actor RemoteClaimJournal {
         let approval, claim, completion: String
         var result: String?
         var failed = false
+        var recoveredIdentity: String?
     }
 
-    public func resume(_ review: RemoteReview, scope: String, binding: String,
+    private func location(_ scope: String, _ binding: String, _ agent: String) -> URL {
+        directory.appendingPathComponent(SHA256Hex.of(Data([scope, binding, agent].joined(separator: "|").utf8)))
+    }
+
+    public func recoveredEvents(_ reviews: [RemoteReview], scope: String) -> Set<String> {
+        Set(reviews.compactMap { review in
+            guard review.action == .failed, review.reason == "host_policy",
+                  let data = try? Data(contentsOf: location(scope, review.target, review.agent)),
+                  let entry = try? JSONDecoder().decode(Entry.self, from: data),
+                  entry.completion == review.id, entry.approval == review.approvalID,
+                  entry.claim == review.claimID, entry.recoveredIdentity != nil else { return nil }
+            return review.id
+        })
+    }
+
+    public func resume(_ review: RemoteReview, scope: String, binding: String, repair: Bool = false,
                        send: @Sendable (RemoteReview, RemoteReview.Action, String, String) async throws -> Void,
                        current: @Sendable () async throws -> RemoteReview?,
                        provision: @Sendable (RemoteReview) async throws -> String) async throws {
-        guard review.target == binding, [.approve, .claim].contains(review.action) else { return }
-        let file = directory.appendingPathComponent(SHA256Hex.of(Data([scope, binding, review.agent].joined(separator: "|").utf8)))
+        guard review.target == binding, [.approve, .claim].contains(review.action) || (repair && review.action == .failed) else { return }
+        let file = location(scope, binding, review.agent)
         guard active.insert(file).inserted else { return }
         defer { active.remove(file) }
         var entry: Entry
@@ -184,6 +205,18 @@ public actor RemoteClaimJournal {
             entry = Entry(approval: review.id, claim: UUID().uuidString.lowercased(), completion: UUID().uuidString.lowercased())
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(entry).write(to: file, options: .withoutOverwriting)
+        }
+        // A terminal event is immutable. Repair only this host’s original installation,
+        // retaining the original claim and recording recovery separately from the wire outcome.
+        if review.action == .failed {
+            guard entry.failed, entry.result == "host_policy", entry.recoveredIdentity == nil,
+                  review.id == entry.completion, let head = try await current(),
+                  head.id == entry.completion, head.action == .failed, head.reason == entry.result,
+                  head.approvalID == entry.approval, head.claimID == entry.claim,
+                  head.target == binding, head.agent == review.agent, head.owner == review.owner else { return }
+            entry.recoveredIdentity = try await provision(head)
+            try JSONEncoder().encode(entry).write(to: file, options: .atomic)
+            return
         }
         if review.action == .approve {
             guard review.id == entry.approval else { return }
