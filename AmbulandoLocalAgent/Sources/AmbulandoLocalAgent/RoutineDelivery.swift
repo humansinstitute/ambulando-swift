@@ -2,7 +2,12 @@ import Foundation
 
 struct RoutineDelivery: Sendable {
     static let postBytes = 100_000
-    static let maximumResultBytes = 1_310_720
+    static func maximumResultBytes(for result: RoutineObject) -> Int {
+        guard result["post_to_chat"] as? Bool == true,
+              result["state"] as? String == "succeeded",
+              result["delivery"] is RoutineObject else { return 65_536 }
+        return 1_310_720
+    }
     var scopeID: String?
     let enabled: Bool
     let output: String?

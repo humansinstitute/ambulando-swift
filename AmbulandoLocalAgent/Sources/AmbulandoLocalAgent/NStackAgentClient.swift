@@ -694,9 +694,6 @@ public actor NStackAgentClient {
         originNotificationId: String?
     ) async throws {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.utf8.count <= RoutineDelivery.postBytes else {
-            throw LocalAgentError.message("Reply exceeds the 100,000-byte chat limit. Share the complete answer as a text attachment.")
-        }
         let sealed = try await sealReply(binding, body: trimmed, parent: channelId, id: deliveryId, type: "message")
         let signature = try identity.chatInstructionSignature(
             body: sealed?.signedBody ?? trimmed,
@@ -723,12 +720,17 @@ public actor NStackAgentClient {
                        "client_request_id": deliveryId, "message_signature": signature]
             payload["origin_notification_id"] = metadata["origin_notification_id"]
         }
-        _ = try await executeJSON(
-            binding: binding,
-            method: "POST",
-            pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channelId)/messages",
-            bodyObject: payload
-        )
+        do {
+            _ = try await executeJSON(
+                binding: binding,
+                method: "POST",
+                pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channelId)/messages",
+                bodyObject: payload
+            )
+        } catch LocalAgentError.httpError(413, let code, _) {
+            throw LocalAgentError.httpError(status: 413, code: code,
+                body: "The server rejected this reply as too large. Share the complete answer as a text attachment.")
+        }
     }
 
     /// Reads thread messages to reconcile an uncertain chat reply before retrying.

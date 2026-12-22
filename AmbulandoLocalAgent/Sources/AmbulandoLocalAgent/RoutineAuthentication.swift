@@ -169,8 +169,9 @@ final class RoutineAuthentication {
             endpoint = url
         }
         if let inline {
-            guard case .complete(let digest) = operation, inline.count <= RoutineDelivery.maximumResultBytes,
+            guard case .complete(let digest) = operation, inline.count <= 1_310_720,
                   let value = try JSONSerialization.jsonObject(with: inline) as? RoutineObject,
+                  inline.count <= RoutineDelivery.maximumResultBytes(for: value),
                   Data(try routineJSON(value).utf8) == inline, SHA256Hex.of(inline) == digest
             else { throw Failure.denied }
             envelope["result"] = value

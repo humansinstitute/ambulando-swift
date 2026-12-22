@@ -516,7 +516,7 @@ actor LedgerRoutineDriver: LedgerAdmission, TriggerAdmission, RoutineActionDrive
                 if inline.count <= 65536 { break }
             }
         }
-        guard inline.count <= RoutineDelivery.maximumResultBytes else { throw RoutineError.invalidResult }
+        guard inline.count <= RoutineDelivery.maximumResultBytes(for: fields) else { throw RoutineError.invalidResult }
         let digest = SHA256Hex.of(inline)
         let item = PendingDelivery(scope: scope, occurrence: occurrence, digest: digest)
         if fields["state"] as? String == "succeeded", let store, let answers, let delivery {

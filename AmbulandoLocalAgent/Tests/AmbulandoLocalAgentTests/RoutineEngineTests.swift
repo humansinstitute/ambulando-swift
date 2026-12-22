@@ -1395,6 +1395,17 @@ extension RoutineEngineTests {
         } catch is RoutineLaunchFailure {}
     }
 
+    func testOnlySuccessfulChatPostsCanUseLargerSignedResult() {
+        var fields: RoutineObject = ["state": "succeeded", "post_to_chat": false]
+        XCTAssertEqual(RoutineDelivery.maximumResultBytes(for: fields), 65_536)
+        fields["delivery"] = ["body": "Reply"]
+        XCTAssertEqual(RoutineDelivery.maximumResultBytes(for: fields), 65_536)
+        fields["post_to_chat"] = true
+        XCTAssertEqual(RoutineDelivery.maximumResultBytes(for: fields), 1_310_720)
+        fields["state"] = "failed"
+        XCTAssertEqual(RoutineDelivery.maximumResultBytes(for: fields), 65_536)
+    }
+
     func testRoutineChatBodyMatchesExecutionService() {
         let suffix = "… (See Run for the full result.)"
         let prefix = String(repeating: "x", count: 100_000 - suffix.utf8.count - 2)
