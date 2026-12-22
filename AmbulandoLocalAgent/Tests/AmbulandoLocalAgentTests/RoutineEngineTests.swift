@@ -1395,7 +1395,24 @@ extension RoutineEngineTests {
         } catch is RoutineLaunchFailure {}
     }
 
+    func testRoutineChatBodyMatchesExecutionService() {
+        let suffix = "… (See Run for the full result.)"
+        let prefix = String(repeating: "x", count: 8000 - suffix.utf8.count - 2)
+        XCTAssertEqual(RoutineDelivery.chatBody("\u{FEFF} " + prefix + "👋" + String(repeating: "z", count: 9400)), prefix + suffix)
+        XCTAssertEqual(RoutineDelivery.chatBody("  reply\n"), "reply")
+        XCTAssertEqual(RoutineDelivery.chatBody("  "), "Routine completed without text output.")
+        XCTAssertEqual(RoutineDelivery.chatBody(prefix + suffix), prefix + suffix)
+    }
+
     func testLocalAgentLaunchAndDeliveryRecovery() async throws {
+        try await verifyDeliveryRecovery(fixture: nil)
+    }
+
+    func testLongPostRetryWithoutRepeatingAgent() async throws {
+        try await verifyDeliveryRecovery(fixture: String(repeating: "x", count: 17353))
+    }
+
+    private func verifyDeliveryRecovery(fixture: String?) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
         defer { try? FileManager.default.removeItem(at: root) }
         let store = InMemorySecretStore()
@@ -1475,6 +1492,7 @@ extension RoutineEngineTests {
         let driver = LedgerRoutineDriver(ledger: ledger, authority: { request.review }) { step, _, data, occurrence, admittedScope in
             XCTAssertEqual(admittedScope, scopeID)
             XCTAssertEqual(try journal.list().first?.state, "running")
+            if let fixture { return RoutineResult(result: fixture) }
             return try await engine.routineAgent(step.prompt, inputs: data, binding: binding, routineScope: scope,
                                                  scopeID: scopeID, stepKey: step.key, occurrence: occurrence)
         }
@@ -1484,7 +1502,8 @@ extension RoutineEngineTests {
             return try await ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope,
                 localDevice: device).run(edition: request.edition, occurrence: request.source, inputs: request.inputs)
         }
-        XCTAssertEqual(String(decoding: result, as: UTF8.self), #"{"final":"Fixture final turn"}"#)
+        let expected = fixture ?? "Fixture final turn"
+        XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: result)["final"], expected)
         let reopened = try AttemptJournal(root: root, scope: scope)
         XCTAssertEqual(try reopened.list().first?.state, "completed")
         XCTAssertEqual(try reopened.list().first?.occurrenceID, server.occurrence)
@@ -1494,7 +1513,7 @@ extension RoutineEngineTests {
         XCTAssertTrue(try AttemptJournal(root: root, boundary: [id()]).list().isEmpty)
         let receipt = try await ledger.read(.read(server.occurrence))
         let record = try XCTUnwrap(receipt["result"] as? RoutineObject)
-        XCTAssertEqual(record["delivery"] as? [String:String], ["body":"Fixture final turn","scope_id":scopeID])
+        XCTAssertEqual(record["delivery"] as? [String:String], ["body":RoutineDelivery.chatBody(expected),"scope_id":scopeID])
         let restarted = DeliveryOutbox()
         let pending = try await restarted.pending(store)
         XCTAssertEqual(pending.count, 1)

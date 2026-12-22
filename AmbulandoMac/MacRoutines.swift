@@ -26,6 +26,37 @@ private struct OutputActions: View {
   }
 }
 
+private struct PendingPostAction: View {
+  @Environment(AppModel.self) private var model
+  let boundary: WorkspaceBoundary
+  let partition: [String]
+  let occurrence: String
+  let reload: () async -> Void
+  @State private var busy = false
+  @State private var failure = ""
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      Button("Retry delivery only") {
+        guard !busy, model.selectedWorkspaceBoundary == boundary else { return }
+        busy = true
+        Task {
+          defer { busy = false }
+          do {
+            try await AgentRoutineSetup.retryDelivery(boundary: partition, occurrence: occurrence)
+            failure = ""
+          } catch { failure = error.localizedDescription }
+          if model.selectedWorkspaceBoundary == boundary { await reload() }
+        }
+      }
+      .disabled(busy)
+      .accessibilityIdentifier("routine.retryDelivery." + occurrence)
+      .help("Uses the original destination and permissions. No steps run again.")
+      if !failure.isEmpty { Text(verbatim: failure).foregroundStyle(.red) }
+    }
+  }
+}
+
 private struct LocalRoutineOutput: View {
   @Environment(AppModel.self) private var model
   @State private var postedMessage: String?
@@ -62,6 +93,13 @@ private struct LocalRoutineOutput: View {
         Text("Answer saved and synced · Assignment changed · Channel post unconfirmed")
       case .pendingDelivery:
         Text("Answer saved and synced · Channel delivery unconfirmed")
+        if let rawResult, let result = try? CoreJSON.parse(Data(rawResult.utf8)),
+           result["delivery"]?["body"]?.text == "The full reply exceeds the chat post size. Open See Run for the result.",
+           let step = result["output_step_id"]?.text,
+           let reply = result["steps"]?[step]?["result"]?.text, reply.utf8.count > 8000 {
+          Text("This older run saved a placeholder instead of the required excerpt. Retrying cannot change the signed result. Copy the saved answer to share it manually.")
+            .foregroundStyle(.orange)
+        }
       case .posted:
         Text("Answer saved and synced · Channel post confirmed")
       case .privateResult:
@@ -1098,6 +1136,15 @@ private struct RoutineBrowser: View {
           if entry.ledger == nil && entry.local == nil { Text(entry.status) }
           if let status = entry.local?.localStatus {
             Text(receiptLabel(status)).foregroundStyle(.secondary)
+          }
+          if entry.local?.localStatus == RoutineSyncStatus.pendingDelivery.rawValue,
+             let occurrence = entry.local?.occurrenceID, let boundary = model.selectedWorkspaceBoundary,
+             let service = model.connection?.towerNpub, model.fixture == nil {
+            PendingPostAction(boundary: boundary,
+              partition: [boundary.origin, service, boundary.workspaceId, boundary.appNpub, boundary.signerNpub,
+                          entry.channel, entry.subject, entry.version], occurrence: occurrence) {
+                await ledgerHistory(data, channelOnly: entry.channel)
+              }
           }
           machine(entry.device, data)
           Spacer()
