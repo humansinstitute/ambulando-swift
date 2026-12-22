@@ -44,7 +44,7 @@ Existing channel-bound P-256 and Nostr assignments keep their original
 keys and history. Stop the old schedule and reconcile any effects before
 migrating. Have the custodian retire the old binding. Enrol the workspace
 device, save a new edition and confirm reassignment against
-the current predecessor. Enable its schedule separately.
+the current predecessor. Choose **Enable on this Mac** to register the replacement schedule.
 
 Build 380 requires the NStack bound execution update, including the App Data
 execution SQL. Only the assigned machine starts a run. A signed start consumes
@@ -92,7 +92,7 @@ There is no automatic takeover. Disabling a local schedule leaves the binding in
    assignment support. Have the administrator check both before retrying.
    For an active edit on the same device, Save or Run can advance a direct
    assignment to the latest proposed edition. Earlier answers stay with
-   their original version. Enable a new schedule separately.
+   their original version. Choose **Enable on this Mac** for the new version.
 4. Choose **Run** and fill any required fields. A channel manager on another
    Mac can queue a manual run for a workspace device. The unlocked assigned
    Mac checks for requests every 30 seconds with Agents enabled. A pending
@@ -290,7 +290,18 @@ from a failure message or from Pi's temporary session database after cleanup.
   `{"kind":"routine","source":"parent-uuid"}`. The graph uses one executor,
   channel and binding, at most eight levels and sixteen distinct subjects.
   A parent holds its run reservation while releasing the worker permit.
-- **Enable schedule on this Mac** persists consent for this assigned edition
+- For a paused scheduled Routine, choose **Enable** on the selected Mac.
+  Confirm unattended execution once. Ambulando checks the device, resumes
+  the workspace Routine, prepares its assignment and registers the schedule.
+  **Workspace active** alone does not establish readiness. Check the Agent
+  Host status and next run in Routine details. If registration failed or an
+  earlier assignment exists without a schedule, use **Enable on this Mac**.
+- When unlocked, the selected workspace periodically checks for active
+  scheduled versions authored by the signed-in human with no prior assignment.
+  Recovery requires this Mac’s verified key, no manual inputs and normal
+  assignment permission. Any prior decision prevents automatic installation
+  of a missing schedule, preserving deliberate local stops and cancellations.
+- Agent Host persists the schedule for this assigned edition
   and its cursor in the encrypted Agent vault. Scheduling can continue after
   the app quits and resumes after host restart and vault unlock. Use **Stop
   Agent Host schedule** to withdraw local consent. Only empty inputs

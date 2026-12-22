@@ -527,7 +527,7 @@ struct MacRoutineBuilder: View {
         }
         if draft.scheduleEnabled {
           repeatControls
-          Text("New scheduled routines start paused. Enable the routine before testing, then enable its schedule separately.").font(.caption)
+          Text("New scheduled routines start paused. Enable on the selected Mac to authorise unattended runs.").font(.caption)
           HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
               Text("Start time").font(.caption).foregroundStyle(.secondary)
@@ -1218,7 +1218,7 @@ struct MacRoutineBuilder: View {
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
         var outcome = ""
         if propose && !isEditing && toSave.scheduleEnabled {
-          outcome = "Paused. Enable this routine before testing. Enable its schedule separately."
+          outcome = "Paused. Choose Enable on the selected Mac to start scheduled runs."
         } else if propose, !toSave.assignedDeviceId.isEmpty,
           toSave.assignedDeviceId == localDevice || (isEditing && initial?.assignedDeviceId == toSave.assignedDeviceId) {
           do {

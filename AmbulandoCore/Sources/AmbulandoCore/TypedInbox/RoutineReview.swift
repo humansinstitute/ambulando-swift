@@ -495,7 +495,7 @@ import RoutineStorage
     }
 
     public func routineExecution(_ proposal: RoutineProposal, assigning: Bool,
-      previewAssignment: Bool = false, replacing previous: String? = nil,
+      recoverUnassigned: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
       prepareLocal: (@Sendable (CoreJSON) async throws -> Void)? = nil,
       validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
       let library = try await routineLibrary(validate: validate)
@@ -554,6 +554,14 @@ import RoutineStorage
                                         "channel_id": .string(proposal.channel)]
         var head = try await exchange(inspect)["head"]
         guard let inspected = head else { throw FreshCoreError("invalid_head") }
+        if recoverUnassigned {
+          // Only the author can recover a never-assigned schedule. A prior decision may
+          // indicate an intentional local stop, cancellation or handoff to another Mac.
+          guard inspected == .null, prepareLocal != nil, !assigning, !previewAssignment,
+            members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human"
+              && $0.actorId == creator && $0.npub == boundary.signerNpub })
+          else { throw FreshCoreError("assignment_review_required") }
+        }
         if previewAssignment, assigning { return inspected }
         // Advance only the same Routine on the same device, using the inspected CAS head.
         if let prepareLocal {

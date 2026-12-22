@@ -305,6 +305,7 @@ private struct RoutineBrowser: View {
   @State private var deletion: CoreJSON?
 
   @State private var togglingState = false
+  @State private var confirmEnable = false
   @State private var devices: [WorkspaceRoutineDevice] = []
   @State private var memberNames = [String: String]()
   private func agentName(_ key: String) -> String {
@@ -1218,7 +1219,7 @@ private struct RoutineBrowser: View {
         : page == .functions ? "No Fx functions in the latest versions."
         : "No visible Routines yet. Click New Routine to build one, or ask an agent via the Ambulando CLI.").foregroundStyle(.secondary)
     } else {
-      if page == .schedule { Text("Latest schedules · Enable each schedule in Routine details.") }
+      if page == .schedule { Text("Latest schedules · Check Agent Host status in Routine details.") }
       if page == .functions { Text("Fx functions · Open a Routine to review the source.") }
       ForEach(items, id: \.key) { item in
         let latest = runs.first { $0.belongs(to: item, by: "routine_id") }
@@ -1236,7 +1237,7 @@ private struct RoutineBrowser: View {
                   HStack(spacing: 8) {
                     Text(verbatim: item.label("name")).font(
                       .headline)
-                    Text(routineState == "paused" ? "Paused" : "Active")
+                    Text(routineState == "paused" ? "Paused" : (definition?.scheduleEnabled == true ? "Workspace active" : "Active"))
                       .font(.caption2.bold())
                       .padding(.horizontal, 6)
                       .padding(.vertical, 2)
@@ -1330,7 +1331,7 @@ private struct RoutineBrowser: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(alignment: .center, spacing: 10) {
         Text(verbatim: item.label("name")).font(.title.bold())
-        Text(isPaused ? "Paused" : "Active")
+        Text(isPaused ? "Paused" : (latestDef?.scheduleEnabled == true ? "Workspace active" : "Active"))
           .font(.caption.bold())
           .padding(.horizontal, 8)
           .padding(.vertical, 3)
@@ -1338,11 +1339,24 @@ private struct RoutineBrowser: View {
           .foregroundStyle(isPaused ? .orange : .green)
         Spacer()
         Button {
-          toggleRoutineState(item, enable: isPaused)
+          if isPaused && latestDef == nil { notice = "Refresh and review this version before enabling." }
+          else if isPaused && latestDef?.scheduleEnabled == true { confirmEnable = true }
+          else { toggleRoutineState(item, enable: isPaused) }
         } label: {
           Label(isPaused ? "Enable" : "Pause", systemImage: isPaused ? "play.circle" : "pause.circle")
         }
         .disabled(togglingState)
+        .confirmationDialog("Enable unattended runs on this Mac?", isPresented: $confirmEnable) {
+          Button("Enable") {
+            guard let version = latestVersion, let proposal = data.proposals[version.key], proposal.isCurrent else {
+              notice = "Refresh and review the latest version before enabling."
+              return
+            }
+            toggleRoutineState(item, enable: true, scheduled: proposal)
+          }
+        } message: {
+          Text("Assign the current version and run it when due, even after restart or while Ambulando is closed. Existing schedules also resume.")
+        }
         .accessibilityIdentifier("routine.toggleState." + item.key)
         Menu {
           Button("Copy reference", systemImage: "link") {
@@ -1414,7 +1428,7 @@ private struct RoutineBrowser: View {
     }
   }
 
-  private func toggleRoutineState(_ item: CoreJSON, enable: Bool, delete: Bool = false) {
+  private func toggleRoutineState(_ item: CoreJSON, enable: Bool, delete: Bool = false, scheduled: RoutineProposal? = nil) {
     guard let scope = model.selectedWorkspaceBoundary,
       let target = model.personalInboxTarget(workspaceId: scope.workspaceId),
       scope == cacheKey.boundary, target.boundary == scope, target.runtime === runtimeOwner,
@@ -1436,9 +1450,23 @@ private struct RoutineBrowser: View {
           refresh = UUID()
           return
         }
+        if let scheduled {
+          _ = try MacRoutineExecution.hostKey(scheduled, target: target)
+          let binding = try await runtime.assignmentDevice(scheduled)
+          try await MacRoutineExecution.localCheck(target, model)(binding)
+        }
         let state = try await runtime.setRoutineState(routineId: item.key, channel: channel, active: enable)
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-        notice = state == "paused" ? "Routine disabled. Future scheduled runs are paused." : "Routine enabled."
+        if let scheduled {
+          do {
+            savedNotice = try await MacRoutineExecution.install(scheduled, target: target, model: model)
+          } catch {
+            savedNotice = "Workspace active. Schedule unconfirmed. " + MacRoutineExecution.message(error)
+          }
+          refresh = UUID()
+          return
+        }
+        savedNotice = state == "paused" ? "Routine disabled. Future scheduled runs are paused." : "Routine enabled."
         refresh = UUID()
       } catch {
         guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
@@ -1446,7 +1474,7 @@ private struct RoutineBrowser: View {
           savedNotice = "Deletion unconfirmed. Check access and review the latest Routine before trying again."
           refresh = UUID()
         } else {
-          notice = "Could not update Routine state. Check channel permissions and connection."
+          notice = scheduled == nil ? "Could not update Routine state. Check channel permissions and connection." : MacRoutineExecution.message(error)
         }
       }
     }
@@ -2425,6 +2453,7 @@ enum MacRoutineExecution {
     case "assignment_changed", "invalid_head": return "The assignment changed or could not be verified. Refresh before reviewing it again."
     case "workspace_unavailable": return "Sign in and reopen this workspace."
     case "choose_final_step": return "Choose the final step in Edit Routine before posting."
+    case "schedule_inputs": return "Choose a scheduled version without required inputs."
     case "stop_unconfirmed", "schedule_unconfirmed": return "Check the schedule in Agents before changing it again."
     case "assignment_cancelled": return "Assignment cancelled. Open Technical details to review it before restoring."
     case "assignment_unavailable": return "No matching assignment. Use Run to prepare an unassigned version. Open Technical details to review an existing assignment."
@@ -2445,8 +2474,31 @@ enum MacRoutineExecution {
   /// Coalesced, backoff-aware coordinator for manual Routine pickup across unlocked workspaces.
   static let receiver = RoutineRequestReceiver()
 
+  private static var recoveryChecks = [String: Date]()
+
+  private static func recoverSchedules(_ model: AppModel, target: PersonalInboxTarget) async {
+    let scope = target.boundary
+    guard target.isCurrent, scope == model.selectedWorkspaceBoundary, let runtime = target.typed,
+          recoveryChecks[scope.id, default: .distantPast] < Date() else { return }
+    recoveryChecks[scope.id] = Date().addingTimeInterval(900)
+    let library: RoutineLibrary
+    let validate = validator
+    do {
+      library = try await target.runtime.engine.perform("routine-library") {
+        try await runtime.routineLibrary(validate: validate)
+      }
+    } catch { return }
+    let active = Set(library.rows["routines", default: []].filter { $0.label("state") == "active" }.map(\.key))
+    for proposal in library.proposals.values where proposal.isCurrent &&
+      active.contains(proposal.payload.label("routine_id")) && library.definitions[proposal.version]?.scheduleEnabled == true {
+      guard !Task.isCancelled, target.isCurrent, model.isUnlocked, scope == model.selectedWorkspaceBoundary else { return }
+      _ = try? await install(proposal, target: target, model: model, recovering: true)
+    }
+  }
+
   static func receiveRequests(_ model: AppModel) async {
     guard model.isUnlocked else {
+      recoveryChecks.removeAll()
       await receiver.reset()
       return
     }
@@ -2480,6 +2532,8 @@ enum MacRoutineExecution {
         } catch {
           return RoutineRequestReceiver.classify(error)
         }
+        let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
+        Task { @MainActor in await recoverSchedules(model, target: target) }
         guard !page.rows.isEmpty else { return .healthy(nextCursor: page.cursor) }
         guard let library = try? await resolved.typed.routineLibrary(validate: validator) else {
           return .healthy(nextCursor: page.cursor)
@@ -2488,7 +2542,6 @@ enum MacRoutineExecution {
           // Validate target currency before launching any admitted occurrence.
           _ = resolved.entry.enabled
         }
-        let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
         for row in page.rows {
           let shouldRun = await MainActor.run { !Task.isCancelled && target.isCurrent && model.isUnlocked }
           guard shouldRun,
@@ -2505,16 +2558,38 @@ enum MacRoutineExecution {
     )
   }
 
+  static func hostKey(_ proposal: RoutineProposal, target: PersonalInboxTarget) throws -> String {
+    let scope = target.boundary
+    guard target.isCurrent, let service = target.entry.connection.towerNpub,
+          try RoutineTestInputs(payload: proposal.payload).names.isEmpty,
+          try RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel).scheduleEnabled
+    else { throw FreshCoreError("schedule_inputs") }
+    return try AgentRoutineSetup.scheduleKey(origin: scope.origin, service: service, workspace: scope.workspaceId,
+      app: scope.appNpub, owner: scope.signerNpub, channel: proposal.channel, edition: proposal.version, digest: proposal.digest)
+  }
+
+  static func install(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
+                      recovering: Bool = false) async throws -> String {
+    let key = try hostKey(proposal, target: target)
+    let current = try await AgentRoutineSetup.scheduleStatus(key)
+    if current.enabled { return current.message }
+    _ = try await launch(proposal, target: target, model: model, inputs: Data("{}".utf8),
+      source: UUID().uuidString.lowercased(), scheduleKey: key, recovering: recovering)
+    let result = try await AgentRoutineSetup.scheduleStatus(key)
+    guard result.enabled else { throw FreshCoreError("schedule_unconfirmed") }
+    return result.message
+  }
+
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
                      inputs: Data, source: String, testRun: Bool = false, assigning: Bool = false, postToChat: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
-                     sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil, queued: CoreJSON? = nil) async throws -> Data {
+                     sourceVersion: String? = nil, scheduleKey: String? = nil, recovering: Bool = false, previous: String? = nil, queued: CoreJSON? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
-    let record = try await runtime.routineExecution(proposal, assigning: assigning, replacing: previous,
-      prepareLocal: testRun ? localCheck(target, model, allowRequest: true) : nil, validate: validator)
+    let record = try await runtime.routineExecution(proposal, assigning: assigning, recoverUnassigned: recovering, replacing: previous,
+      prepareLocal: scheduleKey != nil ? localCheck(target, model) : (testRun ? localCheck(target, model, allowRequest: true) : nil), validate: validator)
     if assigning { await MacRemoteAgentEditorConsent.afterAssign(proposal, target: target); return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
     let legacy = binding["device_suite"]?.text == "p256-sha256-v2"
@@ -2671,14 +2746,14 @@ private struct RoutineRunPanel: View {
       defer { working = false }
       do {
         if enable {
-          _ = try await MacRoutineExecution.launch(proposal, target: target, model: model, inputs: Data("{}".utf8),
-            source: UUID().uuidString.lowercased(), scheduleKey: key)
+          scheduleMessage = try await MacRoutineExecution.install(proposal, target: target, model: model)
         } else {
           guard try await !AgentRoutineSetup.schedule(key, enable: false) else { throw FreshCoreError("stop_unconfirmed") }
         }
         guard scheduleKey == key else { return }
         enabledKey = enable ? key : nil
-        scheduleMessage = enable ? "Agent Host will run this schedule with no inputs. Check Recent Runs for results." : "Schedule stopped."
+        if !enable { scheduleMessage = "Schedule stopped." }
+        else { assignmentRefresh = UUID() }
       } catch { status = MacRoutineExecution.message(error) }
     }
   }
@@ -2835,14 +2910,20 @@ private struct RoutineRunPanel: View {
         if !scheduleMessage.isEmpty { Text(scheduleMessage).font(.callout).foregroundStyle(.secondary) }
         Group {
           if enabledKey == key {
+            if scheduleMessage == "Scheduled in Agent Host.",
+              let definition = try? RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel),
+              let next = definition.schedule.upcoming(after: Date()).first {
+              Text("Next run on this Mac · " + next.formatted(date: .abbreviated, time: .shortened))
+            }
             Button("Stop Agent Host schedule") { changeSchedule(key, enable: false) }
           } else if schema?.names.isEmpty != true {
             Text("Schedules need a version without manual inputs.").foregroundStyle(.secondary)
           } else {
-            Button("Enable schedule on this Mac…") { confirmSchedule = true }
+            Text("Schedule unconfirmed on this Mac. Enable to verify assignment and register the schedule.").foregroundStyle(.orange)
+            Button("Enable on this Mac…") { confirmSchedule = true }
               .confirmationDialog("Run this edition without inputs whenever due, including after restart and while Ambulando is closed?",
                 isPresented: $confirmSchedule) {
-                Button("Enable schedule on this Mac") { changeSchedule(key, enable: true) }
+                Button("Enable") { changeSchedule(key, enable: true) }
               }
           }
         }.task(id: key) {

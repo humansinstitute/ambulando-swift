@@ -54,7 +54,8 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             if let edition, url.lastPathComponent == "members" {
                 let agents = try XCTUnwrap(RoutineLibrary.stepAgents(from: edition))
                 let members = agents.all.map { Fixtures.member($0, name: "Agent", kind: "agent") }
-                return (200, ["members": members + [Fixtures.member(TestKeys.npub, name: "Human")]])
+                return (200, ["members": members + [["actor": ["actor_id": routine, "id": routine,
+                    "npub": TestKeys.npub, "kind": "human", "display_name": "Human"]]]])
             }
             XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
             if url.lastPathComponent == "capabilities" {
@@ -338,10 +339,15 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         server.rejection = nil
         server.denyWrites = false
         server.actions = []
-        for _ in 0..<2 {
-            _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
-        }
+        _ = try await runtime.routineExecution(edition, assigning: false, recoverUnassigned: true,
+            prepareLocal: { _ in }, validate: validate)
+        _ = try await runtime.routineExecution(edition, assigning: false, prepareLocal: { _ in }, validate: validate)
         XCTAssertEqual(server.actions, ["binding", "inspect", "assign", "inspect", "binding", "inspect"])
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: false, recoverUnassigned: true,
+                prepareLocal: { _ in XCTFail("Existing decisions need explicit repair") }, validate: validate)
+            XCTFail("Recovered an existing assignment")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "assignment_review_required") }
         let assignedStatus = try await runtime.assignmentSummary(edition)
         XCTAssertTrue(assignedStatus.hasPrefix("Assigned"))
         let saved = server.assigned
