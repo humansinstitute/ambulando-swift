@@ -27,7 +27,28 @@ public enum ProfileLimits {
     public static let maxCandidates = 500
 }
 
+private func directoryKey(_ connection: String, _ workspace: String) -> String {
+    "provisioned-agent-names:" + connection + ":" + workspace
+}
+
 extension StoreWriter {
+    /// Cache only the label, never the proposal, instructions or host paths.
+    public func cacheProvisionedNames(_ reviews: [RemoteReview], connectionId: String, workspaceId: String) async throws {
+        var names = [String: String]()
+        for review in reviews where review.action == .provisioned && NostrKeys.isValidNpub(review.reason) {
+            names[review.reason] = PersonNamePolicy.usable(review.settings.name)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let encoded = String(decoding: try encoder.encode(names), as: UTF8.self)
+        let key = directoryKey(connectionId, workspaceId)
+        let previous = try db.prepare("SELECT value FROM app_state WHERE key = ?")
+        try previous.bind([.text(key)])
+        if try previous.step(), previous.text(0) == encoded { return }
+        try await setState(key, encoded)
+        await emit([ChangeKey(.agents, workspaceId), ChangeKey(.profiles)])
+    }
+
     /// Stores the outcome of one relay check: verified profiles in `found` replace older ones (NIP-01 order) and refresh
     /// `checked_at`; keys in `checked` without a profile keep any earlier profile, or become a `missing` entry.
     /// `unlessOff`: an `app_state` key; when it reads "off" (the user turned profiles off meanwhile) nothing is written.
@@ -158,6 +179,14 @@ extension StoreReader {
             guard let npub = a.text(0), agents[npub] == nil else { continue }
             let raw = (try? JSONSerialization.jsonObject(with: a.blob(2))) as? [String: Any]
             agents[npub] = .init(name: a.text(1) ?? "", avatarURL: raw?["avatar_url"] as? String)
+        }
+        if let connectionId, let raw = try state(directoryKey(connectionId, workspaceId)),
+           let labels = try? JSONDecoder().decode([String: String].self, from: Data(raw.utf8)) {
+            for member in members where member.kind == "agent" {
+                let key = member.npub
+                guard let name = labels[key], PersonNamePolicy.usable(agents[key]?.name) == nil else { continue }
+                agents[key] = .init(name: name, avatarURL: agents[key]?.avatarURL)
+            }
         }
         let profiles = try connectionId.map { try self.profiles(connectionId: $0) } ?? []
         return PeopleDirectory(members: members, agents: agents, profiles: profiles, removed: try removedMemberNpubs(workspace: workspaceId))

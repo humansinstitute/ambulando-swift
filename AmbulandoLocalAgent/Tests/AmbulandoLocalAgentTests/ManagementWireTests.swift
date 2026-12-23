@@ -3,6 +3,25 @@ import AmbulandoSyncCrypto
 @testable import AmbulandoLocalAgent
 
 final class ManagementWireTests: XCTestCase {
+    func testDefaultDirectory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        try "Read the tests".write(to: project.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        let engine = try LocalAgentHostEngine(privateRoot: root, secretStore: InMemorySecretStore())
+        let grant = FolderGrant(path: project.path, mode: .readWrite)
+        try await engine.setFolderGrants([grant])
+        try await engine.setDefaultDirectory(grant.canonicalPath)
+        let context = try await engine.sessionContext("hello", explicitWorkDir: nil, folders: [grant])
+        XCTAssertEqual(context.0, grant.canonicalPath)
+        XCTAssertTrue(context.1.contains("Read the tests"))
+        do {
+            _ = try await engine.sessionContext("hello", explicitWorkDir: nil, folders: [])
+            XCTFail("Revoked grant accepted")
+        } catch {}
+    }
+
     func testAndroidVector() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/fixtures/agents/ambulando-agents-v3.json")
@@ -165,5 +184,19 @@ final class ManagementWireTests: XCTestCase {
         let disconnected = try await submit(disconnect)
         XCTAssertEqual(disconnected.status, "applied")
         XCTAssertEqual(disconnected.runtime?.workspaces, [target.workspace])
+        let rejected = try await submit(control(disconnected.command(.defaultDirectory, argument: "", subject: "/", sequence: 12)))
+        XCTAssertEqual(rejected.status, "rejected")
+        let repo = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        let grant = FolderGrant(path: repo.path, mode: .readWrite)
+        try await reopened.setFolderGrants([grant])
+        let fresh = try await submit(read)
+        let changed = try await submit(control(fresh.command(.defaultDirectory, argument: "", subject: grant.canonicalPath, sequence: 13)))
+        XCTAssertEqual(changed.status, "applied")
+        XCTAssertEqual(changed.runtime?.defaultDirectory, grant.canonicalPath)
+        let restarted = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        let state = try await restarted.stateSnapshot()
+        XCTAssertEqual(state.defaultDirectory, grant.canonicalPath)
+        XCTAssertEqual(state.health.agentNpub, engine.identity.npub)
     }
 }

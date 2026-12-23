@@ -80,6 +80,8 @@ public struct ManagementProfile: Sendable, Equatable {
                 switch action {
                 case .start, .stop, .ask:
                     guard result.displayName.isEmpty && result.about.isEmpty else { throw Failure.invalid }
+                case .defaultDirectory:
+                    guard result.displayName.isEmpty, result.about.hasPrefix("/") else { throw Failure.invalid }
                 case .folder:
                     guard !result.about.isEmpty, ["read_only","read_write","remove"].contains(result.displayName) else { throw Failure.invalid }
                 default:
@@ -101,6 +103,7 @@ public struct ManagementRuntime: Codable, Equatable, Sendable {
     public var automatic = false, routerAvailable = false, claudeAvailable = false, piAvailable = false
     public var models = [String]()
     public var installed = [String](), trusted = [String](), activity = [String]()
+    public var defaultDirectory: String?
     public var folders = [String: String]()
     public init() {}
 }
@@ -108,7 +111,7 @@ public struct ManagementRuntime: Codable, Equatable, Sendable {
 extension ManagementProfile {
     public enum Action: String, Sendable, CaseIterable {
         case enrolWorkspace, revokeWorkspace
-        case start, stop, internet, cli, model, ask, folder, removeAuthor, addAuthor
+        case start, stop, internet, cli, model, ask, folder, defaultDirectory, removeAuthor, addAuthor
     }
 
     public var runtime: ManagementRuntime? {

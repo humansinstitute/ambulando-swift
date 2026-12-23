@@ -15,7 +15,7 @@ private struct AgentHomeLink: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Agent home").font(.caption.bold()).foregroundStyle(.secondary)
+            Text("Private agent storage").font(.caption.bold()).foregroundStyle(.secondary)
             Text(path).textSelection(.enabled).font(.amb(.caption)).fixedSize(horizontal: false, vertical: true)
             Button("Open in Finder") {
                 Task {

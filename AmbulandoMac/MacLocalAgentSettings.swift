@@ -55,6 +55,15 @@ struct MacLocalAgentSettingsSection: View {
                     Section("OpenRouter") { RouterKeyControls() }
                 case .activity: taskSection(state)
                 case .advanced:
+                    Section("Default agent directory") {
+                        Text(state.defaultDirectory ?? "No default directory").textSelection(.enabled)
+                        Menu("Change directory") {
+                            ForEach(state.folders.filter { $0.mode == .readWrite }, id: \.canonicalPath) { grant in
+                                Button(grant.canonicalPath) { Task { await agent.setDefaultDirectory(grant.canonicalPath) } }
+                            }
+                        }
+                        Text("New jobs use this folder and its AGENTS.md. Add writable folders in Access.").font(.caption)
+                    }
                     Section("Technical details") {
                         MacAgentKeyRow(npub: state.health.agentNpub)
                         LabeledContent("Runtime", value: runtimeText(state)).accessibilityIdentifier("localAgent.runtime")

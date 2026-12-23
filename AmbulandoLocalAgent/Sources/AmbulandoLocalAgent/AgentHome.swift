@@ -111,6 +111,18 @@ struct AgentHome: Sendable {
         return value
     }
 
+    func projectInstructions() throws -> String {
+        let fd = try directory()
+        defer { close(fd) }
+        var sections = ["Default agent directory: " + path]
+        for name in ["AGENTS.md", "goals.md", "personality.md"] {
+            var info = stat()
+            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT { continue }
+            sections.append(name + ":\n" + (try Self.read(fd, name, limit: 16384)))
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
     func instructions() throws -> String {
         let fd = try directory()
         defer { close(fd) }

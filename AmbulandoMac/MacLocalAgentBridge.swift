@@ -634,6 +634,12 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
+    func setDefaultDirectory(_ path: String) async {
+        guard let client else { return }
+        do { try await client.setDefaultDirectory(path) } catch { lastError = Self.describe(error) }
+        await refresh()
+    }
+
     func setFolders(_ folders: [FolderGrant]) async {
         guard let client else { return }
         do { try await client.setFolders(folders) } catch { lastError = Self.describe(error) }

@@ -299,6 +299,27 @@ public actor LocalAgentHostEngine {
 
     // MARK: - Permissions & Provider Configuration
 
+    private func checkDirectory(_ path: String, folders: [FolderGrant]) throws {
+        guard AgentHome.canOpen(path), FileManager.default.isWritableFile(atPath: path),
+              folders.contains(where: {
+                  $0.mode == .readWrite && $0.canonicalPath.utf8.elementsEqual(path.utf8)
+                      && canonicalFilesystemPath($0.path).utf8.elementsEqual(path.utf8)
+              }) else { throw LocalAgentError.message("Choose an accessible folder with read and write access.") }
+    }
+
+    func setDefaultDirectory(_ path: String) throws {
+        let folders = try db.folderGrants()
+        _ = try remoteLaunch(folders)
+        try checkDirectory(path, folders: folders)
+        try db.setSetting("default_directory", value: path)
+    }
+
+    private func directoryOverride(_ folders: [FolderGrant]) throws -> String? {
+        guard let path = try db.getSetting("default_directory") else { return nil }
+        try checkDirectory(path, folders: folders)
+        return path
+    }
+
     public func setFolderGrants(_ grants: [FolderGrant]) throws {
         try db.setFolderGrants(grants)
         db.log("info", category: "permissions", "Updated folder grants (\(grants.count) folder(s)).")
@@ -989,13 +1010,16 @@ public actor LocalAgentHostEngine {
 
     func sessionContext(_ prompt: String, explicitWorkDir: String?, folders: [FolderGrant], metadata: String? = nil) throws -> (String, String) {
         let launch = try remoteLaunch(folders)
-        let directory = launch?.workingFolder ?? explicitWorkDir ?? home?.path
+        let selected = try directoryOverride(folders)
+        let directory = explicitWorkDir ?? selected ?? launch?.workingFolder ?? home?.path
             ?? folders.first(where: { $0.mode == .readWrite })?.canonicalPath
             ?? folders.first?.canonicalPath
             ?? FileManager.default.temporaryDirectory.path
         var instructions: [String] = []
         if let launch { instructions.append(launch.instructions) }
-        if let home { instructions.append(try home.instructions()) }
+        if let selected, selected != home?.path {
+            instructions.append(try AgentHome(selected).projectInstructions())
+        } else if let home { instructions.append(try home.instructions()) }
         if let settings = try loadReceipt(), settings.agent == identity.publicKeyHex, !settings.instructions.isEmpty {
             instructions.append(settings.instructions)
         }
@@ -1380,7 +1404,12 @@ public actor LocalAgentHostEngine {
 
     public func stateSnapshot() throws -> LocalAgentStateSnapshot {
         let provider = try db.providerConfig()
+        let grants = try db.folderGrants()
+        let configured = try db.getSetting("default_directory")
+        let launch = try? remoteLaunch(grants)
         return LocalAgentStateSnapshot(
+            defaultDirectory: configured ?? launch?.workingFolder ?? home?.path
+                ?? grants.first(where: { $0.mode == .readWrite })?.canonicalPath ?? grants.first?.canonicalPath,
             health: try healthSnapshot(),
             folders: try db.folderGrants(),
             internet: try db.internetGrant(),
@@ -1790,7 +1819,11 @@ extension LocalAgentHostEngine {
 
         let scratchDir: URL?
         let workDir: String
-        if let launch = try remoteLaunch(folders) {
+        let launch = try remoteLaunch(folders)
+        if let selected = try directoryOverride(folders) {
+            scratchDir = nil
+            workDir = selected
+        } else if let launch {
             scratchDir = nil
             workDir = launch.workingFolder
         } else if let home {
@@ -2363,6 +2396,7 @@ extension LocalAgentHostEngine {
             value.activity = state.recentJobs.filter { $0.bindingId == binding.id }.prefix(10).map {
                 ["queued","running","completed","failed","cancelled","interrupted","waiting"].contains($0.status) ? $0.status : "unknown"
             }
+            value.defaultDirectory = state.defaultDirectory
             for folder in state.folders { value.folders[folder.canonicalPath] = folder.mode.rawValue }
             return value
         }
@@ -2461,6 +2495,8 @@ extension LocalAgentHostEngine {
             provider.defaultApproveAll = false
             provider.unrestrictedLocalExecution = false
             try db.setProviderConfig(provider)
+        case .defaultDirectory:
+            do { try setDefaultDirectory(edit.about) } catch { return false }
         case .folder:
             var folders = try db.folderGrants()
             let path = edit.about

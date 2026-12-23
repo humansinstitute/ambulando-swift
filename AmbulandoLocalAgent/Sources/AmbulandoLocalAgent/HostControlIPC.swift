@@ -360,6 +360,12 @@ public final class HostControlServer: @unchecked Sendable {
                 let grant = try await engine.revokeInternetPermission()
                 return (200, encodeJSON(grant))
 
+            case ("POST", "/v1/default-directory"):
+                let path = try decoder.decode([String].self, from: body)
+                guard let first = path.first else { throw LocalAgentError.message("Missing directory") }
+                try await engine.setDefaultDirectory(first)
+                return (200, encodeJSON(path))
+
             case ("POST", "/v1/permissions/folders"):
                 let grants = try decoder.decode([FolderGrant].self, from: body)
                 try await engine.setFolderGrants(grants)
@@ -622,6 +628,10 @@ public actor LocalAgentHostClient {
 
     public func state() async throws -> LocalAgentStateSnapshot {
         try await send("GET", path: "/v1/state", as: LocalAgentStateSnapshot.self)
+    }
+
+    public func setDefaultDirectory(_ path: String) async throws {
+        _ = try await send("POST", path: "/v1/default-directory", body: try JSONEncoder().encode([path]), as: [String].self)
     }
 
     public func setFolders(_ grants: [FolderGrant]) async throws {

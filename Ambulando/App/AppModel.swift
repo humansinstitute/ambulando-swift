@@ -323,6 +323,7 @@ final class AppModel {
     let me = LiveQuery<AccountProfile?>(initial: nil)
     /// Members and agents of the selected workspace; a change schedules a profile refresh for them.
     @ObservationIgnored let profilePeople = LiveQuery<[String]>(initial: [])
+    @ObservationIgnored var agentLabelRefresh: Task<Void, Never>?
     @ObservationIgnored var lastProfilePeople: [String]?
 
     @ObservationIgnored private(set) var store: LocalStore?

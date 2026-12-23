@@ -19,6 +19,26 @@ final class RemoteReviewTests: XCTestCase {
                  ]) : .null])
     }
 
+    func testProvisionedNameWithoutRelay() async throws {
+        let store = try LocalStore(directory: temporaryDirectory())
+        let c = try await store.writer.saveConnection(ConnectionRecord(origin: try TowerOrigin("https://tower.example"), signerNpub: TestKeys.npub, towerNpub: nil))
+        let w = Fixtures.workspaceId
+        try await store.writer.replaceWorkspaces(connectionId: c.id, [try WorkspaceRecord(raw: Fixtures.json(Fixtures.workspace(w, label: "Studio")))])
+        let key = try XCTUnwrap(NostrKeys.npub(publicKeyHex: String(repeating: "a1", count: 32)))
+        try await store.writer.replaceMembers(workspaceId: w, [MemberRecord(workspaceId: w, actorId: "b", npub: key, kind: "agent", displayName: nil)])
+        let proposal = event("propose")
+        let approval = event("approve", after: proposal)
+        let claim = event("claim", after: approval)
+        var result = try XCTUnwrap(event("provisioned", after: claim).fields)
+        result["reason"] = .string(key)
+        let reviews = try RemoteReview.read([proposal, approval, claim, .object(result)], owner: owner)
+        try await store.writer.cacheProvisionedNames(reviews, connectionId: c.id, workspaceId: w)
+        let people = try await store.reader.people(connectionId: c.id, workspaceId: w)
+        XCTAssertEqual(people.name(key), "Scout")
+        let other = try await store.reader.people(connectionId: "other", workspaceId: w)
+        XCTAssertNotEqual(other.name(key), "Scout")
+    }
+
     func testRemoteStoreLoadsProposalsAndOnlyAppendsUUIDEvents() async throws {
         let workspace = Fixtures.workspaceId
         let events = try ["codex", "claude_code"].map { harness -> [String: Any] in

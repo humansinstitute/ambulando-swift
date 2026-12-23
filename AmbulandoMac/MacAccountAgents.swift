@@ -1121,6 +1121,14 @@ struct MacRemoteControls: View {
 
     @ViewBuilder private func advanced(_ snapshot: SignedAgentProfile) -> some View {
         if let runtime = snapshot.runtime {
+            Text("Default agent directory").font(.headline)
+            Text(runtime.defaultDirectory ?? "Unavailable on this host").textSelection(.enabled)
+            Menu("Change directory") {
+                ForEach(runtime.folders.keys.sorted().filter { runtime.folders[$0] == "read_write" }, id: \.self) { path in
+                    action(path, .defaultDirectory, subject: path)
+                }
+            }.disabled(runtime.defaultDirectory == nil)
+            Text("New jobs use this folder and its AGENTS.md. Add writable folders in Access.").font(.caption)
             LabeledContent("Helper version", value: runtime.version + " · " + runtime.build)
             LabeledContent("Provider", value: runtime.provider)
             LabeledContent("Harness", value: runtime.cli)

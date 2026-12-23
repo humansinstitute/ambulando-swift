@@ -82,6 +82,26 @@ extension AppModel {
                   self.selectedWorkspaceId == workspaceId, people != self.lastProfilePeople else { return }
             self.lastProfilePeople = people
             self.refreshProfiles()
+            self.agentLabelRefresh?.cancel()
+            guard let scope = self.selectedWorkspaceBoundary, let entry = self.workspaceEntries.first(where: { $0.boundary == scope && $0.enabled }),
+                  entry.workspace.id == workspaceId, entry.workspace.ownerNpub == signer,
+                  let typed = entry.runtime?.typedInbox else { return }
+            self.agentLabelRefresh = Task {
+                for delay in [0, 10, 60] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled else { return }
+                    do {
+                        let members = try await store.reader.members(workspaceId: workspaceId)
+                        guard let owner = members.first(where: { $0.npub == signer }),
+                              members.contains(where: { $0.kind == "agent" }) else { return }
+                        let reviews = try await typed.remoteReviews(owner: owner.actorId.lowercased()).read()
+                        try Task.checkCancellation()
+                        try await store.writer.cacheProvisionedNames(reviews, connectionId: connectionId, workspaceId: workspaceId)
+                        let keys = Set(reviews.filter { $0.action == .provisioned }.map(\.reason))
+                        if !members.contains(where: { $0.kind == "agent" && !keys.contains($0.npub) }) { return }
+                    } catch { if Task.isCancelled { return } }
+                }
+            }
         }
         profilePeople.start(store: store, matches: { [.members, .agents].contains($0.table) && $0.workspaceId == workspaceId }) {
             try await store.reader.profileCandidates(connectionId: connectionId, workspaceId: workspaceId)
@@ -98,6 +118,7 @@ extension AppModel {
     }
 
     func stopPeople() {
+        agentLabelRefresh?.cancel()
         me.stop()
         profilePeople.stop()
         lastProfilePeople = nil
