@@ -3,7 +3,7 @@ import Testing
 @testable import AmbulandoLocalAgent
 
 struct DocUpdateTests {
-    @Test func signedDocumentUpdate() throws {
+    @Test(arguments: [false, true]) func signedDocumentUpdate(legacy: Bool) throws {
         let workspace = HostLaunchBridgeTests.workspace
         let origin = HostLaunchBridgeTests.origin
         let doc = HostLaunchBridgeTests.thread
@@ -15,12 +15,13 @@ struct DocUpdateTests {
                                         scope_id: workspace, channel_id: doc, job_id: "test", job_kind: "chat")
         let session = HostLaunchBridge.Session(context: context, agentId: "test", agentNpub: identity.npub,
                                                sign: .init(identity: identity, policy: policy), authorized: { true })
-        let input: DocumentUpdate.JSON = ["workspace_id": workspace, "doc_id": doc, "row_version": 1,
-                                         "body": "sample", "base_version_id": doc, "base_body_sha256_hex": SHA256Hex.of("old")]
+        let version = legacy ? object : doc + ":17"
+        let input: DocumentUpdate.JSON = ["workspace_id": workspace, "doc_id": doc, "row_version": 17,
+                                         "body": "sample", "base_version_id": version, "base_body_sha256_hex": SHA256Hex.of("old")]
         let base = "/api/v4/flightdeck-pg/workspaces/" + workspace
         let record: DocumentUpdate.JSON = ["id": doc, "workspace_id": workspace, "scope_id": workspace,
-                                           "channel_id": doc, "row_version": 1]
-        let canonical: DocumentUpdate.JSON = ["row_version": 1, "version_id": doc, "body_sha256_hex": SHA256Hex.of("old")]
+                                           "channel_id": doc, "row_version": 17]
+        let canonical: DocumentUpdate.JSON = ["row_version": 17, "version_id": version, "body_sha256_hex": SHA256Hex.of("old")]
         var routes = [String]()
         let result = DocumentUpdate.run(input, session: session, valid: { true }) { req in
             let path = try #require(req.url?.path)
@@ -35,7 +36,9 @@ struct DocUpdateTests {
                 let patch = try JSONSerialization.jsonObject(with: bytes) as? DocumentUpdate.JSON
                 #expect(patch?["lease_token"] as? String == "lease")
                 #expect(patch?["storage_object_id"] as? String == object)
-                #expect(patch?["base_version_id"] as? String == doc)
+                #expect(patch?["base_version_id"] as? String == version)
+                #expect(patch?["row_version"] as? Int == 17)
+                #expect(patch?["base_body_sha256_hex"] as? String == SHA256Hex.of("old"))
             }
             return try JSONSerialization.data(withJSONObject: response)
         }
@@ -50,6 +53,19 @@ struct DocUpdateTests {
             let denied = DocumentUpdate.run(malicious, session: session, valid: { true }) { _ in
                 Issue.record("unexpected request")
                 return Data()
+            }
+            #expect(denied["ok"] as? Bool == false)
+        }
+        for bad in [doc + ":16", object + ":17", doc + ":017", object] {
+            var request = input
+            request["base_version_id"] = bad
+            var snapshot = canonical
+            // Even matching composite IDs must belong to this document and row.
+            if bad.contains(":") { snapshot["version_id"] = bad }
+            else { snapshot["version_id"] = doc + ":17" }
+            let denied = DocumentUpdate.run(request, session: session, valid: { true }) { req in
+                #expect(req.httpMethod == "GET")
+                return try JSONSerialization.data(withJSONObject: ["doc": record, "canonical_version": snapshot])
             }
             #expect(denied["ok"] as? Bool == false)
         }

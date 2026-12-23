@@ -76,7 +76,7 @@ struct DocumentUpdate: Sendable {
             guard record["row_version"] as? Int == row else { throw Failure.http(409) }
             if editingBody {
                 guard let body = input["body"] as? String,
-                      let id = input["base_version_id"] as? String, id.utf8.count == 36, isLowercaseUUID(id),
+                      let id = input["base_version_id"] as? String, id == "\(doc):\(row)" || (id.utf8.count == 36 && isLowercaseUUID(id)),
                       let hash = input["base_body_sha256_hex"] as? String, hash.utf8.count == 64,
                       hash.allSatisfy({ $0.isHexDigit }) else { throw Failure.denied }
                 guard let canonical = snapshot["canonical_version"] as? JSON,
