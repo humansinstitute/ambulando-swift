@@ -57,12 +57,8 @@ struct MacLocalAgentSettingsSection: View {
                 case .advanced:
                     Section("Default agent directory") {
                         Text(state.defaultDirectory ?? "No default directory").textSelection(.enabled)
-                        Menu("Change directory") {
-                            ForEach(state.folders.filter { $0.mode == .readWrite }, id: \.canonicalPath) { grant in
-                                Button(grant.canonicalPath) { Task { await agent.setDefaultDirectory(grant.canonicalPath) } }
-                            }
-                        }
-                        Text("New jobs use this folder and its AGENTS.md. Add writable folders in Access.").font(.caption)
+                        LocalDirectoryEditor(agent: agent, npub: state.health.agentNpub, folders: state.folders)
+                            .id(state.health.agentNpub)
                     }
                     Section("Technical details") {
                         MacAgentKeyRow(npub: state.health.agentNpub)
@@ -859,6 +855,54 @@ struct MacAgentGroups: View {
     }
 }
 
+private struct LocalDirectoryEditor: View {
+    let agent: MacLocalAgentBridge
+    let npub: String
+    let folders: [FolderGrant]
+    @State private var draft = ""
+
+    private var path: String? {
+        let expanded = (draft as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/"), !expanded.utf8.contains(0) else { return nil }
+        let resolved = canonicalFilesystemPath(expanded)
+        var directory: ObjCBool = false
+        let files = FileManager.default
+        guard files.fileExists(atPath: resolved, isDirectory: &directory), directory.boolValue,
+              files.isReadableFile(atPath: resolved), files.isExecutableFile(atPath: resolved),
+              files.isWritableFile(atPath: resolved) else { return nil }
+        return resolved
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                TextField("Absolute path or ~/folder", text: $draft)
+                Button("Browse…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    if panel.runModal() == .OK, let url = panel.url { draft = url.path }
+                }
+            }
+            if let path {
+                Text(path).textSelection(.enabled)
+                let granted = folders.contains { $0.canonicalPath.utf8.elementsEqual(path.utf8) && $0.mode == .readWrite }
+                if granted {
+                    Button("Use directory") {
+                        Task { await agent.useLocalDirectory(path, npub: npub) }
+                    }
+                } else {
+                    Text("This directory needs read and write access. Check folder grants in Access.")
+                }
+            } else if !draft.isEmpty {
+                Text("Choose an existing, readable and writable directory.")
+            }
+            Text("New jobs use this folder and its AGENTS.md. Previous folder grants remain in Access.").font(.caption)
+            if let error = agent.lastError { Text(error).foregroundStyle(.red) }
+        }.disabled(agent.busy)
+    }
+}
+
 private struct MacTrustedAuthors: View {
     @Environment(AppModel.self) private var model
     let agent: MacLocalAgentBridge
@@ -867,6 +911,47 @@ private struct MacTrustedAuthors: View {
     let boundary: WorkspaceBoundary
     @State private var names = LiveQuery<[String: String]>(initial: [:])
     @State private var search = ""
+
+    @State private var groups = LiveQuery<[AdministrationRow]>(initial: [])
+    @State private var members = LiveQuery<[AdministrationRow]>(initial: [])
+    @State private var groupID = ""
+
+    private func candidates(_ group: AdministrationRow) -> [String] {
+        let excluded = Set(binding.trustedAuthors + [binding.agentNpub, boundary.signerNpub])
+        return Set(members.value.compactMap { row -> String? in
+            guard row.fields["kind"] == "agent" ||
+                    (row.fields["kind"] == "human" && row.fields["role"] == "agent"),
+                  let key = row.fields["npub"], !excluded.contains(key), names.value[key] != nil,
+                  [.member, .inherited].contains(AgentGroupStatus.status(group, npub: key)) else { return nil }
+            return key
+        }).sorted()
+    }
+
+    private var groupPicker: some View {
+        VStack(alignment: .leading) {
+            Picker("Workspace group", selection: $groupID) {
+                Text("Choose a group").tag("")
+                ForEach(groups.value.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) {
+                    Text($0.title).tag($0.id)
+                }
+            }
+            if let group = groups.value.first(where: { $0.id == groupID }) {
+                let keys = candidates(group)
+                ForEach(keys, id: \.self) { key in
+                    Text((names.value[key] ?? "") + " · " + key).textSelection(.enabled)
+                }
+                if keys.isEmpty {
+                    Text("No additional agents in the cached group.")
+                } else {
+                    Text("These agents can send instructions and assign tasks to this agent. Grants are individual and remain until removed. Future members need separate approval.")
+                    Button("Trust these \(keys.count) agents") {
+                        Task { await agent.trustAuthors(keys, binding: binding, boundary: boundary, model: model) }
+                    }.disabled(agent.busy || binding.authorNonce == nil)
+                }
+            }
+            if let error = agent.lastError { Text(error).foregroundStyle(.red) }
+        }
+    }
 
     private func author(_ key: String, selected: Bool) -> some View {
         let name = names.value[key] ?? "Outside the cached directory"
@@ -903,8 +988,10 @@ private struct MacTrustedAuthors: View {
                         }
                     }
                 }
-                TextField("Find a name or npub", text: $search)
+                TextField("Find a name, group or npub", text: $search)
                     .textFieldStyle(.roundedBorder)
+                    .onChange(of: search) { _, _ in groupID = "" }
+                groupPicker
                 if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     if picker.matches.isEmpty { Text("No other matching workspace members.") }
                     ForEach(picker.matches, id: \.self) { key in
@@ -916,6 +1003,12 @@ private struct MacTrustedAuthors: View {
         }
         .onAppear {
             let id = boundary.workspaceId, store = store
+            if let c = model.connection?.id {
+                groups.start(store: store, matches: { $0.table == .appState || $0.table == .access },
+                             load: { try await store.reader.administrationRows(connection: c, workspace: id, list: .groups) })
+                members.start(store: store, matches: { $0.table == .appState || $0.table == .access },
+                              load: { try await store.reader.administrationRows(connection: c, workspace: id, list: .members) })
+            }
             names.start(store: store, matches: {
                 $0.table == .profiles || ($0.workspaceId == id && [.members, .agents].contains($0.table))
             }) {
@@ -928,7 +1021,7 @@ private struct MacTrustedAuthors: View {
                 return result
             }
         }
-        .onDisappear { names.stop() }
+        .onDisappear { names.stop(); groups.stop(); members.stop() }
     }
 }
 

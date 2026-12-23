@@ -634,8 +634,11 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    func setDefaultDirectory(_ path: String) async {
-        guard let client else { return }
+    func useLocalDirectory(_ path: String, npub: String) async {
+        guard !busy, let client, selectedAgent?.agentNpub == npub else { return }
+        busy = true
+        defer { busy = false }
+        lastError = nil
         do { try await client.setDefaultDirectory(path) } catch { lastError = Self.describe(error) }
         await refresh()
     }
@@ -796,6 +799,23 @@ final class MacLocalAgentBridge {
 }
 
 extension MacLocalAgentBridge {
+    func trustAuthors(_ keys: [String], binding: WorkspaceEnrollmentBinding,
+                      boundary: WorkspaceBoundary, model: AppModel) async {
+        for key in keys {
+            guard !Task.isCancelled, !busy, let live = state?.bindings.first(where: {
+                $0.id == binding.id && $0.agentNpub == binding.agentNpub
+            }) else { return }
+            if live.trustedAuthors.contains(key) { continue }
+            await changeAuthor(key, allow: true, binding: live, boundary: boundary, model: model)
+            guard lastError == nil,
+                  state?.bindings.contains(where: { $0.id == binding.id && $0.trustedAuthors.contains(key) }) == true
+            else {
+                lastError = lastError ?? "Group update interrupted. Review the trusted authors before retrying."
+                return
+            }
+        }
+    }
+
     func changeAuthor(_ key: String, allow: Bool, binding: WorkspaceEnrollmentBinding,
                       boundary: WorkspaceBoundary, model: AppModel) async {
         guard !busy, let client, let sync = model.sync, let store = model.store,
