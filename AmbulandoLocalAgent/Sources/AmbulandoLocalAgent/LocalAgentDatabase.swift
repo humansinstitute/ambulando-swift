@@ -844,6 +844,18 @@ extension LocalAgentDatabase: LocalRoutineJournal {
     }
 
     private func enqueueHistory(_ partition: String, event: Data) throws {
+        if var row = try JSONSerialization.jsonObject(with: event) as? RoutineObject,
+           let run = row["run_id"] as? String, let state = row["state"] as? String {
+            let step = row["step_key"] as? String ?? ""
+            if state == "started" {
+                row["inputs"] = nil
+                try executeUnlocked("INSERT INTO routine_open VALUES (?,?,?,?,NULL)",
+                                    [partition, run, step, try routineJSON(row)])
+            } else {
+                try executeUnlocked("DELETE FROM routine_open WHERE boundary=? AND run=? AND step=?",
+                                    [partition, run, step])
+            }
+        }
         for payload in try Self.historyPayloads(event) {
             try executeUnlocked("""
                 INSERT INTO local_routine_history (id, boundary, payload, pending) VALUES (?,?,?,1)
@@ -877,6 +889,11 @@ extension LocalAgentDatabase: LocalRoutineJournal {
                 CREATE TABLE IF NOT EXISTS local_routine_runs (
                   boundary TEXT NOT NULL, occurrence TEXT NOT NULL, version TEXT NOT NULL,
                   slot INTEGER, PRIMARY KEY(boundary, occurrence), UNIQUE(boundary, slot))
+                """)
+            try executeUnlocked("""
+                CREATE TABLE IF NOT EXISTS routine_open (
+                  boundary TEXT, run TEXT, step TEXT, summary TEXT, delivery TEXT,
+                  PRIMARY KEY(boundary,run,step))
                 """)
             if let slot {
                 let stamp = Int64(slot.timeIntervalSince1970)
@@ -915,6 +932,60 @@ extension LocalAgentDatabase: LocalRoutineJournal {
         try withLock {
             try executeUnlocked("UPDATE local_routine_history SET pending=0 WHERE boundary=? AND id=?",
                                 [routinePartition(scope), id])
+        }
+    }
+}
+
+
+struct PendingRoutinePost: Codable {
+    let scope: RoutineAuthority
+    let author: String
+    let payload: Data
+    let completion: Data
+}
+
+extension LocalAgentDatabase {
+    func stagePost(_ item: PendingRoutinePost, run: String) throws {
+        try transaction {
+            let keys = [try routinePartition(item.scope), run]
+            guard try !rowsUnlocked("SELECT 1 FROM routine_open WHERE boundary=? AND run=? AND step='' AND delivery IS NULL", keys).isEmpty
+            else { throw RoutineError.staleVersion }
+            try executeUnlocked("UPDATE routine_open SET delivery=? WHERE boundary=? AND run=? AND step=''",
+                                [try JSONEncoder().encode(item).base64EncodedString()] + keys)
+        }
+    }
+
+    // Called between slots only. Close interrupted work without ever rerunning agents.
+    func recoverRoutine(_ scope: RoutineAuthority) throws -> [PendingRoutinePost] {
+        var pending = [PendingRoutinePost]()
+        let partition = try routinePartition(scope)
+        try transaction {
+            guard try !rowsUnlocked("SELECT 1 FROM sqlite_master WHERE name='routine_open'").isEmpty else { return }
+            for row in try rowsUnlocked("SELECT summary,delivery FROM routine_open WHERE boundary=? ORDER BY step DESC", [partition]) {
+                if let value = row["delivery"], !value.isEmpty {
+                    let post = try JSONDecoder().decode(PendingRoutinePost.self, from: Data(base64Encoded: value) ?? Data())
+                    guard post.scope == scope else { throw RoutineError.staleVersion }
+                    pending.append(post)
+                    continue
+                }
+                guard let raw = row["summary"],
+                      var event = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? RoutineObject
+                else { throw RoutineError.invalidResult }
+                event["state"] = "interrupted"
+                event["error"] = "Host interrupted before completion."
+                event["timestamp_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
+                try enqueueHistory(partition, event: Data(routineJSON(event).utf8))
+            }
+        }
+        return pending
+    }
+}
+
+extension LocalAgentDatabase {
+    func hasPendingPost(_ scope: RoutineAuthority, run: String) throws -> Bool {
+        try withLock {
+            try !rowsUnlocked("SELECT 1 FROM routine_open WHERE boundary=? AND run=? AND step='' AND delivery IS NOT NULL",
+                              [routinePartition(scope), run]).isEmpty
         }
     }
 }

@@ -280,6 +280,7 @@ extension LocalAgentRegistry {
                 scheduleRuns.removeValue(forKey: key)?.cancel()
             }
         }
+        if entries[key]?.localPreviousVersion != nil, entries[key]?.failure == nil { return Data([5]) }
         return Data([entries[key] == nil ? 0 : entries[key]?.failure ?? 1])
     }
 

@@ -47,22 +47,25 @@ protocol LocalRoutineJournal: Sendable {
     func append(_ scope: RoutineAuthority, event: Data) async throws
 }
 
+private struct AwaitingReceipt: Error {}
+
 actor LocalRoutineDriver: ManualRoutineDriver {
     private let declaration: LocalRoutineDeclaration
     private let journal: any LocalRoutineJournal
     private let consent: @Sendable () async throws -> RoutineReview
     private let agent: LedgerRoutineDriver.StepAgentHandler
     private let delivery: RoutineDelivery
-    private let post: @Sendable (String, String, String) async throws -> String
+    private let post: @Sendable (String, String, String, Data) async throws -> String
     private var head: RoutineAuthority.Head?
     private var answer: (String, String)?
     private var claimed = Set<String>()
     private var posting = false
+    private var openSteps = Set<String>()
 
     init(declaration: LocalRoutineDeclaration, launch: RoutineLaunch, journal: any LocalRoutineJournal,
          consent: @escaping @Sendable () async throws -> RoutineReview,
          agent: @escaping LedgerRoutineDriver.StepAgentHandler,
-         post: @escaping @Sendable (String, String, String) async throws -> String) throws {
+         post: @escaping @Sendable (String, String, String, Data) async throws -> String) throws {
         guard declaration.scope == launch.scope, declaration.edition == launch.edition,
               declaration.plan.order.allSatisfy({
                   $0.functionSource == nil && $0.action == nil && $0.extraConfig?["for_each"] == nil
@@ -79,10 +82,11 @@ actor LocalRoutineDriver: ManualRoutineDriver {
     func review() async throws -> RoutineReview { try await consent() }
 
     private func event(_ run: String, _ state: String, step: String? = nil,
-                       inputs: Data? = nil, outputs: Data? = nil, receipt: String? = nil) throws -> Data {
+                       inputs: Data? = nil, outputs: Data? = nil, receipt: String? = nil, error: String? = nil) throws -> Data {
         var record: RoutineObject = ["run_id": run, "state": state, "routine_id": declaration.plan.routine,
             "version_id": declaration.plan.version, "version_no": declaration.plan.number,
             "timestamp_ms": Int64(Date().timeIntervalSince1970 * 1000)]
+        record["error"] = error
         record["step_key"] = step
         record["message_id"] = receipt
         if let inputs { record["inputs"] = try JSONSerialization.jsonObject(with: inputs) }
@@ -115,6 +119,7 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         guard scope == declaration.scope, startEvent == head, case .started(_, let run) = startEvent,
               claimed.contains(step.key) else { throw RoutineError.unsupportedAuthority }
         try await journal.append(scope, event: event(run, "started", step: step.key, inputs: inputs))
+        openSteps.insert(step.key)
         try await review().verify(declaration.plan, expected: scope, localDevice: scope.binding)
         try Task.checkCancellation()
         let result = try await agent(step, author, inputs, run, delivery.scopeID, upstreamSteps)
@@ -128,14 +133,21 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         else { throw RoutineError.unsupportedAuthority }
         let fields = try JSONSerialization.data(withJSONObject: result.fields())
         try await journal.append(scope, event: event(run, "succeeded", step: step, outputs: fields))
+        openSteps.remove(step)
         guard let finalOutputs else { return }
         var receipt: String?
         if delivery.enabled {
             guard let answer, !posting else { throw RoutineError.invalidResult }
             try await review().verify(declaration.plan, expected: scope, localDevice: scope.binding)
             try Task.checkCancellation()
-            posting = true
-            let id = try await post(answer.0, answer.1, run)
+            let id: String
+            do {
+                id = try await post(answer.0, answer.1, run, event(run, "succeeded", outputs: finalOutputs))
+                posting = true
+            } catch is AwaitingReceipt {
+                posting = true
+                throw RoutineError.writeUnconfirmed
+            }
             guard isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
             receipt = id
         }
@@ -143,13 +155,25 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         head = .cancelled
     }
 
+    func fail(_ scope: RoutineAuthority, startEvent: RoutineAuthority.Head, step: String,
+              failure: RoutineStepFailure) async throws {
+        guard case .started(_, let run) = startEvent, startEvent == head else { return }
+        await finishFailure(scope, occurrence: run, step: step, reason: String(failure.message.prefix(1024)))
+    }
+
     func interrupted(_ scope: RoutineAuthority, occurrence: String, step: String) async {
+        await finishFailure(scope, occurrence: occurrence, step: step, reason: "Execution interrupted or authority unavailable.")
+    }
+
+    private func finishFailure(_ scope: RoutineAuthority, occurrence: String, step: String, reason: String) async {
         guard scope == declaration.scope, case .started(_, let run) = head, run == occurrence else { return }
         head = .cancelled
-        if !posting {
-            try? await journal.append(scope, event: event(run, "failed", step: step))
+        guard !posting else { return }
+        for key in openSteps.sorted() {
+            try? await journal.append(scope, event: event(run, key == step ? "failed" : "cancelled", step: key,
+                error: key == step ? reason : "Cancelled after another step failed."))
         }
-        try? await journal.append(scope, event: event(run, posting ? "uncertain" : "failed"))
+        try? await journal.append(scope, event: event(run, "failed", error: reason))
     }
 }
 
@@ -208,14 +232,24 @@ extension LocalAgentRegistry {
             return try await engine.routineAgent(step.prompt, inputs: data, binding: binding,
                 routineScope: scope, routineCurrent: active, scopeID: destination, stepKey: step.key,
                 occurrence: occurrence, upstreamSteps: upstream)
-        }, post: { author, body, run in
+        }, post: { author, body, run, completion in
             guard let (engine, binding) = routes[author] else { throw RoutineError.unsupportedAuthority }
-            let bytes = try await engine.nstackClient.sendAgentMessage(binding: binding, channelId: scope.channel,
-                threadId: nil, body: body, deliveryId: run, jobId: run, current: active)
-            guard let response = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject,
-                  let message = response["message"] as? RoutineObject, let id = message["id"] as? String
-            else { throw RoutineError.writeUnconfirmed }
-            return id
+            do {
+                let bytes = try await engine.nstackClient.sendAgentMessage(binding: binding, channelId: scope.channel,
+                    threadId: nil, body: body, deliveryId: run, jobId: run, persist: { payload in
+                        try db.stagePost(.init(scope: scope, author: author, payload: payload, completion: completion), run: run)
+                    }, current: active)
+                guard let response = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject,
+                      let message = response["message"] as? RoutineObject, let id = message["id"] as? String
+                else { throw RoutineError.writeUnconfirmed }
+                guard isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
+                return id
+            } catch {
+                if case LocalAgentError.httpError(let status, _, _) = error,
+                   (400..<500).contains(status), ![408,429].contains(status) { throw error }
+                if try db.hasPendingPost(scope, run: run) { throw AwaitingReceipt() }
+                throw error
+            }
         })
         activeRoutineCount += 1
         defer { activeRoutineCount -= 1 }
@@ -294,8 +328,40 @@ extension LocalAgentRegistry {
                 $0.id == binding.id && $0.enabled && $0.sameAuthority(as: binding)
             }
         }
+        guard scheduleRuns[key] == nil else { throw ScheduleRecovery.fenced }
+        let pending = try engine.db.recoverRoutine(scope)
         if let items = try? engine.db.pendingRoutineHistory(scope), !items.isEmpty {
             try? await engine.nstackClient.flushLocalHistory(scope, binding: binding, db: engine.db, current: current)
+        }
+        for post in pending {
+            let senders = engines.values.filter { $0.identity.npub == post.author }
+            guard senders.count == 1, let sender = senders.first else { throw RoutineError.unsupportedAuthority }
+            let routes = try sender.db.listBindings().filter {
+                $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspace &&
+                $0.appNpub == scope.app && $0.agentNpub == post.author && $0.trustedAuthors.contains(scope.owner)
+            }
+            guard routes.count == 1, let route = routes.first, try await sender.nstackClient.agentKeys(route) == nil,
+                  var event = try JSONSerialization.jsonObject(with: post.completion) as? RoutineObject
+            else { throw RoutineError.unsupportedAuthority }
+            do {
+                let response = try await sender.nstackClient.submitAgentMessage(binding: route, channelId: scope.channel,
+                    bytes: post.payload, current: {
+                        guard try current(), try sender.db.desiredState() == .enabled,
+                              try HostSchedule.load(store)[key]?.request.scope == scope else { return false }
+                        return try sender.db.listBindings().contains {
+                            $0.enabled && $0.id == route.id && $0.sameAuthority(as: route)
+                        }
+                    })
+                guard let reply = try JSONSerialization.jsonObject(with: response) as? RoutineObject,
+                      let message = reply["message"] as? RoutineObject,
+                      let id = message["id"] as? String, isLowercaseUUID(id) else { throw RoutineError.writeUnconfirmed }
+                event["message_id"] = id
+            } catch LocalAgentError.httpError(let status, _, _) where (400..<500).contains(status) && ![408,429].contains(status) {
+                event["state"] = "failed"
+                event["error"] = "Chat delivery retry rejected (HTTP \(status))."
+            }
+            event["timestamp_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
+            try engine.db.append(scope, event: Data(routineJSON(event).utf8))
         }
         let proposal = try await engine.nstackClient.readLocalProposal(scope, binding: binding, current: current)
         var entries = try HostSchedule.load(store)
@@ -313,6 +379,35 @@ extension LocalAgentRegistry {
 }
 
 extension LocalAgentRegistry {
+    // Only the authenticated desktop can attest that legacy work was drained.
+    // Re-read the signed proposal, pin it to the installed approval and refuse
+    // migration if a scheduled occurrence advanced during the check.
+    func migrateDesktopSchedule(key: String) async throws {
+        let store = secretStore
+        guard let entry = try HostSchedule.load(store)[key], entry.localPreviousVersion == nil,
+              try entry.key == key else { throw ScheduleRecovery.fenced }
+        let scope = entry.request.scope
+        let machine = try RoutineMachine(store: store)
+        let candidates = engines.values.filter { $0.identity.npub == scope.executor }
+        guard scope.installation == machine.publicKey, scope.fingerprint == machine.fingerprint,
+              candidates.count == 1, let engine = candidates.first else { throw RoutineError.unsupportedAuthority }
+        let routes = try engine.db.listBindings().filter {
+            $0.enabled && $0.origin == scope.origin && $0.workspaceId == scope.workspace &&
+            $0.appNpub == scope.app && $0.agentNpub == scope.executor && $0.trustedAuthors.contains(scope.owner)
+        }
+        guard routes.count == 1, let binding = routes.first else { throw RoutineError.unsupportedAuthority }
+        let proposal = try await engine.nstackClient.readLocalProposal(scope, binding: binding) {
+            try engine.db.desiredState() == .enabled && engine.db.listBindings().contains {
+                $0.enabled && $0.id == binding.id && $0.sameAuthority(as: binding)
+            }
+        }
+        let cursor = entry.cursor
+        try await migrateApprovedSchedule(key: key, proposal: proposal, previousVersion: entry.request.validate().number - 1) {
+            guard $0 == scope else { return false }
+            return try HostSchedule.load(store)[key]?.cursor == cursor
+        }
+    }
+
     /// Internal migration step only. The coordinator supplies independent proof
     /// that legacy claims were stopped, receipts reconciled and consent renewed.
     /// This must never be called from an incoming declaration.

@@ -2706,6 +2706,7 @@ private struct RoutineRunPanel: View {
   private var launches: RoutineLaunchState { .shared }
   @State private var watch = false
   @State private var confirmSchedule = false
+  @State private var confirmMigration = false
   @State private var enabledKey: String?
 
   private var scheduleKey: String? {
@@ -2914,6 +2915,25 @@ private struct RoutineRunPanel: View {
               let definition = try? RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel),
               let next = definition.schedule.upcoming(after: Date()).first {
               Text("Next run on this Mac · " + next.formatted(date: .abbreviated, time: .shortened))
+            }
+            if scheduleMessage == "Scheduled in Agent Host." {
+              Button("Move to local execution…") { confirmMigration = true }
+                .confirmationDialog("Confirm legacy scheduling has stopped, outstanding runs and messages are reconciled, and you approve this exact edition on this Mac. Only future slots will run.",
+                  isPresented: $confirmMigration, titleVisibility: .visible) {
+                  Button("Confirm and migrate") {
+                    guard scheduleKey == key else { return }
+                    working = true
+                    Task {
+                      defer { working = false }
+                      do {
+                        try await AgentRoutineSetup.migrateDrainedSchedule(key)
+                        scheduleMessage = "Local schedule active on this Mac."
+                      } catch {
+                        scheduleMessage = "Migration unconfirmed. Check the signed edition, access and pending runs, then reopen."
+                      }
+                    }
+                  }
+                }
             }
             Button("Stop Agent Host schedule") { changeSchedule(key, enable: false) }
           } else if schema?.names.isEmpty != true {

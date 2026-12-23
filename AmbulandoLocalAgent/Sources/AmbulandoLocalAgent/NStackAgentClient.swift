@@ -722,6 +722,7 @@ public actor NStackAgentClient {
     func sendAgentMessage(binding: WorkspaceEnrollmentBinding, channelId: String, threadId: String?,
                           body: String, deliveryId: String, jobId: String,
                           originNotificationId: String? = nil,
+                          persist: @Sendable (Data) throws -> Void = { _ in },
                           current: @Sendable () throws -> Bool = { true }) async throws -> Data {
         guard try current() else { throw RoutineError.unsupportedAuthority }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -752,6 +753,15 @@ public actor NStackAgentClient {
         }
         if let threadId { payload["thread_id"] = threadId }
         else { payload["create_thread"] = true }
+        let bytes = try JSONSerialization.data(withJSONObject: payload)
+        try persist(bytes)
+        return try await submitAgentMessage(binding: binding, channelId: channelId, bytes: bytes, current: current)
+    }
+
+    func submitAgentMessage(binding: WorkspaceEnrollmentBinding, channelId: String, bytes: Data,
+                            current: @Sendable () throws -> Bool) async throws -> Data {
+        guard let payload = try JSONSerialization.jsonObject(with: bytes) as? RoutineObject
+        else { throw RoutineError.invalidResult }
         guard try current() else { throw RoutineError.unsupportedAuthority }
         do {
             return try await executeJSON(

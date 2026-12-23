@@ -1963,7 +1963,26 @@ extension RoutineEngineTests {
         let journal = LocalHistoryFixture()
         let driver = try LocalRoutineDriver(declaration: signed, launch: launch, journal: journal,
             consent: { RoutineReview(authority: scope, device: device, creator: launch.creator, reviewer: "", grantee: "", version: scope.edition, grant: scope.grant, digest: scope.snapshot, supported: Set(plan.permissions)) }, agent: { step, _, _, _, _, _ in RoutineResult(result: step.key) },
-            post: { _, _, _ in throw RoutineError.unsupportedAuthority })
+            post: { _, _, _, _ in throw RoutineError.unsupportedAuthority })
+        let failedJournal = LocalHistoryFixture()
+        let failed = try LocalRoutineDriver(declaration: signed, launch: launch, journal: failedJournal,
+            consent: { try await driver.review() }, agent: { step, _, _, _, _, _ in RoutineResult(result: step.key) },
+            post: { _, _, _, _ in throw RoutineError.unsupportedAuthority })
+        let run = id()
+        try await failed.begin(scope, occurrence: run, inputs: inputs, scheduledAt: nil)
+        for step in plan.order {
+            let start = try await failed.claim(.init(scope: scope, operation: .claim, occurrence: run), step: step.key)
+            _ = try await failed.runAgentStep(scope: scope, startEvent: start, step: step, agent: scope.executor,
+                                              inputs: inputs, upstreamSteps: [])
+            if step.key == "choose" {
+                try await failed.fail(scope, startEvent: start, step: step.key,
+                    failure: .init(step: step.key, code: "agent", message: "Agent failed", fatalAuthority: false))
+            }
+        }
+        let rows = try await failedJournal.entries.map { try XCTUnwrap(JSONSerialization.jsonObject(with: $0) as? RoutineObject) }
+        XCTAssertEqual(rows.count, 6)
+        XCTAssertEqual(rows.suffix(3).compactMap { $0["state"] as? String }, ["failed", "cancelled", "failed"])
+        XCTAssertEqual(rows.last?["error"] as? String, "Agent failed")
         let engine = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
         let output = try await engine.run(edition: signed.edition, occurrence: id(), inputs: inputs)
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? RoutineObject)
@@ -2048,5 +2067,37 @@ extension RoutineEngineTests {
         XCTAssertEqual(try entry.request.validate().draft.schedule?.hour, 1)
         XCTAssertThrowsError(try updated.replacingSchedule(with: edit, now: Date()))
         XCTAssertThrowsError(try entry.replacingSchedule(with: signed(spec(base, hour: 2, prompt: "Different")), now: Date()))
+    }
+}
+
+extension RoutineEngineTests {
+    func testLocalInterruptedAndUnacknowledgedRestart() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("host.db").path
+        let scope = try makeScope(RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true))
+        let run = id(), pending = id()
+        func event(_ id: String, _ state: String, _ key: String? = nil) throws -> Data {
+            var row = ["run_id": id, "state": state]
+            row["step_key"] = key
+            return Data(try routineJSON(row).utf8)
+        }
+        let signed = Data("prepared signature and ciphertext".utf8)
+        do {
+            let db = try LocalAgentDatabase(path: path)
+            try db.reserve(scope, occurrence: run, slot: nil, start: event(run, "started"))
+            for key in ["a","b"] { try db.append(scope, event: event(run, "started", key)) }
+            try db.reserve(scope, occurrence: pending, slot: nil, start: event(pending, "started"))
+            try db.stagePost(.init(scope: scope, author: scope.executor, payload: signed,
+                                   completion: event(pending, "succeeded")), run: pending)
+        }
+        let db = try LocalAgentDatabase(path: path)
+        for _ in 0..<2 {
+            let posts = try db.recoverRoutine(scope)
+            XCTAssertEqual(posts.map(\.payload), [signed])
+            XCTAssertEqual(try db.pendingRoutineHistory(scope).filter { $0.payload.contains("interrupted") }.count, 3)
+        }
+        try db.append(scope, event: event(pending, "succeeded"))
+        XCTAssertTrue(try db.recoverRoutine(scope).isEmpty)
     }
 }

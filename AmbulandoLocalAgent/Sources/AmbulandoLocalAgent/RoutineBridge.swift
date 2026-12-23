@@ -95,6 +95,7 @@ struct RoutineFrame: Codable {
     var deleteAnswerOccurrence: String?
     var retryBoundary: [String]?
     var retryOccurrence: String?
+    var migrateDrainedSchedule: String?
     var scheduleKey: String?
     var enable: Bool?
     var fingerprintOnly: Bool?
@@ -220,6 +221,10 @@ extension LocalAgentRegistry {
                 }
                 try await retryDelivery(item)
                 return Data([1])
+            }
+            if let key = frame.migrateDrainedSchedule {
+                try await migrateDesktopSchedule(key: key)
+                return Data([5])
             }
             if let key = frame.scheduleKey, frame.enable != true {
                 return try updateSchedule(key: key, enable: frame.enable, request: nil)
@@ -590,13 +595,19 @@ public enum AgentRoutineSetup {
 
     public static func schedule(_ key: String, enable: Bool? = nil, request: RoutineLaunch? = nil) async throws -> Bool {
         let result = try await exchange(.init(scheduleKey: key, enable: enable, request: request))
-        guard result.count == 1, let state = result.first, state <= 4 else { throw RoutineError.writeUnconfirmed }
+        guard result.count == 1, let state = result.first, state <= 5 else { throw RoutineError.writeUnconfirmed }
         return state != 0
+    }
+
+    public static func migrateDrainedSchedule(_ key: String) async throws {
+        guard try await exchange(.init(migrateDrainedSchedule: key)) == Data([5])
+        else { throw RoutineError.writeUnconfirmed }
     }
 
     public static func scheduleStatus(_ key: String) async throws -> (enabled: Bool, message: String) {
         let value = try await exchange(.init(scheduleKey: key))
         switch value {
+        case Data([5]): return (true, "Local schedule active on this Mac.")
         case Data([0]): return (false, "")
         case Data([1]): return (true, "Scheduled in Agent Host.")
         case Data([2]): return (true, "Waiting for verified access. Check Agents and Recent Runs.")
