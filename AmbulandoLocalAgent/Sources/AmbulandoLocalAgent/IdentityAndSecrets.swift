@@ -209,6 +209,8 @@ public struct AgentSigningPolicy: Sendable {
             if method == "GET" {
                 if path == "/api/v4/flightdeck-pg/workspaces/\(workspace)/encryption/state" ||
                    path == base + "/capabilities" { return }
+                let declaration = base + "/tables/routine_declarations/rows/"
+                if path.hasPrefix(declaration), isLowercaseUUID(String(path.dropFirst(declaration.count))) { return }
                 let prefix = base + "/tables/routine_versions/rows/"
                 if path.hasPrefix(prefix), isLowercaseUUID(String(path.dropFirst(prefix.count))) { return }
             }

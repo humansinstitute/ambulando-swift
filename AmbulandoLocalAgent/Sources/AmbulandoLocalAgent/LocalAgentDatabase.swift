@@ -836,3 +836,85 @@ public final class LocalAgentDatabase: @unchecked Sendable {
         }
     }
 }
+
+extension LocalAgentDatabase: LocalRoutineJournal {
+    private func routinePartition(_ scope: RoutineAuthority) throws -> String {
+        SHA256Hex.of(try routineJSON([scope.origin, scope.service, scope.workspace, scope.app,
+                                    scope.owner, scope.executor, scope.channel, scope.routine]))
+    }
+
+    private func enqueueHistory(_ partition: String, event: Data) throws {
+        for payload in try Self.historyPayloads(event) {
+            try executeUnlocked("""
+                INSERT INTO local_routine_history (id, boundary, payload, pending) VALUES (?,?,?,1)
+                """, [UUID().uuidString.lowercased(), partition, payload])
+        }
+    }
+
+    static func historyPayloads(_ event: Data) throws -> [String] {
+        let payload = String(decoding: event, as: UTF8.self)
+        if try routineJSON(payload).utf8.count <= 65_536 { return [payload] }
+        let id = UUID().uuidString.lowercased()
+        let digest = SHA256Hex.of(event)
+        let stride = 45_000
+        let count = (event.count + stride - 1) / stride
+        guard count <= 128 else { throw RoutineError.invalidResult }
+        return try (0..<count).map { i in
+            let bytes = event[(i * stride)..<min(event.count, (i + 1) * stride)]
+            return try routineJSON(["type": "ambulando.routine.chunk.v1", "event_id": id,
+                "index": i, "count": count, "sha256": digest, "data_base64": bytes.base64EncodedString()] as RoutineObject)
+        }
+    }
+
+    func reserve(_ scope: RoutineAuthority, occurrence: String, slot: Date?, start: Data) throws {
+        let partition = try routinePartition(scope)
+        try transaction {
+            try executeUnlocked("""
+                CREATE TABLE IF NOT EXISTS local_routine_history (
+                  id TEXT PRIMARY KEY, boundary TEXT NOT NULL, payload TEXT NOT NULL, pending INTEGER NOT NULL)
+                """)
+            try executeUnlocked("""
+                CREATE TABLE IF NOT EXISTS local_routine_runs (
+                  boundary TEXT NOT NULL, occurrence TEXT NOT NULL, version TEXT NOT NULL,
+                  slot INTEGER, PRIMARY KEY(boundary, occurrence), UNIQUE(boundary, slot))
+                """)
+            if let slot {
+                let stamp = Int64(slot.timeIntervalSince1970)
+                if try !rowsUnlocked("""
+                    SELECT 1 FROM local_routine_runs WHERE boundary=? AND slot=? AND occurrence=? LIMIT 1
+                    """, [partition, String(stamp), occurrence]).isEmpty { throw ScheduleRecovery.alreadyStarted }
+                guard try rowsUnlocked("""
+                    SELECT 1 FROM local_routine_runs WHERE boundary=? AND slot>=? LIMIT 1
+                    """, [partition, String(stamp)]).isEmpty else { throw RoutineError.staleVersion }
+                try executeUnlocked("INSERT INTO local_routine_runs VALUES (?,?,?,?)",
+                                    [partition, occurrence, scope.edition, String(stamp)])
+            } else {
+                try executeUnlocked("INSERT INTO local_routine_runs VALUES (?,?,?,NULL)",
+                                    [partition, occurrence, scope.edition])
+            }
+            try enqueueHistory(partition, event: start)
+        }
+    }
+
+    func append(_ scope: RoutineAuthority, event: Data) throws {
+        try transaction { try enqueueHistory(routinePartition(scope), event: event) }
+    }
+
+    func pendingRoutineHistory(_ scope: RoutineAuthority) throws -> [(id: String, payload: String)] {
+        try withLock {
+            try rowsUnlocked("""
+                SELECT id, payload FROM local_routine_history WHERE boundary=? AND pending=1 ORDER BY rowid LIMIT 32
+                """, [routinePartition(scope)]).map {
+                    guard let id = $0["id"], let payload = $0["payload"] else { throw RoutineError.invalidResult }
+                    return (id, payload)
+                }
+        }
+    }
+
+    func confirmRoutineHistory(_ scope: RoutineAuthority, id: String) throws {
+        try withLock {
+            try executeUnlocked("UPDATE local_routine_history SET pending=0 WHERE boundary=? AND id=?",
+                                [routinePartition(scope), id])
+        }
+    }
+}

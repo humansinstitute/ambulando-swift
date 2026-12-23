@@ -275,6 +275,7 @@ extension LocalAgentRegistry {
 
     private func connectLedger(_ scope: RoutineAuthority, pipe: RoutinePipe?, deliveryOnly: Bool = false) async throws ->
         (LocalAgentHostEngine, WorkspaceEnrollmentBinding, RoutineMachine?, @Sendable () throws -> Bool, RoutineLedger) {
+        guard try !HostSchedule.fenced(scope, store: secretStore) else { throw ScheduleRecovery.fenced }
         let matches = engines.values.filter { $0.identity.npub == scope.executor }
         guard matches.count == 1, let engine = matches.first else { throw RoutineError.unsupportedAuthority }
         let bindings = try engine.db.listBindings().filter {

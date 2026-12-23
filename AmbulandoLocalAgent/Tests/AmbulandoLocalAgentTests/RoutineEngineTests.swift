@@ -59,8 +59,7 @@ private final class RoutineTransport: URLProtocol, @unchecked Sendable {
                 }
                 XCTAssertTrue(event.tags.contains(["payload", SHA256Hex.of(bytes)]))
                 let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? RoutineObject)
-                let run = try XCTUnwrap(body["routine_run"] as? [String: String])
-                XCTAssertEqual(body["client_request_id"] as? String, run["run_id"])
+                let run = body["routine_run"] as? [String: String]
                 XCTAssertEqual(body["create_thread"] as? Bool, true)
                 let signature = try XCTUnwrap(body["message_signature"] as? RoutineObject)
                 let signed = try JSONDecoder().decode(NostrEvent.self,
@@ -68,8 +67,15 @@ private final class RoutineTransport: URLProtocol, @unchecked Sendable {
                 XCTAssertTrue(NostrSerialization.verify(signed))
                 XCTAssertEqual(signed.pubkey, event.pubkey)
                 XCTAssertEqual(signed.content, body["body"] as? String)
-                XCTAssertEqual(signed.content.utf8.count, 100000)
-                XCTAssertTrue(signed.tags.contains(["run_id", try XCTUnwrap(run["run_id"])]))
+                if let run {
+                    XCTAssertEqual(body["client_request_id"] as? String, run["run_id"])
+                    XCTAssertEqual(signed.content.utf8.count, 100000)
+                    XCTAssertTrue(signed.tags.contains(["run_id", try XCTUnwrap(run["run_id"])]))
+                } else {
+                    XCTAssertEqual(signed.content, "🍎 hello")
+                    XCTAssertFalse(signed.tags.contains { $0.first == "run_id" || $0.first == "routine_id" })
+                    XCTAssertNotNil(body["metadata"])
+                }
                 XCTAssertFalse(signed.tags.contains { $0.first == "thread_id" })
                 response = ["message": ["id": prior]]
             } else if url.path.hasSuffix("/encryption/state") {
@@ -1472,6 +1478,15 @@ extension RoutineEngineTests {
         let scope = try makeScope(plan, direct: true)
         let binding = WorkspaceEnrollmentBinding(origin: scope.origin, workspaceId: workspace,
             appNpub: scope.app, agentNpub: identity.npub, trustedAuthors: [scope.owner])
+        _ = try await client.sendAgentMessage(binding: binding, channelId: channel, threadId: nil,
+            body: " 🍎 hello  \n", deliveryId: id(), jobId: id())
+        for body in ["", "   ", String(repeating: "x", count: 64_001)] {
+            do {
+                _ = try await client.sendAgentMessage(binding: binding, channelId: channel, threadId: nil,
+                    body: body, deliveryId: id(), jobId: id())
+                XCTFail("Ordinary chat signer accepted invalid input")
+            } catch LocalAgentError.message { }
+        }
         let answer = String(repeating: "x", count: 100000)
         let destination = id()
         var result: RoutineObject = ["state": "succeeded", "post_to_chat": true, "output_step_id": "final",
@@ -1908,5 +1923,130 @@ extension RoutineEngineTests {
         XCTAssertNil(try schedule.due(after: start.addingTimeInterval(5400), now: late))
         schedule.extraConfig?["interval_minutes"] = .int(14)
         XCTAssertThrowsError(try schedule.validate())
+    }
+}
+
+private actor LocalHistoryFixture: LocalRoutineJournal {
+    var entries = [Data]()
+    func reserve(_ scope: RoutineAuthority, occurrence: String, slot: Date?, start: Data) throws {
+        guard entries.isEmpty else { throw RoutineError.staleVersion }
+        entries.append(start)
+    }
+    func append(_ scope: RoutineAuthority, event: Data) { entries.append(event) }
+}
+
+extension RoutineEngineTests {
+    func testLocalSignedDeclarationAndPinnedRun() async throws {
+        let plan = try RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true)
+        let base = try makeScope(plan, direct: true)
+        var payload = try plan.payload()
+        let content = try routineJSON(["app_npub": base.app, "channel_id": channel,
+            "definition_sha256": base.snapshot, "type": "ambulando.routine.v1", "workspace_id": workspace])
+        let proof = try NostrSerialization.sign(template: .init(kind: 27187, tags: [], content: content),
+                                                secretScalar: Data(repeating: 3, count: 32))
+        payload["owner_proof"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(proof))
+        let bytes = Data(try routineJSON(payload).utf8)
+        let inputs = Data(#"{"query":"test"}"#.utf8)
+        let launch = RoutineLaunch(origin: base.origin, service: base.service, workspace: workspace,
+            app: base.app, channel: channel, owner: try XCTUnwrap(NostrKeys.npub(publicKeyHex: proof.pubkey)),
+            executor: base.executor, point: base.installation, fingerprint: base.fingerprint, routine: plan.routine,
+            binding: device, decision: base.decision, version: plan.version, grant: base.grant,
+            digest: base.snapshot, creator: id(), reviewer: "", edition: Data(try routineJSON(plan.payload()).utf8),
+            inputs: inputs, source: id())
+        let scope = launch.scope
+        let signed = try LocalRoutineDeclaration(payload: bytes, approved: scope, localDevice: device, previousVersion: 0)
+        XCTAssertThrowsError(try LocalRoutineDeclaration(payload: bytes, approved: scope, localDevice: device, previousVersion: 1))
+        XCTAssertThrowsError(try LocalRoutineDeclaration(payload: bytes, approved: base, localDevice: device, previousVersion: 0))
+        payload["name"] = "changed"
+        XCTAssertThrowsError(try LocalRoutineDeclaration(payload: Data(routineJSON(payload).utf8),
+            approved: scope, localDevice: device, previousVersion: 0))
+        let journal = LocalHistoryFixture()
+        let driver = try LocalRoutineDriver(declaration: signed, launch: launch, journal: journal,
+            consent: { RoutineReview(authority: scope, device: device, creator: launch.creator, reviewer: "", grantee: "", version: scope.edition, grant: scope.grant, digest: scope.snapshot, supported: Set(plan.permissions)) }, agent: { step, _, _, _, _, _ in RoutineResult(result: step.key) },
+            post: { _, _, _ in throw RoutineError.unsupportedAuthority })
+        let engine = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
+        let output = try await engine.run(edition: signed.edition, occurrence: id(), inputs: inputs)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? RoutineObject)
+        XCTAssertEqual(fields["visible"] as? String, "choose")
+        let entries = await journal.entries
+        XCTAssertEqual(entries.count, 6)
+        for entry in entries {
+            let row = try XCTUnwrap(JSONSerialization.jsonObject(with: entry) as? RoutineObject)
+            XCTAssertEqual(row["version_id"] as? String, plan.version)
+        }
+    }
+}
+
+extension RoutineEngineTests {
+    func testLocalHistoryRestartAndReplay() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("host.db").path
+        let scope = try makeScope(RoutinePlan(draft(), channel: channel, agent: npub(4), proposed: true))
+        let slot = Date()
+        let run = id()
+        let event = Data("{}".utf8)
+        do {
+            let db = try LocalAgentDatabase(path: path)
+            try db.reserve(scope, occurrence: run, slot: slot, start: event)
+        }
+        let db = try LocalAgentDatabase(path: path)
+        XCTAssertThrowsError(try db.reserve(scope, occurrence: run, slot: nil, start: event))
+        XCTAssertThrowsError(try db.reserve(scope, occurrence: id(), slot: slot, start: event))
+        let first = try XCTUnwrap(db.pendingRoutineHistory(scope).first)
+        try db.confirmRoutineHistory(scope, id: first.id)
+        let output = Data(try routineJSON(["result": String(repeating: "🥝", count: 32000)]).utf8)
+        try db.append(scope, event: output)
+        let chunks = try db.pendingRoutineHistory(scope)
+        XCTAssertEqual(chunks.count, 3)
+        var assembled = Data()
+        for (index, item) in chunks.enumerated() {
+            XCTAssertLessThanOrEqual(try routineJSON(item.payload).utf8.count, 65536)
+            let chunk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(item.payload.utf8)) as? RoutineObject)
+            XCTAssertEqual(chunk["index"] as? Int, index)
+            XCTAssertEqual(chunk["sha256"] as? String, SHA256Hex.of(output))
+            assembled.append(try XCTUnwrap(Data(base64Encoded: XCTUnwrap(chunk["data_base64"] as? String))))
+        }
+        XCTAssertEqual(assembled, output)
+    }
+}
+
+extension RoutineEngineTests {
+    func testLocalScheduleReloadPinsOnlyFutureRuns() throws {
+        let key = Data(repeating: 5, count: 32)
+        let owner = try XCTUnwrap(NostrKeys.npub(publicKeyHex: NostrSerialization.sign(
+            template: .init(kind: 27187, tags: [], content: ""), secretScalar: key).pubkey))
+        let machine = try RoutineMachine(store: InMemorySecretStore())
+        func spec(_ base: RoutineDraft.Base?, hour: Int, prompt: String = "Review") -> RoutineDraft {
+            var draft = RoutineDraft(base: base, name: "Schedule", summary: "Test", device: device, inputs: [],
+                outputs: ["final": "ask.result"], steps: [
+                    .init(key: "ask", title: "Ask", prompt: prompt, dependencies: [], permissions: [], inputs: [:])
+                ])
+            draft.schedule = RoutineSchedule(timezone: "UTC", weekdays: [1], hour: hour, minute: 1)
+            return draft
+        }
+        let plan = try RoutinePlan(spec(nil, hour: 1), channel: channel, agent: npub(4), proposed: true)
+        let launch = try RoutineLaunch(origin: "https://fixture.invalid", service: npub(1), workspace: workspace,
+            app: npub(2), channel: channel, owner: owner, executor: npub(4), point: machine.publicKey,
+            fingerprint: machine.fingerprint, routine: plan.routine, binding: device, decision: id(),
+            version: plan.version, grant: plan.version, digest: plan.digest(), creator: id(), reviewer: id(),
+            edition: Data(routineJSON(plan.payload()).utf8), inputs: Data("{}".utf8), source: id())
+        let entry = HostSchedule(request: launch, cursor: Date(), localPreviousVersion: 0)
+        let base = RoutineDraft.Base(routine: plan.routine, version: plan.version, number: plan.number)
+        func signed(_ draft: RoutineDraft) throws -> Data {
+            let next = try RoutinePlan(draft, channel: channel, agent: npub(4), proposed: true)
+            var payload = try next.payload()
+            let content = try routineJSON(["app_npub": npub(2), "channel_id": channel,
+                "definition_sha256": next.digest(), "type": "ambulando.routine.v1", "workspace_id": workspace])
+            let proof = try NostrSerialization.sign(template: .init(kind: 27187, tags: [], content: content), secretScalar: key)
+            payload["owner_proof"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(proof))
+            return Data(try routineJSON(payload).utf8)
+        }
+        let edit = try signed(spec(base, hour: 2))
+        let updated = try entry.replacingSchedule(with: edit, now: Date())
+        XCTAssertEqual(try updated.request.validate().draft.schedule?.hour, 2)
+        XCTAssertEqual(try entry.request.validate().draft.schedule?.hour, 1)
+        XCTAssertThrowsError(try updated.replacingSchedule(with: edit, now: Date()))
+        XCTAssertThrowsError(try entry.replacingSchedule(with: signed(spec(base, hour: 2, prompt: "Different")), now: Date()))
     }
 }

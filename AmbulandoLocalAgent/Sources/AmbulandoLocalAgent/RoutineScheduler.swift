@@ -191,6 +191,9 @@ struct HostSchedule: Codable, Sendable {
     let request: RoutineLaunch
     var cursor: Date
     var failure: UInt8?
+    // Written only by the local migration after explicit consent and draining
+    // legacy claims. Never infer opt-in from an incoming declaration.
+    var localPreviousVersion: Int? = nil
 
     static func key(origin: String, service: String, workspace: String, app: String, owner: String,
                     channel: String, edition: String, digest: String) throws -> String {
@@ -263,6 +266,7 @@ extension LocalAgentRegistry {
                 guard let request, request.trigger == "manual", request.inputs == Data("{}".utf8),
                       request.scope.suite == RoutineMachine.suite,
                       try request.validate().draft.schedule != nil, try request.validate().draft.inputs.isEmpty else { throw RoutineError.invalidDefinition }
+                guard try !HostSchedule.fenced(request.scope, store: secretStore) else { throw ScheduleRecovery.fenced }
                 _ = try request.graph()
                 let entry = HostSchedule(request: request, cursor: Date())
                 guard try entry.key == key else { throw RoutineError.unsupportedAuthority }
@@ -280,6 +284,17 @@ extension LocalAgentRegistry {
     }
 
     func runHostSchedules() async {
+        let refresh = Task {
+            while !Task.isCancelled {
+                if let known = try? HostSchedule.load(secretStore) {
+                    for (key, entry) in known where entry.localPreviousVersion != nil && scheduleRuns[key] == nil {
+                        try? await refreshLocalSchedule(key: key, entry: entry)
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
+        }
+        defer { refresh.cancel() }
         while !Task.isCancelled {
             if let entries = try? HostSchedule.load(secretStore) {
                 let now = Date()
@@ -302,7 +317,24 @@ extension LocalAgentRegistry {
                                 version: s.edition, slot: slot)
                             try Task.checkCancellation()
                             var paused = false
-                            do { _ = try await executeRoutine(launch, pipe: nil) }
+                            do {
+                                if let previous = entry.localPreviousVersion {
+                                    let store = secretStore
+                                    _ = try await executeLocalRoutine(launch, previousVersion: previous) {
+                                        guard try HostSchedule.fenced(s, store: store) else { return false }
+                                        let entries = try HostSchedule.load(store)
+                                        let matches = entries.filter {
+                                            let other = $0.value.request.scope
+                                            return other.origin == s.origin && other.workspace == s.workspace &&
+                                                other.app == s.app && other.routine == s.routine
+                                        }
+                                        return matches.count == 1 && matches[key]?.request.scope == s &&
+                                            matches[key]?.localPreviousVersion == previous
+                                    }
+                                } else {
+                                    _ = try await executeRoutine(launch, pipe: nil)
+                                }
+                            }
                             catch ScheduleRecovery.completed { /* immutable receipt verified */ }
                             catch ScheduleRecovery.alreadyStarted { /* never replay an interrupted slot */ }
                             catch ScheduleRecovery.paused { paused = true /* skip, never catch up later */ }

@@ -713,6 +713,17 @@ public actor NStackAgentClient {
         jobId: String,
         originNotificationId: String?
     ) async throws {
+        _ = try await sendAgentMessage(binding: binding, channelId: channelId, threadId: threadId,
+            body: body, deliveryId: deliveryId, jobId: jobId, originNotificationId: originNotificationId)
+    }
+
+    /// New local runs create an ordinary channel thread. Keep the same delivery ID
+    /// in the local journal and pause on an uncertain receipt before retrying.
+    func sendAgentMessage(binding: WorkspaceEnrollmentBinding, channelId: String, threadId: String?,
+                          body: String, deliveryId: String, jobId: String,
+                          originNotificationId: String? = nil,
+                          current: @Sendable () throws -> Bool = { true }) async throws -> Data {
+        guard try current() else { throw RoutineError.unsupportedAuthority }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let sealed = try await sealReply(binding, body: trimmed, parent: channelId, id: deliveryId, type: "message")
         let signature = try identity.chatInstructionSignature(
@@ -730,18 +741,20 @@ public actor NStackAgentClient {
         }
         var payload: [String: Any] = [
             "body": trimmed,
-            "thread_id": threadId,
             "client_request_id": deliveryId,
             "message_signature": signature,
             "metadata": metadata,
         ]
         if let sealed {
-            payload = ["id": deliveryId, "enc": sealed.object, "thread_id": threadId,
+            payload = ["id": deliveryId, "enc": sealed.object,
                        "client_request_id": deliveryId, "message_signature": signature]
             payload["origin_notification_id"] = metadata["origin_notification_id"]
         }
+        if let threadId { payload["thread_id"] = threadId }
+        else { payload["create_thread"] = true }
+        guard try current() else { throw RoutineError.unsupportedAuthority }
         do {
-            _ = try await executeJSON(
+            return try await executeJSON(
                 binding: binding,
                 method: "POST",
                 pathAndQuery: "/api/v4/flightdeck-pg/workspaces/\(binding.workspaceId)/channels/\(channelId)/messages",
@@ -1143,5 +1156,77 @@ extension NStackAgentClient {
             body["after"] = cursor
         }
         throw RoutineError.writeUnconfirmed
+    }
+}
+
+extension NStackAgentClient {
+    static let localRoutineManifest = "71223ccae120e5396ac7a42fcb0f9c9d863a4805621a41bad23ea9c0d0dc775a"
+
+    private func localStorage(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                              path: String, body: RoutineObject? = nil,
+                              current: @Sendable () throws -> Bool) async throws -> RoutineObject {
+        guard try current(), binding.enabled, binding.workspaceId == scope.workspace,
+              binding.origin == scope.origin, binding.appNpub == scope.app,
+              identity.npub == scope.executor, binding.agentNpub == scope.executor,
+              binding.trustedAuthors.contains(scope.owner), isLowercaseUUID(scope.routine),
+              isLowercaseUUID(scope.channel), try await agentKeys(binding) == nil,
+              try current() else { throw RoutineError.unsupportedAuthority }
+        let base = "/api/v5/workspaces/\(scope.workspace)/apps/\(scope.app)"
+        var request = try signedRequest(binding: binding, method: body == nil ? "GET" : "POST",
+                                        pathAndQuery: base + path, bodyObject: body, routine: true)
+        request.setValue("10", forHTTPHeaderField: "x-nstack-app-data-manifest-version")
+        let data = try await deviceExchange(request, current: current)
+        guard let response = try JSONSerialization.jsonObject(with: data) as? RoutineObject
+        else { throw RoutineError.writeUnconfirmed }
+        return response
+    }
+
+    private func verifyLocalStorage(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                                    current: @Sendable () throws -> Bool) async throws {
+        let profile = try await localStorage(scope, binding: binding, path: "/capabilities", current: current)
+        guard profile["contract"] as? String == "app-data-v5", profile["ready"] as? Bool == true,
+              profile["manifest_version"] as? String == "10",
+              profile["manifest_sha256"] as? String == Self.localRoutineManifest,
+              profile["storage_manifest_version"] as? String == "10",
+              profile["storage_manifest_sha256"] as? String == Self.localRoutineManifest,
+              let features = profile["features"] as? [String], features.contains("atomic_batch"),
+              let tables = profile["tables"] as? [RoutineObject] else { throw RoutineError.storageUnavailable }
+        for name in ["routine_declarations", "routine_history"] {
+            let rows = tables.filter { $0["name"] as? String == name }
+            guard rows.count == 1, let metadata = rows.first?["binding"] as? RoutineObject,
+                  metadata["verified"] as? Bool == true, metadata["state"] as? String == "active"
+            else { throw RoutineError.bindingUnavailable }
+        }
+    }
+
+    func readLocalProposal(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
+                           current: @Sendable () throws -> Bool) async throws -> Data {
+        try await verifyLocalStorage(scope, binding: binding, current: current)
+        let response = try await localStorage(scope, binding: binding,
+            path: "/tables/routine_declarations/rows/" + scope.routine, current: current)
+        guard let row = response["row"] as? RoutineObject, row["workspace_id"] as? String == scope.workspace,
+              row["container_id"] as? String == scope.channel, row["id"] as? String == scope.routine,
+              row["deleted_at"] is NSNull, let payload = row["payload"] as? String,
+              try routineJSON(payload).utf8.count <= 65_536 else { throw RoutineError.invalidDefinition }
+        return Data(payload.utf8)
+    }
+
+    func flushLocalHistory(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding, db: LocalAgentDatabase,
+                           current: @Sendable () throws -> Bool) async throws {
+        try await verifyLocalStorage(scope, binding: binding, current: current)
+        for item in try db.pendingRoutineHistory(scope) {
+            let insert: RoutineObject = ["kind": "insert", "table": "routine_history", "key": item.id,
+                "container_id": scope.channel, "expected_row_version": "0", "data": ["payload": item.payload]]
+            let reply = try await localStorage(scope, binding: binding, path: "/batch",
+                body: ["client_mutation_id": item.id, "ops": [insert]], current: current)
+            guard reply["status"] as? String == "committed", reply["client_mutation_id"] as? String == item.id,
+                  let results = reply["results"] as? [RoutineObject], results.count == 1,
+                  results.first?["table"] as? String == "routine_history",
+                  let row = results.first?["row"] as? RoutineObject, row["id"] as? String == item.id,
+                  row["container_id"] as? String == scope.channel, row["workspace_id"] as? String == scope.workspace,
+                  let stored = row["payload"] as? String, stored.utf8.elementsEqual(item.payload.utf8)
+            else { throw RoutineError.writeUnconfirmed }
+            try db.confirmRoutineHistory(scope, id: item.id)
+        }
     }
 }
