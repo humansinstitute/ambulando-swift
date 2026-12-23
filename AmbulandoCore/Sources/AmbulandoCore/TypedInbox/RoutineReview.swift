@@ -494,8 +494,43 @@ import RoutineStorage
       }
     }
 
+    // A fresh start can insert an edition or reuse its existing signed copy.
+    // Never replace a newer declaration or create a server execution assignment.
+    private func publishLocalSchedule(_ proposal: RoutineProposal, routine: String, client: TowerClient) async throws {
+      let name = "routine_declarations"
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 10, allowed: [name])
+      let response = try await client.exchange(method: "GET", path: tables.base + "/capabilities",
+        appNpub: nil, jsonBody: nil, appDataManifestVersion: "10")
+      let storage = TypedInboxInstallBase(version: 10, sha256: LocalRoutineStorage.digest)
+      guard response.status == 200, let caps = try? CoreJSON.parse(response.body),
+        caps.verifiesTypedProfile(.init(version: 10, sha256: LocalRoutineStorage.digest,
+          base: RemoteReview.storage, manifest: .null), storage: storage, required: [name, "routine_history"]),
+        caps["features"]?.values?.contains(.string("atomic_batch")) == true,
+        var payload = proposal.payload.fields, payload["owner_proof"] == nil
+      else { throw FreshCoreError("routine_profile_unavailable") }
+      if let row = try await tables.read(name, routine) {
+        guard row["workspace_id"]?.text == boundary.workspaceId, row["container_id"]?.text == proposal.channel,
+          row["id"]?.text == routine, row["deleted_at"] == .null,
+          let text = row["payload"]?.text, var saved = try CoreJSON.parse(Data(text.utf8)).fields,
+          saved.removeValue(forKey: "owner_proof") != nil, saved == payload
+        else { throw FreshCoreError("edition_changed") }
+        return // Host verifies the owner's signature on independent readback.
+      }
+      let content = try CoreJSON.object(["app_npub": .string(boundary.appNpub),
+        "channel_id": .string(proposal.channel), "definition_sha256": .string(proposal.digest),
+        "type": .string("ambulando.routine.v1"), "workspace_id": .string(boundary.workspaceId)]).canonicalData()
+      let proof = try await signer.sign(NostrEventTemplate(kind: 27187, tags: [], content: String(decoding: content, as: UTF8.self)))
+      payload["owner_proof"] = try CoreJSON.parse(JSONEncoder().encode(proof))
+      let text = String(decoding: try CoreJSON.object(payload).canonicalData(), as: UTF8.self)
+      guard try CoreJSON.string(text).canonicalData().count <= 65536 else { throw FreshCoreError("routine_too_large") }
+      let insert = TypedRowOp(name, routine, "insert", "0", .object(["payload": .string(text)]), container: proposal.channel)
+      guard case .committed = try await tables.batch(mutationId: UUID().uuidString.lowercased(), [insert])
+      else { throw FreshCoreError("routine_write_unconfirmed") }
+    }
+
     public func routineExecution(_ proposal: RoutineProposal, assigning: Bool,
-      recoverUnassigned: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
+      recoverUnassigned: Bool = false, freshSchedule: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
       prepareLocal: (@Sendable (CoreJSON) async throws -> Void)? = nil,
       validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
       let library = try await routineLibrary(validate: validate)
@@ -550,6 +585,18 @@ import RoutineStorage
           binding["channel_id"]?.text == proposal.channel, ["nostr-v1", "p256-sha256-v2"].contains(binding["device_suite"]?.text ?? ""),
           allAgentsAuthorized
         else { throw FreshCoreError("binding_mismatch") }
+        if freshSchedule {
+          guard !assigning, !previewAssignment, previous == nil, !recoverUnassigned,
+            let prepareLocal, binding["device_suite"]?.text == "nostr-v1",
+            members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human"
+              && $0.actorId == creator && $0.npub == boundary.signerNpub })
+          else { throw FreshCoreError("assignment_review_required") }
+          try await prepareLocal(binding)
+          try await publishLocalSchedule(proposal, routine: routine, client: client)
+          return .object(["creator": .string(creator), "decision": .string(UUID().uuidString.lowercased()),
+            "grant": .string(proposal.version), "agent": .string(agent), "binding": binding,
+            "workspace_device": .bool(workspaceDevice)])
+        }
         let inspect: [String: CoreJSON] = ["action": .string("inspect"), "subject_id": .string(routine),
                                         "channel_id": .string(proposal.channel)]
         var head = try await exchange(inspect)["head"]

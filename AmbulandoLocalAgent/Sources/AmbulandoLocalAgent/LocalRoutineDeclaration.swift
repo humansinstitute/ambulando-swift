@@ -178,7 +178,7 @@ actor LocalRoutineDriver: ManualRoutineDriver {
 }
 
 extension LocalAgentRegistry {
-    /// Called only after migration and local approval. The trusted host supplies
+    /// Called only after local approval. The trusted host supplies
     /// the grant check, never the declaration or an IPC caller.
     func executeLocalRoutine(_ request: RoutineLaunch, previousVersion: Int,
                              current: @escaping @Sendable () throws -> Bool) async throws -> Data {
@@ -379,14 +379,10 @@ extension LocalAgentRegistry {
 }
 
 extension LocalAgentRegistry {
-    // Only the authenticated desktop can attest that legacy work was drained.
-    // Re-read the signed proposal, pin it to the installed approval and refuse
-    // migration if a scheduled occurrence advanced during the check.
-    func migrateDesktopSchedule(key: String) async throws {
+    // A distinct IPC field prevents older hosts from silently starting a legacy timer.
+    func startDesktopSchedule(_ request: RoutineLaunch) async throws {
         let store = secretStore
-        guard let entry = try HostSchedule.load(store)[key], entry.localPreviousVersion == nil,
-              try entry.key == key else { throw ScheduleRecovery.fenced }
-        let scope = entry.request.scope
+        let scope = request.scope
         let machine = try RoutineMachine(store: store)
         let candidates = engines.values.filter { $0.identity.npub == scope.executor }
         guard scope.installation == machine.publicKey, scope.fingerprint == machine.fingerprint,
@@ -401,22 +397,20 @@ extension LocalAgentRegistry {
                 $0.enabled && $0.id == binding.id && $0.sameAuthority(as: binding)
             }
         }
-        let cursor = entry.cursor
-        try await migrateApprovedSchedule(key: key, proposal: proposal, previousVersion: entry.request.validate().number - 1) {
-            guard $0 == scope else { return false }
-            return try HostSchedule.load(store)[key]?.cursor == cursor
-        }
+        try await installFreshSchedule(request, proposal: proposal)
     }
 
-    /// Internal migration step only. The coordinator supplies independent proof
-    /// that legacy claims were stopped, receipts reconciled and consent renewed.
-    /// This must never be called from an incoming declaration.
-    func migrateApprovedSchedule(key: String, proposal: Data, previousVersion: Int,
-                                 drainedAndApproved: @Sendable (RoutineAuthority) throws -> Bool) async throws {
+    func installFreshSchedule(_ request: RoutineLaunch, proposal: Data) async throws {
+        let entry = HostSchedule(request: request, cursor: Date())
+        let key = try entry.key
+        let plan = try request.validate()
+        guard request.trigger == "manual", request.inputs == Data("{}".utf8),
+              plan.draft.inputs.isEmpty else { throw RoutineError.invalidDefinition }
+        _ = try request.graph()
+        let previousVersion = plan.number - 1
         let pending = try await DeliveryOutbox.shared.pending(secretStore)
         var entries = try HostSchedule.load(secretStore)
-        guard let entry = entries[key], try entry.key == key, entry.localPreviousVersion == nil,
-              scheduleRuns.isEmpty, activeRoutineCount == 0 else { throw ScheduleRecovery.fenced }
+        guard entries[key] == nil, scheduleRuns[key] == nil else { throw ScheduleRecovery.fenced }
         let scope = entry.request.scope
         func same(_ other: RoutineAuthority) -> Bool {
             other.origin == scope.origin && other.workspace == scope.workspace &&
@@ -424,8 +418,7 @@ extension LocalAgentRegistry {
         }
         guard scope.grant == scope.edition, scope.suite == RoutineMachine.suite,
               entry.request.children.isEmpty, !pending.contains(where: { same($0.scope) }),
-              entries.values.filter({ same($0.request.scope) }).count == 1,
-              try drainedAndApproved(scope) else { throw ScheduleRecovery.fenced }
+              entries.values.filter({ same($0.request.scope) }).isEmpty else { throw ScheduleRecovery.fenced }
         let verified = try LocalRoutineDeclaration(payload: proposal, approved: scope,
             localDevice: scope.binding, previousVersion: previousVersion)
         guard entry.request.edition == verified.edition,
@@ -437,8 +430,7 @@ extension LocalAgentRegistry {
         let digest = SHA256Hex.of(try routineJSON([scope.origin, scope.workspace, scope.app, scope.routine]))
         try secretStore.upsert(service: LocalAgentHostEngine.receiptService,
                                account: "routine-local-only-" + digest, data: Data([1]))
-        entries[key]?.localPreviousVersion = previousVersion
-        entries[key]?.cursor = Date()
+        entries[key] = HostSchedule(request: request, cursor: Date(), localPreviousVersion: previousVersion)
         try HostSchedule.save(entries, to: secretStore)
     }
 }

@@ -2474,31 +2474,8 @@ enum MacRoutineExecution {
   /// Coalesced, backoff-aware coordinator for manual Routine pickup across unlocked workspaces.
   static let receiver = RoutineRequestReceiver()
 
-  private static var recoveryChecks = [String: Date]()
-
-  private static func recoverSchedules(_ model: AppModel, target: PersonalInboxTarget) async {
-    let scope = target.boundary
-    guard target.isCurrent, scope == model.selectedWorkspaceBoundary, let runtime = target.typed,
-          recoveryChecks[scope.id, default: .distantPast] < Date() else { return }
-    recoveryChecks[scope.id] = Date().addingTimeInterval(900)
-    let library: RoutineLibrary
-    let validate = validator
-    do {
-      library = try await target.runtime.engine.perform("routine-library") {
-        try await runtime.routineLibrary(validate: validate)
-      }
-    } catch { return }
-    let active = Set(library.rows["routines", default: []].filter { $0.label("state") == "active" }.map(\.key))
-    for proposal in library.proposals.values where proposal.isCurrent &&
-      active.contains(proposal.payload.label("routine_id")) && library.definitions[proposal.version]?.scheduleEnabled == true {
-      guard !Task.isCancelled, target.isCurrent, model.isUnlocked, scope == model.selectedWorkspaceBoundary else { return }
-      _ = try? await install(proposal, target: target, model: model, recovering: true)
-    }
-  }
-
   static func receiveRequests(_ model: AppModel) async {
     guard model.isUnlocked else {
-      recoveryChecks.removeAll()
       await receiver.reset()
       return
     }
@@ -2533,7 +2510,6 @@ enum MacRoutineExecution {
           return RoutineRequestReceiver.classify(error)
         }
         let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
-        Task { @MainActor in await recoverSchedules(model, target: target) }
         guard !page.rows.isEmpty else { return .healthy(nextCursor: page.cursor) }
         guard let library = try? await resolved.typed.routineLibrary(validate: validator) else {
           return .healthy(nextCursor: page.cursor)
@@ -2568,13 +2544,12 @@ enum MacRoutineExecution {
       app: scope.appNpub, owner: scope.signerNpub, channel: proposal.channel, edition: proposal.version, digest: proposal.digest)
   }
 
-  static func install(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
-                      recovering: Bool = false) async throws -> String {
+  static func install(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel) async throws -> String {
     let key = try hostKey(proposal, target: target)
     let current = try await AgentRoutineSetup.scheduleStatus(key)
     if current.enabled { return current.message }
     _ = try await launch(proposal, target: target, model: model, inputs: Data("{}".utf8),
-      source: UUID().uuidString.lowercased(), scheduleKey: key, recovering: recovering)
+      source: UUID().uuidString.lowercased(), scheduleKey: key)
     let result = try await AgentRoutineSetup.scheduleStatus(key)
     guard result.enabled else { throw FreshCoreError("schedule_unconfirmed") }
     return result.message
@@ -2583,12 +2558,12 @@ enum MacRoutineExecution {
   static func launch(_ proposal: RoutineProposal, target: PersonalInboxTarget, model: AppModel,
                      inputs: Data, source: String, testRun: Bool = false, assigning: Bool = false, postToChat: Bool = false,
                      trigger: String = "manual", slot: Date? = nil, subject: String? = nil,
-                     sourceVersion: String? = nil, scheduleKey: String? = nil, recovering: Bool = false, previous: String? = nil, queued: CoreJSON? = nil) async throws -> Data {
+                     sourceVersion: String? = nil, scheduleKey: String? = nil, previous: String? = nil, queued: CoreJSON? = nil) async throws -> Data {
     let scope = target.boundary
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
-    let record = try await runtime.routineExecution(proposal, assigning: assigning, recoverUnassigned: recovering, replacing: previous,
+    let record = try await runtime.routineExecution(proposal, assigning: assigning, freshSchedule: scheduleKey != nil, replacing: previous,
       prepareLocal: scheduleKey != nil ? localCheck(target, model) : (testRun ? localCheck(target, model, allowRequest: true) : nil), validate: validator)
     if assigning { await MacRemoteAgentEditorConsent.afterAssign(proposal, target: target); return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
@@ -2652,8 +2627,7 @@ enum MacRoutineExecution {
     let request = try await prepare(proposal, record, depth: 0)
     guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
     if let scheduleKey {
-      guard try await AgentRoutineSetup.schedule(scheduleKey, enable: true, request: request)
-      else { throw FreshCoreError("schedule_unconfirmed") }
+      try await AgentRoutineSetup.startLocalSchedule(scheduleKey, request: request)
       return Data()
     }
     if legacy { return try await RoutineSetup.execute(request) }
@@ -2706,7 +2680,6 @@ private struct RoutineRunPanel: View {
   private var launches: RoutineLaunchState { .shared }
   @State private var watch = false
   @State private var confirmSchedule = false
-  @State private var confirmMigration = false
   @State private var enabledKey: String?
 
   private var scheduleKey: String? {
@@ -2915,25 +2888,6 @@ private struct RoutineRunPanel: View {
               let definition = try? RoutineDefinition.fromEditionPayload(proposal.payload, channelId: proposal.channel),
               let next = definition.schedule.upcoming(after: Date()).first {
               Text("Next run on this Mac · " + next.formatted(date: .abbreviated, time: .shortened))
-            }
-            if scheduleMessage == "Scheduled in Agent Host." {
-              Button("Move to local execution…") { confirmMigration = true }
-                .confirmationDialog("Confirm legacy scheduling has stopped, outstanding runs and messages are reconciled, and you approve this exact edition on this Mac. Only future slots will run.",
-                  isPresented: $confirmMigration, titleVisibility: .visible) {
-                  Button("Confirm and migrate") {
-                    guard scheduleKey == key else { return }
-                    working = true
-                    Task {
-                      defer { working = false }
-                      do {
-                        try await AgentRoutineSetup.migrateDrainedSchedule(key)
-                        scheduleMessage = "Local schedule active on this Mac."
-                      } catch {
-                        scheduleMessage = "Migration unconfirmed. Check the signed edition, access and pending runs, then reopen."
-                      }
-                    }
-                  }
-                }
             }
             Button("Stop Agent Host schedule") { changeSchedule(key, enable: false) }
           } else if schema?.names.isEmpty != true {

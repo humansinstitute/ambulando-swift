@@ -349,7 +349,15 @@ Use an IANA zone or UTC, sorted unique weekdays from Monday (1) to Sunday (7), a
 
 The helper registry owns the clock independently of Mac windows. With a trusted source attached, it checks on startup and every 15 seconds, including after sleep and reconnect. From schedule activation or last accepted occurrence, `catch_up_once` selects the latest due slot, `catch_up_all` takes the oldest outstanding slot per pass, and `skip` accepts only the current scheduled minute. A stable occurrence ID includes the service, workspace, app, channel, Routine, edition, trigger and UTC instant. The helper never substitutes another installation.
 
-The server enforces the run limit, occurrence deduplication, assignment, binding and lease. The host enforces local step permissions. Interrupted work requires reconciliation before replay.
+Legacy schedules use server assignments and leases. The host enforces local step permissions. Interrupted work requires reconciliation before replay.
+
+### Fresh local schedules on Mac
+
+The author saves a new scheduled Routine paused, then chooses **Enable** on the selected Mac. The desktop checks the current edition, enrolled device, agent membership and standard workspace. It requires the verified Ambulando storage 10 profile, signs the edition and inserts the declaration. Starting again reuses the same declaration. A conflicting edition blocks the start. The host independently reads and verifies the signature, digest, installation and trusted agent binding before storing a timer for future slots.
+
+**Stop Agent Host schedule** removes the timer on this Mac. Reopening the app does not register a stopped timer. Use **Enable on this Mac** to start again from the new activation time. Workspace pause skips due slots. An existing legacy timer remains separate and must be stopped before recreating the work. Upgrading the application does not convert or remove it.
+
+The local runner accepts agent steps without manual inputs. It rejects child Routines, per-item loops, transforms, actions, structured step data and explicit providers. Check these limits before retiring an existing workflow. The host keeps execution history and pending delivery locally. When chat delivery is enabled the final agent signs the reply, and recovery retries the prepared message without rerunning the agent. NStack stores declarations and history. A successful build cannot establish that the required profile or row permissions are live.
 
 ## Remote creation and configuration (storage 7, owner session)
 

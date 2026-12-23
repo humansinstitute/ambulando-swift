@@ -102,6 +102,9 @@ public struct TowerOrigin: Sendable, Hashable, Codable, CustomStringConvertible 
             if rest.count == 3 { return rest[2] == "query" }
             return rest.count == 4 && rest[2] == "rows" && UUID(uuidString: rest[3])?.uuidString.lowercased() == rest[3]
         }
+        if rest.starts(with: ["tables", "routine_declarations", "rows"]) {
+            return rest.count == 4 && UUID(uuidString: rest[3])?.uuidString.lowercased() == rest[3]
+        }
         if rest == ["tables", "routine_step_data", "query"] { return true }
         if rest == ["sync"] || rest == ["batch"] || rest == ["capabilities"] { return true }
         if rest.count >= 3, rest[0] == "tables", RoutineLibrary.names.contains(rest[1]) {

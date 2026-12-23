@@ -41,6 +41,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var legacyServer = false
         var rejection: (action: String, status: Int)?
         var actions: [String] = []
+        var declaration: String?
         var denyWrites = false
         var denyCancel = false
 
@@ -56,6 +57,32 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 let members = agents.all.map { Fixtures.member($0, name: "Agent", kind: "agent") }
                 return (200, ["members": members + [["actor": ["actor_id": routine, "id": routine,
                     "npub": TestKeys.npub, "kind": "human", "display_name": "Human"]]]])
+            }
+            if request.value(forHTTPHeaderField: AppDataTransport.profileHeader) == "10" {
+                let digest = "71223ccae120e5396ac7a42fcb0f9c9d863a4805621a41bad23ea9c0d0dc775a"
+                if url.lastPathComponent == "capabilities" {
+                    let tables: [[String: Any]] = ["routine_declarations", "routine_history"].map {
+                        ["name": $0, "binding": ["state": "active", "verified": true] as [String: Any]]
+                    }
+                    return (200, ["contract": "app-data-v5", "app_slug": "ambulando", "ready": true,
+                        "manifest_version": "10", "manifest_sha256": digest, "storage_manifest_version": "10",
+                        "storage_manifest_sha256": digest, "tables": tables, "features": ["atomic_batch"],
+                        "read_profile": ["version": 10, "verified": true, "selection": AppDataTransport.profileHeader.lowercased()] as [String: Any]] as [String: Any])
+                }
+                if url.path.hasSuffix("/tables/routine_declarations/rows/" + routine) {
+                    guard let declaration else { return (404, ["code": "missing"]) }
+                    return (200, ["row": ["workspace_id": workspace, "container_id": channel, "id": routine,
+                        "deleted_at": NSNull(), "payload": declaration] as [String: Any]])
+                }
+                XCTAssertEqual(url.lastPathComponent, "batch")
+                XCTAssertNil(declaration)
+                let op = try XCTUnwrap(CoreJSON.parse(XCTUnwrap(request.httpBody))["ops"]?.values?.first)
+                XCTAssertEqual(op["table"]?.text, "routine_declarations")
+                XCTAssertEqual(op["key"]?.text, routine)
+                XCTAssertEqual(op["kind"]?.text, "insert")
+                XCTAssertEqual(op["container_id"]?.text, channel)
+                declaration = try XCTUnwrap(op["data"]?["payload"]?.text)
+                return (200, ["status": "committed"])
             }
             XCTAssertEqual(request.value(forHTTPHeaderField: AppDataTransport.profileHeader), "6")
             if url.lastPathComponent == "capabilities" {
@@ -288,6 +315,33 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(server.assigned?["binding_id"], event["binding_id"])
         XCTAssertEqual(server.assigned?["version_id"], .string(version))
         XCTAssertNotEqual(server.assigned?["decision_id"], event["decision_id"])
+    }
+
+    func testFreshLocalScheduleSignsOnceWithoutServerAssignment() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        let fixture = try CoreJSON.parse(Data(contentsOf: url))
+        var fields = try XCTUnwrap(fixture["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        fields["name"] = .string("Security Review")
+        server.edition = .object(fields)
+        let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let library = try await runtime.routineLibrary(validate: validate)
+        let edition = try XCTUnwrap(library.proposals.values.first)
+        for _ in 0..<2 {
+            let record = try await runtime.routineExecution(edition, assigning: false, freshSchedule: true,
+                prepareLocal: { _ in }, validate: validate)
+            XCTAssertEqual(record["grant"]?.text, edition.version)
+        }
+        XCTAssertEqual(server.actions, ["binding", "binding"])
+        let signed = try CoreJSON.parse(Data(XCTUnwrap(server.declaration).utf8))
+        let proof = try JSONDecoder().decode(NostrEvent.self, from: XCTUnwrap(signed["owner_proof"]).canonicalData())
+        XCTAssertEqual(proof.kind, 27187)
+        XCTAssertEqual(try CoreJSON.parse(Data(proof.content.utf8))["definition_sha256"]?.text, edition.digest)
+        XCTAssertTrue(SignatureVerifier.verify(proof))
     }
 
     func testSignedDirectAssignmentOfPendingSecurityReview() async throws {

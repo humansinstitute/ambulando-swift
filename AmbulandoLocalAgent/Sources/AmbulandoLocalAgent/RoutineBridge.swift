@@ -95,7 +95,7 @@ struct RoutineFrame: Codable {
     var deleteAnswerOccurrence: String?
     var retryBoundary: [String]?
     var retryOccurrence: String?
-    var migrateDrainedSchedule: String?
+    var freshSchedule: RoutineLaunch?
     var scheduleKey: String?
     var enable: Bool?
     var fingerprintOnly: Bool?
@@ -222,8 +222,8 @@ extension LocalAgentRegistry {
                 try await retryDelivery(item)
                 return Data([1])
             }
-            if let key = frame.migrateDrainedSchedule {
-                try await migrateDesktopSchedule(key: key)
+            if let launch = frame.freshSchedule {
+                try await startDesktopSchedule(launch)
                 return Data([5])
             }
             if let key = frame.scheduleKey, frame.enable != true {
@@ -599,8 +599,9 @@ public enum AgentRoutineSetup {
         return state != 0
     }
 
-    public static func migrateDrainedSchedule(_ key: String) async throws {
-        guard try await exchange(.init(migrateDrainedSchedule: key)) == Data([5])
+    public static func startLocalSchedule(_ key: String, request: RoutineLaunch) async throws {
+        guard try HostSchedule(request: request, cursor: Date()).key == key,
+              try await exchange(.init(freshSchedule: request)) == Data([5])
         else { throw RoutineError.writeUnconfirmed }
     }
 

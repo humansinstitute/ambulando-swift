@@ -1170,7 +1170,7 @@ extension NStackAgentClient {
 }
 
 extension NStackAgentClient {
-    static let localRoutineManifest = "71223ccae120e5396ac7a42fcb0f9c9d863a4805621a41bad23ea9c0d0dc775a"
+    static let localRoutineManifest = LocalRoutineStorage.digest
 
     private func localStorage(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
                               path: String, body: RoutineObject? = nil,
@@ -1212,6 +1212,13 @@ extension NStackAgentClient {
     func readLocalProposal(_ scope: RoutineAuthority, binding: WorkspaceEnrollmentBinding,
                            current: @Sendable () throws -> Bool) async throws -> Data {
         try await verifyLocalStorage(scope, binding: binding, current: current)
+        let parent = try await localStorage(scope, binding: binding,
+            path: "/tables/routines/rows/" + scope.routine, current: current)
+        guard let record = parent["row"] as? RoutineObject, record["id"] as? String == scope.routine,
+              record["workspace_id"] as? String == scope.workspace, record["container_id"] as? String == scope.channel,
+              record["deleted_at"] is NSNull else { throw RoutineError.unsupportedAuthority }
+        if record["state"] as? String == "paused" { throw ScheduleRecovery.paused }
+        guard record["state"] as? String == "active" else { throw RoutineError.unsupportedAuthority }
         let response = try await localStorage(scope, binding: binding,
             path: "/tables/routine_declarations/rows/" + scope.routine, current: current)
         guard let row = response["row"] as? RoutineObject, row["workspace_id"] as? String == scope.workspace,

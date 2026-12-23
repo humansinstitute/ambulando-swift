@@ -8,7 +8,7 @@ enum RoutinesSchema {
     static let storage = TypedInboxInstallBase(version: 6, sha256: digest)
     static let base = TypedInboxInstallBase(version: 5, sha256: TypedChiefOfStaffPackage.reviewedVersion5Sha256)
     /// Installed storage that keeps every v6 Routine table unchanged behind the v6 read profile: v6 itself and its v7 successor.
-    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage] }
+    static var storages: [TypedInboxInstallBase] { [storage, AgentsSchema.storage, StepSchema.storage, RemoteReview.storage, .init(version: 10, sha256: LocalRoutineStorage.digest)] }
     static let profile: TypedInboxPackage.Profile? = {
         guard let url = Bundle.module.url(forResource: "ambulando-routines-v6", withExtension: "json"),
               let manifest = try? CoreJSON.parse(Data(contentsOf: url)),

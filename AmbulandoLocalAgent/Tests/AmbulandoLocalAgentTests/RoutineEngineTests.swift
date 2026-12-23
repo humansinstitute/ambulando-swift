@@ -2031,7 +2031,23 @@ extension RoutineEngineTests {
 }
 
 extension RoutineEngineTests {
-    func testLocalScheduleReloadPinsOnlyFutureRuns() throws {
+    func testLocalScheduleReadScope() throws {
+        let origin = "https://fixture.invalid", app = npub(2)
+        var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+        policy.routineApp = app
+        let base = origin + "/api/v5/workspaces/" + workspace + "/apps/" + app
+        for table in ["routines", "routine_declarations"] {
+            let row = try XCTUnwrap(URL(string: base + "/tables/" + table + "/rows/" + id()))
+            try policy.verifyNStackRequest(url: row, method: "GET")
+            XCTAssertThrowsError(try policy.verifyNStackRequest(url: row, method: "POST"))
+            XCTAssertThrowsError(try policy.verifyNStackRequest(url: row.appendingPathComponent("other"), method: "GET"))
+        }
+        policy.routineApp = npub(3)
+        let denied = try XCTUnwrap(URL(string: base + "/tables/routines/rows/" + id()))
+        XCTAssertThrowsError(try policy.verifyNStackRequest(url: denied, method: "GET"))
+    }
+
+    func testLocalScheduleReloadPinsOnlyFutureRuns() async throws {
         let key = Data(repeating: 5, count: 32)
         let owner = try XCTUnwrap(NostrKeys.npub(publicKeyHex: NostrSerialization.sign(
             template: .init(kind: 27187, tags: [], content: ""), secretScalar: key).pubkey))
@@ -2041,6 +2057,7 @@ extension RoutineEngineTests {
                 outputs: ["final": "ask.result"], steps: [
                     .init(key: "ask", title: "Ask", prompt: prompt, dependencies: [], permissions: [], inputs: [:])
                 ])
+            draft.manualTriggerExtra = ["post_to_chat": .bool(true)]
             draft.schedule = RoutineSchedule(timezone: "UTC", weekdays: [1], hour: hour, minute: 1)
             return draft
         }
@@ -2061,6 +2078,51 @@ extension RoutineEngineTests {
             payload["owner_proof"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(proof))
             return Data(try routineJSON(payload).utf8)
         }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = InMemorySecretStore()
+        let host = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"), secretStore: store)
+        var payload = try plan.payload()
+        let content = try routineJSON(["app_npub": npub(2), "channel_id": channel,
+            "definition_sha256": plan.digest(), "type": "ambulando.routine.v1", "workspace_id": workspace])
+        let proof = try NostrSerialization.sign(template: .init(kind: 27187, tags: [], content: content), secretScalar: key)
+        payload["owner_proof"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(proof))
+        let bytes = Data(try routineJSON(payload).utf8)
+        let timer = try entry.key
+        try await host.installFreshSchedule(launch, proposal: bytes)
+        let first = try XCTUnwrap(HostSchedule.load(store)[timer])
+        XCTAssertEqual(first.localPreviousVersion, 0)
+        let stopped = try await host.updateSchedule(key: timer, enable: false, request: nil)
+        XCTAssertEqual(stopped, Data([0]))
+        XCTAssertTrue(try HostSchedule.load(store).isEmpty)
+        XCTAssertTrue(try HostSchedule.fenced(launch.scope, store: store))
+        await host.shutdownAll()
+        let restarted = try LocalAgentRegistry(hostRoot: root, baseParent: root.appendingPathComponent("homes"), secretStore: store)
+        let status = try await restarted.updateSchedule(key: timer, enable: nil, request: nil)
+        XCTAssertEqual(status, Data([0]))
+        try await restarted.installFreshSchedule(launch, proposal: bytes)
+        XCTAssertGreaterThan(try XCTUnwrap(HostSchedule.load(store)[timer]).cursor, first.cursor)
+        let journal = LocalHistoryFixture()
+        let run = id(), message = id()
+        var scheduled = launch
+        scheduled.trigger = "schedule"
+        scheduled.slot = Date()
+        scheduled.postToChat = true
+        let declaration = try LocalRoutineDeclaration(payload: bytes, approved: launch.scope, localDevice: device, previousVersion: 0)
+        let driver = try LocalRoutineDriver(declaration: declaration, launch: scheduled, journal: journal,
+            consent: { launch.review }, agent: { _, _, _, _, _, _ in RoutineResult(result: "Final reply") },
+            post: { author, body, occurrence, _ in
+                XCTAssertEqual(author, launch.scope.executor)
+                XCTAssertEqual(body, "Final reply")
+                XCTAssertEqual(occurrence, run)
+                return message
+            })
+        let runner = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: launch.scope, localDevice: device)
+        _ = try await runner.run(edition: launch.edition, occurrence: run, inputs: launch.inputs, scheduledAt: scheduled.slot)
+        let history = await journal.entries
+        let receipt = try JSONSerialization.jsonObject(with: XCTUnwrap(history.last)) as? RoutineObject
+        XCTAssertEqual(receipt?["message_id"] as? String, message)
+        await restarted.shutdownAll()
         let edit = try signed(spec(base, hour: 2))
         let updated = try entry.replacingSchedule(with: edit, now: Date())
         XCTAssertEqual(try updated.request.validate().draft.schedule?.hour, 2)
