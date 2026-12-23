@@ -158,7 +158,7 @@ struct HostLaunchBridgeTests {
         let context = try #require(hello["context"] as? [String: String])
         #expect(context["origin"] == Self.origin && context["workspace_id"] == Self.workspace)
         #expect(context["channel_id"] == Self.channel && context["thread_id"] == Self.thread)
-        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish"])
+        #expect(hello["operations"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update"])
         let text = String(decoding: try JSONSerialization.data(withJSONObject: hello), as: UTF8.self)
         #expect(!text.contains("nsec") && !text.contains(env["AMBULANDO_HOST_SESSION"]!))
     }
@@ -630,7 +630,7 @@ struct HostLaunchBridgeTests {
         #expect(object["nip98"] as? String == fixture.identity.publicKeyHex)
         #expect(object["message"] as? String == fixture.identity.publicKeyHex)
         #expect(object["denied"] as? String == "operation_denied")
-        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish"])
+        #expect(object["ops"] as? [String] == ["hello", "sign_nip98", "sign_message", "nostr_publish", "doc_update"])
         #expect((object["device"] as? [String: String])?["npub"] != nil)
         lease.close()
     }

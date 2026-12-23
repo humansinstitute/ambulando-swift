@@ -154,6 +154,7 @@ public struct AgentSigningPolicy: Sendable {
     /// Off for the helper's own requests.
     public var allowsCLIReadRoutes = false
     // Only set on a request-local copy after an authenticated message read.
+    var documentRequest: DocumentUpdate?
     var verifiedAttachment: VerifiedAttachment?
     /// The standalone CLI's own NStack record-sync v2 cache client (register, page, ack, checkpoint, retire)
     /// through the host bridge. Off for the helper's own requests.
@@ -198,6 +199,8 @@ public struct AgentSigningPolicy: Sendable {
         if routineRepairOnly {
             throw LocalAgentError.message("Agent signer denied signing during routine repair: \(method) \(path)")
         }
+        if let documentRequest, allowedWorkspaces == [documentRequest.workspace],
+           documentRequest.matches(url, method, payloadHash) { return }
         if method == "GET", path == "/api/v4/flightdeck-pg/workspaces" { return }
         if let app = routineApp, NostrKeys.isValidNpub(app), allowedWorkspaces.count == 1,
            let workspace = allowedWorkspaces.first, isLowercaseUUID(workspace),

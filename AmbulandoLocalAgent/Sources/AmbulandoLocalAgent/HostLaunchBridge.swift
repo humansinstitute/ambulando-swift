@@ -346,6 +346,11 @@ public final class HostLaunchBridge: @unchecked Sendable {
             return ["v": Self.version, "ok": true, "result": ["event_id": event.id, "relays": reply.relays.sorted()] as [String: Any]]
         case "hello":
             return hello(session, store: store)
+        case "doc_update":
+            let key = SHA256Hex.of(token)
+            return DocumentUpdate.run(request, session: session) {
+                self.lock.withLock { self.sessions[key] === session } && session.authorized()
+            }
         case "routine_step_data":
             guard session.context.job_kind == "routine", let exchange = session.sign?.stepExchange,
                   let encoded = request["body_base64"] as? String, let bytes = Data(base64Encoded: encoded),
@@ -385,7 +390,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     private func hello(_ session: Session, store: LocalAgentSecretStore?) -> [String: Any] {
         var response: [String: Any] = ["v": Self.version, "ok": true,
                                        "agent": ["id": session.agentId, "npub": session.agentNpub],
-                                       "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
+                                       "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish", "doc_update"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
         if let data = try? JSONEncoder().encode(session.context),
            let context = try? JSONSerialization.jsonObject(with: data) {
             response["context"] = context
