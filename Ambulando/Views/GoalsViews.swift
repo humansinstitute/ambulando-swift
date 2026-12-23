@@ -557,6 +557,7 @@ private struct PhoneRoutines: View {
 
     @State private var history: [String: [RoutineLedgerRun]] = [:]
     @State private var editing: RoutineProposal?
+    @State private var testing: RoutineProposal?
     @State private var assignment: RoutineProposal?
     @State private var previous: String?
 
@@ -581,7 +582,7 @@ private struct PhoneRoutines: View {
             if !message.isEmpty { Text(message) }
             if model.phoneRoutineID != nil { Button("All Routines") { model.phoneRoutineID = nil } }
             if library != nil && rows.isEmpty { Text("No matching Routines. Check your workspace and access.") }
-            Text("Start a real test run on the assigned Mac. Test results are private to run history unless you choose to post.")
+            Text("Start a real test run on the assigned Mac. Channel readers can see inputs and results in run history.")
             ForEach(rows.indices, id: \.self) { index in
                 let row = rows[index]
                 if let id = row["id"]?.text, let channel = row["container_id"]?.text {
@@ -597,6 +598,8 @@ private struct PhoneRoutines: View {
                             ForEach(Array((edition.payload["steps"]?.values ?? []).enumerated()), id: \.offset) { _, step in
                                 Text(step["title"]?.text ?? step["step_key"]?.text ?? "Step")
                             }
+                            Button("Test Run…") { testing = edition }.disabled(paused)
+                                .accessibilityIdentifier("routine.testRun." + edition.version)
                             Button("Edit Routine") { editing = edition }
                             Button("Assign version…") {
                                 perform { runtime in
@@ -645,13 +648,33 @@ private struct PhoneRoutines: View {
         .navigationTitle("Routines")
         .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
             if let editing, let draft = library?.definitions[editing.version] {
-                PhoneRoutineContext(draft: draft) { definition in
+                PhoneRoutineContext(draft: draft, editionAgents: Set(draft.steps.filter {
+                    $0.kind == "agent" && !$0.agentNpub.isEmpty
+                }.map(\.agentNpub))) { definition in
                     self.editing = nil
                     perform { runtime in
                         _ = try await runtime.saveRoutine(definition, propose: true, validate: Self.validate)
                     }
                 }
             }
+        }
+        .sheet(isPresented: Binding(get: { testing != nil }, set: { if !$0 { testing = nil } })) {
+            if let edition = testing, let schema = try? RoutineTestInputs(payload: edition.payload) {
+                PhoneRoutineTest(schema: schema, edition: edition) { data, post in
+                    testing = nil
+                    perform { runtime in
+                        let record = try await runtime.routineExecution(edition, assigning: false, validate: Self.validate)
+                        guard model.selectedWorkspaceBoundary == scope, model.isUnlocked,
+                              record["workspace_device"] == .bool(true),
+                              let decision = record["decision"]?.text else {
+                            message = "Assign this version to an enrolled workspace Mac before testing."
+                            return
+                        }
+                        try await runtime.requestManualRun(edition, decision: decision, inputs: data, post: post)
+                        message = "Test requested. Check Recent Runs for progress."
+                    }
+                }
+            } else { Text("Cannot read this version’s inputs. Refresh Routines.") }
         }
         .task { await update { _ in } }
         .refreshable { await update { _ in } }
@@ -712,6 +735,11 @@ private struct PhoneRoutines: View {
                 if editing == nil { message = "Cannot edit this version. Check channel access." }
             }
         } catch {
+            if !message.isEmpty { return }
+            if (error as? FreshCoreError)?.code == "manual_request_unconfirmed" {
+                message = "Test request unconfirmed. Check Recent Runs before retrying."
+                return
+            }
             history = [:]
             library = nil
             message = (error as? FreshCoreError)?.code == "cancel_assignment_before_move"
@@ -725,6 +753,8 @@ private struct PhoneRoutineContext: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var draft: RoutineDefinition
+    let editionAgents: Set<String>
+    @State private var agents: [MemberRecord] = []
     let save: (RoutineDefinition) -> Void
     @State private var scope = ""
 
@@ -744,6 +774,10 @@ private struct PhoneRoutineContext: View {
                         Text(model.navigation.value.label($0)).tag($0.id)
                     }
                 }
+                TextField("Routine name", text: $draft.name)
+                TextField("Summary", text: $draft.summary, axis: .vertical)
+                PhoneRoutineSchedule(draft: $draft)
+                PhoneRoutineSteps(draft: $draft, agents: agents)
                 Toggle("Post scheduled results", isOn: $draft.postScheduledResults)
                 if draft.terminalKeys.count > 1 {
                     Picker("Final step", selection: $draft.outputStepID) {
@@ -758,13 +792,205 @@ private struct PhoneRoutineContext: View {
                     draft.manualTriggerConfig["post_to_chat"] = .bool(draft.postScheduledResults)
                     if draft.terminalKeys.count == 1 { draft.outputStepID = draft.terminalKeys[0] }
                     save(draft)
-                }.disabled(scope.isEmpty || draft.channelId.isEmpty ||
+                }.disabled(scope.isEmpty || draft.channelId.isEmpty || draft.validate().contains { $0.severity == .error } ||
                     (draft.postScheduledResults && draft.terminalKeys.count > 1 && !draft.terminalKeys.contains(draft.outputStepID)))
             }.navigationTitle("Edit Routine")
                 .toolbar { Button("Cancel") { dismiss() } }
+                .task {
+                    guard let boundary = model.selectedWorkspaceBoundary, let store = model.store else { return }
+                    let rows = (try? await store.reader.members(workspaceId: boundary.workspaceId)) ?? []
+                    guard !Task.isCancelled, boundary == model.selectedWorkspaceBoundary else { return }
+                    agents = rows.filter { $0.kind == "agent" && editionAgents.contains($0.npub) }
+                        .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+                }
                 .onAppear { scope = model.navigation.value.groups.flatMap(\.channels).first { $0.id == draft.channelId }?.scopeId ?? "" }
         }
     }
 }
 
+private struct PhoneRoutineTest: View {
+    @Environment(\.dismiss) private var dismiss
+    let schema: RoutineTestInputs
+    let edition: RoutineProposal
+    let run: (Data, Bool) -> Void
+    @State private var values: [String: String] = [:]
+    @State private var post = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Required inputs") {
+                    if schema.names.isEmpty { Text("No inputs required") }
+                    ForEach(schema.names, id: \.self) { name in
+                        if schema.flags.contains(name) {
+                            Toggle("Confirm " + name, isOn: Binding(get: { values[name] == "true" },
+                                set: { values[name] = String($0) }))
+                        } else {
+                            Text(name)
+                            TextField("Required", text: Binding(get: { values[name] ?? "" },
+                                set: { values[name] = $0 }), axis: .vertical)
+                        }
+                    }
+                }
+                Section("Run once with real agent and folder access?") {
+                    Text("Version " + edition.version)
+                    Text("An offline Mac will run this when it reconnects. Scheduling stays unchanged. Channel readers can see inputs and results in run history.")
+                    Toggle("Post final answer to the Routine channel", isOn: $post)
+                    let data = try? schema.encode(values)
+                    Button(post ? "Run & post" : "Run without posting") {
+                        if let data { run(data, post) }
+                    }.disabled(data == nil)
+                }
+            }.navigationTitle("Test Run")
+                .toolbar { Button("Cancel") { dismiss() } }
+        }
+    }
+}
+
+private struct PhoneRoutineSchedule: View {
+    @Binding var draft: RoutineDefinition
+
+    var body: some View {
+        Section("Schedule") {
+            Toggle("Schedule on assigned host", isOn: $draft.scheduleEnabled)
+            if draft.scheduleEnabled {
+                Picker("Time zone", selection: $draft.schedule.timezone) {
+                    ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) }
+                }
+                Stepper("Hour · \(draft.schedule.hour)", value: $draft.schedule.hour, in: 0...23)
+                Stepper("Minute · \(draft.schedule.minute)", value: $draft.schedule.minute, in: 0...59)
+                DisclosureGroup(draft.schedule.formattedWeekdays) {
+                    ForEach(1...7, id: \.self) { day in
+                        let selected = draft.schedule.weekdays.contains(day)
+                        Toggle(Calendar.current.weekdaySymbols[day % 7], isOn: Binding(get: { selected }, set: { enabled in
+                            if enabled { draft.schedule.weekdays = (draft.schedule.weekdays + [day]).sorted() }
+                            else if draft.schedule.weekdays.count > 1 { draft.schedule.weekdays.removeAll { $0 == day } }
+                        }))
+                    }
+                }
+                Picker("Missed run", selection: $draft.schedule.missed) {
+                    Text("Catch up once").tag("catch_up_once")
+                    Text("Skip missed").tag("skip")
+                    Text("Catch up all").tag("catch_up_all")
+                }
+                Stepper("Max concurrent · \(draft.schedule.runs)", value: $draft.schedule.runs, in: 1...10)
+            }
+        }
+    }
+}
+
+private struct PhoneRoutineSteps: View {
+    @Binding var draft: RoutineDefinition
+    let agents: [MemberRecord]
+
+    private func sources(for step: RoutineStepDraft) -> [RoutineStepDraft] {
+        var excluded: Set<String> = [step.stepKey]
+        var count = 0
+        while count != excluded.count {
+            count = excluded.count
+            for candidate in draft.steps where !excluded.isDisjoint(with: candidate.dependsOn) {
+                excluded.insert(candidate.stepKey)
+            }
+        }
+        return draft.steps.filter { !excluded.contains($0.stepKey) }
+    }
+
+    var body: some View {
+        Section("Steps") {
+            ForEach($draft.steps) { $step in
+                DisclosureGroup(step.title.isEmpty ? step.stepKey : step.title) {
+                    Text(step.stepKey).font(.caption)
+                    TextField("Title", text: $step.title)
+                    if step.kind == "agent" {
+                        PhoneAgentStep(step: $step, sources: sources(for: step), agents: agents)
+                    } else {
+                        Text(step.kind)
+                    }
+                    Button("Remove step", role: .destructive) {
+                        draft.removeStep(id: step.id)
+                        draft.cleanBrokenReferences()
+                    }.disabled(draft.steps.count == 1)
+                }
+            }
+            Button("Add agent step") {
+                draft.steps.append(RoutineStepDraft(stepKey: draft.nextStepKey(), title: "New step",
+                    agentNpub: agents.first?.npub ?? ""))
+            }.disabled(agents.isEmpty)
+            ForEach(draft.validate()) { issue in
+                Text(issue.message).font(.caption).foregroundStyle(issue.severity == .error ? Color.red : Color.secondary)
+            }
+        }
+    }
+}
+
+private struct PhoneAgentStep: View {
+    @Binding var step: RoutineStepDraft
+    let sources: [RoutineStepDraft]
+    let agents: [MemberRecord]
+
+    var body: some View {
+        Picker("Agent", selection: $step.agentNpub) {
+            ForEach(agents) { agent in Text(agent.label).tag(agent.npub) }
+            if !agents.contains(where: { $0.npub == step.agentNpub }) {
+                Text("Current agent unavailable").tag(step.agentNpub)
+            }
+        }
+        Text("Only agents already in this version are listed. Verify availability or add other agents on the assigned Mac.").font(.caption)
+        TextField("Instructions", text: $step.prompt, axis: .vertical).lineLimit(3...10)
+        if !sources.isEmpty {
+            DisclosureGroup("Use final replies") {
+                ForEach(sources) { source in
+                    Toggle(source.title + " · " + source.stepKey, isOn: Binding(
+                        get: { step.isReceivingFinalReply(from: source.stepKey) },
+                        set: { step.setFinalReply(from: source.stepKey, enabled: $0) }))
+                }
+            }
+            let lists = sources.flatMap(\.listSources)
+            Picker("Run once per list item", selection: $step.iterationSource) {
+                Text("Off").tag("")
+                ForEach(lists, id: \.self) { Text($0).tag($0) }
+                if !step.iterationSource.isEmpty && !lists.contains(step.iterationSource) {
+                    Text("Unavailable · " + step.iterationSource).tag(step.iterationSource)
+                }
+            }
+            if !step.iterationSource.isEmpty {
+                Text("Use {{item}} in instructions. Sessions run in parallel and return replies in list order.").font(.caption)
+                Button("Insert {{item}}") { step.prompt += " {{item}}" }
+            } else if lists.isEmpty {
+                Text("Add a List field to an earlier step’s expected data to run in parallel.").font(.caption)
+            }
+        }
+        if let expected = Binding($step.expectedData) {
+            if expected.wrappedValue.mode == .fields {
+                PhoneRoutineFields(data: expected)
+                Button("Remove expected data", role: .destructive) { step.expectedData = nil }
+            } else {
+                Text("Advanced schema").font(.caption)
+            }
+        } else {
+            Button("Add expected data") {
+                step.expectedData = RoutineExpectedData(fields: [.init(key: "options", type: .list)])
+            }
+        }
+    }
+}
+
+private struct PhoneRoutineFields: View {
+    @Binding var data: RoutineExpectedData
+    var body: some View {
+        DisclosureGroup("Expected data") {
+            ForEach($data.fields) { $field in
+                TextField("Field key", text: $field.key).autocorrectionDisabled()
+                TextField("Label", text: $field.label)
+                Picker("Type", selection: $field.type) {
+                    ForEach(RoutineExpectedFieldType.allCases, id: \.rawValue) { Text($0.displayName).tag($0) }
+                }
+                Toggle("Required", isOn: $field.required)
+                Button("Remove field", role: .destructive) { data.fields.removeAll { $0.id == field.id } }
+            }
+            Button("Add field") { data.fields.append(.init(key: "")) }
+            Toggle("Validate data", isOn: $data.validate)
+        }
+    }
+}
 #endif
