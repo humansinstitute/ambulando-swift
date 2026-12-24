@@ -496,7 +496,7 @@ import RoutineStorage
 
     // A fresh start can insert an edition or reuse its existing signed copy.
     // Never replace a newer declaration or create a server execution assignment.
-    private func publishLocalSchedule(_ proposal: RoutineProposal, routine: String, client: TowerClient) async throws {
+    private func publishLocalDeclaration(_ proposal: RoutineProposal, routine: String, client: TowerClient, manual: Bool = false) async throws {
       let name = "routine_declarations"
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 10, allowed: [name])
@@ -509,9 +509,16 @@ import RoutineStorage
         caps["features"]?.values?.contains(.string("atomic_batch")) == true,
         var payload = proposal.payload.fields, payload["owner_proof"] == nil
       else { throw FreshCoreError("routine_profile_unavailable") }
-      if let row = try await tables.read(name, routine) {
+      var key = routine
+      var existing = try await tables.read(name, key)
+      if manual, let text = existing?["payload"]?.text,
+        try CoreJSON.parse(Data(text.utf8))["version_id"]?.text != proposal.version {
+        key = proposal.version
+        existing = try await tables.read(name, key)
+      }
+      if let row = existing {
         guard row["workspace_id"]?.text == boundary.workspaceId, row["container_id"]?.text == proposal.channel,
-          row["id"]?.text == routine, row["deleted_at"] == .null,
+          row["id"]?.text == key, row["deleted_at"] == .null,
           let text = row["payload"]?.text, var saved = try CoreJSON.parse(Data(text.utf8)).fields,
           saved.removeValue(forKey: "owner_proof") != nil, saved == payload
         else { throw FreshCoreError("edition_changed") }
@@ -524,12 +531,12 @@ import RoutineStorage
       payload["owner_proof"] = try CoreJSON.parse(JSONEncoder().encode(proof))
       let text = String(decoding: try CoreJSON.object(payload).canonicalData(), as: UTF8.self)
       guard try CoreJSON.string(text).canonicalData().count <= 65536 else { throw FreshCoreError("routine_too_large") }
-      let insert = TypedRowOp(name, routine, "insert", "0", .object(["payload": .string(text)]), container: proposal.channel)
+      let insert = TypedRowOp(name, key, "insert", "0", .object(["payload": .string(text)]), container: proposal.channel)
       guard case .committed = try await tables.batch(mutationId: UUID().uuidString.lowercased(), [insert])
       else { throw FreshCoreError("routine_write_unconfirmed") }
     }
 
-    public func routineExecution(_ proposal: RoutineProposal, assigning: Bool, queuedManual: Bool = false,
+    public func routineExecution(_ proposal: RoutineProposal, assigning: Bool, queuedManual: Bool = false, ownerManual: Bool = false,
       recoverUnassigned: Bool = false, freshSchedule: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
       prepareLocal: (@Sendable (CoreJSON) async throws -> Void)? = nil,
       validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
@@ -546,7 +553,7 @@ import RoutineStorage
       switch parent["state"]?.text {
       case "active": break
       case "paused":
-        guard queuedManual, !assigning, !freshSchedule, !recoverUnassigned, !previewAssignment
+        guard queuedManual, !ownerManual, !assigning, !freshSchedule, !recoverUnassigned, !previewAssignment
         else { throw FreshCoreError("routine_paused") }
       default: throw FreshCoreError("edition_changed")
       }
@@ -597,7 +604,7 @@ import RoutineStorage
               && $0.actorId == creator && $0.npub == boundary.signerNpub })
           else { throw FreshCoreError("assignment_review_required") }
           try await prepareLocal(binding)
-          try await publishLocalSchedule(proposal, routine: routine, client: client)
+          try await publishLocalDeclaration(proposal, routine: routine, client: client)
           return .object(["creator": .string(creator), "decision": .string(UUID().uuidString.lowercased()),
             "grant": .string(proposal.version), "agent": .string(agent), "binding": binding,
             "workspace_device": .bool(workspaceDevice)])
@@ -606,6 +613,23 @@ import RoutineStorage
                                         "channel_id": .string(proposal.channel)]
         var head = try await exchange(inspect)["head"]
         guard let inspected = head else { throw FreshCoreError("invalid_head") }
+        if ownerManual, workspaceDevice, inspected == .null {
+          guard !assigning, !previewAssignment, previous == nil, !recoverUnassigned,
+            members.contains(where: { $0.workspaceId == boundary.workspaceId && $0.kind == "human"
+              && $0.actorId == creator && $0.npub == boundary.signerNpub })
+          else { throw FreshCoreError("assignment_review_required") }
+          if queuedManual {
+            // Only the sender publishes. The host reads and verifies the signed declaration independently.
+            guard prepareLocal == nil else { throw FreshCoreError("invalid_head") }
+          } else {
+            guard let prepareLocal else { throw FreshCoreError("binding_mismatch") }
+            try await prepareLocal(binding)
+            try await publishLocalDeclaration(proposal, routine: routine, client: client, manual: true)
+          }
+          return .object(["creator": .string(creator), "decision": .string(routine),
+            "grant": .string(proposal.version), "agent": .string(agent), "binding": binding,
+            "workspace_device": .bool(true), "owner_manual": .bool(true)])
+        }
         if recoverUnassigned {
           // Only the author can recover a never-assigned schedule. A prior decision may
           // indicate an intentional local stop, cancellation or handoff to another Mac.
@@ -682,6 +706,201 @@ import RoutineStorage
         }
         return .object(result)
       }
+    }
+
+    // A one-shot declaration is distinct from the edition record. History never triggers execution.
+    private func withDeclarations<T: Sendable>(_ body: @Sendable (TypedInboxTables) async throws -> T) async throws -> T {
+      let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
+      let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
+        appNpub: boundary.appNpub, profileVersion: 10, allowed: ["routine_declarations"])
+      return try await client.withTypedScope { try await body(tables) }
+    }
+
+    private func manualDeclaration(_ row: CoreJSON, fingerprint: String? = nil) -> CoreJSON? {
+      guard row["workspace_id"]?.text == boundary.workspaceId, row["deleted_at"] == .null,
+        let text = row["payload"]?.text, let event = try? JSONDecoder().decode(NostrEvent.self, from: Data(text.utf8)),
+        event.kind == 27187, event.tags.isEmpty, NostrKeys.npub(publicKeyHex: event.pubkey) == boundary.signerNpub,
+        let request = try? CoreJSON.parse(Data(event.content.utf8)),
+        request["type"]?.text == "ambulando.routine.manual.v1", request["origin"]?.text == boundary.origin,
+        request["workspace_id"] == row["workspace_id"], request["app_npub"]?.text == boundary.appNpub,
+        request["channel_id"] == row["container_id"], fingerprint == nil || request["fingerprint"]?.text == fingerprint,
+        request["occurrence_id"] == row["id"], SignatureVerifier.verify(event)
+      else { return nil }
+      return request
+    }
+
+    // The owner signs the request and the installation signs each transition.
+    // A storage revision is only a compare-and-swap token.
+    public typealias ReceiptSigner = @Sendable (String) async throws -> Data
+
+    private func receiptContent(_ request: CoreJSON, state: String, answer: CoreJSON?) throws -> String {
+      "ambulando.manual.v1/" + state + "/" + SHA256Hex.of(try CoreJSON.array([request, answer ?? .null]).canonicalData())
+    }
+
+    private func verifiedManual(_ row: CoreJSON, fingerprint: String? = nil) -> (request: CoreJSON, state: String, answer: CoreJSON?)? {
+      guard let signed = manualDeclaration(row, fingerprint: fingerprint), var fields = signed.fields else { return nil }
+      let proof = fields.removeValue(forKey: "host_receipt")
+      let outcome = fields.removeValue(forKey: "outcome")
+      let legacyAnswer = fields.removeValue(forKey: "answer")
+      let answer = fields.removeValue(forKey: "sealed_answer")
+      let request = CoreJSON.object(fields)
+      guard let proof, let state = outcome?.text, ["claimed", "completed", "unconfirmed"].contains(state),
+        let event = try? JSONDecoder().decode(NostrEvent.self, from: proof.canonicalData()),
+        event.kind == 27236, event.tags.isEmpty, let bytes = Data(hex: event.pubkey), bytes.count == 32,
+        SHA256Hex.of(bytes) == request["fingerprint"]?.text,
+        event.content == (try? receiptContent(request, state: state, answer: answer)), SignatureVerifier.verify(event)
+      else {
+        // A legacy plaintext claim only advanced the revision. Never replay
+        // ambiguous history or a damaged receipt as a fresh request.
+        let fresh = proof == nil && outcome == nil && legacyAnswer == nil && answer == nil
+          && (request["inputs"] == nil || Self.rowVersionString(row) == "1")
+        return (request, fresh ? "queued" : "unconfirmed", nil)
+      }
+      return (request, state, answer)
+    }
+
+    public func manualRunHistory() async throws -> [CoreJSON] {
+      var records = try await withDeclarations { tables in
+        try await tables.filteredRows("routine_declarations") { row in
+          guard let (request, state, answer) = self.verifiedManual(row), let revision = Self.rowVersionString(row),
+            let occurrence = request["occurrence_id"], let version = request["version_id"],
+            let subject = request["subject_id"], let channel = request["channel_id"] else { return nil }
+          return .object(["id": occurrence, "version_id": version, "routine_id": subject, "container_id": channel,
+            "state": .string(state), "row_version": .string(revision), "owner_manual": .bool(true),
+            "queued_at": row["created_at"] ?? .null, "sealed_answer": answer ?? .null])
+        }
+      }
+      for index in records.indices {
+        guard var fields = records[index].fields, let box = fields.removeValue(forKey: "sealed_answer")?.text,
+          let plain = try? await openManual(box) else { continue }
+        fields["answer"] = .string(String(decoding: plain, as: UTF8.self))
+        records[index] = .object(fields)
+      }
+      return records
+    }
+
+    public func pendingDeclarations(fingerprint: String) async throws -> [CoreJSON] {
+      try await withDeclarations { tables in
+        try await tables.filteredRows("routine_declarations") { row in
+          guard let item = self.verifiedManual(row, fingerprint: fingerprint), item.state == "queued" else { return nil }
+          return item.request
+        }
+      }
+    }
+
+    @discardableResult
+    public func claimDeclaration(_ request: CoreJSON, sign: ReceiptSigner) async throws -> CoreJSON {
+      // Upgrade signed requests from pre-encryption builds without reposting their clear inputs.
+      guard var fields = request.fields else { throw FreshCoreError("invalid_pending_runs") }
+      if let inputs = fields.removeValue(forKey: "inputs") {
+        fields["sealed_inputs"] = .string(try await sealManual(inputs.canonicalData()))
+      }
+      let upgraded = CoreJSON.object(fields)
+      try await transitionManual(upgraded, previous: request, from: "queued", to: "claimed", sign: sign)
+      return upgraded
+    }
+
+    public func finishDeclaration(_ request: CoreJSON, result: Data?, sign: ReceiptSigner) async throws {
+      var answer: CoreJSON?
+      if let result {
+        let output = (try? JSONDecoder().decode([String: String].self, from: result)) ?? [:]
+        let text = output.keys.sorted().compactMap { output[$0] }.joined(separator: "\n\n")
+        let bytes = text.isEmpty ? result : Data(text.utf8)
+        if !bytes.isEmpty, bytes.count <= 16_384 {
+          answer = .string(try await sealManual(bytes))
+        }
+      }
+      try await transitionManual(request, from: "claimed", to: result == nil ? "unconfirmed" : "completed",
+        answer: answer, sign: sign)
+    }
+
+    private func transitionManual(_ request: CoreJSON, previous: CoreJSON? = nil, from: String, to: String, answer: CoreJSON? = nil, sign: ReceiptSigner) async throws {
+      let receipt = try CoreJSON.parse(await sign(receiptContent(request, state: to, answer: answer)))
+      try await withDeclarations { tables in
+        guard let key = request["occurrence_id"]?.text,
+          let row = try await tables.read("routine_declarations", key),
+          let current = self.verifiedManual(row), current.request == (previous ?? request), current.state == from,
+          let revision = Self.rowVersionString(row), var fields = request.fields, var check = row.fields
+        else { throw FreshCoreError("edition_changed") }
+        fields["sealed_answer"] = answer
+        fields["host_receipt"] = receipt
+        fields["outcome"] = .string(to)
+        let content = String(decoding: try CoreJSON.object(fields).canonicalData(), as: UTF8.self)
+        let proof = try await self.signer.sign(NostrEventTemplate(kind: 27187, tags: [], content: content))
+        let payload = String(decoding: try JSONEncoder().encode(proof), as: UTF8.self)
+        check["payload"] = .string(payload)
+        guard self.verifiedManual(.object(check))?.state == to else { throw FreshCoreError("binding_mismatch") }
+        let op = TypedRowOp("routine_declarations", key, "update", revision, .object(["payload": .string(payload)]))
+        guard case .committed = try await tables.batch(mutationId: UUID().uuidString.lowercased(), [op])
+        else { throw FreshCoreError("manual_request_unconfirmed") }
+      }
+    }
+
+    private func manualIdentity() throws -> IdentityService {
+      guard let identity = (signer as? BoundarySigner)?.inner as? IdentityService else {
+        throw FreshCoreError("identity_changed")
+      }
+      return identity
+    }
+
+    private func sealManual(_ data: Data) async throws -> String {
+      let key = try await signer.publicKeyHex()
+      return try await manualIdentity().nip44(.encrypt(peer: key, plaintext: String(decoding: data, as: UTF8.self)),
+        expectedPublicKey: key)
+    }
+
+    private func openManual(_ box: String) async throws -> Data {
+      let key = try await signer.publicKeyHex()
+      let plain = try await manualIdentity().nip44(.decrypt(peer: key, payload: box), expectedPublicKey: key)
+      return Data(plain.utf8)
+    }
+
+    public func manualInputs(_ request: CoreJSON) async throws -> Data {
+      if let box = request["sealed_inputs"]?.text {
+        return try await openManual(box)
+      }
+      guard let inputs = request["inputs"] else { throw FreshCoreError("invalid_pending_runs") }
+      return try inputs.canonicalData()
+    }
+
+    public func declareManualRun(_ proposal: RoutineProposal, fingerprint: String, scopeID: String, inputs: Data, post: Bool) async throws {
+      guard proposal.scope == boundary.id, proposal.isCurrent, inputs.count <= 16384,
+        UUID(uuidString: scopeID)?.uuidString.lowercased() == scopeID,
+        let routine = proposal.payload["routine_id"], let device = proposal.payload["assigned_device_id"]
+      else { throw FreshCoreError("edition_changed") }
+      var fields: [String: CoreJSON] = ["type": .string("ambulando.routine.manual.v1"),
+        "origin": .string(boundary.origin), "workspace_id": .string(boundary.workspaceId),
+        "app_npub": .string(boundary.appNpub), "channel_id": .string(proposal.channel),
+        "subject_id": routine, "version_id": .string(proposal.version), "digest": .string(proposal.digest),
+        "binding_id": device, "fingerprint": .string(fingerprint), "scope_id": .string(scopeID),
+        "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)]
+      let key = try CoreJSON.array([.string(boundary.id), .object(fields)]).canonicalData()
+      let file = URL(fileURLWithPath: installation.store.path).deletingLastPathComponent()
+        .appendingPathComponent("manual-run-" + SHA256Hex.of(key))
+      let source = try await ManualRunSources.shared.reserve(file)
+      fields["occurrence_id"] = .string(source)
+      let plain = try CoreJSON.parse(inputs).canonicalData()
+      fields.removeValue(forKey: "inputs")
+      fields["sealed_inputs"] = .string(try await sealManual(plain))
+      let request = CoreJSON.object(fields)
+      try await withDeclarations { tables in
+        if let row = try await tables.read("routine_declarations", source) {
+          guard let saved = self.verifiedManual(row, fingerprint: fingerprint)?.request,
+            saved.fields?.filter({ $0.key != "sealed_inputs" && $0.key != "inputs" }) == request.fields?.filter({ $0.key != "sealed_inputs" }),
+            try await self.manualInputs(saved) == plain
+          else { throw FreshCoreError("manual_request_unconfirmed") }
+          return
+        }
+        let content = String(decoding: try request.canonicalData(), as: UTF8.self)
+        let event = try await self.signer.sign(NostrEventTemplate(kind: 27187, tags: [], content: content))
+        let text = String(decoding: try JSONEncoder().encode(event), as: UTF8.self)
+        guard try CoreJSON.string(text).canonicalData().count <= 65536 else { throw FreshCoreError("routine_too_large") }
+        let op = TypedRowOp("routine_declarations", source, "insert", "0",
+          .object(["payload": .string(text)]), container: proposal.channel)
+        guard case .committed = try await tables.batch(mutationId: source, [op])
+        else { throw FreshCoreError("manual_request_unconfirmed") }
+      }
+      try await ManualRunSources.shared.confirmed(file, source: source)
     }
 
     public func pendingManualRuns(fingerprint: String, cursor: String?) async throws -> (rows: [CoreJSON], cursor: String?) {

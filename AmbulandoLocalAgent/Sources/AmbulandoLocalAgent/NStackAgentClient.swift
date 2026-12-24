@@ -1219,10 +1219,19 @@ extension NStackAgentClient {
               record["deleted_at"] is NSNull else { throw RoutineError.unsupportedAuthority }
         if record["state"] as? String == "paused" { throw ScheduleRecovery.paused }
         guard record["state"] as? String == "active" else { throw RoutineError.unsupportedAuthority }
-        let response = try await localStorage(scope, binding: binding,
-            path: "/tables/routine_declarations/rows/" + scope.routine, current: current)
+        var key = scope.routine
+        var response = try await localStorage(scope, binding: binding,
+            path: "/tables/routine_declarations/rows/" + key, current: current)
+        if scope.decision == scope.routine, isLowercaseUUID(scope.edition),
+           let first = response["row"] as? RoutineObject, let text = first["payload"] as? String,
+           let original = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? RoutineObject,
+           original["version_id"] as? String != scope.edition {
+            key = scope.edition
+            response = try await localStorage(scope, binding: binding,
+                path: "/tables/routine_declarations/rows/" + key, current: current)
+        }
         guard let row = response["row"] as? RoutineObject, row["workspace_id"] as? String == scope.workspace,
-              row["container_id"] as? String == scope.channel, row["id"] as? String == scope.routine,
+              row["container_id"] as? String == scope.channel, row["id"] as? String == key,
               row["deleted_at"] is NSNull, let payload = row["payload"] as? String,
               try routineJSON(payload).utf8.count <= 65_536 else { throw RoutineError.invalidDefinition }
         return Data(payload.utf8)

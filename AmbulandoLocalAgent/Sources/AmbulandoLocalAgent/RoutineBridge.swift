@@ -95,6 +95,8 @@ struct RoutineFrame: Codable {
     var deleteAnswerOccurrence: String?
     var retryBoundary: [String]?
     var retryOccurrence: String?
+    var manualReceipt: String?
+    var ownerManual: RoutineLaunch?
     var freshSchedule: RoutineLaunch?
     var scheduleKey: String?
     var enable: Bool?
@@ -221,6 +223,23 @@ extension LocalAgentRegistry {
                 }
                 try await retryDelivery(item)
                 return Data([1])
+            }
+            if let content = frame.manualReceipt {
+                return try RoutineMachine(store: secretStore).manualReceipt(content)
+            }
+            if let launch = frame.ownerManual {
+                let machine = try RoutineMachine(store: secretStore)
+                guard launch.trigger == "manual", launch.scope.workspaceDevice == true,
+                      launch.scope.fingerprint == machine.fingerprint,
+                      launch.scope.installation == machine.publicKey,
+                      launch.scope.grant == launch.scope.edition,
+                      launch.scope.decision == launch.scope.routine else { throw RoutineError.unsupportedAuthority }
+                let journal = try AttemptJournal(root: hostRoot, scope: launch.scope)
+                return try await journal.perform(launch.source, retryPending: false) {
+                    try await journal.runOnHost(launch.source) {
+                        try await self.executeLocalRoutine(launch, previousVersion: 0) { !Task.isCancelled }
+                    }
+                }
             }
             if let launch = frame.freshSchedule {
                 try await startDesktopSchedule(launch)
@@ -565,7 +584,7 @@ public enum AgentRoutineSetup {
             try connection.attach(fd)
             try AgentKeyChannel.authenticate(fd, expected: host)
             let pipe = RoutinePipe(fd: fd)
-            if frame.scheduleKey == nil, frame.request?.trigger == "manual" { try pipe.awaitManualRun() }
+            if frame.ownerManual != nil || (frame.scheduleKey == nil && frame.request?.trigger == "manual") { try pipe.awaitManualRun() }
             try pipe.write(frame)
             let reply = try pipe.read(reply: true)
             if let failure = reply.failure { throw RoutineLaunchFailure(message: failure) }
@@ -597,6 +616,15 @@ public enum AgentRoutineSetup {
         let result = try await exchange(.init(scheduleKey: key, enable: enable, request: request))
         guard result.count == 1, let state = result.first, state <= 5 else { throw RoutineError.writeUnconfirmed }
         return state != 0
+    }
+
+    public static func manualReceipt(_ content: String) async throws -> Data {
+        try await exchange(.init(manualReceipt: content))
+    }
+
+    public static func executeOwnerManual(_ request: RoutineLaunch) async throws -> Data {
+        _ = try request.graph()
+        return try await exchange(.init(ownerManual: request))
     }
 
     public static func startLocalSchedule(_ key: String, request: RoutineLaunch) async throws {

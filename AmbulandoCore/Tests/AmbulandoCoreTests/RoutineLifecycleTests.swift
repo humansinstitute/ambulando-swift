@@ -42,6 +42,9 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         var rejection: (action: String, status: Int)?
         var actions: [String] = []
         var declaration: String?
+        var historicalPages = 0
+        var manual: [String: Any]?
+        var loseReceipt = false
         var denyWrites = false
         var denyCancel = false
 
@@ -74,7 +77,32 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                     return (200, ["row": ["workspace_id": workspace, "container_id": channel, "id": routine,
                         "deleted_at": NSNull(), "payload": declaration] as [String: Any]])
                 }
+                if url.lastPathComponent == "query", historicalPages > 0 {
+                    historicalPages -= 1
+                    return (200, ["rows": Array(repeating: ["payload": "{}"], count: 200),
+                                  "has_more": true, "after": String(historicalPages)] as [String: Any])
+                }
+                if url.lastPathComponent == "query" { return (200, ["rows": [manual].compactMap { $0 }]) }
+                if url.path.contains("/rows/") {
+                    guard let manual else { return (404, ["code": "missing"]) }
+                    return (200, ["row": manual])
+                }
                 XCTAssertEqual(url.lastPathComponent, "batch")
+                if declaration != nil {
+                    let op = try XCTUnwrap(CoreJSON.parse(XCTUnwrap(request.httpBody))["ops"]?.values?.first)
+                    XCTAssertEqual(op["table"]?.text, "routine_declarations")
+                    if op["kind"]?.text == "insert" {
+                        XCTAssertNil(manual)
+                        manual = ["workspace_id": workspace, "container_id": channel, "id": try XCTUnwrap(op["key"]?.text),
+                            "row_version": "1", "deleted_at": NSNull(), "payload": try XCTUnwrap(op["data"]?["payload"]?.text)]
+                        if loseReceipt { return (503, ["code": "unconfirmed"]) }
+                    } else {
+                        XCTAssertEqual(op["expected_row_version"]?.text, manual?["row_version"] as? String)
+                        manual?["payload"] = try XCTUnwrap(op["data"]?["payload"]?.text)
+                        manual?["row_version"] = op["expected_row_version"]?.text == "1" ? "2" : "3"
+                    }
+                    return (200, ["status": "committed"])
+                }
                 XCTAssertNil(declaration)
                 let op = try XCTUnwrap(CoreJSON.parse(XCTUnwrap(request.httpBody))["ops"]?.values?.first)
                 XCTAssertEqual(op["table"]?.text, "routine_declarations")
@@ -315,6 +343,104 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(server.assigned?["binding_id"], event["binding_id"])
         XCTAssertEqual(server.assigned?["version_id"], .string(version))
         XCTAssertNotEqual(server.assigned?["decision_id"], event["decision_id"])
+    }
+
+    func testOwnerManualDeclarationSurvivesReceiptLossAndClaimsOnce() async throws {
+        let server = Server()
+        let runtime = try await runtime(server)
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/routine-v6-canonical.json")
+        let fixture = try CoreJSON.parse(Data(contentsOf: url))
+        var fields = try XCTUnwrap(fixture["simple_daily_v1"]?["payload"]?.fields)
+        fields["routine_id"] = .string(server.routine)
+        fields["name"] = .string("Security Review")
+        server.edition = .object(fields)
+        let validate: RoutineLibrary.Validator = { bytes, _, _, channel, _, _ in
+            _ = try RoutineDefinition.fromEditionPayload(CoreJSON.parse(bytes), channelId: channel)
+        }
+        let library = try await runtime.routineLibrary(validate: validate)
+        let edition = try XCTUnwrap(library.proposals.values.first)
+        let pins = try await runtime.routineExecution(edition, assigning: false, ownerManual: true,
+            prepareLocal: { _ in }, validate: validate)
+        XCTAssertEqual(pins["owner_manual"], .bool(true))
+        XCTAssertEqual(server.actions, ["binding", "inspect"])
+        let machine = IdentityService(vaultURL: temporaryDirectory().appendingPathComponent("host.json"), secrets: MemorySecretStore())
+        try await machine.importIdentity(nsec: Bech32.encode(hrp: "nsec", data: Data(repeating: 7, count: 32)), pin: TestKeys.pin)
+        let sign: TypedInboxRuntime.ReceiptSigner = { content in
+            try await JSONEncoder().encode(machine.sign(.init(kind: 27236, tags: [], content: content)))
+        }
+        let fingerprint = SHA256Hex.of(Data(hex: try await machine.publicKeyHex())!)
+        server.loseReceipt = true
+        do {
+            try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
+            XCTFail("Missing receipt")
+        } catch {}
+        try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data(#"{"value":"private-canary"}"#.utf8), post: false)
+        XCTAssertFalse(String(describing: server.manual).contains("private-canary"))
+        server.manual?["row_version"] = "2"
+        let queued = try await runtime.manualRunHistory()
+        XCTAssertEqual(queued.first?["state"]?.text, "queued")
+        let wrong = try await runtime.pendingDeclarations(fingerprint: "other")
+        XCTAssertTrue(wrong.isEmpty)
+        server.historicalPages = 51
+        let pending = try await runtime.pendingDeclarations(fingerprint: fingerprint)
+        let request = try XCTUnwrap(pending.first)
+        XCTAssertEqual(request["digest"]?.text, edition.digest)
+        XCTAssertEqual(request["scope_id"]?.text, server.workspace)
+        XCTAssertEqual(request["post_to_chat"], .bool(false))
+        let decrypted = try await runtime.manualInputs(request)
+        XCTAssertEqual(try CoreJSON.parse(decrypted)["value"]?.text, "private-canary")
+        server.state = "paused"
+        do {
+            _ = try await runtime.routineExecution(edition, assigning: false, queuedManual: true, ownerManual: true, validate: validate)
+            XCTFail("paused")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_paused") }
+        server.state = "active"
+        let original = server.manual
+        var legacy = try XCTUnwrap(request.fields)
+        legacy.removeValue(forKey: "sealed_inputs")
+        legacy["inputs"] = try CoreJSON.parse(decrypted)
+        let legacyText = String(decoding: try CoreJSON.object(legacy).canonicalData(), as: UTF8.self)
+        let legacyEvent = try await runtime.signer.sign(.init(kind: 27187, tags: [], content: legacyText))
+        server.manual?["payload"] = String(decoding: try JSONEncoder().encode(legacyEvent), as: UTF8.self)
+        let ambiguous = try await runtime.pendingDeclarations(fingerprint: fingerprint)
+        XCTAssertTrue(ambiguous.isEmpty)
+        let legacyHistory = try await runtime.manualRunHistory()
+        XCTAssertEqual(legacyHistory.first?["state"]?.text, "unconfirmed")
+        server.manual = original
+        server.manual?["id"] = UUID().uuidString.lowercased()
+        let copied = try await runtime.pendingDeclarations(fingerprint: fingerprint)
+        XCTAssertTrue(copied.isEmpty)
+        server.manual = original
+        let impostor = try await makeIdentity()
+        do {
+            try await runtime.claimDeclaration(request) { content in
+                try await JSONEncoder().encode(impostor.sign(.init(kind: 27236, tags: [], content: content)))
+            }
+            XCTFail("Owner alone cannot claim for another installation")
+        } catch let error as FreshCoreError { XCTAssertEqual(error.code, "binding_mismatch") }
+        try await runtime.claimDeclaration(request, sign: sign)
+        let remaining = try await runtime.pendingDeclarations(fingerprint: fingerprint)
+        XCTAssertTrue(remaining.isEmpty)
+        do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Duplicate claim") } catch {}
+        try await runtime.finishDeclaration(request, result: Data(#"{"final":"private-answer"}"#.utf8), sign: sign)
+        let history = try await runtime.manualRunHistory()
+        XCTAssertEqual(history.first?["state"]?.text, "completed")
+        XCTAssertEqual(history.first?["answer"]?.text, "private-answer")
+        XCTAssertFalse(String(describing: server.manual).contains("private-answer"))
+        XCTAssertTrue(server.requests.isEmpty)
+        let originalDeclaration = server.declaration
+        server.oldEdition = server.edition
+        fields["version_id"] = .string(UUID().uuidString.lowercased())
+        fields["version_no"] = .integer(2)
+        server.edition = .object(fields)
+        server.manual = nil
+        server.loseReceipt = false
+        let updated = try await runtime.routineLibrary(validate: validate)
+        let next = try XCTUnwrap(updated.proposals[fields["version_id"]!.text!])
+        _ = try await runtime.routineExecution(next, assigning: false, ownerManual: true,
+            prepareLocal: { _ in }, validate: validate)
+        XCTAssertEqual(server.manual?["id"] as? String, next.version)
+        XCTAssertEqual(server.declaration, originalDeclaration)
     }
 
     func testFreshLocalScheduleSignsOnceWithoutServerAssignment() async throws {

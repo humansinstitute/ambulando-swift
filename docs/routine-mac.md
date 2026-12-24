@@ -342,3 +342,32 @@ of encoded data. The editor binds ordinary fields as text. For an action
 condition, the Mac follows the step mapping back to its declared routine
 input. The confirmation must be true because `RoutineAction.checkCondition`
 rejects false and missing flags. Automatic triggers supply no manual values.
+
+## Owner manual runs on workspace Macs
+
+When the execution head is absent, an owner can request a manual run on
+the enrolled workspace Mac using the existing v10 declaration table. Both
+Macs must use the same unlocked owner identity. The receiving Mac must have
+Agents enabled. Leave the schedule disabled when testing manual pickup.
+
+The first edition keeps the routine key. A later manual edition uses its
+version UUID if the routine key already holds another edition. The host checks
+the owner signature, edition digest, current binding and active state. A paused
+request stays queued. The installation journal protects against replay.
+
+Row revisions control concurrent writes. Only a verified installation receipt
+bound to the signed request and state establishes a claim or completion.
+The owner encrypts inputs and returned answers to self with NIP-44. Answers
+larger than 16 KiB are omitted from the declaration. Synced run events omit
+manual inputs, output and error details. The edition, routing metadata and
+status remain visible to channel readers. Explicit chat posting still requires
+both the request and the edition to allow it.
+
+For a two-Mac check, queue while the host is offline, pause before reconnecting,
+then resume and verify one execution. Check the requesting Mac for the returned
+answer and inspect declaration and history payloads for test strings. Run a
+second edition and verify the first declaration remains intact. Repeat after
+a host restart and confirm the original occurrence does not execute again.
+
+Legacy plaintext requests beyond the initial revision and invalid receipts
+appear as unconfirmed. The host never automatically retries these records.
