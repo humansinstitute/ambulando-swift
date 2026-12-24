@@ -20,6 +20,7 @@ public actor RoutineRequestReceiver {
 
     public enum PollOutcome: Sendable, Equatable {
         case healthy(nextCursor: String?)
+        case failed(stage: String)
         case transientFailure
         case unsupportedOrDenied
     }
@@ -59,6 +60,8 @@ public actor RoutineRequestReceiver {
 
     private struct WorkspaceState: Sendable {
         var cursor: String?
+        var lastSuccess: Date?
+        var problem: String?
         var failures: Int = 0
         var nextAllowedAt: ContinuousClock.Instant?
     }
@@ -137,6 +140,11 @@ public actor RoutineRequestReceiver {
         await wakeup.wake()
     }
 
+    public func health(for boundary: WorkspaceBoundary) -> (lastSuccess: Date?, problem: String?) {
+        let state = states[boundary]
+        return (state?.lastSuccess, fingerprintFailures > 0 ? "Check this Mac’s device enrolment" : state?.problem)
+    }
+
     public func cursor(for boundary: WorkspaceBoundary) -> String? {
         states[boundary]?.cursor
     }
@@ -186,7 +194,6 @@ public actor RoutineRequestReceiver {
         }
 
         guard let key = await fingerprint() else {
-            lastFingerprint = nil
             fingerprintFailures += 1
             let wait = Self.backoff(base: config.fingerprintBaseBackoff, cap: config.fingerprintMaxBackoff,
                                     failures: fingerprintFailures)
@@ -212,15 +219,20 @@ public actor RoutineRequestReceiver {
             var state = states[boundary] ?? WorkspaceState()
             switch outcome {
             case .healthy(let nextCursor):
+                state.lastSuccess = Date()
+                state.problem = nil
                 state.cursor = nextCursor
                 state.failures = 0
                 state.nextAllowedAt = finishedAt + config.healthyInterval
-            case .transientFailure:
+            case .transientFailure, .failed:
+                if case .failed(let stage) = outcome { state.problem = stage }
+                else { state.problem = "Request check failed. Retrying automatically." }
                 state.failures += 1
                 let wait = Self.backoff(base: config.transientBaseBackoff, cap: config.transientMaxBackoff,
                                         failures: state.failures)
                 state.nextAllowedAt = finishedAt + wait
             case .unsupportedOrDenied:
+                state.problem = "Check workspace permissions and Routine support"
                 state.failures += 1
                 let wait = Self.backoff(base: config.unsupportedBaseBackoff, cap: config.unsupportedMaxBackoff,
                                         failures: state.failures)
@@ -264,7 +276,9 @@ public actor RoutineRequestReceiver {
             if rerunRequested { continue }
             switch next {
             case .waitIndefinitely:
-                await wakeup.waitUntilWoken()
+                // A runtime can finish bootstrapping without changing its workspace ID.
+                // Recheck local eligibility even if no activation or enrollment signal arrives.
+                await wakeup.wait(for: config.healthyInterval, sleep: sleep)
             case .wait(let duration):
                 if duration > .zero {
                     await wakeup.wait(for: duration, sleep: sleep)

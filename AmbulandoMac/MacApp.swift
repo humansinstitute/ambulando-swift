@@ -58,20 +58,11 @@ struct AmbulandoMacApp: App {
             .task(id: delegate.model.isUnlocked) {
                 if !delegate.model.isUnlocked {
                     MacRoutineWatches.shared.stopAll()
-                    await MacRoutineExecution.receiver.reset()
                 }
                 delegate.ui.localAgent.bindPersonalUnlock(delegate.model)
             }
-            .onChange(of: delegate.model.agentAccount) { _, _ in
-                Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
-            }
-            .onChange(of: delegate.model.enabledWorkspaceEntries.map(\.boundary)) { _, _ in
-                delegate.ui.agentDefinitions.requestRefresh()
-                Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
-            }
             .task(id: delegate.model.agentAccount) { await delegate.ui.accountAgents.run(delegate.model) }
             .task(id: delegate.model.agentAccount) { await delegate.ui.agentDefinitions.run(delegate.model) }
-            .task(id: delegate.model.isUnlocked) { await MacRoutineExecution.receiveRequests(delegate.model) }
             .task { await delegate.model.start() }
     }
 
@@ -81,6 +72,16 @@ struct AmbulandoMacApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         // The app keeps syncing with the window closed (as desktop chat apps do); live updates restart on activation.
+        .onChange(of: delegate.model.isUnlocked, initial: true) { _, unlocked in
+            delegate.updateRoutinePickup(unlocked: unlocked)
+        }
+        .onChange(of: delegate.model.agentAccount) { _, _ in
+            Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
+        }
+        .onChange(of: delegate.model.enabledWorkspaceEntries.map(\.boundary)) { _, _ in
+            delegate.ui.agentDefinitions.requestRefresh()
+            Task { await MacRoutineExecution.receiver.notifyEligibilityChanged() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 delegate.model.sceneDidBecomeActive()
@@ -141,6 +142,25 @@ enum MacWindow {
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
     @MainActor let model = AppModel()
     @MainActor let ui = MacUI()
+
+    // The scene observes unlock changes even when its Window has no content.
+    // Join the old loop before resetting its cursors or admitting a new pass.
+    @MainActor private var pickup: Task<Void, Never>?
+
+    @MainActor func updateRoutinePickup(unlocked: Bool) {
+        let previous = pickup
+        previous?.cancel()
+        pickup = Task { [model] in
+            await previous?.value
+            await MacRoutineExecution.receiver.reset()
+            guard !Task.isCancelled, unlocked, model.isUnlocked else { return }
+            await MacRoutineExecution.receiveRequests(model)
+        }
+    }
+
+    @MainActor func applicationWillTerminate(_ notification: Notification) {
+        pickup?.cancel()
+    }
 
     #if DEBUG
     func applicationDidFinishLaunching(_ notification: Notification) {

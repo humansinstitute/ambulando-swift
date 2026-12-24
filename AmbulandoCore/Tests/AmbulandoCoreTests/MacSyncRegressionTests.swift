@@ -582,6 +582,34 @@ final class MacSyncRegressionTests: XCTestCase {
 
     // MARK: - 380: RoutineRequestReceiver coalescing, ineligible skip, bounded backoff, recovery, 30s pickup, auth
 
+    func testRoutineRequestReceiverRecoversWhenRuntimeBecomesReadyWithoutNotification() async throws {
+        let receiver = RoutineRequestReceiver()
+        let ws = try Self.makeBoundary(workspaceId: Fixtures.workspaceId)
+        let snapshots = LockedCounter()
+        let polls = LockedCounter()
+        await receiver.runLoop(
+            isRunning: { polls.value == 0 },
+            snapshot: { (true, [.init(boundary: ws, eligible: snapshots.increment() > 1)]) },
+            fingerprint: { "device" },
+            poll: { _, _, _ in polls.increment(); return .failed(stage: "Inputs unavailable") },
+            sleep: { interval in XCTAssertEqual(interval, .seconds(30)) }
+        )
+        XCTAssertEqual(snapshots.value, 2)
+        XCTAssertEqual(polls.value, 1)
+        let failed = await receiver.health(for: ws)
+        XCTAssertEqual(failed.problem, "Inputs unavailable")
+        XCTAssertNil(failed.lastSuccess)
+        await receiver.notifyEligibilityChanged()
+        _ = await receiver.step(globallyEligible: true, targets: [.init(boundary: ws)],
+            fingerprint: { "device" }, poll: { _, _, _ in .healthy(nextCursor: nil) })
+        let recovered = await receiver.health(for: ws)
+        XCTAssertNil(recovered.problem)
+        XCTAssertNotNil(recovered.lastSuccess)
+        await receiver.reset()
+        let reset = await receiver.health(for: ws)
+        XCTAssertNil(reset.lastSuccess)
+    }
+
     func testRoutineRequestReceiverSkipsIneligibleCoalescesBacksOffRecoversAndMaintains30sPickup() async throws {
         let clock = LockedInstantClock()
         let receiver = RoutineRequestReceiver(now: { clock.value })

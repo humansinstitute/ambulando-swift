@@ -271,6 +271,33 @@ struct MacRoutines: View {
   }
 }
 
+private struct RoutinePickupHealth: View {
+  let boundary: WorkspaceBoundary
+  @State private var lastSuccess: Date?
+  @State private var problem: String?
+
+  var body: some View {
+    VStack(alignment: .leading) {
+      if let lastSuccess {
+        Text("This Mac last checked for requests \(lastSuccess.formatted())")
+      } else {
+        Text("This Mac hasn’t completed a request check this session.")
+      }
+      if let problem { Text(problem).foregroundStyle(.orange) }
+    }
+    .font(.caption)
+    .task(id: boundary) {
+      while !Task.isCancelled {
+        let status = await MacRoutineExecution.receiver.health(for: boundary)
+        guard !Task.isCancelled else { return }
+        lastSuccess = status.lastSuccess
+        problem = status.problem
+        try? await Task.sleep(for: .seconds(3))
+      }
+    }
+  }
+}
+
 private struct RoutineBrowser: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -346,6 +373,7 @@ private struct RoutineBrowser: View {
         }.disabled(busy)
         if chat != nil { Button("Done") { dismiss() } }
       }
+      RoutinePickupHealth(boundary: cacheKey.boundary)
       ScrollView(.horizontal, showsIndicators: false) {
         HStack {
           ForEach(Page.allCases, id: \.self) { destination in
