@@ -1140,7 +1140,7 @@ import RoutineStorage
     }
 
     // Only the binding endpoint can authorize a device for this channel.
-    // A manager's directory can explain a denial but can never override it.
+    // The device directory can explain a denial but can never override it.
     private func bindingFailure(id: String, status: Int) async -> RoutinePreflightError {
       var failure = RoutinePreflightError(check: .binding, status: status)
       guard status == 404, !Task.isCancelled,
@@ -1155,10 +1155,8 @@ import RoutineStorage
       }
       if device.revoked {
         failure.deviceAdvice = "The selected device was revoked. Select an active Mac in Edit Routine."
-      } else if device.groups.isEmpty {
-        failure.deviceAdvice = "The selected Mac has no groups. In Devices, add it to a group with read and write access to the Routine’s channel."
       } else {
-        failure.deviceAdvice = "The device is enrolled. Check read access to this channel for your account and the device’s groups, then verify workspace device support."
+        failure.deviceAdvice = "The device is enrolled. Check your channel read access. Ask a manager to verify in Devices that a group grants this Mac read and write access to this channel."
       }
       return failure
     }
