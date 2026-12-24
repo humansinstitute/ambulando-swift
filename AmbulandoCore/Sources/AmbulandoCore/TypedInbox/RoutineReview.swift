@@ -789,15 +789,16 @@ import RoutineStorage
       }
     }
 
-    public func declareManualRun(_ proposal: RoutineProposal, fingerprint: String, inputs: Data, post: Bool) async throws {
+    public func declareManualRun(_ proposal: RoutineProposal, fingerprint: String, scopeID: String, inputs: Data, post: Bool) async throws {
       guard proposal.scope == boundary.id, proposal.isCurrent, inputs.count <= 16384,
+        UUID(uuidString: scopeID)?.uuidString.lowercased() == scopeID,
         let routine = proposal.payload["routine_id"], let device = proposal.payload["assigned_device_id"]
       else { throw FreshCoreError("edition_changed") }
       var fields: [String: CoreJSON] = ["type": .string("ambulando.routine.manual.v1"),
         "origin": .string(boundary.origin), "workspace_id": .string(boundary.workspaceId),
         "app_npub": .string(boundary.appNpub), "channel_id": .string(proposal.channel),
         "subject_id": routine, "version_id": .string(proposal.version), "digest": .string(proposal.digest),
-        "binding_id": device, "fingerprint": .string(fingerprint),
+        "binding_id": device, "fingerprint": .string(fingerprint), "scope_id": .string(scopeID),
         "inputs": try CoreJSON.parse(inputs), "post_to_chat": .bool(post)]
       let key = try CoreJSON.array([.string(boundary.id), .object(fields)]).canonicalData()
       let file = URL(fileURLWithPath: installation.store.path).deletingLastPathComponent()

@@ -490,6 +490,7 @@ private struct RoutineBrowser: View {
     devices = []
     library = nil
     ledgerPages = [:]
+    manualHistory = []
     historyRequests = [:]
     attempts = [:]
     notice = savedNotice
@@ -2597,7 +2598,10 @@ enum MacRoutineExecution {
       local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
       guard let decision = record["decision"]?.text else { throw FreshCoreError("assignment_unavailable") }
       if record["owner_manual"] == .bool(true) {
-        try await runtime.declareManualRun(proposal, fingerprint: binding.label("verified_fingerprint"),
+        guard let scopeID = model.navigation.value.groups.flatMap(\.channels).first(where: {
+          $0.workspaceId == scope.workspaceId && $0.id == proposal.channel
+        })?.scopeId else { throw FreshCoreError("routine_scope_mismatch") }
+        try await runtime.declareManualRun(proposal, fingerprint: binding.label("verified_fingerprint"), scopeID: scopeID,
           inputs: inputs, post: postToChat)
       } else {
         try await runtime.requestManualRun(proposal, decision: decision, inputs: inputs, post: postToChat)

@@ -360,15 +360,16 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         let fingerprint = String(repeating: "a", count: 64)
         server.loseReceipt = true
         do {
-            try await runtime.declareManualRun(edition, fingerprint: fingerprint, inputs: Data("{}".utf8), post: true)
+            try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data("{}".utf8), post: true)
             XCTFail("Missing receipt")
         } catch {}
-        try await runtime.declareManualRun(edition, fingerprint: fingerprint, inputs: Data("{}".utf8), post: true)
+        try await runtime.declareManualRun(edition, fingerprint: fingerprint, scopeID: server.workspace, inputs: Data("{}".utf8), post: true)
         let wrong = try await runtime.pendingDeclarations(fingerprint: "other")
         XCTAssertTrue(wrong.isEmpty)
         let pending = try await runtime.pendingDeclarations(fingerprint: fingerprint)
         let request = try XCTUnwrap(pending.first)
         XCTAssertEqual(request["digest"]?.text, edition.digest)
+        XCTAssertEqual(request["scope_id"]?.text, server.workspace)
         XCTAssertEqual(request["post_to_chat"], .bool(true))
         let original = server.manual
         server.manual?["id"] = UUID().uuidString.lowercased()
