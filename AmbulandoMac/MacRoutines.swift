@@ -1040,11 +1040,12 @@ private struct RoutineBrowser: View {
       }
       let device = legacy?["device_id"]?.text ?? proposal?.payload["assigned_device_id"]?.text ?? "Unknown device"
       let pending = legacy?["owner_manual"] == .bool(true) && legacy?["state"]?.text == "queued"
-      let active = ledger?.active ?? (local?.executing == true || pending)
+      let active = ledger?.active ?? (local?.executing == true || legacy?["awaiting_result"] == .bool(true))
       let state = ledger?.run.state ?? legacy?["state"]?.text ?? local?.state ?? ""
       let status: String
       if pending { status = "Queued" }
       else if TypedInboxRuntime.ManualRejection(rawValue: state) != nil { status = "Rejected" }
+      else if legacy?["owner_manual"] == .bool(true), state == "claimed" { status = "Acknowledged · Outcome unconfirmed" }
       else if active { status = "Running" }
       else if ledger?.run.isFailed == true || state == "failed" { status = "Failed" }
       else if ["succeeded", "complete", "completed"].contains(state) { status = "Completed" }
@@ -1130,6 +1131,8 @@ private struct RoutineBrowser: View {
       } else {
         if let reason = TypedInboxRuntime.ManualRejection(rawValue: item.label("state")) {
           Text("Rejected before launch. " + reason.explanation)
+        } else if item["state"]?.text == "claimed" {
+          Text("The assigned Mac acknowledged the request. Waiting for a confirmed result. Check that Mac before retrying.")
         } else if entry.active {
           Text("Waiting for the assigned Mac. Check its pickup status before retrying.")
         } else {
@@ -1214,7 +1217,8 @@ private struct RoutineBrowser: View {
           Spacer()
           if let proposal = data.proposals.values.first(where: {
             $0.isCurrent && $0.channel == entry.channel && $0.payload.label("routine_id") == entry.subject
-          }), !entry.active {
+          }), !entry.active, entry.status != "Outcome unconfirmed",
+             entry.legacy?["owner_manual"] != .bool(true) || entry.legacy?["can_rerun"] == .bool(true) {
             Button("Run again…") { rerun = proposal.version }
           }
         }.font(.caption)
