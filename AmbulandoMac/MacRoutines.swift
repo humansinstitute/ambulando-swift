@@ -316,6 +316,7 @@ private struct RoutineBrowser: View {
     return name
   }
   @State private var ledgerPages: [String: CoreJSON] = [:]
+  @State private var manualHistory: [CoreJSON] = []
   @State private var historyError = ""
   @State private var historyRequests: [String: UUID] = [:]
   @State private var attempts: [String: [RoutineAttempt]] = [:]
@@ -592,6 +593,10 @@ private struct RoutineBrowser: View {
       let runtime = target.typed else { return }
     let channels = Set((data.rows["routines", default: []] + data.rows["routine_versions", default: []]).compactMap { $0["container_id"]?.text })
     historyError = ""
+    if more == nil, let records = try? await runtime.manualRunHistory() {
+      guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+      manualHistory = records
+    }
     for channel in channels.sorted() where (chat == nil || channel == chat?.channelId)
       && (more == nil || more == channel)
       && (channelOnly == nil || channelOnly == channel) {
@@ -999,10 +1004,12 @@ private struct RoutineBrowser: View {
         $0.channel == channel && $0.payload.label("routine_id") == subject ? $0 : nil
       }
       let device = legacy?["device_id"]?.text ?? proposal?.payload["assigned_device_id"]?.text ?? "Unknown device"
-      let active = ledger?.active ?? (local?.executing == true)
+      let pending = legacy?["owner_manual"] == .bool(true) && legacy?["state"]?.text == "queued"
+      let active = ledger?.active ?? (local?.executing == true || pending)
       let state = ledger?.run.state ?? legacy?["state"]?.text ?? local?.state ?? ""
       let status: String
-      if active { status = "Running" }
+      if pending { status = "Queued" }
+      else if active { status = "Running" }
       else if ledger?.run.isFailed == true || state == "failed" { status = "Failed" }
       else if ["succeeded", "complete", "completed"].contains(state) { status = "Completed" }
       else if local?.state == "pendingSync" { status = "Sync pending" }
@@ -1032,7 +1039,7 @@ private struct RoutineBrowser: View {
                attempt.occurrenceID ?? "source-" + attempt.source, attempt.startedAt, local: attempt)
       }
     }
-    for item in data.runs {
+    for item in manualHistory + data.runs {
       append(item.label("container_id"), item.label("routine_id"), item.label("version_id"),
              item["occurrence_id"]?.text ?? item.key, ChatTime.date(item.label("started_at")) ?? ChatTime.date(item.label("queued_at")), legacy: item)
     }
@@ -1078,6 +1085,13 @@ private struct RoutineBrowser: View {
       }
     } else if let attempt = entry.local, let proposal = data.proposals[entry.version] {
       attemptCard(proposal, attempt)
+    } else if let item = entry.legacy, item["owner_manual"] == .bool(true) {
+      Text(verbatim: data.proposals[entry.version]?.payload.label("name") ?? entry.subject).font(.headline)
+      if let answer = item["answer"]?.text {
+        Text(verbatim: answer).textSelection(.enabled)
+      } else {
+        Text(entry.active ? "Waiting for the assigned Mac." : "The assigned Mac claimed this run. No confirmed result yet.")
+      }
     } else if let item = entry.legacy {
       runList([item], data)
     }
@@ -2503,14 +2517,18 @@ enum MacRoutineExecution {
           return (entry, runtime, sender, typed)
         }
         guard let resolved else { return .transientFailure }
+        // The legacy fingerprint queue is absent on newer servers.
+        let declarations = cursor == nil ? try? await resolved.typed.pendingDeclarations(fingerprint: key) : nil
         let page: (rows: [CoreJSON], cursor: String?)
         do {
           page = try await resolved.typed.pendingManualRuns(fingerprint: key, cursor: cursor)
         } catch {
-          return RoutineRequestReceiver.classify(error)
+          guard declarations != nil else { return RoutineRequestReceiver.classify(error) }
+          page = ([], nil)
         }
         let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
-        guard !page.rows.isEmpty else { return .healthy(nextCursor: page.cursor) }
+        let requests = (declarations ?? []) + page.rows
+        guard !requests.isEmpty else { return .healthy(nextCursor: page.cursor) }
         guard let library = try? await resolved.typed.routineLibrary(validate: validator) else {
           return .healthy(nextCursor: page.cursor)
         }
@@ -2518,7 +2536,7 @@ enum MacRoutineExecution {
           // Validate target currency before launching any admitted occurrence.
           _ = resolved.entry.enabled
         }
-        for row in page.rows {
+        for row in requests {
           let shouldRun = await MainActor.run { !Task.isCancelled && target.isCurrent && model.isUnlocked }
           guard shouldRun,
                 let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
@@ -2563,8 +2581,9 @@ enum MacRoutineExecution {
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
+    let declared = queued?["type"]?.text == "ambulando.routine.manual.v1"
     let record = try await runtime.routineExecution(proposal, assigning: assigning,
-      queuedManual: queued != nil && trigger == "manual", freshSchedule: scheduleKey != nil, replacing: previous,
+      queuedManual: queued != nil && trigger == "manual", ownerManual: testRun || declared, freshSchedule: scheduleKey != nil, replacing: previous,
       prepareLocal: scheduleKey != nil ? localCheck(target, model) : (testRun ? localCheck(target, model, allowRequest: true) : nil), validate: validator)
     if assigning { await MacRemoteAgentEditorConsent.afterAssign(proposal, target: target); return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
@@ -2577,7 +2596,12 @@ enum MacRoutineExecution {
     if testRun, !legacy, record["workspace_device"] == .bool(true),
       local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
       guard let decision = record["decision"]?.text else { throw FreshCoreError("assignment_unavailable") }
-      try await runtime.requestManualRun(proposal, decision: decision, inputs: inputs, post: postToChat)
+      if record["owner_manual"] == .bool(true) {
+        try await runtime.declareManualRun(proposal, fingerprint: binding.label("verified_fingerprint"),
+          inputs: inputs, post: postToChat)
+      } else {
+        try await runtime.requestManualRun(proposal, decision: decision, inputs: inputs, post: postToChat)
+      }
       throw QueuedRun()
     }
     guard let digest = local else {
@@ -2604,7 +2628,11 @@ enum MacRoutineExecution {
       guard let scopeID, definition.manualTriggerConfig["scope_id"].map({ $0 == .string(scopeID) }) ?? true,
         definition.manualTriggerConfig["channel_id"].map({ $0 == .string(proposal.channel) }) ?? true
       else { throw FreshCoreError("routine_scope_mismatch") }
-      if depth == 0, let queued {
+      if depth == 0, let queued, declared {
+        guard record["owner_manual"] == .bool(true), queued["digest"]?.text == proposal.digest,
+          queued["fingerprint"] == binding["verified_fingerprint"], queued["binding_id"] == binding["binding_id"]
+        else { throw FreshCoreError("assignment_changed") }
+      } else if depth == 0, let queued {
         guard queued["decision_id"] == record["decision"] else { throw FreshCoreError("assignment_changed") }
         request.requestedOccurrence = source
       }
@@ -2630,6 +2658,18 @@ enum MacRoutineExecution {
     if let scheduleKey {
       try await AgentRoutineSetup.startLocalSchedule(scheduleKey, request: request)
       return Data()
+    }
+    if record["owner_manual"] == .bool(true) {
+      guard let queued else { return try await AgentRoutineSetup.executeOwnerManual(request) }
+      try await runtime.claimDeclaration(queued)
+      let result: Data
+      do { result = try await AgentRoutineSetup.executeOwnerManual(request) }
+      catch {
+        try? await runtime.finishDeclaration(queued, result: nil)
+        throw error
+      }
+      try await runtime.finishDeclaration(queued, result: result)
+      return result
     }
     if legacy { return try await RoutineSetup.execute(request) }
     return try await AgentRoutineSetup.execute(request)
