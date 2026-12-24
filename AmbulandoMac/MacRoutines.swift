@@ -2531,7 +2531,7 @@ enum MacRoutineExecution {
     case "routine_scope_mismatch": return "The saved scope or channel no longer matches. Check the routine in Edit Routine."
     case "child_unavailable": return "A linked routine is unavailable. Check the linked version and its channel."
     case "binding_mismatch": return "Check the device enrolment and step agents in this workspace."
-    case "local_agents_disabled": return "Run did not start. This Routine targets this Mac. Enable Agents here, then retry."
+    case "local_agents_disabled": return "Run did not start. This Routine targets this Mac. Unlock Ambulando and check your workspace sign-in and Agents on this Mac."
     case "local_key_missing": return "Unlock Ambulando, start Agents and check this Mac in Devices."
     case "other_mac": return "This version names another Mac. Use that Mac or edit the routine and save a new version for this one."
     case "edition_changed": return "Refresh and review the current version."
