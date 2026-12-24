@@ -111,9 +111,9 @@ final class ManagementWireTests: XCTestCase {
         let runtime = try ManagementProfile.parse(live.content, target: target, revision: 1, snapshot: true, controls: true)
         XCTAssertEqual(runtime.runtime?.enrolled, 1)
         XCTAssertFalse(live.content.contains("Fixture"))
-        func control(_ edit: ManagementProfile, verified: String? = nil) throws -> ManagementCommand {
+        func control(_ edit: ManagementProfile, verified: String? = nil, age: Int64 = 0) throws -> ManagementCommand {
             let proof = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind, tags: ManagementProfile.tags,
-                content: edit.content()), secretScalar: secret)
+                content: edit.content(), createdAt: Int64(Date().timeIntervalSince1970) - age), secretScalar: secret)
             return ManagementCommand(workspace: target.workspace, app: target.app, snapshotRevision: edit.revision + 1,
                 editRevision: edit.revision, event: proof, controls: true, verifiedMember: verified)
         }
@@ -138,7 +138,11 @@ final class ManagementWireTests: XCTestCase {
         let unverified = try control(source.command(.addAuthor, argument: member, subject: "", sequence: 4))
         let refused = try await reopened.management(unverified, device: "fixture")
         XCTAssertEqual(try ManagementProfile.parse(refused.content, target: target, revision: 5, snapshot: true, controls: true).status, "rejected")
-        let add = try control(source.command(.addAuthor, argument: member, subject: "", sequence: 5), verified: member)
+        var grantEdit = source.command(.addAuthor, argument: member, subject: "", sequence: 5)
+        let expired = try control(grantEdit, verified: member, age: 90000)
+        do { _ = try await reopened.management(expired, device: "fixture"); XCTFail("Expired legacy edit") } catch {}
+        grantEdit.durable = true
+        let add = try control(grantEdit, verified: member, age: 90000)
         let added = try await reopened.management(add, device: "fixture")
         let granted = try ManagementProfile.parse(added.content, target: target, revision: 6, snapshot: true, controls: true)
         XCTAssertEqual(granted.runtime?.trusted.last, member)
@@ -195,6 +199,7 @@ final class ManagementWireTests: XCTestCase {
         XCTAssertEqual(changed.status, "applied")
         XCTAssertEqual(changed.runtime?.defaultDirectory, grant.canonicalPath)
         let restarted = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        do { _ = try await restarted.management(add, device: "fixture"); XCTFail("Replayed configuration") } catch {}
         let state = try await restarted.stateSnapshot()
         XCTAssertEqual(state.defaultDirectory, grant.canonicalPath)
         XCTAssertEqual(state.health.agentNpub, engine.identity.npub)

@@ -360,6 +360,7 @@ extension AgentMailboxV2Tests {
             request: UUID().uuidString.lowercased(), status: "pending", name: "Private name", displayName: "",
             about: "", instructions: "Confidential directions", picture: "")
         let box = mailbox()
+        edit.durable = true
         edit.about = "-----BEGIN PRIVATE KEY-----"
         do { try await box.enqueueManagement(edit); XCTFail("credential accepted") } catch {}
         edit.about = ""

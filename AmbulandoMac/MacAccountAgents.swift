@@ -83,7 +83,7 @@ final class MacAccountAgents {
                     let edit = queued ?? records[slot]
                     let conflict = records["blocked-" + slot]?.value
                     if blocked[key] != conflict { blocked[key] = conflict }
-                    let tooOld = edit.map { $0.event.created_at < Int(Date().timeIntervalSince1970) - (controls ? 180 : 86400) } == true
+                    let tooOld = edit.map { !$0.value.durable && $0.event.created_at < Int(Date().timeIntervalSince1970) - (controls ? 180 : 86400) } == true
                     if tooOld && edit?.value.request != snapshot?.request {
                         expired.insert(key)
                         waiting.remove(key)
@@ -118,7 +118,7 @@ final class MacAccountAgents {
                         let members = try await store.memberNpubs()
                         guard active(), enabled.enabled, enabled.runtime === runtime,
                               members.contains(connection.signerNpub), members.contains(local.0.agentNpub) else { throw IdentityError.locked }
-                        if controls && pending.value.name == "addAuthor", members.contains(pending.value.displayName) {
+                        if controls && pending.value.name == "addAuthor", pending.value.displayName.components(separatedBy: ",").allSatisfy({ members.contains($0) }) {
                             verifiedMember = pending.value.displayName
                         }
                     }
@@ -215,6 +215,7 @@ final class MacAccountAgents {
             base: draft.base, request: UUID().uuidString.lowercased(), status: "pending", name: draft.name,
             displayName: draft.displayName, about: draft.about, instructions: draft.instructions, picture: draft.picture)
         edit.controls = draft.controls
+        edit.durable = edit.supportsDurability
         try await currentBox.enqueueManagement(edit)
         guard self.account == account else { return }
         waiting.insert(key)
@@ -782,7 +783,7 @@ extension MacAccountAgents {
             for tab in MacAgentTab.allCases {
                 let view = NSHostingView(rootView: Form {
                     if tab == .overview { MacAccountAgentDetail(entry: entry) }
-                    MacRemoteControls(entry: entry, tab: tab, roster: remote, scope: address)
+                    MacAccountControls(entry: entry, tab: tab, roster: remote, scope: address)
                 }.formStyle(.grouped).environment(model).environment(ui).frame(width: 760, height: 920))
                 window.contentView = view
                 window.orderFront(nil)
@@ -993,7 +994,7 @@ private struct SignedProfileForm: View {
     }
 }
 
-struct MacRemoteControls: View {
+struct MacAccountControls: View {
     @Environment(AppModel.self) private var model
     let entry: OwnedAgentEntry
     let tab: MacAgentTab
@@ -1001,7 +1002,6 @@ struct MacRemoteControls: View {
     let scope: String?
     @State private var failed = false
     @State private var submitting = false
-    @State private var member = ""
     @State private var folder = ""
 
     private var key: String { "runtime-" + entry.agent }
@@ -1011,18 +1011,20 @@ struct MacRemoteControls: View {
     }
 
     private func action(_ title: String, _ action: SignedAgentProfile.Action, argument: String = "", subject: String = "") -> some View {
-        Button(title) {
-            guard let snapshot else { return }
-            let edit = snapshot.command(action, argument: argument, subject: subject, sequence: 1)
-            submitting = true
-            failed = false
-            Task {
-                defer { submitting = false }
-                do { try await roster.signProfile(edit, scope: scope) }
-                catch { failed = true }
-            }
-        }
+        Button(title) { submit(action, argument: argument, subject: subject) }
         .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
+    }
+
+    private func submit(_ action: SignedAgentProfile.Action, argument: String, subject: String = "") {
+        guard let snapshot, !pending, !submitting else { return }
+        let edit = snapshot.command(action, argument: argument, subject: subject, sequence: 1)
+        submitting = true
+        failed = false
+        Task {
+            defer { submitting = false }
+            do { try await roster.signProfile(edit, scope: scope) }
+            catch { failed = true }
+        }
     }
 
     @ViewBuilder private func overview(_ snapshot: SignedAgentProfile) -> some View {
@@ -1078,16 +1080,20 @@ struct MacRemoteControls: View {
                 action("7 days", .internet, argument: "7d")
                 action("Always", .internet, argument: "always")
             }
-            Text("Trusted authors").font(.headline)
-            ForEach(runtime.trusted, id: \.self) { author in
-                HStack {
-                    Text(author).textSelection(.enabled)
-                    if author == runtime.trusted.first { Text("Owner") }
-                    else { action("Remove", .removeAuthor, argument: author) }
-                }
+            if let home = model.enabledWorkspaceEntries.first(where: {
+                $0.connection.id == model.connection?.id && $0.boundary.workspaceId == snapshot.target.workspace &&
+                $0.boundary.appNpub == snapshot.target.app && $0.boundary.origin == snapshot.target.origin &&
+                $0.workspace.ownerNpub == $0.boundary.signerNpub && $0.boundary.signerNpub == runtime.trusted.first
+            }), let store = home.runtime?.store,
+               let npub = AmbulandoCore.NostrKeys.npub(publicKeyHex: snapshot.target.agent) {
+                MacTrustedAuthors(change: { keys, allow in
+                    submit(allow ? .addAuthor : .removeAuthor, argument: keys.joined(separator: ","))
+                }, store: store, trusted: runtime.trusted, agentNpub: npub, boundary: home.boundary)
+                    .id(home.boundary.id + npub)
+                    .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
+            } else {
+                Text("Enable the management workspace as its owner to edit trusted authors.")
             }
-            TextField("Workspace member npub", text: $member)
-            action("Trust workspace member", .addAuthor, argument: member).disabled(member.isEmpty)
             Text("Folders").font(.headline)
             ForEach(runtime.folders.keys.sorted(), id: \.self) { path in
                 LabeledContent(path, value: runtime.folders[path] ?? "")
@@ -1154,10 +1160,10 @@ struct MacRemoteControls: View {
         if let snapshot, snapshot.target.host == entry.snapshot.host, snapshot.runtime != nil {
             Section("Home Mac · " + entry.snapshot.machine) {
                 ManagementDelivery(key: key, roster: roster)
-                LabeledContent("Last command", value: pending ? "Pending" : snapshot.status.capitalized)
+                LabeledContent("Signed receipt", value: pending ? "Pending" : snapshot.status.capitalized)
                 if failed { Text("Could not sign or queue the command. Refresh and try again.").foregroundStyle(.red) }
                 if roster.managementError { Text("Sync failed. Last verified state shown.").foregroundStyle(.orange) }
-                if tab != .activity { Text("Host changes sign a command for this agent. Commands expire after three minutes.").font(.caption) }
+                if tab != .activity { Text("Signed settings sync through NStack and apply when the home Mac reconnects. Start, stop and workspace commands expire after three minutes.").font(.caption) }
                 switch tab {
                 case .overview: overview(snapshot)
                 case .access: access(snapshot)

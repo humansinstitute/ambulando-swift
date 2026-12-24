@@ -319,6 +319,7 @@ struct MacLocalAgentDetail: View {
     @Environment(MacUI.self) private var ui
     let agentId: String
     let tab: MacAgentTab
+    var maintenance = false
     @State private var confirmRemove = false
     private var agent: MacLocalAgentBridge { ui.localAgent }
 
@@ -333,7 +334,7 @@ struct MacLocalAgentDetail: View {
                         LabeledContent("Enrolled workspaces", value: String(row.enrolledWorkspaceCount))
                     }
                 }
-                MacLocalAgentSettingsSection(tab: tab)
+                MacLocalAgentSettingsSection(tab: tab, maintenance: maintenance)
                 if tab == .advanced && agentId != "primary" {
                     Section {
                         Button("Remove agent", role: .destructive) { confirmRemove = true }

@@ -462,7 +462,7 @@ extension AgentMailbox {
                 continue
             }
             let now = Int(Date().timeIntervalSince1970)
-            guard draft.event.created_at <= now, draft.event.created_at >= now - (draft.value.controls ? 180 : 86400),
+            guard draft.event.created_at <= now, draft.value.durable || draft.event.created_at >= now - (draft.value.controls ? 180 : 86400),
                   draft.value.revision - 1 == (records[key]?.value.revision ?? 0) else {
                 // Retain the encrypted draft for explicit review, never silently rebase or re-sign it.
                 records["blocked-" + key] = draft

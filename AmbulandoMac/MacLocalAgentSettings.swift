@@ -11,6 +11,7 @@ struct MacLocalAgentSettingsSection: View {
     @Environment(AppModel.self) private var model
     @Environment(MacUI.self) private var ui
     let tab: MacAgentTab
+    var maintenance = false
     @State private var confirmRouter = false
     @State private var managedModels: [String]?
     @State private var catalogueError: String?
@@ -30,7 +31,18 @@ struct MacLocalAgentSettingsSection: View {
     }
 
     var body: some View {
-        if canManage {
+        if canManage, maintenance, let state = agent.state {
+            if !state.bindings.contains(where: { $0.enabled }) {
+                enrolSection(state)
+            }
+            Section("OpenRouter") { RouterKeyControls() }
+            providerSection(state).disabled(agent.busy)
+            if agent.optedIn || agent.registrationStatus == .enabled {
+                Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
+            }
+        } else if canManage, maintenance {
+            statusSection
+        } else if canManage {
             controls
         } else {
             Section("Local agent") {
@@ -194,10 +206,6 @@ struct MacLocalAgentSettingsSection: View {
                     .accessibilityIdentifier("localAgent.enrol")
                 if let binding, let boundary, let connection = model.connection, model.isUnlocked,
                    let summary = agent.selectedAgent, summary.agentNpub == state.health.agentNpub {
-                    if workspace.ownerNpub == boundary.signerNpub, binding.enabled, let store = model.store {
-                        MacTrustedAuthors(agent: agent, store: store, binding: binding, boundary: boundary)
-                            .id(boundary.id + binding.id)
-                    }
                     MacAgentGroups(connection: connection, workspace: workspace, boundary: boundary,
                                    npub: summary.agentNpub, name: summary.name)
                         .id(boundary.id + summary.agentNpub)
@@ -903,11 +911,12 @@ private struct LocalDirectoryEditor: View {
     }
 }
 
-private struct MacTrustedAuthors: View {
+struct MacTrustedAuthors: View {
     @Environment(AppModel.self) private var model
-    let agent: MacLocalAgentBridge
+    let change: ([String], Bool) -> Void
     let store: LocalStore
-    let binding: WorkspaceEnrollmentBinding
+    let trusted: [String]
+    let agentNpub: String
     let boundary: WorkspaceBoundary
     @State private var names = LiveQuery<[String: String]>(initial: [:])
     @State private var search = ""
@@ -917,7 +926,7 @@ private struct MacTrustedAuthors: View {
     @State private var groupID = ""
 
     private func candidates(_ group: AdministrationRow) -> [String] {
-        let excluded = Set(binding.trustedAuthors + [binding.agentNpub, boundary.signerNpub])
+        let excluded = Set(trusted + [agentNpub, boundary.signerNpub])
         return Set(members.value.compactMap { row -> String? in
             guard row.fields["kind"] == "agent" ||
                     (row.fields["kind"] == "human" && row.fields["role"] == "agent"),
@@ -945,11 +954,14 @@ private struct MacTrustedAuthors: View {
                 } else {
                     Text("These agents can send instructions and assign tasks to this agent. Grants are individual and remain until removed. Future members need separate approval.")
                     Button("Trust these \(keys.count) agents") {
-                        Task { await agent.trustAuthors(keys, binding: binding, boundary: boundary, model: model) }
-                    }.disabled(agent.busy || binding.authorNonce == nil)
+                        change(keys, true)
+                    }.disabled(keys.joined(separator: ",").utf8.count > 2048)
+                    if keys.joined(separator: ",").utf8.count > 2048 {
+                        Text("This group exceeds the signed edit size. Add agents individually.")
+                    }
                 }
             }
-            if let error = agent.lastError { Text(error).foregroundStyle(.red) }
+
         }
     }
 
@@ -959,25 +971,25 @@ private struct MacTrustedAuthors: View {
             Text(name).lineLimit(1).frame(maxWidth: 150, alignment: .leading)
             Text(shortNpub(key)).font(.caption.monospaced()).foregroundStyle(.secondary)
             Button {
-                Task { await agent.changeAuthor(key, allow: !selected, binding: binding, boundary: boundary, model: model) }
+                change([key], !selected)
             } label: {
                 Image(systemName: selected ? "xmark.circle.fill" : "plus.circle.fill")
                     .padding(3).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("\(selected ? "Remove" : "Trust") \(name) \(shortNpub(key))")
-            .disabled(agent.busy || binding.authorNonce == nil)
+
         }
         .help("\(name)\n\(key)")
     }
 
     var body: some View {
-        let picker = TrustedAuthorPicker(directory: names.value, trusted: binding.trustedAuthors,
-                                         owner: boundary.signerNpub, agent: binding.agentNpub, search: search)
-        DisclosureGroup("Trusted authors (\(binding.trustedAuthors.count))") {
+        let picker = TrustedAuthorPicker(directory: names.value, trusted: trusted,
+                                         owner: boundary.signerNpub, agent: agentNpub, search: search)
+        DisclosureGroup("Trusted authors (\(trusted.count))") {
             Text("You · Always trusted").font(.headline)
             Text(boundary.signerNpub).font(.caption.monospaced()).textSelection(.enabled)
-            Text("Trusted people and agents can send instructions and assign tasks. Changes apply to new requests immediately.")
+            Text("Trusted people and agents can send instructions and assign tasks. Changes apply once the home Mac verifies your signature.")
             VStack(alignment: .leading, spacing: 8) {
                 if !picker.selected.isEmpty {
                     ComposerFlow {
@@ -999,7 +1011,7 @@ private struct MacTrustedAuthors: View {
                     }
                 }
             }
-            if binding.authorNonce == nil { Text("Restart the updated helper to change trusted authors.") }
+
         }
         .onAppear {
             let id = boundary.workspaceId, store = store

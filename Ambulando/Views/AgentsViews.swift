@@ -567,7 +567,9 @@ extension AgentsView {
                 }
             }.padding(.horizontal, 12)
             Form {
-                if let local = row.local, localLinked { MacLocalAgentDetail(agentId: local.id, tab: shown) }
+                if let local = row.local, localLinked, row.owned == nil {
+                    MacLocalAgentDetail(agentId: local.id, tab: shown, maintenance: true)
+                }
                 if shown == .overview {
                     if let local = row.local, !local.linked {
                         Section("On this Mac") {
@@ -585,8 +587,8 @@ extension AgentsView {
                 }
                 if shown == .activity { activities(value.activity.filter { $0.agentNpub == npub }, value, now) }
                 if shown == .access, let installed { workspaceAccess(installed) }
-                if let owned = row.owned, !localLinked {
-                    MacRemoteControls(entry: owned, tab: shown, roster: ui.accountAgents, scope: model.agentAccount)
+                if let owned = row.owned {
+                    MacAccountControls(entry: owned, tab: shown, roster: ui.accountAgents, scope: model.agentAccount)
                         .id(owned.snapshot.id)
                     if shown == .advanced {
                         Section("Home Mac") {
@@ -595,7 +597,14 @@ extension AgentsView {
                         }
                     }
                 }
-                if shown == .advanced && !localLinked, let npub { MacAgentKeyRow(npub: npub) }
+                if shown == .advanced, let npub {
+                    MacAgentKeyRow(npub: npub)
+                    if let local = row.local, localLinked, row.owned != nil {
+                        DisclosureGroup("Maintenance on this Mac") {
+                            MacLocalAgentDetail(agentId: local.id, tab: .advanced, maintenance: true)
+                        }
+                    }
+                }
             }.formStyle(.grouped).scrollContentBackground(.hidden)
         }
     }

@@ -20,6 +20,16 @@ public struct ManagementProfile: Sendable, Equatable {
     }
 
     public var controls = false
+    // Explicit wire discriminator prevents old expired edits from becoming actionable.
+    public var durable = false
+    public var supportsDurability: Bool {
+        guard status == "pending" else { return false }
+        if !controls { return true }
+        switch Action(rawValue: name) {
+        case .internet, .cli, .model, .ask, .folder, .defaultDirectory, .removeAuthor, .addAuthor: return true
+        default: return false
+        }
+    }
     public let target: Target
     public let revision: UInt64
     public let base, request, status: String
@@ -41,7 +51,7 @@ public struct ManagementProfile: Sendable, Equatable {
 
     public func content() throws -> String {
         let operation = controls ? (status == "pending" ? "control" : "runtime") : (status == "pending" ? "profile" : "snapshot")
-        let fields = [operation] + target.fields + [String(revision), base, request, status, name, displayName, about, instructions, picture]
+        let fields = [durable ? operation + "-config" : operation] + target.fields + [String(revision), base, request, status, name, displayName, about, instructions, picture]
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         return String(decoding: try encoder.encode(fields), as: UTF8.self)
@@ -51,7 +61,7 @@ public struct ManagementProfile: Sendable, Equatable {
         let operation = controls ? (snapshot ? "runtime" : "control") : (snapshot ? "snapshot" : "profile")
         guard content.utf8.count <= 48000, revision > 0,
               let f = try? JSONDecoder().decode([String].self, from: Data(content.utf8)),
-              f.count == 17, f[0] == operation,
+              f.count == 17, (f[0] == operation || f[0] == operation + "-config"),
               zip(f[1...7], target.fields).allSatisfy({ $0.0.utf8.elementsEqual($0.1.utf8) && !$0.1.isEmpty }),
               f[8] == String(revision), f[9].utf8.count == 64,
               f[9].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
@@ -70,6 +80,8 @@ public struct ManagementProfile: Sendable, Equatable {
         var result = Self(target: target, revision: revision, base: f[9], request: f[10], status: f[11],
                     name: f[12], displayName: f[13], about: f[14], instructions: f[15], picture: f[16])
         result.controls = controls
+        result.durable = f[0] != operation
+        guard !result.durable || result.supportsDurability else { throw Failure.invalid }
         if controls {
             guard result.picture.isEmpty else { throw Failure.invalid }
             if snapshot {

@@ -2327,11 +2327,11 @@ extension LocalAgentHostEngine {
             if let proof = command.event {
                 let now = Int64(Date().timeIntervalSince1970)
                 guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind,
-                      proof.tags == ManagementProfile.tags, proof.created_at <= now, proof.created_at >= now - 86400,
+                      proof.tags == ManagementProfile.tags, proof.created_at <= now,
                       proof.content.utf8.count <= 48000, NostrSerialization.verify(proof),
                       command.editRevision > (receipt.managementRevision ?? 0) else { throw invalid }
                 let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision, snapshot: false)
-                guard receipt.managementRequest != edit.request else { throw invalid }
+                guard edit.durable || proof.created_at >= now - 86400, receipt.managementRequest != edit.request else { throw invalid }
                 receipt.managementRevision = edit.revision
                 receipt.managementRequest = edit.request
                 if edit.base != version() {
@@ -2414,11 +2414,11 @@ extension LocalAgentHostEngine {
         if let proof = command.event {
             let now = Int64(Date().timeIntervalSince1970)
             guard proof.pubkey == receipt.owner, proof.kind == ManagementProfile.kind, proof.tags == ManagementProfile.tags,
-                  proof.created_at <= now, proof.created_at >= now - 180, proof.content.utf8.count <= 48000,
+                  proof.created_at <= now, proof.content.utf8.count <= 48000,
                   NostrSerialization.verify(proof) else { throw invalid }
             let edit = try ManagementProfile.parse(proof.content, target: target, revision: command.editRevision,
                                                    snapshot: false, controls: true)
-            guard let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
+            guard edit.durable || proof.created_at >= now - 180, let action = ManagementProfile.Action(rawValue: edit.name) else { throw invalid }
             let before = try project()
             let destination = edit.displayName
             let connected = before.workspaces?.contains(destination) == true
@@ -2523,9 +2523,13 @@ extension LocalAgentHostEngine {
             var current = binding
             guard current.trustedAuthors.first != argument, argument != identity.npub else { return false }
             if action == .addAuthor {
-                guard verifiedMember == argument, NostrKeys.isValidNpub(argument), argument == argument.lowercased(),
-                      !current.trustedAuthors.contains(argument) else { return false }
-                current.trustedAuthors.append(argument)
+                let keys = argument.components(separatedBy: ",")
+                guard verifiedMember == argument, edit.durable || keys.count == 1,
+                      Set(keys).count == keys.count, keys.allSatisfy({
+                          NostrKeys.isValidNpub($0) && $0 == $0.lowercased() &&
+                          $0 != identity.npub && !current.trustedAuthors.contains($0)
+                      }) else { return false }
+                current.trustedAuthors.append(contentsOf: keys)
             } else {
                 guard current.trustedAuthors.dropFirst().contains(argument) else { return false }
                 current.trustedAuthors.removeAll { $0 == argument }
