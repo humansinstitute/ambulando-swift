@@ -5,13 +5,14 @@ import RoutineStorage
     public enum Check: Sendable { case binding, assignment }
     public let check: Check
     public let status: Int
+    var deviceAdvice: String? = nil
 
     public var errorDescription: String? {
       let name = check == .binding ? "the assigned device" : "the current assignment"
       let advice: String
       switch status {
       case 401: advice = "Check your sign-in."
-      case 404: advice = check == .binding ? "Check device enrolment and channel access for both you and the device." : "Check channel access and the current version."
+      case 404: advice = check == .binding ? (deviceAdvice ?? "Ask a manager to verify enrolment in Devices and channel read access for your account and the device’s groups.") : "Check channel access and the current version."
       case 403 where check == .binding:
         advice = "Check channel access for your account and the assigned device in Devices."
       case 403: advice = "Check your access to the Routine’s channel."
@@ -568,7 +569,7 @@ import RoutineStorage
             // Only read-only launch checks can guarantee that dispatch has not occurred.
             if fields["action"]?.text != "assign" {
               switch fields["action"]?.text {
-              case "binding": throw RoutinePreflightError(check: .binding, status: response.status)
+              case "binding": throw await bindingFailure(id: device, status: response.status)
               case "inspect": throw RoutinePreflightError(check: .assignment, status: response.status)
               default: break
               }
@@ -1135,18 +1136,46 @@ import RoutineStorage
     public func assignmentDevice(_ proposal: RoutineProposal) async throws -> CoreJSON {
       guard proposal.scope == boundary.id, proposal.isCurrent, let id = proposal.payload["assigned_device_id"]?.text
       else { throw FreshCoreError("edition_changed") }
+      return try await verifyRoutineDevice(id: id, channel: proposal.channel)
+    }
+
+    // Only the binding endpoint can authorize a device for this channel.
+    // A manager's directory can explain a denial but can never override it.
+    private func bindingFailure(id: String, status: Int) async -> RoutinePreflightError {
+      var failure = RoutinePreflightError(check: .binding, status: status)
+      guard status == 404, !Task.isCancelled,
+        let body = try? CoreJSON.object(["intent": .object(["action": .string("list")])]).canonicalData(),
+        let response = try? await routinePost(body, devices: true), response.status == 200,
+        let rows = try? CoreJSON.parse(response.body)["devices"]?.values,
+        let devices = try? rows.map(WorkspaceRoutineDevice.init),
+        Set(devices.map(\.id)).count == devices.count else { return failure }
+      guard let device = devices.first(where: { $0.id == id }) else {
+        failure.deviceAdvice = "This binding is absent from the workspace device list. Check the channel or select an enrolled Mac in Edit Routine."
+        return failure
+      }
+      if device.revoked {
+        failure.deviceAdvice = "The selected device was revoked. Select an active Mac in Edit Routine."
+      } else if device.groups.isEmpty {
+        failure.deviceAdvice = "The selected Mac has no groups. In Devices, add it to a group with read and write access to the Routine’s channel."
+      } else {
+        failure.deviceAdvice = "The device is enrolled. Check read access to this channel for your account and the device’s groups, then verify workspace device support."
+      }
+      return failure
+    }
+
+    public func verifyRoutineDevice(id: String, channel: String) async throws -> CoreJSON {
       let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)
       return try await client.withTypedScope {
         try await verifyRoutines(tables)
         let body = try CoreJSON.object(["intent": .object(["action": .string("binding"),
-          "binding_id": .string(id), "channel_id": .string(proposal.channel)])]).canonicalData()
+          "binding_id": .string(id), "channel_id": .string(channel)])]).canonicalData()
         let response = try await routinePost(body)
-        guard response.status == 200 else { throw RoutinePreflightError(check: .binding, status: response.status) }
+        guard response.status == 200 else { throw await bindingFailure(id: id, status: response.status) }
         let binding = try CoreJSON.parse(response.body)
         guard binding["binding_id"]?.text == id, binding["action"]?.text == "enroll",
-          binding["channel_id"]?.text == proposal.channel,
+          binding["channel_id"]?.text == channel,
           ["nostr-v1", "p256-sha256-v2"].contains(binding["device_suite"]?.text ?? "")
         else { throw FreshCoreError("binding_mismatch") }
         return binding

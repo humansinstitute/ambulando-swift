@@ -566,7 +566,7 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(launch["decision"], server.assigned?["decision_id"])
             XCTAssertEqual(launch["grant"]?.text, edition.version)
         }
-        for (action, status) in [("binding", 403), ("inspect", 503)] {
+        for (action, status) in [("binding", 404), ("binding", 403), ("inspect", 503)] {
             server.actions = []
             server.rejection = (action, status)
             do {
@@ -577,6 +577,9 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(error.status, status)
                 XCTAssertTrue(error.localizedDescription.contains("Run did not start"))
                 XCTAssertTrue(error.localizedDescription.contains("HTTP \(status)"))
+                if status == 404 {
+                    XCTAssertTrue(error.localizedDescription.contains("absent from the workspace device list"))
+                }
                 XCTAssertFalse(error.localizedDescription.contains("private server detail"))
             }
             XCTAssertEqual(server.actions, action == "binding" ? ["binding"] : ["binding", "inspect"])
