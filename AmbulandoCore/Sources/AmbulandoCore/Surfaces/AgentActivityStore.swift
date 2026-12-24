@@ -199,6 +199,24 @@ extension StoreReader {
         return rows
     }
 
+    /// A reply can predate the live strip. Match immutable identities, never relative message position.
+    public func sessionActivities(workspaceId: String, threadId: String, channel: String, agent: String,
+                                  turn: String?, row: String?) throws -> [AgentActivityRecord] {
+        guard turn != nil || row != nil else { return [] }
+        let query = try db.prepare("""
+        SELECT raw FROM agent_activities WHERE workspace_id = ? AND thread_id = ? AND channel_id = ? AND agent_npub = ?
+        """)
+        try query.bind([.text(workspaceId), .text(threadId), .text(channel), .text(agent)])
+        var matches: [AgentActivityRecord] = []
+        while try query.step() {
+            guard let item = try? AgentActivityRecord(raw: query.blob(0)), item.turnId == turn,
+                  row == nil || item.id == row else { continue }
+            matches.append(item)
+            if matches.count > 1 { break }
+        }
+        return matches
+    }
+
     /// The newest `perActivity` public entries of each lifecycle, in producer order.
     public func agentCommentary(workspaceId: String, activityRowIds: [String], perActivity: Int = TowerAPI.agentCommentaryPage) throws -> [String: [AgentCommentaryEntry]] {
         var out: [String: [AgentCommentaryEntry]] = [:]

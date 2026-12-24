@@ -82,6 +82,11 @@ final class AgentActivityUITests: XCTestCase {
     func testSessionFollowsLiveUpdatesAndReopensFromCompletedCard() {
         let app = openReview(["-AmbulandoFixtureAgentActivity"])
         XCTAssertTrue(line(app, "Reading the conversation").waitForExistence(timeout: 25))
+        let disclosure = app.buttons["thread.activity.disclosure"]
+        disclosure.tap()
+        XCTAssertFalse(line(app, "Reading the conversation").exists)
+        disclosure.tap()
+        XCTAssertTrue(line(app, "Reading the conversation").waitForExistence(timeout: 3))
         headerLabel(app, containing: "Working").tap()
         XCTAssertTrue(app.staticTexts["Agent session"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Checking the outbox retry states"].waitForExistence(timeout: 20))

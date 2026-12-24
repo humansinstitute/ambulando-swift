@@ -21,7 +21,7 @@ struct MessageCell: View, Equatable {
         #else
         guard lhs.people == rhs.people else { return false }
         #endif
-        return lhs.message == rhs.message && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras
+        return lhs.sessionLink == rhs.sessionLink && lhs.message == rhs.message && lhs.workspace == rhs.workspace && lhs.extras == rhs.extras
             && lhs.effectiveThreadId == rhs.effectiveThreadId && lhs.route == rhs.route && lhs.replyCount == rhs.replyCount && lhs.lastReplyAt == rhs.lastReplyAt && lhs.threadTitle == rhs.threadTitle
     }
 
@@ -41,6 +41,8 @@ struct MessageCell: View, Equatable {
     var directoryViewer: String? = nil
     #endif
     @Environment(\.editChatMessage) private var editChatMessage
+    var sessionLink: AgentSessionLink? = nil
+    var inspectSession: Binding<AgentSessionLink?>? = nil
     @State private var confirmDelete = false
     @State private var gettingItDone = false
     @State private var linkedRun: RoutineRunLink?
@@ -160,6 +162,9 @@ struct MessageCell: View, Equatable {
 
     /// The message's actions, shared by the visible ⋮ menu and the long-press / right-click menu.
     @ViewBuilder private var actions: some View {
+        if let sessionLink, let inspectSession {
+            Button("View session", systemImage: "clock.arrow.circlepath") { inspectSession.wrappedValue = sessionLink }
+        }
         if let link = routineLink {
             Button("See Run", systemImage: "clock") { linkedRun = link }
             Button("Edit Routine", systemImage: "pencil") { RoutineMessageActions.open(link, model: model, edit: true) }

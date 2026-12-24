@@ -580,9 +580,9 @@ struct ThreadView: View {
                         #if os(macOS)
                         MessageCell(message: message, people: snapshot.value.people, workspace: workspace,
                                     extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId,
-                                    directoryViewer: model.identity.npub).equatable()
+                                    directoryViewer: model.identity.npub, sessionLink: snapshot.value.sessions[message.id], inspectSession: $session).equatable()
                         #else
-                        MessageCell(message: message, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId).equatable()
+                        MessageCell(message: message, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId, sessionLink: snapshot.value.sessions[message.id], inspectSession: $session).equatable()
                         #endif
                         if let key = snapshot.value.sessions[message.id] {
                             Button("View session", systemImage: "clock.arrow.circlepath") { session = key }

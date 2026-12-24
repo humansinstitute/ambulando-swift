@@ -138,41 +138,47 @@ private struct ThreadActivityCard: View {
     let item: ThreadActivitySnapshot.Item
     let now: Date
     let inspect: () -> Void
-    @State private var expanded = false
-    /// Lines shown before "Show all" while live; a stopped or finished turn starts collapsed.
-    static let collapsedLines = 3
+    @State private var expanded: Bool?
 
     var body: some View {
         let phase = AgentLiveness.phase(item.record, now: now)
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: inspect) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if phase == .working {
-                        ProgressView().controlSize(.mini).accessibilityHidden(true)
-                    } else {
-                        Image(systemName: icon(phase)).font(.amb(.caption)).foregroundStyle(tint(phase)).accessibilityHidden(true)
-                    }
-                    Text(item.agent).font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
-                    Text(status(phase)).font(.amb(.caption)).foregroundStyle(tint(phase)).lineLimit(1)
-                        .accessibilityIdentifier("thread.activity.status")
-                    Spacer(minLength: 0)
-                    Label("View session", systemImage: "chevron.right").font(.amb(.caption))
+            HStack(spacing: 6) {
+                Button {
+                    expanded = !open(phase)
+                } label: {
+                    Image(systemName: open(phase) ? "chevron.down" : "chevron.right")
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityLabel(open(phase) ? "Collapse updates" : "Expand updates")
+                .accessibilityIdentifier("thread.activity.disclosure")
+                Button(action: inspect) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if phase == .working {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        } else {
+                            Image(systemName: icon(phase)).font(.amb(.caption)).foregroundStyle(tint(phase)).accessibilityHidden(true)
+                        }
+                        Text(item.agent).font(.amb(.caption).weight(.semibold)).foregroundStyle(Amb.foreground).lineLimit(1)
+                        Text(status(phase)).font(.amb(.caption)).foregroundStyle(tint(phase)).lineLimit(1)
+                            .accessibilityIdentifier("thread.activity.status")
+                        Spacer(minLength: 0)
+                        Label("View session", systemImage: "arrow.up.right.square").lineLimit(1).font(.amb(.caption))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("thread.activity.header")
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("thread.activity.header")
-            if !item.commentary.isEmpty && (!phase.isLive || item.commentary.count > Self.collapsedLines) {
-                Button(expanded ? "Show less" : "Show updates") { expanded.toggle() }.font(.amb(.caption))
-            }
-            if open(phase) || (phase.isLive && !item.commentary.isEmpty) {
-                let lines = open(phase) ? Array(item.commentary.reversed()) : Array(item.commentary.suffix(Self.collapsedLines))
+            if open(phase) {
+                let lines = expanded == true ? item.commentary : Array(item.commentary.suffix(3))
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(lines) { entry in
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(entry.text).font(.amb(.caption)).foregroundStyle(phase.isLive ? Amb.foreground : Amb.mutedForeground)
-                                .lineLimit(open(phase) ? nil : 2).multilineTextAlignment(.leading).textSelection(.enabled)
+                                .lineLimit(nil).multilineTextAlignment(.leading).textSelection(.enabled)
                             Spacer(minLength: 4)
                             Text(ChatTime.label(entry.createdAt)).font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
                         }
@@ -190,7 +196,7 @@ private struct ThreadActivityCard: View {
         .accessibilityIdentifier("thread.activity")
     }
 
-    private func open(_ phase: AgentActivityPhase) -> Bool { expanded }
+    private func open(_ phase: AgentActivityPhase) -> Bool { expanded ?? phase.isLive }
 
     private func status(_ phase: AgentActivityPhase) -> String {
         switch phase {
@@ -289,9 +295,15 @@ struct AgentSessionSheet: View {
                             Text(status(record, now: ServerClock.shared.now(origin: origin))).font(.subheadline.bold())
                         }
                         if let prompt = history.value.prompt { entry("Request", prompt.createdAt, prompt.body) }
-                        ForEach(history.value.lines) { line in entry("Update", line.createdAt, line.text) }
-                        if history.value.lines.isEmpty, let text = record.latestText {
-                            entry("Update", record.updatedAt, text)
+                        ForEach(history.value.lines) { line in
+                            let text = details(line.label, line.summary, line.body)
+                            entry(isTool(text) ? "Tool call" : "Update", line.createdAt, text)
+                        }
+                        let snapshot = details(record.label, record.summary, record.body)
+                        if !snapshot.isEmpty && !history.value.lines.contains(where: {
+                            details($0.label, $0.summary, $0.body) == snapshot
+                        }) {
+                            entry(isTool(snapshot) ? "Tool call" : "Latest", record.updatedAt, snapshot)
                         }
                     } else if history.loaded {
                         Text("No activity saved for this session.")
@@ -309,7 +321,7 @@ struct AgentSessionSheet: View {
         }
         .padding()
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 540)
+        .frame(minWidth: 590, idealWidth: 900, minHeight: 460, idealHeight: 720)
         #endif
         .task(id: key.id) {
             guard let thread = target.threadId else { return }
@@ -317,7 +329,7 @@ struct AgentSessionSheet: View {
             history.start(store: store, keepingValue: false, matches: {
                 ($0.workspaceId == w || $0.workspaceId == nil) && [.agents, .messages].contains($0.table)
             }) {
-                let matches = try await store.reader.threadAgentActivities(workspaceId: w, threadId: thread, limit: 50).filter {
+                let matches = try await store.reader.sessionActivities(workspaceId: w, threadId: thread, channel: channel, agent: key.agent, turn: key.turn, row: key.row).filter {
                     $0.channelId == channel && $0.agentNpub == key.agent && $0.turnId == key.turn && (key.row == nil || key.row == $0.id)
                 }
                 guard matches.count == 1, let record = matches.first else { return History() }
@@ -331,10 +343,26 @@ struct AgentSessionSheet: View {
         }
     }
 
+    private func details(_ fields: String?...) -> String {
+        var seen = Set<String>()
+        return fields.compactMap { $0 }.filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: "\n")
+    }
+
+    private func isTool(_ text: String) -> Bool {
+        let value = text.lowercased()
+        return ["tool:", "tool call", "tool_call", "running command", "using tool"].contains { value.hasPrefix($0) }
+    }
+
     private func entry(_ title: String, _ time: String, _ body: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(title) · \(ChatTime.label(time))").font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: body)
+            Text(verbatim: body).font(title == "Tool call" ? .system(.body, design: .monospaced) : .body)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Amb.muted.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(alignment: .leading) {
+            Capsule().fill(title == "Tool call" ? Color.orange : Color.accentColor).frame(width: 3)
         }
     }
 
