@@ -349,8 +349,12 @@ struct AgentSessionSheet: View {
     }
 
     private func isTool(_ text: String) -> Bool {
-        let value = text.lowercased()
-        return ["tool:", "tool call", "tool_call", "running command", "using tool"].contains { value.hasPrefix($0) }
+        let tools = ["Read file", "Write file", "Edit file", "Search files", "Run command",
+                     "Fetch web page", "Search the web", "Check workspace", "Tool"]
+        return text.split(separator: "\n").contains { line in
+            let parts = String(line).components(separatedBy: " · ")
+            return parts.count == 2 && tools.contains(parts[0]) && ["started", "completed", "failed"].contains(parts[1])
+        }
     }
 
     private func entry(_ title: String, _ time: String, _ body: String) -> some View {
