@@ -320,6 +320,12 @@ final class RoutineEngineTests: XCTestCase, @unchecked Sendable {
             }
         }
         try RoutineLaunch.requireActive("active")
+        for state in ["active", "paused"] {
+            try RoutineLaunch.requireActive(state, queuedManual: true)
+        }
+        for state in ["archived", "", "unknown"] {
+            XCTAssertThrowsError(try RoutineLaunch.requireActive(state, queuedManual: true))
+        }
         for state in ["paused", "archived", ""] {
             XCTAssertThrowsError(try RoutineLaunch.requireActive(state))
         }

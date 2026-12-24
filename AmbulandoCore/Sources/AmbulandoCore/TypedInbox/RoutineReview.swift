@@ -529,7 +529,7 @@ import RoutineStorage
       else { throw FreshCoreError("routine_write_unconfirmed") }
     }
 
-    public func routineExecution(_ proposal: RoutineProposal, assigning: Bool,
+    public func routineExecution(_ proposal: RoutineProposal, assigning: Bool, queuedManual: Bool = false,
       recoverUnassigned: Bool = false, freshSchedule: Bool = false, previewAssignment: Bool = false, replacing previous: String? = nil,
       prepareLocal: (@Sendable (CoreJSON) async throws -> Void)? = nil,
       validate: @escaping RoutineLibrary.Validator) async throws -> CoreJSON {
@@ -543,8 +543,13 @@ import RoutineStorage
           $0["id"]?.text == proposal.version
         })?["created_by_actor_id"]?.text
       else { throw FreshCoreError("edition_changed") }
-      if parent["state"]?.text == "paused" { throw FreshCoreError("routine_paused") }
-      guard parent["state"]?.text == "active" else { throw FreshCoreError("edition_changed") }
+      switch parent["state"]?.text {
+      case "active": break
+      case "paused":
+        guard queuedManual, !assigning, !freshSchedule, !recoverUnassigned, !previewAssignment
+        else { throw FreshCoreError("routine_paused") }
+      default: throw FreshCoreError("edition_changed")
+      }
       let client = TowerClient(origin: try TowerOrigin(boundary.origin), transport: transport, signer: signer)
       let tables = TypedInboxTables(client: client, workspaceId: boundary.workspaceId,
         appNpub: boundary.appNpub, profileVersion: 6, allowed: RoutineLibrary.names)

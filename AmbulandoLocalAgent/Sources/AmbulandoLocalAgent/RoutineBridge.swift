@@ -74,8 +74,8 @@ public struct RoutineLaunch: Codable, Sendable {
         return verified
     }
 
-    static func requireActive(_ state: String) throws {
-        guard state == "active" else { throw ScheduleRecovery.paused }
+    static func requireActive(_ state: String, queuedManual: Bool = false) throws {
+        guard state == "active" || (state == "paused" && queuedManual) else { throw ScheduleRecovery.paused }
     }
 
     func validate() throws -> RoutinePlan {
@@ -412,14 +412,14 @@ extension LocalAgentRegistry {
                              ledger: RoutineLedger) async throws -> (ManualRoutine, RoutineLedger) {
         let scope = request.scope
         do {
-            // Workspace pause/resume (from any client) governs host schedules. Only an
-            // authoritative "active" row lets any occurrence start.
+            // Only a validated manual request can run while schedules are paused.
+            // The ledger checks the exact occurrence and inputs before starting.
             let state = try await engine.nstackClient.routineRecordState(scope, binding: binding, device: device, current: current)
             if state == "archived", request.trigger == "schedule" {
                 let key = try HostSchedule(request: request, cursor: Date()).key
                 try retireSchedule(key: key, scope: scope, state: state)
             }
-            try RoutineLaunch.requireActive(state)
+            try RoutineLaunch.requireActive(state, queuedManual: ledger.requestedOccurrence != nil)
         }
         let stepStore = RoutineDataStore(client: engine.nstackClient, binding: binding, scope: scope, current: current) { run in
             guard case .started(_, let occurrence) = try await ledger.startForRun(run), occurrence == run

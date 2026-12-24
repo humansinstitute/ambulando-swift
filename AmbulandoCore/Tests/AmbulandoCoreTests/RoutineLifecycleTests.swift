@@ -486,6 +486,10 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             XCTFail("paused routine launched")
         } catch let error as FreshCoreError { XCTAssertEqual(error.code, "routine_paused") }
 
+        server.legacyServer = false
+        _ = try await runtime.routineExecution(edition, assigning: false, queuedManual: true, validate: validate)
+        XCTAssertEqual(server.state, "paused")
+        XCTAssertEqual(server.head, previous)
         // The editor was open when a different device archived the parent.
         let draft = try XCTUnwrap(library.definitions[edition.version])
         server.state = "archived"

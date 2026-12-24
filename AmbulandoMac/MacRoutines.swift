@@ -2563,7 +2563,8 @@ enum MacRoutineExecution {
     guard target.isCurrent, model.isUnlocked, let runtime = target.typed,
       let service = target.entry.connection.towerNpub, proposal.isCurrent
     else { throw FreshCoreError("workspace_unavailable") }
-    let record = try await runtime.routineExecution(proposal, assigning: assigning, freshSchedule: scheduleKey != nil, replacing: previous,
+    let record = try await runtime.routineExecution(proposal, assigning: assigning,
+      queuedManual: queued != nil && trigger == "manual", freshSchedule: scheduleKey != nil, replacing: previous,
       prepareLocal: scheduleKey != nil ? localCheck(target, model) : (testRun ? localCheck(target, model, allowRequest: true) : nil), validate: validator)
     if assigning { await MacRemoteAgentEditorConsent.afterAssign(proposal, target: target); return Data() }
     guard let binding = record["binding"] else { throw FreshCoreError("binding_mismatch") }
