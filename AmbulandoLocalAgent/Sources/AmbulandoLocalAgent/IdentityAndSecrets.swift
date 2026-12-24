@@ -242,7 +242,7 @@ public struct AgentSigningPolicy: Sendable {
         let sub = String(rest[slash...])
         let allowed: Bool =
             (method == "GET" && (sub == "/me" || sub == "/members")) ||
-            (allowsAgentSourceReads && method == "GET" && (sub == "/sync-encryption" ||
+            (allowsAgentSourceReads && method == "GET" && (sub == "/sync-encryption" || sub == "/agent-activities" ||
              (sub.hasPrefix("/messages/") && isLowercaseUUID(String(sub.dropFirst("/messages/".count)))))) ||
             sub.hasPrefix("/agent-notifications") ||
             sub.hasPrefix("/channels/") ||

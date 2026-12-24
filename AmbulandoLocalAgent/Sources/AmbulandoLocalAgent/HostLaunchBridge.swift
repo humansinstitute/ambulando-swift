@@ -134,6 +134,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
 
     private let lock = NSLock()
     private var sessions: [String: Session] = [:]
+    private weak var reviewRegistry: LocalAgentRegistry?
     private var store: LocalAgentSecretStore?
     private var listener: Int32 = -1
     public private(set) var socketPath: String?
@@ -182,7 +183,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
     }
 
     /// Opens the listening socket. `store` is the helper vault holding the routine installation key.
-    public func listen(directory: URL = HostLaunchBridge.defaultDirectory(), store: LocalAgentSecretStore) throws {
+    public func listen(directory: URL = HostLaunchBridge.defaultDirectory(), store: LocalAgentSecretStore, registry: LocalAgentRegistry? = nil) throws {
         let dir = directory.path
         if mkdir(dir, 0o700) != 0 && errno != EEXIST { throw LocalAgentError.message("Host bridge directory unavailable.") }
         var info = stat()
@@ -195,6 +196,7 @@ public final class HostLaunchBridge: @unchecked Sendable {
         if listener >= 0 { Darwin.close(listener) }
         listener = fd
         self.store = store
+        reviewRegistry = registry
         socketPath = directory.appendingPathComponent("bridge.sock").path
         lock.unlock()
         let thread = Thread { [weak self] in self?.acceptLoop(fd) }
@@ -344,6 +346,27 @@ public final class HostLaunchBridge: @unchecked Sendable {
                 return Self.failure("publish_unconfirmed", "Publication unconfirmed.")
             }
             return ["v": Self.version, "ok": true, "result": ["event_id": event.id, "relays": reply.relays.sorted()] as [String: Any]]
+        case "session_review":
+            guard Set(request.keys) == ["v", "session", "op", "message_id"],
+                  let id = request["message_id"] as? String, isLowercaseUUID(id),
+                  session.noteSigner != nil, session.context.job_kind == "chat",
+                  let registry = lock.withLock({ reviewRegistry }) else {
+                return Self.failure("operation_denied", "Session unavailable.")
+            }
+            let reply = StepReply()
+            let key = SHA256Hex.of(token)
+            let task = Task.detached {
+                defer { reply.done.signal() }
+                reply.data = try? await registry.reviewSession(session, message: id)
+            }
+            guard reply.done.wait(timeout: .now() + 12) == .success,
+                  lock.withLock({ sessions[key] === session }), session.authorized(),
+                  let bytes = reply.data, bytes.count < Self.maxFrame - 1024,
+                  let result = try? JSONSerialization.jsonObject(with: bytes) else {
+                task.cancel()
+                return Self.failure("operation_denied", "Session unavailable.")
+            }
+            return ["v": Self.version, "ok": true, "result": result]
         case "hello":
             return hello(session, store: store)
         case "doc_update", "content_create":
@@ -391,6 +414,11 @@ public final class HostLaunchBridge: @unchecked Sendable {
         var response: [String: Any] = ["v": Self.version, "ok": true,
                                        "agent": ["id": session.agentId, "npub": session.agentNpub],
                                        "operations": Self.operations + (session.noteSigner == nil ? [] : ["nostr_publish", "doc_update", "content_create"]) + (session.sign?.stepExchange == nil ? [] : ["routine_step_data"]), "expires_at": NSNull()]
+        if session.context.job_kind == "chat", session.noteSigner != nil,
+           lock.withLock({ reviewRegistry != nil }), var ops = response["operations"] as? [String] {
+            ops.append("session_review")
+            response["operations"] = ops
+        }
         if let data = try? JSONEncoder().encode(session.context),
            let context = try? JSONSerialization.jsonObject(with: data) {
             response["context"] = context

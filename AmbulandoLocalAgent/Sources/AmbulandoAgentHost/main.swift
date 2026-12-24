@@ -97,7 +97,7 @@ struct AmbulandoAgentHostMain {
             do { try await registry.listenForRoutines() }
             catch { fputs("AmbulandoAgentHost: Routine listener unavailable. Check application support permissions and reopen Ambulando.\n", stderr) }
             // Helper-launched CLI jobs reach this agent's signer only through per-job bridge sessions.
-            do { try HostLaunchBridge.shared.listen(store: secretStore) }
+            do { try HostLaunchBridge.shared.listen(store: secretStore, registry: registry) }
             catch { fputs("AmbulandoAgentHost: CLI host bridge unavailable\n", stderr) }
             let ipcServer = try HostControlServer(registry: registry, descriptorURL: descriptorURL)
             let descriptor = try await ipcServer.start()
