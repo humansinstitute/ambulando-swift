@@ -418,7 +418,15 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
             }
             XCTFail("Owner alone cannot claim for another installation")
         } catch let error as FreshCoreError { XCTAssertEqual(error.code, "binding_mismatch") }
+        try await runtime.rejectDeclaration(request, reason: .paused, sign: sign)
+        let rejected = try await runtime.manualRunHistory()
+        XCTAssertEqual(rejected.first?["state"]?.text, "rejected_paused")
+        let afterRejection = try await runtime.pendingDeclarations(fingerprint: fingerprint)
+        XCTAssertTrue(afterRejection.isEmpty)
+        do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Rejected request replay") } catch {}
+        server.manual = original
         try await runtime.claimDeclaration(request, sign: sign)
+        do { try await runtime.rejectDeclaration(request, reason: .changed, sign: sign); XCTFail("Claim overwritten") } catch {}
         let remaining = try await runtime.pendingDeclarations(fingerprint: fingerprint)
         XCTAssertTrue(remaining.isEmpty)
         do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Duplicate claim") } catch {}

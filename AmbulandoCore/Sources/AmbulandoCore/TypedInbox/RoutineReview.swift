@@ -744,7 +744,7 @@ import RoutineStorage
       let legacyAnswer = fields.removeValue(forKey: "answer")
       let answer = fields.removeValue(forKey: "sealed_answer")
       let request = CoreJSON.object(fields)
-      guard let proof, let state = outcome?.text, ["claimed", "completed", "unconfirmed"].contains(state),
+      guard let proof, let state = outcome?.text, ["claimed", "completed", "unconfirmed"].contains(state) || ManualRejection(rawValue: state) != nil,
         let event = try? JSONDecoder().decode(NostrEvent.self, from: proof.canonicalData()),
         event.kind == 27236, event.tags.isEmpty, let bytes = Data(hex: event.pubkey), bytes.count == 32,
         SHA256Hex.of(bytes) == request["fingerprint"]?.text,
@@ -788,14 +788,37 @@ import RoutineStorage
       }
     }
 
-    @discardableResult
-    public func claimDeclaration(_ request: CoreJSON, sign: ReceiptSigner) async throws -> CoreJSON {
+    public enum ManualRejection: String, Sendable {
+      case changed = "rejected_changed"
+      case paused = "rejected_paused"
+      case invalid = "rejected_invalid"
+
+      public var explanation: String {
+        switch self {
+        case .changed: return "The Routine version, assignment or channel changed."
+        case .paused: return "The Routine was paused."
+        case .invalid: return "The signed run settings were invalid."
+        }
+      }
+    }
+
+    public func rejectDeclaration(_ request: CoreJSON, reason: ManualRejection, sign: ReceiptSigner) async throws {
+      let upgraded = try await protectedRequest(request)
+      try await transitionManual(upgraded, previous: request, from: "queued", to: reason.rawValue, sign: sign)
+    }
+
+    private func protectedRequest(_ request: CoreJSON) async throws -> CoreJSON {
       // Upgrade signed requests from pre-encryption builds without reposting their clear inputs.
       guard var fields = request.fields else { throw FreshCoreError("invalid_pending_runs") }
       if let inputs = fields.removeValue(forKey: "inputs") {
         fields["sealed_inputs"] = .string(try await sealManual(inputs.canonicalData()))
       }
-      let upgraded = CoreJSON.object(fields)
+      return CoreJSON.object(fields)
+    }
+
+    @discardableResult
+    public func claimDeclaration(_ request: CoreJSON, sign: ReceiptSigner) async throws -> CoreJSON {
+      let upgraded = try await protectedRequest(request)
       try await transitionManual(upgraded, previous: request, from: "queued", to: "claimed", sign: sign)
       return upgraded
     }
