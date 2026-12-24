@@ -1090,6 +1090,8 @@ private struct RoutineBrowser: View {
       Text(verbatim: data.proposals[entry.version]?.payload.label("name") ?? entry.subject).font(.headline)
       if let answer = item["answer"]?.text {
         Text(verbatim: answer).textSelection(.enabled)
+      } else if item["state"]?.text == "completed" {
+        Text("Completed on the assigned Mac.")
       } else {
         Text(entry.active ? "Waiting for the assigned Mac." : "The assigned Mac claimed this run. No confirmed result yet.")
       }
@@ -2542,7 +2544,7 @@ enum MacRoutineExecution {
           guard shouldRun,
                 let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
                 proposal.channel == row.label("channel_id"), proposal.payload["routine_id"] == row["subject_id"],
-                let inputs = try? row["inputs"]?.canonicalData(), let occurrence = row["occurrence_id"]?.text,
+                let inputs = try? await resolved.typed.manualInputs(row), let occurrence = row["occurrence_id"]?.text,
                 UUID(uuidString: occurrence) != nil, let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
           else { continue }
           _ = try? await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
@@ -2665,14 +2667,14 @@ enum MacRoutineExecution {
     }
     if record["owner_manual"] == .bool(true) {
       guard let queued else { return try await AgentRoutineSetup.executeOwnerManual(request) }
-      try await runtime.claimDeclaration(queued)
+      let claimed = try await runtime.claimDeclaration(queued, sign: AgentRoutineSetup.manualReceipt)
       let result: Data
       do { result = try await AgentRoutineSetup.executeOwnerManual(request) }
       catch {
-        try? await runtime.finishDeclaration(queued, result: nil)
+        try? await runtime.finishDeclaration(claimed, result: nil, sign: AgentRoutineSetup.manualReceipt)
         throw error
       }
-      try await runtime.finishDeclaration(queued, result: result)
+      try await runtime.finishDeclaration(claimed, result: result, sign: AgentRoutineSetup.manualReceipt)
       return result
     }
     if legacy { return try await RoutineSetup.execute(request) }

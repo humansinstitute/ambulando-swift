@@ -59,6 +59,7 @@ actor LocalRoutineDriver: ManualRoutineDriver {
     private var head: RoutineAuthority.Head?
     private var answer: (String, String)?
     private var claimed = Set<String>()
+    private let ownerManual: Bool
     private var posting = false
     private var openSteps = Set<String>()
 
@@ -71,6 +72,7 @@ actor LocalRoutineDriver: ManualRoutineDriver {
                   $0.functionSource == nil && $0.action == nil && $0.extraConfig?["for_each"] == nil
                   && $0.expectedData == nil
               }) else { throw RoutineError.unsupportedAuthority }
+        self.ownerManual = launch.scope.decision == launch.scope.routine
         self.declaration = declaration
         self.delivery = try RoutineDelivery(launch, plan: declaration.plan)
         self.consent = consent
@@ -86,9 +88,10 @@ actor LocalRoutineDriver: ManualRoutineDriver {
         var record: RoutineObject = ["run_id": run, "state": state, "routine_id": declaration.plan.routine,
             "version_id": declaration.plan.version, "version_no": declaration.plan.number,
             "timestamp_ms": Int64(Date().timeIntervalSince1970 * 1000)]
-        record["error"] = error
+        record["error"] = ownerManual ? nil : error
         record["step_key"] = step
         record["message_id"] = receipt
+        if ownerManual { return Data(try routineJSON(record).utf8) }
         if let inputs { record["inputs"] = try JSONSerialization.jsonObject(with: inputs) }
         if let outputs { record["outputs"] = try JSONSerialization.jsonObject(with: outputs) }
         return Data(try routineJSON(record).utf8)

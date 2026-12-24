@@ -95,6 +95,7 @@ struct RoutineFrame: Codable {
     var deleteAnswerOccurrence: String?
     var retryBoundary: [String]?
     var retryOccurrence: String?
+    var manualReceipt: String?
     var ownerManual: RoutineLaunch?
     var freshSchedule: RoutineLaunch?
     var scheduleKey: String?
@@ -222,6 +223,9 @@ extension LocalAgentRegistry {
                 }
                 try await retryDelivery(item)
                 return Data([1])
+            }
+            if let content = frame.manualReceipt {
+                return try RoutineMachine(store: secretStore).manualReceipt(content)
             }
             if let launch = frame.ownerManual {
                 let machine = try RoutineMachine(store: secretStore)
@@ -612,6 +616,10 @@ public enum AgentRoutineSetup {
         let result = try await exchange(.init(scheduleKey: key, enable: enable, request: request))
         guard result.count == 1, let state = result.first, state <= 5 else { throw RoutineError.writeUnconfirmed }
         return state != 0
+    }
+
+    public static func manualReceipt(_ content: String) async throws -> Data {
+        try await exchange(.init(manualReceipt: content))
     }
 
     public static func executeOwnerManual(_ request: RoutineLaunch) async throws -> Data {

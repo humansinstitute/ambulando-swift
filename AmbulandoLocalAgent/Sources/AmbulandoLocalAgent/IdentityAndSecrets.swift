@@ -747,6 +747,13 @@ struct RoutineMachine: InstallationProver, Sendable {
         throw RoutineError.unsupportedAuthority
     }
 
+    func manualReceipt(_ content: String) throws -> Data {
+        guard content.hasPrefix("ambulando.manual.v1/"), content.utf8.count < 128 else {
+            throw RoutineError.unsupportedAuthority
+        }
+        return try JSONEncoder().encode(identity.signMachineProof(content, timestamp: Int64(Date().timeIntervalSince1970)))
+    }
+
     func proof(service: String, workspace: String, app: String, signer: String,
                intent: [String: String], timestamp: Int64) throws -> RoutineObject {
         guard ["enroll", "claim", "complete"].contains(intent["action"]),

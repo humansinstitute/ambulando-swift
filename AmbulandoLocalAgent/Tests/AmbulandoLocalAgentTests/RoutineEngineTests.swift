@@ -1956,7 +1956,7 @@ extension RoutineEngineTests {
         let launch = RoutineLaunch(origin: base.origin, service: base.service, workspace: workspace,
             app: base.app, channel: channel, owner: try XCTUnwrap(NostrKeys.npub(publicKeyHex: proof.pubkey)),
             executor: base.executor, point: base.installation, fingerprint: base.fingerprint, routine: plan.routine,
-            binding: device, decision: base.decision, version: plan.version, grant: base.grant,
+            binding: device, decision: plan.routine, version: plan.version, grant: base.grant,
             digest: base.snapshot, creator: id(), reviewer: "", edition: Data(try routineJSON(plan.payload()).utf8),
             inputs: inputs, source: id())
         let scope = launch.scope
@@ -1988,7 +1988,7 @@ extension RoutineEngineTests {
         let rows = try await failedJournal.entries.map { try XCTUnwrap(JSONSerialization.jsonObject(with: $0) as? RoutineObject) }
         XCTAssertEqual(rows.count, 6)
         XCTAssertEqual(rows.suffix(3).compactMap { $0["state"] as? String }, ["failed", "cancelled", "failed"])
-        XCTAssertEqual(rows.last?["error"] as? String, "Agent failed")
+        XCTAssertNil(rows.last?["error"])
         let engine = ManualRoutine(pool: AgentCapacityPool(), driver: driver, scope: scope, localDevice: device)
         let output = try await engine.run(edition: signed.edition, occurrence: id(), inputs: inputs)
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? RoutineObject)
@@ -1998,6 +1998,8 @@ extension RoutineEngineTests {
         for entry in entries {
             let row = try XCTUnwrap(JSONSerialization.jsonObject(with: entry) as? RoutineObject)
             XCTAssertEqual(row["version_id"] as? String, plan.version)
+            XCTAssertNil(row["inputs"])
+            XCTAssertNil(row["outputs"])
         }
     }
 }

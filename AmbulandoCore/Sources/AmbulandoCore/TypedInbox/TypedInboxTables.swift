@@ -130,7 +130,12 @@ public struct TypedInboxTables: Sendable {
 
     /// Every visible live row of `table`, paged to its end. A runaway list throws instead of truncating.
     public func rows(_ table: String, maxPages: Int = 50) async throws -> [CoreJSON] {
+        try await filteredRows(table, maxPages: maxPages) { $0 }
+    }
+
+    func filteredRows(_ table: String, maxPages: Int = .max, transform: (CoreJSON) -> CoreJSON?) async throws -> [CoreJSON] {
         guard allowed.contains(table) else { throw TypedInboxTablesError(status: 0, code: "unknown_table") }
+        var seen = Set<String>()
         var out: [CoreJSON] = [], after: String?, pages = 0
         while true {
             pages += 1
@@ -145,9 +150,9 @@ public struct TypedInboxTables: Sendable {
             if table == RemoteReview.table, o["reset_required"]?.flag == true || o["access_changed"]?.flag == true {
                 throw TypedInboxTablesError(status: r.status, code: "remote_access_changed")
             }
-            out += page.filter { $0["deleted_at"]?.text == nil }
+            out += page.compactMap { $0["deleted_at"]?.text == nil ? transform($0) : nil }
             if o["has_more"]?.flag != true { return out }
-            guard let next = o["after"]?.text, !next.isEmpty, next != after else { throw TypedInboxTablesError(status: r.status, code: "malformed_cursor") }
+            guard let next = o["after"]?.text, !next.isEmpty, seen.insert(next).inserted else { throw TypedInboxTablesError(status: r.status, code: "malformed_cursor") }
             after = next
         }
     }
