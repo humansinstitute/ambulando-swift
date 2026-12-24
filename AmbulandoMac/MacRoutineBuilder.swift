@@ -1212,6 +1212,16 @@ struct MacRoutineBuilder: View {
           saveError = "Check the selected device and its enabled agents before saving."
           return
         }
+        if propose, !toSave.assignedDeviceId.isEmpty {
+          do {
+            _ = try await runtime.verifyRoutineDevice(id: toSave.assignedDeviceId, channel: toSave.channelId)
+          } catch {
+            saveError = "Routine not saved. " + MacRoutineExecution.message(error)
+            return
+          }
+          guard target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+          guard draft == toSave else { saveError = "Draft changed. Save again."; return }
+        }
         let receipt = try await runtime.saveRoutine(
           toSave, propose: propose,
           validate: MacRoutineExecution.validator)

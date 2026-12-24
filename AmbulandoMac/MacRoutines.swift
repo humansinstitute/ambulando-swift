@@ -622,9 +622,15 @@ private struct RoutineBrowser: View {
       let runtime = target.typed else { return }
     let channels = Set((data.rows["routines", default: []] + data.rows["routine_versions", default: []]).compactMap { $0["container_id"]?.text })
     historyError = ""
-    if more == nil, let records = try? await runtime.manualRunHistory() {
+    if more == nil {
+      do {
+        let records = try await runtime.manualRunHistory()
       guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
-      manualHistory = records
+        manualHistory = records
+      } catch {
+        guard !Task.isCancelled, target.isCurrent, model.selectedWorkspaceBoundary == scope else { return }
+        historyError = "Manual run history unavailable. Check workspace access before retrying."
+      }
     }
     for channel in channels.sorted() where (chat == nil || channel == chat?.channelId)
       && (more == nil || more == channel)
@@ -1038,6 +1044,7 @@ private struct RoutineBrowser: View {
       let state = ledger?.run.state ?? legacy?["state"]?.text ?? local?.state ?? ""
       let status: String
       if pending { status = "Queued" }
+      else if TypedInboxRuntime.ManualRejection(rawValue: state) != nil { status = "Rejected" }
       else if active { status = "Running" }
       else if ledger?.run.isFailed == true || state == "failed" { status = "Failed" }
       else if ["succeeded", "complete", "completed"].contains(state) { status = "Completed" }
@@ -1121,7 +1128,13 @@ private struct RoutineBrowser: View {
       } else if item["state"]?.text == "completed" {
         Text("Completed on the assigned Mac.")
       } else {
-        Text(entry.active ? "Waiting for the assigned Mac." : "The assigned Mac claimed this run. No confirmed result yet.")
+        if let reason = TypedInboxRuntime.ManualRejection(rawValue: item.label("state")) {
+          Text("Rejected before launch. " + reason.explanation)
+        } else if entry.active {
+          Text("Waiting for the assigned Mac. Check its pickup status before retrying.")
+        } else {
+          Text("No confirmed result. Check the assigned Mac before retrying. This request will not replay automatically.")
+        }
       }
     } else if let item = entry.legacy {
       runList([item], data)
@@ -2548,37 +2561,65 @@ enum MacRoutineExecution {
           return (entry, runtime, sender, typed)
         }
         guard let resolved else { return .transientFailure }
-        // The legacy fingerprint queue is absent on newer servers.
-        let declarations = cursor == nil ? try? await resolved.typed.pendingDeclarations(fingerprint: key) : nil
-        let page: (rows: [CoreJSON], cursor: String?)
+        // Read the signed queue independently of the optional legacy endpoint.
+        var failure: String?
+        var requests: [CoreJSON] = []
+        do { requests = try await resolved.typed.pendingDeclarations(fingerprint: key) }
+        catch { failure = "Read signed requests" }
+        var next: String?
         do {
-          page = try await resolved.typed.pendingManualRuns(fingerprint: key, cursor: cursor)
+          let page = try await resolved.typed.pendingManualRuns(fingerprint: key, cursor: cursor)
+          requests += page.rows
+          next = page.cursor
         } catch {
-          guard declarations != nil else { return RoutineRequestReceiver.classify(error) }
-          page = ([], nil)
+          if ![404, 405, 501].contains((error as? FreshCoreError)?.status ?? 0) {
+            failure = failure ?? "Read legacy requests"
+          }
         }
-        let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
-        let requests = (declarations ?? []) + page.rows
-        guard !requests.isEmpty else { return .healthy(nextCursor: page.cursor) }
-        guard let library = try? await resolved.typed.routineLibrary(validate: validator) else {
-          return .healthy(nextCursor: page.cursor)
+        if !requests.isEmpty {
+          let target = await MainActor.run { PersonalInboxTarget(entry: resolved.entry, runtime: resolved.runtime, sender: resolved.sender) }
+          let library: RoutineLibrary
+          do { library = try await resolved.typed.routineLibrary(validate: validator) }
+          catch { return .failed(stage: "Load Routine library") }
+          for row in requests {
+            guard await MainActor.run(body: { !Task.isCancelled && target.isCurrent && model.isUnlocked }) else {
+              return .transientFailure
+            }
+            var stage = "Validate Routine version"
+            do {
+              guard let proposal = library.proposals[row.label("version_id")] else {
+                throw FreshCoreError("routine_unavailable")
+              }
+              guard proposal.isCurrent, proposal.channel == row.label("channel_id"),
+                    proposal.payload["routine_id"] == row["subject_id"] else { throw FreshCoreError("edition_changed") }
+              guard let occurrence = row["occurrence_id"]?.text, UUID(uuidString: occurrence) != nil,
+                    let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
+              else { throw FreshCoreError("invalid_pending_runs") }
+              stage = "Decrypt run inputs"
+              let inputs = try await resolved.typed.manualInputs(row)
+              stage = "Prepare or execute run"
+              _ = try await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
+                postToChat: post == .bool(true), queued: row)
+            } catch {
+              let reason: TypedInboxRuntime.ManualRejection?
+              switch (error as? FreshCoreError)?.code {
+              case "routine_paused": reason = .paused
+              case "assignment_changed", "routine_scope_mismatch": reason = .changed
+              case "edition_changed" where stage == "Validate Routine version": reason = .changed
+              case "invalid_pending_runs", "choose_final_step": reason = .invalid
+              default: reason = nil
+              }
+              if let reason, row["type"]?.text == "ambulando.routine.manual.v1" {
+                do { try await resolved.typed.rejectDeclaration(row, reason: reason, sign: AgentRoutineSetup.manualReceipt) }
+                catch { failure = "Record signed rejection" }
+              } else {
+                failure = await preflightCode(error) ?? stage
+              }
+            }
+          }
         }
-        await MainActor.run {
-          // Validate target currency before launching any admitted occurrence.
-          _ = resolved.entry.enabled
-        }
-        for row in requests {
-          let shouldRun = await MainActor.run { !Task.isCancelled && target.isCurrent && model.isUnlocked }
-          guard shouldRun,
-                let proposal = library.proposals[row.label("version_id")], proposal.isCurrent,
-                proposal.channel == row.label("channel_id"), proposal.payload["routine_id"] == row["subject_id"],
-                let inputs = try? await resolved.typed.manualInputs(row), let occurrence = row["occurrence_id"]?.text,
-                UUID(uuidString: occurrence) != nil, let post = row["post_to_chat"], post == .bool(true) || post == .bool(false)
-          else { continue }
-          _ = try? await launch(proposal, target: target, model: model, inputs: inputs, source: occurrence,
-            postToChat: post == .bool(true), queued: row)
-        }
-        return .healthy(nextCursor: page.cursor)
+        if let failure { return .failed(stage: failure) }
+        return .healthy(nextCursor: next)
       }
     )
   }
@@ -2697,9 +2738,13 @@ enum MacRoutineExecution {
       guard let queued else { return try await AgentRoutineSetup.executeOwnerManual(request) }
       let claimed = try await runtime.claimDeclaration(queued, sign: AgentRoutineSetup.manualReceipt)
       let result: Data
-      do { result = try await AgentRoutineSetup.executeOwnerManual(request) }
+      do {
+        try Task.checkCancellation()
+        guard target.isCurrent, model.isUnlocked, model.agentAccount != nil else { throw FreshCoreError("workspace_unavailable") }
+        result = try await AgentRoutineSetup.executeOwnerManual(request)
+      }
       catch {
-        try? await runtime.finishDeclaration(claimed, result: nil, sign: AgentRoutineSetup.manualReceipt)
+        try await runtime.finishDeclaration(claimed, result: nil, sign: AgentRoutineSetup.manualReceipt)
         throw error
       }
       try await runtime.finishDeclaration(claimed, result: result, sign: AgentRoutineSetup.manualReceipt)
