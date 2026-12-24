@@ -1,3 +1,4 @@
+import AmbulandoSyncCrypto
 import AmbulandoCore
 import AmbulandoLocalAgent
 import SwiftUI
@@ -1003,6 +1004,9 @@ struct MacAccountControls: View {
     @State private var failed = false
     @State private var submitting = false
     @State private var folder = ""
+    @State private var confirmRouter = false
+    @State private var confirmAutomatic = false
+    @State private var launcher: BYOCLIKind = .claudeCode
 
     private var key: String { "runtime-" + entry.agent }
     private var snapshot: SignedAgentProfile? { roster.signedProfiles[key] }
@@ -1140,19 +1144,71 @@ struct MacAccountControls: View {
             LabeledContent("Harness", value: runtime.cli)
             LabeledContent("Model", value: runtime.model)
             LabeledContent("Pi runtime", value: runtime.piAvailable ? "Available" : "Unavailable")
-            LabeledContent("OpenRouter key", value: runtime.routerAvailable ? "Stored" : "Absent")
             LabeledContent("Claude login", value: runtime.claudeAvailable ? "Stored" : "Absent")
-            if runtime.automatic { action("Require approvals", .ask) }
-            if !runtime.installed.isEmpty {
-                Menu("Use installed CLI") {
-                    ForEach(runtime.installed, id: \.self) { value in action(value, .cli, argument: value) }
-                }
+            if let limit = runtime.callLimit {
+                providerControls(runtime, limit: limit)
+                    .disabled(pending || submitting || entry.hosts.count != 1 || roster.account != scope)
+            } else {
+                Text("Update the home Mac to build 442 or later to edit providers.")
             }
-            if !runtime.models.isEmpty {
+        }
+    }
+
+    @ViewBuilder private func providerControls(_ runtime: AmbulandoSyncCrypto.ManagementRuntime, limit: Int) -> some View {
+        Text("Model access").font(.headline)
+        HStack {
+            Button("OpenRouter") { confirmRouter = true }
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.byoOpenRouter.rawValue)
+                .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
+                    action("Use OpenRouter", .provider, argument: ProviderMode.byoOpenRouter.rawValue)
+                } message: {
+                    Text("OpenRouter and its provider receive prompts and context. Retention may differ and OpenRouter bills you directly.")
+                }
+            action("Tinfoil", .provider, argument: ProviderMode.managedTinfoil.rawValue)
+                .disabled(!runtime.piAvailable || runtime.provider == ProviderMode.managedTinfoil.rawValue)
+            Menu("Use installed CLI") {
+                ForEach(runtime.installed, id: \.self) { value in
+                    action(BYOCLIKind(rawValue: value)?.title ?? value, .cli, argument: value)
+                }
+            }.disabled(runtime.installed.isEmpty || runtime.automatic)
+        }
+        if !runtime.piAvailable { Text("Install Pi on the home Mac for OpenRouter or Tinfoil.") }
+        if runtime.installed.isEmpty { Text("No supported CLI detected on the home Mac.") }
+        DisclosureGroup("Custom CLI on the home Mac") {
+            Picker("CLI", selection: $launcher) {
+                ForEach(BYOCLIKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
+            }
+            Text("Browse and suggestions use this Mac. Enter the home Mac’s path. Its helper checks the executable before switching.")
+            CLIPathEditor(kind: launcher, saved: runtime.cli == launcher.rawValue ? runtime.executablePath : nil) { path in
+                submit(.cliPath, argument: path ?? "automatic", subject: launcher.rawValue)
+            }.id(launcher.rawValue + (runtime.executablePath ?? ""))
+        }.disabled(runtime.automatic)
+        .onAppear { launcher = BYOCLIKind(rawValue: runtime.cli) ?? .claudeCode }
+        if runtime.automatic {
+            action("Require approvals", .ask)
+            Text("Require approvals before switching CLI or executable.")
+        }
+        if runtime.provider == ProviderMode.byoOpenRouter.rawValue {
+            if !runtime.routerAvailable { Text("Waiting for the home Mac to receive OpenRouter account access.") }
+            RouterControls(currentModel: runtime.model) { id, context in
+                submit(.routerModel, argument: id, subject: String(context))
+            }
+        } else if runtime.provider == ProviderMode.managedTinfoil.rawValue {
+            if runtime.models.isEmpty {
+                Text("Waiting for the home Mac to confirm spending access and available models.")
+            } else {
                 Menu("Change managed model") {
                     ForEach(runtime.models, id: \.self) { value in action(value, .model, argument: value) }
                 }
             }
+            ManagedCallEditor(value: limit) { submit(.callLimit, argument: String($0)) }.id(limit)
+        } else if runtime.provider == ProviderMode.byoCLISDK.rawValue && !runtime.automatic {
+            Button("Default Approve All") { confirmAutomatic = true }
+                .confirmationDialog("Allow unattended commands in every workspace, including for trusted authors?", isPresented: $confirmAutomatic) {
+                    action("Allow unattended commands", .approveAll, argument: "confirm")
+                } message: {
+                    Text("Installed CLIs can use the network and access files outside granted folders.")
+                }
         }
     }
 

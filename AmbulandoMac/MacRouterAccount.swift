@@ -181,9 +181,9 @@ struct RouterKeyControls: View {
 }
 
 struct RouterControls: View {
-    @Environment(MacUI.self) private var ui
     @Environment(AppModel.self) private var model
-    let state: LocalAgentStateSnapshot
+    let currentModel: String
+    let select: (String, Int) -> Void
     @State private var query = ""
     @State private var models = [RouterModel]()
     @State private var recent = [String]()
@@ -199,7 +199,7 @@ struct RouterControls: View {
     }
 
     var body: some View {
-        LabeledContent("Model", value: state.provider.modelId)
+        LabeledContent("Model", value: currentModel)
         TextField("Search model, provider, ID, tools or vision", text: $query)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
@@ -228,25 +228,13 @@ struct RouterControls: View {
         .confirmationDialog("Change the model for the next request?", isPresented: Binding(
             get: { choice != nil }, set: { if !$0 { choice = nil } }), presenting: choice) { item in
                 Button("Use " + item.id) {
-                    var updated = state.provider
-                    updated.modelId = item.id
-                    updated.routerContext = item.context_length
-                    let history = historyKey
-                    Task {
-                        await ui.localAgent.setProvider(updated, for: state.health.agentNpub)
-                        guard ui.localAgent.state?.provider == updated, historyKey == history else { return }
-                        recent = [item.id] + recent.filter { $0 != item.id }.prefix(4)
-                        UserDefaults.standard.set(recent, forKey: history)
-                    }
+                    select(item.id, item.context_length)
+                    recent = [item.id] + recent.filter { $0 != item.id }.prefix(4)
+                    UserDefaults.standard.set(recent, forKey: historyKey)
                 }
             }
         if error { Text("Catalogue refresh failed. Your saved model is unchanged.") }
         Button("Refresh models") { refresh += 1 }
         LabeledContent("Billed by", value: "OpenRouter · Your credits")
-        RouterKeyControls()
-        if state.openRouterKeyStored {
-            Text("This agent has an unused legacy key on this Mac. Connect your identity above to resume.")
-            Button("Delete unused local key", role: .destructive) { Task { await ui.localAgent.clearOpenRouterKey() } }
-        }
     }
 }

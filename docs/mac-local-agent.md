@@ -2,6 +2,14 @@
 
 **Agents → On this Mac** turns on the integrated Pi Durable agent that `scripts/mac-install.sh` bundles with the app, and walks through the first usable setup. Source delivery is separate from installation and live acceptance on a MacBook.
 
+## Editing a linked agent on either Mac
+
+From build 442, open **Agents → Advanced → Model access** on either Mac. Both use the home helper’s signed capability snapshot. Under **Access**, search workspace members to add trusted authors or remove an existing author. Enable the management workspace under the owner account. A missing snapshot requires the home Mac to connect first.
+
+The owner signs a change and the Mac queues it in the encrypted management mailbox. The home Mac reads delivered changes from NStack on reconnect. Its helper verifies the signature, owner, workspace, app, host, agent, revision and configuration base before applying a change. Wait for an **Applied** receipt. For a conflict, check the latest host settings before submitting again. Starting or stopping an agent and changing workspace enrolment still expire after three minutes.
+
+Update the app and helper together. Provider settings stay unavailable until the helper reports the new controls. OpenRouter and Tinfoil require the bundled Pi runtime. Selecting a provider does not grant credit or transfer credentials. Host credentials, helper installation and local key recovery remain on the home Mac. A saved OpenRouter selection needs an active account grant before it can run.
+
 ## What it does
 
 1. **Turn on local agent** registers the bundled helper (`Contents/Helpers/AmbulandoAgentHost`, `SMAppService.agent`). macOS may ask for approval under System Settings > General > Login Items & Extensions; the section shows "Needs approval in Login Items" with a button until then.
@@ -69,13 +77,13 @@ The helper saves the term, deadline and revocation with each agent’s SQLite pr
 
 The relay lists at most 200 records and has no atomic renewal operation (ambulando-web `services/ai/src/api.rs` and `ledger.rs`, c6f995c). Incomplete history, mismatched terms and missing saved IDs stop automation. After issuance the Mac rechecks entitlement and history before saving the grant. If verification fails after a successful POST, it attempts to withdraw only that new UUID. Network loss and concurrent changes can prevent confirmation. Review relay access if the app reports a withdrawal failure. Usage recording, provider limits and relay admission still apply.
 
-Under **Advanced → Provider → Tinfoil**, choose **Tinfoil model** to change this agent’s next job. **Refresh models** fetches the preview relay’s public active tariffs at `GET /v1/tariffs`. Only models enabled on the relay can be selected. A single choice means only one model has active pricing. A missing saved model stays visible until you choose a replacement. A failed refresh keeps the saved configuration. This public read creates no grant or inference charge. Selecting a model preserves existing grants, and switching between Tinfoil and OpenRouter remembers each provider’s choice for the agent.
+Under **Advanced → Model access**, choose **Tinfoil**, then **Change managed model**. The helper reports the available models for the management workspace when spending is enabled and its model report is current. A missing model list leaves the saved choice unchanged.
 
 New local agent configurations start with **Tinfoil**. Existing agents keep their provider and model choices. Managed account and grant requests use the managed service’s canonical preview HTTPS origin and the app’s unlocked payer identity. Workspace enrolment uses the legacy typed membership API for typed workspaces and the revisioned authority change for fresh workspaces. The helper still checks its own membership and obtains an addressed notification subscription before it records enrolment.
 
 ### OpenRouter on Mac
 
-In **Agents → Advanced → Provider**, select OpenRouter and confirm the model and billing change. **Connect** tests the key against OpenRouter’s key endpoint. Testing does not run a model. Select a model by its exact ID for the next request. The public catalogue is cached locally. The picker requires text input, text output, tool support and at least 8,192 context tokens. Prices are estimates per million tokens. OpenRouter and the chosen provider receive prompts and context and may have different retention policies from Tinfoil.
+In **Agents → Advanced → Model access**, select OpenRouter and confirm the model and billing change. **Connect** tests the key against OpenRouter’s key endpoint. Testing does not run a model. Select a model by its exact ID for the next request. The public catalogue is cached locally. The picker requires text input, text output, tool support and at least 8,192 context tokens. Prices are estimates per million tokens. OpenRouter and the chosen provider receive prompts and context and may have different retention policies from Tinfoil.
 
 **Access** also lets you replace or remove the account key. Review the known agents first. The list uses this Mac’s linked agents and recent encrypted host snapshots. Older and offline hosts may be missing. Removing a key advances its revision with an encrypted tombstone. Revoke the original at OpenRouter separately. On upgrade, explicitly connect the account key once. Existing per-agent secrets stay unused until you delete them locally. Update all Macs before relying on removal.
 
@@ -188,7 +196,7 @@ Run `swift test --package-path AmbulandoLocalAgent --filter CLISDKAdapterTests` 
 
 ### CLI discovery on Mac (build 312)
 
-In **Model access**, select **Installed CLI** and choose the CLI. Type or paste an absolute path or a path starting with `~/`, such as `~/.bun/bin/codex`. Suggestions include hidden folders. Click a suggestion or use its displayed ⌥⌘ number shortcut. **Browse…** also shows hidden files by default.
+In **Model access**, open **Custom CLI on the home Mac** and choose the CLI. Browse and suggestions use the editing Mac. The home helper resolves the submitted path and requires an executable named for that CLI. Require approvals before changing launchers. Type or paste an absolute path or a path starting with `~/`, such as `~/.bun/bin/codex`. Suggestions include hidden folders. Click a suggestion or use its displayed ⌥⌘ number shortcut. **Browse…** also shows hidden files by default.
 
 Press Return or click **Save path** to pin a trusted executable for this agent. A symlink keeps its original path. Invalid paths leave the current setting unchanged. If that file moves, choose it again or select **Use automatic discovery**. Changing CLI clears the pin.
 
@@ -202,9 +210,9 @@ Installed CLI jobs receive a per-job session for `ambulando.host-bridge.v1`, so 
 
 ### Default Approve All (Mac build 317)
 
-Open **Agents → select a local agent → Advanced → Model access → Installed CLI**. **Default Approve All** starts off for new and existing agents. The helper saves it per agent on this Mac. It follows that agent across workspaces and installed CLI changes, including custom executables. Only enable it for trusted agents, authors and launchers. Tools can execute commands, send data over the network and modify writable files without review. Switching it off restores normal provider behavior at the next launch. Neither change interrupts running jobs or changes who may submit work.
+Open **Agents → select a linked agent → Advanced → Model access → Use installed CLI**. **Default Approve All** starts off for new and existing agents. The helper saves it per agent on this Mac. It follows that agent across workspaces and installed CLI changes, including custom executables. Only enable it for trusted agents, authors and launchers. Tools can execute commands, send data over the network and modify writable files without review. Switching it off restores normal provider behavior at the next launch. Neither change interrupts running jobs or changes who may submit work.
 
-The helper keeps the same sandbox and read-only protections in both modes. The checkbox changes these launch options, verified against installed CLI help.
+The helper keeps the same sandbox and read-only protections in both modes. The approval setting changes these launch options, verified against installed CLI help.
 
 - Claude Code 2.1.347 uses `--permission-mode bypassPermissions` when enabled. Ordinary sign-in retains the CLI tool set including Bash. Isolated token launches keep the file-only tool list and process restrictions described below.
 - Codex 0.177.3 receives `--ask-for-approval never` before `exec`. Noninteractive execution can already run commands by default. A blocked command fails without escalation.

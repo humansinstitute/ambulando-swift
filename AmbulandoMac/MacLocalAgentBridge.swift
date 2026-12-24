@@ -672,21 +672,6 @@ final class MacLocalAgentBridge {
         await refresh()
     }
 
-    func setProvider(_ config: ProviderConfiguration, for npub: String) async {
-        guard !busy, let client, agentNpub == npub, selectedAgent?.agentNpub == npub else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            guard let state, config.spendingGeneration == state.provider.spendingGeneration,
-                  config.tinfoilGrantId == state.provider.tinfoilGrantId else {
-                throw LocalAgentError.message("Spending changed. Refresh before changing models.")
-            }
-            try await client.replaceProvider(config, expected: state.provider, bindings: state.bindings)
-            lastError = nil
-        } catch { lastError = Self.describe(error) }
-        await refresh()
-    }
-
     func updateClaudeToken(_ token: String?, for npub: String) async {
         guard !busy, let client, agentNpub == npub, selectedAgent?.agentNpub == npub else { return }
         busy = true

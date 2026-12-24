@@ -85,7 +85,9 @@ final class ManagementWireTests: XCTestCase {
         XCTAssertEqual(snapshot.status, "applied")
         XCTAssertEqual(snapshot.picture, edit.picture)
         XCTAssertEqual(snapshot.request, edit.request)
-        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        let paths = PiDurablePaths(nodeExecutable: root.appendingPathComponent("node"),
+                                   workerScript: root.appendingPathComponent("worker"), hostPrivateRoot: root)
+        let reopened = try LocalAgentHostEngine(privateRoot: root, secretStore: store, piPaths: paths)
         do { _ = try await reopened.management(valid, device: "fixture"); XCTFail("replay accepted") } catch {}
         // Recover a committed edit after interruption before the private snapshot PUT.
         let recovery = ManagementCommand(workspace: target.workspace, app: target.app,
@@ -198,7 +200,48 @@ final class ManagementWireTests: XCTestCase {
         let changed = try await submit(control(fresh.command(.defaultDirectory, argument: "", subject: grant.canonicalPath, sequence: 13)))
         XCTAssertEqual(changed.status, "applied")
         XCTAssertEqual(changed.runtime?.defaultDirectory, grant.canonicalPath)
+        var invalidProvider = changed.command(.provider, argument: "unknown", subject: "", sequence: 14)
+        invalidProvider.durable = true
+        let refusedProvider = try await submit(control(invalidProvider))
+        XCTAssertEqual(refusedProvider.status, "rejected")
+        XCTAssertEqual(refusedProvider.runtime?.provider, changed.runtime?.provider)
+        var managed = refusedProvider.command(.provider, argument: ProviderMode.managedTinfoil.rawValue, subject: "", sequence: 15)
+        XCTAssertThrowsError(try ManagementProfile.parse(managed.content(), target: target,
+            revision: managed.revision, snapshot: false, controls: true))
+        managed.durable = true
+        let tinfoil = try await submit(control(managed))
+        XCTAssertEqual(tinfoil.status, "applied")
+        XCTAssertEqual(tinfoil.runtime?.provider, ProviderMode.managedTinfoil.rawValue)
+        var change = tinfoil.command(.provider, argument: ProviderMode.byoOpenRouter.rawValue, subject: "", sequence: 16)
+        change.durable = true
+        let wrongOwner = try NostrSerialization.sign(template: .init(kind: ManagementProfile.kind,
+            tags: ManagementProfile.tags, content: change.content()), secretScalar: Data(repeating: 3, count: 32))
+        let unauthorizedChange = ManagementCommand(workspace: target.workspace, app: target.app,
+            snapshotRevision: 17, editRevision: 16, event: wrongOwner, controls: true)
+        do { _ = try await submit(unauthorizedChange); XCTFail("Wrong owner") } catch {}
+        let router = try await submit(control(change, age: 90000))
+        XCTAssertEqual(router.status, "applied")
+        XCTAssertEqual(router.runtime?.provider, ProviderMode.byoOpenRouter.rawValue)
+        var selection = router.command(.routerModel, argument: "example/test", subject: "32768", sequence: 17)
+        selection.durable = true
+        let delayed = try control(selection, age: 90000)
+        let updated = try await submit(delayed)
+        XCTAssertEqual(updated.status, "applied")
+        XCTAssertEqual(updated.runtime?.model, "example/test")
+        var staleProvider = router.command(.provider, argument: ProviderMode.managedTinfoil.rawValue, subject: "", sequence: 18)
+        staleProvider.durable = true
+        let staleReceipt = try await submit(control(staleProvider))
+        XCTAssertEqual(staleReceipt.status, "conflict")
+        var path = updated.command(.cliPath, argument: "/usr/bin/true", subject: "codex", sequence: 19)
+        path.durable = true
+        let badPath = try await submit(control(path))
+        XCTAssertEqual(badPath.status, "rejected")
+        XCTAssertEqual(badPath.runtime?.provider, ProviderMode.byoOpenRouter.rawValue)
         let restarted = try LocalAgentHostEngine(privateRoot: root, secretStore: store)
+        do { _ = try await restarted.management(delayed, device: "fixture"); XCTFail("Provider replay") } catch {}
+        let persisted = try await restarted.stateSnapshot()
+        XCTAssertEqual(persisted.provider.routerContext, 32768)
+        XCTAssertEqual(persisted.provider.modelId, "example/test")
         do { _ = try await restarted.management(add, device: "fixture"); XCTFail("Replayed configuration") } catch {}
         let state = try await restarted.stateSnapshot()
         XCTAssertEqual(state.defaultDirectory, grant.canonicalPath)

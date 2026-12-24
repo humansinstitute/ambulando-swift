@@ -2287,7 +2287,8 @@ public struct ManagementCommand: Codable, Sendable {
 extension LocalAgentHostEngine {
     func management(_ command: ManagementCommand, device: String) async throws -> NostrEvent {
         var effect: ManagementProfile.Action?
-        let response = try managementTransaction(command, device: device, effect: &effect)
+        let routerReady = await routerAccess.current() != nil
+        let response = try managementTransaction(command, device: device, routerReady: routerReady, effect: &effect)
         switch effect {
         case .stop: try await stop()
         case .start: try await start()
@@ -2300,10 +2301,10 @@ extension LocalAgentHostEngine {
         var ignored: ManagementProfile.Action?
         let read = ManagementCommand(workspace: command.workspace, app: command.app, snapshotRevision: command.snapshotRevision,
                                      editRevision: 0, event: nil, controls: true)
-        return try managementTransaction(read, device: device, effect: &ignored)
+        return try managementTransaction(read, device: device, routerReady: routerReady, effect: &ignored)
     }
 
-    private func managementTransaction(_ command: ManagementCommand, device: String,
+    private func managementTransaction(_ command: ManagementCommand, device: String, routerReady: Bool,
                                        effect: inout ManagementProfile.Action?) throws -> NostrEvent {
         let invalid = ManagementProfile.Failure.invalid
         guard !profileSaving, !device.isEmpty, command.snapshotRevision > 0 else { throw invalid }
@@ -2317,7 +2318,7 @@ extension LocalAgentHostEngine {
             let target = ManagementProfile.Target(origin: binding.origin, owner: receipt.owner,
                 host: SHA256Hex.of(device), agent: identity.publicKeyHex, workspace: binding.workspaceId, app: binding.appNpub)
             if command.controls {
-                return try runtimeManagement(command, target: target, receipt: &receipt, binding: binding, effect: &effect)
+                return try runtimeManagement(command, target: target, routerReady: routerReady, receipt: &receipt, binding: binding, effect: &effect)
             }
             var event = try db.loadJSON(NostrEvent.self, key: Self.profileKey)
             var profile = LocalAgentProfile(content: event?.content ?? "{}")
@@ -2357,7 +2358,7 @@ extension LocalAgentHostEngine {
 }
 
 extension LocalAgentHostEngine {
-    private func runtimeManagement(_ command: ManagementCommand, target: ManagementProfile.Target,
+    private func runtimeManagement(_ command: ManagementCommand, target: ManagementProfile.Target, routerReady: Bool,
                                    receipt: inout HostReceipt, binding: WorkspaceEnrollmentBinding,
                                    effect: inout ManagementProfile.Action?) throws -> NostrEvent {
         let invalid = ManagementProfile.Failure.invalid
@@ -2373,7 +2374,7 @@ extension LocalAgentHostEngine {
             value.provider = state.provider.mode.rawValue
             value.model = MachineModels.valid(state.provider.modelId) ? state.provider.modelId : ""
             value.cli = state.provider.cliKind?.rawValue ?? ""
-            value.automatic = state.provider.defaultApproveAll
+            value.automatic = state.provider.defaultApproveAll || state.provider.unrestrictedLocalExecution
             value.internet = state.internet.isCurrentlyAllowed() ? state.internet.mode.rawValue : "off"
             value.expires = Int(state.internet.expiresAt?.timeIntervalSince1970 ?? 0)
             value.enrolled = state.health.enrolledWorkspaceCount
@@ -2389,7 +2390,9 @@ extension LocalAgentHostEngine {
                state.provider.managedWorkspace == binding.workspaceId, state.piRuntimeAvailable {
                 value.models = Array(report.1.prefix(64))
             }
-            value.routerAvailable = state.openRouterKeyStored
+            value.executablePath = state.provider.cliExecutablePath
+            value.callLimit = state.provider.managedCallLimit
+            value.routerAvailable = routerReady
             value.claudeAvailable = state.claudeTokenStored == true
             value.piAvailable = state.piRuntimeAvailable
             value.activity = state.recentJobs.filter { $0.bindingId == binding.id }.prefix(10).map {
@@ -2403,6 +2406,7 @@ extension LocalAgentHostEngine {
             var stable = state
             stable.activity = []
             stable.connection = ""
+            stable.routerAvailable = false // Ephemeral grants can rotate while a signed edit is queued.
             let parts = try [generation.uuidString, binding.id, binding.subscriptionId ?? "",
                              SHA256Hex.of(encoder.encode(stable)), SHA256Hex.of(encoder.encode(db.internetGrant())),
                              SHA256Hex.of(encoder.encode(db.providerConfig())), SHA256Hex.of(encoder.encode(db.folderGrants()))]
@@ -2477,12 +2481,43 @@ extension LocalAgentHostEngine {
             guard let mode = InternetPermissionMode(rawValue: argument) else { return false }
             let current = try db.internetGrant()
             try db.setInternetGrant(.granted(mode, previousRevision: current.revision))
+        case .provider:
+            guard let mode = ProviderMode(rawValue: argument), mode != .byoCLISDK,
+                  before.piAvailable else { return false }
+            try db.setProviderConfig(provider.switching(to: mode))
+        case .routerModel:
+            guard provider.mode == .byoOpenRouter, MachineModels.valid(argument), argument.contains("/"),
+                  let context = Int(edit.about), (8192...16777216).contains(context) else { return false }
+            provider.modelId = argument
+            provider.routerContext = context
+            try db.setProviderConfig(provider)
+        case .callLimit:
+            guard provider.mode == .managedTinfoil, let limit = ProviderConfiguration.parseManagedCalls(argument) else { return false }
+            provider.managedCallLimit = limit
+            try db.setProviderConfig(provider)
+        case .approveAll:
+            guard provider.mode == .byoCLISDK, argument == "confirm" else { return false }
+            provider.defaultApproveAll = true
+            try db.setProviderConfig(provider)
+        case .cliPath:
+            guard let kind = BYOCLIKind(rawValue: edit.about), !provider.defaultApproveAll, !provider.unrestrictedLocalExecution else { return false }
+            if argument == "automatic" {
+                guard provider.mode == .byoCLISDK, (provider.cliKind ?? .claudeCode) == kind else { return false }
+                provider.cliExecutablePath = nil
+            } else {
+                guard let path = CLIExecutablePath.validated(argument),
+                      URL(fileURLWithPath: path).lastPathComponent == kind.binary else { return false }
+                provider = provider.switching(to: .byoCLISDK)
+                provider.cliKind = kind
+                provider.cliExecutablePath = path
+            }
+            try db.setProviderConfig(provider)
         case .cli:
             guard before.installed.contains(argument), let cli = BYOCLIKind(rawValue: argument),
-                  !provider.unrestrictedLocalExecution, !provider.defaultApproveAll,
-                  provider.cliExecutablePath == nil else { return false }
+                  !provider.unrestrictedLocalExecution, !provider.defaultApproveAll else { return false }
             provider = provider.switching(to: .byoCLISDK)
             provider.cliKind = cli
+            provider.cliExecutablePath = nil
             try db.setProviderConfig(provider)
         case .model:
             guard provider.mode == .managedTinfoil, provider.permitsSpending(at: Date()),

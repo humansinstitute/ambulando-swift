@@ -12,10 +12,6 @@ struct MacLocalAgentSettingsSection: View {
     @Environment(MacUI.self) private var ui
     let tab: MacAgentTab
     var maintenance = false
-    @State private var confirmRouter = false
-    @State private var managedModels: [String]?
-    @State private var catalogueError: String?
-    @State private var catalogueRefresh = 0
     @State private var taskPrompt = "List the files in this folder and summarise what it is for."
     @State private var taskFolder = ""
 
@@ -36,7 +32,7 @@ struct MacLocalAgentSettingsSection: View {
                 enrolSection(state)
             }
             Section("OpenRouter") { RouterKeyControls() }
-            providerSection(state).disabled(agent.busy)
+            hostCredentials(state).disabled(agent.busy)
             if agent.optedIn || agent.registrationStatus == .enabled {
                 Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
             }
@@ -79,7 +75,7 @@ struct MacLocalAgentSettingsSection: View {
                             Button("Remove helper", role: .destructive) { Task { await agent.removeHelper() } }
                         }
                     }
-                    providerSection(state).disabled(agent.busy)
+                    hostCredentials(state).disabled(agent.busy)
                 case .overview: EmptyView()
                 }
             } else {
@@ -272,151 +268,19 @@ struct MacLocalAgentSettingsSection: View {
         }
     }
 
-    // MARK: Provider
-
-    @ViewBuilder private func providerSection(_ state: LocalAgentStateSnapshot) -> some View {
-        let provider = state.provider
-        Section {
-            Toggle("Default Approve All", isOn: Binding(
-                get: { provider.defaultApproveAll },
-                set: { enabled in
-                    var next = provider
-                    next.defaultApproveAll = enabled
-                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
+    // Credentials and payment authorization stay on the host. Provider edits use MacAccountControls.
+    @ViewBuilder private func hostCredentials(_ state: LocalAgentStateSnapshot) -> some View {
+        Section("Host credentials") {
+            ClaudeSubscriptionSettings(stored: state.claudeTokenStored == true) { token in
+                await agent.updateClaudeToken(token, for: state.health.agentNpub)
+            }.id(state.health.agentNpub)
+            if state.openRouterKeyStored {
+                Button("Delete unused legacy OpenRouter key", role: .destructive) {
+                    Task { await agent.clearOpenRouterKey() }
                 }
-            ))
-            .toggleStyle(.checkbox)
-            .disabled(provider.mode != .byoCLISDK)
-            .accessibilityIdentifier("localAgent.defaultApproveAll")
-            Text("From the next launch, this agent can run tools and commands without asking in every workspace, including for trusted authors. Installed CLIs have network access and may reach files outside granted folders. Helper sandbox and read-only limits still apply. Turn off to restore CLI defaults on the next launch.")
-                .font(.amb(.caption))
-            if provider.mode != .byoCLISDK {
-                Text("Pi already runs its enabled tools unattended. This preference only affects installed CLIs.")
-                    .font(.amb(.caption))
-            } else if provider.cliKind == .codex {
-                Text("Codex can already run commands unattended. Approval failures stop the command without escalation.")
-                    .font(.amb(.caption))
-            } else if (provider.cliKind ?? .claudeCode) == .claudeCode {
-                Text("Isolated Claude subscription tokens allow file tools only. Shell commands stay blocked.")
-                    .font(.amb(.caption))
             }
-            Picker("Provider", selection: Binding(get: { provider.mode }, set: { mode in
-                if mode == .byoOpenRouter { confirmRouter = true; return }
-                var next = provider.switching(to: mode)
-                if mode == .byoCLISDK, next.cliKind == nil { next.cliKind = next.cliExecutablePath == nil ? state.installedCLIs.first : .claudeCode }
-                Task { await agent.setProvider(next, for: state.health.agentNpub); ui.accountAgents.requestRefresh() }
-            })) {
-                Text("OpenRouter").tag(ProviderMode.byoOpenRouter)
-                Text("Installed CLI").tag(ProviderMode.byoCLISDK)
-                Text("Tinfoil").tag(ProviderMode.managedTinfoil)
-            }
-            .pickerStyle(.segmented)
-            .confirmationDialog("Use OpenRouter for this agent?", isPresented: $confirmRouter) {
-                Button("Use OpenRouter") {
-                    Task {
-                        await agent.setProvider(provider.switching(to: .byoOpenRouter), for: state.health.agentNpub)
-                        ui.accountAgents.requestRefresh()
-                    }
-                }
-            } message: {
-                Text("Prompts and context go to OpenRouter and its selected provider. Retention may differ from Tinfoil. OpenRouter bills you directly. The next request uses \(provider.switching(to: .byoOpenRouter).modelId) once connected.")
-            }
-            switch provider.mode {
-            case .byoOpenRouter:
-                RouterControls(state: state).id(state.health.agentNpub)
-            case .byoCLISDK:
-                let selected = provider.cliKind ?? .claudeCode
-                Picker("CLI", selection: Binding(get: { selected }, set: { kind in
-                    guard kind != selected else { return }
-                    var next = provider
-                    next.cliKind = kind
-                    next.cliExecutablePath = nil
-                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
-                })) {
-                    ForEach(BYOCLIKind.allCases, id: \.self) { kind in
-                        Text(kind.title).tag(kind)
-                    }
-                }
-                if selected == .claudeCode {
-                    ClaudeSubscriptionSettings(stored: state.claudeTokenStored == true) { token in
-                        await agent.updateClaudeToken(token, for: state.health.agentNpub)
-                    }.id(state.health.agentNpub).disabled(agent.busy)
-                }
-                CLIPathEditor(kind: selected, saved: provider.cliExecutablePath) { path in
-                    var next = provider
-                    next.cliKind = selected
-                    next.cliExecutablePath = path
-                    Task { await agent.setProvider(next, for: state.health.agentNpub) }
-                }
-                .id("\(state.health.agentNpub):\(selected.rawValue):\(provider.cliExecutablePath ?? "")")
-                .disabled(agent.busy)
-                if !state.installedCLIs.contains(selected) {
-                    Text("\(selected.title) executable unavailable. Choose an executable or check the installation.")
-                        .font(.amb(.caption)).foregroundStyle(Amb.destructive)
-                }
-                Text(selected.accessNotice)
-                    .font(.amb(.caption))
-            case .managedTinfoil:
-                managedPreview(state)
-            }
-        } header: { Text("Model access") } footer: {
-            Text("Provider and model changes apply to this agent’s next request on this Mac.")
-                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            if state.provider.mode == .managedTinfoil { spendingControls(state) }
         }
-    }
-
-    @ViewBuilder private func managedPreview(_ state: LocalAgentStateSnapshot) -> some View {
-        let current = state.provider.modelId
-        let options = managedModels ?? []
-        Picker("Tinfoil model", selection: Binding(get: { current }, set: { choice in
-            guard choice != current, options.contains(choice) else { return }
-            var next = state.provider
-            next.modelId = choice
-            Task { await agent.setProvider(next, for: state.health.agentNpub) }
-        })) {
-            if !options.contains(current) { Text(current).tag(current).disabled(true) }
-            ForEach(options, id: \.self) { id in Text(id).tag(id) }
-        }
-        .disabled(options.isEmpty)
-        .accessibilityIdentifier("localAgent.tinfoilModel")
-        .task(id: catalogueRefresh) {
-            managedModels = nil
-            catalogueError = nil
-            do {
-                let list = try await ManagedRelayPayerClient.activeModels(origin: agent.relayOrigin)
-                if !Task.isCancelled { managedModels = list }
-            } catch {
-                if !Task.isCancelled { catalogueError = "Couldn’t refresh Tinfoil models. Your saved choice is unchanged." }
-            }
-        }
-        HStack {
-            if let catalogueError {
-                errorRow(catalogueError)
-            } else if let managedModels {
-                if managedModels.isEmpty {
-                    errorRow("No models are enabled on this relay.")
-                } else if !managedModels.contains(current) {
-                    errorRow("Your saved model is unavailable. Choose an enabled model.")
-                } else {
-                    Text(managedModels.count == 1 ? "Only one model is enabled on this relay." : "Changes apply to this agent’s next request.")
-                        .font(.amb(.caption)).foregroundStyle(.secondary)
-                }
-            } else {
-                Text("Checking available models…").font(.amb(.caption)).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Refresh models") { catalogueRefresh += 1 }
-                .disabled(managedModels == nil && catalogueError == nil)
-        }
-        ManagedCallEditor(value: state.provider.managedCallLimit) { limit in
-            var next = state.provider
-            next.managedCallLimit = limit
-            Task { await agent.setProvider(next, for: state.health.agentNpub) }
-        }
-        .id("\(state.health.agentNpub)-\(state.provider.managedCallLimit)")
-        Text("Tool rounds and context summaries can each use another call. Changes apply to the next request. Usage is metered even with unlimited credit.")
-            .font(.amb(.caption)).foregroundStyle(.secondary)
-        spendingControls(state)
     }
 
     @ViewBuilder private func spendingControls(_ state: LocalAgentStateSnapshot) -> some View {
@@ -1046,7 +910,7 @@ extension BYOCLIKind {
     }
 }
 
-private struct ManagedCallEditor: View {
+struct ManagedCallEditor: View {
     let value: Int
     let save: (Int) -> Void
     @State private var draft: String?
@@ -1082,7 +946,7 @@ private struct ManagedCallEditor: View {
     }
 }
 
-private struct CLIPathEditor: View {
+struct CLIPathEditor: View {
     let kind: BYOCLIKind
     let saved: String?
     let save: (String?) -> Void
@@ -1105,14 +969,11 @@ private struct CLIPathEditor: View {
             .onSubmit { pending = draft }
             .task(id: pending) {
                 guard let input = pending else { return }
-                let result = await Task.detached { CLIExecutablePath.validated(input) }.value
-                guard !Task.isCancelled, input == draft else { return }
                 pending = nil
-                guard let path = result else { invalid = true; return }
+                guard input.hasPrefix("/") || input.hasPrefix("~/") else { invalid = true; return }
                 invalid = false
                 editing = false
-                draft = path
-                if path != saved { save(path) }
+                if input != saved { save(input) }
             }
             .onKeyPress(.tab) {
                 guard let first = matches.first else { return .ignored }

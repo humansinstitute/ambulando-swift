@@ -345,6 +345,14 @@ extension AgentMailboxV2Tests {
 
 extension AgentMailboxV2Tests {
     func testManagementOutboxAndRetry() async throws {
+        try await checkRetry(provider: false)
+    }
+
+    func testSignedProviderOutboxAndRetry() async throws {
+        try await checkRetry(provider: true)
+    }
+
+    private func checkRetry(provider: Bool) async throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let identity = try await makeIdentity(directory: root.appendingPathComponent("vault"))
@@ -360,6 +368,11 @@ extension AgentMailboxV2Tests {
             request: UUID().uuidString.lowercased(), status: "pending", name: "Private name", displayName: "",
             about: "", instructions: "Confidential directions", picture: "")
         let box = mailbox()
+        if provider {
+            edit = edit.command(.provider, argument: "byo_openrouter", subject: "", sequence: 1)
+        }
+        let profileKey = AccountAgent.profileKey(agent: target.agent)
+        let slot = provider ? "c_" + String(profileKey.dropFirst(2)) : profileKey
         edit.durable = true
         edit.about = "-----BEGIN PRIVATE KEY-----"
         do { try await box.enqueueManagement(edit); XCTFail("credential accepted") } catch {}
@@ -367,28 +380,28 @@ extension AgentMailboxV2Tests {
         try await box.enqueueManagement(edit)
         let interrupted = try await box.syncManagement(targets: [target])
         XCTAssertTrue(interrupted.deliveryFailed)
-        XCTAssertEqual(interrupted.records["queued-" + AccountAgent.profileKey(agent: target.agent)]?.value, edit)
-        XCTAssertNil(interrupted.records[AccountAgent.profileKey(agent: target.agent)])
+        XCTAssertEqual(interrupted.records["queued-" + slot]?.value, edit)
+        XCTAssertNil(interrupted.records[slot])
         let restarted = mailbox()
         let local = try await restarted.cachedManagement(targets: [target])
-        XCTAssertEqual(local[AccountAgent.profileKey(agent: target.agent)]?.value, edit)
+        XCTAssertEqual(local[slot]?.value, edit)
         let wrong = SignedAgentProfile.Target(origin: origin.description, owner: owner, host: target.host,
                                               agent: target.agent, workspace: "elsewhere", app: "app")
         let isolated = try await restarted.cachedManagement(targets: [wrong])
         XCTAssertTrue(isolated.isEmpty)
         _ = try await restarted.managementRecords(targets: [target])
         let result = try await restarted.managementRecords(targets: [target])
-        let record = try XCTUnwrap(result[AccountAgent.profileKey(agent: target.agent)])
+        let record = try XCTUnwrap(result[slot])
         XCTAssertTrue(SignatureVerifier.verify(record.event))
         XCTAssertEqual(record.value, edit)
         let cached = try await mailbox().cachedManagement(targets: [target])
-        XCTAssertEqual(cached[AccountAgent.profileKey(agent: target.agent)]?.value, edit)
+        XCTAssertEqual(cached[slot]?.value, edit)
         let bodies = await service.managementBodies
         XCTAssertEqual(bodies.count, 2)
         for body in bodies {
             let wire = String(decoding: body, as: UTF8.self)
-            XCTAssertFalse(wire.contains(edit.instructions))
-            XCTAssertFalse(wire.contains(edit.name))
+            XCTAssertFalse(wire.contains(provider ? edit.displayName : edit.instructions))
+            if !provider { XCTAssertFalse(wire.contains(edit.name)) }
             XCTAssertFalse(wire.contains(edit.request))
         }
     }

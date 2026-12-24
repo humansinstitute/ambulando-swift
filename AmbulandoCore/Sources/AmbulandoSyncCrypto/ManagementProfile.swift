@@ -26,7 +26,7 @@ public struct ManagementProfile: Sendable, Equatable {
         guard status == "pending" else { return false }
         if !controls { return true }
         switch Action(rawValue: name) {
-        case .internet, .cli, .model, .ask, .folder, .defaultDirectory, .removeAuthor, .addAuthor: return true
+        case .provider, .routerModel, .callLimit, .cliPath, .approveAll, .internet, .cli, .model, .ask, .folder, .defaultDirectory, .removeAuthor, .addAuthor: return true
         default: return false
         }
     }
@@ -90,6 +90,12 @@ public struct ManagementProfile: Sendable, Equatable {
             } else {
                 guard result.instructions.isEmpty, let action = Action(rawValue: result.name) else { throw Failure.invalid }
                 switch action {
+                case .routerModel:
+                    guard result.durable, !result.displayName.isEmpty, Int(result.about) != nil else { throw Failure.invalid }
+                case .cliPath:
+                    guard result.durable, !result.displayName.isEmpty, !result.about.isEmpty else { throw Failure.invalid }
+                case .provider, .callLimit, .approveAll:
+                    guard result.durable, !result.displayName.isEmpty, result.about.isEmpty else { throw Failure.invalid }
                 case .start, .stop, .ask:
                     guard result.displayName.isEmpty && result.about.isEmpty else { throw Failure.invalid }
                 case .defaultDirectory:
@@ -113,6 +119,8 @@ public struct ManagementRuntime: Codable, Equatable, Sendable {
     public var workspaceAuthorization: String?
     public var expires = 0, enrolled = 0
     public var automatic = false, routerAvailable = false, claudeAvailable = false, piAvailable = false
+    public var executablePath: String?
+    public var callLimit: Int?
     public var models = [String]()
     public var installed = [String](), trusted = [String](), activity = [String]()
     public var defaultDirectory: String?
@@ -122,7 +130,7 @@ public struct ManagementRuntime: Codable, Equatable, Sendable {
 
 extension ManagementProfile {
     public enum Action: String, Sendable, CaseIterable {
-        case enrolWorkspace, revokeWorkspace
+        case enrolWorkspace, revokeWorkspace, provider, routerModel, callLimit, cliPath, approveAll
         case start, stop, internet, cli, model, ask, folder, defaultDirectory, removeAuthor, addAuthor
     }
 
