@@ -2478,6 +2478,14 @@ enum MacRoutineExecution {
     }
   }
 
+  static func requiresRequest(_ binding: CoreJSON, local: String?, agentsEnabled: Bool) throws -> Bool {
+    guard let fingerprint = binding["verified_fingerprint"]?.text, !fingerprint.isEmpty
+    else { throw FreshCoreError("binding_mismatch") }
+    guard local == fingerprint else { return true }
+    guard agentsEnabled else { throw FreshCoreError("local_agents_disabled") }
+    return false
+  }
+
   static func preflightCode(_ error: Error) -> String? {
     if let check = error as? RoutinePreflightError {
       return (check.check == .binding ? "binding" : "inspect") + "_http_" + String(check.status)
@@ -2485,7 +2493,7 @@ enum MacRoutineExecution {
     guard let problem = error as? FreshCoreError else { return nil }
     switch problem.code {
     case "routine_ledger_unavailable": return "assign_http_" + String(problem.status ?? 0)
-    case "other_mac", "local_key_missing", "assignment_cancelled",
+    case "local_agents_disabled", "other_mac", "local_key_missing", "assignment_cancelled",
          "assignment_unavailable", "binding_mismatch", "routine_paused", "edition_changed", "assignment_unconfirmed":
       return problem.code
     default: return nil
@@ -2519,6 +2527,7 @@ enum MacRoutineExecution {
     case "routine_scope_mismatch": return "The saved scope or channel no longer matches. Check the routine in Edit Routine."
     case "child_unavailable": return "A linked routine is unavailable. Check the linked version and its channel."
     case "binding_mismatch": return "Check the device enrolment and step agents in this workspace."
+    case "local_agents_disabled": return "Run did not start. This Routine targets this Mac. Enable Agents here, then retry."
     case "local_key_missing": return "Unlock Ambulando, start Agents and check this Mac in Devices."
     case "other_mac": return "This version names another Mac. Use that Mac or edit the routine and save a new version for this one."
     case "edition_changed": return "Refresh and review the current version."
@@ -2666,7 +2675,7 @@ enum MacRoutineExecution {
     else { local = await AgentRoutineSetup.fingerprint() }
     guard target.isCurrent, model.isUnlocked else { throw FreshCoreError("workspace_unavailable") }
     if testRun, !legacy, record["workspace_device"] == .bool(true),
-      local != binding["verified_fingerprint"]?.text || model.agentAccount == nil {
+      try requiresRequest(binding, local: local, agentsEnabled: model.agentAccount != nil) {
       guard let decision = record["decision"]?.text else { throw FreshCoreError("assignment_unavailable") }
       if record["owner_manual"] == .bool(true) {
         guard let scopeID = model.navigation.value.groups.flatMap(\.channels).first(where: {
@@ -2960,7 +2969,7 @@ private struct RoutineRunPanel: View {
           try await MacRoutineExecution.localCheck(target, model, allowRequest: true)(binding)
           if binding["executor_id"] == binding["binding_id"], binding.label("device_suite") == "nostr-v1" {
             let fingerprint = await AgentRoutineSetup.enrolledFingerprint()
-            elsewhere = fingerprint != binding["verified_fingerprint"]?.text || model.agentAccount == nil
+            elsewhere = try MacRoutineExecution.requiresRequest(binding, local: fingerprint, agentsEnabled: model.agentAccount != nil)
           }
           if !Task.isCancelled { deviceCheck = nil }
         } catch {
