@@ -418,25 +418,21 @@ final class RoutineSandboxTests: XCTestCase {
         try await cliRun(kind: .codex, approveAll: true)
     }
 
-    /// The Routine bridge policy must never be wider than the chat bridge for the same binding.
-    func testRoutineSigningPolicyIsNoWiderThanChat() throws {
+    func testRoutineSigningMatchesChat() throws {
         let workspace = UUID().uuidString.lowercased()
-        let routine = AgentSigningPolicy(allowedNStackOrigins: [Self.origin], allowedWorkspaces: [workspace])
-        var chat = routine
-        chat.allowsCLIReadRoutes = true
-        chat.allowsCLIRecordSync = true
-        let base = "\(Self.origin)/api/v4/flightdeck-pg/workspaces/\(workspace)"
+        let routine = AgentSigningPolicy.jobBridge(origin: Self.origin, workspace: workspace, repairOnly: false)
+        let chat = AgentSigningPolicy.jobBridge(origin: Self.origin, workspace: workspace)
+        let repair = AgentSigningPolicy.jobBridge(origin: Self.origin, workspace: workspace, repairOnly: true)
+        let base = "\(Self.origin)/api/v4/flightdeck-pg/workspaces/"
         let id = UUID().uuidString.lowercased()
-        let probes: [(String, String)] = [
-            ("GET", "/me"), ("GET", "/members"), ("GET", "/scopes"), ("GET", "/threads/\(id)"), ("GET", "/docs/\(id)/body"),
-            ("GET", "/files/\(id)/object"), ("POST", "/authority-changes"), ("GET", "/channels/\(id)/messages"),
-        ]
-        for (method, sub) in probes {
-            let url = URL(string: base + sub)!
-            let routineAllowed = (try? routine.verifyNStackRequest(url: url, method: method)) != nil
-            let chatAllowed = (try? chat.verifyNStackRequest(url: url, method: method)) != nil
-            XCTAssertFalse(routineAllowed && !chatAllowed, "\(method) \(sub) is wider for routines")
+        for policy in [chat, routine] {
+            for sub in ["/threads/\(id)", "/docs/\(id)/body", "/files/\(id)/object", "/record-sync/clients/\(id)?protocol_version=2"] {
+                let url = URL(string: base + workspace + sub)!
+                XCTAssertNoThrow(try policy.verifyNStackRequest(url: url, method: "GET"))
+                XCTAssertThrowsError(try repair.verifyNStackRequest(url: url, method: "GET"))
+                XCTAssertThrowsError(try policy.verifyNStackRequest(url: URL(string: base + id + sub)!, method: "GET"))
+            }
+            XCTAssertThrowsError(try policy.verifyNStackRequest(url: URL(string: base + workspace + "/authority-changes")!, method: "POST"))
         }
-        XCTAssertThrowsError(try routine.verifyNStackRequest(url: URL(string: base + "/threads/\(id)")!, method: "GET"))
     }
 }

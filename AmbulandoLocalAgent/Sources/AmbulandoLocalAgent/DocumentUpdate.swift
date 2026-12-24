@@ -2,7 +2,7 @@ import Foundation
 import Synchronization
 
 /// A private, single-request grant. Neither a caller-selected URL nor a storage ID
-/// can enter the signing policy. The bridge returns only the final document response.
+/// can enter the signing policy. The bridge returns only the final publication response.
 struct DocumentUpdate: Sendable {
     let workspace: String
     private let target: URL
@@ -32,13 +32,8 @@ struct DocumentUpdate: Sendable {
               let origin = try? AgentSigningPolicy.normalizedOrigin(bound),
               let scope = session.context.scope_id, let channel = session.context.channel_id,
               let app = session.context.app_npub, NostrKeys.isValidNpub(app),
-              let doc = input["doc_id"] as? String, doc.utf8.count == 36, isLowercaseUUID(doc),
-              let version = input["row_version"] as? NSNumber,
-              CFGetTypeID(version) != CFBooleanGetTypeID(),
-              let row = Int(version.stringValue), row > 0,
-              Set(input.keys).isSubset(of: ["v","session","op","workspace_id","doc_id","row_version",
-                                             "title","summary","body","base_version_id","base_body_sha256_hex"])
-        else { return HostLaunchBridge.failure("operation_denied", "Invalid document or workspace binding.") }
+              isLowercaseUUID(channel)
+        else { return HostLaunchBridge.failure("operation_denied", "Invalid workspace binding.") }
 
         func call(_ method: String, _ path: String, _ payload: JSON? = nil) throws -> JSON {
             guard valid(), let url = URL(string: origin + path) else { throw Failure.denied }
@@ -62,6 +57,62 @@ struct DocumentUpdate: Sendable {
         }
 
         let base = "/api/v4/flightdeck-pg/workspaces/\(workspace)"
+        func upload(_ bytes: Data, name: String, mime: String) throws -> String {
+            let prepared = try call("POST", base + "/storage/prepare", [
+                "file_name": name, "size_bytes": bytes.count, "content_type": mime])
+            guard let object = prepared["object_id"] as? String, object.utf8.count == 36,
+                  isLowercaseUUID(object) else { throw Failure.denied }
+            let storage = "/api/v4/storage/" + object
+            _ = try call("PUT", storage, ["base64_data": bytes.base64EncodedString()])
+            _ = try call("POST", storage + "/complete", ["size_bytes": bytes.count, "sha256_hex": SHA256Hex.of(bytes)])
+            return object
+        }
+
+        if input["op"] as? String == "content_create" {
+            guard input["channel_id"] as? String == channel,
+                  let kind = input["kind"] as? String, ["document", "file", "html"].contains(kind),
+                  let title = input["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let mime = input["content_type"] as? String, !mime.isEmpty,
+                  let encoded = input["base64_data"] as? String, let bytes = Data(base64Encoded: encoded),
+                  Set(input.keys).isSubset(of: ["v","session","op","workspace_id","channel_id","kind",
+                                                "title","content_type","base64_data","summary","description","folder_id"])
+            else { return HostLaunchBridge.failure("operation_denied", "Invalid channel content.") }
+            do {
+                let document = kind == "document"
+                var record: JSON = [document ? "title" : "display_name": title]
+                if document {
+                    guard mime == "application/vnd.wingman.flightdeck.document-content+json",
+                          let body = try JSONSerialization.jsonObject(with: bytes) as? JSON,
+                          body["format"] as? String == "document_content_v1",
+                          body["content_model"] is JSON else { throw Failure.denied }
+                    record["summary"] = input["summary"] as? String
+                } else if kind == "html" {
+                    guard mime == "text/html", String(data: bytes, encoding: .utf8) != nil else { throw Failure.denied }
+                    let artefact: JSON = ["schema_version": 1, "type": "html", "format_version": 1, "editor_id": "builtin.html"]
+                    record["metadata"] = ["html_artifact": true, "artefact": artefact] as JSON
+                } else {
+                    record["description"] = input["description"] as? String
+                    if let folder = input["folder_id"] {
+                        guard let id = folder as? String, isLowercaseUUID(id) else { throw Failure.denied }
+                        record["folder_id"] = id
+                    }
+                }
+                record["storage_object_id"] = try upload(bytes, name: document ? "document.document.json" : title, mime: mime)
+                let result = try call("POST", base + "/channels/" + channel + (document ? "/docs" : "/files"), record)
+                return ["v": HostLaunchBridge.version, "ok": true, "result": result]
+            } catch Failure.http(let status) {
+                return HostLaunchBridge.failure("content_create_failed", "Publication returned HTTP \(status).")
+            } catch {
+                return HostLaunchBridge.failure("content_create_failed", "Publication could not be confirmed.")
+            }
+        }
+        guard let doc = input["doc_id"] as? String, doc.utf8.count == 36, isLowercaseUUID(doc),
+              let version = input["row_version"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID(),
+              let row = Int(version.stringValue), row > 0,
+              Set(input.keys).isSubset(of: ["v","session","op","workspace_id","doc_id","row_version",
+                                             "title","summary","body","base_version_id","base_body_sha256_hex"])
+        else { return HostLaunchBridge.failure("operation_denied", "Invalid document or workspace binding.") }
         do {
             var patch: JSON = ["row_version": row]
             for field in ["title", "summary"] where input[field] != nil {
@@ -85,14 +136,8 @@ struct DocumentUpdate: Sendable {
                 else { throw Failure.http(409) }
                 let model: JSON = ["content": body, "content_format": NSNull(), "content_blocks": []]
                 let bytes = try JSONSerialization.data(withJSONObject: ["format": "document_content_v1", "content_model": model])
-                let prepared = try call("POST", base + "/storage/prepare", [
-                    "file_name": doc + ".document.json", "size_bytes": bytes.count,
-                    "content_type": "application/vnd.wingman.flightdeck.document-content+json"])
-                guard let object = prepared["object_id"] as? String, object.utf8.count == 36, isLowercaseUUID(object) else { throw Failure.denied }
-                let storage = "/api/v4/storage/" + object
-                _ = try call("PUT", storage, ["base64_data": bytes.base64EncodedString()])
-                _ = try call("POST", storage + "/complete", ["size_bytes": bytes.count, "sha256_hex": SHA256Hex.of(bytes)])
-                patch["storage_object_id"] = object
+                patch["storage_object_id"] = try upload(bytes, name: doc + ".document.json",
+                    mime: "application/vnd.wingman.flightdeck.document-content+json")
                 patch["base_version_id"] = id
                 patch["base_body_sha256_hex"] = hash
             }

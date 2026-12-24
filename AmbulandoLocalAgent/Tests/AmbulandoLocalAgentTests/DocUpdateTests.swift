@@ -85,3 +85,52 @@ struct DocUpdateTests {
         }
     }
 }
+
+extension DocUpdateTests {
+    @Test(arguments: ["chat", "routine"], ["document", "file", "html"])
+    func signedCreation(job: String, kind: String) throws {
+        let workspace = HostLaunchBridgeTests.workspace
+        let origin = HostLaunchBridgeTests.origin
+        let channel = HostLaunchBridgeTests.thread
+        let object = UUID().uuidString.lowercased()
+        let identity = try LocalAgentIdentity.loadOrCreate(secretStore: InMemorySecretStore(), account: "test")
+        let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: workspace)
+        let context = HostBridgeContext(origin: origin, workspace_id: workspace, app_npub: HostLaunchBridgeTests.app,
+                                        scope_id: workspace, channel_id: channel, job_id: "test", job_kind: job)
+        let session = HostLaunchBridge.Session(context: context, agentId: "test", agentNpub: identity.npub,
+                                               sign: .init(identity: identity, policy: policy), authorized: { true })
+        let doc = kind == "document"
+        let mime = doc ? "application/vnd.wingman.flightdeck.document-content+json" : "text/html"
+        let body = doc ? #"{"format":"document_content_v1","content_model":{"content":"Hello"}}"# : "<p>Hello</p>"
+        let input: DocumentUpdate.JSON = ["op": "content_create", "workspace_id": workspace, "channel_id": channel,
+            "kind": kind, "title": "Test", "content_type": mime, "base64_data": Data(body.utf8).base64EncodedString()]
+        var paths = [String]()
+        let result = DocumentUpdate.run(input, session: session, valid: { true }) { request in
+            let path = try #require(request.url?.path)
+            paths.append(path)
+            #expect(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Nostr ") == true)
+            if path.hasSuffix("/prepare") { return try JSONSerialization.data(withJSONObject: ["object_id": object]) }
+            if path.contains("/channels/") {
+                let bytes = try #require(request.httpBody)
+                let record = try #require(JSONSerialization.jsonObject(with: bytes) as? DocumentUpdate.JSON)
+                #expect(record["storage_object_id"] as? String == object)
+                #expect((record["metadata"] != nil) == (kind == "html"))
+            }
+            return Data("{}".utf8)
+        }
+        let base = "/api/v4/flightdeck-pg/workspaces/" + workspace
+        let storage = "/api/v4/storage/" + object
+        #expect(paths == [base + "/storage/prepare", storage, storage + "/complete",
+                          base + "/channels/" + channel + (doc ? "/docs" : "/files")])
+        #expect(result["ok"] as? Bool == true)
+        for key in ["workspace_id", "channel_id", "storage_object_id"] {
+            var bad = input
+            bad[key] = object
+            let denied = DocumentUpdate.run(bad, session: session, valid: { true }) { _ in
+                Issue.record("Unexpected request")
+                return Data()
+            }
+            #expect(denied["ok"] as? Bool == false)
+        }
+    }
+}

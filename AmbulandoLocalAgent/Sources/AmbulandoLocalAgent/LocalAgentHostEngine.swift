@@ -949,9 +949,7 @@ public actor LocalAgentHostEngine {
         let db = db, identity = identity, jobId = job.id
         var sign: HostLaunchBridge.Signer?
         if let bound, let url = URL(string: bound.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) {
-            var policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [bound.workspaceId])
-            policy.allowsCLIReadRoutes = true
-            policy.allowsCLIRecordSync = true
+            let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: bound.workspaceId)
             sign = .init(identity: identity, policy: policy)
         }
         return launchBridge.open(context: context, agentId: agentKey, agentNpub: identity.npub, sign: sign) {
@@ -1879,7 +1877,7 @@ extension LocalAgentHostEngine {
                 guard let url = URL(string: binding.origin), let origin = try? AgentSigningPolicy.normalizedOrigin(url) else {
                     return nil
                 }
-                let policy = AgentSigningPolicy(allowedNStackOrigins: [origin], allowedWorkspaces: [binding.workspaceId])
+                let policy = AgentSigningPolicy.jobBridge(origin: origin, workspace: binding.workspaceId, repairOnly: repairOnly)
                 let bridgeContext = HostBridgeContext(
                     origin: binding.origin,
                     workspace_id: binding.workspaceId,
@@ -1910,6 +1908,7 @@ extension LocalAgentHostEngine {
                     agentNpub: identityRef.npub,
                     sign: signer
                 ) {
+                    if let routineCurrent, (try? routineCurrent()) != true { return false }
                     guard (try? dbRef.desiredState()) == .enabled,
                           (try? dbRef.providerConfig()) == original,
                           (try? dbRef.folderGrants()) == folders,

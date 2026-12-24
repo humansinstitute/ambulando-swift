@@ -147,6 +147,14 @@ public enum SecretRedactor {
 public struct AgentSigningPolicy: Sendable {
     public var allowedNStackOrigins: Set<String>
     public var allowedWorkspaces: Set<String>
+    static func jobBridge(origin: String, workspace: String, repairOnly: Bool = false) -> Self {
+        var policy = Self(allowedNStackOrigins: [origin], allowedWorkspaces: [workspace])
+        policy.allowsCLIReadRoutes = !repairOnly
+        policy.allowsCLIRecordSync = !repairOnly
+        policy.routineRepairOnly = repairOnly
+        return policy
+    }
+
     var routineApp: String?
     var allowsAgentSourceReads = false
     public var allowedRelayOrigin: String?
