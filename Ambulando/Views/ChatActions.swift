@@ -141,8 +141,10 @@ struct MessageCell: View, Equatable {
                 RoutineMessageActions(link: link).padding(.leading, 60).padding(.vertical, 4)
             }
             if model.identity.npub != nil && !message.deleted && !inherited {
-                ReactionBar(reactions: reactions, me: model.identity.npub) { toggle($0) }
+                ReactionBar(reactions: reactions, me: model.identity.npub, inspect: sessionAction) { toggle($0) }
                     .padding(.leading, 60).padding(.trailing, 16)
+            } else if let sessionAction {
+                SessionButton(action: sessionAction).frame(maxWidth: .infinity)
             }
             ForEach(writes.filter { [.messageEdit, .messageDelete].contains($0.kind) }) { item in
                 WriteStatusLine(item: item, label: item.kind == .messageEdit ? "Edit" : "Delete").padding(.leading, 60).padding(.trailing, 16).padding(.bottom, 6)
@@ -158,6 +160,11 @@ struct MessageCell: View, Equatable {
                 model.submit(WriteIntent(kind: .messageDelete, targetId: message.id, payload: ["row_version": message.rowVersion]), in: workspace)
             }
         }
+    }
+
+    private var sessionAction: (() -> Void)? {
+        guard let sessionLink, let inspectSession else { return nil }
+        return { inspectSession.wrappedValue = sessionLink }
     }
 
     /// The message's actions, shared by the visible ⋮ menu and the long-press / right-click menu.
@@ -338,15 +345,22 @@ struct MessageCell: View, Equatable {
 /// Tapping a pill, the thumbs-up or a picker emoji adds your reaction, or removes it when you already made it.
 /// Packs pills into bounded rows, including at accessibility text sizes.
 private struct ReactionFlowLayout: Layout {
+    let hasSession: Bool
     let spacing: CGFloat
 
     private func arrangement(width: CGFloat, subviews: Subviews) -> (CGSize, [CGPoint]) {
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
         var points: [CGPoint] = []
-        for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
+        for (index, view) in subviews.enumerated() {
+            let isSession = hasSession && index == subviews.count - 1
+            let size = view.sizeThatFits(isSession ? ProposedViewSize(width: width, height: nil) : .unspecified)
             if x > 0 && x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
-            points.append(CGPoint(x: x, y: y))
+            if isSession {
+                // Compensate for the message's unequal leading and trailing insets.
+                x = max(x, (width - size.width) / 2 - (60 - 16) / 2)
+            }
+            let offset = isSession ? max(0, (rowHeight - size.height) / 2) : 0
+            points.append(CGPoint(x: x, y: y + offset))
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
@@ -360,14 +374,25 @@ private struct ReactionFlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let points = arrangement(width: bounds.width, subviews: subviews).1
         for (index, view) in subviews.enumerated() {
-            view.place(at: CGPoint(x: bounds.minX + points[index].x, y: bounds.minY + points[index].y), anchor: .topLeading, proposal: .unspecified)
+            let isSession = hasSession && index == subviews.count - 1
+            view.place(at: CGPoint(x: bounds.minX + points[index].x, y: bounds.minY + points[index].y), anchor: .topLeading, proposal: isSession ? ProposedViewSize(width: bounds.width, height: nil) : .unspecified)
         }
+    }
+}
+
+private struct SessionButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button("View session", systemImage: "clock.arrow.circlepath", action: action)
+            .buttonStyle(.borderless).font(.amb(.caption))
+            .accessibilityIdentifier("message.viewSession")
     }
 }
 
 struct ReactionBar: View {
     let reactions: [ReactionRecord]
     let me: String?
+    var inspect: (() -> Void)? = nil
     let toggle: (String) -> Void
     @State private var picking = false
 
@@ -383,7 +408,7 @@ struct ReactionBar: View {
     var body: some View {
         let counts = Dictionary(grouping: reactions, by: \.emoji)
         let ordered = ReactionEmoji.allCases.filter { counts[$0.rawValue] != nil }
-        ReactionFlowLayout(spacing: 4) {
+        ReactionFlowLayout(hasSession: inspect != nil, spacing: 4) {
             ForEach(ordered, id: \.self) { emoji in
                 let list = counts[emoji.rawValue] ?? []
                 let mine = list.contains { $0.reactorNpub == me }
@@ -433,6 +458,7 @@ struct ReactionBar: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("reaction.picker")
             }
+            if let inspect { SessionButton(action: inspect).frame(minHeight: side) }
         }
         .padding(.top, 6).padding(.bottom, 8)
         .accessibilityElement(children: .contain)

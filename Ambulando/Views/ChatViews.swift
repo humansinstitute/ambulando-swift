@@ -584,10 +584,6 @@ struct ThreadView: View {
                         #else
                         MessageCell(message: message, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId, sessionLink: snapshot.value.sessions[message.id], inspectSession: $session).equatable()
                         #endif
-                        if let key = snapshot.value.sessions[message.id] {
-                            Button("View session", systemImage: "clock.arrow.circlepath") { session = key }
-                                .buttonStyle(.borderless).font(.amb(.caption)).padding(.horizontal, 24)
-                        }
                         // The root, or the first message of a thread stored without its source id.
                         if (message.isThreadRoot || (index == 0 && snapshot.value.windowStart == 0)) && snapshot.value.order.count > 1 {
                             RepliesRule(count: snapshot.value.order.count - 1)
