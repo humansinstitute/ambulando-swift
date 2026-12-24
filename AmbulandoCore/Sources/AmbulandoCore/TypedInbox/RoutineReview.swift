@@ -767,6 +767,8 @@ import RoutineStorage
             let subject = request["subject_id"], let channel = request["channel_id"] else { return nil }
           return .object(["id": occurrence, "version_id": version, "routine_id": subject, "container_id": channel,
             "state": .string(state), "row_version": .string(revision), "owner_manual": .bool(true),
+            "awaiting_result": .bool(state == "queued" || state == "claimed"),
+            "can_rerun": .bool(state == "completed" || ManualRejection(rawValue: state) != nil),
             "queued_at": row["created_at"] ?? .null, "sealed_answer": answer ?? .null])
         }
       }

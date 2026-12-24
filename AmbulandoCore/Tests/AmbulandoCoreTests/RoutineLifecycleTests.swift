@@ -427,12 +427,17 @@ final class RoutineLifecycleTests: XCTestCase, @unchecked Sendable {
         server.manual = original
         try await runtime.claimDeclaration(request, sign: sign)
         do { try await runtime.rejectDeclaration(request, reason: .changed, sign: sign); XCTFail("Claim overwritten") } catch {}
+        let claimedHistory = try await runtime.manualRunHistory()
+        XCTAssertEqual(claimedHistory.first?["awaiting_result"], .bool(true))
+        XCTAssertEqual(claimedHistory.first?["can_rerun"], .bool(false))
         let remaining = try await runtime.pendingDeclarations(fingerprint: fingerprint)
         XCTAssertTrue(remaining.isEmpty)
         do { try await runtime.claimDeclaration(request, sign: sign); XCTFail("Duplicate claim") } catch {}
         try await runtime.finishDeclaration(request, result: Data(#"{"final":"private-answer"}"#.utf8), sign: sign)
         let history = try await runtime.manualRunHistory()
         XCTAssertEqual(history.first?["state"]?.text, "completed")
+        XCTAssertEqual(history.first?["awaiting_result"], .bool(false))
+        XCTAssertEqual(history.first?["can_rerun"], .bool(true))
         XCTAssertEqual(history.first?["answer"]?.text, "private-answer")
         XCTAssertFalse(String(describing: server.manual).contains("private-answer"))
         XCTAssertTrue(server.requests.isEmpty)
