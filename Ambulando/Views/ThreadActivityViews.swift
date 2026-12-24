@@ -22,6 +22,7 @@ struct ThreadActivityStrip: View {
     let workspace: WorkspaceRecord
     let store: LocalStore
     /// Reports the newest shown activity line, so the list can follow it when the reader is at the newest message.
+    var inspect: (AgentSessionLink) -> Void
     var onTail: (String) -> Void = { _ in }
     @State private var snapshot = LiveQuery<ThreadActivitySnapshot>(initial: ThreadActivitySnapshot())
 
@@ -41,7 +42,7 @@ struct ThreadActivityStrip: View {
             let now = ServerClock.shared.now(origin: origin)
             let visible = Self.visible(snapshot.value.items, now: now)
             VStack(spacing: 6) {
-                ForEach(visible) { item in ThreadActivityCard(item: item, now: now) }
+                ForEach(visible) { item in ThreadActivityCard(item: item, now: now, inspect: { inspect(AgentSessionLink(id: item.id, agent: item.record.agentNpub, turn: item.record.turnId, row: item.id)) }) }
             }
             .padding(.horizontal, 12)
             .padding(.top, visible.isEmpty ? 0 : 6)
@@ -136,6 +137,7 @@ private struct ActivitySchedule: TimelineSchedule {
 private struct ThreadActivityCard: View {
     let item: ThreadActivitySnapshot.Item
     let now: Date
+    let inspect: () -> Void
     @State private var expanded = false
     /// Lines shown before "Show all" while live; a stopped or finished turn starts collapsed.
     static let collapsedLines = 3
@@ -143,7 +145,7 @@ private struct ThreadActivityCard: View {
     var body: some View {
         let phase = AgentLiveness.phase(item.record, now: now)
         VStack(alignment: .leading, spacing: 6) {
-            Button { if !phase.isLive || item.commentary.count > Self.collapsedLines { expanded.toggle() } } label: {
+            Button(action: inspect) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     if phase == .working {
                         ProgressView().controlSize(.mini).accessibilityHidden(true)
@@ -154,15 +156,16 @@ private struct ThreadActivityCard: View {
                     Text(status(phase)).font(.amb(.caption)).foregroundStyle(tint(phase)).lineLimit(1)
                         .accessibilityIdentifier("thread.activity.status")
                     Spacer(minLength: 0)
-                    if !phase.isLive || item.commentary.count > Self.collapsedLines {
-                        Image(systemName: open(phase) ? "chevron.up" : "chevron.down").font(.amb(.caption2)).foregroundStyle(Amb.mutedForeground)
-                    }
+                    Label("View session", systemImage: "chevron.right").font(.amb(.caption))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("thread.activity.header")
+            if !item.commentary.isEmpty && (!phase.isLive || item.commentary.count > Self.collapsedLines) {
+                Button(expanded ? "Show less" : "Show updates") { expanded.toggle() }.font(.amb(.caption))
+            }
             if open(phase) || (phase.isLive && !item.commentary.isEmpty) {
                 let lines = open(phase) ? Array(item.commentary.reversed()) : Array(item.commentary.suffix(Self.collapsedLines))
                 VStack(alignment: .leading, spacing: 3) {
@@ -236,4 +239,119 @@ private struct ThreadActivityCard: View {
         f.dateFormat = "HH:mm"
         return f
     }()
+}
+
+struct AgentSessionLink: Sendable, Equatable, Identifiable {
+    let id: String
+    let agent: String
+    let turn: String?
+    let row: String?
+
+    nonisolated static func reply(_ message: MessageRecord) -> Self? {
+        guard !message.deleted, let agent = message.senderNpub,
+              message.raw.range(of: Data("ambulando_local_agent_job_id".utf8)) != nil,
+              let object = try? JSONSerialization.jsonObject(with: message.raw) as? [String: Any],
+              let metadata = object["metadata"] as? [String: Any],
+              let job = metadata["ambulando_local_agent_job_id"] as? String, !job.isEmpty else { return nil }
+        return Self(id: message.id, agent: agent, turn: job, row: nil)
+    }
+}
+
+struct AgentSessionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var model
+    let key: AgentSessionLink
+    let target: ChatTarget
+    let store: LocalStore
+    let messages: [MessageRecord]
+    let sessions: [String: AgentSessionLink]
+    private struct History: Equatable, Sendable {
+        var record: AgentActivityRecord?
+        var prompt: MessageRecord?
+        var lines: [AgentCommentaryEntry] = []
+    }
+    @State private var history = LiveQuery<History>(initial: History())
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text("Agent session").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+            Divider()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    Text("Showing available public updates. Earlier history may be incomplete.").font(.caption).foregroundStyle(.secondary)
+                    if let record = history.value.record {
+                        let origin = model.connection.flatMap { try? TowerOrigin($0.origin).description }
+                        TimelineView(.periodic(from: .now, by: 5)) { _ in
+                            Text(status(record, now: ServerClock.shared.now(origin: origin))).font(.subheadline.bold())
+                        }
+                        if let prompt = history.value.prompt { entry("Request", prompt.createdAt, prompt.body) }
+                        ForEach(history.value.lines) { line in entry("Update", line.createdAt, line.text) }
+                        if history.value.lines.isEmpty, let text = record.latestText {
+                            entry("Update", record.updatedAt, text)
+                        }
+                    } else if history.loaded {
+                        Text("No activity saved for this session.")
+                    } else { ProgressView() }
+                    ForEach(messages) { message in
+                        if message.workspaceId == target.workspaceId, message.channelId == target.channelId,
+                           message.threadId == target.threadId, message.senderNpub == key.agent,
+                           let turn = key.turn, sessions[message.id]?.turn == turn,
+                           key.row != nil || message.id == key.id {
+                            entry("Reply", message.createdAt, message.body)
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }
+        }
+        .padding()
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 540)
+        #endif
+        .task(id: key.id) {
+            guard let thread = target.threadId else { return }
+            let w = target.workspaceId, channel = target.channelId, store = store, key = key
+            history.start(store: store, keepingValue: false, matches: {
+                ($0.workspaceId == w || $0.workspaceId == nil) && [.agents, .messages].contains($0.table)
+            }) {
+                let matches = try await store.reader.threadAgentActivities(workspaceId: w, threadId: thread, limit: 50).filter {
+                    $0.channelId == channel && $0.agentNpub == key.agent && $0.turnId == key.turn && (key.row == nil || key.row == $0.id)
+                }
+                guard matches.count == 1, let record = matches.first else { return History() }
+                var result = History(record: record)
+                if let id = record.triggerMessageId, let prompt = try await store.reader.message(workspaceId: w, id: id),
+                   !prompt.deleted, prompt.channelId == channel, prompt.threadId == thread { result.prompt = prompt }
+                let lines = try await store.reader.agentCommentary(workspaceId: w, activityRowIds: [record.id], perActivity: 50)
+                result.lines = (lines[record.id] ?? []).filter { $0.turnId == record.turnId }.sorted { $0.sequence < $1.sequence }
+                return result
+            }
+        }
+    }
+
+    private func entry(_ title: String, _ time: String, _ body: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(title) · \(ChatTime.label(time))").font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: body)
+        }
+    }
+
+    private func status(_ record: AgentActivityRecord, now: Date) -> String {
+        let phase = AgentLiveness.phase(record, now: now)
+        let title: String = switch phase {
+        case .working: "Working"
+        case .waiting: "Waiting for you"
+        case .queued: "Queued"
+        case .completed: "Completed"
+        case .cancelled: "Cancelled"
+        case .failed: "Failed"
+        case .stopped: "Stopped responding"
+        }
+        guard let start = ChatTime.date(record.createdAt),
+              let end = phase.isLive ? now : ChatTime.date(record.terminalAt ?? record.updatedAt) else { return title }
+        let seconds = max(0, Int(end.timeIntervalSince(start)))
+        return "\(title) · \(seconds / 60)m \(seconds % 60)s"
+    }
 }

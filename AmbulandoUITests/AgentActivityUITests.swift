@@ -79,6 +79,19 @@ final class AgentActivityUITests: XCTestCase {
         XCTAssertEqual(reply.value as? String, "Draft kept while Rick works", "live updates never touch the draft")
     }
 
+    func testSessionFollowsLiveUpdatesAndReopensFromCompletedCard() {
+        let app = openReview(["-AmbulandoFixtureAgentActivity"])
+        XCTAssertTrue(line(app, "Reading the conversation").waitForExistence(timeout: 25))
+        headerLabel(app, containing: "Working").tap()
+        XCTAssertTrue(app.staticTexts["Agent session"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Checking the outbox retry states"].waitForExistence(timeout: 20))
+        app.buttons["Done"].tap()
+        let finished = headerLabel(app, containing: "Earlier activity · completed")
+        XCTAssertTrue(finished.waitForExistence(timeout: 40))
+        finished.tap()
+        XCTAssertTrue(app.staticTexts["Reading the conversation"].waitForExistence(timeout: 5))
+    }
+
     func testTurnThatStopsRenewingShowsStoppedRespondingNotFinished() {
         let app = openReview(["-AmbulandoFixtureAgentActivityStall"])
         XCTAssertTrue(line(app, "Comparing request ids across retries").waitForExistence(timeout: 30))

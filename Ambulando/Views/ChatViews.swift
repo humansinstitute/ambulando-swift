@@ -119,6 +119,7 @@ struct ThreadSnapshot: Sendable, Equatable {
     var hasNewer = false
     var pageIdentity = 0
     var title = ""
+    var sessions: [String: AgentSessionLink] = [:]
     var messages: [MessageRecord] = []
     var pending: [OutboxItem] = []
     var people = PeopleDirectory()
@@ -483,6 +484,7 @@ struct ThreadView: View {
     /// Where the reader left this thread last time it was open (nil: open at the newest message).
     @State private var resumeAt: String?
     /// The newest agent activity line shown at the end of the thread.
+    @State private var session: AgentSessionLink?
     @State private var activityTail = ""
 
     init(target: ChatTarget, workspace: WorkspaceRecord, store: LocalStore, inlineHeader: Bool = false) {
@@ -582,6 +584,10 @@ struct ThreadView: View {
                         #else
                         MessageCell(message: message, people: snapshot.value.people, workspace: workspace, extras: snapshot.value.extras.forMessage(message.id), effectiveThreadId: target.threadId).equatable()
                         #endif
+                        if let key = snapshot.value.sessions[message.id] {
+                            Button("View session", systemImage: "clock.arrow.circlepath") { session = key }
+                                .buttonStyle(.borderless).font(.amb(.caption)).padding(.horizontal, 24)
+                        }
                         // The root, or the first message of a thread stored without its source id.
                         if (message.isThreadRoot || (index == 0 && snapshot.value.windowStart == 0)) && snapshot.value.order.count > 1 {
                             RepliesRule(count: snapshot.value.order.count - 1)
@@ -602,7 +608,7 @@ struct ThreadView: View {
                 }
                 // Live agent activity belongs at the newest end of the conversation, after the replies.
                 if !snapshot.value.hasNewer {
-                    ThreadActivityStrip(target: target, workspace: workspace, store: store) { activityTail = $0 }
+                    ThreadActivityStrip(target: target, workspace: workspace, store: store, inspect: { session = $0 }) { activityTail = $0 }
                 }
                 if snapshot.value.hasNewer { pageButton(earlier: false) }
             }
@@ -615,6 +621,9 @@ struct ThreadView: View {
         .contentMargins(.vertical, 8, for: .scrollContent)
         #endif
         // New public commentary is followed like a new message: only when the reader is already at the newest one.
+        .sheet(item: $session) { key in
+            AgentSessionSheet(key: key, target: target, store: store, messages: snapshot.value.messages, sessions: snapshot.value.sessions)
+        }
         .modifier(FollowLatest(lastId: (snapshot.value.pending.last?.id ?? snapshot.value.messages.last?.id).map { activityTail.isEmpty ? $0 : "\($0)|\(activityTail)" },
                                pendingCount: snapshot.value.pending.count, nearBottom: atNewest && !snapshot.value.hasNewer,
                                resumeAt: (pageIdentity > 0 ? windowAnchor : resumeAt).flatMap { id in snapshot.value.messages.contains { $0.id == id } ? id : nil }))
@@ -740,6 +749,10 @@ struct ThreadView: View {
                 let title = record?.title.map(MentionCodec.plain) ?? history.first.map { MentionCodec.plain($0.body) } ?? ""
                 let days = ChatDay.breaks(window.messages, id: \.id, time: \.createdAt)
                 next.order = window.order; next.windowStart = window.start; next.hasEarlier = window.hasEarlier; next.hasNewer = window.hasNewer
+                next.sessions = [:]
+                for message in window.messages where message.threadId == threadId && message.channelId == target.channelId {
+                    next.sessions[message.id] = AgentSessionLink.reply(message)
+                }
                 next.title = String(title.prefix(60)); next.messages = window.messages; next.archived = record?.archived ?? false
                 next.participants = try await store.reader.threadParticipantNpubs(workspaceId: target.workspaceId, threadId: threadId)
                 next.dayStarts = days.starts; next.lastDay = days.last
